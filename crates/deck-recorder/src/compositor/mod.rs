@@ -6,8 +6,8 @@
 //! are then blended from the bottom to the top, in bands of a few rows that fit in the cache, on a
 //! pool of a few threads.
 //!
-//! `cargo run --release -p deck-recorder --example compositor_bench` prints the times. On the
-//! development machine (Ryzen 9000, 16 threads) see the crate documentation for the results.
+//! `cargo run --release -p deck-recorder --example compositor_bench` prints the times; some are in
+//! the crate documentation.
 
 mod resize;
 mod yuv;
