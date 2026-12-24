@@ -1,0 +1,488 @@
+//! The mixer as the mix thread runs it.
+//!
+//! Everything here obeys the real-time rule: no allocation, no locks, no logging, no system calls.
+//! Changes arrive as [`Command`]s through a lock-free queue; whatever a command replaces leaves as
+//! [`Garbage`] through another one and is freed by a normal thread.
+
+use crate::config::{ChannelId, MAX_CHANNELS, MixId, SoloScope};
+use crate::gain::Ramp;
+use crate::meter::MeterInput;
+use crate::processor::Processor;
+use crate::ring::RingWriter;
+use crate::source::RtSource;
+use crate::tap::{TapPoint, TapWriter};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+/// The most taps at a time.
+pub(crate) const MAX_TAPS: usize = 64;
+/// Commands that can wait for the next block.
+pub(crate) const COMMANDS: usize = 1_024;
+
+pub(crate) enum ChannelParam {
+    InputGain(f32),
+    Muted(bool),
+    Solo(bool),
+    Fader(MixId, f32),
+    SendMuted(MixId, bool),
+}
+
+pub(crate) enum Command {
+    AddChannel(Box<Channel>),
+    RemoveChannel(ChannelId),
+    Channel(ChannelId, ChannelParam),
+    SetSource(ChannelId, Box<RtSource>),
+    SetProcessor(ChannelId, Option<ProcessorSlot>),
+    MixFader(MixId, f32),
+    MixMuted(MixId, bool),
+    SetMixProcessor(MixId, Option<ProcessorSlot>),
+    SetOutput(MixId, Option<Box<RingWriter>>),
+    SetSoloScope(SoloScope),
+    AddTap(Box<TapWriter>),
+    RemoveTap(u64),
+}
+
+/// What the mix thread is done with. Only ever dropped.
+#[allow(dead_code, reason = "the contents are only carried to another thread")]
+pub(crate) enum Garbage {
+    Channel(Box<Channel>),
+    Source(Box<RtSource>),
+    Processor(ProcessorSlot),
+    Output(Box<RingWriter>),
+    Tap(Box<TapWriter>),
+}
+
+/// A prepared processor and where its delay is published.
+pub(crate) struct ProcessorSlot {
+    pub processor: Box<dyn Processor>,
+    /// In frames.
+    pub latency: Arc<AtomicU32>,
+}
+
+impl ProcessorSlot {
+    /// Puts `new` in place of `slot` and returns the old one.
+    fn replace(slot: &mut Option<Self>, new: Option<Self>) -> Option<Garbage> {
+        let old = std::mem::replace(slot, new)?;
+        old.latency.store(0, Ordering::Relaxed);
+        Some(Garbage::Processor(old))
+    }
+
+    /// Runs the processor and returns its delay in frames.
+    fn run(slot: &mut Option<Self>, samples: &mut [f32]) -> usize {
+        let Some(slot) = slot else { return 0 };
+        slot.processor.process(samples);
+        if !samples.iter().all(|sample| sample.is_finite()) {
+            samples.fill(0.0);
+        }
+        let latency = slot.processor.latency_samples();
+        slot.latency
+            .store(latency.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+        latency
+    }
+}
+
+/// A channel's way into one mix.
+struct MixSend {
+    fader: f32,
+    muted: bool,
+    ramp: Ramp,
+}
+
+/// What a new channel starts with, gains being linear.
+pub(crate) struct ChannelInit {
+    pub id: ChannelId,
+    pub source: Box<RtSource>,
+    pub input_gain: f32,
+    pub muted: bool,
+    pub solo: bool,
+    /// Fader and mute per mix.
+    pub sends: [(f32, bool); 2],
+    pub meter: MeterInput,
+    pub ramp_frames: u32,
+    pub block_samples: usize,
+}
+
+pub(crate) struct Channel {
+    id: ChannelId,
+    source: Box<RtSource>,
+    input_gain: Ramp,
+    /// One, or zero while muted.
+    gate: Ramp,
+    solo: bool,
+    processor: Option<ProcessorSlot>,
+    sends: [MixSend; 2],
+    /// Removed by the user and fading out.
+    leaving: bool,
+    meter: MeterInput,
+    block: Vec<f32>,
+    /// Delay from capture to `block`.
+    latency: Duration,
+}
+
+impl Channel {
+    pub fn new(init: ChannelInit) -> Self {
+        let ramp = |value| Ramp::new(value, init.ramp_frames);
+        Self {
+            id: init.id,
+            source: init.source,
+            input_gain: ramp(init.input_gain),
+            gate: ramp(if init.muted { 0.0 } else { 1.0 }),
+            solo: init.solo,
+            processor: None,
+            // The faders fade in from silence, so a channel never starts with a click.
+            sends: init.sends.map(|(fader, muted)| MixSend {
+                fader,
+                muted,
+                ramp: ramp(0.0),
+            }),
+            leaving: false,
+            meter: init.meter,
+            block: vec![0.0; init.block_samples],
+            latency: Duration::ZERO,
+        }
+    }
+
+    fn render(&mut self, channels: usize, sample_rate: u32, now: Duration) {
+        self.source.read(&mut self.block, channels, now);
+        self.input_gain.apply(&mut self.block, channels);
+        let delay = ProcessorSlot::run(&mut self.processor, &mut self.block);
+        self.gate.apply(&mut self.block, channels);
+        self.meter.add(&self.block, channels);
+        self.latency = match self.source.latency() {
+            Duration::ZERO => Duration::ZERO,
+            source => source + frames_to_time(delay, sample_rate),
+        };
+    }
+}
+
+struct Mix {
+    fader: f32,
+    muted: bool,
+    gain: Ramp,
+    processor: Option<ProcessorSlot>,
+    output: Option<Box<RingWriter>>,
+    meter: MeterInput,
+    block: Vec<f32>,
+}
+
+fn frames_to_time(frames: usize, sample_rate: u32) -> Duration {
+    Duration::from_nanos(frames as u64 * 1_000_000_000 / u64::from(sample_rate.max(1)))
+}
+
+/// The queues between the mix thread and everyone else, seen from the mix thread.
+pub(crate) struct Queues {
+    pub commands: rtrb::Consumer<Command>,
+    pub garbage: rtrb::Producer<Garbage>,
+}
+
+/// The other ends.
+pub(crate) struct ControlQueues {
+    pub commands: rtrb::Producer<Command>,
+    pub garbage: rtrb::Consumer<Garbage>,
+}
+
+pub(crate) fn queues() -> (Queues, ControlQueues) {
+    let (command_tx, command_rx) = rtrb::RingBuffer::new(COMMANDS);
+    // One command frees at most itself, or a channel and all taps.
+    let (garbage_tx, garbage_rx) = rtrb::RingBuffer::new(COMMANDS + MAX_TAPS + 1);
+    (
+        Queues {
+            commands: command_rx,
+            garbage: garbage_tx,
+        },
+        ControlQueues {
+            commands: command_tx,
+            garbage: garbage_rx,
+        },
+    )
+}
+
+/// The mixer. [`Self::process`] is the real-time function.
+pub(crate) struct Graph {
+    queues: Queues,
+    #[allow(clippy::vec_box, reason = "boxes move in and out without allocating")]
+    channels: Vec<Box<Channel>>,
+    mixes: [Mix; 2],
+    #[allow(clippy::vec_box, reason = "boxes move in and out without allocating")]
+    taps: Vec<Box<TapWriter>>,
+    solo_scope: SoloScope,
+    /// A channel on its way into a mix.
+    scratch: Vec<f32>,
+    width: usize,
+    sample_rate: u32,
+}
+
+impl Graph {
+    pub fn new(
+        queues: Queues,
+        meters: [MeterInput; 2],
+        sample_rate: u32,
+        channels: u16,
+        block_frames: usize,
+    ) -> Self {
+        let width = usize::from(channels);
+        let samples = block_frames * width;
+        Self {
+            queues,
+            // Twice the limit, because removed channels stay for the length of a fade.
+            channels: Vec::with_capacity(2 * MAX_CHANNELS),
+            mixes: meters.map(|meter| Mix {
+                fader: 1.0,
+                muted: false,
+                gain: Ramp::new(1.0, ramp_frames(sample_rate)),
+                processor: None,
+                output: None,
+                meter,
+                block: vec![0.0; samples],
+            }),
+            taps: Vec::with_capacity(MAX_TAPS),
+            solo_scope: SoloScope::default(),
+            scratch: vec![0.0; samples],
+            width,
+            sample_rate,
+        }
+    }
+
+    /// Mixes one block.
+    ///
+    /// `now` is the current time, which the sources need to judge their buffers; `time` is when
+    /// this block is due on the engine's even clock, which the taps stamp.
+    pub fn process(&mut self, now: Duration, time: Duration) {
+        self.take_commands();
+
+        for mix in &mut self.mixes {
+            mix.block.fill(0.0);
+        }
+        let mut mix_latency = Duration::ZERO;
+        for channel in &mut self.channels {
+            channel.render(self.width, self.sample_rate, now);
+            mix_latency = mix_latency.max(channel.latency);
+            let latency = channel.latency;
+            // The taps of a removed channel are gone, and its id may be in use again.
+            let taps = if channel.leaving {
+                &mut []
+            } else {
+                &mut self.taps[..]
+            };
+            write_taps(
+                taps,
+                TapPoint::ChannelPreFader(channel.id),
+                &channel.block,
+                time,
+                latency,
+            );
+            for mix in MixId::ALL {
+                let ramp = &mut channel.sends[mix.index()].ramp;
+                let point = TapPoint::ChannelPostFader(channel.id, mix);
+                if ramp.is_silent() {
+                    self.scratch.fill(0.0);
+                } else {
+                    self.scratch.copy_from_slice(&channel.block);
+                    ramp.apply(&mut self.scratch, self.width);
+                    let sums = &mut self.mixes[mix.index()].block;
+                    for (sum, sample) in sums.iter_mut().zip(&self.scratch) {
+                        *sum += sample;
+                    }
+                }
+                write_taps(taps, point, &self.scratch, time, latency);
+            }
+        }
+
+        for id in MixId::ALL {
+            let mix = &mut self.mixes[id.index()];
+            let delay = ProcessorSlot::run(&mut mix.processor, &mut mix.block);
+            mix.gain.apply(&mut mix.block, self.width);
+            mix.meter.add(&mix.block, self.width);
+            // The meter has seen how far beyond full scale it was; devices must not.
+            for sample in &mut mix.block {
+                *sample = if sample.is_nan() {
+                    0.0
+                } else {
+                    sample.clamp(-1.0, 1.0)
+                };
+            }
+            let latency = mix_latency + frames_to_time(delay, self.sample_rate);
+            write_taps(&mut self.taps, TapPoint::Mix(id), &mix.block, time, latency);
+            if let Some(output) = &mut mix.output {
+                output.write_or_drop(&mix.block, now, |sample| sample);
+            }
+        }
+        self.sweep();
+    }
+
+    /// Lets go of removed channels that have faded out.
+    fn sweep(&mut self) {
+        while self.queues.garbage.slots() > 0
+            && let Some(at) = self
+                .channels
+                .iter()
+                .position(|channel| channel.leaving && channel.gate.is_silent())
+        {
+            let channel = self.channels.swap_remove(at);
+            self.discard(Garbage::Channel(channel));
+        }
+    }
+
+    /// The block [`Self::process`] made last.
+    pub fn mix(&self, mix: MixId) -> &[f32] {
+        &self.mixes[mix.index()].block
+    }
+
+    fn take_commands(&mut self) {
+        let mut changed = false;
+        // With a full garbage queue commands wait, since there would be nowhere to put what they
+        // replace.
+        while self.queues.garbage.slots() > MAX_TAPS + 1
+            && let Ok(command) = self.queues.commands.pop()
+        {
+            if let Some(garbage) = self.apply(command) {
+                self.discard(garbage);
+            }
+            changed = true;
+        }
+        if changed {
+            self.update_gains();
+        }
+    }
+
+    fn discard(&mut self, garbage: Garbage) {
+        // Room was checked before the command was taken. Should that ever be wrong, leaking is
+        // better than freeing memory here.
+        if let Err(rtrb::PushError::Full(garbage)) = self.queues.garbage.push(garbage) {
+            std::mem::forget(garbage);
+        }
+    }
+
+    fn channel(&mut self, id: ChannelId) -> Option<&mut Channel> {
+        self.channels
+            .iter_mut()
+            .find(|channel| channel.id == id && !channel.leaving)
+            .map(|channel| &mut **channel)
+    }
+
+    /// Carries out a command and returns what it left over.
+    fn apply(&mut self, command: Command) -> Option<Garbage> {
+        match command {
+            Command::AddChannel(channel) => {
+                if self.channels.len() < self.channels.capacity() {
+                    self.channels.push(channel);
+                    return None;
+                }
+                // Only reachable by replacing all channels twice within a fade.
+                match self.channels.iter().position(|channel| channel.leaving) {
+                    Some(at) => Some(Garbage::Channel(std::mem::replace(
+                        &mut self.channels[at],
+                        channel,
+                    ))),
+                    None => Some(Garbage::Channel(channel)),
+                }
+            }
+            Command::RemoveChannel(id) => {
+                while let Some(at) = self
+                    .taps
+                    .iter()
+                    .position(|tap| tap.point.channel() == Some(id))
+                {
+                    let tap = self.taps.swap_remove(at);
+                    self.discard(Garbage::Tap(tap));
+                }
+                let channel = self.channel(id)?;
+                channel.leaving = true;
+                channel.solo = false;
+                channel.gate.set(0.0);
+                None
+            }
+            Command::Channel(id, param) => {
+                let channel = self.channel(id)?;
+                match param {
+                    ChannelParam::InputGain(gain) => channel.input_gain.set(gain),
+                    ChannelParam::Muted(muted) => channel.gate.set(if muted { 0.0 } else { 1.0 }),
+                    ChannelParam::Solo(solo) => channel.solo = solo,
+                    ChannelParam::Fader(mix, gain) => channel.sends[mix.index()].fader = gain,
+                    ChannelParam::SendMuted(mix, muted) => {
+                        channel.sends[mix.index()].muted = muted;
+                    }
+                }
+                None
+            }
+            Command::SetSource(id, source) => Some(Garbage::Source(match self.channel(id) {
+                Some(channel) => std::mem::replace(&mut channel.source, source),
+                None => source,
+            })),
+            Command::SetProcessor(id, processor) => match self.channel(id) {
+                Some(channel) => ProcessorSlot::replace(&mut channel.processor, processor),
+                None => processor.map(Garbage::Processor),
+            },
+            Command::MixFader(mix, gain) => {
+                self.mixes[mix.index()].fader = gain;
+                None
+            }
+            Command::MixMuted(mix, muted) => {
+                self.mixes[mix.index()].muted = muted;
+                None
+            }
+            Command::SetMixProcessor(mix, processor) => {
+                ProcessorSlot::replace(&mut self.mixes[mix.index()].processor, processor)
+            }
+            Command::SetOutput(mix, output) => {
+                std::mem::replace(&mut self.mixes[mix.index()].output, output).map(Garbage::Output)
+            }
+            Command::SetSoloScope(scope) => {
+                self.solo_scope = scope;
+                None
+            }
+            Command::AddTap(tap) => {
+                let orphan = tap
+                    .point
+                    .channel()
+                    .is_some_and(|id| self.channel(id).is_none());
+                if orphan || self.taps.len() == self.taps.capacity() {
+                    return Some(Garbage::Tap(tap));
+                }
+                self.taps.push(tap);
+                None
+            }
+            Command::RemoveTap(id) => {
+                let at = self.taps.iter().position(|tap| tap.id == id)?;
+                Some(Garbage::Tap(self.taps.swap_remove(at)))
+            }
+        }
+    }
+
+    /// Works out every send from its fader, its mute and the solo buttons.
+    fn update_gains(&mut self) {
+        let any_solo = self.channels.iter().any(|channel| channel.solo);
+        for channel in &mut self.channels {
+            if channel.leaving {
+                continue;
+            }
+            for mix in MixId::ALL {
+                let shut_out = any_solo && !channel.solo && self.solo_scope.includes(mix);
+                let send = &mut channel.sends[mix.index()];
+                let open = !send.muted && !shut_out;
+                send.ramp.set(if open { send.fader } else { 0.0 });
+            }
+        }
+        for mix in &mut self.mixes {
+            mix.gain.set(if mix.muted { 0.0 } else { mix.fader });
+        }
+    }
+}
+
+/// Gain changes take 10 ms.
+pub(crate) fn ramp_frames(sample_rate: u32) -> u32 {
+    sample_rate / 100
+}
+
+fn write_taps(
+    taps: &mut [Box<TapWriter>],
+    point: TapPoint,
+    block: &[f32],
+    time: Duration,
+    latency: Duration,
+) {
+    for tap in taps.iter_mut().filter(|tap| tap.point == point) {
+        tap.write(block, time, latency);
+    }
+}
