@@ -1,0 +1,87 @@
+{
+  "manifest_version": 1,
+  "id": "color-tools-tsx",
+  "name": "Color Tools (TSX)",
+  "version": "1.0.0",
+  "author": "rizzy-deck",
+  "description": "Convert colors between hex, RGB and HSL and keep the ones you like. The example of an extension in TSX.",
+  "icon": "palette",
+  "entry": "App.tsx",
+  "capabilities": {
+    "palette": true,
+    "clipboard": true,
+    "notifications": true
+  },
+  "commands": [
+    {
+      "id": "open",
+      "title": "Open Color Tools (TSX)",
+      "keywords": [
+        "color",
+        "hex",
+        "rgb"
+      ],
+      "icon": "palette",
+      "action": {
+        "type": "page",
+        "page": "main"
+      }
+    },
+    {
+      "id": "random",
+      "title": "Save a Random Color (TSX)",
+      "keywords": [
+        "color",
+        "random"
+      ],
+      "icon": "palette"
+    }
+  ],
+  "palette": {
+    "prefixes": [
+      "#",
+      "rgb(",
+      "hsl("
+    ],
+    "items": [
+      {
+        "id": "convert",
+        "title": "Convert a Color",
+        "subtitle": "Hex, RGB, HSL",
+        "keywords": [
+          "hex",
+          "rgb",
+          "hsl"
+        ],
+        "icon": "palette",
+        "action": {
+          "type": "panel",
+          "panel": "convert"
+        }
+      }
+    ]
+  },
+  "pages": [
+    {
+      "id": "main",
+      "title": "Color Tools (TSX)",
+      "icon": "palette"
+    }
+  ],
+  "panels": [
+    {
+      "id": "convert",
+      "title": "Convert a Color",
+      "height": 232
+    }
+  ],
+  "settings": [
+    {
+      "key": "uppercase",
+      "title": "Uppercase hex",
+      "description": "Write #22C55E instead of #22c55e.",
+      "type": "toggle",
+      "default": false
+    }
+  ]
+}
