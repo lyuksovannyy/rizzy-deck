@@ -183,14 +183,21 @@ fn relative_moves_arrive() {
     let pointer = Pointer::new();
     let mut input = open_simulator(SimulatorOptions::default()).unwrap();
     let middle = Position::Fraction { x: 0.5, y: 0.5 };
-    input.move_abs(&DisplaySelector::Primary, middle).unwrap();
-    std::thread::sleep(Duration::from_millis(30));
-    let before = pointer.position();
-    input.move_rel(40, -20).unwrap();
-    std::thread::sleep(Duration::from_millis(30));
-    let after = pointer.position();
-    println!("{before:?} moved by (40, -20) to {after:?}");
-    assert!(after.0 > before.0 && after.1 < before.1);
+    // Somebody may use the mouse at the same time, so one miss means nothing.
+    for _ in 0..5 {
+        pointer.at_rest();
+        input.move_abs(&DisplaySelector::Primary, middle).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let before = pointer.position();
+        input.move_rel(40, -20).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let after = pointer.position();
+        println!("{before:?} moved by (40, -20) to {after:?}");
+        if after.0 > before.0 && after.1 < before.1 {
+            return;
+        }
+    }
+    panic!("the pointer went elsewhere five times");
 }
 
 /// Gives X11 windows the focus when they open and keeps `_NET_ACTIVE_WINDOW`, which is all that
