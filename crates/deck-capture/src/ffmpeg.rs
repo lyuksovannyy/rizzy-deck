@@ -12,15 +12,17 @@
 
 use crate::convert::{Layout, RawImage};
 use crate::error::CaptureError;
+use crate::process::ProcessTree;
 use crate::source::{CameraEncoding, CameraFormat, CaptureOptions, Size};
-use crate::stream::{Backend, CaptureStream, StopSignal, spawn};
+use crate::stream::{Backend, CaptureStream, Sink, StopSignal, spawn};
 use deck_core::media::MediaClock;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// What ffmpeg should grab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +118,12 @@ pub(crate) fn arguments(input: &FfmpegInput, options: &CaptureOptions) -> Vec<St
         }
         FfmpegInput::MacCamera { name, format } => {
             args.add("-f avfoundation");
-            args.mode(format.as_ref());
+            if format.is_some() {
+                args.mode(format.as_ref());
+            } else {
+                // The default of 29.97 is refused by every camera that runs at exactly 30.
+                args.add("-framerate 30");
+            }
             args.add("-i").push(format!("{name}:none"));
         }
         FfmpegInput::X11 {
@@ -236,74 +243,92 @@ pub(crate) fn open(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    hide_console(&mut command);
     let program = program.to_owned();
     let input = format!("{input:?}");
     spawn(Backend::Ffmpeg, options, move |sink, stop| {
         log::debug!("running {command:?}");
-        let mut child = command.spawn().map_err(|error| {
+        let (tree, stdout, stderr) = ProcessTree::spawn(&mut command).map_err(|error| {
             CaptureError::backend(format!("cannot run {}", program.display()), error)
         })?;
-        // Both were requested above.
-        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let child = Arc::new(Mutex::new(child));
-        let killer = child.clone();
-        stop.on_stop(move || {
-            let _ = killer.lock().kill();
-        });
-        let messages = std::thread::spawn(move || stderr.map(last_lines).unwrap_or_default());
-
-        let mut pictures = stdout.map(BufReader::new);
-        let mut data = Vec::new();
-        let mut known_size = None;
-        let result = loop {
-            let Some(pictures) = &mut pictures else {
-                break Ok(());
-            };
-            let size = match read_pam(pictures, &mut data) {
-                Ok(Some(size)) => size,
-                Ok(None) => break Ok(()),
-                Err(error) => break Err(error),
-            };
-            let pts = MediaClock::now();
-            if known_size.replace(size) != Some(size) {
-                sink.describe(input.clone(), size);
-            }
-            if !sink.too_early(pts) {
-                sink.schedule(pts);
-                let image = RawImage::packed(&data, size, Layout::Rgbx);
-                if let Err(error) = sink.send(&image, None, pts) {
-                    break Err(io::Error::other(error));
-                }
-                sink.ready();
-            }
+        let tree = Arc::new(tree);
+        let killer = tree.clone();
+        stop.on_stop(move || killer.kill());
+        let messages = Messages::collect(stderr)?;
+        let result = match stdout {
+            // Closes the pipe on return: should a process outlive the tree, writing the next
+            // picture ends it.
+            Some(stdout) => receive(BufReader::new(stdout), &input, sink, stop),
+            None => Ok(()),
         };
-        finish(&child, stop);
-        let messages = messages.join().unwrap_or_default();
+        tree.finish(stop);
+        let messages = messages.finish();
         match result {
-            Err(error) if !stop.is_set() && messages.is_empty() => {
-                Err(CaptureError::Ffmpeg(error.to_string()))
-            }
+            Err(error) if messages.is_empty() => Err(CaptureError::Ffmpeg(error.to_string())),
             _ if messages.is_empty() => Err(CaptureError::Ended("ffmpeg has exited".into())),
             _ => Err(CaptureError::Ffmpeg(messages)),
         }
     })
 }
 
-/// Waits for the end of a process whose output has ended, with a little patience.
-fn finish(child: &Mutex<Child>, stop: &StopSignal) {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match child.lock().try_wait() {
-            Ok(None) => {}
-            _ => return,
+/// Delivers pictures until there are no more or it is time to stop.
+fn receive(
+    mut pictures: impl BufRead,
+    input: &str,
+    sink: &mut Sink,
+    stop: &StopSignal,
+) -> io::Result<()> {
+    let mut data = Vec::new();
+    let mut known_size = None;
+    // Killing the process normally ends the pictures, but not if some other process has the pipe.
+    while !stop.is_set() {
+        let Some(size) = read_pam(&mut pictures, &mut data)? else {
+            break;
+        };
+        let pts = MediaClock::now();
+        if known_size.replace(size) != Some(size) {
+            sink.describe(input, size);
         }
-        if stop.wait(Duration::from_millis(10)) || Instant::now() > deadline {
-            let mut child = child.lock();
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
+        if !sink.too_early(pts) {
+            sink.schedule(pts);
+            let image = RawImage::packed(&data, size, Layout::Rgbx);
+            sink.send(&image, None, pts).map_err(io::Error::other)?;
+            sink.ready();
         }
+    }
+    Ok(())
+}
+
+/// What ffmpeg prints, read by a thread of its own so that the pipe never fills up.
+struct Messages {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    done: flume::Receiver<()>,
+}
+
+impl Messages {
+    /// Lines kept; the last ones say what was wrong.
+    const KEEP: usize = 4;
+
+    fn collect(input: Option<impl Read + Send + 'static>) -> Result<Self, CaptureError> {
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let (done_tx, done) = flume::bounded(1);
+        let own_lines = lines.clone();
+        std::thread::Builder::new()
+            .name("capture-ffmpeg-messages".into())
+            .spawn(move || {
+                if let Some(input) = input {
+                    keep_last_lines(input, &own_lines);
+                }
+                let _ = done_tx.send(());
+            })
+            .map_err(|error| CaptureError::backend("cannot start a thread", error))?;
+        Ok(Self { lines, done })
+    }
+
+    /// Everything kept, once the process has ended. Does not wait for a process that has escaped
+    /// and still holds the pipe.
+    fn finish(self) -> String {
+        let _ = self.done.recv_timeout(Duration::from_millis(500));
+        Vec::from(std::mem::take(&mut *self.lines.lock())).join("; ")
     }
 }
 
@@ -346,30 +371,19 @@ fn read_pam(input: &mut impl BufRead, data: &mut Vec<u8>) -> io::Result<Option<S
 }
 
 /// Reads to the end and keeps the last few lines.
-fn last_lines(input: impl Read) -> String {
-    let mut lines = std::collections::VecDeque::new();
+fn keep_last_lines(input: impl Read, lines: &Mutex<VecDeque<String>>) {
     for line in BufReader::new(input).split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&line).trim().to_owned();
         if !line.is_empty() {
             log::debug!("ffmpeg: {line}");
-            if lines.len() == 4 {
+            let mut lines = lines.lock();
+            if lines.len() == Messages::KEEP {
                 lines.pop_front();
             }
             lines.push_back(line);
         }
     }
-    Vec::from(lines).join("; ")
 }
-
-#[cfg(windows)]
-fn hide_console(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn hide_console(_: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
@@ -447,7 +461,19 @@ mod tests {
         };
         assert_eq!(
             line(&camera, &options()),
-            "-f avfoundation -i FaceTime HD Camera:none"
+            "-f avfoundation -framerate 30 -i FaceTime HD Camera:none"
+        );
+        let camera = FfmpegInput::MacCamera {
+            name: "FaceTime HD Camera".into(),
+            format: Some(CameraFormat {
+                size: Size::new(1280, 720),
+                frame_rate: FrameRate::FPS_30,
+                encoding: CameraEncoding::Nv12,
+            }),
+        };
+        assert_eq!(
+            line(&camera, &options()),
+            "-f avfoundation -video_size 1280x720 -framerate 30/1 -i FaceTime HD Camera:none"
         );
     }
 
@@ -516,10 +542,8 @@ mod tests {
     #[test]
     fn only_the_end_of_the_messages_is_kept() {
         let text = (0..9).map(|i| format!("line {i}\n\n")).collect::<String>();
-        assert_eq!(
-            last_lines(text.as_bytes()),
-            "line 5; line 6; line 7; line 8"
-        );
+        let messages = Messages::collect(Some(io::Cursor::new(text))).unwrap();
+        assert_eq!(messages.finish(), "line 5; line 6; line 7; line 8");
     }
 
     #[test]
@@ -530,5 +554,97 @@ mod tests {
             &options(),
         );
         assert!(matches!(result, Err(CaptureError::Backend { .. })));
+    }
+
+    /// Runs a shell script in the place of ffmpeg. It writes the process ids of itself and of its
+    /// children to the file `pids`.
+    #[cfg(unix)]
+    fn open_script(directory: &Path, script: &str) -> Result<CaptureStream, CaptureError> {
+        use std::os::unix::fs::PermissionsExt;
+        let program = directory.join("ffmpeg");
+        let pids = directory.join("pids");
+        let script = script.replace("PIDS", &format!("'{}'", pids.display()));
+        // Written by another process: a file that this one has open for writing cannot be run,
+        // and a test that starts a process at the same moment would inherit it.
+        let status = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\"", "sh"])
+            .args([Path::new(&script), &program])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = CaptureOptions {
+            timeout: Duration::from_secs(20),
+            ..options()
+        };
+        open(&program, &FfmpegInput::MacScreen { index: 0 }, &options)
+    }
+
+    /// Whether the processes listed in `pids` are all gone, zombies included, after a moment.
+    #[cfg(unix)]
+    fn all_gone(directory: &Path) -> bool {
+        let pids = std::fs::read_to_string(directory.join("pids")).unwrap();
+        let pids: Vec<_> = pids
+            .split_whitespace()
+            .map(|pid| rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap())
+            .collect();
+        assert!(pids.len() >= 2, "{pids:?}");
+        // An orphan is collected by the init process, whenever that gets to it.
+        (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            pids.iter()
+                .all(|pid| rustix::process::test_kill_process(*pid).is_err())
+        })
+    }
+
+    #[cfg(unix)]
+    const ENDLESS: &str = "while printf 'P7\\nWIDTH 1\\nHEIGHT 1\\nDEPTH 4\\nENDHDR\\nabcd'; do \
+                           sleep 0.01; done";
+
+    #[test]
+    #[cfg(unix)]
+    fn dropping_ends_a_wrapper_and_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\n(while [ ! -s PIDS ]; do sleep 0.01; done; {ENDLESS}) &\n\
+             echo $$ $! > PIDS\nwait\n"
+        );
+        let stream = open_script(dir.path(), &script).unwrap();
+        let frame = stream.next_frame(Duration::from_secs(10)).unwrap();
+        assert_eq!(frame.data()[..], *b"cba\xFF");
+        let start = std::time::Instant::now();
+        drop(stream);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(all_gone(dir.path()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn children_do_not_outlive_a_wrapper_that_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        // The child has closed its output, so the pictures end while it goes on.
+        let script = "#!/bin/sh\nsleep 600 > /dev/null 2>&1 &\necho $$ $! > PIDS\n\
+                      echo 'no such display' >&2\nexit 1\n";
+        let error = open_script(dir.path(), script).unwrap_err();
+        assert_eq!(error, CaptureError::Ffmpeg("no such display".into()));
+        assert!(all_gone(dir.path()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_process_that_escaped_ends_at_the_closed_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        // `setsid` leaves the process group, so the signal does not reach it.
+        let script = format!(
+            "#!/bin/sh\necho $$ >> PIDS\nsetsid sh -c \"echo \\$\\$ >> PIDS; {}\" &\nwait\n",
+            ENDLESS.replace('\\', "\\\\")
+        );
+        let stream = open_script(dir.path(), &script).unwrap();
+        let start = std::time::Instant::now();
+        drop(stream);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(all_gone(dir.path()));
     }
 }

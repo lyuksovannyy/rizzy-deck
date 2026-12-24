@@ -31,6 +31,9 @@ x11rb = { version = "0.13", features = ["composite", "randr", "shm", "xfixes"] }
 # Version 6 has no blocking API.
 zbus = { version = "5.19", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Foundation",
@@ -45,8 +48,10 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_JobObjects",
     "Win32_System_Performance",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -55,6 +60,8 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# `windows::core::implement` generates code that names this crate.
+windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

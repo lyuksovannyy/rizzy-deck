@@ -46,6 +46,8 @@
 //!
 //! On Wayland an application cannot list displays and windows. The listing then has one entry each
 //! that opens the system's picker ([`SourceSpec::Picker`]), and the choice is remembered on disk.
+//! A [`SourceSpec::Display`] from an X11 session gives [`CaptureError::Unsupported`] there, since
+//! Xwayland would only show black: offer the user the picker instead.
 //!
 //! ffmpeg takes over with [`BackendChoice::Auto`] when the native way does not work, but never when
 //! the user or the OS has refused access.
@@ -64,7 +66,7 @@
 //!
 //! The default feature `pipewire` needs the PipeWire headers and libclang (`clang` package), since
 //! the `pipewire` crate generates its bindings when it is built. Without the feature the portal
-//! sources return [`CaptureError::Unsupported`].
+//! sources return [`CaptureError::PortalMissing`].
 
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -80,6 +82,7 @@ mod linux;
 mod mac_geometry;
 #[cfg(target_os = "macos")]
 mod macos;
+mod process;
 mod source;
 mod stream;
 mod tokens;
