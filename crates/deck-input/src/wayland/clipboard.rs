@@ -11,6 +11,7 @@
 use super::{connect, dispatch_until, error};
 use crate::error::{InputError, Result};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::OFlags;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -141,7 +142,7 @@ impl State {
             let Some((_, data)) = content.iter().find(|(name, _)| *name == mime) else {
                 return;
             };
-            if let Err(error) = std::fs::File::from(fd).write_all(data) {
+            if let Err(error) = write_all(fd, data) {
                 log::debug!("an application stopped reading the clipboard: {error}");
             }
         });
@@ -360,6 +361,15 @@ fn bind(globals: &GlobalList, qh: &QueueHandle<State>) -> Result<Device> {
     Ok(Device::Wlr { manager, device })
 }
 
+/// Writes everything, however slowly the other side reads.
+fn write_all(fd: OwnedFd, data: &[u8]) -> std::io::Result<()> {
+    // The application made the pipe. If it did so with O_NONBLOCK, this end has the flag too, and
+    // writing would stop when the pipe is full.
+    let flags = rustix::fs::fcntl_getfl(&fd)?;
+    rustix::fs::fcntl_setfl(&fd, flags - OFlags::NONBLOCK)?;
+    std::fs::File::from(fd).write_all(data)
+}
+
 /// Reads a pipe to its end, unless it takes too long or is too long.
 fn read_all(fd: OwnedFd, limit: usize, deadline: Instant) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::from(fd);
@@ -469,5 +479,18 @@ mod tests {
         let (reader, _writer) = rustix::pipe::pipe().unwrap();
         let error = read_all(reader, 10, Instant::now()).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn non_blocking_pipes_get_everything() {
+        let data: Vec<u8> = (0..200_000).map(|index| index as u8).collect();
+        let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let written = data.clone();
+        let writing = std::thread::spawn(move || write_all(writer, &written));
+        // The pipe is full before anybody reads.
+        std::thread::sleep(Duration::from_millis(50));
+        let read = read_all(reader, usize::MAX, Instant::now() + Duration::from_secs(5));
+        writing.join().unwrap().unwrap();
+        assert!(read.unwrap() == data);
     }
 }
