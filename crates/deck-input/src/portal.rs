@@ -1,8 +1,10 @@
 //! Typing through the RemoteDesktop portal (`org.freedesktop.portal.RemoteDesktop`).
 //!
 //! The desktop asks the person once whether this app may control the keyboard. With a token file
-//! the permission is remembered. GNOME 43 and KDE Plasma 5.27 or later take keysyms for every
-//! character.
+//! the permission is remembered.
+//!
+//! The portal takes any keysym, but only KDE Plasma 6.6 and later type those that the active layout
+//! does not have. Older ones and GNOME drop them without an error, so the caller has to check first.
 //!
 //! The session setup up to the permission dialog was run on KDE Plasma 6; typing through a granted
 //! session was not, because it takes a person to allow it.
@@ -36,9 +38,27 @@ const DIALOG_TIMEOUT: Duration = Duration::from_secs(120);
 type Options<'a> = HashMap<&'a str, Value<'a>>;
 type Results = HashMap<String, OwnedValue>;
 
+/// A connection that is closed when this is dropped. Dropping a [`Connection`] is not enough while a
+/// thread of [`request`] waits for a signal on it: closing also ends that thread.
+struct Bus(Connection);
+
+impl std::ops::Deref for Bus {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.0.clone().close();
+    }
+}
+
 /// A session with permission to type.
 pub(crate) struct Portal {
-    connection: Connection,
+    connection: Bus,
     session: OwnedObjectPath,
 }
 
@@ -83,6 +103,10 @@ impl Portal {
         let connection = zbus::blocking::connection::Builder::session()
             .and_then(|builder| builder.method_timeout(CALL_TIMEOUT).build())
             .map_err(error)?;
+        Self::create_on(Bus(connection))
+    }
+
+    fn create_on(connection: Bus) -> Result<Self> {
         let session_token = token();
         let results = request(&connection, CALL_TIMEOUT, |connection, handle| {
             let options = Options::from([
@@ -207,8 +231,10 @@ fn text(results: &Results, key: &str) -> Option<String> {
 }
 
 /// Calls a portal method that answers with a `Response` signal, and waits for the signal.
+///
+/// After an error a thread keeps waiting for the signal until the connection is closed.
 fn request(
-    connection: &Connection,
+    connection: &Bus,
     timeout: Duration,
     call: impl FnOnce(&Connection, &str) -> zbus::Result<zbus::Message>,
 ) -> Result<Results> {
@@ -216,7 +242,7 @@ fn request(
     let sender = connection
         .unique_name()
         .map(|name| name.trim_start_matches(':').replace('.', "_"))
-        .unwrap_or_default();
+        .ok_or_else(|| InputError::service(SERVICE, "the D-Bus session gave no name"))?;
     // The path is known in advance, so that listening can start before the answer can come.
     let path = format!("{PATH}/request/{sender}/{handle}");
     let path = ObjectPath::try_from(path).map_err(|e| InputError::service(SERVICE, e))?;
@@ -239,7 +265,7 @@ fn request(
         })
         .map_err(|error| InputError::os("starting a thread for the portal", error))?;
     let close = || {
-        // Ends the dialog, and with an answer also the thread.
+        // Ends the dialog. The portal does not answer the request any more then.
         let _ = connection.call_method(
             Some(NAME),
             &path,
@@ -270,12 +296,80 @@ fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zbus::blocking::connection::Builder;
 
     #[test]
     fn tokens_are_unique_path_parts() {
         let (a, b) = (token(), token());
         assert_ne!(a, b);
         assert!(ObjectPath::try_from(format!("/a/{a}")).is_ok());
+    }
+
+    /// A connection to a portal of the test, which hands every call to `answer`. The channel gets a
+    /// message when the connection is closed.
+    fn fake_portal(
+        answer: impl Fn(&Connection, &zbus::Message) + Send + 'static,
+    ) -> (Bus, flume::Receiver<()>) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (closed, is_closed) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let server = Builder::async_io_unix_stream(theirs)
+                .server(zbus::Guid::generate())
+                .unwrap()
+                .p2p()
+                .build()
+                .unwrap();
+            for message in MessageIterator::from(&server) {
+                match message {
+                    Ok(message) if message.message_type() == Type::MethodCall => {
+                        answer(&server, &message);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = closed.send(());
+        });
+        let client = Builder::async_io_unix_stream(ours).p2p().build().unwrap();
+        // What a bus would do.
+        client.inner().set_unique_name(":1.1").unwrap();
+        (Bus(client), is_closed)
+    }
+
+    /// The connection closes only when the waiting thread is gone too.
+    fn assert_closes(closed: &flume::Receiver<()>) {
+        closed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the connection and its thread are left behind");
+    }
+
+    #[test]
+    fn refused_calls_leave_nothing_behind() {
+        let (bus, closed) = fake_portal(|server, call| {
+            let name = "org.freedesktop.DBus.Error.ServiceUnknown";
+            server
+                .reply_error(&call.header(), name, &"no portal")
+                .unwrap();
+        });
+        let error = Portal::create_on(bus).err().unwrap();
+        assert!(matches!(error, InputError::Unsupported(_)), "{error}");
+        assert_closes(&closed);
+    }
+
+    #[test]
+    fn unanswered_requests_leave_nothing_behind() {
+        let (bus, closed) = fake_portal(|server, call| {
+            let path = ObjectPath::try_from("/request").unwrap();
+            server.reply(&call.header(), &path).unwrap();
+        });
+        let result = request(&bus, Duration::from_millis(50), |connection, handle| {
+            connection.call_method(Some(NAME), PATH, Some(INTERFACE), "Start", &(handle,))
+        });
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("in time"), "{error}");
+        assert!(closed.try_recv().is_err());
+        drop(bus);
+        assert_closes(&closed);
     }
 
     /// Goes as far as possible without showing the permission dialog.

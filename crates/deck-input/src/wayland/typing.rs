@@ -84,7 +84,8 @@ impl WaylandTypist {
         })
     }
 
-    /// Fails if the compositor is not a KWin that takes keysyms.
+    /// Fails if the compositor is not a KWin that takes keysyms. KWin 6.5 takes them but drops those
+    /// that the layout does not have.
     pub fn kwin_fake_input() -> Result<Self> {
         let connection = connect()?;
         let (globals, queue) = registry_queue_init::<State>(&connection).map_err(error)?;

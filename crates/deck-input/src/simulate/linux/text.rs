@@ -8,10 +8,11 @@
 //! | Method | Works on | Characters |
 //! |---|---|---|
 //! | [`VirtualKeyboard`](TextMethod::VirtualKeyboard) | Sway, Hyprland, other wlroots desktops | all |
-//! | [`KwinFakeInput`](TextMethod::KwinFakeInput) | KDE Plasma, where the protocol has version 6 | all |
+//! | [`KwinFakeInput`](TextMethod::KwinFakeInput) | KDE Plasma 6.6 and later | all |
 //! | [`X11`](TextMethod::X11) | X11 sessions | all |
 //! | [`UsKeys`](TextMethod::UsKeys) | any, while the active layout is US | ASCII |
-//! | [`Portal`](TextMethod::Portal), if allowed | GNOME, KDE Plasma | all |
+//! | [`Portal`](TextMethod::Portal), if allowed | KDE Plasma 6.6 and later | all |
+//! | | GNOME, older KDE Plasma, while the active layout is US | ASCII |
 //! | [`ClipboardPaste`](TextMethod::ClipboardPaste), if allowed | desktops with `ext-data-control-v1` or `wlr-data-control-v1`; not GNOME | all |
 //!
 //! All of them but the portal were run: the virtual keyboard on Hyprland 0.57, X11 on a separate
@@ -20,10 +21,16 @@
 //!
 //! - The virtual keyboard uploads a keymap that has exactly the characters of the text, as `wtype`
 //!   does. This does it natively, so `wtype` does not have to be installed.
-//! - KWin takes keysyms and makes a temporary keymap itself. KDE calls the protocol an
+//! - KWin takes keysyms and makes a temporary keymap itself, since 6.6. KWin 6.5 has the same version
+//!   of the protocol but drops characters that the active layout does not have, and says so only in
+//!   its log. So this asks KWin for its version. KDE calls the protocol an
 //!   implementation detail of Plasma (KDE Connect and the Plasma portal use it), so it may go
-//!   away, and KWin hides it from sandboxed applications such as Flatpaks. The portal is the
-//!   fallback then.
+//!   away, and KWin hides it from sandboxed applications such as Flatpaks.
+//! - The portal hands keysyms to the desktop, which on Plasma before 6.6 and on every GNOME up to
+//!   now (read in the source of Mutter 42 to 48 and its main branch) drops what the active layout
+//!   does not have, and the application is not told. There, and where the version of KWin cannot be
+//!   read, this refuses all but ASCII on a US layout instead of losing text. So GNOME on Wayland
+//!   has no way to type other characters.
 //! - XTEST lends unused keycodes to the characters, as `xdotool` does.
 //! - `xdotool` and `ydotool` are not used: the first does what the X11 method does, and the second
 //!   only presses US keys, which is what the US keys method does.
@@ -59,6 +66,25 @@ pub(super) struct Typist {
     missing: HashMap<TextMethod, String>,
 }
 
+/// The first KWin that types keysyms which the active layout does not have.
+const KWIN_ANY_KEYSYM: (u32, u32) = (6, 6);
+
+/// Fails unless this is a KWin that types every keysym.
+fn check_kwin(version: Option<(u32, u32)>) -> Result<()> {
+    match version {
+        Some(version) if version >= KWIN_ANY_KEYSYM => Ok(()),
+        Some((major, minor)) => Err(InputError::unsupported(
+            "typing any character through KWin",
+            format!("it needs KDE Plasma 6.6 or later, and this is KWin {major}.{minor}"),
+        )),
+        // Not `Unsupported`, which would be remembered: KWin may just be busy or starting.
+        None => Err(InputError::service(
+            "KWin",
+            "it does not tell its version, and only 6.6 and later type any character",
+        )),
+    }
+}
+
 impl Typist {
     pub fn new(options: TextOptions) -> Self {
         Self {
@@ -91,11 +117,7 @@ impl Typist {
                 Err(error) => {
                     let reason = error.to_string();
                     log::debug!("cannot type with {method:?}: {reason}");
-                    // Whether US keys work depends on the text and the layout of the moment, and a
-                    // person can change their mind about the portal.
-                    if !matches!(method, TextMethod::UsKeys | TextMethod::Portal) {
-                        self.missing.insert(method, reason.clone());
-                    }
+                    self.remember(method, &error);
                     tried.push(reason);
                 }
             }
@@ -109,6 +131,56 @@ impl Typist {
         Err(InputError::NoTextRoute { tried })
     }
 
+    /// Notes that the session does not have a method, so that it is not tried for every text.
+    fn remember(&mut self, method: TextMethod, error: &InputError) {
+        // Whether US keys and the portal work depends on the text and the layout of the moment too.
+        // Other errors may pass, such as a compositor that is just starting.
+        if matches!(error, InputError::Unsupported(_))
+            && !matches!(method, TextMethod::UsKeys | TextMethod::Portal)
+        {
+            self.missing.insert(method, error.to_string());
+        }
+    }
+
+    /// Fails unless the text can be typed with the keys of a US layout and that one is active.
+    fn check_us(&self, text: &str) -> Result<()> {
+        if let Some(character) = text.chars().find(|c| us::us_key(*c).is_none()) {
+            return Err(InputError::unsupported(
+                format!("typing {character:?} with US keys"),
+                "it is not on a US keyboard",
+            ));
+        }
+        if self.options.assume_us_layout {
+            return Ok(());
+        }
+        let found = match us::active_layout(&self.session) {
+            Some(layout) if layout == "us" => return Ok(()),
+            Some(layout) => format!("the active layout is {layout}"),
+            None => "the desktop does not tell the active layout".into(),
+        };
+        Err(InputError::unsupported("typing with US keys", found))
+    }
+
+    /// Fails if the desktop behind the portal would drop a character of the text.
+    fn check_portal(&self, text: &str) -> Result<()> {
+        let any = if self.session.is_kde() {
+            check_kwin(us::kwin_version())
+        } else {
+            Err(InputError::unsupported(
+                "typing any character through the RemoteDesktop portal",
+                "only KDE Plasma 6.6 or later does it",
+            ))
+        };
+        any.or_else(|error| {
+            self.check_us(text).map_err(|us| {
+                InputError::unsupported(
+                    "typing this text through the portal",
+                    format!("{error}; {us}"),
+                )
+            })
+        })
+    }
+
     /// Makes sure that a method can type this text, before anything is typed.
     fn prepare(&mut self, method: TextMethod, text: &str) -> Result<()> {
         match method {
@@ -116,7 +188,11 @@ impl Typist {
                 if !matches!(&self.wayland, Some((open, _)) if *open == method) {
                     let typist = match method {
                         TextMethod::VirtualKeyboard => WaylandTypist::virtual_keyboard()?,
-                        _ => WaylandTypist::kwin_fake_input()?,
+                        _ => {
+                            let typist = WaylandTypist::kwin_fake_input()?;
+                            check_kwin(us::kwin_version())?;
+                            typist
+                        }
                     };
                     self.wayland = Some((method, typist));
                 }
@@ -126,29 +202,9 @@ impl Typist {
                     self.x11 = Some(X11Typist::open()?);
                 }
             }
-            TextMethod::UsKeys => {
-                if let Some(character) = text.chars().find(|c| us::us_key(*c).is_none()) {
-                    return Err(InputError::unsupported(
-                        format!("typing {character:?} with US keys"),
-                        "it is not on a US keyboard",
-                    ));
-                }
-                if !self.options.assume_us_layout {
-                    match us::active_layout(&self.session) {
-                        Some(layout) if layout == "us" => {}
-                        layout => {
-                            return Err(InputError::unsupported(
-                                "typing with US keys",
-                                match layout {
-                                    Some(layout) => format!("the active layout is {layout}"),
-                                    None => "the desktop does not tell the active layout".into(),
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
+            TextMethod::UsKeys => self.check_us(text)?,
             TextMethod::Portal => {
+                self.check_portal(text)?;
                 if self.portal.is_none() {
                     self.portal = Some(Portal::open(self.options.portal_token_file.clone())?);
                 }
@@ -184,7 +240,9 @@ impl Typist {
             TextMethod::Auto => Ok(()),
         };
         if result.is_err() {
-            // The connection may be broken; the next text opens a new one.
+            // The connection may be broken; the next text opens a new one, maybe to a compositor
+            // that was updated.
+            self.missing.clear();
             self.wayland = None;
             self.x11 = None;
             self.portal = None;
@@ -320,6 +378,55 @@ mod tests {
         );
         let x11 = session(&[("DISPLAY", ":0")]);
         assert_eq!(candidates(&x11, &options)[0], TextMethod::X11);
+    }
+
+    #[test]
+    fn only_what_the_session_lacks_is_remembered() {
+        let mut typist = Typist::new(TextOptions::default());
+        let method = TextMethod::KwinFakeInput;
+        typist.remember(method, &InputError::service("the compositor", "refused"));
+        let error = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        typist.remember(method, &InputError::os("connecting", error));
+        assert!(typist.missing.is_empty(), "{:?}", typist.missing);
+        let lacking = InputError::unsupported("the protocol", "it is not there");
+        typist.remember(TextMethod::UsKeys, &lacking);
+        typist.remember(TextMethod::Portal, &lacking);
+        assert!(typist.missing.is_empty(), "{:?}", typist.missing);
+        typist.remember(method, &lacking);
+        assert!(typist.missing.contains_key(&method));
+        // Something broke, so the compositor may be another one next time.
+        typist.options.method = TextMethod::UsKeys;
+        typist.options.assume_us_layout = true;
+        let failed = typist.type_text("a", &mut |_, _| {
+            Err(InputError::service("the test", "asked to fail"))
+        });
+        assert!(failed.is_err());
+        assert!(typist.missing.is_empty());
+    }
+
+    #[test]
+    fn desktops_that_drop_characters_are_refused() {
+        assert!(check_kwin(Some((6, 6))).is_ok());
+        assert!(check_kwin(Some((7, 0))).is_ok());
+        for version in [(6, 5), (5, 27)] {
+            let error = check_kwin(Some(version)).unwrap_err();
+            assert!(matches!(error, InputError::Unsupported(_)), "{error}");
+        }
+        // It may answer next time, so this must not be remembered.
+        let error = check_kwin(None).unwrap_err();
+        assert!(matches!(error, InputError::Service { .. }), "{error}");
+        // GNOME gets the text only if it is ASCII on a US layout.
+        let mut typist = Typist::new(TextOptions {
+            assume_us_layout: true,
+            ..TextOptions::default()
+        });
+        typist.session = session(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_CURRENT_DESKTOP", "GNOME"),
+        ]);
+        assert!(typist.check_portal("Hello!").is_ok());
+        let error = typist.check_portal("Привет").unwrap_err();
+        assert!(matches!(error, InputError::Unsupported(_)), "{error}");
     }
 
     #[test]

@@ -97,11 +97,43 @@ pub(super) fn active_layout(session: &Session) -> Option<String> {
     }
 }
 
+/// The major and minor version of the KWin that runs, if it tells.
+pub(super) fn kwin_version() -> Option<(u32, u32)> {
+    let read = || -> zbus::Result<String> {
+        session_bus()?
+            .call_method(
+                Some("org.kde.KWin"),
+                "/KWin",
+                Some("org.kde.KWin"),
+                "supportInformation",
+                &(),
+            )?
+            .body()
+            .deserialize()
+    };
+    read()
+        .inspect_err(|error| log::debug!("KWin does not tell its version: {error}"))
+        .ok()
+        .and_then(|text| parse_kwin_version(&text))
+}
+
+fn parse_kwin_version(support_information: &str) -> Option<(u32, u32)> {
+    let version = support_information
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("KWin version:"))?;
+    let mut parts = version.trim().split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn session_bus() -> zbus::Result<zbus::blocking::Connection> {
+    zbus::blocking::connection::Builder::session()?
+        .method_timeout(Duration::from_secs(1))
+        .build()
+}
+
 /// KWin has the list only when more than one layout is set up; the call fails otherwise.
 fn kde_layout() -> zbus::Result<String> {
-    let connection = zbus::blocking::connection::Builder::session()?
-        .method_timeout(Duration::from_secs(1))
-        .build()?;
+    let connection = session_bus()?;
     let call = |method: &str| {
         connection.call_method(
             Some("org.kde.keyboard"),
@@ -198,6 +230,16 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(last, Some((Key::ShiftLeft, false)));
+    }
+
+    #[test]
+    fn kwin_versions_are_read() {
+        let text = "KWin Support Information:\n\nVersion\n=======\nKWin version: 6.8.4\n\
+                    Qt Version: 6.12.1\n";
+        assert_eq!(parse_kwin_version(text), Some((6, 8)));
+        assert_eq!(parse_kwin_version("KWin version: 6.10.80"), Some((6, 10)));
+        assert_eq!(parse_kwin_version("Qt Version: 6.12.1"), None);
+        assert_eq!(parse_kwin_version("KWin version: git"), None);
     }
 
     #[test]
