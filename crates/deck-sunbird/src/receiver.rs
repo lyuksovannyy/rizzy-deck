@@ -25,14 +25,14 @@ use crate::{
     endpoint::Endpoint,
     events::{self, DiscordSource, Event},
     protocol::{
-        self, Call, ClientMessage, Decoder, MAGIC, Media, Participant, ProtocolError,
+        self, Call, ClientMessage, Decoder, MAGIC, Media, Participant, ProtocolError, RefuseReason,
         ServerMessage, Snapshot, StreamKey, TapStatus, VERSIONS, parse_source_id,
     },
     ring::{Format, Item, RingReader},
     sys::{DoorbellWaiter, Handles, Received, Stream, Waker},
 };
 
-/// The plugin answers within this time, unless another app is connected to it.
+/// The plugin answers within this time.
 const HANDSHAKE: Duration = Duration::from_secs(3);
 /// How often dropped channels are noticed.
 const TICK: Duration = Duration::from_secs(1);
@@ -66,7 +66,8 @@ impl ReceiverConfig {
 /// How the connection to the plugin is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// Nobody answers. Trying again until somebody does.
+    /// Nobody answers, or another app is connected to the plugin. Trying again until that
+    /// changes.
     Searching {
         /// Why the last attempt failed.
         reason: String,
@@ -323,8 +324,10 @@ enum SessionError {
     Io(#[from] io::Error),
     #[error("the plugin sent something wrong: {0}")]
     Protocol(#[from] ProtocolError),
-    #[error("the plugin does not answer; another app may be connected to it")]
+    #[error("the plugin does not answer")]
     Silent,
+    #[error("{0}")]
+    Busy(String),
     #[error("{0}")]
     Refused(String),
     #[error("the plugin hung up")]
@@ -413,7 +416,12 @@ impl Shared {
 
     /// One connection, until it ends or the receiver stops.
     fn session(&self) -> Result<(), SessionError> {
-        let mut stream = Stream::connect(&self.config.endpoint).map_err(SessionError::Connect)?;
+        let mut stream = Stream::connect(&self.config.endpoint).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => {
+                SessionError::Busy("too many apps are waiting for the plugin".into())
+            }
+            _ => SessionError::Connect(e),
+        })?;
         let hello = ClientMessage::Hello {
             magic: MAGIC.into(),
             versions: VERSIONS,
@@ -439,8 +447,13 @@ impl Shared {
                     self.set_status(Status::Connected { plugin, pid });
                     break doorbell;
                 }
-                Some(ServerMessage::Refuse { message, .. }) => {
-                    return Err(SessionError::Refused(message));
+                Some(ServerMessage::Refuse {
+                    message, reason, ..
+                }) => {
+                    return Err(match reason {
+                        RefuseReason::Busy => SessionError::Busy(message),
+                        _ => SessionError::Refused(message),
+                    });
                 }
                 Some(_) => continue,
                 None => {}

@@ -43,8 +43,13 @@ pub enum Event {
         /// Whether they are deafened now.
         deafened: bool,
     },
-    /// Somebody began or stopped speaking. Worked out from the sound, so only for those whose
-    /// voice Discord receives.
+    /// Somebody began or stopped speaking.
+    ///
+    /// Worked out from the sound Discord receives, whether or not anybody opened it here and
+    /// whether or not the plugin passes voices on. There are limits: it needs a plugin that can
+    /// read Discord's media, see [`TapStatus`]. The user's own speaking comes from recording the
+    /// microphone next to Discord, so it is missing if "Your microphone" is turned off in the
+    /// plugin's settings or the microphone cannot be recorded.
     Speaking {
         /// Who.
         user_id: String,
@@ -90,9 +95,13 @@ pub struct DiscordSource {
     pub user_id: String,
     /// What it is.
     pub kind: SourceType,
-    /// Whether Discord receives it right now, so that media can flow.
+    /// Whether anything of it can be received right now: its sound, its pictures or both.
     pub live: bool,
-    /// Why it is not live, for the user; or empty.
+    /// Whether [`Receiver::open_audio`](crate::Receiver::open_audio) has something to give now.
+    pub audio_live: bool,
+    /// Whether [`Receiver::open_video`](crate::Receiver::open_video) has something to give now.
+    pub video_live: bool,
+    /// Why it is not live, or why only one half of it is, for the user; or empty.
     pub note: String,
 }
 
@@ -126,6 +135,8 @@ impl DiscordSource {
             user_id: source.user_id.clone(),
             kind: source.kind,
             live: source.live,
+            audio_live: source.audio_live,
+            video_live: source.video_live,
             note: source.note.clone(),
         })
     }
@@ -254,6 +265,8 @@ mod tests {
             kind: SourceType::Voice,
             user_id: id.into(),
             live: true,
+            audio_live: true,
+            video_live: false,
             note: String::new(),
         }
     }
@@ -308,6 +321,13 @@ mod tests {
                 Event::ParticipantJoined(bob.clone()),
             ]
         );
+        // Only the picture of a source goes missing.
+        let mut third = second.clone();
+        third.sources[0].video_live = true;
+        assert!(matches!(
+            &diff(&second, &third)[..],
+            [Event::SourceChanged(source)] if source.video_live
+        ));
         let events = diff(&second, &none);
         assert_eq!(events.last(), Some(&Event::CallEnded(first.call.unwrap())));
         assert!(events.contains(&Event::StreamStopped { user_id: user_id() }));

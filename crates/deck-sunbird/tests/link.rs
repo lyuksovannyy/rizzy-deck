@@ -70,6 +70,8 @@ fn call() -> Snapshot {
         kind,
         user_id: user.into(),
         live: true,
+        audio_live: kind.has_audio(),
+        video_live: kind.has_video(),
         note: String::new(),
     };
     Snapshot {
@@ -350,6 +352,48 @@ fn only_one_plugin_serves_an_address() {
     drop(app);
 }
 
+#[test]
+fn a_second_app_is_told_and_takes_over_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = endpoint(&dir);
+    let discord = server(&endpoint);
+    discord.set_state(call());
+    let first = receiver(&endpoint);
+    until("the first app", || first.call().is_some());
+    let second = Receiver::start(ReceiverConfig {
+        endpoint: endpoint.clone(),
+        client: "second".into(),
+        retry: Duration::from_millis(1),
+    })
+    .unwrap();
+    let events = second.events();
+    let busy = |s: &Status| matches!(s, Status::Searching { reason } if reason.contains("another app is connected to the plugin: test"));
+    until("the answer", || busy(&second.status()));
+    // It keeps trying, which never fills any queue and does not disturb the first one.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        assert!(discord.is_connected());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(first.call().is_some());
+    assert!(
+        !events
+            .drain()
+            .any(|e| matches!(e, Event::Status(Status::Incompatible { .. })))
+    );
+    let start = Instant::now();
+    drop(receiver(&endpoint));
+    assert!(start.elapsed() < SOON / 2, "a refused app stops at once");
+
+    first.shutdown();
+    until("the second app", || second.call().is_some());
+    assert_eq!(discord.status().client.as_deref(), Some("second"));
+    // The plugin goes away while somebody is connected.
+    let start = Instant::now();
+    drop(discord);
+    assert!(start.elapsed() < SOON / 2);
+}
+
 /// Strangers on the plugin's socket, by hand.
 #[cfg(unix)]
 mod by_hand {
@@ -360,7 +404,7 @@ mod by_hand {
     };
 
     use deck_sunbird::protocol::{
-        self, ClientMessage, Decoder, HandleRef, MAGIC, ServerMessage, VersionRange,
+        self, ClientMessage, Decoder, HandleRef, MAGIC, RefuseReason, ServerMessage, VersionRange,
     };
 
     use super::*;
@@ -444,6 +488,7 @@ mod by_hand {
         let refusal = ServerMessage::Refuse {
             message: "update the app".into(),
             versions: VersionRange { min: 5, max: 6 },
+            reason: RefuseReason::Version,
         };
         stream
             .write_all(&protocol::encode(&refusal).unwrap())

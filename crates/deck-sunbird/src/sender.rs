@@ -1,8 +1,10 @@
 //! The plugin's side of the link: a server for one app at a time.
 //!
-//! A thread waits for the app and does all the talking. While nobody is connected it sleeps in
-//! the system and [`Server::publish`] is one atomic load. No function here waits for the app:
-//! state and events are handed to the thread, media goes into shared memory or is dropped.
+//! A thread waits for apps, and one more talks to the app that is connected. While nobody is
+//! connected there is only the first, it sleeps in the system, and [`Server::publish`] is one
+//! atomic load. Whoever connects while an app is there is told so at once. No function here waits
+//! for the app: state and events are handed to its thread, media goes into shared memory or is
+//! dropped.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -19,8 +21,8 @@ use crate::{
     clock,
     endpoint::Endpoint,
     protocol::{
-        self, ClientMessage, Decoder, MAGIC, Media, ProtocolError, RingLayout, ServerMessage,
-        Snapshot, StreamKey, VERSIONS,
+        self, ClientMessage, Decoder, MAGIC, Media, ProtocolError, RefuseReason, RingLayout,
+        ServerMessage, Snapshot, StreamKey, VERSIONS,
     },
     ring::{Format, Push, RingError, RingWriter},
     sys::{Doorbell, Handles, Listener, Received, SendHandle, SharedMemory, Stream, Waker},
@@ -100,7 +102,16 @@ struct Inner {
     last_ring: u32,
     doorbell: Option<Arc<Doorbell>>,
     complained: bool,
+    /// Logged already.
+    last_refusal: Option<String>,
     status: LinkStatus,
+}
+
+/// A connected app.
+struct Session {
+    stream: Stream,
+    decoder: Decoder,
+    handles: Handles,
 }
 
 struct Shared {
@@ -108,11 +119,14 @@ struct Shared {
     inner: Mutex<Inner>,
     connected: AtomicBool,
     stop: AtomicBool,
+    /// Wakes the thread that talks to the app.
     waker: Waker,
+    /// Wakes the thread that waits for apps.
+    door: Waker,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
-/// Offers sources to the app. Dropping it disconnects and stops the thread.
+/// Offers sources to the app. Dropping it disconnects and stops the threads.
 pub struct Server {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -141,6 +155,7 @@ impl Server {
             connected: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             waker: Waker::new()?,
+            door: Waker::new()?,
             on_change: Box::new(on_change),
         });
         let thread = std::thread::Builder::new()
@@ -271,6 +286,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.waker.wake();
+        self.shared.door.wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -371,54 +387,78 @@ impl Shared {
         (self.on_change)();
     }
 
+    /// Lets apps in. The threads that talk to them end before this returns.
     fn run(&self) {
-        while !self.stopping() {
-            let listener = match Listener::bind(&self.config.endpoint) {
-                Ok(listener) => listener,
-                Err(e) => {
-                    let address = self.config.endpoint.address().display();
-                    self.set_error(Some(match e.kind() {
-                        io::ErrorKind::AddrInUse => {
-                            format!("another Discord already listens on {address}")
-                        }
-                        _ => format!("cannot listen on {address}: {e}"),
-                    }));
-                    self.waker.wait(Some(RETRY));
-                    continue;
-                }
-            };
-            self.set_error(None);
+        std::thread::scope(|scope| {
             while !self.stopping() {
-                match listener.accept(&self.waker, None) {
-                    Ok(Some(stream)) => {
-                        let result = self.serve(stream);
-                        let was_connected = self.connected.swap(false, Ordering::AcqRel);
-                        self.lock().disconnect();
-                        if was_connected {
-                            log::info!("rizzy-deck disconnected");
-                            (self.on_change)();
-                        }
-                        if let Err(e) = result {
-                            log::warn!("connection ended: {e}");
-                        }
-                    }
-                    Ok(None) => {}
+                let listener = match Listener::bind(&self.config.endpoint) {
+                    Ok(listener) => listener,
                     Err(e) => {
-                        self.set_error(Some(format!("cannot accept connections: {e}")));
-                        self.waker.wait(Some(RETRY));
-                        break;
+                        let address = self.config.endpoint.address().display();
+                        self.set_error(Some(match e.kind() {
+                            io::ErrorKind::AddrInUse => {
+                                format!("another Discord already listens on {address}")
+                            }
+                            _ => format!("cannot listen on {address}: {e}"),
+                        }));
+                        self.door.wait(Some(RETRY));
+                        continue;
+                    }
+                };
+                self.set_error(None);
+                while !self.stopping() {
+                    match listener.accept(&self.door, None) {
+                        Ok(Some(stream)) => match self.admit(stream) {
+                            Ok(Some(session)) => {
+                                let spawned = std::thread::Builder::new()
+                                    .name("rizzy-deck-app".into())
+                                    .spawn_scoped(scope, move || self.serve(session));
+                                if let Err(e) = spawned {
+                                    log::warn!("cannot start a thread for rizzy-deck: {e}");
+                                    self.disconnect();
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(LinkError::Refused(message)) => self.log_refusal(message),
+                            // Somebody who left again, which happens.
+                            Err(e) => log::debug!("connection ended early: {e}"),
+                        },
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.set_error(Some(format!("cannot accept connections: {e}")));
+                            self.door.wait(Some(RETRY));
+                            break;
+                        }
                     }
                 }
             }
+        });
+    }
+
+    /// An app that is refused comes again and again.
+    fn log_refusal(&self, message: String) {
+        let mut inner = self.lock();
+        if inner.last_refusal.as_ref() != Some(&message) {
+            log::warn!("connection turned down: {message}");
+            inner.last_refusal = Some(message);
         }
     }
 
-    fn serve(&self, mut stream: Stream) -> Result<(), LinkError> {
+    /// Talks to somebody new until it is clear who that is. `None` if they left again or there is
+    /// an app already.
+    fn admit(&self, mut stream: Stream) -> Result<Option<Session>, LinkError> {
         let mut decoder = Decoder::default();
         let mut handles = Handles::new();
         let Some((version, client)) = self.greet(&mut stream, &mut decoder, &mut handles)? else {
-            return Ok(());
+            return Ok(None);
         };
+        if self.connected.load(Ordering::Acquire) {
+            let other = self.lock().status.client.clone().unwrap_or_default();
+            let message = format!("another app is connected to the plugin: {other}");
+            log::debug!("{client} was turned down, {message}");
+            self.refuse(&mut stream, message, RefuseReason::Busy)?;
+            return Ok(None);
+        }
         let doorbell = Arc::new(Doorbell::new()?);
         let (name, handle) = doorbell.handle();
         let welcome = protocol::encode(&ServerMessage::Welcome {
@@ -429,43 +469,74 @@ impl Shared {
         })?;
         stream.send(&welcome, &handle.into_iter().collect::<Vec<_>>())?;
         log::info!("{client} connected");
-        {
-            let mut inner = self.lock();
-            inner.status.client = Some(client);
-            inner.doorbell = Some(doorbell);
-            inner.snapshot_changed = true;
-            let at_ns = clock::now_ns();
-            inner.speaking_news = inner
-                .speaking
-                .iter()
-                .map(|user_id| ServerMessage::Speaking {
-                    user_id: user_id.clone(),
-                    speaking: true,
-                    at_ns,
-                })
-                .collect();
-            self.connected.store(true, Ordering::Release);
-        }
+        let mut inner = self.lock();
+        inner.status.client = Some(client);
+        inner.last_refusal = None;
+        inner.doorbell = Some(doorbell);
+        inner.snapshot_changed = true;
+        let at_ns = clock::now_ns();
+        inner.speaking_news = inner
+            .speaking
+            .iter()
+            .map(|user_id| ServerMessage::Speaking {
+                user_id: user_id.clone(),
+                speaking: true,
+                at_ns,
+            })
+            .collect();
+        self.connected.store(true, Ordering::Release);
+        Ok(Some(Session {
+            stream,
+            decoder,
+            handles,
+        }))
+    }
+
+    /// The thread of the connected app.
+    fn serve(&self, session: Session) {
         (self.on_change)();
+        let result = self.talk(session);
+        self.disconnect();
+        if let Err(e) = result {
+            log::warn!("connection ended: {e}");
+        }
+    }
+
+    fn disconnect(&self) {
+        let mut inner = self.lock();
+        inner.disconnect();
+        // Under the lock: the next app may be let in as soon as this is known.
+        self.connected.store(false, Ordering::Release);
+        drop(inner);
+        log::info!("rizzy-deck disconnected");
+        (self.on_change)();
+    }
+
+    fn talk(&self, session: Session) -> Result<(), LinkError> {
+        let Session {
+            mut stream,
+            mut decoder,
+            mut handles,
+        } = session;
         while !self.stopping() {
             self.send_news(&mut stream)?;
-            let got = stream.receive(decoder.buffer(), &mut handles, &self.waker, None)?;
             // The app has no reason to send any.
             handles.clear();
-            if got == Received::Closed {
-                return Ok(());
-            }
             while let Some(message) = decoder.message::<ClientMessage>()? {
                 if let ClientMessage::Want { streams } = message {
                     self.lock().want(streams);
                     (self.on_change)();
                 }
             }
+            let got = stream.receive(decoder.buffer(), &mut handles, &self.waker, None)?;
+            if got == Received::Closed {
+                return Ok(());
+            }
         }
         Ok(())
     }
 
-    /// Waits for the introduction. `None` if the app left again or is refused.
+    /// Waits for the introduction. `None` if the app left again.
     fn greet(
         &self,
         stream: &mut Stream,
@@ -481,7 +552,7 @@ impl Shared {
             if self.stopping() || left.is_zero() {
                 return Ok(None);
             }
-            let got = stream.receive(decoder.buffer(), handles, &self.waker, Some(left))?;
+            let got = stream.receive(decoder.buffer(), handles, &self.door, Some(left))?;
             if got == Received::Closed {
                 return Ok(None);
             }
@@ -505,9 +576,20 @@ impl Shared {
              older one",
             versions.min, versions.max, VERSIONS.min, VERSIONS.max
         );
+        self.refuse(stream, message.clone(), RefuseReason::Version)?;
+        Err(LinkError::Refused(message))
+    }
+
+    fn refuse(
+        &self,
+        stream: &mut Stream,
+        message: String,
+        reason: RefuseReason,
+    ) -> Result<(), LinkError> {
         let refusal = protocol::encode(&ServerMessage::Refuse {
-            message: message.clone(),
+            message,
             versions: VERSIONS,
+            reason,
         })?;
         stream.send(&refusal, &[])?;
         // Hanging up first would throw the message away on Windows.
@@ -516,13 +598,13 @@ impl Shared {
             let left = until.saturating_duration_since(Instant::now());
             let mut ignored = Vec::new();
             if left.is_zero()
-                || stream.receive(&mut ignored, handles, &self.waker, Some(left))?
+                || stream.receive(&mut ignored, &mut Handles::new(), &self.door, Some(left))?
                     == Received::Closed
             {
                 break;
             }
         }
-        Err(LinkError::Refused(message))
+        Ok(())
     }
 
     fn send_news(&self, stream: &mut Stream) -> Result<(), LinkError> {

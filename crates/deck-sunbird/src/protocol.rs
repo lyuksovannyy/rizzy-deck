@@ -89,6 +89,9 @@ pub enum ServerMessage {
         message: String,
         /// What the plugin understands.
         versions: VersionRange,
+        /// Whether trying again soon makes sense.
+        #[serde(default)]
+        reason: RefuseReason,
     },
     /// The whole state, sent after `Welcome` and after every change.
     State(Snapshot),
@@ -118,6 +121,20 @@ pub enum ServerMessage {
         ring: u32,
     },
     /// From a newer plugin; to be ignored.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why the plugin turns a connection down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefuseReason {
+    /// There is no common version of the protocol.
+    #[default]
+    Version,
+    /// Another app is connected. Nothing is wrong with this one.
+    Busy,
+    /// From a newer plugin.
     #[serde(other)]
     Unknown,
 }
@@ -291,10 +308,17 @@ pub struct Source {
     pub kind: SourceType,
     /// Whose it is.
     pub user_id: String,
-    /// Whether Discord currently receives it. A stream nobody opened in Discord is not.
+    /// Whether anything of it can be received right now: its sound, its pictures or both. A
+    /// stream nobody opened in Discord is not live.
     #[serde(default)]
     pub live: bool,
-    /// Why it is not live, for the user; or empty.
+    /// Whether its sound can be received.
+    #[serde(default)]
+    pub audio_live: bool,
+    /// Whether its pictures can be received.
+    #[serde(default)]
+    pub video_live: bool,
+    /// Why it is not live, or why only one half of it is, for the user; or empty.
     #[serde(default)]
     pub note: String,
 }
@@ -440,7 +464,9 @@ mod tests {
                 kind: SourceType::Stream,
                 user_id: "3".into(),
                 live: true,
-                note: String::new(),
+                audio_live: true,
+                video_live: false,
+                note: "no pictures".into(),
             }],
             tap: TapStatus {
                 state: TapState::Ready,
@@ -521,6 +547,18 @@ mod tests {
         assert_eq!(state.sources[0].kind, SourceType::Unknown);
         assert_eq!(state.tap.state, TapState::Unknown);
         assert!(state.call.is_none());
+        // Before there were reasons, a refusal was about versions.
+        for (reason, expected) in [
+            ("", RefuseReason::Version),
+            (r#","reason":"busy""#, RefuseReason::Busy),
+            (r#","reason":"tired""#, RefuseReason::Unknown),
+        ] {
+            let json = format!(
+                r#"{{"type":"refuse","message":"no","versions":{{"min":1,"max":1}}{reason}}}"#
+            );
+            let message: ServerMessage = serde_json::from_str(&json).unwrap();
+            assert!(matches!(message, ServerMessage::Refuse { reason, .. } if reason == expected));
+        }
     }
 
     #[test]

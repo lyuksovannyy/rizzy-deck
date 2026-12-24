@@ -25,7 +25,7 @@
 //!   the system's monotonic clock ([`clock`]).
 //! - **Backpressure is dropping.** A full ring makes the plugin drop the new item and count it.
 //!   Nothing the app does or fails to do makes Discord wait.
-//! - One app at a time. Another one that connects is told that the plugin does not answer.
+//! - One app at a time. Another one that connects is told so at once and keeps trying.
 //!
 //! The plugin's library is built without the default feature `receiver`, which keeps
 //! `deck-core` out of Discord.

@@ -10,6 +10,7 @@ use std::{
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::{
+            ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
@@ -310,6 +311,50 @@ fn is_same_user(stream: &UnixStream) -> bool {
     result == 0 && peer == uid()
 }
 
+/// Like `UnixStream::connect`, which waits without end while the listener's queue is full.
+fn connect_now(path: &Path) -> io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: all zeros is a valid address.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // One byte is left for the zero at the end.
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        let why = format!("{} cannot be the path of a socket", path.display());
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in address.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = len as u8;
+    }
+    // SAFETY: the result of `socket` is checked before it is owned, and `address` is `len` bytes
+    // of a valid address.
+    unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let kind = libc::SOCK_STREAM;
+        let socket = OwnedFd::from_raw_fd(check(libc::socket(libc::AF_UNIX, kind, 0))?);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        check(libc::fcntl(
+            socket.as_raw_fd(),
+            libc::F_SETFD,
+            libc::FD_CLOEXEC,
+        ))?;
+        let stream = UnixStream::from(socket);
+        stream.set_nonblocking(true)?;
+        check(libc::connect(
+            stream.as_raw_fd(),
+            (&raw const address).cast(),
+            len as libc::socklen_t,
+        ))?;
+        Ok(stream)
+    }
+}
+
 /// A connected control channel.
 #[derive(Debug)]
 pub(crate) struct Stream(UnixStream);
@@ -320,8 +365,9 @@ impl Stream {
         Ok(Self(stream))
     }
 
+    /// Never waits: `WouldBlock` if too many others are waiting to be let in.
     pub fn connect(endpoint: &Endpoint) -> io::Result<Self> {
-        let stream = UnixStream::connect(endpoint.address())?;
+        let stream = connect_now(endpoint.address())?;
         if !is_same_user(&stream) {
             let why = "the socket belongs to another user";
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
@@ -696,5 +742,35 @@ impl DoorbellWaiter {
             }
             true
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connecting_never_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::new(dir.path().join("sock"));
+        let listener = Listener::bind(&endpoint).unwrap();
+        // SAFETY: an open socket; makes the queue as short as it can be.
+        check(unsafe { libc::listen(listener.socket.as_raw_fd(), 0) }).unwrap();
+        let start = Instant::now();
+        let mut waiting = Vec::new();
+        let error = loop {
+            match Stream::connect(&endpoint) {
+                Ok(stream) => waiting.push(stream),
+                Err(e) => break e,
+            }
+            assert!(waiting.len() < 100, "the queue never fills");
+        };
+        assert!(start.elapsed() < Duration::from_secs(2));
+        if cfg!(target_os = "linux") {
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+        let long = Endpoint::new(dir.path().join("x".repeat(200)));
+        let error = Stream::connect(&long).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }
