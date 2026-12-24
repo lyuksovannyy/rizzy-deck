@@ -1,0 +1,29 @@
+[package]
+name = "deck-recorder"
+description = "Scenes, compositor, encoders, per-source recording and instant replay of rizzy-deck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = "1.12"
+# System fonts, shaping and fallback for text sources; the UI already links the same version.
+cosmic-text = "0.19"
+deck-core = { path = "../deck-core" }
+dirs = "6.0"
+flume = "0.12"
+fs4 = "1.1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+jiff = "1.1"
+log = "0.4"
+parking_lot = "0.12"
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["pipe"] }
+
+[dev-dependencies]
+tempfile = "3.27"

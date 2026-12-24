@@ -1,0 +1,131 @@
+//! Errors.
+
+use deck_core::fs::FsError;
+use deck_core::media::MediaError;
+use deck_core::platform::Platform;
+use std::io;
+use std::path::PathBuf;
+
+/// Anything that can go wrong while recording.
+#[derive(Debug, thiserror::Error)]
+pub enum RecorderError {
+    /// There is no ffmpeg on this computer, or not where the settings say.
+    #[error("ffmpeg was not found. {hint}")]
+    FfmpegMissing {
+        /// How to install it on this operating system.
+        hint: String,
+    },
+    /// ffmpeg ran and failed.
+    #[error("{what} failed: {message}")]
+    Ffmpeg {
+        /// What it was doing.
+        what: String,
+        /// Its last words.
+        message: String,
+    },
+    /// No encoder of the wanted kind works here.
+    #[error("no working {codec} encoder: {reason}")]
+    NoEncoder {
+        /// The codec asked for.
+        codec: String,
+        /// What was tried.
+        reason: String,
+    },
+    /// A file or process operation failed.
+    #[error("{what}: {source}")]
+    Io {
+        /// What was attempted, including the path.
+        what: String,
+        /// The reason.
+        source: io::Error,
+    },
+    /// A JSON file could not be loaded or saved.
+    #[error(transparent)]
+    File(#[from] FsError),
+    /// A source sent impossible media.
+    #[error(transparent)]
+    Media(#[from] MediaError),
+    /// A source could not be opened.
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    /// Less space is left than the settings require.
+    #[error("only {} MB are free in {}, at least {} MB are needed", free >> 20, path.display(), needed >> 20)]
+    LowDiskSpace {
+        /// The output folder.
+        path: PathBuf,
+        /// Bytes available.
+        free: u64,
+        /// Bytes required.
+        needed: u64,
+    },
+    /// Neither the program nor any source is selected.
+    #[error("nothing is selected to be recorded")]
+    NothingToRecord,
+    /// A recording is running already.
+    #[error("a recording is already running")]
+    AlreadyRecording,
+    /// There is no recording to act on.
+    #[error("no recording is running")]
+    NotRecording,
+    /// Instant replay is off.
+    #[error("instant replay is off")]
+    ReplayOff,
+    /// The replay buffer holds nothing yet.
+    #[error("the replay buffer is still empty")]
+    ReplayEmpty,
+    /// No scene has this id or name.
+    #[error("there is no scene {0:?}")]
+    UnknownScene(String),
+    /// The scenes are not usable as they are.
+    #[error("invalid scene: {0}")]
+    InvalidScene(String),
+    /// The recorder has shut down.
+    #[error("the recorder is not running")]
+    Closed,
+}
+
+impl RecorderError {
+    pub(crate) fn io(what: impl Into<String>) -> impl FnOnce(io::Error) -> Self {
+        let what = what.into();
+        move |source| Self::Io { what, source }
+    }
+
+    /// The error for a missing ffmpeg, with what to do about it on this system.
+    pub fn ffmpeg_missing() -> Self {
+        Self::FfmpegMissing {
+            hint: ffmpeg_install_hint(Platform::current()).to_owned(),
+        }
+    }
+}
+
+/// How to get ffmpeg.
+pub const fn ffmpeg_install_hint(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Linux => {
+            "Install it with your package manager, for example `sudo pacman -S ffmpeg`, \
+             `sudo apt install ffmpeg` or `sudo dnf install ffmpeg`."
+        }
+        Platform::Windows => {
+            "Install it with `winget install Gyan.FFmpeg` and restart rizzy-deck, or choose \
+             ffmpeg.exe in the recorder settings."
+        }
+        Platform::MacOs => {
+            "Install it with `brew install ffmpeg`, or choose the ffmpeg program in the recorder \
+             settings."
+        }
+    }
+}
+
+/// Why a source could not be opened. Opening is tried again while the source is in use.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SourceError {
+    /// It does not exist now: an unplugged camera, a closed window, a user who left.
+    #[error("{0} is not available")]
+    NotFound(String),
+    /// Nothing here can open this kind of source.
+    #[error("{0} sources are not supported")]
+    Unsupported(String),
+    /// It exists and does not work.
+    #[error("{0}")]
+    Failed(String),
+}
