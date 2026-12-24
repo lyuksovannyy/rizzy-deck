@@ -1,0 +1,8 @@
+[package]
+name = "deck-math"
+description = "Calculator for the command palette: expressions, percentages, number bases, units, dates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
