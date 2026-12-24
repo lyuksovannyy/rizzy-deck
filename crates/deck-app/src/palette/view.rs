@@ -1,0 +1,849 @@
+//! The palette's user interface.
+
+use super::model::*;
+use super::{SharedModel, model};
+use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::{EmptyState, Keycaps, ListRow, SectionHeader, icon};
+use crate::{bridge, keys, mod_key};
+use deck_core::flume;
+use gpui_kit::base::{TestSupportExt as _, VirtualListScrollHandle, v_virtual_list};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+actions!(
+    palette,
+    [
+        /// Selects the row below.
+        SelectNext,
+        /// Selects the row above.
+        SelectPrevious,
+        /// Moves the selection a page down.
+        PageDown,
+        /// Moves the selection a page up.
+        PageUp,
+        /// Carries out the first action of the selected row, or the selected action.
+        Confirm,
+        /// Opens or closes the list of actions.
+        ToggleActions,
+        /// Closes the innermost thing that is open, in the end the palette.
+        Back,
+    ]
+);
+
+/// Around the search field and the results.
+const LIST_CONTEXT: &str = "PaletteList";
+/// Around the actions panel.
+const ACTIONS_CONTEXT: &str = "PaletteActions";
+/// Around everything, sub-views included.
+const CONTEXT: &str = "Palette";
+
+const SEARCH_HEIGHT: f32 = 56.0;
+const FOOTER_HEIGHT: f32 = 40.0;
+const CALCULATION_HEIGHT: f32 = 96.0;
+const ACTION_HEIGHT: f32 = 32.0;
+const ACTIONS_WIDTH: f32 = 320.0;
+/// The space around the list and between its sections.
+const LIST_PADDING: f32 = 8.0;
+const PAGE: usize = 8;
+
+/// Registers the palette's keys. After the Kit's, which they take precedence over in the search
+/// field.
+pub(super) fn bind_keys(cx: &mut App) {
+    let field = format!("{LIST_CONTEXT} > Input");
+    let mut bindings = Vec::new();
+    for context in [field.as_str(), LIST_CONTEXT, ACTIONS_CONTEXT] {
+        let context = Some(context);
+        bindings.extend([
+            KeyBinding::new("down", SelectNext, context),
+            KeyBinding::new("ctrl-n", SelectNext, context),
+            KeyBinding::new("tab", SelectNext, context),
+            KeyBinding::new("up", SelectPrevious, context),
+            KeyBinding::new("ctrl-p", SelectPrevious, context),
+            KeyBinding::new("shift-tab", SelectPrevious, context),
+            KeyBinding::new("pagedown", PageDown, context),
+            KeyBinding::new("pageup", PageUp, context),
+            KeyBinding::new("enter", Confirm, context),
+            KeyBinding::new(mod_key!("k"), ToggleActions, context),
+            KeyBinding::new("escape", Back, context),
+        ]);
+    }
+    bindings.push(KeyBinding::new("escape", Back, Some(CONTEXT)));
+    cx.bind_keys(bindings);
+}
+
+/// What the window around the palette needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteEvent {
+    /// The palette is done; close it.
+    Dismiss,
+}
+
+/// A line of the virtual list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Header(usize),
+    Row { section: usize, row: usize },
+}
+
+/// The search field, the results and everything that opens from them.
+///
+/// One is made each time the palette opens, so it always starts empty.
+pub struct PaletteView {
+    model: SharedModel,
+    input: Entity<InputState>,
+    /// The number of the search shown, so that late answers to an older one are dropped.
+    search: Arc<AtomicU64>,
+    updates: flume::Sender<(u64, Results)>,
+    results: Results,
+    lines: Vec<Line>,
+    /// Indices into `lines` of the rows.
+    rows: Vec<usize>,
+    /// The heights of the lines at the interface scale they were made for.
+    sizes: Rc<Vec<Size<Pixels>>>,
+    sized_for: Pixels,
+    /// Index into `rows`.
+    selected: usize,
+    /// Whether the user chose the row, so that it stays selected when results arrive.
+    chosen: bool,
+    scroll: VirtualListScrollHandle,
+    /// The selected action while the actions panel is open.
+    actions: Option<usize>,
+    actions_focus: FocusHandle,
+    actions_scroll: ScrollHandle,
+    pushed: Vec<SubView>,
+    notice: Option<Notice>,
+    _keystrokes: Subscription,
+}
+
+/// A line in the footer about the last action.
+enum Notice {
+    Done(SharedString),
+    Failed(SharedString),
+}
+
+impl EventEmitter<PaletteEvent> for PaletteView {}
+
+impl PaletteView {
+    /// A palette over the application's model, with the results for no query.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search for commands and settings\u{2026}")
+        });
+        cx.subscribe_in(&input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.chosen = false;
+                this.notice = None;
+                this.actions = None;
+                this.refresh(cx);
+            }
+        })
+        .detach();
+
+        let (updates, receiver) = flume::unbounded();
+        bridge::deliver(receiver, cx, |this: &mut Self, answers, cx| {
+            let current = this.search.load(Ordering::Relaxed);
+            // Each answer is complete, so only the newest matters.
+            if let Some((_, results)) = answers.into_iter().rev().find(|(id, _)| *id == current) {
+                this.show(results);
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let handle = window.window_handle();
+        let palette = cx.weak_entity();
+        let keystrokes = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == handle {
+                // Fails only while the palette is being closed.
+                let _ = palette.update(cx, |this, cx| {
+                    this.on_keystroke(&event.keystroke, window, cx);
+                });
+            }
+        });
+
+        let mut this = Self {
+            _keystrokes: keystrokes,
+            model: model(cx),
+            input,
+            search: Arc::default(),
+            updates,
+            results: Results::default(),
+            lines: Vec::new(),
+            rows: Vec::new(),
+            sizes: Rc::default(),
+            sized_for: px(0.0),
+            selected: 0,
+            chosen: false,
+            scroll: VirtualListScrollHandle::new(),
+            actions: None,
+            actions_focus: cx.focus_handle(),
+            actions_scroll: ScrollHandle::new(),
+            pushed: Vec::new(),
+            notice: None,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    /// Puts the cursor in the search field.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Types `query` into the search field.
+    pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_value(query.to_owned(), window, cx);
+        });
+        // The field reports only what the user types.
+        self.refresh(cx);
+    }
+
+    /// The selected row.
+    pub fn selected_row(&self) -> Option<&Row> {
+        match self.lines[*self.rows.get(self.selected)?] {
+            Line::Row { section, row } => Some(&self.results.sections[section].rows[row]),
+            Line::Header(_) => None,
+        }
+    }
+
+    /// Searches for what is in the field.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let search = self.search.fetch_add(1, Ordering::Relaxed) + 1;
+        let updates = Updates {
+            search,
+            current: self.search.clone(),
+            results: self.updates.clone(),
+        };
+        let query = self.input.read(cx).value();
+        let results = self.model.borrow_mut().search(&query, updates, cx);
+        self.show(results);
+        cx.notify();
+    }
+
+    fn show(&mut self, results: Results) {
+        let kept = self
+            .chosen
+            .then(|| self.selected_row().map(|row| row.id.clone()))
+            .flatten();
+        self.results = results;
+        self.lines.clear();
+        self.rows.clear();
+        self.sized_for = px(0.0);
+        for (section_ix, section) in self.results.sections.iter().enumerate() {
+            if section.rows.is_empty() {
+                continue;
+            }
+            if !section.title.is_empty() {
+                self.lines.push(Line::Header(section_ix));
+            }
+            for row in 0..section.rows.len() {
+                self.rows.push(self.lines.len());
+                self.lines.push(Line::Row {
+                    section: section_ix,
+                    row,
+                });
+            }
+        }
+        let place = kept.and_then(|id| {
+            self.rows.iter().position(|line| match self.lines[*line] {
+                Line::Row { section, row } => self.results.sections[section].rows[row].id == id,
+                Line::Header(_) => false,
+            })
+        });
+        self.select(place.unwrap_or(if self.chosen { self.selected } else { 0 }));
+    }
+
+    /// Selects a row, or the last one if there are fewer, and brings it into view.
+    fn select(&mut self, row: usize) {
+        self.selected = row.min(self.rows.len().saturating_sub(1));
+        if let Some(line) = self.rows.get(self.selected) {
+            // The header of the first row comes along.
+            let line = if self.selected == 0 { 0 } else { *line };
+            self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Moves the selection, of the actions if they are open. Single steps go around at the ends.
+    fn move_by(&mut self, by: isize, cx: &mut Context<Self>) {
+        let moved = |from: usize, count: usize| {
+            let to = from.saturating_add_signed(by);
+            match by {
+                _ if count == 0 => 0,
+                1 => (from + 1) % count,
+                -1 => (from + count - 1) % count,
+                _ => to.min(count - 1),
+            }
+        };
+        if let Some(action) = self.actions {
+            let count = self.selected_row().map_or(0, |row| row.actions.len());
+            let action = moved(action, count);
+            self.actions = Some(action);
+            self.actions_scroll.scroll_to_item(action);
+        } else {
+            self.chosen = true;
+            self.notice = None;
+            self.select(moved(self.selected, self.rows.len()));
+        }
+        cx.notify();
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.perform(self.actions.unwrap_or(0), window, cx);
+    }
+
+    /// Carries out an action of the selected row.
+    fn perform(&mut self, action: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let Some(action) = row.actions.get(action).cloned() else {
+            return;
+        };
+        let row = row.id.clone();
+        if self.actions.is_some() {
+            self.close_actions(window, cx);
+        }
+        self.chosen = true;
+        self.notice = None;
+        let outcome = self
+            .model
+            .borrow_mut()
+            .activate(&row, &action.id, window, cx);
+        match outcome {
+            Outcome::Hide => cx.emit(PaletteEvent::Dismiss),
+            Outcome::Stay => self.refresh(cx),
+            Outcome::Done(text) => self.notice = Some(Notice::Done(text)),
+            Outcome::Failed(text) => self.notice = Some(Notice::Failed(text)),
+            Outcome::Push(view) => {
+                match &view.focus {
+                    Some(focus) => focus.focus(window, cx),
+                    None => window.blur(cx),
+                }
+                self.pushed.push(view);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.actions.is_some() {
+            self.close_actions(window, cx);
+        } else if self.selected_row().is_some() {
+            self.actions = Some(0);
+            self.actions_scroll.scroll_to_item(0);
+            self.actions_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.actions = None;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the innermost thing: the actions, a sub-view, then the palette itself.
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.actions.is_some() {
+            self.close_actions(window, cx);
+        } else if self.pushed.pop().is_some() {
+            match self.pushed.last().and_then(|view| view.focus.clone()) {
+                Some(focus) => focus.focus(window, cx),
+                None => self.focus(window, cx),
+            }
+            cx.notify();
+        } else {
+            cx.emit(PaletteEvent::Dismiss);
+        }
+    }
+
+    /// Carries out the action whose shortcut was pressed. Comes before the key bindings, because the
+    /// search field has some of its own.
+    fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pushed.is_empty() {
+            return;
+        }
+        let Some(shortcut) = keys::shortcut_of(keystroke) else {
+            return;
+        };
+        let action = self.selected_row().and_then(|row| {
+            row.actions
+                .iter()
+                .position(|action| action.shortcut == Some(shortcut))
+        });
+        if let Some(action) = action {
+            cx.stop_propagation();
+            self.perform(action, window, cx);
+        }
+    }
+
+    fn line_height(&self, line: Line) -> f32 {
+        match line {
+            // Room between the sections; the first has the padding of the list.
+            Line::Header(0) => SectionHeader::HEIGHT,
+            Line::Header(_) => SectionHeader::HEIGHT + LIST_PADDING,
+            Line::Row { section, row } => match self.results.sections[section].rows[row].kind {
+                RowKind::Item => ListRow::HEIGHT,
+                RowKind::Calculation { .. } => CALCULATION_HEIGHT,
+            },
+        }
+    }
+
+    fn measure_lines(&mut self, window: &Window) {
+        let rem = window.rem_size();
+        if self.sized_for != rem {
+            self.sized_for = rem;
+            self.sizes = Rc::new(
+                self.lines
+                    .iter()
+                    .map(|line| size(px(0.0), u(self.line_height(*line)).to_pixels(rem)))
+                    .collect(),
+            );
+        }
+    }
+
+    fn render_line(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let line = self.lines[index];
+        let (section, row) = match line {
+            Line::Header(section) => {
+                let title = self.results.sections[section].title.clone();
+                return div()
+                    .h(u(self.line_height(line)))
+                    .w_full()
+                    .px(u(LIST_PADDING))
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .child(SectionHeader::new(title))
+                    .into_any_element();
+            }
+            Line::Row { section, row } => (section, row),
+        };
+        let row = &self.results.sections[section].rows[row];
+        // The rows are in order, so this is found quickly.
+        let place = self.rows.binary_search(&index).unwrap_or_default();
+        let selected = place == self.selected;
+        let on_click = cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.select(place);
+            this.perform(0, window, cx);
+        });
+        let element = match &row.kind {
+            RowKind::Item => {
+                let (name, color) = match &row.icon {
+                    RowIcon::Named(name) => (Some(name.clone()), None),
+                    RowIcon::Tinted(name, color) => (Some(name.clone()), Some(*color)),
+                    RowIcon::File(_) => (None, None),
+                };
+                let mut element = ListRow::new(("row", place), row.title.clone())
+                    .highlights(row.matches.clone())
+                    .subtitle(row.subtitle.clone())
+                    .selected(selected)
+                    .position(place, self.rows.len())
+                    .icon_color(color)
+                    .on_click(on_click);
+                if let Some(name) = name {
+                    element = element.icon(name);
+                }
+                if let RowIcon::File(path) = &row.icon {
+                    element = element.image(path.clone());
+                }
+                match &row.accessory {
+                    Accessory::None => element,
+                    Accessory::Text(text) => element.trailing(
+                        div()
+                            .flex_none()
+                            .max_w(relative(0.3))
+                            .truncate()
+                            .text_color(cx.tokens().text_tertiary)
+                            .child(text.clone()),
+                    ),
+                    Accessory::Shortcut(shortcut) => element.trailing(Keycaps::new(*shortcut)),
+                }
+                .into_any_element()
+            }
+            RowKind::Calculation {
+                input,
+                input_label,
+                output,
+                output_label,
+            } => {
+                let tokens = cx.tokens();
+                let (hovered, pressed) = (tokens.hovered, tokens.pressed);
+                let side = |value: &SharedString, label: &SharedString, color| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(u(6.0))
+                        .px(u(12.0))
+                        .child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .text_size(u(text::TITLE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color)
+                                .child(value.clone()),
+                        )
+                        .child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .text_size(u(text::SMALL))
+                                .text_color(tokens.text_tertiary)
+                                .child(label.clone()),
+                        )
+                };
+                div()
+                    .id(("row", place))
+                    .role(Role::ListBoxOption)
+                    .aria_label(format!("{input} = {output}"))
+                    .aria_selected(selected)
+                    .aria_position_in_set(place + 1)
+                    .aria_size_of_set(self.rows.len())
+                    .test_support()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .rounded(px(radius::CONTROL))
+                    .bg(if selected {
+                        tokens.selected
+                    } else {
+                        tokens.raised
+                    })
+                    .when(!selected, |this| this.hover(|style| style.bg(hovered)))
+                    .active(|style| style.bg(pressed))
+                    .child(side(input, input_label, tokens.text_secondary))
+                    .child(icon("arrow-right", 16.0, tokens.text_tertiary))
+                    .child(side(output, output_label, tokens.text))
+                    .on_click(on_click)
+                    .into_any_element()
+            }
+        };
+        div()
+            .h(u(self.line_height(line)))
+            .w_full()
+            .px(u(LIST_PADDING))
+            .child(element)
+            .into_any_element()
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = cx.tokens();
+        div()
+            .h(u(SEARCH_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(u(12.0))
+            .px(u(18.0))
+            .child(icon("search", 16.0, tokens.text_tertiary))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.input)
+                        .id("palette-search")
+                        .aria_label("Search")
+                        .appearance(false)
+                        .px_0()
+                        .text_size(u(text::TITLE)),
+                ),
+            )
+            .when(self.results.loading, |this| {
+                this.child(Spinner::new().small().color(tokens.text_tertiary))
+            })
+    }
+
+    fn render_results(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.rows.is_empty() {
+            let query = self.input.read(cx).value();
+            return if self.results.loading {
+                div().size_full().into_any_element()
+            } else if query.trim().is_empty() {
+                EmptyState::new(
+                    "search",
+                    "Nothing to show yet",
+                    "Type to search, or press Escape to close.",
+                )
+                .into_any_element()
+            } else {
+                EmptyState::new(
+                    "search-x",
+                    "No results",
+                    format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()),
+                )
+                .into_any_element()
+            };
+        }
+        self.measure_lines(window);
+        div()
+            .id("palette-results")
+            .role(Role::ListBox)
+            .aria_label("Results")
+            .size_full()
+            .child(
+                v_virtual_list(
+                    cx.entity(),
+                    "palette-list",
+                    self.sizes.clone(),
+                    |this, range, _, cx| {
+                        range
+                            .map(|index| this.render_line(index, cx))
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .py(u(LIST_PADDING))
+                .track_scroll(&self.scroll),
+            )
+            .vertical_scrollbar(self.scroll.base_handle())
+            .into_any_element()
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = cx.tokens();
+        let row = self.selected_row();
+        let pushed = !self.pushed.is_empty();
+        let message = match &self.notice {
+            Some(Notice::Failed(text)) => Some((text.clone(), tokens.danger)),
+            Some(Notice::Done(text)) => Some((text.clone(), tokens.text_secondary)),
+            None => None,
+        };
+        let key_button = |id: &'static str, label: SharedString, keycap: &str, color| {
+            let (hovered, pressed) = (tokens.hovered, tokens.pressed);
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .test_support()
+                .h(u(28.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .px(u(8.0))
+                .rounded(px(radius::CONTROL))
+                .hover(|style| style.bg(hovered))
+                .active(|style| style.bg(pressed))
+                .text_color(color)
+                .child(label)
+                .child(Keycaps::parse(keycap))
+        };
+
+        div()
+            .h(u(FOOTER_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(u(4.0))
+            .pl(u(18.0))
+            .pr(u(8.0))
+            .text_size(u(text::BODY))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(message, |this, (text, color)| {
+                        this.text_color(color).child(text)
+                    }),
+            )
+            .when(pushed, |this| {
+                this.child(
+                    key_button("palette-back", "Back".into(), "Escape", tokens.text).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.back(window, cx)),
+                    ),
+                )
+            })
+            .when_some(row.filter(|_| !pushed), |this, row| {
+                this.when_some(row.actions.first(), |this, action| {
+                    this.child(
+                        key_button(
+                            "palette-primary",
+                            action.title.clone(),
+                            "Enter",
+                            tokens.text,
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.perform(0, window, cx);
+                            },
+                        )),
+                    )
+                })
+                .child(div().w(px(1.0)).h(u(16.0)).bg(tokens.separator))
+                .child(
+                    key_button(
+                        "palette-actions",
+                        "Actions".into(),
+                        "Mod+K",
+                        tokens.text_secondary,
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.toggle_actions(window, cx);
+                        },
+                    )),
+                )
+            })
+    }
+
+    fn render_actions(&self, selected: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let row = self.selected_row()?;
+        let tokens = cx.tokens();
+        let count = row.actions.len();
+        Some(
+            div()
+                .id("palette-actions-panel")
+                .role(Role::ListBox)
+                .aria_label("Actions")
+                .key_context(ACTIONS_CONTEXT)
+                .test_support()
+                .track_focus(&self.actions_focus)
+                .occlude()
+                .absolute()
+                .right(u(8.0))
+                .bottom(u(FOOTER_HEIGHT + 8.0))
+                .w(u(ACTIONS_WIDTH))
+                .flex()
+                .flex_col()
+                .rounded(px(radius::PANEL))
+                .border_1()
+                .border_color(tokens.outline)
+                .bg(tokens.panel)
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.close_actions(window, cx);
+                }))
+                .child(
+                    div()
+                        .px(u(6.0))
+                        .child(SectionHeader::new(row.title.clone())),
+                )
+                .child(
+                    div()
+                        .id("palette-actions-list")
+                        .track_scroll(&self.actions_scroll)
+                        .overflow_y_scroll()
+                        .max_h(u(ACTION_HEIGHT * 8.5))
+                        .p(u(6.0))
+                        .children(row.actions.iter().enumerate().map(|(index, action)| {
+                            let mut element =
+                                ListRow::new(("palette-action", index), action.title.clone())
+                                    .height(ACTION_HEIGHT)
+                                    .selected(index == selected)
+                                    .destructive(action.destructive)
+                                    .position(index, count)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.perform(index, window, cx);
+                                    }));
+                            if index == 0 {
+                                element = element.trailing(Keycaps::parse("Enter"));
+                            } else if let Some(shortcut) = action.shortcut {
+                                element = element.trailing(Keycaps::new(shortcut));
+                            }
+                            element
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_pushed(&self, view: &SubView, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.tokens();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(u(SEARCH_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .px(u(12.0))
+                    .child(
+                        Button::new("palette-back-icon")
+                            .ghost()
+                            .small()
+                            .icon(icon("arrow-left", 16.0, tokens.text_secondary))
+                            .accessibility_label("Back")
+                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(u(text::TITLE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(view.title.clone()),
+                    ),
+            )
+            .child(div().h(px(1.0)).flex_none().bg(tokens.separator))
+            .child(div().flex_1().min_h_0().child(view.view.clone()))
+    }
+}
+
+impl Focusable for PaletteView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
+impl Render for PaletteView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let separator = cx.tokens().separator;
+        let body = match self.pushed.last() {
+            Some(view) => self.render_pushed(view, cx).into_any_element(),
+            None => {
+                let results = self.render_results(window, cx);
+                div()
+                    .key_context(LIST_CONTEXT)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_search(cx))
+                    .child(div().h(px(1.0)).flex_none().bg(separator))
+                    .child(div().flex_1().min_h_0().relative().child(results))
+                    .into_any_element()
+            }
+        };
+        let actions = self
+            .actions
+            .and_then(|selected| self.render_actions(selected, cx));
+
+        div()
+            .id("palette")
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_by(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(PAGE as isize, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-(PAGE as isize), cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleActions, window, cx| {
+                this.toggle_actions(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(u(text::BODY))
+            .text_color(cx.tokens().text)
+            .child(div().flex_1().min_h_0().child(body))
+            .child(div().h(px(1.0)).flex_none().bg(separator))
+            .child(self.render_footer(cx))
+            .children(actions)
+    }
+}
