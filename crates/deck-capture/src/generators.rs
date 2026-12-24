@@ -290,6 +290,14 @@ pub(crate) fn decode_jpeg_into(
         .decode_headers()
         .map_err(|error| format!("{error:?}"))?;
     let info = decoder.info().ok_or("it has no header")?;
+    // The decoder turns gray pictures and those with printing colors into RGBA only.
+    let as_rgba = matches!(
+        decoder.input_colorspace(),
+        Some(ColorSpace::Luma | ColorSpace::CMYK | ColorSpace::YCCK)
+    );
+    if as_rgba {
+        decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::RGBA));
+    }
     let len = decoder.output_buffer_size().ok_or("it has no size")?;
     out.resize(len, 0);
     decoder
@@ -298,6 +306,11 @@ pub(crate) fn decode_jpeg_into(
     let size = Size::new(u32::from(info.width), u32::from(info.height));
     if len as u64 != size.pixels() * 4 {
         return Err("its colors are of an unknown kind".into());
+    }
+    if as_rgba {
+        for [r, _, b, _] in out.as_chunks_mut::<4>().0 {
+            std::mem::swap(r, b);
+        }
     }
     let exif = decoder.exif().cloned();
     Ok((size, exif))
@@ -473,6 +486,40 @@ mod tests {
         near(&pixels[..4], red);
         near(&pixels[28..32], red);
         near(&pixels[pixels.len() - 4..], blue);
+    }
+
+    #[test]
+    fn gray_and_cmyk_jpeg_files() {
+        let files: [(&[u8], [[u8; 4]; 2]); 3] = [
+            // Black and light gray.
+            (
+                include_bytes!("../tests/gray.jpg"),
+                [[0, 0, 0, 255], [200, 200, 200, 255]],
+            ),
+            // Inverted, as all programs write it. The colors are what ImageMagick reads.
+            (
+                include_bytes!("../tests/cmyk.jpg"),
+                [[84, 237, 61, 255], [142, 20, 142, 255]],
+            ),
+            // Red and blue.
+            (
+                include_bytes!("../tests/ycck.jpg"),
+                [[0, 0, 255, 255], [255, 0, 0, 255]],
+            ),
+        ];
+        for (index, (file, [left, right])) in files.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.jpg");
+            std::fs::write(&path, file).unwrap();
+            let stream = open_image(&path, &CaptureOptions::default()).unwrap();
+            let frame = stream.next_frame(WAIT).unwrap();
+            assert_eq!((frame.width(), frame.height()), (17, 8));
+            for (x, color) in [(0, left), (16, right)] {
+                let pixel = &frame.data()[x * 4..x * 4 + 4];
+                let near = pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 24);
+                assert!(near, "file {index}, column {x}: {pixel:?} is not {color:?}");
+            }
+        }
     }
 
     #[test]
