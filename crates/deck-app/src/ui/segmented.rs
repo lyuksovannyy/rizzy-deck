@@ -1,3 +1,4 @@
+use super::DISABLED;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +16,8 @@ pub struct Segmented {
     label: SharedString,
     options: Vec<SharedString>,
     selected: Option<usize>,
+    disabled: bool,
+    focus: Option<FocusHandle>,
     on_change: Option<ChangeHandler>,
 }
 
@@ -31,8 +34,22 @@ impl Segmented {
             label: label.into(),
             options,
             selected,
+            disabled: false,
+            focus: None,
             on_change: None,
         }
+    }
+
+    /// Dims the control and takes it out of reach.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// A handle to give the control the keyboard with.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
     }
 
     /// Called with the index of the option chosen.
@@ -61,13 +78,18 @@ impl RenderOnce for Segmented {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.tokens();
         let (selected, count) = (self.selected, self.options.len());
-        let on_key = self.on_change.clone();
+        let disabled = self.disabled;
+        let on_change = self.on_change.filter(|_| !disabled);
+        let on_key = on_change.clone();
         div()
             .id(self.id)
             .role(Role::RadioGroup)
             .aria_label(self.label)
+            .aria_disabled(disabled)
             .test_support()
-            .tab_index(0)
+            .when_some(self.focus, |this, focus| this.track_focus(&focus))
+            .when(!disabled, |this| this.tab_index(0))
+            .when(disabled, |this| this.opacity(DISABLED))
             .flex()
             .flex_none()
             .items_center()
@@ -89,7 +111,15 @@ impl RenderOnce for Segmented {
             })
             .children(self.options.into_iter().enumerate().map(|(index, option)| {
                 let is_selected = selected == Some(index);
-                let (hovered, pressed) = (tokens.hovered, tokens.pressed);
+                let (rest, hovered, pressed) = if is_selected {
+                    (
+                        tokens.selected,
+                        tokens.selected_hover,
+                        tokens.selected_pressed,
+                    )
+                } else {
+                    (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed)
+                };
                 div()
                     .id(index)
                     .role(Role::RadioButton)
@@ -107,13 +137,13 @@ impl RenderOnce for Segmented {
                     } else {
                         tokens.text_secondary
                     })
-                    .when(is_selected, |this| this.bg(tokens.selected))
-                    .when(!is_selected, |this| {
+                    .bg(rest)
+                    .when(!disabled, |this| {
                         this.hover(|style| style.bg(hovered))
                             .active(|style| style.bg(pressed))
                     })
                     .child(option)
-                    .when_some(self.on_change.clone(), |this, handler| {
+                    .when_some(on_change.clone(), |this, handler| {
                         this.on_click(move |_, window, cx| handler(index, window, cx))
                     })
             }))

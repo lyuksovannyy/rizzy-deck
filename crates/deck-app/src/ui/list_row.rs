@@ -1,6 +1,7 @@
-use super::icon;
+use super::{DISABLED, ICON_GAP, ROW_INSET, icon};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
@@ -25,6 +26,8 @@ pub struct ListRow {
     trailing: Option<AnyElement>,
     selected: bool,
     destructive: bool,
+    disabled: bool,
+    compact: bool,
     tab_stop: bool,
     height: f32,
     role: Role,
@@ -49,6 +52,8 @@ impl ListRow {
             trailing: None,
             selected: false,
             destructive: false,
+            disabled: false,
+            compact: false,
             tab_stop: false,
             height: Self::HEIGHT,
             role: Role::ListBoxOption,
@@ -87,7 +92,8 @@ impl ListRow {
         self
     }
 
-    /// What stands at the right end, such as keycaps.
+    /// What stands at the right end, such as keycaps. The title gives way to it, up to a little
+    /// more than half of the row.
     pub fn trailing(mut self, trailing: impl IntoElement) -> Self {
         self.trailing = Some(trailing.into_any_element());
         self
@@ -102,6 +108,18 @@ impl ListRow {
     /// Warns that the row does something that cannot be undone.
     pub fn destructive(mut self, destructive: bool) -> Self {
         self.destructive = destructive;
+        self
+    }
+
+    /// Dims the row and takes it out of reach.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Shows only the icon, and the title as its tooltip.
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
         self
     }
 
@@ -140,10 +158,24 @@ impl ListRow {
     }
 }
 
+/// The least room for a subtitle, in design pixels. With less there is none.
+const MIN_SUBTITLE: f32 = 48.0;
+const LINE_HEIGHT: f32 = 20.0;
+
 impl RenderOnce for ListRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.tokens();
-        let (hovered, pressed, ring) = (tokens.hovered, tokens.pressed, tokens.accent);
+        let (selected, disabled, compact) = (self.selected, self.disabled, self.compact);
+        let ring = tokens.accent;
+        let (rest, hovered, pressed) = if selected {
+            (
+                tokens.selected,
+                tokens.selected_hover,
+                tokens.selected_pressed,
+            )
+        } else {
+            (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed)
+        };
         let title_color = if self.destructive {
             tokens.danger
         } else {
@@ -151,13 +183,13 @@ impl RenderOnce for ListRow {
         };
         let icon_color = self.icon_color.unwrap_or(if self.destructive {
             tokens.danger
-        } else if self.selected {
+        } else if selected {
             tokens.text
         } else {
             tokens.text_secondary
         });
         let highlight = HighlightStyle {
-            color: Some(tokens.accent),
+            font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
         let title = StyledText::new(self.title.clone())
@@ -166,53 +198,96 @@ impl RenderOnce for ListRow {
         div()
             .id(self.id)
             .role(self.role)
-            .aria_label(self.title)
-            .aria_selected(self.selected)
+            .aria_label(self.title.clone())
+            .aria_selected(selected)
+            .aria_disabled(disabled)
             .when_some(self.position, |this, (index, count)| {
                 this.aria_position_in_set(index + 1).aria_size_of_set(count)
             })
             .test_support()
-            .when(self.tab_stop, |this| this.tab_index(0))
             .h(u(self.height))
             .w_full()
             .flex_none()
             .flex()
             .items_center()
-            .gap(u(10.0))
-            .px(u(10.0))
+            .gap(u(ICON_GAP))
+            .px(u(ROW_INSET))
             .rounded(px(radius::CONTROL))
-            .border_1()
-            .border_color(ring.opacity(0.0))
             .text_size(u(text::BODY))
-            .when(self.selected, |this| this.bg(tokens.selected))
-            .when(!self.selected, |this| {
+            .line_height(u(LINE_HEIGHT))
+            .bg(rest)
+            .when(disabled, |this| this.opacity(DISABLED))
+            .when(!disabled, |this| {
                 this.hover(|style| style.bg(hovered))
                     .active(|style| style.bg(pressed))
             })
-            .focus_visible(|style| style.border_color(ring))
+            .when(self.tab_stop, |this| {
+                this.border_1()
+                    .border_color(ring.opacity(0.0))
+                    .when(!disabled, |this| this.tab_index(0))
+                    .focus_visible(|style| style.border_color(ring))
+            })
             .when_some(self.icon, |this, name| {
                 this.child(icon(&name, 16.0, icon_color))
             })
             .when_some(self.image, |this, path| {
-                this.child(img(path).size(u(18.0)).flex_none())
+                this.child(img(path).size(u(16.0)).flex_none())
             })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(relative(0.7))
-                    .truncate()
-                    .text_color(title_color)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(tokens.text_tertiary)
-                    .child(self.subtitle),
-            )
-            .children(self.trailing)
-            .when_some(self.on_click, |this, handler| this.on_click(handler))
+            .when(compact, |this| {
+                let title = self.title;
+                this.justify_center()
+                    .px_0()
+                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            })
+            .when(!compact, |this| {
+                this.child(
+                    // One line high: a subtitle without room wraps to the second, out of sight.
+                    div()
+                        .id("text")
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .h(u(LINE_HEIGHT))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_wrap()
+                        .content_start()
+                        .gap_x(u(ICON_GAP))
+                        .child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .text_color(title_color)
+                                .child(title),
+                        )
+                        .when(!self.subtitle.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(u(MIN_SUBTITLE))
+                                    .truncate()
+                                    .text_color(if selected {
+                                        tokens.text_secondary
+                                    } else {
+                                        tokens.text_tertiary
+                                    })
+                                    .child(self.subtitle),
+                            )
+                        }),
+                )
+                .children(self.trailing.map(|trailing| {
+                    div()
+                        .id("trailing")
+                        .test_support()
+                        .flex_none()
+                        .max_w(relative(0.6))
+                        .overflow_hidden()
+                        .flex()
+                        .child(trailing)
+                }))
+            })
+            .when_some(self.on_click.filter(|_| !disabled), |this, handler| {
+                this.on_click(handler)
+            })
     }
 }

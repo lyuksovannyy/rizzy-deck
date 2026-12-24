@@ -47,7 +47,7 @@ impl RenderOnce for Keycaps {
                     .justify_center()
                     .h(u(20.0))
                     .min_w(u(20.0))
-                    .px(u(5.0))
+                    .px(u(4.0))
                     .rounded(px(radius::SMALL))
                     .border_1()
                     .border_color(tokens.keycap_border)

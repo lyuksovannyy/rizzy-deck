@@ -17,7 +17,8 @@ use deck_core::settings::{Appearance, Theme as ThemeChoice};
 use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    App, Hsla, Pixels, Rems, Rgba, Window, WindowAppearance, WindowBackgroundAppearance, px,
+    App, Hsla, Pixels, Rems, Rgba, Size, Window, WindowAppearance, WindowBackgroundAppearance, px,
+    size,
 };
 
 /// The size `length` design pixels have at the chosen interface scale.
@@ -27,6 +28,10 @@ pub const fn u(length: f32) -> Rems {
 
 /// Design pixels per rem: the Kit sizes its controls for this.
 const BASE_REM: f32 = 16.0;
+
+/// The most translucent a window may be. Below this even plain white text could not be told from
+/// what is behind the window, so a lower value of the setting counts as this one.
+pub const MIN_GLASS_OPACITY: f32 = 0.8;
 
 /// Text sizes, in design pixels. A view uses at most three of them.
 pub mod text {
@@ -85,7 +90,7 @@ pub fn apply(cx: &mut App) {
     };
     let glass = appearance.glass && blur_supported(cx);
     let opacity = if glass {
-        appearance.window_opacity as f32
+        (appearance.window_opacity as f32).max(MIN_GLASS_OPACITY)
     } else {
         1.0
     };
@@ -155,7 +160,7 @@ pub fn follow_system(window: &mut Window) {
 /// Wayland and X11 have no way to ask that GPUI passes on: a request nobody honors shows whatever
 /// is behind the window, sharp and unreadable. So on Linux this goes by the desktop: KWin,
 /// Hyprland and COSMIC blur, others are treated as if they did not.
-fn blur_supported(cx: &App) -> bool {
+pub fn blur_supported(cx: &App) -> bool {
     if !cfg!(target_os = "linux") {
         return true;
     }
@@ -192,6 +197,23 @@ pub fn to_rgb(color: Hsla) -> Rgb {
     let rgba = Rgba::from(color);
     let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     Rgb::new(channel(rgba.r), channel(rgba.g), channel(rgba.b))
+}
+
+/// `wanted` design pixels at the current interface scale, but not more than fits the display.
+pub fn window_size(wanted: (f32, f32), cx: &App) -> Size<Pixels> {
+    /// Panels and docks are part of the display, too.
+    const SHARE: f32 = 0.9;
+    let scale = Theme::global(cx).font_size / px(BASE_REM);
+    let size = size(px(wanted.0 * scale), px(wanted.1 * scale));
+    match cx.primary_display() {
+        Some(display) => size.min(&display.visible_bounds().size.map(|side| side * SHARE)),
+        None => size,
+    }
+}
+
+/// The width of the window in design pixels, for layouts that depend on the room there is.
+pub fn design_width(window: &Window) -> f32 {
+    window.viewport_size().width / u(1.0).to_pixels(window.rem_size())
 }
 
 /// `length` in the pixels of this window, for code that computes with lengths.

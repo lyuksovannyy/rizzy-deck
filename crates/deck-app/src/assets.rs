@@ -1,74 +1,13 @@
 //! Icons.
 //!
-//! The Kit's default icons plus the ones this application needs from the same catalog (Lucide). A
-//! command names its icon by file name without the extension, such as "sliders-horizontal"; add the
-//! icon to `Extra` when it is not part of the default set, or nothing is drawn.
+//! The complete Lucide catalog, about 1 MB. Anything that shows an icon names it by its Lucide file
+//! name without the extension, such as "sliders-horizontal" (<https://lucide.dev/icons>), so a page
+//! or a command that needs another one has nothing to register.
 
-use gpui_kit::assets::{Assets as KitAssets, icon_assets};
-use gpui_kit::{AssetSource, Result, SharedString};
-use std::borrow::Cow;
+use gpui_kit::SharedString;
 
-icon_assets!(
-    Extra,
-    [
-        AppWindow,
-        ArrowLeft,
-        ArrowRight,
-        ArrowUpDown,
-        Blend,
-        Calculator,
-        CircleDot,
-        Command,
-        CornerDownLeft,
-        EyeOff,
-        FolderOpen,
-        Keyboard,
-        KeyboardMusic,
-        Moon,
-        Music,
-        Palette,
-        Plus,
-        Power,
-        Puzzle,
-        RotateCcw,
-        Search,
-        SearchX,
-        Settings,
-        SlidersHorizontal,
-        SlidersVertical,
-        Sparkles,
-        Sun,
-        SunMoon,
-        SwatchBook,
-        Trash,
-        Video,
-        Wand,
-        Workflow,
-        X,
-        Zap,
-    ]
-);
-
-/// Every icon of the application.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Assets;
-
-impl AssetSource for Assets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        match Extra.load(path)? {
-            Some(icon) => Ok(Some(icon)),
-            None => KitAssets.load(path),
-        }
-    }
-
-    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut all = KitAssets.list(path)?;
-        all.extend(Extra.list(path)?);
-        all.sort();
-        all.dedup();
-        Ok(all)
-    }
-}
+/// Every icon of the application, for `with_assets`.
+pub use gpui_kit::assets::AllAssets as Assets;
 
 /// The path of an icon named as in Lucide.
 pub fn icon_path(name: &str) -> SharedString {
@@ -78,10 +17,11 @@ pub fn icon_path(name: &str) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::AssetSource as _;
 
     #[test]
-    fn has_the_default_and_the_extra_icons() {
-        for name in ["search", "sliders-horizontal", "puzzle"] {
+    fn has_icons_nobody_listed() {
+        for name in ["search", "sliders-horizontal", "puzzle", "drum", "webcam"] {
             assert!(Assets.load(&icon_path(name)).unwrap().is_some(), "{name}");
         }
         assert!(Assets.load("icons/nope.svg").is_err());

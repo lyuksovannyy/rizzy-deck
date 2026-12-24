@@ -22,6 +22,15 @@ use crate::theme::u;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{Hsla, Styled as _};
 
+/// The space between the edge of a row and its content, in design pixels. Headers, search fields and
+/// buttons above a list use it, too, so that everything starts on the same line.
+pub const ROW_INSET: f32 = 12.0;
+/// The space between an icon and its text, in design pixels.
+pub const ICON_GAP: f32 = 12.0;
+
+/// The opacity of a control that cannot be used right now.
+pub const DISABLED: f32 = 0.5;
+
 /// An icon by its Lucide name, `size` design pixels large. See [`crate::assets`] for the names.
 pub fn icon(name: &str, size: f32, color: Hsla) -> Icon {
     Icon::empty()

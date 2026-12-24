@@ -62,7 +62,8 @@ impl RenderOnce for PageScaffold {
                     .px(u(20.0))
                     .child(
                         div()
-                            .flex_1()
+                            .flex_grow_1()
+                            .flex_shrink_0()
                             .text_size(u(text::TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tokens.text)
