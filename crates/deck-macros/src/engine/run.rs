@@ -250,7 +250,11 @@ impl<'a> Runner<'a> {
             Action::MouseClick { button, count } => {
                 for click in 0..*count {
                     if click > 0 {
-                        self.sleep(CLICK_GAP)?;
+                        let is_long = *count > ATOMIC_CLICKS;
+                        self.sleep_until(CLICK_GAP, is_long)?;
+                        if is_long && self.is_hurried() {
+                            break;
+                        }
                     }
                     self.tap(Input::Button(*button), Modifiers::NONE, None)?;
                 }
@@ -269,6 +273,9 @@ impl<'a> Runner<'a> {
                     for round in 0..*times {
                         if round > 0 {
                             self.check(true)?;
+                            if self.is_hurried() {
+                                break;
+                            }
                         }
                         self.execute_list(actions)?;
                     }
@@ -317,7 +324,8 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// Runs `round` until it ends the phase or a wait is interrupted. Never returns `Ok`.
+    /// Runs `round` until it ends the phase, a wait is interrupted or, with `Ok`, the release phase
+    /// is told to hurry.
     fn forever(
         &mut self,
         mut round: impl FnMut(&mut Self) -> Result<(), Fault>,
@@ -325,6 +333,9 @@ impl<'a> Runner<'a> {
         loop {
             let start = self.inner.clock.now();
             round(self)?;
+            if self.is_hurried() {
+                return Ok(());
+            }
             let elapsed = self.inner.clock.now().saturating_sub(start);
             match MIN_LOOP_PERIOD.checked_sub(elapsed) {
                 Some(rest) if !rest.is_zero() => self.sleep(rest)?,
@@ -420,6 +431,7 @@ impl<'a> Runner<'a> {
                     };
                     return Err(ActionError::Failed(format!("{program:?} ended {how}")).into());
                 }
+                None if self.is_hurried() => return Ok(()),
                 None => self.sleep(PROGRAM_POLL)?,
             }
         }
@@ -433,6 +445,12 @@ impl<'a> Runner<'a> {
         } else {
             Ok(())
         }
+    }
+
+    /// Whether waits and loops should end without ending the phase.
+    fn is_hurried(&self) -> bool {
+        let state = self.session.state.lock();
+        state.is_hurried(self.run, self.path.phase)
     }
 
     /// A wait that a release ends.

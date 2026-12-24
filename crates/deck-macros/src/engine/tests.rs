@@ -57,6 +57,10 @@ struct Fake {
     focused: Mutex<Option<FocusedApp>>,
     /// Entries that fail after they are written down.
     broken: Mutex<Vec<String>>,
+    /// Entries that fail the first time.
+    flaky: Mutex<Vec<String>>,
+    /// Releases panic after they are written down.
+    crashing: AtomicBool,
     /// How often a program says it is still running, and its exit code.
     program: Mutex<(u32, i32)>,
     /// For commands that use the engine.
@@ -68,7 +72,13 @@ struct Fake {
 impl Fake {
     fn note(&self, entry: impl Into<String>) -> Result<(), ActionError> {
         let entry = entry.into();
-        let result = if self.broken.lock().contains(&entry) {
+        let mut flaky = self.flaky.lock();
+        let fails_once = flaky.iter().position(|other| *other == entry);
+        if let Some(at) = fails_once {
+            flaky.remove(at);
+        }
+        drop(flaky);
+        let result = if fails_once.is_some() || self.broken.lock().contains(&entry) {
             Err(ActionError::Failed(format!("{entry} is broken")))
         } else {
             Ok(())
@@ -81,7 +91,11 @@ impl Fake {
 
 impl InputSink for Fake {
     fn key(&self, key: Key, down: bool) -> Result<(), ActionError> {
-        self.note(format!("{} {key}", if down { "down" } else { "up" }))
+        let result = self.note(format!("{} {key}", if down { "down" } else { "up" }));
+        if !down && self.crashing.load(Ordering::Relaxed) {
+            panic!("the sink crashed (expected in this test)");
+        }
+        result
     }
     fn button(&self, button: MouseButton, down: bool) -> Result<(), ActionError> {
         self.note(format!("{} {button}", if down { "down" } else { "up" }))
@@ -946,6 +960,75 @@ fn a_press_that_is_taken_back_does_not_cost_the_release_actions() {
     }
 }
 
+#[test]
+fn a_press_after_a_run_that_was_taken_back_is_not_by_hand() {
+    let rig = Rig::new([makro(
+        HOLD,
+        vec![text("on")],
+        vec![invoke("hang", ""), text("off")],
+    )]);
+    rig.press();
+    rig.wait_for("type on");
+    rig.release();
+    rig.wait_for("invoke hang \"\"");
+    assert_eq!(rig.engine.run("m").unwrap(), Activation::Queued);
+    assert!(rig.engine.stop("m"));
+    assert_eq!(rig.press(), Activation::Queued);
+    rig.fake.unhang.store(true, Ordering::Relaxed);
+    let first = ["type on", "invoke hang \"\"", "type off"];
+    rig.until("second run", || rig.log().len() == 4);
+    // The user still holds the key.
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.log(), [&first[..], &["type on"]].concat());
+    assert_eq!(rig.engine.active()[0].phase, Phase::Press);
+    rig.release();
+    rig.idle();
+    assert_eq!(rig.log(), [first, first].concat());
+}
+
+#[test]
+fn a_double_click_is_not_cut_in_half() {
+    let click = |count| Action::MouseClick {
+        button: MouseButton::Left,
+        count,
+    };
+    // In the press phase by a release.
+    let rig = Rig::by_hand([makro(HOLD, vec![click(2), wait(10), text("never")], vec![])]);
+    rig.press();
+    rig.asleep_until(12);
+    rig.release();
+    for (until, step) in [(12, 12), (42, 30), (54, 12)] {
+        rig.asleep_until(until);
+        rig.advance(step);
+    }
+    rig.idle();
+    let clicked = ["down MouseLeft", "up MouseLeft"];
+    assert_eq!(rig.log(), clicked.repeat(2));
+
+    // In the release phase by another press.
+    let rig = Rig::by_hand([makro(HOLD, vec![text("on")], vec![click(2)])]);
+    rig.press();
+    rig.wait_for("type on");
+    rig.release();
+    rig.asleep_until(12);
+    rig.press();
+    for (until, step) in [(12, 12), (42, 30), (54, 12)] {
+        rig.asleep_until(until);
+        rig.advance(step);
+    }
+    rig.until("second press", || rig.log().len() == 6);
+    rig.engine.cancel_all();
+
+    // A long series does end.
+    let rig = Rig::by_hand([makro(HOLD, vec![click(1000)], vec![])]);
+    rig.press();
+    rig.asleep_until(12);
+    rig.release();
+    rig.advance(12);
+    rig.idle();
+    assert_eq!(rig.log(), clicked);
+}
+
 // Stopping, cancelling and cleaning up.
 
 #[test]
@@ -1098,6 +1181,191 @@ fn a_panic_in_the_host_is_cleaned_up() {
     ));
     assert_eq!(rig.press(), Activation::Started);
     rig.idle();
+}
+
+#[test]
+fn a_sink_that_panics_at_releases_does_not_keep_the_macro_active() {
+    let rig = Rig::by_hand([makro(
+        TriggerMode::default(),
+        vec![down(Key::W), down(Key::A), down(Key::S), wait(50)],
+        vec![],
+    )]);
+    rig.press();
+    rig.asleep_until(50);
+    rig.fake.crashing.store(true, Ordering::Relaxed);
+    rig.advance(50);
+    rig.idle();
+    // Every key had its chance, also those after the first panic.
+    assert_eq!(rig.log()[3..], ["up S", "up A", "up W"]);
+    assert_eq!(rig.outcomes(), [Outcome::Completed]);
+    assert!(rig.engine.active().is_empty());
+    // And gets another one when the sink works again.
+    rig.fake.crashing.store(false, Ordering::Relaxed);
+    rig.engine.stop_all();
+    assert_eq!(rig.log().len(), 9);
+    rig.assert_nothing_held();
+    assert_eq!(rig.press(), Activation::Started);
+    rig.asleep_until(100);
+    // Nor does a panic reach whoever cancels.
+    rig.fake.crashing.store(true, Ordering::Relaxed);
+    assert!(rig.engine.cancel("m"));
+}
+
+#[test]
+fn a_panic_at_an_explicit_release_is_cleaned_up() {
+    let rig = Rig::new([makro(
+        TriggerMode::default(),
+        vec![down(Key::W), down(Key::A), up(Key::W), text("never")],
+        vec![],
+    )]);
+    rig.fake.crashing.store(true, Ordering::Relaxed);
+    rig.press();
+    rig.idle();
+    assert_eq!(rig.log(), ["down W", "down A", "up W", "up A", "up W"]);
+    assert_eq!(rig.outcomes(), [Outcome::Cancelled]);
+    assert_eq!(rig.press(), Activation::Started);
+    rig.idle();
+}
+
+#[test]
+fn a_release_that_fails_is_tried_again() {
+    let rig = Rig::new([makro(
+        TriggerMode::default(),
+        vec![down(Key::W), up(Key::W), wait(20)],
+        vec![],
+    )]);
+    rig.fake.flaky.lock().push("up W".into());
+    rig.press();
+    rig.idle();
+    assert_eq!(
+        rig.timed_log(),
+        log(&[(0, "down W"), (0, "up W"), (20, "up W")])
+    );
+    rig.assert_nothing_held();
+    assert_eq!(rig.errors(), ["up W is broken"]);
+
+    // Also when it keeps failing for longer than the macro runs.
+    rig.break_down("up W");
+    rig.press();
+    rig.idle();
+    let tries = rig.log().len();
+    rig.fake.broken.lock().clear();
+    rig.engine.cancel_all();
+    assert_eq!(rig.log().len(), tries + 1);
+    rig.assert_nothing_held();
+    // It is not repeated once it worked.
+    rig.engine.cancel_all();
+    assert_eq!(rig.log().len(), tries + 1);
+}
+
+#[test]
+fn a_stuck_modifier_is_pressed_again_by_the_next_tap() {
+    let tap = |key| Action::KeyTap {
+        key,
+        modifiers: Modifiers::SHIFT,
+        hold_ms: Some(0),
+    };
+    let rig = Rig::new([makro(
+        TriggerMode::default(),
+        vec![tap(Key::A), tap(Key::B)],
+        vec![],
+    )]);
+    rig.fake.flaky.lock().push("up ShiftLeft".into());
+    rig.press();
+    rig.idle();
+    assert_eq!(
+        rig.log(),
+        [
+            "down ShiftLeft",
+            "down A",
+            "up A",
+            "up ShiftLeft",
+            "down ShiftLeft",
+            "down B",
+            "up B",
+            "up ShiftLeft",
+        ]
+    );
+    rig.assert_nothing_held();
+}
+
+#[test]
+fn a_stop_during_the_release_phase_makes_it_hurry() {
+    let program = Action::RunProgram {
+        program: "p".into(),
+        args: vec![],
+        wait: true,
+    };
+    let button = MouseButton::Left;
+    let rig = Rig::by_hand([makro(
+        HOLD,
+        vec![text("on")],
+        vec![
+            down(Key::W),
+            wait(3000),
+            forever(vec![text("round"), wait(3000)]),
+            Action::Repeat {
+                count: RepeatCount::Times(1000),
+                actions: vec![text("more")],
+            },
+            program,
+            Action::MouseClick {
+                button,
+                count: 1000,
+            },
+            text("off"),
+        ],
+    )]);
+    *rig.fake.program.lock() = (u32::MAX, 0);
+    rig.press();
+    rig.wait_for("type on");
+    rig.release();
+    rig.asleep_until(3000);
+    rig.engine.stop_all();
+    // The first click is a tap, which is not cut short.
+    rig.asleep_until(12);
+    rig.advance(12);
+    rig.idle();
+    assert_eq!(
+        rig.log(),
+        [
+            "type on",
+            "down W",
+            "type round",
+            "type more",
+            "start p ",
+            "down MouseLeft",
+            "up MouseLeft",
+            "type off",
+            "up W",
+        ]
+    );
+    rig.assert_nothing_held();
+    assert_eq!(rig.outcomes(), [Outcome::Completed]);
+}
+
+#[test]
+fn a_second_stop_ends_what_the_first_one_started() {
+    let rig = Rig::by_hand([makro(
+        HOLD,
+        vec![text("on")],
+        vec![wait(200), text("off"), wait(60_000)],
+    )]);
+    rig.press();
+    rig.wait_for("type on");
+    rig.engine.stop_all();
+    // The release actions of a stopped macro keep their timing.
+    rig.asleep_until(200);
+    rig.advance(200);
+    rig.asleep_until(60_200);
+    rig.engine.stop_all();
+    rig.idle();
+    assert_eq!(rig.timed_log(), log(&[(0, "type on"), (200, "type off")]));
+    // The next run is in no hurry.
+    rig.press();
+    rig.release();
+    rig.asleep_until(400);
+    rig.engine.cancel_all();
 }
 
 #[test]

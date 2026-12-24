@@ -2,7 +2,8 @@
 //!
 //! The app feeds a [`MacroRecorder`] every key, button, pointer and wheel event it sees and gets a
 //! tidy action list back: a press and its release become a tap, modifiers around one tap become
-//! part of it, clicks in a row become a double click, and the time in between becomes delays.
+//! part of it, two or three clicks in a row become a double or triple click, notches of the wheel in
+//! one go become one turn, and the time in between becomes delays.
 
 use crate::model::{Action, MoveTarget};
 use deck_core::keys::{Key, Modifiers, MouseButton};
@@ -11,6 +12,8 @@ use std::time::Duration;
 
 /// The longest pause within a double click.
 const MULTI_CLICK: Duration = Duration::from_millis(400);
+/// The most clicks programs give a meaning of their own; more are clicking at some speed.
+const MULTI_CLICK_COUNT: usize = 3;
 /// The longest pause within one turn of the wheel.
 const SAME_SCROLL: Duration = Duration::from_millis(100);
 
@@ -61,7 +64,8 @@ pub enum RecordMoves {
     Off,
     /// Only where the pointer is at a click or scroll.
     Targets,
-    /// The path, with one position per this much time.
+    /// The path, with one position per this much time, and where the pointer is at a key, click or
+    /// scroll and at the end.
     Path(Duration),
 }
 
@@ -71,7 +75,9 @@ pub struct RecorderOptions {
     /// Pauses shorter than this are left out, and so are the hold times of taps. With
     /// [`Duration::MAX`] nothing waits.
     pub min_delay: Duration,
-    /// A key or button held for longer than this stays a press, a delay and a release.
+    /// A key or button held for longer than this stays a press, a delay and a release. So does a
+    /// modifier that went down longer than this before the one key it was held for, or came up
+    /// longer than this after it.
     pub max_tap: Duration,
     /// What to do with the pointer.
     pub moves: RecordMoves,
@@ -186,7 +192,12 @@ impl MacroRecorder {
         if down == held {
             return;
         }
-        if matches!(input, Input::Button(_)) && self.options.moves != RecordMoves::Off {
+        let needs_position = match self.options.moves {
+            RecordMoves::Off => false,
+            RecordMoves::Targets => matches!(input, Input::Button(_)),
+            RecordMoves::Path(_) => true,
+        };
+        if needs_position {
             self.record_move(self.options.jitter);
         }
         if down {
@@ -224,7 +235,11 @@ impl MacroRecorder {
             pointer.recorded = pointer.position;
             pointer.offset = (0, 0);
             pointer.sampled = pointer.moved;
-            self.events.push((pointer.moved, Event::Move(target)));
+            // Keys may have been recorded since the pointer came to rest, and the events have to
+            // stay in order of time.
+            let last = self.events.last().map_or(Duration::ZERO, |(at, _)| *at);
+            self.events
+                .push((pointer.moved.max(last), Event::Move(target)));
         }
     }
 
@@ -235,6 +250,9 @@ impl MacroRecorder {
 
     /// Ends the recording.
     pub fn finish(mut self) -> Vec<Action> {
+        if let RecordMoves::Path(_) = self.options.moves {
+            self.record_move(0);
+        }
         for input in std::mem::take(&mut self.held) {
             let pressed = Event::Down(input);
             if let Some(at) = self.events.iter().rposition(|(_, event)| *event == pressed) {
@@ -242,8 +260,9 @@ impl MacroRecorder {
             }
         }
         let nodes = self.merge_taps();
-        let nodes = merge_modifiers(nodes);
-        let nodes = merge_repeats(nodes);
+        let nodes = merge_modifiers(nodes, self.options.max_tap);
+        let nodes = merge_clicks(nodes, self.options.min_delay);
+        let nodes = merge_scrolls(nodes);
         self.insert_delays(nodes)
     }
 
@@ -312,13 +331,14 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Turns "Ctrl down, A tap, Ctrl up" into "Ctrl+A tap". Only for the left modifiers, which is what
-/// the modifiers of a tap press.
-fn merge_modifiers(nodes: Vec<Node>) -> Vec<Node> {
+/// Turns "Ctrl down, A tap, Ctrl up" into "Ctrl+A tap", unless Ctrl was down for longer than
+/// `max_tap` before or after the A. Only for the left modifiers, which is what the modifiers of a
+/// tap press.
+fn merge_modifiers(nodes: Vec<Node>, max_tap: Duration) -> Vec<Node> {
     let mut merged = Vec::with_capacity(nodes.len());
     let mut rest = VecDeque::from(nodes);
     while let Some(mut node) = rest.pop_front() {
-        if let Some((count, modifiers, tap)) = chord(&node, &rest) {
+        if let Some((count, modifiers, tap)) = chord(&node, &rest, max_tap) {
             for absorbed in rest.drain(..count) {
                 node.end = absorbed.end;
             }
@@ -339,20 +359,27 @@ fn merge_modifiers(nodes: Vec<Node>) -> Vec<Node> {
 
 /// Whether `first` and what follows is a tap with nothing but its modifiers around it. Returns how
 /// many of the following nodes belong to it.
-fn chord(first: &Node, rest: &VecDeque<Node>) -> Option<(usize, Modifiers, Action)> {
+fn chord(
+    first: &Node,
+    rest: &VecDeque<Node>,
+    max_tap: Duration,
+) -> Option<(usize, Modifiers, Action)> {
     let modifier = |key: Key| {
         key.as_modifier()
             .filter(|modifier| modifier.keys().eq([key]))
     };
     let mut nodes = std::iter::once(first).chain(rest).enumerate();
     let mut modifiers = Modifiers::NONE;
-    let tap = loop {
-        match &nodes.next()?.1.action {
+    let (tap, tap_end) = loop {
+        let node = nodes.next()?.1;
+        match &node.action {
             Action::KeyDown { key } => modifiers |= modifier(*key)?,
             tap @ Action::KeyTap { key, .. }
-                if !modifiers.is_empty() && key.as_modifier().is_none() =>
+                if !modifiers.is_empty()
+                    && key.as_modifier().is_none()
+                    && node.start.saturating_sub(first.start) <= max_tap =>
             {
-                break tap.clone();
+                break (tap.clone(), node.end);
             }
             _ => return None,
         }
@@ -365,41 +392,64 @@ fn chord(first: &Node, rest: &VecDeque<Node>) -> Option<(usize, Modifiers, Actio
             _ => return None,
         }
         if down.is_empty() {
-            return Some((index, modifiers, tap));
+            let in_time = node.end.saturating_sub(tap_end) <= max_tap;
+            return in_time.then_some((index, modifiers, tap));
         }
     }
 }
 
-/// Joins clicks in a row and turns of the wheel in one direction.
-fn merge_repeats(nodes: Vec<Node>) -> Vec<Node> {
+/// Joins two or three clicks in a row. More stay single clicks with their delays, unless the delays
+/// are left out anyway: a button can be clicked quickly without that being a multiple click.
+fn merge_clicks(nodes: Vec<Node>, min_delay: Duration) -> Vec<Node> {
+    let gap = |a: &Node, b: &Node| b.start.saturating_sub(a.end);
+    let mut merged: Vec<Node> = Vec::with_capacity(nodes.len());
+    let mut rest = nodes.into_iter().peekable();
+    while let Some(node) = rest.next() {
+        let Action::MouseClick { button, .. } = node.action else {
+            merged.push(node);
+            continue;
+        };
+        let mut series = vec![node];
+        while let Some(next) = rest.next_if(|next| {
+            matches!(next.action, Action::MouseClick { button: other, .. } if other == button)
+                && gap(&series[series.len() - 1], next) <= MULTI_CLICK
+        }) {
+            series.push(next);
+        }
+        let without_delays = series
+            .windows(2)
+            .all(|pair| gap(&pair[0], &pair[1]) < min_delay);
+        if series.len() <= MULTI_CLICK_COUNT || without_delays {
+            merged.push(Node {
+                start: series[0].start,
+                end: series[series.len() - 1].end,
+                action: Action::MouseClick {
+                    button,
+                    count: u32::try_from(series.len()).unwrap_or(u32::MAX),
+                },
+            });
+        } else {
+            merged.append(&mut series);
+        }
+    }
+    merged
+}
+
+/// Joins turns of the wheel in one direction.
+fn merge_scrolls(nodes: Vec<Node>) -> Vec<Node> {
     let mut merged: Vec<Node> = Vec::with_capacity(nodes.len());
     for node in nodes {
-        if let Some(last) = merged.last_mut() {
-            let gap = node.start.saturating_sub(last.end);
-            let joined = match (&mut last.action, &node.action) {
-                (
-                    Action::MouseClick { button, count },
-                    Action::MouseClick {
-                        button: next,
-                        count: more,
-                    },
-                ) if button == next && gap <= MULTI_CLICK => {
-                    *count += more;
-                    true
-                }
-                (Action::Scroll { dx, dy }, Action::Scroll { dx: mx, dy: my })
-                    if gap <= SAME_SCROLL && *dx * mx >= 0.0 && *dy * my >= 0.0 =>
-                {
-                    *dx += mx;
-                    *dy += my;
-                    true
-                }
-                _ => false,
-            };
-            if joined {
-                last.end = node.end;
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && node.start.saturating_sub(last.end) <= SAME_SCROLL
+            && let (Action::Scroll { dx, dy }, Action::Scroll { dx: mx, dy: my }) =
+                (&mut last.action, &node.action)
+            && *dx * mx >= 0.0
+            && *dy * my >= 0.0
+        {
+            *dx += mx;
+            *dy += my;
+            last.end = node.end;
+            continue;
         }
         merged.push(node);
     }
@@ -705,6 +755,117 @@ mod tests {
                 tap(Key::A, Modifiers::NONE, 0),
                 wait(20),
                 tap(Key::B, Modifiers::NONE, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_move_before_a_key_does_not_repeat_time() {
+        let events = [
+            (50, down(Key::B)),
+            (60, up(Key::B)),
+            (100, at(500, 500)),
+            (10_000, down(Key::A)),
+            (10_010, up(Key::A)),
+            (10_500, button(true)),
+            (10_510, button(false)),
+        ];
+        assert_eq!(
+            record(RecorderOptions::default(), &events),
+            [
+                tap(Key::B, Modifiers::NONE, 0),
+                wait(9940),
+                tap(Key::A, Modifiers::NONE, 0),
+                Action::MouseMove(MoveTarget::Absolute { x: 500, y: 500 }),
+                wait(490),
+                Action::MouseClick {
+                    button: LEFT,
+                    count: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_modifier_held_for_long_keeps_its_timing() {
+        let shift = Key::ShiftLeft;
+        let space = |hold| tap(Key::Space, Modifiers::NONE, hold);
+        // Down for long before the tap, after it, and both.
+        for (pressed, released) in [(0, 2100), (1900, 5000), (0, 5000)] {
+            let events = [
+                (pressed, down(shift)),
+                (2000, down(Key::Space)),
+                (2050, up(Key::Space)),
+                (released, up(shift)),
+            ];
+            assert_eq!(
+                record(RecorderOptions::default(), &events),
+                [
+                    Action::KeyDown { key: shift },
+                    wait(2000 - pressed),
+                    space(50),
+                    wait(released - 2050),
+                    Action::KeyUp { key: shift },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn quick_clicking_is_not_a_multiple_click() {
+        let clicks = |count: u64, period: u64| -> Vec<_> {
+            (0..count)
+                .flat_map(|i| [(i * period, button(true)), (i * period + 10, button(false))])
+                .collect()
+        };
+        let click = |count| Action::MouseClick {
+            button: LEFT,
+            count,
+        };
+        assert_eq!(
+            record(RecorderOptions::default(), &clicks(3, 150)),
+            [click(3)]
+        );
+        let six = record(RecorderOptions::default(), &clicks(6, 350));
+        assert_eq!(six.len(), 11);
+        for (index, action) in six.iter().enumerate() {
+            let expected = if index % 2 == 0 { click(1) } else { wait(340) };
+            assert_eq!(*action, expected);
+        }
+        let no_delays = RecorderOptions {
+            min_delay: Duration::MAX,
+            ..RecorderOptions::default()
+        };
+        assert_eq!(record(no_delays, &clicks(6, 350)), [click(6)]);
+    }
+
+    #[test]
+    fn a_path_ends_where_the_pointer_came_to_rest() {
+        let options = RecorderOptions {
+            moves: RecordMoves::Path(Duration::from_millis(100)),
+            ..RecorderOptions::default()
+        };
+        let to = |x, y| Action::MouseMove(MoveTarget::Absolute { x, y });
+        let events = [
+            (1000, at(0, 0)),
+            (1090, at(900, 900)),
+            (3000, down(Key::E)),
+            (3010, up(Key::E)),
+            (4000, at(10, 10)),
+            (4050, at(20, 20)),
+        ];
+        assert_eq!(
+            record(options, &events),
+            [
+                to(0, 0),
+                wait(90),
+                to(900, 900),
+                wait(1910),
+                tap(Key::E, Modifiers::NONE, 0),
+                wait(990),
+                to(10, 10),
+                wait(50),
+                to(20, 20),
             ]
         );
     }

@@ -151,6 +151,7 @@ impl MacroLibrary {
 
     /// Adds the macros of a pushie directory, such as [`pushie::default_dir`]. pushie's files are
     /// only read, and macros that are in the library already are skipped, so it is safe to repeat.
+    /// Only a macro that was deleted from the library since the last import comes back.
     pub fn import_pushie(&self, dir: impl AsRef<Path>) -> Result<ImportReport, PushieError> {
         let mut report = ImportReport::default();
         for pushie::ImportedFile { path, result } in pushie::import_dir(dir)? {
@@ -253,5 +254,28 @@ mod tests {
         let again = library.import_pushie(&source).unwrap();
         assert!(again.imported.is_empty());
         assert_eq!(again.existing.len(), 4);
+    }
+
+    #[test]
+    fn pushie_files_without_a_usable_id_are_added_once_too() {
+        let (_dir, library) = library();
+        let source = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            ("a.yaml", "id: My Macro\nname: A\n"),
+            ("b.yaml", "id: My Macro\nname: B\n"),
+            ("c.yaml", "name: C\n"),
+            ("d.yaml", "name: C\n"),
+        ] {
+            std::fs::write(source.path().join(file), text).unwrap();
+        }
+        assert_eq!(
+            library.import_pushie(source.path()).unwrap().imported.len(),
+            4
+        );
+        for _ in 0..2 {
+            let again = library.import_pushie(source.path()).unwrap();
+            assert_eq!((again.imported.len(), again.existing.len()), (0, 4));
+        }
+        assert_eq!(library.load().unwrap().macros.len(), 4);
     }
 }

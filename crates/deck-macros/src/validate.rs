@@ -76,7 +76,7 @@ pub enum IssueKind {
     #[error("this repeats without a delay, hundreds of times per second; add a wait")]
     LoopWithoutDelay,
     /// An endless loop in the release actions, which [`stop`](crate::MacroEngine::stop) lets finish.
-    #[error("release actions should come to an end; this repeats until the macro is cancelled")]
+    #[error("release actions should come to an end; this repeats until the macro is stopped")]
     EndlessRelease,
     /// Actions behind an endless loop or a stop.
     #[error("this never runs, because the action before it does not go on")]

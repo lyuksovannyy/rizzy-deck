@@ -22,7 +22,8 @@
 //!
 //! Two things behave a little differently on purpose. A one-shot macro that leaves a key down
 //! releases it when it ends, not when it is started the next time. And a capital letter as a key
-//! means the key alone, while xdotool also pressed Shift.
+//! means the key alone, while xdotool also pressed Shift. For symbols such as "plus" Shift is
+//! pressed here too, with the key that has the symbol on a US keyboard.
 
 use crate::apps::AppFilter;
 use crate::mic::{MicMute, MicRule, MicRules};
@@ -111,25 +112,36 @@ pub fn import_dir(dir: impl AsRef<Path>) -> Result<Vec<ImportedFile>, PushieErro
         .collect())
 }
 
-/// Imports one macro file.
+/// Imports one macro file. If it has no id that can be used here, the macro gets one made from that
+/// id and the file's name, the same with every import.
 pub fn import_file(path: impl AsRef<Path>) -> Result<Imported, PushieError> {
     let path = path.as_ref();
     let text = std::fs::read_to_string(path).map_err(|source| PushieError::Read {
         path: path.to_owned(),
         source,
     })?;
-    import_str(&text)
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    import(&text, &name)
 }
 
-/// Imports a macro from the text of its file.
+/// Imports a macro from the text of its file. If it has no id that can be used here, the macro gets
+/// one made from the text.
 pub fn import_str(yaml: &str) -> Result<Imported, PushieError> {
+    import(yaml, yaml)
+}
+
+/// `identity` tells macros without a usable id apart.
+fn import(yaml: &str, identity: &str) -> Result<Imported, PushieError> {
     // PyYAML writes the keys "y" and "n" without quotes, which are booleans to other parsers.
     let options = serde_saphyr::options! { strict_booleans: true };
     let document: Value = serde_saphyr::from_str_with_options(yaml, options)
         .map_err(|error| PushieError::Yaml(error.without_snippet().to_string()))?;
     match &document {
         Value::Object(fields) => {
-            let mut importer = Importer::default();
+            let mut importer = Importer {
+                identity,
+                notes: Vec::new(),
+            };
             let mut makro = importer.convert(fields);
             makro.origin = Some(Origin {
                 app: "pushie".into(),
@@ -144,12 +156,12 @@ pub fn import_str(yaml: &str) -> Result<Imported, PushieError> {
     }
 }
 
-#[derive(Default)]
-struct Importer {
+struct Importer<'a> {
+    identity: &'a str,
     notes: Vec<String>,
 }
 
-impl Importer {
+impl Importer<'_> {
     fn convert(&mut self, fields: &Map<String, Value>) -> Macro {
         let name = text(fields, "name").unwrap_or_else(|| "Unnamed Macro".into());
         let once = !flag(fields, "work_only_pressed", true);
@@ -189,7 +201,11 @@ impl Importer {
         if id.is_valid() {
             return id;
         }
-        let id = MacroId::random();
+        // Not random, so that a second import finds the first one.
+        let id = MacroId::new(format!(
+            "pushie_{:016x}",
+            stable_hash(&[&original, self.identity])
+        ));
         self.notes.push(format!(
             "the id {original:?} cannot be used; it is now {id}"
         ));
@@ -257,6 +273,15 @@ impl Importer {
     }
 }
 
+/// FNV-1a. The hashers of the standard library may give other results in another version of it.
+fn stable_hash(parts: &[&str]) -> u64 {
+    // 0xff is not in any text, so it keeps the parts apart.
+    let bytes = parts.iter().flat_map(|part| part.bytes().chain([0xff]));
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// Appends the counterpart of an action. Returns a note about differences, or why there is none.
 fn convert_action(
     kind: &str,
@@ -276,6 +301,11 @@ fn convert_action(
             if capital && kind != "key_release" {
                 note = Some(format!(
                     "pushie pressed Shift for the capital {name:?}; it is only the key now"
+                ));
+            }
+            if name.split('+').any(|key| is_numpad_function(key.trim())) {
+                note = Some(format!(
+                    "{name:?} is a key of the number pad, which only does this while NumLock is off"
                 ));
             }
             match kind {
@@ -458,11 +488,71 @@ fn action_key(name: &str) -> Option<Key> {
         .or_else(|| evdev_key(name))
 }
 
-/// "ctrl+shift+t", as xdotool takes it.
+/// Whether a keysym is what a key of the number pad does without NumLock, such as "KP_Home".
+fn is_numpad_function(name: &str) -> bool {
+    let function = name.strip_prefix("KP_").unwrap_or_default();
+    let functions = [
+        "Home",
+        "Left",
+        "Up",
+        "Right",
+        "Down",
+        "Page_Up",
+        "Prior",
+        "Page_Down",
+        "Next",
+        "End",
+        "Begin",
+        "Insert",
+        "Delete",
+    ];
+    functions.contains(&function)
+}
+
+/// Keysyms that take Shift, for which xdotool pressed it, with their key on a US keyboard.
+const SHIFTED_KEYSYMS: &[(&str, Key)] = &[
+    ("exclam", Key::Digit1),
+    ("at", Key::Digit2),
+    ("numbersign", Key::Digit3),
+    ("dollar", Key::Digit4),
+    ("percent", Key::Digit5),
+    ("asciicircum", Key::Digit6),
+    ("ampersand", Key::Digit7),
+    ("asterisk", Key::Digit8),
+    ("parenleft", Key::Digit9),
+    ("parenright", Key::Digit0),
+    ("underscore", Key::Minus),
+    ("plus", Key::Equal),
+    ("braceleft", Key::BracketLeft),
+    ("braceright", Key::BracketRight),
+    ("bar", Key::Backslash),
+    ("colon", Key::Semicolon),
+    ("quotedbl", Key::Quote),
+    ("asciitilde", Key::Backquote),
+    ("less", Key::Comma),
+    ("greater", Key::Period),
+    ("question", Key::Slash),
+    ("iso_left_tab", Key::Tab),
+];
+
+/// "ctrl+shift+t", as xdotool takes it. "plus" is Shift and the key.
 fn parse_chord(text: &str) -> Option<Vec<Key>> {
-    text.split('+')
-        .map(|name| action_key(name.trim()))
-        .collect()
+    let mut keys = Vec::new();
+    for name in text.split('+').map(str::trim) {
+        let shifted = SHIFTED_KEYSYMS
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name));
+        if let Some((_, key)) = shifted {
+            let has_shift = |key: &Key| key.as_modifier() == Some(Modifiers::SHIFT);
+            if !keys.iter().any(has_shift) {
+                keys.push(Key::ShiftLeft);
+            }
+            keys.push(*key);
+        } else {
+            keys.push(action_key(name)?);
+        }
+    }
+    Some(keys)
 }
 
 /// A hotkey of the evdev method: names of keys that are down together, in any order.
@@ -516,17 +606,18 @@ fn parse_xdg(text: &str) -> Option<Shortcut> {
     }
 }
 
-/// A volume as `pactl` takes it, as a linear factor: "0.8", "80%", "-6dB" or "65536". Relative ones
-/// such as "+5%" are not a volume.
+/// A volume as `pactl` takes it, as a linear factor: "0.8", "80%", "0dB" or "65536". With a sign in
+/// front, as in "+5%" or "-6dB", it is relative to the current one and not a volume.
 fn parse_volume(text: &str) -> Option<f64> {
     // Percentages and integers are on PulseAudio's cubic scale.
     let cubic = |volume: f64| volume * volume * volume;
     let text = text.trim();
+    if text.starts_with(['+', '-']) {
+        return None;
+    }
     let lower = text.to_ascii_lowercase();
     let volume = if let Some(db) = lower.strip_suffix("db") {
         10f64.powf(db.trim().parse::<f64>().ok()? / 20.0)
-    } else if text.starts_with(['+', '-']) {
-        return None;
     } else if let Some(percent) = text.strip_suffix('%') {
         cubic(percent.trim().parse::<f64>().ok()? / 100.0)
     } else if text.contains('.') {
@@ -777,6 +868,59 @@ actions:
     }
 
     #[test]
+    fn symbols_bring_their_shift() {
+        let import = |kind: &str, key: &str| {
+            let yaml =
+                format!("id: a\npress_actions:\n- {{type: {kind}, properties: {{key: {key}}}}}\n");
+            let Imported { makro, notes } = import_str(&yaml).unwrap();
+            (makro.press, notes)
+        };
+        for (name, key, modifiers) in [
+            ("plus", Key::Equal, Modifiers::SHIFT),
+            ("underscore", Key::Minus, Modifiers::SHIFT),
+            ("asterisk", Key::Digit8, Modifiers::SHIFT),
+            ("less", Key::Comma, Modifiers::SHIFT),
+            ("shift+at", Key::Digit2, Modifiers::SHIFT),
+            ("ctrl+plus", Key::Equal, Modifiers::CTRL | Modifiers::SHIFT),
+            ("minus", Key::Minus, Modifiers::NONE),
+        ] {
+            let tap = Action::KeyTap {
+                key,
+                modifiers,
+                hold_ms: None,
+            };
+            assert_eq!(import("key_tap", name), (vec![tap], vec![]), "{name}");
+        }
+        let keys = [Key::ShiftLeft, Key::Equal];
+        assert_eq!(
+            import("key_press", "plus").0,
+            keys.map(|key| Action::KeyDown { key })
+        );
+        assert_eq!(
+            import("key_release", "plus").0,
+            keys.map(|key| Action::KeyUp { key })
+        );
+        assert!(import("key_tap", "KP_Home").1[0].contains("NumLock"));
+        assert!(import("key_tap", "KP_7").1.is_empty());
+    }
+
+    #[test]
+    fn a_macro_without_a_usable_id_always_gets_the_same_one() {
+        let id = |yaml: &str, file: &str| import(yaml, file).unwrap().makro.id;
+        let first = id("id: My Macro", "a.yaml");
+        assert!(first.is_valid());
+        // It is in the files of users, so it must never change.
+        assert_eq!(first.as_str(), "pushie_f88c2f682d588025");
+        assert_eq!(first, id("id: My Macro\nname: renamed", "a.yaml"));
+        assert_ne!(first, id("id: My Macro", "b.yaml"));
+        assert_ne!(first, id("name: x", "a.yaml"));
+        assert_ne!(
+            import_str("name: x").unwrap().makro.id,
+            import_str("name: y").unwrap().makro.id
+        );
+    }
+
+    #[test]
     fn what_cannot_be_translated_becomes_a_comment() {
         let yaml = "
 id: a
@@ -836,7 +980,10 @@ press_actions:
         assert_eq!(parse_volume("50%"), Some(0.125));
         assert_eq!(parse_volume("65536"), Some(1.0));
         assert_eq!(parse_volume("0dB"), Some(1.0));
-        assert_eq!(parse_volume("+5%"), None);
+        assert!((parse_volume("20dB").unwrap() - 10.0).abs() < 1e-9);
+        for relative in ["+5%", "-5%", "+6dB", "-6dB", "-0.5"] {
+            assert_eq!(parse_volume(relative), None, "{relative}");
+        }
         assert_eq!(parse_volume("loud"), None);
         assert_eq!(parse_volume("inf."), None);
     }

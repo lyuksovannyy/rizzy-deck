@@ -12,21 +12,28 @@
 //!
 //! A release, or the second press of a toggle, takes effect at the next *wait*: a delay, a pause
 //! between typed characters, a program being waited for, or the start of another round of a repeat.
-//! Everything up to the first wait therefore happens however short the press was. Taps and clicks
-//! held for up to [`ATOMIC_HOLD_MS`] are not cut short. The release phase is cut short the same way
+//! Everything up to the first wait therefore happens however short the press was. Taps held for up
+//! to [`ATOMIC_HOLD_MS`] and up to [`ATOMIC_CLICKS`] clicks in a row are not cut short. The release phase is cut short the same way
 //! when the shortcut is pressed again: a push to talk that mutes 200 ms after the release stays
 //! open when it is pressed within that time. That only happens for a press that counts: when the
 //! focused app rules it out, the release actions run again from the start.
 //!
 //! [`MacroEngine::stop`] and [`MacroEngine::cancel`] take effect at the next action and in the
-//! middle of any wait.
+//! middle of any wait. After a stop the release actions still run, because they are what undoes the
+//! press actions. A stop that comes while they are running makes them hurry instead: all of them
+//! happen, but nothing waits any more and repeats end with the round they are in. Only a call to the
+//! host that does not return can then keep the macro active, and only a cancel ends that.
 //!
 //! # Held keys
 //!
 //! Every key and button that went down is on record until it goes up. What a run leaves down is
 //! released when its press phase ends and when its release phase ends, also after an error, a panic
-//! in the host or the drop of the engine; and once a run is stopped it cannot press anything more.
+//! in the host or the drop of the engine; and once a phase is stopped it cannot press anything more.
 //! When two macros hold the same key it goes up with the last of them.
+//!
+//! A release the [`InputSink`] fails or panics at stays on record as well. It is tried again
+//! whenever any macro lets go of its keys and with [`MacroEngine::stop_all`],
+//! [`MacroEngine::cancel_all`] and the drop of the engine.
 //!
 //! # Releases are never filtered
 //!
@@ -63,6 +70,10 @@ pub const DEFAULT_TAP_MS: u64 = 12;
 /// Taps held for up to this long, in milliseconds, are completed even when the macro is released in
 /// the middle.
 pub const ATOMIC_HOLD_MS: u64 = 50;
+
+/// So many clicks in a row are completed even when the macro is released in the middle; a longer
+/// series ends between two clicks.
+pub const ATOMIC_CLICKS: u32 = 3;
 
 /// The shortest round of an endless loop. Keeps a loop without a delay from using up a processor.
 pub const MIN_LOOP_PERIOD: Duration = Duration::from_millis(1);
@@ -217,6 +228,8 @@ enum Input {
 struct Hold {
     input: Input,
     session: u64,
+    /// Nobody wants it down any more, but releasing it has not worked yet. The session may be gone.
+    stuck: bool,
 }
 
 /// An active macro and its worker.
@@ -236,6 +249,8 @@ struct State {
     released: u64,
     /// The last run whose press phase should end at once.
     aborted: u64,
+    /// The last run whose release phase should not wait any more.
+    hurried: u64,
     /// The run the worker is at, 0 before the first.
     current: u64,
     /// The phase of the current run, `None` between runs.
@@ -287,6 +302,11 @@ impl State {
                 Phase::Release => at_wait && self.requested > run,
             }
     }
+
+    /// Whether `phase` of `run` goes on, but without waits.
+    fn is_hurried(&self, run: u64, phase: Phase) -> bool {
+        phase == Phase::Release && self.hurried >= run
+    }
 }
 
 /// Lets a [`Clock`] wait for the end of a phase.
@@ -301,6 +321,7 @@ impl Waiter for PhaseWaiter<'_> {
     fn wait(&self, timeout: Duration) -> bool {
         wait_until(&self.session.state, &self.session.changed, timeout, |s| {
             s.halted(self.run, self.phase, self.at_wait)
+                || (self.at_wait && s.is_hurried(self.run, self.phase))
         })
     }
 }
@@ -463,7 +484,8 @@ impl MacroEngine {
     }
 
     /// Ends the press phase of a macro at once and lets it run its release actions. A macro that is
-    /// in its release phase finishes it. Returns whether it was active.
+    /// in its release phase already does the rest of it without waiting. Returns whether it was
+    /// active.
     pub fn stop(&self, id: &str) -> bool {
         let session = self.inner.sessions.lock().get(id).cloned();
         match session {
@@ -475,13 +497,17 @@ impl MacroEngine {
         }
     }
 
-    /// [Stops](Self::stop) every macro. Use it as the panic button and before the app exits, there
-    /// followed by [`wait_idle`](Self::wait_idle).
+    /// [Stops](Self::stop) every macro. Use it before the app exits, followed by
+    /// [`wait_idle`](Self::wait_idle), and as a gentle panic button: what the press actions hold is
+    /// up when this returns, while the release actions run as usual, so that for example the
+    /// microphone gets muted. When they take too long, call it again to make them hurry.
+    /// [`cancel_all`](Self::cancel_all) is the button that waits for nothing.
     pub fn stop_all(&self) {
         let sessions: Vec<_> = self.inner.sessions.lock().values().cloned().collect();
         for session in sessions {
             self.inner.stop(&session);
         }
+        self.inner.release_stuck();
     }
 
     /// Ends a macro at once without its release actions. Its keys are up when this returns. Returns
@@ -507,6 +533,7 @@ impl MacroEngine {
         for session in sessions.into_values() {
             self.inner.cancel(&session);
         }
+        self.inner.release_stuck();
     }
 
     /// Blocks until no macro is active, or `timeout` of real time has passed. Returns whether none
@@ -595,10 +622,31 @@ impl fmt::Debug for MacroEngine {
     }
 }
 
+/// Ends a session whose worker dies of a panic nobody caught.
+struct Obituary<'a> {
+    inner: &'a Inner,
+    session: &'a Session,
+}
+
+impl Drop for Obituary<'_> {
+    fn drop(&mut self) {
+        // A worker that ends normally has done this already.
+        if std::thread::panicking() {
+            self.inner.release_all(self.session, None);
+            self.inner
+                .remove(&mut self.inner.sessions.lock(), self.session);
+        }
+    }
+}
+
 impl Inner {
     /// The worker thread of a session.
     fn work(&self, session: &Session) {
         IS_WORKER.set(true);
+        let _obituary = Obituary {
+            inner: self,
+            session,
+        };
         while let Some(next) = self.next_run(session) {
             let run = next.run;
             let mut runner = Runner::new(self, session, next);
@@ -645,6 +693,11 @@ impl Inner {
                 permitted,
             });
         }
+        self.remove(&mut sessions, session);
+        None
+    }
+
+    fn remove(&self, sessions: &mut BTreeMap<MacroId, Arc<Session>>, session: &Session) {
         // A cancelled session is gone already, and another may have its place.
         if sessions
             .get(&session.id)
@@ -653,7 +706,6 @@ impl Inner {
             sessions.remove(&session.id);
         }
         self.idle.notify_all();
-        None
     }
 
     /// Marks a run as over.
@@ -669,9 +721,13 @@ impl Inner {
         let last = run + u64::from(state.committed.is_some());
         state.requested = last;
         state.released = last;
+        // The numbers of the runs taken back will be given to new ones.
+        state.manual.retain(|run| *run <= last);
         let in_press = state.phase == Some(Phase::Press);
         if in_press {
             state.aborted = run;
+        } else {
+            state.hurried = last;
         }
         session.changed.notify_all();
         drop(state);
@@ -702,6 +758,8 @@ impl Inner {
         if session.state.lock().halted(run, phase, false) {
             return Err(run::Fault::Interrupted);
         }
+        // The new hold takes over from one whose release failed.
+        held.retain(|hold| hold.input != input || !hold.stuck);
         if !held
             .iter()
             .any(|hold| hold.input == input && hold.session == session.number)
@@ -710,6 +768,7 @@ impl Inner {
             held.push(Hold {
                 input,
                 session: session.number,
+                stuck: false,
             });
         }
         Ok(self.send(input, true)?)
@@ -718,15 +777,23 @@ impl Inner {
     /// Releases an input, unless another macro still holds it.
     fn release(&self, session: &Session, input: Input) -> Result<(), ActionError> {
         let mut held = self.held.lock();
-        held.retain(|hold| hold.input != input || hold.session != session.number);
-        if held.iter().any(|hold| hold.input == input) {
-            return Ok(());
+        for hold in held.iter_mut() {
+            hold.stuck |= hold.input == input && hold.session == session.number;
         }
-        self.send(input, false)
+        self.let_go(&mut held, input)
     }
 
-    /// Releases everything a session holds, last pressed first. With `only`, does nothing unless
-    /// the session is still in that phase.
+    /// Releases an input unless a session wants it down. It stays on record as stuck if that fails.
+    fn let_go(&self, held: &mut Vec<Hold>, input: Input) -> Result<(), ActionError> {
+        if !held.iter().any(|hold| hold.input == input && !hold.stuck) {
+            self.send(input, false)?;
+        }
+        held.retain(|hold| hold.input != input || !hold.stuck);
+        Ok(())
+    }
+
+    /// Releases everything a session holds, last pressed first, and what is stuck. With `only`, does
+    /// nothing unless the session is still in that phase. Never panics, whatever the sink does.
     fn release_all(&self, session: &Session, only: Option<(u64, Phase)>) {
         let mut held = self.held.lock();
         if let Some((run, phase)) = only {
@@ -735,13 +802,26 @@ impl Inner {
                 return;
             }
         }
-        while let Some(at) = held.iter().rposition(|h| h.session == session.number) {
-            let input = held.remove(at).input;
-            if held.iter().any(|hold| hold.input == input) {
-                continue;
-            }
-            if let Err(error) = self.send(input, false) {
-                log::error!("{input:?} of macro {} may be stuck: {error}", session.id);
+        for hold in held.iter_mut() {
+            hold.stuck |= hold.session == session.number;
+        }
+        self.let_go_of_stuck(&mut held);
+    }
+
+    /// Tries again what could not be released before.
+    fn release_stuck(&self) {
+        self.let_go_of_stuck(&mut self.held.lock());
+    }
+
+    fn let_go_of_stuck(&self, held: &mut Vec<Hold>) {
+        let stuck = held.iter().rev().filter(|hold| hold.stuck);
+        for input in stuck.map(|hold| hold.input).collect::<Vec<_>>() {
+            // One input the sink panics at must not keep the others down.
+            let result = catch_unwind(AssertUnwindSafe(|| self.let_go(held, input)));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::error!("{input:?} may be stuck: {error}"),
+                Err(_) => log::error!("{input:?} may be stuck: the input backend crashed"),
             }
         }
     }
@@ -750,7 +830,7 @@ impl Inner {
         self.held
             .lock()
             .iter()
-            .any(|hold| hold.input == input && hold.session == session.number)
+            .any(|hold| hold.input == input && hold.session == session.number && !hold.stuck)
     }
 
     fn send(&self, input: Input, down: bool) -> Result<(), ActionError> {

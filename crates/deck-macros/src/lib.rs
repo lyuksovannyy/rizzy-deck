@@ -25,6 +25,7 @@
 //! # use std::sync::Arc;
 //! # fn start(sink: Arc<dyn InputSink>, host: Arc<dyn MacroHost>) -> Result<(), Box<dyn std::error::Error>> {
 //! let library = MacroLibrary::open(&Paths::resolve()?)?;
+//! // Once, or when the user asks for it: macros deleted since the last import would come back.
 //! if let Some(dir) = pushie::default_dir() {
 //!     library.import_pushie(dir)?;
 //! }
@@ -67,8 +68,8 @@ pub mod validate;
 pub use apps::{AppFilter, FocusedApp};
 pub use catalog::{ActionCategory, ActionInfo, ActionKind, FieldError, FieldInfo, FieldKind};
 pub use engine::{
-    ATOMIC_HOLD_MS, Activation, ActiveMacro, DEFAULT_TAP_MS, EngineError, MIN_LOOP_PERIOD,
-    MacroEngine, MacroEvent, Outcome,
+    ATOMIC_CLICKS, ATOMIC_HOLD_MS, Activation, ActiveMacro, DEFAULT_TAP_MS, EngineError,
+    MIN_LOOP_PERIOD, MacroEngine, MacroEvent, Outcome,
 };
 pub use host::{ActionError, Clock, InputSink, Interrupt, MacroHost, SystemClock};
 pub use library::{ImportError, ImportReport, LibraryError, Loaded, MacroLibrary};
