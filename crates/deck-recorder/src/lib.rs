@@ -112,6 +112,7 @@ mod audio;
 mod builtin;
 mod compositor;
 mod disk;
+mod early;
 mod encoder;
 mod error;
 mod events;

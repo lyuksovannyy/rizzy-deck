@@ -126,6 +126,30 @@ impl IsoSource {
         self
     }
 
+    /// Whether both record the same thing, whatever they are called.
+    pub(crate) fn same_media(&self, other: &Self) -> bool {
+        match (&self.media, &other.media) {
+            (
+                IsoMedia::Video { source, audio, .. },
+                IsoMedia::Video {
+                    source: other_source,
+                    audio: other_audio,
+                    ..
+                },
+            ) => source == other_source && audio == other_audio,
+            (a, b) => a == b,
+        }
+    }
+
+    /// Whether both give the same file.
+    pub(crate) fn same_file(&self, other: &Self) -> bool {
+        let owner = |source: &Self| source.owner.as_ref().map(|owner| owner.user_id.clone());
+        self.media == other.media
+            && self.name == other.name
+            && self.label() == other.label()
+            && owner(self) == owner(other)
+    }
+
     pub(crate) fn kind(&self) -> TrackKind {
         match &self.media {
             IsoMedia::Video { source, .. } => TrackKind::of(source.kind()),
@@ -210,5 +234,22 @@ mod tests {
         assert_eq!(setup.sources[0].label(), "Ann");
         assert_eq!(setup.sources[0].kind(), TrackKind::StreamVideo);
         assert_eq!(setup.sources[1].kind(), TrackKind::LocalMic);
+
+        let stream = &setup.sources[0];
+        let mut other = stream.clone();
+        other.name = "Screen".into();
+        assert!(other.same_media(stream) && !other.same_file(stream));
+        other = stream.clone();
+        if let IsoMedia::Video { fps, .. } = &mut other.media {
+            *fps = Some(FrameRate::FPS_30);
+        }
+        assert!(other.same_media(stream) && !other.same_file(stream));
+        other = stream.clone();
+        if let Some(owner) = &mut other.owner {
+            owner.avatar = Some("new".into());
+        }
+        assert!(other.same_file(stream));
+        assert!(!other.with_audio("more").same_media(stream));
+        assert!(!setup.sources[1].same_media(stream));
     }
 }

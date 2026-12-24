@@ -3,22 +3,30 @@
 //! Feeding never blocks. A thread of its own writes to ffmpeg, from a queue with room for what piles
 //! up while an encoder starts or the disk is busy. When the queue is full, video frames are dropped
 //! and counted, never sound.
+//!
+//! The sound of an output has no holes. What is missing before the first sound of a track that starts
+//! late, or later on, is written as silence by that thread, a second at a time and only between what
+//! is live: an hour of silence takes the encoder a few seconds, during which no picture may wait. The
+//! file then has some of its sound further back than its pictures, which
+//! [`SOUND_DELAY`] is about. ffmpeg could fill the hole itself (`aresample=async=1`), but makes the
+//! silence in one piece in memory, 3 GB for an hour, and fails to beyond 46 minutes. It only gets to
+//! correct rounded times.
 
 use crate::audio::Stereo;
 use crate::encoder::{AudioFileFormat, Encoder, INPUT_ARGS, Quality};
 use crate::error::RecorderError;
 use crate::ffmpeg::{Ffmpeg, last_words, wait};
 use crate::mkv::{Demuxer, Item, RawVideo, feed_block, feed_header};
-use crate::timeline::time_of_sample;
+use crate::timeline::{SAMPLE_RATE, time_of_sample};
 use bytes::Bytes;
-use flume::{Receiver, Sender};
+use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,6 +36,14 @@ const MAX_QUEUED_VIDEO: u64 = 256 << 20;
 const MAX_QUEUED_AUDIO: u64 = 64 << 20;
 /// An ffmpeg that takes nothing for this long is stuck.
 const STALL: Duration = Duration::from_secs(20);
+/// Samples of silence written at once.
+const SILENCE: u64 = SAMPLE_RATE as u64;
+/// The bytes of a sample of a raw stream.
+pub(crate) const SAMPLE_BYTES: usize = size_of::<Stereo>();
+/// If there was more silence to write than this, the sound can be so far behind the pictures in the
+/// file that players have trouble, and the finished file is worth sorting. ffmpeg's muxer waits this
+/// long for a stream before it writes the others.
+pub(crate) const SOUND_DELAY: Duration = Duration::from_secs(10);
 
 /// The picture part of a pipeline.
 #[derive(Debug, Clone)]
@@ -44,6 +60,17 @@ pub(crate) struct AudioPart {
     pub codec_args: Vec<String>,
 }
 
+/// Where the sound of an output begins.
+#[derive(Debug, Default)]
+pub(crate) struct SoundStart {
+    /// The sample at which every stream begins, with silence if there is nothing yet. With the first
+    /// sound if absent.
+    pub from: Option<u64>,
+    /// Sound recorded before, for the first stream from that sample on: raw samples in blocks. It is
+    /// closed at the end.
+    pub earlier: Option<Receiver<Vec<u8>>>,
+}
+
 pub(crate) type PacketSink = Box<dyn FnMut(Item) + Send>;
 
 /// Where the result goes.
@@ -54,8 +81,10 @@ pub(crate) enum Output {
 }
 
 enum Input {
-    Video(Duration, Bytes, u64),
-    Audio(u8, Duration, Vec<u8>),
+    /// The time, and whether it counts for the queue and the speed.
+    Video(Duration, Bytes, bool),
+    /// The stream and its sample.
+    Audio(usize, u64, Vec<u8>),
 }
 
 #[derive(Default)]
@@ -63,13 +92,66 @@ struct Shared {
     queued_video: AtomicU64,
     queued_audio: AtomicU64,
     dropped: AtomicU64,
-    /// The bits of an `f32`; zero for unknown.
-    speed: AtomicU32,
+    /// Whether old sound is being written, for which live sound has to wait.
+    filling: AtomicBool,
+    meter: Mutex<Meter>,
     /// Everything was written, so that the end of ffmpeg is no failure.
     complete: AtomicBool,
     broken: AtomicBool,
     progress: Mutex<Option<Instant>>,
     messages: Mutex<VecDeque<String>>,
+}
+
+/// Measures whether the encoder keeps up: what part of the pictures of the last seconds it took.
+///
+/// ffmpeg takes only a few pictures ahead of its encoder, so what it took is what it encoded, give or
+/// take a constant number. Its own `speed` is of no use here, as that is the average since the start
+/// with all waiting and pauses.
+#[derive(Debug, Default)]
+struct Meter {
+    now: Reading,
+    history: VecDeque<Reading>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Reading {
+    /// The time of the last picture.
+    at: Duration,
+    /// Pictures there were, with those there was no room for.
+    offered: u64,
+    /// Pictures ffmpeg took.
+    taken: u64,
+}
+
+impl Meter {
+    /// How far back it looks, in recorded time, so that pauses do not count.
+    const WINDOW: Duration = Duration::from_secs(4);
+    const STEP: Duration = Duration::from_millis(250);
+
+    fn offer(&mut self, at: Duration) {
+        self.now.at = self.now.at.max(at);
+        self.now.offered += 1;
+        // Before the first one is taken, ffmpeg is still starting.
+        let last = self.history.back();
+        if self.now.taken > 0 && last.is_none_or(|last| last.at + Self::STEP <= self.now.at) {
+            self.history.push_back(self.now);
+            let limit = self.now.at.saturating_sub(Self::WINDOW);
+            while self.history.get(1).is_some_and(|next| next.at <= limit) {
+                self.history.pop_front();
+            }
+        }
+    }
+
+    /// 1 if it keeps up, less if not.
+    fn speed(&self) -> Option<f32> {
+        let (first, last) = (self.history.front()?, self.history.back()?);
+        if last.at - first.at < Duration::from_secs(1) {
+            return None;
+        }
+        let offered = (last.offered - first.offered).max(1) as f32;
+        // More than all of them when it catches up.
+        Some(((last.taken - first.taken) as f32 / offered).min(1.0))
+    }
 }
 
 /// A running ffmpeg.
@@ -79,7 +161,6 @@ pub(crate) struct Pipeline {
     child: Child,
     writer: Option<JoinHandle<()>>,
     readers: Vec<JoinHandle<()>>,
-    has_video: bool,
 }
 
 /// The whole command line after the program.
@@ -90,13 +171,7 @@ pub(crate) fn arguments(
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let own = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    args.extend(own(&[
-        "-nostats",
-        "-stats_period",
-        "0.5",
-        "-progress",
-        "pipe:2",
-    ]));
+    args.push("-nostats".to_owned());
     if let Some(video) = video {
         args.extend(video.encoder.device_args());
     }
@@ -121,13 +196,19 @@ pub(crate) fn arguments(
     }
     if !audio.titles.is_empty() {
         args.extend(audio.codec_args.iter().cloned());
-        // Fills gaps with silence; in a file also from its beginning to the first sound.
+        // Gaps are filled before; this keeps rounded times from adding up.
         let start = match output {
             Output::Packets(_) => "",
             _ => ":first_pts=0",
         };
+        let blocks = even_blocks(match output {
+            Output::AudioFile(..) => 4096,
+            _ => 1024,
+        });
         args.push("-af".to_owned());
-        args.push(format!("aresample=async=1:min_hard_comp=0.01{start}"));
+        args.push(format!(
+            "aresample=async=1:min_hard_comp=0.01{start},{blocks}"
+        ));
     }
     args.extend(own(&["-max_muxing_queue_size", "4096"]));
     match output {
@@ -148,6 +229,12 @@ pub(crate) fn arguments(
     args
 }
 
+/// The filter that makes blocks of this many samples, whatever comes in. The FLAC encoder takes the
+/// size of the first block for all of them, and fails if it is below 16.
+pub(crate) fn even_blocks(samples: u32) -> String {
+    format!("asetnsamples=n={samples}:p=0")
+}
+
 /// A path as ffmpeg takes it: without the prefix, a name with a colon would be a protocol.
 pub(crate) fn file_argument(path: &std::path::Path) -> String {
     format!("file:{}", path.display())
@@ -159,6 +246,7 @@ impl Pipeline {
         video: Option<&VideoPart>,
         audio: &AudioPart,
         output: Output,
+        sound: SoundStart,
     ) -> Result<Self, RecorderError> {
         let args = arguments(video, audio, &output);
         log::debug!("ffmpeg {}", args.join(" "));
@@ -204,12 +292,22 @@ impl Pipeline {
             }
             let stdin = child.stdin.take();
             let header = feed_header(video.map(|video| video.raw), audio.titles.len());
+            let mut earlier = sound.earlier;
+            let first = if video.is_some() { 2 } else { 1 };
+            let sounds = (0..audio.titles.len())
+                .map(|stream| SoundWriter {
+                    track: first + stream as u8,
+                    position: sound.from,
+                    waiting: VecDeque::new(),
+                    earlier: earlier.take(),
+                })
+                .collect();
             let shared = shared.clone();
             spawn(
                 "deck-ffmpeg-in",
                 Box::new(move || {
                     if let Some(stdin) = stdin {
-                        write_input(stdin, &header, &rx, &shared);
+                        write_input(stdin, &header, &rx, sounds, &shared);
                     }
                 }),
             )
@@ -228,7 +326,6 @@ impl Pipeline {
             child,
             writer: Some(writer),
             readers,
-            has_video: video.is_some(),
         })
     }
 
@@ -243,18 +340,20 @@ impl Pipeline {
     pub fn push_video(&self, at: Duration, picture: Bytes) -> bool {
         let size = picture.len() as u64;
         let queued = self.shared.queued_video.fetch_add(size, Ordering::Relaxed);
-        if queued > 0 && queued + size > MAX_QUEUED_VIDEO {
+        let accepted = queued == 0 || queued + size <= MAX_QUEUED_VIDEO;
+        self.shared.meter.lock().offer(at);
+        if accepted {
+            self.send(Input::Video(at, picture, true));
+        } else {
             self.shared.queued_video.fetch_sub(size, Ordering::Relaxed);
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
         }
-        self.send(Input::Video(at, picture, size));
-        true
+        accepted
     }
 
-    /// Adds a picture that is in memory anyway, however many are waiting.
-    pub fn push_shared_video(&self, at: Duration, picture: Bytes) {
-        self.send(Input::Video(at, picture, 0));
+    /// Adds a picture that stands for the time before the live ones, however many are waiting.
+    pub fn push_filler(&self, at: Duration, picture: Bytes) {
+        self.send(Input::Video(at, picture, false));
     }
 
     /// Adds sound for the given audio stream, beginning at a sample of the recording.
@@ -265,8 +364,19 @@ impl Pipeline {
         }
         let size = data.len() as u64;
         self.shared.queued_audio.fetch_add(size, Ordering::Relaxed);
-        let track = stream as u8 + if self.has_video { 2 } else { 1 };
-        self.send(Input::Audio(track, time_of_sample(at), data));
+        self.send(Input::Audio(stream, at, data));
+    }
+
+    #[cfg(test)]
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// What ffmpeg has to say, also after the end.
+    #[cfg(test)]
+    pub fn messages(&self) -> impl Fn() -> Vec<String> + use<> {
+        let shared = self.shared.clone();
+        move || shared.messages.lock().iter().cloned().collect()
     }
 
     /// Frames there was no room for.
@@ -274,10 +384,9 @@ impl Pipeline {
         self.shared.dropped.load(Ordering::Relaxed)
     }
 
-    /// How fast ffmpeg says it is, once it knows.
+    /// The part of the last seconds that was encoded in time, once that is known.
     pub fn speed(&self) -> Option<f32> {
-        let speed = f32::from_bits(self.shared.speed.load(Ordering::Relaxed));
-        (speed > 0.0).then_some(speed)
+        self.shared.meter.lock().speed()
     }
 
     /// Why it no longer works, if so.
@@ -287,7 +396,8 @@ impl Pipeline {
             .progress
             .lock()
             .is_some_and(|since| since.elapsed() > STALL)
-            || self.shared.queued_audio.load(Ordering::Relaxed) > MAX_QUEUED_AUDIO;
+            || (self.shared.queued_audio.load(Ordering::Relaxed) > MAX_QUEUED_AUDIO
+                && !self.shared.filling.load(Ordering::Relaxed));
         if stuck {
             let _ = self.child.kill();
             return Some("ffmpeg stopped responding".to_owned());
@@ -343,7 +453,100 @@ impl Drop for Pipeline {
     }
 }
 
-fn write_input(stdin: ChildStdin, header: &[u8], input: &Receiver<Input>, shared: &Shared) {
+/// One stream of sound on its way into ffmpeg, without holes.
+struct SoundWriter {
+    /// Its number in the raw stream.
+    track: u8,
+    /// The sample up to which it is written; `None` before it has begun.
+    position: Option<u64>,
+    /// Live sound that has to wait until everything before it is written.
+    waiting: VecDeque<(u64, Vec<u8>)>,
+    earlier: Option<Receiver<Vec<u8>>>,
+}
+
+impl SoundWriter {
+    /// Whether there is something to write before the next live sound. Earlier sound that is not
+    /// needed to get there is still written at the end, when nothing more comes.
+    fn is_behind(&self, at_end: bool) -> bool {
+        !self.waiting.is_empty() || (at_end && self.earlier.is_some())
+    }
+
+    /// Writes live sound, or keeps it if it does not continue what is there.
+    fn push(&mut self, at: u64, data: Vec<u8>, out: &mut impl Write, shared: &Shared) -> Written {
+        let continues = self.position.is_none_or(|position| at <= position);
+        if self.waiting.is_empty() && self.earlier.is_none() && continues {
+            return self.write_live(at, &data, out, shared);
+        }
+        self.waiting.push_back((at, data));
+        Ok(())
+    }
+
+    fn write_live(
+        &mut self,
+        at: u64,
+        data: &[u8],
+        out: &mut impl Write,
+        shared: &Shared,
+    ) -> Written {
+        feed_block(out, self.track, time_of_sample(at), data)?;
+        self.position = Some(at + (data.len() / SAMPLE_BYTES) as u64);
+        let size = data.len() as u64;
+        shared.queued_audio.fetch_sub(size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Writes the next piece of what is waiting or missing. Returns whether there was one; if not,
+    /// it has waited up to `patience` for earlier sound.
+    fn catch_up(
+        &mut self,
+        patience: Duration,
+        out: &mut impl Write,
+        shared: &Shared,
+    ) -> std::io::Result<bool> {
+        let target = self.waiting.front().map(|(at, _)| *at);
+        let position = self.position.or(target).unwrap_or(0);
+        if target.is_some_and(|target| target <= position)
+            && let Some((at, data)) = self.waiting.pop_front()
+        {
+            // Whatever is left of it was not before this.
+            self.earlier = None;
+            self.write_live(at, &data, out, shared)?;
+            return Ok(true);
+        }
+        let missing = target.map(|target| target - position);
+        let mut block = Vec::new();
+        if let Some(earlier) = &self.earlier {
+            match earlier.recv_timeout(patience) {
+                Ok(data) => block = data,
+                Err(RecvTimeoutError::Timeout) => return Ok(false),
+                Err(RecvTimeoutError::Disconnected) => self.earlier = None,
+            }
+        }
+        if block.is_empty() {
+            // Without a target there is nothing to be silent for.
+            let samples = missing.unwrap_or(0).min(SILENCE);
+            block.resize(samples as usize * SAMPLE_BYTES, 0);
+        } else if let Some(missing) = missing {
+            let room = usize::try_from(missing).unwrap_or(usize::MAX);
+            block.truncate(room.saturating_mul(SAMPLE_BYTES));
+        }
+        if !block.is_empty() {
+            feed_block(out, self.track, time_of_sample(position), &block)?;
+            self.position = Some(position + (block.len() / SAMPLE_BYTES) as u64);
+        }
+        Ok(true)
+    }
+}
+
+type Written = std::io::Result<()>;
+
+fn write_input(
+    stdin: ChildStdin,
+    header: &[u8],
+    input: &Receiver<Input>,
+    mut sounds: Vec<SoundWriter>,
+    shared: &Shared,
+) {
     #[cfg(target_os = "linux")]
     {
         // The default of 64 kB means dozens of switches between the programs for each frame. More
@@ -352,26 +555,52 @@ fn write_input(stdin: ChildStdin, header: &[u8], input: &Receiver<Input>, shared
     }
     // Collects the small headers; frames are larger than the buffer and go straight through.
     let mut out = BufWriter::with_capacity(16 << 10, stdin);
-    let mut write = || -> std::io::Result<()> {
+    let mut write = || -> Written {
         out.write_all(header)?;
         out.flush()?;
-        for item in input {
-            *shared.progress.lock() = Some(Instant::now());
-            match item {
-                Input::Video(at, data, size) => {
-                    feed_block(&mut out, 1, at, &data)?;
-                    shared.queued_video.fetch_sub(size, Ordering::Relaxed);
+        let mut open = true;
+        loop {
+            let behind = sounds.iter().any(|sound| sound.is_behind(!open));
+            shared.filling.store(behind, Ordering::Relaxed);
+            let item = match (open, behind) {
+                (true, true) => input.try_recv(),
+                (true, false) => {
+                    // Waiting for the next live thing is no stall.
+                    *shared.progress.lock() = None;
+                    input.recv().map_err(TryRecvError::from)
                 }
-                Input::Audio(track, at, data) => {
-                    feed_block(&mut out, track, at, &data)?;
-                    let size = data.len() as u64;
-                    shared.queued_audio.fetch_sub(size, Ordering::Relaxed);
+                (false, true) => Err(TryRecvError::Disconnected),
+                (false, false) => break,
+            };
+            *shared.progress.lock() = Some(Instant::now());
+            open = !matches!(item, Err(TryRecvError::Disconnected));
+            let live = item.is_ok();
+            match item {
+                Ok(Input::Video(at, data, counts)) => {
+                    feed_block(&mut out, 1, at, &data)?;
+                    if counts {
+                        let size = data.len() as u64;
+                        shared.queued_video.fetch_sub(size, Ordering::Relaxed);
+                        shared.meter.lock().now.taken += 1;
+                    }
+                }
+                Ok(Input::Audio(stream, at, data)) => {
+                    if let Some(sound) = sounds.get_mut(stream) {
+                        sound.push(at, data, &mut out, shared)?;
+                    }
+                }
+                Err(_) => {}
+            }
+            // One piece after each live thing, so that both get on whatever the load.
+            let patience = Duration::from_millis(if live { 0 } else { 5 });
+            for sound in &mut sounds {
+                if sound.is_behind(!open) {
+                    sound.catch_up(patience, &mut out, shared)?;
                 }
             }
             if input.is_empty() {
                 out.flush()?;
             }
-            *shared.progress.lock() = None;
         }
         out.flush()
     };
@@ -385,27 +614,13 @@ fn write_input(stdin: ChildStdin, header: &[u8], input: &Receiver<Input>, shared
     *shared.progress.lock() = None;
 }
 
-/// Reads the reports of `-progress` and keeps the last real messages.
+/// Keeps the last messages.
 fn read_messages(stderr: impl Read, shared: &Shared) {
-    const KEYS: [&str; 11] = [
-        "frame", "fps", "stream", "bitrate", "total", "out", "dup", "drop", "speed", "progress", "",
-    ];
     for line in BufReader::new(stderr).split(b'\n') {
         let Ok(line) = line else {
             return;
         };
         let line = String::from_utf8_lossy(&line).trim().to_owned();
-        if let Some((key, value)) = line.split_once('=')
-            && !key.contains(' ')
-            && KEYS.contains(&key.split('_').next().unwrap_or_default())
-        {
-            if key == "speed" {
-                let speed = value.trim().trim_end_matches('x').trim();
-                let speed: f32 = speed.parse().unwrap_or(0.0);
-                shared.speed.store(speed.to_bits(), Ordering::Relaxed);
-            }
-            continue;
-        }
         if line.is_empty() {
             continue;
         }
@@ -501,12 +716,170 @@ mod tests {
     }
 
     #[test]
-    fn messages_are_told_from_progress() {
+    fn the_last_messages_are_kept() {
         let shared = Shared::default();
-        let text = "frame=3\nout_time=00:00\nspeed=1.02x\n[x] bad option a=b\nprogress=end\n";
+        let text: String = (0..40).map(|n| format!("line {n}\n\n")).collect();
         read_messages(text.as_bytes(), &shared);
-        assert_eq!(f32::from_bits(shared.speed.load(Ordering::Relaxed)), 1.02);
-        assert_eq!(*shared.messages.lock(), ["[x] bad option a=b"]);
+        let messages = shared.messages.lock();
+        assert_eq!((messages.len(), messages[0].as_str()), (30, "line 10"));
+    }
+
+    /// The speed at the end of feeding `seconds` at 60 fps to an encoder that makes `fps`, with
+    /// room for 80 frames.
+    fn measured(meter: &mut Meter, from: u64, seconds: u64, fps: u64) -> Option<f32> {
+        let rate = FrameRate::FPS_60;
+        let (mut waiting, mut budget) = (0, 0);
+        for n in from * 60..(from + seconds) * 60 {
+            budget += fps;
+            meter.offer(rate.time_of(n));
+            if waiting < 80 {
+                waiting += 1;
+            }
+            while budget >= 60 && waiting > 0 {
+                meter.now.taken += 1;
+                waiting -= 1;
+                budget -= 60;
+            }
+            budget = budget.min(60);
+        }
+        meter.speed()
+    }
+
+    #[test]
+    fn the_speed_says_whether_it_keeps_up() {
+        let mut meter = Meter::default();
+        assert_eq!(meter.speed(), None);
+        let speed = measured(&mut meter, 0, 3, 60).unwrap();
+        assert!(speed > 0.98, "{speed}");
+        // A pause and a late start are only jumps in the clock on the wall, not here.
+        assert!(measured(&mut meter, 3, 1, 90).unwrap() > 0.98);
+        // First the queue grows, then frames are dropped; both count.
+        for seconds in [6, 30] {
+            let speed = measured(&mut Meter::default(), 3600, seconds, 30).unwrap();
+            assert!((0.45..0.55).contains(&speed), "{speed} after {seconds} s");
+        }
+    }
+
+    fn sound(position: Option<u64>, earlier: Option<Receiver<Vec<u8>>>) -> SoundWriter {
+        SoundWriter {
+            track: 1,
+            position,
+            waiting: VecDeque::new(),
+            earlier,
+        }
+    }
+
+    /// Everything written: the sample it begins at, its samples and the first byte.
+    fn written(mut stream: &[u8]) -> Vec<(u64, usize, u8)> {
+        let mut found = Vec::new();
+        while !stream.is_empty() {
+            // As `feed_block` writes it: 12 bytes, the time, 9 bytes, the head of the block.
+            let micros = u64::from_be_bytes(stream[21..29].try_into().unwrap());
+            let size = u64::from_be_bytes(stream[4..12].try_into().unwrap()) & !(1 << 56);
+            let data = &stream[42..12 + size as usize];
+            let sample = crate::timeline::sample_at(Duration::from_micros(micros));
+            found.push((sample, data.len() / SAMPLE_BYTES, data[0]));
+            stream = &stream[12 + size as usize..];
+        }
+        found
+    }
+
+    #[test]
+    fn holes_are_filled_in_pieces_and_earlier_sound_goes_first() {
+        let shared = Shared::default();
+        let none = Duration::ZERO;
+        let live = |samples: usize| vec![7; samples * SAMPLE_BYTES];
+        let mut out = Vec::new();
+        let mut writer = sound(Some(0), None);
+        writer.push(100_000, live(960), &mut out, &shared).unwrap();
+        writer.push(100_960, live(960), &mut out, &shared).unwrap();
+        assert!(out.is_empty());
+        while writer.is_behind(false) {
+            assert!(writer.catch_up(none, &mut out, &shared).unwrap());
+        }
+        writer.push(101_920, live(960), &mut out, &shared).unwrap();
+        assert_eq!(
+            written(&out),
+            [
+                (0, 48_000, 0),
+                (48_000, 48_000, 0),
+                (96_000, 4000, 0),
+                (100_000, 960, 7),
+                (100_960, 960, 7),
+                (101_920, 960, 7),
+            ]
+        );
+
+        // Without a start it begins with the first sound.
+        out.clear();
+        let mut writer = sound(None, None);
+        writer.push(100_000, live(960), &mut out, &shared).unwrap();
+        assert_eq!(written(&out), [(100_000, 960, 7)]);
+
+        // Earlier sound that ends too soon is followed by silence, and too much is cut off.
+        for (blocks, want) in [
+            (1, [(0, 40_000, 5), (40_000, 10_000, 0), (50_000, 960, 7)]),
+            (2, [(0, 40_000, 5), (40_000, 10_000, 5), (50_000, 960, 7)]),
+        ] {
+            out.clear();
+            let (tx, rx) = flume::bounded(4);
+            let mut writer = sound(Some(0), Some(rx));
+            assert!(!writer.is_behind(false), "live pictures come first");
+            writer.push(50_000, live(960), &mut out, &shared).unwrap();
+            assert!(!writer.catch_up(none, &mut out, &shared).unwrap());
+            for _ in 0..blocks {
+                tx.send(vec![5; 40_000 * SAMPLE_BYTES]).unwrap();
+            }
+            drop(tx);
+            while writer.is_behind(true) {
+                writer.catch_up(none, &mut out, &shared).unwrap();
+            }
+            assert_eq!(written(&out), want);
+        }
+
+        // If nothing live comes any more, it is written all the same.
+        out.clear();
+        let (tx, rx) = flume::bounded(4);
+        let mut writer = sound(Some(0), Some(rx));
+        tx.send(vec![5; 40_000 * SAMPLE_BYTES]).unwrap();
+        drop(tx);
+        while writer.is_behind(true) {
+            writer.catch_up(none, &mut out, &shared).unwrap();
+        }
+        assert_eq!(written(&out), [(0, 40_000, 5)]);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn takes_sound_in_pieces_of_any_size() {
+        let ffmpeg = Ffmpeg::locate(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for format in [
+            AudioFileFormat::Flac,
+            AudioFileFormat::Wav,
+            AudioFileFormat::Mp3,
+            AudioFileFormat::Ogg,
+        ] {
+            let path = dir.path().join(format!("a.{}", format.extension()));
+            let output = Output::AudioFile(path.clone(), format);
+            let part = AudioPart {
+                titles: vec!["a".into()],
+                codec_args: format.codec_args(128),
+            };
+            let start = SoundStart {
+                from: Some(0),
+                earlier: None,
+            };
+            let pipeline = Pipeline::start(&ffmpeg, None, &part, output, start).unwrap();
+            let mut at = 0;
+            for len in [6, 1, 76, 966].into_iter().chain([991; 50]) {
+                pipeline.push_audio(0, at, &vec![[0.1; 2]; len]);
+                at += len as u64;
+                thread::sleep(Duration::from_millis(2));
+            }
+            pipeline.finish().unwrap();
+            assert!(path.metadata().unwrap().len() > 1000, "{format:?}");
+        }
     }
 
     #[test]
@@ -516,7 +889,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.mkv");
         let output = Output::Matroska(path.clone());
-        let pipeline = Pipeline::start(&ffmpeg, Some(&video()), &audio(&["a"]), output).unwrap();
+        let pipeline = Pipeline::start(
+            &ffmpeg,
+            Some(&video()),
+            &audio(&["a"]),
+            output,
+            SoundStart::default(),
+        )
+        .unwrap();
         let picture = Bytes::from(vec![100; 64 * 64 * 3 / 2]);
         for n in 0..30 {
             assert!(pipeline.push_video(FrameRate::FPS_30.time_of(n), picture.clone()));
@@ -526,7 +906,14 @@ mod tests {
         assert!(path.metadata().unwrap().len() > 1000);
 
         let output = Output::Matroska(dir.path().join("missing/a.mkv"));
-        let mut broken = Pipeline::start(&ffmpeg, Some(&video()), &audio(&[]), output).unwrap();
+        let mut broken = Pipeline::start(
+            &ffmpeg,
+            Some(&video()),
+            &audio(&[]),
+            output,
+            SoundStart::default(),
+        )
+        .unwrap();
         broken.push_video(Duration::ZERO, picture);
         let end = Instant::now() + Duration::from_secs(5);
         while broken.failure().is_none() && Instant::now() < end {

@@ -15,6 +15,16 @@ pub enum RecorderError {
         /// How to install it on this operating system.
         hint: String,
     },
+    /// The ffmpeg on this computer lacks something the recorder needs.
+    #[error("ffmpeg {version} at {} is too old, 5.1 or newer is needed. {hint}", path.display())]
+    FfmpegTooOld {
+        /// Its version.
+        version: String,
+        /// Where it is.
+        path: PathBuf,
+        /// How to install a newer one on this operating system.
+        hint: String,
+    },
     /// ffmpeg ran and failed.
     #[error("{what} failed: {message}")]
     Ffmpeg {
@@ -28,7 +38,7 @@ pub enum RecorderError {
     NoEncoder {
         /// The codec asked for.
         codec: String,
-        /// What was tried.
+        /// What was tried, and what ffmpeg said to it.
         reason: String,
     },
     /// A file or process operation failed.
@@ -116,16 +126,32 @@ pub const fn ffmpeg_install_hint(platform: Platform) -> &'static str {
     }
 }
 
-/// Why a source could not be opened. Opening is tried again while the source is in use.
+/// Why a source could not be opened.
+///
+/// While the source is in use, opening is tried again after a time that grows from 1.5 to 10
+/// seconds, but not after [`Denied`](Self::Denied) and [`Unsupported`](Self::Unsupported): these stay
+/// until [`RecorderHandle::retry_source`](crate::RecorderHandle::retry_source) or `retry_audio` is
+/// called, or until nobody uses the source any more and somebody starts to.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceError {
     /// It does not exist now: an unplugged camera, a closed window, a user who left.
     #[error("{0} is not available")]
     NotFound(String),
-    /// Nothing here can open this kind of source.
+    /// The user or the system refused, for example in the dialog of the Wayland screen-cast portal.
+    /// It is not tried again by itself, as that would show the dialog again and again.
+    #[error("{0}")]
+    Denied(String),
+    /// Nothing here can open this kind of source. It is not tried again by itself.
     #[error("{0} sources are not supported")]
     Unsupported(String),
     /// It exists and does not work.
     #[error("{0}")]
     Failed(String),
+}
+
+impl SourceError {
+    /// Whether trying again could help without anybody doing something.
+    pub(crate) const fn may_pass(&self) -> bool {
+        matches!(self, Self::NotFound(_) | Self::Failed(_))
+    }
 }

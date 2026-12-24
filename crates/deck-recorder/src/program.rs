@@ -149,6 +149,13 @@ impl Drop for FormatLock {
 }
 
 impl State {
+    /// Size and frame rate of the scene that is on or about to be.
+    fn wanted_format(&self) -> (CanvasSize, FrameRate) {
+        let pending = self.pending.as_ref().map(|pending| &pending.scene);
+        let scene = pending.unwrap_or(&self.scene);
+        (scene.canvas.even(), scene.fps)
+    }
+
     /// Opens the sources of the scenes in use and closes all others.
     fn update_sources(&mut self, hub: &SourceHub) {
         let scenes = [
@@ -185,8 +192,10 @@ impl State {
 
     /// The format to draw in. It follows the scene unless it is locked.
     fn update_format(&mut self) -> Format {
-        let size = self.scene.canvas.even();
-        let rate = self.scene.fps;
+        self.follow_format((self.scene.canvas.even(), self.scene.fps))
+    }
+
+    fn follow_format(&mut self, (size, rate): (CanvasSize, FrameRate)) -> Format {
         match self.format {
             Some(format) if self.locks > 0 || (format.size, format.rate) == (size, rate) => format,
             old => {
@@ -231,16 +240,31 @@ impl Program {
         })
     }
 
-    /// Fixes size and frame rate, and wakes the sources.
+    /// Fixes size and frame rate, and wakes the sources. If a scene is about to be switched to, it
+    /// decides.
     pub fn lock_format(&self) -> FormatLock {
         let mut state = self.shared.state.lock();
-        let format = state.update_format();
+        let wanted = state.wanted_format();
+        let format = state.follow_format(wanted);
         state.locks += 1;
         state.update_sources(&self.shared.hub);
         self.shared.wake.notify_all();
         FormatLock {
             shared: self.shared.clone(),
             format,
+        }
+    }
+
+    /// Size and frame rate of the active scene, which the program has unless it is locked.
+    pub fn wanted_format(&self) -> (CanvasSize, FrameRate) {
+        self.shared.state.lock().wanted_format()
+    }
+
+    /// Waits until nobody holds the format any more, or for `patience`.
+    pub fn wait_for_unlock(&self, patience: Duration) {
+        let end = Instant::now() + patience;
+        while self.shared.state.lock().locks > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -570,7 +594,18 @@ mod tests {
         let seen = wait_for(&frames, |p| p == [0, 0, 0, 255]);
         assert_eq!(seen.last().map(|f| (f.width(), f.height())), Some((32, 18)));
         assert_eq!(program.lock_format().format, lock.format);
+        let square = (CanvasSize::new(640, 640), FrameRate::FPS_30);
+        assert_eq!(program.wanted_format(), square);
         drop(lock);
+        program.wait_for_unlock(Duration::ZERO);
+        // Also while the next scene still waits for its sources.
+        let mut slow = colored(Rgb::new(0, 255, 0));
+        slow.canvas = CanvasSize::new(100, 100);
+        program.switch(slow, Duration::ZERO);
+        assert_eq!(program.lock_format().format.size, CanvasSize::new(100, 100));
+        let mut large = colored(Rgb::new(0, 255, 0));
+        large.canvas = CanvasSize::new(640, 640);
+        program.switch(large, Duration::ZERO);
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until {
             let frame = frames.recv_timeout(Duration::from_secs(5)).unwrap();

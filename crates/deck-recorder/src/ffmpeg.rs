@@ -23,7 +23,8 @@
 //! crashes, the pipe closes, which ffmpeg takes for the end of the stream: it finishes the file
 //! properly.
 
-use crate::error::RecorderError;
+use crate::error::{RecorderError, ffmpeg_install_hint};
+use deck_core::platform::Platform;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -72,16 +73,17 @@ pub(crate) fn last_words<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) ->
 
 impl Ffmpeg {
     /// Uses the program at `path` if given, or else looks for `ffmpeg` in the `PATH`, beside this
-    /// program, and where package managers put it.
+    /// program, and where package managers put it. One older than 5.1 is only an answer if there is
+    /// no other, and then a [`RecorderError::FfmpegTooOld`].
     pub fn locate(path: Option<&Path>) -> Result<Self, RecorderError> {
         if let Some(path) = path.filter(|path| !path.as_os_str().is_empty()) {
-            return Self::check(path).ok_or_else(|| {
+            return Self::check(path).unwrap_or_else(|| {
                 let RecorderError::FfmpegMissing { hint } = RecorderError::ffmpeg_missing() else {
-                    return RecorderError::ffmpeg_missing();
+                    return Err(RecorderError::ffmpeg_missing());
                 };
-                RecorderError::FfmpegMissing {
+                Err(RecorderError::FfmpegMissing {
                     hint: format!("{} does not work. {hint}", path.display()),
-                }
+                })
             });
         }
         let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
@@ -94,18 +96,27 @@ impl Ffmpeg {
         } else {
             &[]
         };
-        std::env::var_os("PATH")
+        let mut too_old = None;
+        let found = std::env::var_os("PATH")
             .iter()
             .flat_map(std::env::split_paths)
             .chain(beside)
             .chain(usual.iter().map(PathBuf::from))
             .map(|dir| dir.join(&name))
             .filter(|path| path.is_file())
-            .find_map(|path| Self::check(&path))
-            .ok_or_else(RecorderError::ffmpeg_missing)
+            .filter_map(|path| Self::check(&path))
+            .find_map(|checked| match checked {
+                Ok(ffmpeg) => Some(ffmpeg),
+                Err(error) => {
+                    too_old.get_or_insert(error);
+                    None
+                }
+            });
+        found.ok_or_else(|| too_old.unwrap_or_else(RecorderError::ffmpeg_missing))
     }
 
-    fn check(path: &Path) -> Option<Self> {
+    /// `None` if there is no ffmpeg at `path` that runs.
+    fn check(path: &Path) -> Option<Result<Self, RecorderError>> {
         let output = run(
             command(path).args(["-hide_banner", "-version"]),
             &[],
@@ -115,10 +126,29 @@ impl Ffmpeg {
         .ok()?;
         let version = output.stdout.strip_prefix("ffmpeg version ")?;
         let version = version.split_whitespace().next()?;
-        output.ok.then(|| Self {
+        if !output.ok {
+            return None;
+        }
+        if is_too_old(version) {
+            return Some(Err(RecorderError::FfmpegTooOld {
+                version: version.to_owned(),
+                path: path.to_owned(),
+                hint: ffmpeg_install_hint(Platform::current()).to_owned(),
+            }));
+        }
+        Some(Ok(Self {
             path: path.into(),
             version: version.into(),
-        })
+        }))
+    }
+
+    /// One that does not exist.
+    #[cfg(test)]
+    pub(crate) fn fake(version: &str) -> Self {
+        Self {
+            path: Path::new("/nowhere/ffmpeg").into(),
+            version: version.into(),
+        }
     }
 
     /// Where it is.
@@ -156,6 +186,20 @@ impl Ffmpeg {
                 message: output.message(),
             })
         }
+    }
+}
+
+/// Whether a version is known to be older than 5.1, the first with `-fps_mode`. Builds of a
+/// development version have no number that could be compared and get the benefit of the doubt.
+fn is_too_old(version: &str) -> bool {
+    let mut numbers = version
+        .trim_start_matches('n')
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::parse::<u32>);
+    match (numbers.next(), numbers.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) < (5, 1),
+        (Some(Ok(major)), _) => major < 5,
+        _ => false,
     }
 }
 
@@ -244,6 +288,52 @@ mod tests {
             text.contains("/nonexistent/ffmpeg") && text.contains("Install"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn versions() {
+        for old in ["4.4.2-0ubuntu0.22.04.1", "n4.4", "5.0.1", "3.4", "2.8.17"] {
+            assert!(is_too_old(old), "{old}");
+        }
+        for new in [
+            "5.1",
+            "n9.1",
+            "8.0.1",
+            "N-109468-gd39b34123d",
+            "2026-01-05-git-x",
+            "6",
+        ] {
+            assert!(!is_too_old(new), "{new}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_one_is_a_typed_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ffmpeg");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\necho 'ffmpeg version 4.4.2-0ubuntu0.22.04.1 x'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        // Another test may be starting a program and still hold the file open for writing.
+        let error = (0..50)
+            .find_map(|_| match Ffmpeg::locate(Some(&path)) {
+                Err(RecorderError::FfmpegMissing { .. }) => {
+                    thread::sleep(Duration::from_millis(20));
+                    None
+                }
+                other => Some(other),
+            })
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&error, RecorderError::FfmpegTooOld { version, .. } if version.starts_with("4.4.2"))
+        );
+        assert!(error.to_string().contains("5.1 or newer"), "{error}");
     }
 
     #[test]

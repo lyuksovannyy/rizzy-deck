@@ -34,8 +34,14 @@ pub(crate) fn time_of_day(unix_ms: u64) -> String {
     local(unix_ms, "%H-%M-%S")
 }
 
+/// The longest name [`sanitize`] gives, in characters and in bytes. File systems allow 255 bytes,
+/// and a prefix, an id of up to 64 characters and an extension have to fit as well.
+const MAX_CHARS: usize = 64;
+const MAX_BYTES: usize = 160;
+
 /// Turns any text into a name that is a valid single file or folder name on every OS.
 pub fn sanitize(name: &str) -> String {
+    let mut bytes = 0;
     let cleaned: String = name
         .chars()
         .map(|c| match c {
@@ -43,7 +49,11 @@ pub fn sanitize(name: &str) -> String {
             c if c.is_control() => ' ',
             c => c,
         })
-        .take(64)
+        .take(MAX_CHARS)
+        .take_while(|c| {
+            bytes += c.len_utf8();
+            bytes <= MAX_BYTES
+        })
         .collect();
     // Windows drops trailing dots and spaces; a leading dot hides the folder elsewhere.
     let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
@@ -254,6 +264,23 @@ mod tests {
         assert_eq!(sanitize("\u{7}"), "Unknown");
         assert_eq!(sanitize("Лёха"), "Лёха");
         assert_eq!(sanitize(&"é".repeat(100)).chars().count(), 64);
+        let emojis = "\u{1F3AE}".repeat(64);
+        assert_eq!(sanitize(&emojis), "\u{1F3AE}".repeat(40));
+    }
+
+    #[test]
+    fn the_longest_names_can_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let (name, id) = ("\u{1F3AE}".repeat(64), "1".repeat(80));
+        let folder = ensure_id_folder(dir.path(), "DM Group ", &name, &id).unwrap();
+        assert!(folder.is_dir());
+        let context = NameContext {
+            title: name,
+            ..context()
+        };
+        let path = dir.path().join(expand_template("{title}", &context));
+        create_unique_dir(&path).unwrap();
+        assert!(create_unique_dir(&path).unwrap().is_dir());
     }
 
     #[test]

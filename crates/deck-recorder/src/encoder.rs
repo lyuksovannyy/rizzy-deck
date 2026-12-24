@@ -433,13 +433,20 @@ fn parse_encoders(text: &str) -> HashSet<&str> {
         .collect()
 }
 
+/// What the test encodes for a codec showed.
+#[derive(Debug, Clone)]
+struct Tested {
+    working: Arc<[Encoder]>,
+    /// What does not work, and why.
+    failed: Arc<[(Encoder, String)]>,
+}
+
 /// Finds and remembers the encoders that work. Clones share what they know.
 #[derive(Debug, Clone)]
 pub struct EncoderCatalog {
     ffmpeg: Ffmpeg,
     /// One lock per codec, so that two askers do not test the same thing.
-    #[expect(clippy::type_complexity)]
-    found: Arc<HashMap<VideoCodec, Mutex<Option<Arc<[Encoder]>>>>>,
+    found: Arc<HashMap<VideoCodec, Mutex<Option<Tested>>>>,
     listed: Arc<Mutex<Option<Arc<HashSet<String>>>>>,
 }
 
@@ -476,6 +483,10 @@ impl EncoderCatalog {
     /// The working encoders for a codec, the best first. Blocks for up to a few seconds when a
     /// codec is asked for the first time.
     pub fn working(&self, codec: VideoCodec) -> Result<Arc<[Encoder]>, RecorderError> {
+        Ok(self.tested(codec)?.working)
+    }
+
+    fn tested(&self, codec: VideoCodec) -> Result<Tested, RecorderError> {
         // Every codec was put in by `new`.
         let mut found = self.found[&codec].lock();
         if let Some(found) = &*found {
@@ -502,20 +513,28 @@ impl EncoderCatalog {
                 .iter()
                 .map(|encoder| scope.spawn(|| self.test(encoder)))
                 .collect();
-            let joined = tests.into_iter().map(|test| test.join().unwrap_or(false));
+            let joined = tests.into_iter().map(|test| {
+                test.join()
+                    .unwrap_or_else(|_| Err("the test crashed".to_owned()))
+            });
             joined.collect::<Vec<_>>()
         });
-        let working: Arc<[Encoder]> = candidates
-            .into_iter()
-            .zip(results)
-            .filter_map(|(encoder, works)| works.then_some(encoder))
-            .collect();
-        *found = Some(working.clone());
-        Ok(working)
+        let (mut working, mut failed) = (Vec::new(), Vec::new());
+        for (encoder, result) in candidates.into_iter().zip(results) {
+            match result {
+                Ok(()) => working.push(encoder),
+                Err(reason) => failed.push((encoder, reason)),
+            }
+        }
+        let tested = Tested {
+            working: working.into(),
+            failed: failed.into(),
+        };
+        Ok(found.insert(tested).clone())
     }
 
-    /// Encodes a few frames.
-    fn test(&self, encoder: &Encoder) -> bool {
+    /// Encodes a few frames. The error is what ffmpeg says.
+    fn test(&self, encoder: &Encoder) -> Result<(), String> {
         let video = RawVideo {
             width: 320,
             height: 240,
@@ -534,11 +553,41 @@ impl EncoderCatalog {
         args.extend(["-f", "null", "-"].map(str::to_owned));
         let limit = Duration::from_secs(20);
         match self.ffmpeg.run("test encode", args, &input, limit) {
-            Ok(_) => true,
+            Ok(_) => Ok(()),
             Err(error) => {
                 log::info!("{encoder} is not usable: {error}");
-                false
+                Err(match error {
+                    RecorderError::Ffmpeg { message, .. } => message,
+                    other => other.to_string(),
+                })
             }
+        }
+    }
+
+    /// Why there is nothing for pictures of this size.
+    fn no_encoder(&self, codec: VideoCodec, size: (u32, u32)) -> RecorderError {
+        let failed = match self.tested(codec) {
+            Ok(tested) if tested.working.is_empty() => tested.failed,
+            // Those that work do not take this size.
+            _ => Arc::default(),
+        };
+        // The processor's is the one that should work everywhere, and the last in the list.
+        let reason = match failed.last() {
+            Some((encoder, reason)) => format!(
+                "ffmpeg {} has {}, but its test failed: {reason}",
+                self.ffmpeg.version(),
+                encoder.ffmpeg_name()
+            ),
+            None => format!(
+                "ffmpeg {} has none that can encode {}x{}; a build with libx264 can",
+                self.ffmpeg.version(),
+                size.0,
+                size.1
+            ),
+        };
+        RecorderError::NoEncoder {
+            codec: codec.name().to_owned(),
+            reason,
         }
     }
 
@@ -568,13 +617,7 @@ impl EncoderCatalog {
             list = fitting(VideoCodec::H264)?;
         }
         if list.is_empty() {
-            return Err(RecorderError::NoEncoder {
-                codec: codec.name().to_owned(),
-                reason: format!(
-                    "this ffmpeg has none that can encode {}x{}; a build with libx264 can",
-                    size.0, size.1
-                ),
-            });
+            return Err(self.no_encoder(codec, size));
         }
         Ok(list)
     }
@@ -699,6 +742,35 @@ mod tests {
         assert!(!hardware.takes(320, 90));
         assert!(encoder(Backend::Software, VideoCodec::H264).takes(5120, 32));
         assert!(!encoder(Backend::Software, VideoCodec::Av1).takes(640, 32));
+    }
+
+    #[test]
+    fn a_failed_test_is_the_reason() {
+        let catalog = EncoderCatalog::new(Ffmpeg::fake("5.1"));
+        let software = encoder(Backend::Software, VideoCodec::H264);
+        let say = |working: Vec<Encoder>, failed: Vec<(Encoder, String)>| {
+            *catalog.found[&VideoCodec::H264].lock() = Some(Tested {
+                working: working.into(),
+                failed: failed.into(),
+            });
+            let picked = catalog.pick(VideoCodec::H264, EncoderPreference::Auto, (320, 100));
+            picked.unwrap_err().to_string()
+        };
+        let failed = vec![
+            (encoder(Backend::Nvenc, VideoCodec::H264), "no card".into()),
+            (software, "Unrecognized option 'x'".into()),
+        ];
+        let text = say(Vec::new(), failed.clone());
+        assert!(
+            text.contains("libx264") && text.contains("Unrecognized option 'x'"),
+            "{text}"
+        );
+        assert!(!text.contains("a build with"), "{text}");
+        let text = say(Vec::new(), Vec::new());
+        assert!(text.contains("a build with libx264"), "{text}");
+        // One that works, but not at this size.
+        let text = say(vec![encoder(Backend::Nvenc, VideoCodec::H264)], failed);
+        assert!(text.contains("320x100"), "{text}");
     }
 
     #[test]

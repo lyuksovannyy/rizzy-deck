@@ -1,7 +1,7 @@
 //! Keeps sources open while somebody uses them, and remembers their most recent media.
 //!
 //! Each source has a thread that opens it, empties its channel, and opens it again when it ends or
-//! fails. Users ask for the picture or the sound at a time, never for the newest: everything the
+//! fails, unless it was refused. Users ask for the picture or the sound at a time, never for the newest: everything the
 //! recorder makes lags a little behind the clock, so that what belongs to a moment has arrived when
 //! that moment is drawn, however long each source takes to deliver.
 
@@ -11,10 +11,10 @@ use crate::events::{Events, RecorderEvent};
 use crate::scene::SourceSpec;
 use crate::source::SourceProvider;
 use deck_core::media::{AudioChunk, MediaClock, SourceId, VideoFrame};
-use flume::RecvTimeoutError;
+use flume::{Receiver, RecvTimeoutError, Selector, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::hash::Hash;
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
@@ -27,10 +27,10 @@ pub(crate) const AUDIO_DELAY: Duration = Duration::from_millis(300);
 const VIDEO_HISTORY: Duration = Duration::from_millis(120);
 /// Seconds of sound kept, for a file that is started after its sound.
 const AUDIO_HISTORY: u32 = 12;
-/// How often threads look whether they are still needed.
-const CHECK: Duration = Duration::from_millis(100);
 /// Wait this long before a source that ended or failed is opened again.
 const RETRY: Duration = Duration::from_millis(1500);
+/// The wait grows by half with every failure in a row, up to this.
+const LONGEST_RETRY: Duration = Duration::from_secs(10);
 
 /// Opens every source at most once.
 #[derive(Clone)]
@@ -41,22 +41,36 @@ pub(crate) struct SourceHub {
 struct Inner {
     provider: Arc<dyn SourceProvider>,
     events: Events,
-    video: Mutex<HashMap<SourceSpec, Weak<VideoSource>>>,
-    audio: Mutex<HashMap<SourceId, Weak<AudioSource>>>,
+    video: Mutex<HashMap<SourceSpec, Slot<VideoSource>>>,
+    audio: Mutex<HashMap<SourceId, Slot<AudioSource>>>,
 }
+
+/// A source and the thread that feeds it, which can live a little longer.
+struct Slot<S> {
+    source: Weak<S>,
+    /// Closed when the thread has ended and with it everything the source had open.
+    ended: Receiver<()>,
+}
+
+/// The way to the thread of a source. It ends when this is dropped.
+struct Control(Sender<Retry>);
+
+/// Open it now, whatever happened before.
+struct Retry;
 
 /// An open source of pictures. It is closed when the last user drops it.
 pub(crate) struct VideoSource {
     state: Arc<Mutex<VideoState>>,
-    stop: Arc<AtomicBool>,
+    control: Control,
 }
 
 #[derive(Default)]
 struct VideoState {
-    /// In the order of their times.
-    frames: VecDeque<VideoFrame>,
-    /// When it ended, until it is back.
-    ended: Option<Duration>,
+    /// What was on from which time, in this order. `None` stands for nothing, after the end of the
+    /// source.
+    shown: VecDeque<(Duration, Option<VideoFrame>)>,
+    /// When it last ended. What comes later cannot be shown before.
+    ended: Duration,
     size: Option<(u32, u32)>,
     failed: bool,
 }
@@ -64,7 +78,7 @@ struct VideoState {
 /// An open source of sound. It is closed when the last user drops it.
 pub(crate) struct AudioSource {
     state: Arc<Mutex<AudioState>>,
-    stop: Arc<AtomicBool>,
+    control: Control,
 }
 
 struct AudioState {
@@ -72,56 +86,44 @@ struct AudioState {
     heard: bool,
 }
 
-impl Drop for VideoSource {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-impl Drop for AudioSource {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
 impl VideoState {
     fn push(&mut self, frame: VideoFrame) {
-        if self
-            .frames
-            .back()
-            .is_some_and(|last| last.pts() > frame.pts())
-        {
+        let from = frame.pts().max(self.ended);
+        if self.shown.back().is_some_and(|last| last.0 > from) {
             // The source has started over with an earlier time.
-            self.frames.clear();
+            self.shown.clear();
         }
-        self.ended = None;
         self.failed = false;
         self.size = Some((frame.width(), frame.height()));
-        self.frames.push_back(frame);
+        self.shown.push_back((from, Some(frame)));
         self.forget(MediaClock::now());
+    }
+
+    /// Nothing is shown from `now` on.
+    fn end(&mut self, now: Duration, failed: bool) {
+        self.failed = failed;
+        if let Some((last, Some(_))) = self.shown.back() {
+            self.ended = now.max(*last);
+            self.shown.push_back((self.ended, None));
+        }
     }
 
     /// Keeps one frame older than the history, as that is the one seen at its start.
     fn forget(&mut self, now: Duration) {
         let limit = now.saturating_sub(VIDEO_HISTORY);
-        while self
-            .frames
-            .get(1)
-            .is_some_and(|second| second.pts() <= limit)
-        {
-            self.frames.pop_front();
+        while self.shown.get(1).is_some_and(|second| second.0 <= limit) {
+            self.shown.pop_front();
         }
     }
 }
 
 impl VideoSource {
-    /// The picture that was on at a time; `None` before the first and after the last.
+    /// The picture that was on at a time; `None` before the first, after the last and in between
+    /// while the source was away.
     pub fn frame_at(&self, time: Duration) -> Option<VideoFrame> {
         let state = self.state.lock();
-        if state.ended.is_some_and(|end| end <= time) {
-            return None;
-        }
-        state.frames.iter().rfind(|f| f.pts() <= time).cloned()
+        let last = state.shown.iter().rfind(|(from, _)| *from <= time)?;
+        last.1.clone()
     }
 
     /// The size of its pictures as far as known.
@@ -132,7 +134,7 @@ impl VideoSource {
     /// Whether there is something to show, or no hope for it.
     pub fn is_settled(&self) -> bool {
         let state = self.state.lock();
-        state.failed || !state.frames.is_empty()
+        state.failed || !state.shown.is_empty()
     }
 }
 
@@ -162,98 +164,133 @@ impl SourceHub {
 
     /// The source for `spec`, opened in the background if it is not open yet.
     pub fn video(&self, spec: &SourceSpec) -> Arc<VideoSource> {
-        let mut open = self.inner.video.lock();
-        if let Some(source) = open.get(spec).and_then(Weak::upgrade) {
-            return source;
-        }
-        open.retain(|_, source| source.strong_count() > 0);
-        let source = Arc::new(VideoSource {
-            state: Arc::default(),
-            stop: Arc::default(),
-        });
-        open.insert(spec.clone(), Arc::downgrade(&source));
-        let (state, stop) = (source.state.clone(), source.stop.clone());
-        let (hub, spec) = (self.clone(), spec.clone());
-        let name = describe(&spec);
-        self.spawn(
-            name,
-            stop.clone(),
-            move || {
-                let stream = hub.inner.provider.open_video(&spec)?;
-                if stream.size.is_some() {
-                    state.lock().size = stream.size;
-                }
-                drain(&stream.frames, &stop, |frame| state.lock().push(frame));
-                Ok(())
-            },
-            {
-                let state = source.state.clone();
-                move |failed| {
-                    let mut state = state.lock();
-                    state.failed = failed;
-                    state.ended.get_or_insert_with(MediaClock::now);
-                }
-            },
-        );
-        source
+        self.shared(&self.inner.video, spec, |control, before, wake| {
+            let state = Arc::<Mutex<VideoState>>::default();
+            let source = Arc::new(VideoSource {
+                state: state.clone(),
+                control,
+            });
+            let (hub, spec, ending) = (self.clone(), spec.clone(), state.clone());
+            let ended = self.spawn(
+                describe(&spec),
+                before,
+                wake,
+                move |wake| {
+                    let stream = hub.inner.provider.open_video(&spec)?;
+                    if stream.size.is_some() {
+                        state.lock().size = stream.size;
+                    }
+                    Ok(drain(&stream.frames, wake, |frame| {
+                        state.lock().push(frame)
+                    }))
+                },
+                move |failed| ending.lock().end(MediaClock::now(), failed),
+            );
+            (source, ended)
+        })
     }
 
     /// The source with this id, opened in the background if it is not open yet.
     pub fn audio(&self, id: &SourceId) -> Arc<AudioSource> {
-        let mut open = self.inner.audio.lock();
-        if let Some(source) = open.get(id).and_then(Weak::upgrade) {
-            return source;
-        }
-        open.retain(|_, source| source.strong_count() > 0);
-        let source = Arc::new(AudioSource {
-            state: Arc::new(Mutex::new(AudioState {
+        self.shared(&self.inner.audio, id, |control, before, wake| {
+            let state = Arc::new(Mutex::new(AudioState {
                 grid: SampleGrid::new(AUDIO_HISTORY),
                 heard: false,
-            })),
-            stop: Arc::default(),
-        });
-        open.insert(id.clone(), Arc::downgrade(&source));
-        let (state, stop) = (source.state.clone(), source.stop.clone());
-        let (hub, id) = (self.clone(), id.clone());
-        let name = id.to_string();
-        self.spawn(
-            name,
-            stop.clone(),
-            move || {
-                let stream = hub.inner.provider.open_audio(&id)?;
-                drain(&stream.chunks, &stop, |chunk: AudioChunk| {
-                    let mut state = state.lock();
-                    state.heard |= chunk.frames() > 0;
-                    state.grid.push(&chunk);
-                });
-                Ok(())
-            },
-            {
-                let state = source.state.clone();
-                move |_| state.lock().grid.end_input()
-            },
-        );
+            }));
+            let source = Arc::new(AudioSource {
+                state: state.clone(),
+                control,
+            });
+            let (hub, id, ending) = (self.clone(), id.clone(), state.clone());
+            let ended = self.spawn(
+                id.to_string(),
+                before,
+                wake,
+                move |wake| {
+                    let stream = hub.inner.provider.open_audio(&id)?;
+                    Ok(drain(&stream.chunks, wake, |chunk: AudioChunk| {
+                        let mut state = state.lock();
+                        state.heard |= chunk.frames() > 0;
+                        state.grid.push(&chunk);
+                    }))
+                },
+                move |_| ending.lock().grid.end_input(),
+            );
+            (source, ended)
+        })
+    }
+
+    /// The source in use, or a new one from `make`, which gets the thread before it to wait for.
+    fn shared<K: Hash + Eq + Clone, S>(
+        &self,
+        slots: &Mutex<HashMap<K, Slot<S>>>,
+        key: &K,
+        make: impl FnOnce(Control, Option<Receiver<()>>, Receiver<Retry>) -> (Arc<S>, Receiver<()>),
+    ) -> Arc<S> {
+        let mut slots = slots.lock();
+        if let Some(source) = slots.get(key).and_then(|slot| slot.source.upgrade()) {
+            return source;
+        }
+        slots.retain(|_, slot| !slot.ended.is_disconnected());
+        let before = slots.remove(key).map(|slot| slot.ended);
+        let (tx, rx) = flume::bounded(1);
+        let (source, ended) = make(Control(tx), before, rx);
+        let slot = Slot {
+            source: Arc::downgrade(&source),
+            ended,
+        };
+        slots.insert(key.clone(), slot);
         source
     }
 
-    /// Runs `open` again and again until `stop` is set. `ended` hears of every end and whether it
-    /// was a failure.
+    /// Opens a source at once that failed or was refused, if somebody uses it.
+    pub fn retry_video(&self, spec: &SourceSpec) {
+        let slots = self.inner.video.lock();
+        if let Some(source) = slots.get(spec).and_then(|slot| slot.source.upgrade()) {
+            // One request waiting is enough.
+            let _ = source.control.0.try_send(Retry);
+        }
+    }
+
+    /// Like [`Self::retry_video`].
+    pub fn retry_audio(&self, id: &SourceId) {
+        let slots = self.inner.audio.lock();
+        if let Some(source) = slots.get(id).and_then(|slot| slot.source.upgrade()) {
+            let _ = source.control.0.try_send(Retry);
+        }
+    }
+
+    /// Runs `open` again and again until `wake` is closed, which says whether anything came.
+    /// `ended` hears of every end and whether it was a failure. Before anything else it waits for
+    /// `before`, as many cameras can only be opened once at a time. The result is closed when the
+    /// thread has ended.
     fn spawn(
         &self,
         name: String,
-        stop: Arc<AtomicBool>,
-        mut open: impl FnMut() -> Result<(), SourceError> + Send + 'static,
+        before: Option<Receiver<()>>,
+        wake: Receiver<Retry>,
+        mut open: impl FnMut(&Receiver<Retry>) -> Result<bool, SourceError> + Send + 'static,
         mut ended: impl FnMut(bool) + Send + 'static,
-    ) {
+    ) -> Receiver<()> {
         let events = self.inner.events.clone();
+        let (alive, end) = flume::bounded::<()>(0);
         let run = move || {
+            let _alive = alive;
+            if let Some(before) = before {
+                // Nothing is ever sent.
+                let _ = before.recv();
+            }
             let mut last_error = None;
-            while !stop.load(Ordering::Relaxed) {
-                let result = open();
-                if stop.load(Ordering::Relaxed) {
+            let mut pause = RETRY;
+            while !wake.is_disconnected() {
+                let result = open(&wake);
+                if wake.is_disconnected() {
                     return;
                 }
                 ended(result.is_err());
+                if matches!(result, Ok(true)) {
+                    pause = RETRY;
+                }
                 let error = result.err();
                 if error != last_error
                     && let Some(error) = &error
@@ -264,11 +301,22 @@ impl SourceHub {
                         error: error.clone(),
                     });
                 }
+                let asked = if error.as_ref().is_none_or(SourceError::may_pass) {
+                    wake.recv_timeout(pause)
+                } else {
+                    wake.recv().map_err(RecvTimeoutError::from)
+                };
                 last_error = error;
-                let mut waited = Duration::ZERO;
-                while waited < RETRY && !stop.load(Ordering::Relaxed) {
-                    thread::sleep(CHECK);
-                    waited += CHECK;
+                match asked {
+                    Ok(Retry) => {
+                        // Whoever asks wants to hear of it when it fails again.
+                        last_error = None;
+                        pause = RETRY;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        pause = (pause + pause / 2).min(LONGEST_RETRY);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         };
@@ -276,18 +324,30 @@ impl SourceHub {
         if let Err(error) = thread {
             log::error!("cannot start a thread for a source: {error}");
         }
+        end
     }
 }
 
-/// Passes everything on until the source ends or `stop` is set.
-fn drain<T>(items: &flume::Receiver<T>, stop: &AtomicBool, mut take: impl FnMut(T)) {
-    while !stop.load(Ordering::Relaxed) {
-        match items.recv_timeout(CHECK) {
-            Ok(item) => take(item),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+/// Passes everything on until the source ends or `wake` is closed, and says whether there was
+/// anything.
+fn drain<T>(items: &Receiver<T>, wake: &Receiver<Retry>, mut take: impl FnMut(T)) -> bool {
+    let mut any = false;
+    // Asking for a source that works changes nothing.
+    while !wake.is_disconnected() {
+        let item = Selector::new()
+            .recv(items, |item| Some(item.ok()))
+            .recv(wake, |_| None)
+            .wait();
+        match item {
+            Some(Some(item)) => {
+                any = true;
+                take(item);
+            }
+            Some(None) => break,
+            None => {}
         }
     }
+    any
 }
 
 /// A source in a few words for messages.
@@ -313,8 +373,8 @@ pub(crate) fn describe(spec: &SourceSpec) -> String {
 mod tests {
     use super::*;
     use crate::source::{AudioStream, VideoStream};
-    use deck_core::media::{PixelFormat, video_channel};
-    use std::sync::atomic::AtomicUsize;
+    use deck_core::media::{PixelFormat, VideoTx, video_channel};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn frame(value: u8, pts: Duration) -> VideoFrame {
         VideoFrame::packed(1, 1, PixelFormat::Bgra8, vec![value; 4], pts).unwrap()
@@ -364,13 +424,134 @@ mod tests {
         }
         let source = VideoSource {
             state: Arc::new(Mutex::new(state)),
-            stop: Arc::default(),
+            control: Control(flume::bounded(1).0),
         };
         let at = |ms| source.frame_at(ago(ms)).map(|f| f.data()[0]);
         assert_eq!([at(0), at(50), at(100)], [Some(4), Some(3), Some(2)]);
         assert_eq!(at(600), None, "forgotten");
-        source.state.lock().ended = Some(ago(10));
+        source.state.lock().end(ago(10), false);
         assert_eq!([at(15), at(5)], [Some(4), None]);
+    }
+
+    #[test]
+    fn a_gap_stays_empty_when_the_source_is_back() {
+        let start = MediaClock::now() + Duration::from_secs(1);
+        let time = |ms| start + Duration::from_millis(ms);
+        let source = VideoSource {
+            state: Arc::default(),
+            control: Control(flume::bounded(1).0),
+        };
+        let at = |ms| source.frame_at(time(ms)).map(|f| f.data()[0]);
+        source.state.lock().push(frame(1, time(0)));
+        source.state.lock().end(time(20), false);
+        source.state.lock().end(time(30), true);
+        source.state.lock().push(frame(2, time(60)));
+        assert_eq!(
+            [at(10), at(20), at(35), at(59), at(60)],
+            [Some(1), None, None, None, Some(2)]
+        );
+        // A still picture can have a time from before the gap.
+        source.state.lock().end(time(80), false);
+        source.state.lock().push(frame(3, time(0)));
+        assert_eq!([at(70), at(80), at(90)], [Some(2), Some(3), Some(3)]);
+    }
+
+    /// Counts how often it is opened and how many streams are open at the same time.
+    #[derive(Default)]
+    struct Exclusive {
+        opened: Arc<AtomicUsize>,
+        open: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+        senders: Mutex<Vec<VideoTx>>,
+        error: Option<SourceError>,
+    }
+
+    struct Guard(Arc<AtomicUsize>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // A camera takes a moment to close.
+            thread::sleep(Duration::from_millis(50));
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl SourceProvider for Exclusive {
+        fn open_video(&self, _: &SourceSpec) -> Result<VideoStream, SourceError> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.error {
+                return Err(error.clone());
+            }
+            let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            let (tx, rx) = video_channel();
+            tx.send(frame(1, MediaClock::now())).unwrap();
+            self.senders.lock().push(tx);
+            Ok(VideoStream::new(rx).with_guard(Guard(self.open.clone())))
+        }
+
+        fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
+            Err(SourceError::NotFound(id.to_string()))
+        }
+    }
+
+    #[test]
+    fn a_source_is_closed_before_it_is_opened_again() {
+        let camera = Exclusive::default();
+        let (opened, open, most) = (
+            camera.opened.clone(),
+            camera.open.clone(),
+            camera.most.clone(),
+        );
+        let hub = SourceHub::new(Arc::new(camera), Events::new());
+        let spec = SourceSpec::Camera { id: "a".into() };
+        for round in 1..=5 {
+            let source = hub.video(&spec);
+            wait_for(|| source.is_settled());
+            assert_eq!(opened.load(Ordering::SeqCst), round);
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        // One that nobody waited for does not get in the way of the next.
+        drop(hub.video(&spec));
+        let last = hub.video(&spec);
+        wait_for(|| last.is_settled());
+        drop(last);
+        wait_for(|| open.load(Ordering::SeqCst) == 0);
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refusal_is_final_until_somebody_asks() {
+        for error in [
+            SourceError::Denied("the user cancelled the dialog".into()),
+            SourceError::Unsupported("display".into()),
+        ] {
+            let portal = Exclusive {
+                error: Some(error.clone()),
+                ..Exclusive::default()
+            };
+            let opened = portal.opened.clone();
+            let events = Events::new();
+            let heard = events.subscribe();
+            let hub = SourceHub::new(Arc::new(portal), events);
+            let spec = SourceSpec::Display { id: "a".into() };
+            let source = hub.video(&spec);
+            wait_for(|| source.is_settled());
+            thread::sleep(RETRY + Duration::from_millis(500));
+            assert_eq!(opened.load(Ordering::SeqCst), 1);
+            hub.retry_video(&spec);
+            wait_for(|| opened.load(Ordering::SeqCst) == 2);
+            for _ in 0..2 {
+                let event = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(
+                    matches!(event, RecorderEvent::SourceFailed { error: got, .. } if got == error)
+                );
+            }
+            // Using it anew asks as well.
+            drop(source);
+            let _source = hub.video(&spec);
+            wait_for(|| opened.load(Ordering::SeqCst) == 3);
+        }
     }
 
     #[test]

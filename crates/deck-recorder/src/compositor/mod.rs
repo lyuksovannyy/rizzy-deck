@@ -111,8 +111,12 @@ struct Placement {
     flip: Flip,
     fit: FitMode,
     radius: f64,
-    canvas: (usize, usize),
+    /// The columns and rows of the output it may cover.
+    clip: Area,
 }
+
+/// Columns and rows.
+type Area = (Range<usize>, Range<usize>);
 
 /// An item ready to be blended.
 struct Layer {
@@ -202,6 +206,11 @@ impl Compositor {
         let scale = (out_width as f64 / canvas.0).min(out_height as f64 / canvas.1);
         let left = (out_width as f64 - canvas.0 * scale) / 2.0;
         let top = (out_height as f64 - canvas.1 * scale) / 2.0;
+        // The canvas in the output; the rest is black.
+        let inside: Area = (
+            left.round() as usize..(out_width - (left.round() as usize).min(out_width)),
+            top.round() as usize..(out_height - (top.round() as usize).min(out_height)),
+        );
 
         for item in &scene.items {
             if !item.visible || item.opacity.is_nan() || item.opacity <= 0.0 {
@@ -224,7 +233,7 @@ impl Compositor {
                 flip: item.flip,
                 fit,
                 radius: f64::from(item.corner_radius) * scale,
-                canvas: (out_width, out_height),
+                clip: inside.clone(),
             };
             self.update_layer(item, placement, frame);
         }
@@ -246,11 +255,6 @@ impl Compositor {
         let row_len = out_width * 4;
         let mut out = self.pool.take();
         out.resize(row_len * out_height, 0);
-        // The canvas in the output; the rest is black.
-        let inside = (
-            left.round() as usize..(out_width - (left.round() as usize).min(out_width)),
-            top.round() as usize..(out_height - (top.round() as usize).min(out_height)),
-        );
         let Rgb { r, g, b } = scene.background;
         parallel_bands(&mut out, row_len, |first, band| {
             for (i, row) in band.chunks_exact_mut(row_len).enumerate() {
@@ -331,7 +335,7 @@ impl Compositor {
             flip: Flip::default(),
             fit: FitMode::Contain,
             radius: 0.0,
-            canvas: (width, height),
+            clip: (0..width, 0..height),
         };
         let layer = make_layer(frame, &placement, self.pool.take());
         let layers: Vec<(&Layer, u32)> = layer.iter().map(|layer| (layer, 256)).collect();
@@ -368,7 +372,7 @@ fn draw_row(
     row: &mut [u8],
     y: usize,
     layers: &[(&Layer, u32)],
-    inside: &(Range<usize>, Range<usize>),
+    inside: &Area,
     background: [u8; 4],
 ) {
     let width = row.len() / 4;
@@ -479,13 +483,13 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: Vec<u8>) -> Option<
         return None;
     }
     // The part of the picture that is on the canvas, in its own pixels.
-    let visible = |start: f64, len: f64, canvas: usize| {
-        let from = (-start).max(0.0);
-        let to = (canvas as f64 - start).min(len);
+    let visible = |start: f64, len: f64, clip: &Range<usize>| {
+        let from = (clip.start as f64 - start).max(0.0);
+        let to = (clip.end as f64 - start).min(len);
         (from < to).then_some(from as usize..to as usize)
     };
-    let columns = visible(x, dest_width, place.canvas.0)?;
-    let rows = visible(y, dest_height, place.canvas.1)?;
+    let columns = visible(x, dest_width, &place.clip.0)?;
+    let rows = visible(y, dest_height, &place.clip.1)?;
     let (layer_width, layer_height) = (columns.len(), rows.len());
 
     let half_or_less = |rotation| matches!(rotation, Rotation::Half | Rotation::ThreeQuarters);
@@ -559,8 +563,8 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: Vec<u8>) -> Option<
         Pixels::Owned(scaled)
     };
     let mut layer = Layer {
-        x: (x.max(0.0)) as usize,
-        y: (y.max(0.0)) as usize,
+        x: x.max(place.clip.0.start as f64) as usize,
+        y: y.max(place.clip.1.start as f64) as usize,
         width: layer_width,
         height: layer_height,
         pixels,

@@ -513,13 +513,23 @@ impl SceneCollection {
     }
 
     /// Checks sizes and ids. An unknown active scene becomes the first one, and no scenes the
-    /// default ones.
+    /// default ones. Where two items of a scene have the same id, as a copied item does, the later
+    /// one gets a new id.
     pub fn validated(mut self) -> Result<Self, RecorderError> {
         let Some(first) = self.scenes.first() else {
             return Ok(Self::default());
         };
         if self.scene(&self.active).is_none() {
             self.active = first.id.clone();
+        }
+        for scene in &mut self.scenes {
+            let mut ids = HashSet::new();
+            for item in &mut scene.items {
+                if !ids.insert(item.id.clone()) {
+                    item.id = ItemId::unique();
+                    ids.insert(item.id.clone());
+                }
+            }
         }
         let mut ids = HashSet::new();
         for scene in &self.scenes {
@@ -643,6 +653,23 @@ mod tests {
         assert_eq!(fixed.active, fixed.scenes[0].id);
         collection.scenes[0].canvas.width = 0;
         assert!(collection.validated().is_err());
+    }
+
+    #[test]
+    fn copied_items_get_their_own_ids() {
+        let color = SourceSpec::Color {
+            color: Rgb::new(255, 255, 255),
+        };
+        let item = SceneItem::new(color, 0.0, 0.0, 2.0, 2.0);
+        let mut copy = item.clone();
+        copy.position.x = 2.0;
+        let scene = Scene::new("a").with_item(item.clone()).with_item(copy);
+        let fixed = SceneCollection::of(scene).validated().unwrap();
+        let items = &fixed.scenes[0].items;
+        assert_eq!(items[0].id, item.id, "the first keeps its id");
+        assert_ne!(items[0].id, items[1].id);
+        assert_eq!(items[1].position.x, 2.0);
+        assert_eq!(fixed.clone().validated().unwrap(), fixed);
     }
 
     #[test]

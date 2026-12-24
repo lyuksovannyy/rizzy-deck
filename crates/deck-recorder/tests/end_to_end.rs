@@ -11,6 +11,7 @@ use deck_recorder::*;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -104,6 +105,14 @@ fn flash_scene() -> SceneCollection {
 }
 
 fn studio(setup: RecordingSetup, change: impl FnOnce(&mut RecorderSettings)) -> Studio {
+    studio_with(LateSources::default(), setup, change)
+}
+
+fn studio_with(
+    sources: impl SourceProvider,
+    setup: RecordingSetup,
+    change: impl FnOnce(&mut RecorderSettings),
+) -> Studio {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = RecorderSettings {
         output_dir: dir.path().join("out").display().to_string(),
@@ -112,7 +121,7 @@ fn studio(setup: RecordingSetup, change: impl FnOnce(&mut RecorderSettings)) -> 
         ..RecorderSettings::default()
     };
     change(&mut settings);
-    let sources = BuiltinSources::new(LateSources::default());
+    let sources = BuiltinSources::new(sources);
     let recorder = Recorder::start(&Paths::with_root(dir.path()), settings, Arc::new(sources));
     let recorder = recorder.unwrap();
     recorder.handle().set_scenes(flash_scene()).unwrap();
@@ -670,7 +679,7 @@ fn dropping_the_recorder_completes_the_file() {
         "something for viewers that know no program"
     );
     let info = probe(&folder.join(manifest.program.unwrap().file));
-    assert_eq!(kinds(&info), ["video"]);
+    assert_eq!(kinds(&info), ["video", "audio"], "sound may come later");
     assert!(duration(&info) > 1.4);
 }
 
@@ -730,4 +739,337 @@ fn a_dead_encoder_is_replaced() {
     // The new encoder may have started during a flash, of which only the end is there.
     let flashes = flashes(&second);
     assert_in_sync(&flashes[1..], &beeps(&second, 0), 2);
+}
+
+/// Cameras by their id: `hd` sends 1080p from some seconds after it was first asked for, `slow`
+/// never sends anything, and the others send at once. Counts those that are open.
+#[derive(Default)]
+struct Cameras {
+    first: OnceLock<Instant>,
+    open: Arc<AtomicUsize>,
+}
+
+const HD_AFTER: Duration = Duration::from_millis(8500);
+
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl SourceProvider for Cameras {
+    fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
+        let SourceSpec::Camera { id } = spec else {
+            return Err(SourceError::NotFound("camera".into()));
+        };
+        let from = match id.as_str() {
+            "hd" => *self.first.get_or_init(Instant::now) + HD_AFTER,
+            "slow" => Instant::now() + ms(3_600_000),
+            _ => Instant::now(),
+        };
+        let (width, height) = if id.as_str() == "hd" {
+            (1920, 1080)
+        } else {
+            (64, 48)
+        };
+        self.open.fetch_add(1, Ordering::SeqCst);
+        let guard = Open(self.open.clone());
+        let (tx, rx) = video_channel();
+        std::thread::spawn(move || {
+            let white: Vec<u8> = vec![255; width as usize * height as usize * 4];
+            let white =
+                VideoFrame::packed(width, height, PixelFormat::Bgra8, white, ms(0)).unwrap();
+            loop {
+                sleep(ms(20));
+                let frame = white.clone().with_pts(MediaClock::now());
+                let sent =
+                    Instant::now() < from || tx.try_send(frame).is_ok() || !tx.is_disconnected();
+                if !sent || tx.is_disconnected() {
+                    return;
+                }
+            }
+        });
+        Ok(VideoStream::new(rx).with_guard(guard))
+    }
+
+    fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
+        Err(SourceError::NotFound(id.to_string()))
+    }
+}
+
+fn camera(id: &str) -> IsoSource {
+    IsoSource::video(id, SourceSpec::Camera { id: id.into() })
+}
+
+fn failures(events: &flume::Receiver<RecorderEvent>) -> Vec<RecorderEvent> {
+    let failed = |event: &RecorderEvent| matches!(event, RecorderEvent::Failed { .. });
+    events.try_iter().filter(failed).collect()
+}
+
+/// The camera is turned on long after its microphone.
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
+    let setup = RecordingSetup {
+        audio: vec![],
+        sources: vec![
+            camera("hd").with_audio("test:beep"),
+            IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
+            camera("slow").with_audio("test:beep"),
+        ],
+    };
+    let studio = studio_with(Cameras::default(), setup, |settings| {
+        settings.record_program = false;
+        settings.record_sources = true;
+        settings.replay_sources = true;
+        settings.replay_seconds = 30;
+    });
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    handle.start_replay().wait().unwrap();
+    let folder = handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(5200));
+    assert!(
+        folder.join("hd/camera.flac").exists(),
+        "the sound by itself"
+    );
+    sleep(ms(5500));
+    let replay = handle.save_replay(None).wait().unwrap();
+    let saved = handle.stop().wait().unwrap();
+    handle.stop_replay().wait().unwrap();
+    assert_eq!(failures(&events), []);
+    for folder in [saved.folder, replay.folder] {
+        let manifest = Manifest::load(&folder).unwrap();
+        let length = manifest.duration_ms as f64 / 1000.0;
+        let track = |id: &str| manifest.tracks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(manifest.tracks.len(), 3, "{:?}", manifest.tracks);
+        assert_eq!(track("hd/camera").file, "hd/camera.mkv");
+        assert!(!folder.join("hd/camera.flac").exists());
+        let file = folder.join("hd/camera.mkv");
+        let info = probe(&file);
+        let size = (&info["streams"][0]["width"], &info["streams"][0]["height"]);
+        assert_eq!(size, (&1920.into(), &1080.into()));
+        assert!((duration(&info) - length).abs() < 0.25, "{info} {length}");
+        assert!(times(&file, "a:0")[0] < 0.1);
+        let want = beeps(&folder.join("Beep/stream audio.flac"), 0);
+        let got = beeps(&file, 0);
+        println!("{want:.3?} {got:.3?}");
+        assert_in_sync(&want, &got, 8);
+        let first = pictures(&file).iter().find(|p| p.1 > 200).unwrap().0;
+        let seen = track("hd/camera").start_offset_ms as f64 / 1000.0;
+        assert!((first - seen).abs() <= FRAME + 0.002, "{first} {seen}");
+        assert!(first > 5.0, "{first}");
+
+        // This one never had a picture.
+        let sound = track("slow/camera");
+        assert_eq!(sound.kind, TrackKind::StreamAudio);
+        let got = beeps(&folder.join(&sound.file), 0);
+        assert_in_sync(&want, &got, 8);
+    }
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn sound_can_be_added_while_it_runs() {
+    let studio = studio(RecordingSetup::default(), |_| {});
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    handle.start_replay().wait().unwrap();
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(500));
+    let mut setup = handle.setup();
+    setup
+        .audio
+        .push(AudioTrackSpec::new("test:tone:440", "Tone"));
+    handle.set_setup(setup.clone());
+    sleep(ms(3000));
+    let loudest = |file: &Path, stream| {
+        let sound = sound(file, stream);
+        sound.iter().fold(0f32, |max, v| max.max(v.abs()))
+    };
+    let replay = handle.save_replay(None).wait().unwrap();
+    let recording = handle.stop().wait().unwrap();
+    for saved in [replay, recording] {
+        let file = saved.program.unwrap();
+        assert_eq!(kinds(&probe(&file)), ["video", "audio"]);
+        assert!(loudest(&file, 0) > 0.05, "{}", file.display());
+    }
+
+    // A stream of its own needs a new buffer.
+    setup.audio[0].record_separately = true;
+    handle.set_setup(setup);
+    sleep(ms(3500));
+    let file = handle.save_replay(None).wait().unwrap().program.unwrap();
+    assert_eq!(kinds(&probe(&file)), ["video", "audio", "audio"]);
+    assert!(loudest(&file, 1) > 0.05);
+    assert_eq!(failures(&events), []);
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_replay_buffer_closes_removed_sources() {
+    let cameras = Cameras::default();
+    let open = cameras.open.clone();
+    let count = || open.load(Ordering::SeqCst);
+    let setup = RecordingSetup {
+        audio: vec![],
+        sources: vec![camera("a"), camera("b")],
+    };
+    let studio = studio_with(cameras, setup.clone(), |settings| {
+        settings.replay_sources = true;
+        settings.replay_seconds = 5;
+    });
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    handle.start_replay().wait().unwrap();
+    sleep(ms(3000));
+    assert_eq!(count(), 2);
+
+    // Another name is another file, but not another camera or a second encoder at the same time.
+    let mut changed = setup.clone();
+    changed.sources[1].name = "c".into();
+    handle.set_setup(changed.clone());
+    sleep(ms(1500));
+    assert_eq!(count(), 2);
+
+    changed.sources.remove(0);
+    handle.set_setup(changed);
+    sleep(ms(700));
+    assert_eq!(count(), 1, "the camera is off");
+    // What it sent is still there.
+    let saved = handle.save_replay(None).wait().unwrap();
+    let files = |folder: &Path| {
+        let tracks = Manifest::load(folder).unwrap().tracks;
+        let mut files: Vec<_> = tracks.into_iter().map(|t| t.file).collect();
+        files.sort_unstable();
+        files
+    };
+    let all = ["a/camera.mkv", "b/camera.mkv", "c/camera.mkv"];
+    assert_eq!(files(&saved.folder), all);
+    assert!(duration(&probe(&saved.folder.join("a/camera.mkv"))) > 2.0);
+    sleep(ms(10_000));
+    let saved = handle.save_replay(None).wait().unwrap();
+    assert_eq!(files(&saved.folder), ["c/camera.mkv"]);
+    assert_eq!(failures(&events), []);
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_new_format_of_the_scene_is_used() {
+    let studio = studio(RecordingSetup::default(), |_| {});
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    let set = |side: u32, fps: u32| {
+        let mut scenes = flash_scene();
+        scenes.scenes[0].canvas = CanvasSize::new(side, side);
+        scenes.scenes[0].fps = FrameRate::whole(fps);
+        handle.set_scenes(scenes).unwrap();
+    };
+    let format = |saved: SavedRecording| {
+        let info = probe(&saved.program.unwrap());
+        let video = &info["streams"][0];
+        let number = |key: &str| video[key].as_u64().unwrap();
+        let rate = video["r_frame_rate"].as_str().unwrap().to_owned();
+        (number("width"), number("height"), rate)
+    };
+    let deferred = |events: &flume::Receiver<RecorderEvent>| {
+        let deferred = |e: &RecorderEvent| matches!(e, RecorderEvent::FormatDeferred { .. });
+        events.try_iter().filter(deferred).count()
+    };
+    handle.start_replay().wait().unwrap();
+    sleep(ms(500));
+    set(640, 60);
+    // At once: the recorder may not have looked at the scene yet.
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(2500));
+    assert_eq!(deferred(&events), 0);
+    let replay = handle.save_replay(None).wait().unwrap();
+    assert_eq!(format(replay), (640, 640, "60/1".into()));
+    // Now it has to wait for the end.
+    set(320, 30);
+    sleep(ms(1500));
+    assert_eq!(deferred(&events), 1);
+    assert_eq!(
+        format(handle.stop().wait().unwrap()),
+        (640, 640, "60/1".into())
+    );
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(2500));
+    let replay = handle.save_replay(None).wait().unwrap();
+    assert_eq!(format(replay), (320, 320, "30/1".into()));
+    assert_eq!(
+        format(handle.stop().wait().unwrap()),
+        (320, 320, "30/1".into())
+    );
+}
+
+/// The recorder's thread waits up to 1.5 s for a source while something else is asked for.
+#[test]
+#[ignore = "runs ffmpeg"]
+fn marks_and_pauses_are_taken_when_asked_for() {
+    let setup = RecordingSetup {
+        audio: vec![beep()],
+        sources: vec![camera("slow")],
+    };
+    let studio = studio_with(Cameras::default(), setup, |settings| {
+        settings.replay_sources = true;
+    });
+    let handle = studio.recorder.handle();
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(1000));
+    let before = handle.state().elapsed;
+    let replay = handle.start_replay();
+    let mark = handle.mark(None);
+    let pause = handle.pause();
+    sleep(ms(300));
+    let resume = handle.resume();
+    let stop = {
+        sleep(ms(300));
+        handle.stop()
+    };
+    assert!(
+        replay.wait_timeout(ms(0)).is_none(),
+        "the thread was not busy"
+    );
+    let mark = mark.wait().unwrap();
+    pause.wait().unwrap();
+    resume.wait().unwrap();
+    let saved = stop.wait().unwrap();
+    assert!(mark < before + ms(700), "{mark:?} {before:?}");
+    let length = Manifest::load(&saved.folder).unwrap().duration_ms;
+    let after = Duration::from_millis(length) - mark;
+    println!("mark at {mark:?}, {after:?} before the end");
+    assert!(after > ms(250) && after < ms(400), "{after:?}");
+    let file = saved.program.unwrap();
+    assert!((duration(&probe(&file)) - length as f64 / 1000.0).abs() < 0.05);
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn the_speed_is_one_when_nothing_is_behind() {
+    let setup = RecordingSetup {
+        audio: vec![beep()],
+        sources: vec![],
+    };
+    let studio = studio(setup, |_| {});
+    let handle = studio.recorder.handle();
+    handle.start(StartOptions::default()).wait().unwrap();
+    let speeds = |seconds| -> Vec<f32> {
+        let read = |_| {
+            sleep(ms(500));
+            handle.state().encoder_speed
+        };
+        (0..seconds * 2).filter_map(read).collect()
+    };
+    let start = speeds(4);
+    handle.pause().wait().unwrap();
+    sleep(ms(4000));
+    handle.resume().wait().unwrap();
+    let later = speeds(3);
+    println!("{start:?} {later:?}");
+    assert!(start.len() >= 4 && later.len() >= 5);
+    assert!(start.iter().chain(&later).all(|speed| *speed > 0.9));
+    handle.stop().wait().unwrap();
 }

@@ -9,7 +9,7 @@ use crate::mkv::{ClusterWriter, Item, Packet};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -225,10 +225,15 @@ impl Ring {
         (Duration::from_millis(held), bytes)
     }
 
+    /// The last key frame time at or before a time.
+    pub const fn key_ms(at_ms: u64) -> u64 {
+        at_ms / SEGMENT_MS * SEGMENT_MS
+    }
+
     /// Where a replay of the last `length` up to `end_ms` begins: at a time where every track of the
     /// session has a key frame.
     pub fn cutoff_ms(end_ms: u64, length: Duration) -> u64 {
-        end_ms.saturating_sub(length.as_millis() as u64) / SEGMENT_MS * SEGMENT_MS
+        Self::key_ms(end_ms.saturating_sub(length.as_millis() as u64))
     }
 
     /// Everything from `cutoff_ms` to `end_ms`; `None` if there is nothing.
@@ -276,7 +281,12 @@ impl Drop for Ring {
 impl Snapshot {
     /// Writes a Matroska file whose time zero is the cutoff.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        let mut out = ClusterWriter::new(BufWriter::new(File::create(path)?), &self.tracks)?;
+        self.write_to(File::create(path)?)?.sync_all()
+    }
+
+    /// Writes the same into anything else.
+    pub fn write_to<W: Write>(&self, out: W) -> io::Result<W> {
+        let mut out = ClusterWriter::new(BufWriter::new(out), &self.tracks)?;
         for segment in &self.segments {
             let read;
             let data: &[u8] = match &segment.data {
@@ -302,10 +312,16 @@ impl Snapshot {
                 out.write(entry.track, at, entry.key, packet)?;
             }
         }
-        out.finish()?
-            .into_inner()
-            .map_err(io::Error::from)?
-            .sync_all()
+        out.finish()?.into_inner().map_err(io::Error::from)
+    }
+
+    /// When its first packet comes, in milliseconds after the cutoff.
+    pub fn first_ms(&self) -> u64 {
+        let entries = self.segments.iter().flat_map(|segment| &segment.entries);
+        entries
+            .map(|entry| entry.at_ms)
+            .find(|at_ms| at_ms + SLACK_MS >= self.cutoff_ms)
+            .map_or(0, |at_ms| at_ms.saturating_sub(self.cutoff_ms))
     }
 }
 

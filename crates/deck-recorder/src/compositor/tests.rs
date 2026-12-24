@@ -241,6 +241,29 @@ fn another_canvas_shape_is_letterboxed() {
     let out = Compositor::new().render(&wide, CanvasSize::new(40, 40), Duration::ZERO, |_| None);
     let column: Vec<u32> = (0..40).filter(|y| at(&out, 5, *y) == WHITE).collect();
     assert_eq!((column[0], column.len()), (10, 20));
+
+    // Items that leave the canvas do not reach into the borders, at any scale and also turned.
+    wide.background = Rgb::new(0, 0, 0);
+    for rotation in [Rotation::None, Rotation::Quarter] {
+        let mut item = SceneItem::new(spec(), -20.0, -40.0, 120.0, 120.0);
+        item.fit = FitMode::Stretch;
+        item.rotation = rotation;
+        wide.items = vec![item];
+        let white = picture(60, 60, |_, _| WHITE);
+        for (size, inside) in [((40, 40), (0..40, 10..30)), ((160, 40), (40..120, 0..40))] {
+            let size = CanvasSize::new(size.0, size.1);
+            let mut compositor = Compositor::new();
+            let frame = |_: &SourceSpec| Some(white.clone());
+            let out = compositor.render(&wide, size, Duration::ZERO, frame);
+            for (x, y) in (0..size.height).flat_map(|y| (0..size.width).map(move |x| (x, y))) {
+                let want = match inside.0.contains(&x) && inside.1.contains(&y) {
+                    true => WHITE,
+                    false => BLACK,
+                };
+                assert_eq!(at(&out, x, y), want, "{x},{y} of {size:?}");
+            }
+        }
+    }
 }
 
 #[test]

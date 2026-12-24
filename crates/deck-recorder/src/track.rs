@@ -11,9 +11,11 @@ use crate::events::{Events, RecorderEvent};
 use crate::ffmpeg::Ffmpeg;
 use crate::mkv::RawVideo;
 use crate::pacing::FrameRate;
-use crate::pipeline::{AudioPart, Output, Pipeline, VideoPart};
+use crate::pipeline::{AudioPart, Output, Pipeline, SOUND_DELAY, SoundStart, VideoPart};
 use crate::ring::Ring;
+use crate::timeline::sample_at;
 use bytes::Bytes;
+use flume::Receiver;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,24 +24,23 @@ use std::time::Duration;
 
 /// Give up after this many encoders in one session.
 const MAX_STARTS: usize = 6;
-/// The distance of the black frames that stand for a time before a file was started.
-const PADDING: Duration = Duration::from_secs(1);
-
 /// Real frames can be this far behind the time at which an encoder is replaced.
 const PADDING_MARGIN: Duration = Duration::from_millis(250);
 
-/// The times of black frames for the part of a file before `at`. The last one stays clear of the
-/// first real frame: if both fell on the same frame of the grid, ffmpeg would move the real one, and
-/// with it all that follow, to the next.
-fn padding(at: Duration, rate: FrameRate) -> impl Iterator<Item = Duration> {
+/// The times of black frames for the part of a file from `from` to `at`: one at its beginning, which
+/// lasts, and one shortly before the first real frame, so that nobody has to fade from hours ago. It
+/// stays clear of that frame: if both fell on the same frame of the grid, ffmpeg would move the real
+/// one, and with it all that follow, to the next.
+fn padding(from: Duration, at: Duration, rate: FrameRate) -> Vec<Duration> {
     let margin = PADDING_MARGIN.max(rate.interval() * 2);
-    let later = (1..)
-        .map(|n| PADDING * n)
-        .take_while(move |time| *time + margin <= at);
-    (at >= rate.interval() * 2)
-        .then_some(Duration::ZERO)
-        .into_iter()
-        .chain(later)
+    let mut times = Vec::new();
+    if from + rate.interval() * 2 <= at {
+        times.push(from);
+    }
+    if from + margin * 2 <= at {
+        times.push(at - margin);
+    }
+    times
 }
 
 /// Where a track goes.
@@ -84,10 +85,23 @@ pub(crate) struct Track {
     /// Pipelines that failed and are completing what they have.
     closing: Vec<JoinHandle<()>>,
     problem: Option<String>,
+    /// Whether a file has sound far behind its pictures.
+    unsorted: bool,
+}
+
+/// What a track begins with, when it does not begin at its start.
+#[derive(Default)]
+pub(crate) struct Before {
+    /// Where its output begins, for a buffer. Files always begin at zero, and buffers with the first
+    /// thing that comes if this is absent.
+    pub from: Option<Duration>,
+    /// Sound recorded before, from there on.
+    pub sound: Option<Receiver<Vec<u8>>>,
 }
 
 impl Track {
     /// Starts it at `at`, the time in the session.
+    #[expect(clippy::too_many_arguments)]
     pub fn start(
         name: String,
         ffmpeg: Ffmpeg,
@@ -96,6 +110,7 @@ impl Track {
         video: Option<TrackVideo>,
         audio: AudioPart,
         at: Duration,
+        before: Before,
     ) -> Result<Self, RecorderError> {
         let mut track = Self {
             name,
@@ -111,12 +126,13 @@ impl Track {
             dropped: 0,
             closing: Vec::new(),
             problem: None,
+            unsorted: false,
         };
-        track.start_pipeline(at)?;
+        track.start_pipeline(at, before)?;
         Ok(track)
     }
 
-    fn start_pipeline(&mut self, at: Duration) -> Result<(), RecorderError> {
+    fn start_pipeline(&mut self, at: Duration, before: Before) -> Result<(), RecorderError> {
         self.starts += 1;
         let part = |path: &PathBuf| match self.starts {
             1 => path.clone(),
@@ -153,15 +169,19 @@ impl Track {
             }),
             None => None,
         };
-        let pipeline = Pipeline::start(&self.ffmpeg, video.as_ref(), &self.audio, output)?;
-        if let Some(video) = &video
-            && file.is_some()
-        {
+        let from = before.from.or(file.is_some().then_some(Duration::ZERO));
+        let sound = SoundStart {
+            from: from.map(sample_at),
+            earlier: before.sound,
+        };
+        let pipeline = Pipeline::start(&self.ffmpeg, video.as_ref(), &self.audio, output, sound)?;
+        if let Some((video, from)) = video.as_ref().zip(from) {
             let picture = black(video.raw);
-            for time in padding(at, video.raw.rate) {
-                pipeline.push_shared_video(time, picture.clone());
+            for time in padding(from, at, video.raw.rate) {
+                pipeline.push_filler(time, picture.clone());
                 self.video_from = time + video.raw.rate.interval();
             }
+            self.unsorted |= !self.audio.titles.is_empty() && at > from + SOUND_DELAY;
         }
         self.files.extend(file);
         self.pipeline = Some(pipeline);
@@ -204,7 +224,8 @@ impl Track {
             video.encoders.pop_front();
         }
         let restarted = if self.starts < MAX_STARTS {
-            self.start_pipeline(at).map_err(|error| error.to_string())
+            self.start_pipeline(at, Before::default())
+                .map_err(|error| error.to_string())
         } else {
             Err("it failed too often".to_owned())
         };
@@ -236,7 +257,12 @@ impl Track {
         self.dropped + self.pipeline.as_ref().map_or(0, Pipeline::dropped)
     }
 
-    /// How fast the encoder is.
+    /// Whether sound of a file is so far behind its pictures that the file should be sorted.
+    pub fn is_unsorted(&self) -> bool {
+        self.unsorted
+    }
+
+    /// The part of the last seconds that was encoded in time.
     pub fn speed(&self) -> Option<f32> {
         self.pipeline.as_ref()?.speed()
     }
@@ -283,19 +309,152 @@ impl Closing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::{AudioCodec, EncoderCatalog, EncoderPreference, VideoCodec};
+    use crate::timeline::SAMPLE_RATE;
+    use std::process::Command;
+    use std::time::Instant;
 
     #[test]
     fn padding_stays_clear_of_the_first_frame() {
         let ntsc = FrameRate::new(30_000, 1001).unwrap();
         for rate in [FrameRate::FPS_30, FrameRate::FPS_60, ntsc] {
-            for index in 0..400 {
+            for index in (0..400).chain([rate.nearest(Duration::from_secs(4 * 3600))]) {
                 let at = rate.time_of(index);
-                let times: Vec<_> = padding(at, rate).collect();
+                let times = padding(Duration::ZERO, at, rate);
                 assert_eq!(times.is_empty(), index < 2);
+                assert!(times.len() <= 2, "however late it is");
                 if let Some(last) = times.last() {
                     assert!(*last + rate.interval() < at, "{last:?} for {at:?}");
-                    assert!(at - *last < PADDING + PADDING_MARGIN);
+                    assert!(at - *last < PADDING_MARGIN * 2);
+                    assert_eq!(times[0], Duration::ZERO);
                 }
+            }
+        }
+    }
+
+    /// The most memory a process has used, in megabytes.
+    #[cfg(target_os = "linux")]
+    fn peak_memory(id: u32) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{id}/status")).ok()?;
+        let line = status.lines().find(|line| line.starts_with("VmHWM"))?;
+        let kilobytes: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kilobytes >> 10)
+    }
+
+    /// Records three seconds of 1080p60 and a beep, from an hour after the start of the session on.
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn a_track_that_starts_after_an_hour_is_complete() {
+        const SECONDS: u64 = 3;
+        let start = Duration::from_secs(3600);
+        let rate = FrameRate::FPS_60;
+        let ffmpeg = Ffmpeg::locate(None).unwrap();
+        let catalog = EncoderCatalog::new(ffmpeg.clone());
+        let pick = |preference| {
+            let encoders = catalog.pick(VideoCodec::H264, preference, (1920, 1080));
+            encoders.unwrap().into()
+        };
+        let raw = RawVideo {
+            width: 1920,
+            height: 1080,
+            rate,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (name, encoders) in [
+            ("best", Some(pick(EncoderPreference::Auto))),
+            ("software", Some(pick(EncoderPreference::Software))),
+            ("sound", None),
+        ] {
+            let has_video = encoders.is_some();
+            let path = dir.path().join(match has_video {
+                true => format!("{name}.mkv"),
+                false => format!("{name}.flac"),
+            });
+            let video = encoders.map(|encoders| TrackVideo {
+                raw,
+                encoders,
+                quality: Quality::Small,
+            });
+            let (target, codec_args) = match has_video {
+                true => (Target::Matroska(path.clone()), AudioCodec::Aac.args(192)),
+                false => (
+                    Target::AudioFile(path.clone(), AudioFileFormat::Flac),
+                    AudioFileFormat::Flac.codec_args(0),
+                ),
+            };
+            let audio = AudioPart {
+                titles: vec!["Beep".into()],
+                codec_args,
+            };
+            let before = Before::default();
+            let events = Events::new();
+            let mut track = Track::start(
+                name.into(),
+                ffmpeg.clone(),
+                events,
+                target,
+                video,
+                audio,
+                start,
+                before,
+            )
+            .unwrap();
+            let white: Bytes = vec![200; 1920 * 1080 * 3 / 2].into();
+            let begun = Instant::now();
+            let mut peak = 0;
+            for n in 0..SECONDS * 60 {
+                let at = start + rate.time_of(n);
+                std::thread::sleep((at - start).saturating_sub(begun.elapsed()));
+                if has_video {
+                    track.push_video(at, white.clone());
+                }
+                track.push_audio(0, sample_at(start) + n * 800, &[[0.5; 2]; 800]);
+                #[cfg(target_os = "linux")]
+                if let Some(pipeline) = &track.pipeline {
+                    peak = peak_memory(pipeline.process_id()).unwrap_or(peak).max(peak);
+                }
+                track.check(at);
+            }
+            assert_eq!((track.dropped(), track.files().len()), (0, 1), "{name}");
+            assert_eq!(track.is_unsorted(), has_video);
+            let pipeline = track.pipeline.take().unwrap();
+            let messages = pipeline.messages();
+            pipeline.finish().unwrap();
+            println!("{name}: {peak} MB, {:?}", messages());
+            assert!(messages().is_empty(), "{:?}", messages());
+            assert!(peak < 1200, "{peak} MB");
+
+            let decode = |args: &[&str]| {
+                let mut command = Command::new("ffmpeg");
+                command.args(["-v", "error", "-i"]).arg(&path).args(args);
+                let output = command.output().unwrap();
+                assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+                output.stdout
+            };
+            let sound = decode(&["-map", "0:a", "-ac", "1", "-f", "s16le", "-"]);
+            let sound = sound.as_chunks::<2>().0;
+            let first = sound
+                .iter()
+                .position(|v| i16::from_le_bytes(*v).unsigned_abs() > 8000);
+            let away = first.unwrap() as i64 - i64::from(SAMPLE_RATE) * 3600;
+            assert!(away.abs() < 1100, "{name}: {away} samples away");
+            let length = sound.len() as f64 / f64::from(SAMPLE_RATE);
+            assert!((length - 3603.0).abs() < 0.05, "{length}");
+            if has_video {
+                let pictures = ["-map", "0:v", "-vf", "scale=1:1,format=gray"];
+                let pictures = decode(
+                    &[
+                        &pictures[..],
+                        &["-fps_mode", "passthrough", "-f", "rawvideo", "-"],
+                    ]
+                    .concat(),
+                );
+                let bright = pictures.iter().filter(|v| **v > 100).count();
+                assert_eq!(
+                    (pictures.len(), bright),
+                    (182, 180),
+                    "two black ones before"
+                );
             }
         }
     }

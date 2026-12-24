@@ -10,13 +10,13 @@ use crate::manifest::{CallInfo, CallType, ParticipantState, Roster};
 use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template, unix_ms};
 use crate::pacing::FrameRate;
 use crate::program::{PreviewOptions, Program};
-use crate::scene::{Scene, SceneCollection, SceneId};
-use crate::session::{Destination, Saved, Session, SessionPlan};
+use crate::scene::{CanvasSize, Scene, SceneCollection, SceneId, SourceSpec};
+use crate::session::{Destination, Saved, Session, SessionPlan, separate_streams};
 use crate::settings::{RecorderSettings, ReplayStorage};
 use crate::setup::RecordingSetup;
 use crate::source::SourceProvider;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
-use deck_core::media::{MediaClock, VideoRx};
+use deck_core::media::{MediaClock, SourceId, VideoRx};
 use deck_core::paths::Paths;
 use flume::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
@@ -34,6 +34,9 @@ const DISK_INTERVAL: Duration = Duration::from_secs(2);
 const DRAFT_INTERVAL: Duration = Duration::from_secs(10);
 /// People who left stay known this much longer than a replay can be, in milliseconds.
 const ROSTER_SLACK_MS: u64 = 60_000;
+/// A session that was stopped holds the format of the program for a moment, but not longer than
+/// this if all is well.
+const UNLOCK_PATIENCE: Duration = Duration::from_secs(1);
 
 const START: &str = "recorder.start";
 const STOP: &str = "recorder.stop";
@@ -98,11 +101,22 @@ impl From<Saved> for SavedRecording {
 enum Request {
     Start(StartOptions, ReplyTo<PathBuf>),
     Stop(ReplyTo<SavedRecording>),
-    /// To this state, or to the other one.
-    Pause(Option<bool>, ReplyTo<()>),
-    Mark(Option<String>, ReplyTo<Duration>),
+    /// To this state, or to the other one. `done` if the handle has done it already.
+    Pause {
+        paused: Option<bool>,
+        done: bool,
+        reply: ReplyTo<()>,
+    },
+    /// At this time of the media clock. `done` is the result if the handle has set it already.
+    Mark {
+        at: Duration,
+        label: Option<String>,
+        done: Option<Duration>,
+        reply: ReplyTo<Duration>,
+    },
     Replay(bool, ReplyTo<()>),
-    SaveReplay(Option<Duration>, ReplyTo<SavedRecording>),
+    /// The end, as a time of the media clock, and the length.
+    SaveReplay(Duration, Option<Duration>, ReplyTo<SavedRecording>),
     Settings(Box<RecorderSettings>),
     Setup(RecordingSetup),
     Call(Option<CallInfo>),
@@ -122,6 +136,25 @@ struct Shared {
     scenes: Mutex<SceneCollection>,
     setup: Mutex<RecordingSetup>,
     settings: Mutex<RecorderSettings>,
+    hub: SourceHub,
+    /// The running sessions. The recorder's thread can be busy starting something for seconds, and
+    /// pausing, marking and stopping has to happen when it is asked for.
+    recording: Mutex<Option<Arc<Session>>>,
+    replay: Mutex<Option<Arc<Session>>>,
+}
+
+impl Shared {
+    /// Sets a mark in what is running. The time is that in the recording, if there is one.
+    fn mark(&self, at: Duration, label: Option<String>) -> Option<Duration> {
+        let set = |session: &Mutex<Option<Arc<Session>>>| {
+            let session = session.lock().clone()?;
+            Some(session.mark(at, label.clone()))
+        };
+        let in_replay = set(&self.replay);
+        let (at, label) = set(&self.recording).or(in_replay)?;
+        self.events.publish(RecorderEvent::Marked { at, label });
+        Some(at)
+    }
 }
 
 /// Runs the recorder. Dropping it stops and completes what is being recorded.
@@ -175,6 +208,9 @@ impl Recorder {
             scenes: Mutex::new(scenes),
             setup: Mutex::new(setup.clone()),
             settings: Mutex::new(settings.clone()),
+            hub: hub.clone(),
+            recording: Mutex::default(),
+            replay: Mutex::default(),
         });
         let replay_cache = paths.cache_dir.join("recorder").join("replay");
         // Left behind by a crash.
@@ -194,6 +230,7 @@ impl Recorder {
             scenes_file,
             setup_file,
             disk_free: None,
+            deferred: None,
         };
         let thread = thread::Builder::new()
             .name("deck-recorder".into())
@@ -262,6 +299,11 @@ impl RecorderHandle {
 
     /// Stops recording; replies when all files are complete. A new recording can begin before.
     pub fn stop(&self) -> Reply<SavedRecording> {
+        // Now, not when the thread gets to it. What is asked for next is for the next recording.
+        let running = self.shared.recording.lock().take();
+        if let Some(session) = running {
+            session.stop();
+        }
         self.expect_phase(Phase::Idle);
         self.ask(Request::Stop)
     }
@@ -289,23 +331,48 @@ impl RecorderHandle {
 
     /// Pauses the recording. Instant replay goes on.
     pub fn pause(&self) -> Reply<()> {
-        self.ask(|reply| Request::Pause(Some(true), reply))
+        self.set_paused(Some(true))
     }
 
     /// Continues a paused recording.
     pub fn resume(&self) -> Reply<()> {
-        self.ask(|reply| Request::Pause(Some(false), reply))
+        self.set_paused(Some(false))
     }
 
     /// Pauses or continues.
     pub fn toggle_pause(&self) -> Reply<()> {
-        self.ask(|reply| Request::Pause(None, reply))
+        self.set_paused(None)
+    }
+
+    fn set_paused(&self, paused: Option<bool>) -> Reply<()> {
+        // One that is still starting gets the request when it runs.
+        let running = self.shared.recording.lock().clone();
+        if let Some(session) = &running {
+            session.set_paused(paused);
+        }
+        self.ask(|reply| Request::Pause {
+            paused,
+            done: running.is_some(),
+            reply,
+        })
     }
 
     /// Sets a mark in the recording and the replay buffer, which becomes a chapter of the video.
     /// Replies with its time.
     pub fn mark(&self, label: Option<String>) -> Reply<Duration> {
-        self.ask(|reply| Request::Mark(label, reply))
+        let at = MediaClock::now();
+        // For a recording that is still starting, it has to wait.
+        let starting = self.shared.state.lock().phase == Phase::Starting;
+        let done = match starting {
+            true => None,
+            false => self.shared.mark(at, label.clone()),
+        };
+        self.ask(|reply| Request::Mark {
+            at,
+            label,
+            done,
+            reply,
+        })
     }
 
     /// Starts filling the replay buffer.
@@ -321,7 +388,20 @@ impl RecorderHandle {
     /// Saves the end of the buffer, all of it if `length` is absent, while it goes on. The video
     /// starts at a key frame, so it can be up to two seconds longer.
     pub fn save_replay(&self, length: Option<Duration>) -> Reply<SavedRecording> {
-        self.ask(|reply| Request::SaveReplay(length, reply))
+        let end = MediaClock::now();
+        self.ask(|reply| Request::SaveReplay(end, length, reply))
+    }
+
+    /// Opens a picture source again that failed, without waiting for the next attempt, or that was
+    /// [refused](crate::SourceError::Denied), which is not tried again by itself. Does nothing if the
+    /// source works or is not in use.
+    pub fn retry_source(&self, source: &SourceSpec) {
+        self.shared.hub.retry_video(source);
+    }
+
+    /// Like [`Self::retry_source`] for sound.
+    pub fn retry_audio(&self, source: &SourceId) {
+        self.shared.hub.retry_audio(source);
     }
 
     /// The encoders that work on this computer, the best one first. The first call for a codec tries
@@ -347,9 +427,15 @@ impl RecorderHandle {
         self.shared.setup.lock().clone()
     }
 
-    /// Changes and saves the setup. In a running recording, gains and the mix change at once, and
-    /// added sources get their files; removed ones are recorded until the end, and `record_separately`
-    /// only counts for the next recording.
+    /// Changes and saves the setup.
+    ///
+    /// In a running recording, gains and the mix change at once, and added sources get their files;
+    /// removed ones are recorded until the end, and `record_separately` and new names only count for
+    /// the next recording.
+    ///
+    /// Instant replay has no end, so there removed sources are closed at once, though what they sent
+    /// can still be saved, and changed ones begin anew. If the audio streams of the program become
+    /// others, the whole buffer starts again.
     pub fn set_setup(&self, setup: RecordingSetup) {
         *self.shared.setup.lock() = setup.clone();
         self.send(Request::Setup(setup));
@@ -372,6 +458,10 @@ impl RecorderHandle {
 
     /// Changes and saves the scenes. What is on changes at once; if another scene is active, it is
     /// switched to.
+    ///
+    /// A video cannot change its size or frame rate. If those of the active scene are new, a running
+    /// recording keeps the old ones ([`RecorderEvent::FormatDeferred`]), and the replay buffer
+    /// starts again with the new ones, unless a recording is running, or else after it.
     pub fn set_scenes(&self, scenes: SceneCollection) -> Result<(), RecorderError> {
         let scenes = scenes.validated()?;
         let switched = {
@@ -607,6 +697,8 @@ struct Control {
     scenes_file: PathBuf,
     setup_file: PathBuf,
     disk_free: Option<u64>,
+    /// The format of the scene that has to wait for the end of the recording.
+    deferred: Option<(CanvasSize, FrameRate)>,
 }
 
 fn now_ms() -> u64 {
@@ -664,21 +756,29 @@ impl Control {
                 self.answer("starting the recording", result, &reply);
             }
             Request::Stop(reply) => self.stop(Some(reply)),
-            Request::Pause(paused, reply) => {
+            Request::Pause {
+                paused,
+                done,
+                reply,
+            } => {
                 let result = match &self.recording {
+                    _ if done => Ok(()),
                     Some(running) => {
-                        match paused.unwrap_or(!running.session.is_paused()) {
-                            true => running.session.pause(),
-                            false => running.session.resume(),
-                        }
+                        running.session.set_paused(paused);
                         Ok(())
                     }
                     None => Err(RecorderError::NotRecording),
                 };
                 self.answer("pausing", result, &reply);
             }
-            Request::Mark(label, reply) => {
-                let result = self.mark(label);
+            Request::Mark {
+                at,
+                label,
+                done,
+                reply,
+            } => {
+                let set = done.or_else(|| self.shared.mark(at, label));
+                let result = set.ok_or(RecorderError::NotRecording);
                 self.answer("setting a mark", result, &reply);
             }
             Request::Replay(true, reply) => {
@@ -689,7 +789,7 @@ impl Control {
                 self.stop_replay();
                 self.answer("stopping instant replay", Ok(()), &reply);
             }
-            Request::SaveReplay(length, reply) => self.save_replay(length, reply),
+            Request::SaveReplay(end, length, reply) => self.save_replay(end, length, reply),
             Request::Settings(settings) => self.set_settings(*settings),
             Request::Setup(setup) => self.set_setup(setup),
             Request::Call(call) => self.call = call,
@@ -704,6 +804,7 @@ impl Control {
             Request::SaveScenes => {
                 let scenes = self.shared.scenes.lock().clone();
                 self.report("saving the scenes", scenes.save(&self.scenes_file));
+                self.follow_format();
             }
             Request::Encoders(codec, reply) => {
                 let catalog = self.catalog();
@@ -721,6 +822,7 @@ impl Control {
                 for thread in done {
                     let _ = thread.join();
                 }
+                self.follow_format();
             }
             // Handled by the loop.
             Request::Shutdown => {}
@@ -837,17 +939,35 @@ impl Control {
         let template = self.settings.name_template.clone();
         let folder = self.new_folder(&template, "recording", options.title.clone())?;
         let plan = self.plan(Destination::Folder(folder.clone()), program, sources)?;
+        // The buffer would force its old format on the recording.
+        let wanted = self.shared.program.wanted_format();
+        let replay = self.replay.as_ref().and_then(|r| r.session.format());
+        let outdated = program && replay.is_some_and(|f| (f.size, f.rate) != wanted);
+        if outdated {
+            self.stop_replay();
+        }
+        if program && self.replay.is_none() {
+            // The last frames of a recording that was stopped a moment ago.
+            self.shared.program.wait_for_unlock(UNLOCK_PATIENCE);
+        }
         let session = Session::start(plan, &self.shared.program).inspect_err(|_| {
             // Made a moment ago, and what is in it is not a recording.
             let _ = fs::remove_dir_all(&folder);
-        })?;
+        });
+        if outdated {
+            let result = self.start_replay();
+            self.report("starting instant replay", result);
+        }
+        let session = Arc::new(session?);
         self.report("saving the manifest", session.save_draft(&self.roster));
+        *self.shared.recording.lock() = Some(session.clone());
         self.recording = Some(Running {
-            session: Arc::new(session),
+            session,
             sources,
             warned: false,
             drafted: Instant::now(),
         });
+        self.deferred = None;
         self.shared.events.publish(RecorderEvent::Started {
             folder: folder.clone(),
         });
@@ -873,8 +993,10 @@ impl Control {
         let Some(running) = self.recording.take() else {
             return self.answer("stopping", Err(RecorderError::NotRecording), &reply);
         };
-        // Now, not when the thread gets to it.
+        // Unless the handle did so when it was asked to.
         running.session.stop();
+        *self.shared.recording.lock() = None;
+        self.deferred = None;
         let roster = self.roster.clone();
         self.finish("deck-finish", move || {
             let result = running.session.finish(&roster).map(SavedRecording::from);
@@ -886,18 +1008,6 @@ impl Control {
             }
             answer(&events, "completing the recording", result, &reply);
         });
-    }
-
-    fn mark(&self, label: Option<String>) -> Result<Duration, RecorderError> {
-        let in_replay = self.replay.as_ref().map(|r| r.session.mark(label.clone()));
-        let in_recording = self.recording.as_ref().map(|r| r.session.mark(label));
-        let (at, label) = in_recording
-            .or(in_replay)
-            .ok_or(RecorderError::NotRecording)?;
-        self.shared
-            .events
-            .publish(RecorderEvent::Marked { at, label });
-        Ok(at)
     }
 
     fn start_replay(&mut self) -> Result<(), RecorderError> {
@@ -916,11 +1026,11 @@ impl Control {
             folder,
         };
         let sources = self.settings.replay_sources;
-        let program = self.settings.record_program || !sources || self.setup.sources.is_empty();
-        let plan = self.plan(destination, program, sources)?;
-        let session = Session::start(plan, &self.shared.program)?;
+        let plan = self.plan(destination, self.replay_has_program(), sources)?;
+        let session = Arc::new(Session::start(plan, &self.shared.program)?);
+        *self.shared.replay.lock() = Some(session.clone());
         self.replay = Some(Running {
-            session: Arc::new(session),
+            session,
             sources,
             warned: false,
             drafted: Instant::now(),
@@ -928,15 +1038,63 @@ impl Control {
         Ok(())
     }
 
+    /// The program is also kept if there would be nothing else.
+    fn replay_has_program(&self) -> bool {
+        self.settings.record_program
+            || !self.settings.replay_sources
+            || self.setup.sources.is_empty()
+    }
+
+    fn restart_replay(&mut self) {
+        self.stop_replay();
+        if self.recording.is_none() {
+            self.shared.program.wait_for_unlock(UNLOCK_PATIENCE);
+        }
+        let result = self.start_replay();
+        self.report("starting instant replay", result);
+    }
+
+    /// Looks whether the active scene has another size or frame rate than what is being encoded.
+    fn follow_format(&mut self) {
+        let wanted = self.shared.program.wanted_format();
+        let differs = |running: &Option<Running>| {
+            let format = running.as_ref().and_then(|r| r.session.format());
+            format.is_some_and(|format| (format.size, format.rate) != wanted)
+        };
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.session.has_program())
+        {
+            let deferred = differs(&self.recording).then_some(wanted);
+            if deferred != self.deferred
+                && let Some((size, fps)) = deferred
+            {
+                let event = RecorderEvent::FormatDeferred { size, fps };
+                self.shared.events.publish(event);
+            }
+            self.deferred = deferred;
+        } else if differs(&self.replay) {
+            self.restart_replay();
+        }
+    }
+
     fn stop_replay(&mut self) {
+        *self.shared.replay.lock() = None;
         if let Some(running) = self.replay.take() {
             running.session.stop();
+            running.session.unlock_format();
             // Its threads take a moment to end.
             self.finish("deck-replay-end", move || drop(running));
         }
     }
 
-    fn save_replay(&mut self, length: Option<Duration>, reply: ReplyTo<SavedRecording>) {
+    fn save_replay(
+        &mut self,
+        end: Duration,
+        length: Option<Duration>,
+        reply: ReplyTo<SavedRecording>,
+    ) {
         const WHAT: &str = "saving the replay";
         let Some(session) = self.replay.as_ref().map(|running| running.session.clone()) else {
             return self.answer(WHAT, Err(RecorderError::ReplayOff), &reply);
@@ -952,8 +1110,8 @@ impl Control {
         });
         let events = self.shared.events.clone();
         let roster = self.roster.clone();
-        // The end is now, however long the thread takes to start.
-        let end = session.now();
+        // When it was asked for, however long that took to get here.
+        let end = session.out_at(end);
         self.finish("deck-replay-save", move || {
             let result = session
                 .save_replay(end, length, &folder, &roster)
@@ -979,26 +1137,34 @@ impl Control {
         if self.replay.is_none() || !concerns_replay(&old, &self.settings) {
             return;
         }
-        self.stop_replay();
-        let result = self.start_replay();
-        self.report("starting instant replay", result);
+        self.restart_replay();
     }
 
     fn set_setup(&mut self, setup: RecordingSetup) {
-        let old = std::mem::replace(&mut self.setup, setup);
-        for running in self.recording.iter().chain(&self.replay) {
+        self.setup = setup;
+        self.report("saving the setup", self.setup.save(&self.setup_file));
+        // The streams of a buffer cannot change while it runs.
+        let restart = self.replay.as_ref().is_some_and(|running| {
+            let program = self.replay_has_program();
+            let mut streams = separate_streams(&self.setup.audio);
+            let mut now = running.session.separate_streams();
+            streams.sort();
+            now.sort();
+            running.session.has_program() != program || (program && streams != now)
+        });
+        let kept = self.replay.as_ref().filter(|_| !restart);
+        for running in self.recording.iter().chain(kept) {
             running.session.set_audio(&self.setup.audio);
-            let added = self
-                .setup
-                .sources
-                .iter()
-                .filter(|s| !old.sources.contains(s));
-            for source in added.filter(|_| running.sources) {
-                let what = format!("recording {}", source.name);
-                self.report(&what, running.session.add_source(source));
+            if !running.sources {
+                continue;
+            }
+            for (name, error) in running.session.set_sources(&self.setup.sources) {
+                self.report(&format!("recording {name}"), Err(error));
             }
         }
-        self.report("saving the setup", self.setup.save(&self.setup_file));
+        if restart {
+            self.restart_replay();
+        }
     }
 
     fn check_disk(&mut self) {

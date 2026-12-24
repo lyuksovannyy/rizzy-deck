@@ -1,7 +1,8 @@
 //! What the recorder tells the application.
 
 use crate::error::SourceError;
-use crate::scene::SceneId;
+use crate::pacing::FrameRate;
+use crate::scene::{CanvasSize, SceneId};
 use deck_core::bus::Bus;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -45,7 +46,9 @@ pub struct RecorderState {
     pub bytes_written: u64,
     /// Frames missing in the recording because this computer was too slow.
     pub dropped_frames: u64,
-    /// How fast the slowest encoder works: 1 keeps up, less means it falls behind.
+    /// The part of the pictures of the last four seconds that the slowest encoder took in time: 1
+    /// keeps up, less means that it falls behind or that frames are dropped. Absent for the first
+    /// second. Pauses do not count.
     pub encoder_speed: Option<f32>,
     /// The encoder of the program, such as "NVENC H.264".
     pub encoder: Option<String>,
@@ -98,7 +101,16 @@ pub enum RecorderEvent {
     },
     /// The scene was switched.
     SceneChanged(SceneId),
-    /// A source cannot be opened. It is tried again as long as it is in use.
+    /// The active scene has another size or frame rate than the running recording, which keeps its
+    /// own until it ends. Until then the scene is drawn into the old size.
+    FormatDeferred {
+        /// The size of the scene.
+        size: CanvasSize,
+        /// Its frame rate.
+        fps: FrameRate,
+    },
+    /// A source cannot be opened. It is tried again as long as it is in use, except after
+    /// [`SourceError::Denied`] and [`SourceError::Unsupported`].
     SourceFailed {
         /// The source in a few words.
         source: String,
