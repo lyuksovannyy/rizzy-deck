@@ -167,13 +167,16 @@ pub fn prepare_board(
         path: folder.to_owned(),
         reason,
     };
-    let manifest: Manifest = load_json(folder.join(MANIFEST)).map_err(|error| {
-        if error.is_not_found() {
-            not_a_bundle(format!("it has no {MANIFEST}"))
-        } else {
-            not_a_bundle(error.to_string())
-        }
-    })?;
+    // Not following links: either could point anywhere.
+    let kind = |name: &str| fs::symlink_metadata(folder.join(name)).map(|meta| meta.file_type());
+    if !kind(MANIFEST).is_ok_and(|kind| kind.is_file()) {
+        return Err(not_a_bundle(format!("it has no {MANIFEST}")));
+    }
+    if !kind(SOUNDS).is_ok_and(|kind| kind.is_dir()) {
+        return Err(not_a_bundle(format!("it has no {SOUNDS} folder")));
+    }
+    let manifest: Manifest =
+        load_json(folder.join(MANIFEST)).map_err(|error| not_a_bundle(error.to_string()))?;
     if manifest.format != FORMAT {
         return Err(not_a_bundle(format!("its format is {:?}", manifest.format)));
     }
@@ -241,9 +244,19 @@ impl Library {
         Ok(ImportedBoard { board, skipped })
     }
 
-    /// Adds a board from [`prepare_board`]. Shortcuts that are already taken are dropped.
+    /// Adds a board from [`prepare_board`]. Shortcuts that are already taken are dropped. If this
+    /// fails, the copies made for it are deleted.
     pub fn add_imported_board(&mut self, board: Board) -> Result<BoardId, LibraryError> {
-        self.insert_board(board)
+        let files: Vec<_> = board
+            .sounds
+            .iter()
+            .map(|sound| sound.file.clone())
+            .collect();
+        let result = self.insert_board(board);
+        if result.is_err() {
+            self.discard(files);
+        }
+        result
     }
 }
 
@@ -336,6 +349,56 @@ mod tests {
             library.import_board(root),
             Err(LibraryError::NotABundle { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_parts_of_a_bundle_cannot_be_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut library = library(&root.join("library"));
+        let board = library.current_board().id.clone();
+        let sound = constant_wav(root, "secret.wav", 0.5, 480);
+        library.import(&board, sound, ImportMode::Copy).unwrap();
+        let real = library.export_board(&board, root).unwrap().path;
+        for linked in [SOUNDS, MANIFEST] {
+            let evil = root.join(format!("{linked}.soundboard"));
+            fs::create_dir(&evil).unwrap();
+            for part in [SOUNDS, MANIFEST] {
+                if part == linked {
+                    symlink(real.join(part), evil.join(part)).unwrap();
+                } else if part == SOUNDS {
+                    fs::create_dir(evil.join(part)).unwrap();
+                } else {
+                    fs::copy(real.join(part), evil.join(part)).unwrap();
+                }
+            }
+            let error = library.import_board(&evil).unwrap_err();
+            assert!(
+                matches!(error, LibraryError::NotABundle { .. }),
+                "{linked}: {error}"
+            );
+        }
+        assert_eq!(library.boards().len(), 1);
+        assert!(library.import_board(&real).unwrap().skipped.is_empty());
+    }
+
+    #[test]
+    fn a_board_that_cannot_be_added_leaves_no_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut from = library(&root.join("from"));
+        let board = from.current_board().id.clone();
+        let sound = constant_wav(root, "a.wav", 0.5, 480);
+        from.import(&board, sound, ImportMode::Copy).unwrap();
+        let bundle = from.export_board(&board, root).unwrap().path;
+        let mut to = library(&root.join("to"));
+        // A directory in the place of the file cannot be replaced.
+        fs::create_dir_all(to.path().join("x")).unwrap();
+        assert!(to.import_board(&bundle).is_err());
+        let copies = to.path().with_file_name("files");
+        assert_eq!(fs::read_dir(copies).unwrap().count(), 0);
     }
 
     #[test]

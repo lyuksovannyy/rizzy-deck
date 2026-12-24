@@ -390,8 +390,23 @@ impl Library {
         data.repair();
         save_json(&self.path, &data)?;
         let before = std::mem::replace(&mut self.data, data).stored_files();
-        let used = self.data.stored_files();
         self.leftovers.extend(before);
+        self.delete_leftovers();
+        Ok(result)
+    }
+
+    /// Deletes copies made for sounds that could not be added, unless another sound uses them.
+    pub(crate) fn discard(&mut self, copies: impl IntoIterator<Item = SoundFile>) {
+        self.leftovers
+            .extend(copies.into_iter().filter_map(|file| match file {
+                SoundFile::Stored { name } => Some(name),
+                SoundFile::Linked { .. } => None,
+            }));
+        self.delete_leftovers();
+    }
+
+    fn delete_leftovers(&mut self) {
+        let used = self.data.stored_files();
         let files = self.importer.files.clone();
         let waveforms = self.importer.waveforms.clone();
         self.leftovers.retain(|name| {
@@ -407,7 +422,6 @@ impl Library {
                 _ => false,
             }
         });
-        Ok(result)
     }
 
     /// Prepares files for [`Self::add_sound`] without borrowing the library.
@@ -556,7 +570,23 @@ impl Library {
     }
 
     /// Adds a sound from [`Importer::prepare`] to a board, at the end or before position `index`.
+    ///
+    /// If this fails, the copy made for the sound is deleted, so prepare it again before another try.
     pub fn add_sound(
+        &mut self,
+        board: &BoardId,
+        index: Option<usize>,
+        sound: Sound,
+    ) -> Result<SoundId, LibraryError> {
+        let file = sound.file.clone();
+        let result = self.try_add_sound(board, index, sound);
+        if result.is_err() {
+            self.discard([file]);
+        }
+        result
+    }
+
+    fn try_add_sound(
         &mut self,
         board: &BoardId,
         index: Option<usize>,
@@ -714,6 +744,7 @@ impl Library {
                 continue;
             }
             fs::remove_file(entry.path()).map_err(io_error(&entry.path()))?;
+            let _ = fs::remove_file(self.importer.waveforms.join(format!("{name}.json")));
             removed += 1;
         }
         Ok(removed)
@@ -865,6 +896,13 @@ mod tests {
         assert!(f.library.remove_sound(&id).is_err());
         assert!(f.library.sound(&id).is_some());
         assert_eq!(f.files(), 1);
+        // A new copy goes away again, one that is in use stays.
+        for (name, value) in [("b.wav", 0.25), ("same.wav", 0.5)] {
+            let path = f.wav(name, value);
+            let board = f.board.clone();
+            assert!(f.library.import(&board, path, ImportMode::Copy).is_err());
+            assert_eq!(f.files(), 1);
+        }
     }
 
     #[test]

@@ -305,7 +305,7 @@ mod tests {
     use super::*;
     use crate::model::Target;
     use crate::testing::constant_wav;
-    use crate::{PlayMode, SoundpadSettings};
+    use crate::{Library, PlayMode, Player, PlayerConfig, SoundpadSettings};
     use deck_core::prelude::Paths;
     use serde_json::json;
 
@@ -313,7 +313,13 @@ mod tests {
     fn commands_follow_the_library() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_root(dir.path());
-        let soundpad = Soundpad::open(&paths, SoundpadSettings::default(), 48_000).unwrap();
+        // Nothing is rendered here, so do not wait for it either.
+        let player = Player::new(PlayerConfig {
+            stall_timeout: None,
+            ..PlayerConfig::default()
+        });
+        let library = Library::open(&paths).unwrap();
+        let soundpad = Soundpad::new(library, player.unwrap(), SoundpadSettings::default());
         let _monitor = soundpad.player().renderer(Target::Monitor);
         let registry = CommandRegistry::new();
         soundpad.register_commands(&registry);

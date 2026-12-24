@@ -107,12 +107,23 @@ fn playables(library: &Library) -> HashMap<SoundId, Playable> {
 impl Soundpad {
     /// Opens the library, starts a player at the mixer's rate, and loads short sounds in the
     /// background. Nothing is heard until [`Player::renderer`] is given to an audio callback.
+    ///
+    /// Copies left by an interrupted import are deleted, so open a library only once at a time.
     pub fn open(
         paths: &Paths,
         settings: SoundpadSettings,
         sample_rate: u32,
     ) -> Result<Self, SoundpadError> {
-        let library = Library::open(paths)?;
+        let mut library = Library::open(paths)?;
+        // Nothing can be importing yet. Without its file the library may just be misplaced, and then
+        // the copies are all that is left of it.
+        if library.path().is_file() {
+            match library.remove_orphans() {
+                Ok(0) => {}
+                Ok(count) => log::info!("deleted {count} sound files left by interrupted imports"),
+                Err(error) => log::warn!("cannot delete unused sound files: {error}"),
+            }
+        }
         let player =
             Player::new(settings.player_config(sample_rate)).map_err(SoundpadError::Start)?;
         Ok(Self::new(library, player, settings))
@@ -250,6 +261,9 @@ impl Soundpad {
         files
             .into_iter()
             .map(|file| {
+                if self.library(|library| library.board(board).is_none()) {
+                    return Err(LibraryError::NoBoard(board.clone()));
+                }
                 let mut sound = importer.prepare(file, mode)?;
                 sound.mode = settings.default_mode;
                 sound.targets = settings.default_targets;
@@ -491,7 +505,7 @@ fn preload(player: &Player, sound: &Sound, file: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::player::Renderer;
+    use crate::player::{PlayerConfig, PlayerEvent, Renderer};
     use crate::testing::constant_wav;
     use deck_core::prelude::{Key, Modifiers};
 
@@ -507,7 +521,13 @@ mod tests {
         pub(crate) fn new(mode: PlayMode) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let settings = SoundpadSettings::default();
-            let soundpad = Soundpad::open(&Paths::with_root(dir.path()), settings, 48_000).unwrap();
+            let library = Library::open(&Paths::with_root(dir.path())).unwrap();
+            // Most tests do not render all the time, and must not depend on how fast they are.
+            let player = Player::new(PlayerConfig {
+                stall_timeout: None,
+                ..settings.player_config(48_000)
+            });
+            let soundpad = Soundpad::new(library, player.unwrap(), settings);
             let monitor = soundpad.player().renderer(Target::Monitor);
             let board = soundpad.library(|l| l.current_board().id.clone());
             let file = constant_wav(dir.path(), "a.wav", 0.5, 48_000);
@@ -685,6 +705,88 @@ mod tests {
             Err(SoundpadError::Library(LibraryError::NoSound(_)))
         ));
         assert_eq!(events.drain().count(), 2);
+    }
+
+    #[test]
+    fn a_toggle_is_not_held_up_by_an_output_that_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(&Paths::with_root(dir.path())).unwrap();
+        let player = Player::new(PlayerConfig {
+            stall_timeout: Some(Duration::from_millis(200)),
+            ..PlayerConfig::default()
+        });
+        let settings = SoundpadSettings {
+            default_mode: PlayMode::Toggle,
+            ..Default::default()
+        };
+        let soundpad = Soundpad::new(library, player.unwrap(), settings);
+        let board = soundpad.library(|l| l.current_board().id.clone());
+        let file = constant_wav(dir.path(), "a.wav", 0.5, 4_800);
+        let sound = soundpad.import_files(&board, [file]).remove(0).unwrap();
+        let path = soundpad.library(|l| l.file_path(l.sound(&sound).unwrap()));
+        assert!(soundpad.player().load(path).unwrap());
+        let mut monitor = soundpad.player().renderer(Target::Monitor);
+        let _microphone = soundpad.player().renderer(Target::Microphone);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut out = vec![0.0; 9_600 * 2];
+        for _ in 0..3 {
+            monitor.render(&mut out[..2], 2, 48_000);
+            assert!(soundpad.trigger(&sound).unwrap().is_some());
+            monitor.render(&mut out, 2, 48_000);
+            assert!(!soundpad.player().is_playing(&sound));
+        }
+    }
+
+    #[test]
+    fn a_failed_import_leaves_no_copy() {
+        let f = Fixture::new(PlayMode::Overlap);
+        let path = f.soundpad.library(|l| l.path().to_owned());
+        let files = path.with_file_name("files");
+        let count = || std::fs::read_dir(&files).unwrap().count();
+        assert_eq!(count(), 1);
+        let other = constant_wav(f.dir.path(), "b.wav", 0.25, 480);
+        let nowhere = BoardId::random();
+        let results = f.soundpad.import_files(&nowhere, [&other]);
+        assert!(matches!(results[..], [Err(LibraryError::NoBoard(_))]));
+        assert_eq!(count(), 1);
+
+        // What a crash during an import leaves is cleaned up at the next start.
+        let importer = f.soundpad.library(Library::importer);
+        importer.prepare(&other, ImportMode::Copy).unwrap();
+        assert_eq!(count(), 2);
+        let open = || {
+            let paths = Paths::with_root(f.dir.path());
+            Soundpad::open(&paths, SoundpadSettings::default(), 48_000).unwrap()
+        };
+        let soundpad = open();
+        assert_eq!(count(), 1);
+        assert!(soundpad.library(|l| l.sound(&f.sound).is_some()));
+        drop(soundpad);
+        // Unless the library file is missing, which would make every copy an orphan.
+        std::fs::remove_file(&path).unwrap();
+        open();
+        assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn a_long_sound_reports_progress_from_the_start() {
+        let f = Fixture::new(PlayMode::Overlap);
+        let file = constant_wav(f.dir.path(), "long.wav", 0.5, 48_000 * 40);
+        let sound = f.soundpad.import_files(&f.board, [file]).remove(0).unwrap();
+        f.soundpad
+            .edit_library(|l| l.update_sound(&sound, |s| s.trim_start = Duration::from_secs(10)))
+            .unwrap();
+        let events = f.soundpad.player().subscribe();
+        f.soundpad.trigger(&sound).unwrap();
+        let length = Some(Duration::from_secs(30));
+        assert_eq!(f.soundpad.player().voices()[0].duration, length);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let PlayerEvent::Progress(info) = events.recv_deadline(deadline).unwrap() {
+                assert_eq!((info.duration, info.progress()), (length, Some(0.0)));
+                break;
+            }
+        }
     }
 
     #[test]
