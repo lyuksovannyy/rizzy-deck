@@ -1,0 +1,248 @@
+//! Video sources for the recorder: displays, windows, cameras, image files, colors and a test
+//! pattern, all as streams of [`VideoFrame`](deck_core::media::VideoFrame)s stamped with
+//! [`MediaClock`](deck_core::media::MediaClock). Audio is the business of `deck-audio`.
+//!
+//! ```no_run
+//! use deck_capture::{Capture, CaptureOptions, PickTarget, SourceSpec};
+//! use deck_core::paths::Paths;
+//!
+//! let capture = Capture::new(&Paths::resolve()?);
+//! for source in capture.sources().sources {
+//!     println!("{} ({})", source.info.name, source.info.detail);
+//! }
+//! let spec = SourceSpec::Picker { target: PickTarget::Display, key: "scene-1/screen".into() };
+//! // Blocks while the user chooses, so not on the UI thread.
+//! let stream = capture.open(&spec, &CaptureOptions::default())?;
+//! while let Ok(frame) = stream.frames().recv() {
+//!     println!("{}x{} at {:?}", frame.width(), frame.height(), frame.pts());
+//! }
+//! println!("ended: {:?}", stream.error());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Design
+//!
+//! - A [`SourceSpec`] says what to capture and is what a scene file stores; [`CaptureOptions`] say
+//!   how. [`Capture::sources`] lists specs that can be opened right now.
+//! - [`Capture::open`] starts one thread per source and returns once the source is running. It
+//!   returns every problem of the way there: no permission, picker closed, portal missing. Dropping
+//!   the [`CaptureStream`] ends the thread and gives the device back.
+//! - Frames are always packed BGRA with premultiplied alpha, scaled down to
+//!   [`CaptureOptions::max_size`]. Their buffers are reused, so do not hoard frames.
+//! - The channel holds one frame and a new one replaces it. A slow consumer skips frames instead of
+//!   falling behind; [`StreamInfo::skipped`] counts them.
+//! - Screens send frames only when something changes. A recorder with a constant frame rate repeats
+//!   the last one.
+//!
+//! # Platforms
+//!
+//! | OS | Displays and windows | Cameras | Status |
+//! |---|---|---|---|
+//! | Linux, Wayland | ScreenCast portal and PipeWire | V4L2, or the Camera portal | runs here |
+//! | Linux, X11 | X server (MIT-SHM, Composite) | V4L2 | runs here under Xwayland |
+//! | Windows 10 1903+ | Windows.Graphics.Capture | Media Foundation | not run on this OS yet |
+//! | macOS 12.3+ | ScreenCaptureKit | AVFoundation | not run on this OS yet |
+//! | all | ffmpeg child process | ffmpeg child process | Linux grabbers run here |
+//!
+//! On Wayland an application cannot list displays and windows. The listing then has one entry each
+//! that opens the system's picker ([`SourceSpec::Picker`]), and the choice is remembered on disk.
+//!
+//! ffmpeg takes over with [`BackendChoice::Auto`] when the native way does not work, but never when
+//! the user or the OS has refused access.
+//!
+//! # Memory instead of DMA-BUF
+//!
+//! PipeWire can pass GPU buffers (DMA-BUF) without a copy. This crate asks for shared memory only:
+//! frames go to CPU encoders, a CPU compositor and a virtual camera, so pixels must get to main
+//! memory anyway. Reading a DMA-BUF through `mmap` gives tiled, vendor-specific layouts and is very
+//! slow from video memory; doing it right takes an EGL or Vulkan import on the same GPU as the
+//! compositor. A compositor that is not offered DMA-BUF does that download itself, which costs it
+//! about 1 ms per 1440p frame. All common compositors support it. Should one offer nothing but
+//! DMA-BUF, opening fails with [`CaptureError::NoUsableFormat`].
+//!
+//! # Building on Linux
+//!
+//! The default feature `pipewire` needs the PipeWire headers and libclang (`clang` package), since
+//! the `pipewire` crate generates its bindings when it is built. Without the feature the portal
+//! sources return [`CaptureError::Unsupported`].
+
+#![warn(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod convert;
+mod error;
+mod ffmpeg;
+mod generators;
+#[cfg(target_os = "linux")]
+mod linux;
+mod source;
+mod stream;
+mod tokens;
+
+pub use error::CaptureError;
+pub use source::{
+    BackendChoice, CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate,
+    PickTarget, Size, SourceListing, SourceSpec, choose_camera_format,
+};
+pub use stream::{Backend, CaptureStream, Stage, StreamInfo};
+
+use deck_core::paths::Paths;
+use ffmpeg::FfmpegInput;
+use std::path::PathBuf;
+use tokens::TokenStore;
+
+#[cfg(target_os = "linux")]
+use linux::LinuxPlatform as NativePlatform;
+
+/// What an OS module provides.
+trait Platform {
+    /// Everything that can be opened.
+    fn sources(&self) -> SourceListing;
+    /// Opens a source through the OS's own interface.
+    fn open(
+        &self,
+        spec: &SourceSpec,
+        options: &CaptureOptions,
+    ) -> Result<CaptureStream, CaptureError>;
+    /// How ffmpeg would capture the same source.
+    fn ffmpeg_input(
+        &self,
+        spec: &SourceSpec,
+        options: &CaptureOptions,
+    ) -> Result<FfmpegInput, CaptureError>;
+}
+
+/// For every other OS: only generators work.
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+struct NativePlatform;
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+impl Platform for NativePlatform {
+    fn sources(&self) -> SourceListing {
+        SourceListing::default()
+    }
+
+    fn open(&self, _: &SourceSpec, _: &CaptureOptions) -> Result<CaptureStream, CaptureError> {
+        Err(unsupported("screen and camera capture"))
+    }
+
+    fn ffmpeg_input(
+        &self,
+        _: &SourceSpec,
+        _: &CaptureOptions,
+    ) -> Result<FfmpegInput, CaptureError> {
+        Err(unsupported("screen and camera capture"))
+    }
+}
+
+/// An error for what this OS or build does not have.
+fn unsupported(feature: &str) -> CaptureError {
+    deck_core::platform::PlatformError::unsupported(
+        feature,
+        "choose the source from the list of this computer",
+    )
+    .into()
+}
+
+/// The entry point: lists and opens sources.
+#[derive(Debug, Clone)]
+pub struct Capture {
+    tokens: TokenStore,
+    ffmpeg: Option<PathBuf>,
+}
+
+impl Capture {
+    /// Remembers the choices made in the system's picker in the state directory of `paths`.
+    pub fn new(paths: &Paths) -> Self {
+        Self {
+            tokens: TokenStore::new(paths),
+            ffmpeg: None,
+        }
+    }
+
+    /// Uses this ffmpeg instead of the one in `PATH`.
+    #[must_use]
+    pub fn with_ffmpeg(mut self, program: impl Into<PathBuf>) -> Self {
+        self.ffmpeg = Some(program.into());
+        self
+    }
+
+    fn platform(&self) -> NativePlatform {
+        #[cfg(target_os = "linux")]
+        return NativePlatform::new(self.tokens.clone());
+        #[cfg(not(target_os = "linux"))]
+        NativePlatform
+    }
+
+    /// The displays, windows and cameras that can be opened now, and what stands in the way of
+    /// others. Takes some milliseconds, more with many cameras, and shows no dialogs. Generator
+    /// sources are not in it: they can be made up freely.
+    pub fn sources(&self) -> SourceListing {
+        self.platform().sources()
+    }
+
+    /// Opens a source. Blocks until it runs, which includes the time the user takes in the
+    /// system's picker, at most for [`CaptureOptions::timeout`]; call it on a worker thread.
+    ///
+    /// The first frame follows shortly after; [`StreamInfo::size`] is known from then on.
+    pub fn open(
+        &self,
+        spec: &SourceSpec,
+        options: &CaptureOptions,
+    ) -> Result<CaptureStream, CaptureError> {
+        options.validate()?;
+        match spec {
+            SourceSpec::Image { path } => return generators::open_image(path, options),
+            SourceSpec::Color { color, alpha, size } => {
+                return generators::open_color(*color, *alpha, *size, options);
+            }
+            SourceSpec::TestPattern { size } => {
+                return generators::open_test_pattern(*size, options);
+            }
+            _ => {}
+        }
+        match options.backend {
+            BackendChoice::Native => self.platform().open(spec, options),
+            BackendChoice::Ffmpeg => self.open_with_ffmpeg(spec, options),
+            BackendChoice::Auto => {
+                self.platform().open(spec, options).or_else(|native| {
+                    if !native.is_unavailable() {
+                        return Err(native);
+                    }
+                    self.open_with_ffmpeg(spec, options)
+                        .inspect(|_| log::warn!("capturing with ffmpeg, because: {native}"))
+                        // The first error is about the way that should have worked.
+                        .map_err(|error| {
+                            log::warn!("ffmpeg cannot take over: {error}");
+                            native
+                        })
+                })
+            }
+        }
+    }
+
+    fn open_with_ffmpeg(
+        &self,
+        spec: &SourceSpec,
+        options: &CaptureOptions,
+    ) -> Result<CaptureStream, CaptureError> {
+        let input = self.platform().ffmpeg_input(spec, options)?;
+        let program = match &self.ffmpeg {
+            Some(program) => program.clone(),
+            None => ffmpeg::locate()?,
+        };
+        ffmpeg::open(&program, &input, options)
+    }
+
+    /// Whether a choice in the system's picker is remembered under this key, so that opening it
+    /// will probably not ask.
+    pub fn remembers(&self, key: &str) -> bool {
+        self.tokens.get(key).is_some()
+    }
+
+    /// Forgets the choice under this key: the next opening asks again. For a "choose another
+    /// source" button, and when a source is deleted.
+    pub fn forget(&self, key: &str) -> Result<(), CaptureError> {
+        self.tokens.set(key, None)
+    }
+}
