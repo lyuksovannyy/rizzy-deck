@@ -10,6 +10,9 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct LiveGraph {
     graph: Mutex<Arc<Graph>>,
+    /// Held while the graph is read, where several threads do so.
+    #[cfg(any(windows, target_os = "macos", test))]
+    reading: Mutex<()>,
     changed: Condvar,
     pub events: Bus<GraphEvent>,
 }
@@ -30,6 +33,15 @@ impl LiveGraph {
         drop(current);
         self.changed.notify_all();
         self.events.publish(GraphEvent::Changed(change));
+    }
+
+    /// Reads the graph and publishes it. Only one thread at a time does so: one that began to read
+    /// before a change could otherwise replace the graph of one that began after it.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn update(&self, read: impl FnOnce() -> crate::Result<Graph>) -> crate::Result<Arc<Graph>> {
+        let _reading = self.reading.lock();
+        self.set(read()?);
+        Ok(self.get())
     }
 
     /// Waits until `find` finds something in the graph.
@@ -70,13 +82,15 @@ impl Poller {
                 stopped.recv_timeout(interval),
                 Err(flume::RecvTimeoutError::Timeout)
             ) {
-                match read() {
-                    Ok(graph) => {
-                        if !std::mem::replace(&mut connected, true) {
-                            live.events.publish(GraphEvent::Connected);
-                        }
-                        live.set(graph);
+                let result = live.update(|| {
+                    let graph = read()?;
+                    if !std::mem::replace(&mut connected, true) {
+                        live.events.publish(GraphEvent::Connected);
                     }
+                    Ok(graph)
+                });
+                match result {
+                    Ok(_) => {}
                     Err(error) => {
                         if std::mem::replace(&mut connected, false) {
                             log::warn!("cannot read the audio graph: {error}");
@@ -137,6 +151,38 @@ mod tests {
         assert_eq!(live.get().nodes.len(), 1);
         drop(poller);
         assert!(events.is_empty(), "nothing more without changes");
+    }
+
+    #[test]
+    fn an_older_read_does_not_replace_a_newer_one() {
+        let named = |name| {
+            let mut graph = Graph::default();
+            add_node(&mut graph, 1, name, NodeClass::Sink, &[]);
+            graph
+        };
+        let live = Arc::new(LiveGraph::default());
+        let (started, has_started) = flume::bounded(1);
+        let (finish, may_finish) = flume::bounded::<()>(1);
+        let slow = {
+            let live = live.clone();
+            std::thread::spawn(move || {
+                live.update(|| {
+                    started.send(()).unwrap();
+                    may_finish.recv().unwrap();
+                    Ok(named("old"))
+                })
+            })
+        };
+        has_started.recv().unwrap();
+        let fast = {
+            let live = live.clone();
+            std::thread::spawn(move || live.update(|| Ok(named("new"))))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        finish.send(()).unwrap();
+        slow.join().unwrap().unwrap();
+        fast.join().unwrap().unwrap();
+        assert!(live.get().node_by_name("new").is_some());
     }
 
     #[test]

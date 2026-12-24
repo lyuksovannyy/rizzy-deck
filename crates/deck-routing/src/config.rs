@@ -17,8 +17,9 @@ pub struct ChannelConfig {
     /// Whether its device exists.
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// An existing device to use instead of creating a virtual one, by name or description. On
-    /// Windows and macOS, where devices need a driver, this is the only way to have channels.
+    /// An existing device to use instead of creating a virtual one, by name or description; see
+    /// [`Graph::device`](crate::Graph::device). On Windows and macOS, where devices need a driver,
+    /// this is the only way to have channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
 }
@@ -53,7 +54,8 @@ pub struct RoutingConfig {
     pub stream_device: bool,
     /// Create the "Rizzy Deck Microphone" source.
     pub microphone_device: bool,
-    /// An existing sink to use as the stream target instead.
+    /// An existing sink to use as the stream target instead. Without it, where devices need a
+    /// driver, an installed virtual cable that the microphone does not use is detected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_endpoint: Option<String>,
     /// An existing sink that feeds the microphone, for systems that need a driver ("CABLE Input").
@@ -119,6 +121,18 @@ pub enum DeckDevice {
     MicrophoneFeed,
     /// The source other applications pick as their microphone.
     Microphone,
+}
+
+impl DeckDevice {
+    /// How rules and settings refer to it. Both sides of the microphone are
+    /// [`DeviceRef::Microphone`].
+    pub fn reference(&self) -> DeviceRef {
+        match self {
+            Self::Channel(id) => DeviceRef::Channel(id.clone()),
+            Self::Stream => DeviceRef::Stream,
+            Self::MicrophoneFeed | Self::Microphone => DeviceRef::Microphone,
+        }
+    }
 }
 
 impl RoutingConfig {
@@ -227,7 +241,9 @@ impl Section for RoutingConfig {
                 "Microphone cable input",
                 SettingKind::Text,
             )
-            .with_description("Where to play the microphone, such as CABLE Input.")
+            .with_description(
+                "Where to play the microphone, such as CABLE Input. Empty uses an installed cable.",
+            )
             .with_keywords(["vb-cable", "blackhole"]),
             new(
                 "microphone_source",

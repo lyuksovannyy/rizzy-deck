@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// A parsed list of microphone rules. In settings and macros it is a list of strings.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -138,9 +139,14 @@ impl<'a> MicControl<'a> {
         Self { device, ..self }
     }
 
-    /// The microphone.
+    /// The microphone, with its present volume.
     pub fn node(&self) -> Result<Node> {
-        let graph = self.backend.graph();
+        // A polled graph may be older than a change made in another program.
+        let graph = if self.backend.capabilities().live_events {
+            self.backend.graph()
+        } else {
+            Arc::new(self.backend.snapshot()?)
+        };
         let node = match self.device {
             Some(id) => graph.node(id),
             None => graph.default_device(Direction::Recording),

@@ -35,7 +35,9 @@ pub enum NodeClass {
     Sink,
     /// Records audio: a microphone, or a virtual one.
     Source,
-    /// Does both (macOS devices, some professional interfaces).
+    /// Does both, with one volume (some professional interfaces on Linux). A macOS device that
+    /// plays and records is a sink and a source with the same name instead, as each side has its
+    /// own volume.
     Duplex,
     /// An application playing audio.
     PlaybackStream,
@@ -290,6 +292,9 @@ pub struct Graph {
     pub defaults: Defaults,
     /// The default devices the user chose. `None` means that the system picks one.
     pub configured_defaults: Defaults,
+    /// Whether something acts on requests to move streams and to change defaults. On Linux this is
+    /// the session manager (WirePlumber), which may start after the audio server.
+    pub has_session_manager: bool,
 }
 
 impl Graph {
@@ -317,10 +322,23 @@ impl Graph {
     }
 
     /// The device of a direction with this name, or else with this description.
+    ///
+    /// Without an exact match, a description is also found regardless of case and without what
+    /// follows in parentheses, if only one device fits: "cable input" means "CABLE Input (VB-Audio
+    /// Virtual Cable)".
     pub fn device(&self, direction: Direction, name: &str) -> Option<&Node> {
-        self.devices(direction)
-            .find(|n| n.name == name)
+        let exact = self.devices(direction).find(|n| n.name == name);
+        exact
             .or_else(|| self.devices(direction).find(|n| n.description == name))
+            .or_else(|| {
+                let name = name.trim().to_lowercase();
+                let mut similar = self.devices(direction).filter(|n| {
+                    let description = n.description.to_lowercase();
+                    let short = description.split(" (").next().unwrap_or("").trim();
+                    !name.is_empty() && (description == name || short == name)
+                });
+                similar.next().filter(|_| similar.next().is_none())
+            })
     }
 
     /// The default device of a direction.
@@ -394,7 +412,8 @@ impl Graph {
         change.removed.extend(gone);
         change.links = self.links != newer.links || self.ports != newer.ports;
         change.defaults = self.defaults != newer.defaults
-            || self.configured_defaults != newer.configured_defaults;
+            || self.configured_defaults != newer.configured_defaults
+            || self.has_session_manager != newer.has_session_manager;
         change
     }
 }
@@ -410,7 +429,7 @@ pub struct GraphChange {
     pub changed: Vec<NodeId>,
     /// Ports or links are different.
     pub links: bool,
-    /// The default devices are different.
+    /// The default devices are different, or the session manager came or went.
     pub defaults: bool,
 }
 
@@ -573,6 +592,29 @@ pub(crate) mod tests {
         assert_eq!(change.added, [NodeId(2)]);
         assert_eq!(change.changed, [NodeId(3)]);
         assert!(!change.links && !change.defaults);
+    }
+
+    #[test]
+    fn a_device_is_found_by_the_name_people_read() {
+        let mut g = Graph::default();
+        let input = "CABLE Input (VB-Audio Virtual Cable)";
+        let cable = add_node(&mut g, 1, input, NodeClass::Sink, &[]);
+        let name = "CABLE In 16ch (VB-Audio Virtual Cable)";
+        add_node(&mut g, 2, name, NodeClass::Sink, &[]);
+        let name = "CABLE Output (VB-Audio Virtual Cable)";
+        let output = add_node(&mut g, 3, name, NodeClass::Source, &[]);
+        for (id, name) in [(4, "Speakers (Realtek)"), (5, "Speakers (USB)")] {
+            add_node(&mut g, id, name, NodeClass::Sink, &[]);
+        }
+        let find = |direction, name| g.device(direction, name).map(|n| n.id);
+        for name in [input, "CABLE Input", " cable input "] {
+            assert_eq!(find(Direction::Playback, name), Some(cable), "{name}");
+        }
+        assert_eq!(find(Direction::Recording, "CABLE Output"), Some(output));
+        assert_eq!(find(Direction::Recording, "CABLE Input"), None);
+        assert_eq!(find(Direction::Playback, "Speakers"), None, "ambiguous");
+        assert!(find(Direction::Playback, "Speakers (USB)").is_some());
+        assert_eq!(find(Direction::Playback, ""), None);
     }
 
     #[test]

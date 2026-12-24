@@ -1,25 +1,34 @@
 //! Keeps the audio graph the way the configuration wants it.
 
-use crate::backend::{GraphEvent, RoutingBackend};
+mod failure;
+mod resolve;
+
+use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend};
 use crate::config::{DeckDevice, RoutingConfig};
-use crate::device::{VirtualDevice, detect_cables};
+use crate::device::VirtualDevice;
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeId, PortId, pair_ports};
-use crate::ownership::DEFAULT_NAMESPACE;
-use crate::rules::{DeviceRef, PlannedRoute, RouteMode, plan_routes};
+use crate::ownership::{DEFAULT_NAMESPACE, process_start};
+use crate::rules::{DeviceRef, PlannedRoute, RouteMode, RoutingRule, plan_routes};
 use deck_core::bus::Bus;
 use deck_core::paths::Paths;
+use failure::{Failure, is_timeout};
 use parking_lot::Mutex;
+use resolve::{device_key, own_node, resolve, unresolved, with_setting};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Several changes usually come together; this long after the first they are looked at.
 const SETTLE: Duration = Duration::from_millis(30);
+/// The least time between two looks without a change.
+const PAUSE: Duration = Duration::from_millis(100);
+/// How often to try to move a stream. One that still refuses is not meant to be moved.
+const STREAM_TRIES: u32 = 3;
 
 /// How to run a [`Router`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +68,8 @@ pub enum RouterEvent {
     DeviceRemoved(DeckDevice),
     /// Devices of a crashed run were removed.
     Reclaimed(Vec<String>),
-    /// A rule was applied to a stream.
+    /// A rule was applied, and the stream is connected to the device. For a stream that is paused
+    /// this comes when it plays.
     Routed {
         /// The application.
         app: String,
@@ -68,7 +78,8 @@ pub enum RouterEvent {
         /// Move or copy.
         mode: RouteMode,
     },
-    /// Something failed. It is tried again after the next change of the configuration.
+    /// Something failed. Reported once for each configuration. What may be a matter of time is
+    /// tried again after a growing delay, and everything else when the configuration changes.
     Failed {
         /// What was attempted.
         action: String,
@@ -83,19 +94,24 @@ pub enum RouterEvent {
 /// A worker thread does the work. When the audio server restarts, it creates the devices anew.
 ///
 /// A rule is applied once to each stream. If the user moves the stream elsewhere afterwards, it
-/// stays there.
+/// stays there. On systems that move whole processes
+/// ([`Capabilities::moves_whole_process`](crate::Capabilities::moves_whole_process)) this holds for
+/// the process.
 ///
 /// Session managers on Linux remember the device of an application for its next start. The router
 /// takes that back when it moves a stream back, but it cannot for an application that has ended
 /// before: that one goes to the same channel next time even if the rule is gone, if the channel
 /// exists.
 ///
+/// Where virtual devices cannot be created, installed cables stand in for the microphone and then
+/// for the stream output. A device, rule or default that finds nothing to use is a
+/// [`RouterEvent::Failed`] that says what to install or to set.
+///
 /// Calls may wait for a change of the graph that is under way, up to a few seconds, so make them
 /// outside of the UI thread; [`set_config`](Self::set_config), [`config`](Self::config) and
 /// [`subscribe`](Self::subscribe) return at once.
 pub struct Router {
     inner: Arc<Inner>,
-    wake: flume::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -105,6 +121,8 @@ struct Inner {
     config: Mutex<RoutingConfig>,
     state: Mutex<State>,
     events: Bus<RouterEvent>,
+    /// Makes the worker look at the graph.
+    wake: flume::Sender<()>,
     stop: AtomicBool,
     /// The configuration is new: what failed before may work now.
     retry: AtomicBool,
@@ -114,15 +132,39 @@ struct Inner {
 struct State {
     started: bool,
     closed: bool,
+    /// There was no session manager the last time.
+    unmanaged: bool,
+    /// Something did not answer in time, and the rest of the work is still to be done.
+    unfinished: bool,
+    /// The session manager is new and may not know the default devices.
+    check_defaults: bool,
     devices: BTreeMap<DeckDevice, VirtualDevice>,
-    /// What failed and is not to be tried over and over.
-    failed: BTreeSet<String>,
-    /// By the serial of the stream.
-    moves: HashMap<u64, Moved>,
-    /// The ports linked for a copy, by the serials of the output and input node.
-    copies: HashMap<(u64, u64), Vec<(PortId, PortId)>>,
+    /// No device is created before this time.
+    devices_paused: Option<Instant>,
+    /// What does not work, by a name for the attempt.
+    failed: BTreeMap<String, Failure>,
+    moves: HashMap<StreamKey, Moved>,
+    /// By the serials of the output and input node.
+    copies: HashMap<(u64, u64), Copied>,
     defaults: SavedDefaults,
 }
+
+/// What a move is remembered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StreamKey {
+    /// The serial of the stream.
+    Stream(u64),
+    /// Where moving a stream moves the process, its streams may be replaced by others in the
+    /// course of that.
+    Process {
+        id: u32,
+        started: u64,
+        direction: Direction,
+    },
+}
+
+/// The streams of applications. Several can have the same key.
+type Streams<'a> = HashMap<StreamKey, Vec<&'a Node>>;
 
 struct Moved {
     /// Serial of the device it was moved to.
@@ -131,18 +173,26 @@ struct Moved {
     name: String,
     /// The target it had before.
     previous: Option<String>,
-    /// Moved by hand, which no rule overrides.
-    manual: bool,
+    /// Moved here by hand, which no rule overrides.
+    manual: Option<DeviceRef>,
+    /// Told to go there, but not connected to it yet.
+    pending: bool,
+    /// The session manager is new and may not know about the move.
+    check: bool,
+    failure: Option<Failure>,
 }
 
 impl Moved {
     /// A stream that goes to `device` and had the target `previous`.
-    fn new(device: &Node, previous: Option<String>, manual: bool) -> Self {
+    fn new(device: &Node, previous: Option<String>, manual: Option<DeviceRef>) -> Self {
         let mut moved = Self {
             device: device.serial,
             name: device.name.clone(),
             previous: None,
             manual,
+            pending: false,
+            check: false,
+            failure: None,
         };
         // The session manager remembers targets, so this may be one of an earlier run.
         moved.previous = previous.filter(|target| !moved.is_target(target));
@@ -151,8 +201,35 @@ impl Moved {
 
     /// Whether a [`Node::target`] means the device it was moved to.
     fn is_target(&self, target: &str) -> bool {
-        target == self.name || target.parse() == Ok(self.device)
+        is_target(target, self.device, &self.name)
     }
+
+    /// Whether the stream has a target that is not ours: someone else has moved it.
+    fn is_overridden(&self, stream: &Node) -> bool {
+        stream.target.as_ref().is_some_and(|t| !self.is_target(t))
+    }
+}
+
+/// Whether a [`Node::target`] means the device with this serial and name.
+fn is_target(target: &str, serial: u64, name: &str) -> bool {
+    target == name || target.parse() == Ok(serial)
+}
+
+/// A copy of a stream.
+struct Copied {
+    /// The ports it connects.
+    pairs: Vec<(PortId, PortId)>,
+    /// Those of them that were not connected before.
+    ours: Vec<(PortId, PortId)>,
+    failure: Option<Failure>,
+}
+
+/// A copy that the rules ask for.
+struct WantedCopy {
+    output: NodeId,
+    input: NodeId,
+    stream: NodeId,
+    device: NodeId,
 }
 
 /// The default devices that were replaced.
@@ -187,18 +264,19 @@ impl Router {
         config: RoutingConfig,
         options: RouterOptions,
     ) -> Result<Self> {
+        // One pending wake-up is enough.
+        let (wake, woken) = flume::bounded(1);
+        let _ = wake.try_send(());
         let inner = Arc::new(Inner {
             backend,
             options,
             config: Mutex::new(config),
             state: Mutex::default(),
             events: Bus::new(),
+            wake,
             stop: AtomicBool::new(false),
             retry: AtomicBool::new(false),
         });
-        // One pending wake-up is enough.
-        let (wake, woken) = flume::bounded(1);
-        let _ = wake.try_send(());
         let worker = {
             let inner = inner.clone();
             let graph_events = inner.backend.subscribe();
@@ -212,7 +290,6 @@ impl Router {
         };
         Ok(Self {
             inner,
-            wake,
             worker: Some(worker),
         })
     }
@@ -237,13 +314,20 @@ impl Router {
     pub fn set_config(&self, config: RoutingConfig) {
         *self.inner.config.lock() = config;
         self.inner.retry.store(true, Ordering::Release);
-        let _ = self.wake.try_send(());
+        self.inner.wake();
     }
 
-    /// Brings the audio graph in line with the configuration now and returns what failed. The
-    /// worker does the same after every change.
+    /// Brings the audio graph in line with the configuration now and returns everything that does
+    /// not work at present, whether it failed now or before. The worker does the same after every
+    /// change.
+    ///
+    /// If the audio system does not keep up, this returns with that error, and the worker goes on.
     pub fn reconcile(&self) -> Vec<RoutingError> {
-        self.inner.reconcile()
+        let errors = self.inner.reconcile();
+        if self.inner.next_attempt().is_some() {
+            self.inner.wake();
+        }
+        errors
     }
 
     /// The virtual devices that exist.
@@ -264,41 +348,14 @@ impl Router {
         graph.node(id).cloned()
     }
 
-    /// Moves a stream by hand. Rules leave it alone from then on; `None` puts it back where it was
-    /// and lets rules apply again.
-    pub fn move_stream(&self, stream: NodeId, device: Option<&DeviceRef>) -> Result<()> {
-        let config = self.config();
-        let mut state = self.inner.state.lock();
-        let graph = self.inner.backend.graph();
-        let not_found = |what: String| RoutingError::NotFound(what);
-        let node = graph
-            .node(stream)
-            .ok_or_else(|| not_found(format!("stream {stream}")))?;
-        let direction = node.stream_direction().ok_or_else(|| {
-            RoutingError::Invalid(format!(
-                "{} is not a stream of an application",
-                node.label()
-            ))
-        })?;
-        let Some(device) = device else {
-            let result = match state.moves.remove(&node.serial) {
-                Some(moved) => self.inner.undo_move(&graph, node, &moved),
-                None => self.inner.backend.move_stream(stream, None),
-            };
-            let _ = self.wake.try_send(());
-            return result;
-        };
-        let target = resolve(&graph, &config, &state, device, direction)
-            .and_then(|id| graph.node(id))
-            .ok_or_else(|| not_found(format!("the device {device}")))?;
-        self.inner.backend.move_stream(stream, Some(target.id))?;
-        let previous = match state.moves.remove(&node.serial) {
-            Some(moved) => moved.previous,
-            None => node.target.clone(),
-        };
-        let moved = Moved::new(target, previous, true);
-        state.moves.insert(node.serial, moved);
-        Ok(())
+    /// Moves a stream by hand. Rules leave it alone from then on, as long as the device is
+    /// configured; `None` puts it back where it was and lets rules apply again.
+    ///
+    /// [`MoveOutcome::Pending`] means that the stream is paused and goes there when it plays.
+    pub fn move_stream(&self, stream: NodeId, device: Option<&DeviceRef>) -> Result<MoveOutcome> {
+        let result = self.inner.move_by_hand(stream, device);
+        self.inner.wake();
+        result
     }
 
     /// Puts everything back and returns what failed. Dropping the router does the same and logs
@@ -309,7 +366,7 @@ impl Router {
 
     fn close(&mut self) -> Vec<RoutingError> {
         self.inner.stop.store(true, Ordering::Release);
-        let _ = self.wake.try_send(());
+        self.inner.wake();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -325,67 +382,34 @@ impl Drop for Router {
     }
 }
 
-/// Finds the node of a device reference.
-fn resolve(
-    graph: &Graph,
-    config: &RoutingConfig,
-    state: &State,
-    device: &DeviceRef,
-    direction: Direction,
-) -> Option<NodeId> {
-    let named = |name: &str| graph.device(direction, name).map(|n| n.id);
-    let own = |device: &DeckDevice| {
-        let device = state.devices.get(device)?;
-        graph.node_by_serial(device.serial).map(|n| n.id)
-    };
-    match (device, direction) {
-        (DeviceRef::Default, _) => graph.default_device(direction).map(|n| n.id),
-        (DeviceRef::Device(name), _) => named(name),
-        (DeviceRef::Channel(id), Direction::Playback) => {
-            let channel = config.channels.iter().find(|c| c.id == *id && c.enabled)?;
-            match &channel.device {
-                Some(name) => named(name),
-                None => own(&DeckDevice::Channel(id.clone())),
-            }
-        }
-        (DeviceRef::Stream, Direction::Playback) => match &config.stream_endpoint {
-            Some(name) => named(name),
-            None => own(&DeckDevice::Stream),
-        },
-        // Applications record from sources; a sink is not one.
-        (DeviceRef::Channel(_) | DeviceRef::Stream, Direction::Recording) => None,
-        (DeviceRef::Microphone, _) => {
-            let (endpoint, ours) = match direction {
-                Direction::Playback => (&config.microphone_sink, DeckDevice::MicrophoneFeed),
-                Direction::Recording => (&config.microphone_source, DeckDevice::Microphone),
-            };
-            if let Some(name) = endpoint {
-                return named(name);
-            }
-            own(&ours).or_else(|| {
-                let installed = detect_cables(graph).into_iter().find(|c| c.is_usable())?;
-                match direction {
-                    Direction::Playback => installed.sink,
-                    Direction::Recording => installed.source,
-                }
-            })
-        }
-    }
-}
-
 impl Inner {
+    fn wake(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
     fn work(&self, woken: &flume::Receiver<()>, graph_events: &flume::Receiver<GraphEvent>) {
         enum Input {
             Woken,
             Graph(GraphEvent),
+            Retry,
             Closed,
         }
         loop {
-            let input = flume::Selector::new()
+            let selector = flume::Selector::new()
                 .recv(woken, |r| r.map_or(Input::Closed, |()| Input::Woken))
-                .recv(graph_events, |r| r.map_or(Input::Closed, Input::Graph))
-                .wait();
-            if self.stop.load(Ordering::Acquire) || matches!(input, Input::Closed) {
+                .recv(graph_events, |r| r.map_or(Input::Closed, Input::Graph));
+            let input = match self.next_attempt() {
+                Some(at) => {
+                    let at = at.max(Instant::now() + PAUSE);
+                    selector.wait_deadline(at).unwrap_or(Input::Retry)
+                }
+                None => selector.wait(),
+            };
+            if self.is_stopping() || matches!(input, Input::Closed) {
                 return;
             }
             std::thread::sleep(SETTLE);
@@ -394,46 +418,120 @@ impl Inner {
             for event in graph_events.try_iter() {
                 lost |= event == GraphEvent::Disconnected;
             }
-            if self.stop.load(Ordering::Acquire) {
+            if self.is_stopping() {
                 return;
             }
             if lost {
                 // Everything went away with the server, and serials start anew.
                 let state = &mut *self.state.lock();
                 state.devices.clear();
+                state.devices_paused = None;
                 state.moves.clear();
                 state.copies.clear();
                 state.failed.clear();
+                state.check_defaults = true;
             }
             self.reconcile();
         }
     }
 
-    fn reconcile(&self) -> Vec<RoutingError> {
+    /// When there is something to do without a change of the graph.
+    fn next_attempt(&self) -> Option<Instant> {
         let mut state = self.state.lock();
+        if state.unfinished {
+            return Some(Instant::now());
+        }
+        state.failures().filter_map(|f| f.retry_at()).min()
+    }
+
+    fn reconcile(&self) -> Vec<RoutingError> {
+        const MANAGER: &str = "session manager";
+        let state = &mut *self.state.lock();
+        if state.closed {
+            return Vec::new();
+        }
         if self.retry.swap(false, Ordering::AcqRel) {
             state.failed.clear();
+            state.start_over();
         }
+        state.unfinished = false;
         let config = self.config.lock().clone();
-        if state.closed || self.backend.graph().nodes.is_empty() {
-            return Vec::new();
+        let graph = self.backend.graph();
+        if !graph.has_session_manager {
+            // Nothing would connect the devices or follow a request.
+            state.unmanaged = true;
+            state.failed.retain(|_, f| f.retry_at().is_none());
+            let error = RoutingError::Unavailable(if graph.nodes.is_empty() {
+                "routing starts when it is back".to_owned()
+            } else {
+                "no session manager such as WirePlumber is running".to_owned()
+            });
+            self.note(&mut state.failed, MANAGER, "route audio", error);
+            return state.errors(Vec::new());
+        }
+        state.failed.remove(MANAGER);
+        if std::mem::take(&mut state.unmanaged) {
+            state.start_over();
+            state.check_defaults = true;
+            state.moves.values_mut().for_each(|m| m.check = true);
         }
         let mut errors = Vec::new();
         if !state.started {
             state.started = true;
             self.recover(&mut errors);
         }
-        self.sync_devices(&config, &mut state, &mut errors);
-        self.sync_defaults(&config, &mut state, &mut errors);
-        self.sync_routes(&config, &mut state, &mut errors);
-        errors
+        // Each step stops when the system does not keep up, and lets others have the state before
+        // it goes on.
+        let finished = self.sync_devices(&config, state)
+            && self.sync_defaults(&config, state, &mut errors)
+            && self.sync_routes(&config, state, &mut errors);
+        state.unfinished = !finished && !self.is_stopping();
+        if finished {
+            state.failures().for_each(Failure::postpone);
+        }
+        state.errors(errors)
     }
 
-    fn fail(&self, action: impl Into<String>, error: RoutingError, errors: &mut Vec<RoutingError>) {
-        let action = action.into();
+    /// Reports a failure, unless it is the same as before.
+    fn failure(
+        &self,
+        earlier: Option<&Failure>,
+        limit: u32,
+        action: &str,
+        error: RoutingError,
+    ) -> Failure {
+        if earlier.is_some_and(|f| f.tries > 0 && f.error == error) {
+            log::debug!("still cannot {action}: {error}");
+        } else {
+            self.report(action, &error);
+        }
+        Failure::new(error, earlier, limit)
+    }
+
+    /// Keeps a failure in mind under a name for the attempt.
+    fn note(
+        &self,
+        failed: &mut BTreeMap<String, Failure>,
+        key: &str,
+        action: &str,
+        error: RoutingError,
+    ) {
+        let failure = self.failure(failed.get(key), u32::MAX, action, error);
+        failed.insert(key.to_owned(), failure);
+    }
+
+    /// Reports a failure that is not tried again.
+    fn fail(&self, action: &str, error: RoutingError, errors: &mut Vec<RoutingError>) {
+        self.report(action, &error);
+        errors.push(error);
+    }
+
+    fn report(&self, action: &str, error: &RoutingError) {
         log::warn!("cannot {action}: {error}");
-        errors.push(error.clone());
-        self.events.publish(RouterEvent::Failed { action, error });
+        self.events.publish(RouterEvent::Failed {
+            action: action.to_owned(),
+            error: error.clone(),
+        });
     }
 
     /// Cleans up after a run that did not end properly.
@@ -455,22 +553,14 @@ impl Inner {
         }
     }
 
-    fn sync_devices(
-        &self,
-        config: &RoutingConfig,
-        state: &mut State,
-        errors: &mut Vec<RoutingError>,
-    ) {
+    /// Creates and removes devices. Returns `false` if it had to stop early.
+    fn sync_devices(&self, config: &RoutingConfig, state: &mut State) -> bool {
         let capabilities = self.backend.capabilities();
-        let specs = config.device_specs(&self.options.namespace);
-        let specs: Vec<_> = specs
-            .into_iter()
-            .filter(|(_, spec)| match spec.direction {
-                Direction::Playback => capabilities.virtual_sinks,
-                Direction::Recording => capabilities.virtual_sources,
-            })
-            .collect();
-        let graph = self.backend.graph();
+        let mut specs = config.device_specs(&self.options.namespace);
+        if !capabilities.virtual_sources {
+            // Missing for the same reason as the microphone, which people know by its name.
+            specs.retain(|(device, _)| *device != DeckDevice::MicrophoneFeed);
+        }
         let unwanted: Vec<_> = state
             .devices
             .iter()
@@ -479,67 +569,165 @@ impl Inner {
                     .iter()
                     .any(|(d, s)| d == *device && *s == existing.spec)
             })
-            .map(|(device, _)| device.clone())
+            .map(|(device, existing)| (device.clone(), existing.clone()))
             .collect();
-        for device in unwanted {
-            let Some(existing) = state.devices.remove(&device) else {
+        for (device, existing) in unwanted {
+            if self.is_stopping() {
+                return false;
+            }
+            let key = format!("remove {}", existing.spec.name);
+            if state.failed.get(&key).is_some_and(Failure::blocks) {
                 continue;
-            };
+            }
             match self.backend.remove_device(&existing) {
-                Ok(()) => drop(self.events.publish(RouterEvent::DeviceRemoved(device))),
+                Ok(()) => {
+                    state.failed.remove(&key);
+                    state.devices.remove(&device);
+                    self.events.publish(RouterEvent::DeviceRemoved(device));
+                }
                 Err(error) => {
-                    self.fail(
-                        format!("remove {}", existing.spec.description),
-                        error,
-                        errors,
-                    );
+                    let timeout = is_timeout(&error);
+                    let action = format!("remove {}", existing.spec.description);
+                    self.note(&mut state.failed, &key, &action, error);
+                    if timeout {
+                        return false;
+                    }
                 }
             }
         }
+
+        // One that keeps failing must not keep the others from being created.
+        let tries = |device: &DeckDevice| {
+            let failure = state.failed.get(&device_key(device));
+            failure.map_or(0, |f| f.tries)
+        };
+        specs.sort_by_cached_key(|(device, _)| tries(device));
+        let names: BTreeSet<DeckDevice> = specs.iter().map(|(d, _)| d.clone()).collect();
         for (device, spec) in specs {
+            if self.is_stopping() {
+                return false;
+            }
+            let key = device_key(&device);
+            let can_create = match spec.direction {
+                Direction::Playback => capabilities.virtual_sinks,
+                Direction::Recording => capabilities.virtual_sources,
+            };
+            let graph = self.backend.graph();
             let existing = state.devices.get(&device);
-            if existing.is_some_and(|d| graph.node_by_serial(d.serial).is_some())
-                || state.failed.contains(&spec.name)
-            {
+            let exists = existing.is_some_and(|d| own_node(&graph, d).is_some())
+                // An installed cable takes its place.
+                || !can_create
+                    && resolve(&graph, config, state, &device.reference(), spec.direction)
+                        .is_some();
+            if exists {
+                state.failed.remove(&key);
                 continue;
             }
+            let paused = state.devices_paused.is_some_and(|at| at > Instant::now());
+            if paused || state.failed.get(&key).is_some_and(Failure::blocks) {
+                continue;
+            }
+            state.devices.remove(&device);
             match self.backend.create_device(&spec) {
                 Ok(created) => {
+                    state.failed.remove(&key);
                     state.devices.insert(device.clone(), created.clone());
                     let event = RouterEvent::DeviceCreated(device, created);
                     self.events.publish(event);
                 }
                 Err(error) => {
-                    state.devices.remove(&device);
-                    state.failed.insert(spec.name);
-                    self.fail(format!("create {}", spec.description), error, errors);
+                    let timeout = is_timeout(&error);
+                    let action = format!("create {}", spec.description);
+                    let error = with_setting(error, &device);
+                    self.note(&mut state.failed, &key, &action, error);
+                    if timeout {
+                        state.devices_paused = state.failed[&key].retry_at();
+                        return false;
+                    }
                 }
             }
         }
+        self.check_devices(config, state, &names);
+
         let pair = [DeckDevice::MicrophoneFeed, DeckDevice::Microphone];
         let [Some(feed), Some(microphone)] = pair.map(|d| state.devices.get(&d).map(|d| d.node))
         else {
-            return;
+            return true;
         };
-        if !self.backend.graph().is_linked(feed, microphone)
-            && !state.failed.contains("microphone link")
-            && let Err(error) = self.backend.link_nodes(feed, microphone)
-        {
-            state.failed.insert("microphone link".to_owned());
-            self.fail("connect the virtual microphone", error, errors);
+        const LINK: &str = "microphone link";
+        if self.backend.graph().is_linked(feed, microphone) {
+            state.failed.remove(LINK);
+        } else if !state.failed.get(LINK).is_some_and(Failure::blocks) {
+            match self.backend.link_nodes(feed, microphone) {
+                Ok(()) => drop(state.failed.remove(LINK)),
+                Err(error) => {
+                    let timeout = is_timeout(&error);
+                    let action = "connect the virtual microphone";
+                    self.note(&mut state.failed, LINK, action, error);
+                    return !timeout;
+                }
+            }
+        }
+        true
+    }
+
+    /// Reports the existing devices that are to be used in place of virtual ones and are missing.
+    /// `created` are the virtual ones.
+    fn check_devices(
+        &self,
+        config: &RoutingConfig,
+        state: &mut State,
+        created: &BTreeSet<DeckDevice>,
+    ) {
+        if !config.enabled {
+            return;
+        }
+        let channels = config.channels.iter().filter(|c| c.enabled);
+        let mut wanted: Vec<_> = channels
+            .map(|c| (DeckDevice::Channel(c.id.clone()), Direction::Playback))
+            .collect();
+        if config.stream_device {
+            wanted.push((DeckDevice::Stream, Direction::Playback));
+        }
+        if config.microphone_sink.is_some() || config.microphone_source.is_some() {
+            wanted.push((DeckDevice::MicrophoneFeed, Direction::Playback));
+            wanted.push((DeckDevice::Microphone, Direction::Recording));
+        }
+        let graph = self.backend.graph();
+        for (device, direction) in wanted {
+            if created.contains(&device) {
+                continue;
+            }
+            let key = format!("existing {device:?}");
+            let reference = device.reference();
+            if resolve(&graph, config, state, &reference, direction).is_some() {
+                state.failed.remove(&key);
+            } else if !state.failed.contains_key(&key) {
+                let error = unresolved(config, state, &reference, direction);
+                let error = error.unwrap_or_else(|| {
+                    let text = "its id is empty or the same as that of another channel";
+                    RoutingError::Invalid(text.to_owned())
+                });
+                let action = format!("use {reference} ({direction:?})");
+                self.note(&mut state.failed, &key, &action, error);
+            }
         }
     }
 
+    /// Changes and restores the default devices. Returns `false` if it had to stop early.
     fn sync_defaults(
         &self,
         config: &RoutingConfig,
         state: &mut State,
         errors: &mut Vec<RoutingError>,
-    ) {
+    ) -> bool {
         for (direction, wanted) in [
             (Direction::Playback, &config.default_sink),
             (Direction::Recording, &config.default_source),
         ] {
+            if self.is_stopping() {
+                return false;
+            }
             let graph = self.backend.graph();
             let wanted = wanted
                 .as_ref()
@@ -553,21 +741,33 @@ impl Inner {
                 }
                 continue;
             };
+            let missing = format!("default device {direction:?}");
             let node = resolve(&graph, config, state, wanted, direction);
             let Some(node) = node.and_then(|id| graph.node(id)) else {
+                if !state.failed.contains_key(&missing)
+                    && let Some(error) = unresolved(config, state, wanted, direction)
+                {
+                    let action = format!("make {wanted} the default device");
+                    self.note(&mut state.failed, &missing, &action, error);
+                }
                 continue;
             };
-            let key = format!("default {}", node.name);
-            let saved = state.defaults.slot(direction).as_ref();
-            // Set once: a choice the user makes afterwards stays.
-            if saved.is_some_and(|s| s.set == node.name) || state.failed.contains(&key) {
-                continue;
-            }
-            // Without a session manager yet, nobody would act on it.
+            state.failed.remove(&missing);
+            // The session manager has not looked at the devices yet.
             if graph.defaults.get(direction).is_none() {
                 continue;
             }
+            let key = format!("default {}", node.name);
+            let failure = state.failed.get(&key);
             let configured = graph.configured_defaults.get(direction);
+            let saved = state.defaults.slot(direction).as_ref();
+            // Set once: a choice the user makes afterwards stays.
+            let is_set = saved.is_some_and(|s| s.set == node.name)
+                && failure.is_none()
+                && !(state.check_defaults && configured.is_none());
+            if is_set || failure.is_some_and(Failure::blocks) {
+                continue;
+            }
             let previous = match saved {
                 Some(saved) => saved.previous.clone(),
                 None if configured == Some(&node.name) => continue,
@@ -579,11 +779,20 @@ impl Inner {
             if config.restore_defaults {
                 self.save_defaults(&state.defaults);
             }
-            if let Err(error) = self.backend.set_default(direction, Some(&node.name)) {
-                state.failed.insert(key);
-                self.fail(format!("make {} the default", node.label()), error, errors);
+            match self.backend.set_default(direction, Some(&node.name)) {
+                Ok(()) => drop(state.failed.remove(&key)),
+                Err(error) => {
+                    let timeout = is_timeout(&error);
+                    let action = format!("make {} the default", node.label());
+                    self.note(&mut state.failed, &key, &action, error);
+                    if timeout {
+                        return false;
+                    }
+                }
             }
         }
+        state.check_defaults = false;
+        true
     }
 
     /// Puts back the defaults that are still the ones the router set, and empties `saved`.
@@ -620,150 +829,439 @@ impl Inner {
         }
     }
 
+    /// Applies the rules. Returns `false` if it had to stop early.
     fn sync_routes(
         &self,
         config: &RoutingConfig,
         state: &mut State,
         errors: &mut Vec<RoutingError>,
-    ) {
+    ) -> bool {
         let graph = self.backend.graph();
-        let rules = if config.enabled {
+        let mut rules = if config.enabled {
             config.effective_rules()
         } else {
             Vec::new()
         };
+        rules.retain(|rule| rule.enabled);
+        self.check_rules(&graph, config, &mut rules, state);
         let plan = plan_routes(&graph, &rules, std::process::id(), |device, direction| {
             resolve(&graph, config, state, device, direction)
         });
         let (moves, copies): (Vec<_>, Vec<_>) =
             plan.into_iter().partition(|r| r.mode == RouteMode::Move);
-        self.sync_moves(&graph, &moves, state, errors);
-        self.sync_copies(&graph, &copies, state, errors);
+        let copies = self.wanted_copies(&graph, &moves, &copies, state);
+        // The session manager can only connect a moved stream to ports that no copy has taken, and
+        // the links of a move are not to be taken for those of a copy.
+        self.undo_copies(&graph, &copies, state, errors);
+        self.sync_moves(&moves, config, state, errors) && self.make_copies(&copies, state)
     }
 
-    fn sync_moves(
+    /// Reports the rules that cannot work, and drops those of a kind this system does not have.
+    fn check_rules(
         &self,
         graph: &Graph,
-        plan: &[PlannedRoute],
+        config: &RoutingConfig,
+        rules: &mut Vec<RoutingRule>,
         state: &mut State,
-        errors: &mut Vec<RoutingError>,
     ) {
-        state
-            .moves
-            .retain(|serial, _| graph.node_by_serial(*serial).is_some());
-        let planned: BTreeSet<u64> = plan
-            .iter()
-            .filter_map(|r| Some(graph.node(r.stream)?.serial))
-            .collect();
-        // No rule asks for these any more.
-        let undone: Vec<u64> = state
-            .moves
-            .iter()
-            .filter(|(serial, moved)| !moved.manual && !planned.contains(serial))
-            .map(|(serial, _)| *serial)
-            .collect();
-        for serial in undone {
-            if let (Some(moved), Some(stream)) =
-                (state.moves.remove(&serial), graph.node_by_serial(serial))
-                && let Err(error) = self.undo_move(graph, stream, &moved)
-            {
-                self.fail(format!("move {} back", stream.label()), error, errors);
-            }
-        }
-        for route in plan {
-            let nodes = (graph.node(route.stream), graph.node(route.device));
-            let (Some(stream), Some(device)) = nodes else {
-                continue;
-            };
-            let known = state.moves.get(&stream.serial);
-            if known.is_some_and(|m| m.manual || m.device == device.serial) {
-                continue;
-            }
-            let previous = match known {
-                Some(moved) => moved.previous.clone(),
-                None => stream.target.clone(),
-            };
-            // Noted even if it fails, so that it is not tried again and again.
-            let moved = Moved::new(device, previous, false);
-            state.moves.insert(stream.serial, moved);
-            if graph.devices_of(stream.id) == BTreeSet::from([device.id]) {
-                continue;
-            }
-            match self.backend.move_stream(stream.id, Some(device.id)) {
-                Ok(()) => self.routed(stream, device, RouteMode::Move),
-                Err(_) if self.has_ended(stream) => {}
-                Err(error) => {
-                    let action = format!("move {} to {}", stream.label(), device.label());
-                    self.fail(action, error, errors);
-                }
-            }
-        }
-    }
-
-    fn sync_copies(
-        &self,
-        graph: &Graph,
-        plan: &[PlannedRoute],
-        state: &mut State,
-        errors: &mut Vec<RoutingError>,
-    ) {
-        if !plan.is_empty() && !self.backend.capabilities().port_links {
-            if state.failed.insert("copies".to_owned()) {
-                let error = RoutingError::unsupported(
+        let capabilities = self.backend.capabilities();
+        rules.retain(|rule| {
+            let (possible, key, feature, hint) = match (rule.mode, rule.direction) {
+                (RouteMode::Copy, _) => (
+                    capabilities.port_links,
+                    "copies",
                     "sending an application to several devices",
                     "use a rule that moves it instead",
-                );
-                self.fail("copy a stream", error, errors);
+                ),
+                (RouteMode::Move, Direction::Playback) => (
+                    capabilities.move_playback,
+                    "playback moves",
+                    "moving an application to another output",
+                    "choose the output in the application, or make the device the default",
+                ),
+                (RouteMode::Move, Direction::Recording) => (
+                    capabilities.move_recording,
+                    "recording moves",
+                    "moving an application to another microphone",
+                    "choose the microphone in the application, or make the device the default",
+                ),
+            };
+            if !possible && !state.failed.contains_key(key) {
+                let error = RoutingError::unsupported(feature, hint);
+                self.note(&mut state.failed, key, "apply routing rules", error);
             }
-            return;
+            possible
+        });
+        for rule in rules.iter().filter(|r| r.target != DeviceRef::Default) {
+            let key = format!("rule {rule:?}");
+            if resolve(graph, config, state, &rule.target, rule.direction).is_some() {
+                state.failed.remove(&key);
+            } else if !state.failed.contains_key(&key)
+                && let Some(error) = unresolved(config, state, &rule.target, rule.direction)
+            {
+                let action = format!("apply the rule {} -> {}", rule.pattern, rule.target);
+                self.note(&mut state.failed, &key, &action, error);
+            }
         }
-        let mut wanted = Vec::new();
+    }
+
+    fn key_of(&self, stream: &Node, by_process: bool) -> StreamKey {
+        match (stream.app.process_id, stream.stream_direction()) {
+            (Some(id), Some(direction)) if by_process => StreamKey::Process {
+                id,
+                started: process_start(id).unwrap_or(0),
+                direction,
+            },
+            _ => StreamKey::Stream(stream.serial),
+        }
+    }
+
+    fn streams<'a>(&self, graph: &'a Graph) -> Streams<'a> {
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let mut streams = Streams::new();
+        for node in graph.nodes.values() {
+            if node.stream_direction().is_some() {
+                let key = self.key_of(node, by_process);
+                streams.entry(key).or_default().push(node);
+            }
+        }
+        streams
+    }
+
+    /// Moves streams to where the plan or the user wants them. Returns `false` if it had to stop
+    /// early.
+    fn sync_moves(
+        &self,
+        plan: &[PlannedRoute],
+        config: &RoutingConfig,
+        state: &mut State,
+        errors: &mut Vec<RoutingError>,
+    ) -> bool {
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let graph = self.backend.graph();
+        let streams = self.streams(&graph);
+        state.moves.retain(|key, _| {
+            let runs = match key {
+                StreamKey::Stream(_) => false,
+                StreamKey::Process { id, started, .. } => process_start(*id) == Some(*started),
+            };
+            runs || streams.contains_key(key)
+        });
+
+        // Where each stream belongs. What the user did comes first, then the rules in their order.
+        let mut wanted: Vec<(StreamKey, NodeId)> = Vec::new();
+        let mut dropped = Vec::new();
+        for (key, moved) in &state.moves {
+            if !streams.contains_key(key) {
+                continue;
+            }
+            let direction = streams[key][0].stream_direction().unwrap_or_default();
+            match &moved.manual {
+                Some(device) => match resolve(&graph, config, state, device, direction) {
+                    Some(device) => wanted.push((*key, device)),
+                    // Until it is created again.
+                    None if unresolved(config, state, device, direction).is_none() => {}
+                    None => dropped.push(*key),
+                },
+                None => dropped.push(*key),
+            }
+        }
         for route in plan {
-            let nodes = (graph.node(route.stream), graph.node(route.device));
-            if let (Some(stream), Some(device)) = nodes {
-                wanted.push(match route.direction {
-                    Direction::Playback => (stream, device, stream, device),
-                    Direction::Recording => (device, stream, stream, device),
-                });
+            let Some(stream) = graph.node(route.stream) else {
+                continue;
+            };
+            let key = self.key_of(stream, by_process);
+            let is_manual = state.moves.get(&key).is_some_and(|m| m.manual.is_some());
+            let known = wanted.iter().any(|(k, _)| *k == key);
+            if !known && (!is_manual || dropped.contains(&key)) {
+                wanted.push((key, route.device));
             }
         }
-        let unwanted: Vec<_> = state
-            .copies
-            .keys()
-            .filter(|pair| {
-                !wanted
+        // No rule asks for these any more.
+        dropped.retain(|key| {
+            let is_manual = state.moves[key].manual.is_some();
+            is_manual || !wanted.iter().any(|(k, _)| k == key)
+        });
+        for key in dropped {
+            let Some(moved) = state.moves.remove(&key) else {
+                continue;
+            };
+            let stream = streams[&key][0];
+            if let Err(error) = self.undo_move(&graph, stream, &moved) {
+                self.fail(&format!("move {} back", stream.label()), error, errors);
+            }
+        }
+
+        // Targets are different now.
+        let graph = self.backend.graph();
+        for (key, device) in wanted {
+            let streams = &streams[&key];
+            let stream = streams.iter().find_map(|s| graph.node_by_serial(s.serial));
+            let (Some(stream), Some(device)) = (stream, graph.node(device)) else {
+                continue;
+            };
+            if self.is_stopping() {
+                return false;
+            }
+            let mut moved = match state.moves.remove(&key) {
+                Some(mut known) => {
+                    if self.stays(&graph, streams, stream, device, &mut known) {
+                        state.moves.insert(key, known);
+                        continue;
+                    }
+                    known
+                }
+                None => Moved::new(device, stream.target.clone(), None),
+            };
+            let in_time = self.move_to(&graph, stream, device, &mut moved);
+            // Noted even if it fails, so that it is not tried again and again.
+            state.moves.insert(key, moved);
+            if !in_time {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether a stream that was moved before is to be left alone. Otherwise `known` is about the
+    /// new `device`.
+    fn stays(
+        &self,
+        graph: &Graph,
+        streams: &[&Node],
+        stream: &Node,
+        device: &Node,
+        known: &mut Moved,
+    ) -> bool {
+        let is_overridden = known.is_overridden(stream);
+        let check = std::mem::take(&mut known.check);
+        if known.device != device.serial {
+            // The same device made anew does not take back what the user moved elsewhere, but
+            // another rule applies.
+            let stays = is_overridden && graph.node_by_serial(known.device).is_none();
+            known.device = device.serial;
+            known.name.clone_from(&device.name);
+            known.pending = false;
+            known.failure = None;
+            return stays;
+        }
+        if let Some(failure) = &known.failure {
+            if is_overridden && stream.target != known.previous {
+                known.failure = None;
+                return true;
+            }
+            return failure.blocks();
+        }
+        let arrived = |s: &&Node| graph.devices_of(s.id).contains(&device.id);
+        if known.pending && streams.iter().any(arrived) {
+            known.pending = false;
+            if known.manual.is_none() {
+                self.routed(stream, device, RouteMode::Move);
+            }
+        }
+        !(check && stream.target.is_none())
+    }
+
+    /// Moves a stream and keeps the result in `moved`. Returns `false` if the system did not keep
+    /// up.
+    fn move_to(&self, graph: &Graph, stream: &Node, device: &Node, moved: &mut Moved) -> bool {
+        // Being on the device is not enough: a stream without a target follows the default.
+        let has_target = stream.target.as_ref().is_some_and(|t| moved.is_target(t));
+        let is_there = graph.devices_of(stream.id) == BTreeSet::from([device.id]);
+        let result = if has_target && is_there {
+            Ok(MoveOutcome::Moved)
+        } else {
+            self.backend.move_stream(stream.id, Some(device.id))
+        };
+        moved.pending = result == Ok(MoveOutcome::Pending);
+        match result {
+            Ok(outcome) => {
+                moved.failure = None;
+                if outcome == MoveOutcome::Moved && moved.manual.is_none() {
+                    self.routed(stream, device, RouteMode::Move);
+                }
+                true
+            }
+            Err(_) if self.has_ended(stream) => true,
+            Err(error) => {
+                let in_time = !is_timeout(&error);
+                let action = format!("move {} to {}", stream.label(), device.label());
+                let earlier = moved.failure.take();
+                let failure = self.failure(earlier.as_ref(), STREAM_TRIES, &action, error);
+                moved.failure = Some(failure);
+                in_time
+            }
+        }
+    }
+
+    fn move_by_hand(&self, stream: NodeId, device: Option<&DeviceRef>) -> Result<MoveOutcome> {
+        let config = self.config.lock().clone();
+        let state = &mut *self.state.lock();
+        let graph = self.backend.graph();
+        let node = graph
+            .node(stream)
+            .ok_or_else(|| RoutingError::NotFound(format!("stream {stream}")))?;
+        let direction = node.stream_direction().ok_or_else(|| {
+            RoutingError::Invalid(format!(
+                "{} is not a stream of an application",
+                node.label()
+            ))
+        })?;
+        let key = self.key_of(node, self.backend.capabilities().moves_whole_process);
+        let Some(device) = device else {
+            return match state.moves.remove(&key) {
+                Some(moved) => self.undo_move(&graph, node, &moved),
+                None => self.backend.move_stream(stream, None),
+            };
+        };
+        let target = resolve(&graph, &config, state, device, direction)
+            .and_then(|id| graph.node(id))
+            .ok_or_else(|| {
+                let reason = unresolved(&config, state, device, direction);
+                reason.unwrap_or_else(|| RoutingError::NotFound(format!("the device {device}")))
+            })?;
+        // The links of a copy to the same device would be in the way.
+        let pair = match direction {
+            Direction::Playback => (node.serial, target.serial),
+            Direction::Recording => (target.serial, node.serial),
+        };
+        if let Some(copy) = state.copies.remove(&pair) {
+            self.undo_copy(&graph, pair, &copy)?;
+        }
+        let outcome = self.backend.move_stream(stream, Some(target.id))?;
+        let previous = match state.moves.remove(&key) {
+            Some(moved) => moved.previous,
+            None => node.target.clone(),
+        };
+        let moved = Moved::new(target, previous, Some(device.clone()));
+        state.moves.insert(key, moved);
+        Ok(outcome)
+    }
+
+    /// The copies the plan asks for, without those to a device that the stream is moved to.
+    fn wanted_copies(
+        &self,
+        graph: &Graph,
+        moves: &[PlannedRoute],
+        copies: &[PlannedRoute],
+        state: &State,
+    ) -> Vec<WantedCopy> {
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let is_moved = |copy: &PlannedRoute| {
+            let nodes = (graph.node(copy.stream), graph.node(copy.device));
+            let (Some(stream), Some(device)) = nodes else {
+                return false;
+            };
+            let known = state.moves.get(&self.key_of(stream, by_process));
+            match known.filter(|m| m.manual.is_some()) {
+                Some(moved) => moved.device == device.serial,
+                None => moves
                     .iter()
-                    .any(|(o, i, ..)| **pair == (o.serial, i.serial))
+                    .any(|m| m.stream == copy.stream && m.device == copy.device),
+            }
+        };
+        let wanted = copies.iter().filter(|copy| !is_moved(copy));
+        wanted
+            .map(|copy| {
+                let (output, input) = match copy.direction {
+                    Direction::Playback => (copy.stream, copy.device),
+                    Direction::Recording => (copy.device, copy.stream),
+                };
+                WantedCopy {
+                    output,
+                    input,
+                    stream: copy.stream,
+                    device: copy.device,
+                }
             })
-            .copied()
+            .collect()
+    }
+
+    fn undo_copies(
+        &self,
+        graph: &Graph,
+        wanted: &[WantedCopy],
+        state: &mut State,
+        errors: &mut Vec<RoutingError>,
+    ) {
+        let serial = |id| graph.node(id).map(|n| n.serial);
+        let wanted: BTreeSet<_> = wanted
+            .iter()
+            .filter_map(|w| Some((serial(w.output)?, serial(w.input)?)))
             .collect();
-        for pair in unwanted {
-            state.copies.remove(&pair);
-            if let Err(error) = self.undo_copy(graph, pair) {
+        let unwanted = state.copies.keys().filter(|pair| !wanted.contains(pair));
+        for pair in unwanted.copied().collect::<Vec<_>>() {
+            if let Some(copy) = state.copies.remove(&pair)
+                && let Err(error) = self.undo_copy(graph, pair, &copy)
+            {
                 self.fail("undo a copy of a stream", error, errors);
             }
         }
-        for (output, input, stream, device) in wanted {
-            let pairs = pair_ports(graph, output.id, input.id);
+    }
+
+    /// Links streams to further devices. Returns `false` if it had to stop early.
+    fn make_copies(&self, wanted: &[WantedCopy], state: &mut State) -> bool {
+        let graph = self.backend.graph();
+        for copy in wanted {
+            let nodes = [copy.output, copy.input, copy.stream, copy.device];
+            let [Some(output), Some(input), Some(stream), Some(device)] =
+                nodes.map(|id| graph.node(id))
+            else {
+                continue;
+            };
+            if self.is_stopping() {
+                return false;
+            }
+            let pairs = pair_ports(&graph, output.id, input.id);
+            let is_linked = |(o, i): &(PortId, PortId)| {
+                let mut links = graph.links_between(output.id, input.id);
+                links.any(|l| l.output_port == *o && l.input_port == *i)
+            };
+            let missing: Vec<_> = pairs.iter().filter(|p| !is_linked(p)).copied().collect();
             let key = (output.serial, input.serial);
             // Ports come a moment after their node, and anew when a stream changes its format.
-            if pairs.is_empty()
-                || state.copies.get(&key) == Some(&pairs)
-                || (!state.copies.contains_key(&key) && graph.is_linked(output.id, input.id))
-            {
+            let is_done = match state.copies.get(&key) {
+                Some(known) => match &known.failure {
+                    Some(failure) => failure.blocks(),
+                    None => known.pairs == pairs,
+                },
+                None => missing.is_empty(),
+            };
+            if pairs.is_empty() || is_done {
                 continue;
             }
-            let failed_before = state.copies.insert(key, pairs).is_some();
-            match self.backend.link_nodes(output.id, input.id) {
-                Ok(()) if failed_before => {}
-                Ok(()) => self.routed(stream, device, RouteMode::Copy),
-                Err(_) if self.has_ended(stream) => {}
+            let earlier = state.copies.remove(&key);
+            let is_new = earlier.as_ref().is_none_or(|c| c.failure.is_some());
+            let (mut ours, failure) =
+                earlier.map_or_else(Default::default, |c| (c.ours, c.failure));
+            ours.retain(|pair| pairs.contains(pair) && !missing.contains(pair));
+            ours.extend(&missing);
+            let result = missing
+                .iter()
+                .try_for_each(|(o, i)| self.backend.link_ports(*o, *i));
+            let mut copy = Copied {
+                pairs,
+                ours,
+                failure: None,
+            };
+            let mut in_time = true;
+            match result {
+                Ok(()) if is_new => self.routed(stream, device, RouteMode::Copy),
+                Ok(()) => {}
+                Err(_) if self.has_ended(stream) => continue,
                 Err(error) => {
+                    in_time = !is_timeout(&error);
                     let action = format!("link {} to {}", output.label(), input.label());
-                    self.fail(action, error, errors);
+                    let failure = self.failure(failure.as_ref(), STREAM_TRIES, &action, error);
+                    copy.failure = Some(failure);
                 }
             }
+            state.copies.insert(key, copy);
+            if !in_time {
+                return false;
+            }
         }
+        true
     }
 
     fn routed(&self, stream: &Node, device: &Node, mode: RouteMode) {
@@ -778,9 +1276,9 @@ impl Inner {
     }
 
     /// Puts a stream back where it was, unless the user has moved it since.
-    fn undo_move(&self, graph: &Graph, stream: &Node, moved: &Moved) -> Result<()> {
-        if stream.target.as_ref().is_some_and(|t| !moved.is_target(t)) {
-            return Ok(());
+    fn undo_move(&self, graph: &Graph, stream: &Node, moved: &Moved) -> Result<MoveOutcome> {
+        if moved.is_overridden(stream) {
+            return Ok(MoveOutcome::Moved);
         }
         let previous = moved.previous.as_deref().and_then(|target| {
             let serial = target.parse().ok();
@@ -790,12 +1288,28 @@ impl Inner {
         self.backend.move_stream(stream.id, previous.map(|n| n.id))
     }
 
-    fn undo_copy(&self, graph: &Graph, pair: (u64, u64)) -> Result<()> {
+    /// Removes the links that were made for a copy.
+    fn undo_copy(&self, graph: &Graph, pair: (u64, u64), copy: &Copied) -> Result<()> {
         let nodes = (graph.node_by_serial(pair.0), graph.node_by_serial(pair.1));
-        match nodes {
-            (Some(output), Some(input)) => self.backend.unlink_nodes(output.id, input.id),
-            _ => Ok(()),
+        let (Some(output), Some(input)) = nodes else {
+            return Ok(());
+        };
+        let (stream, device) = match output.stream_direction() {
+            Some(_) => (output, input),
+            None => (input, output),
+        };
+        let target = stream.target.as_ref();
+        if target.is_some_and(|t| is_target(t, device.serial, &device.name)) {
+            // Someone has moved the stream there meanwhile, and it has no other links.
+            return Ok(());
         }
+        for link in graph.links_between(output.id, input.id) {
+            if copy.ours.contains(&(link.output_port, link.input_port)) {
+                self.backend
+                    .unlink_ports(link.output_port, link.input_port)?;
+            }
+        }
+        Ok(())
     }
 
     fn teardown(&self) -> Vec<RoutingError> {
@@ -810,27 +1324,67 @@ impl Inner {
             // The server is gone, and so is everything in it.
             return errors;
         }
-        for (pair, _) in state.copies.drain() {
-            errors.extend(self.undo_copy(&graph, pair).err());
+        for (pair, copy) in state.copies.drain() {
+            errors.extend(self.undo_copy(&graph, pair, &copy).err());
         }
-        // First the defaults, so that streams have somewhere to go.
-        if restore {
-            let mut saved = std::mem::take(&mut state.defaults);
-            self.restore_defaults(&mut saved, &mut errors);
-            self.save_defaults(&saved);
-        }
-        for (serial, moved) in state.moves.drain() {
-            if let Some(stream) = graph.node_by_serial(serial)
-                && let Err(error) = self.undo_move(&graph, stream, &moved)
-                && !self.has_ended(stream)
-            {
-                errors.push(error);
+        // Without a session manager nobody would follow these requests. The previous defaults stay
+        // on file, and the next run restores them.
+        if graph.has_session_manager {
+            // First the defaults, so that streams have somewhere to go.
+            if restore {
+                let mut saved = std::mem::take(&mut state.defaults);
+                self.restore_defaults(&mut saved, &mut errors);
+                self.save_defaults(&saved);
+            }
+            let streams = self.streams(&graph);
+            for (key, moved) in state.moves.drain() {
+                let Some(stream) = streams.get(&key).map(|s| s[0]) else {
+                    continue;
+                };
+                if let Err(error) = self.undo_move(&graph, stream, &moved)
+                    && !self.has_ended(stream)
+                {
+                    let timeout = is_timeout(&error);
+                    errors.push(error);
+                    if timeout {
+                        // Every further one would take as long.
+                        break;
+                    }
+                }
             }
         }
         while let Some((device, existing)) = state.devices.pop_last() {
             match self.backend.remove_device(&existing) {
                 Ok(()) => drop(self.events.publish(RouterEvent::DeviceRemoved(device))),
                 Err(error) => errors.push(error),
+            }
+        }
+        errors
+    }
+}
+
+impl State {
+    /// What does not work.
+    fn failures(&mut self) -> impl Iterator<Item = &mut Failure> {
+        let moves = self.moves.values_mut().map(|m| &mut m.failure);
+        let copies = self.copies.values_mut().map(|c| &mut c.failure);
+        let streams = moves.chain(copies).flatten();
+        self.failed.values_mut().chain(streams)
+    }
+
+    /// Tries everything again that may work now.
+    fn start_over(&mut self) {
+        self.devices_paused = None;
+        let moves = self.moves.values_mut().map(|m| &mut m.failure);
+        let copies = self.copies.values_mut().map(|c| &mut c.failure);
+        moves.chain(copies).flatten().for_each(Failure::reset);
+    }
+
+    /// Everything that does not work, after what failed for good just now.
+    fn errors(&mut self, mut errors: Vec<RoutingError>) -> Vec<RoutingError> {
+        for failure in self.failures() {
+            if !errors.contains(&failure.error) {
+                errors.push(failure.error.clone());
             }
         }
         errors

@@ -96,7 +96,7 @@ pub fn stale_devices(
 
 /// When a process started: `None` if there is no such process, `Some(0)` if that cannot be told.
 #[cfg(target_os = "linux")]
-fn process_start(pid: u32) -> Option<u64> {
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_stat(&stat)
 }
@@ -115,13 +115,17 @@ fn parse_stat(stat: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_start(pid: u32) -> Option<u64> {
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
     crate::macos::process_start(pid)
 }
 
-/// Windows has no devices of ours to clean up, so no owner is ever compared there.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_start(pid: u32) -> Option<u64> {
+#[cfg(windows)]
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
+    crate::windows::process_start(pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
     (pid == std::process::id()).then_some(0)
 }
 

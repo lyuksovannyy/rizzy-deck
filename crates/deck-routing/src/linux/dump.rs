@@ -212,6 +212,7 @@ impl Objects {
             nodes,
             ports,
             links,
+            has_session_manager: self.metadata.is_some(),
         };
         let from_sink = |l: &&Link| {
             let output = graph.nodes.get(&l.output_node);
@@ -493,6 +494,7 @@ mod tests {
         let mut objects = Objects::default();
         assert!(objects.apply(&metadata(entry)).metadata);
         assert_eq!(objects.metadata_id(), Some(9));
+        assert!(objects.graph().has_session_manager);
         // What the monitor prints for a deletion.
         assert!(objects.apply(&metadata("")).metadata);
         assert_eq!(objects.values.len(), 1);
@@ -500,6 +502,10 @@ mod tests {
         fresh.apply(&metadata(""));
         objects.replace_metadata(fresh);
         assert!(objects.values.is_empty());
+        // The metadata belongs to the session manager and goes away with it.
+        let gone: Vec<Value> = serde_json::from_str(r#"[{"id":9,"info":null}]"#).unwrap();
+        assert!(objects.apply(&gone).graph);
+        assert!(!objects.graph().has_session_manager);
     }
 
     #[test]

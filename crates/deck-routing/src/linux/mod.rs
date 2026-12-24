@@ -31,7 +31,7 @@
 mod command;
 mod dump;
 
-use crate::backend::{GraphEvent, RoutingBackend, check_level};
+use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
 use crate::device::{Capabilities, DeviceSpec, VirtualDevice};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeId, PortId};
@@ -352,7 +352,7 @@ impl RoutingBackend for PipeWire {
 
     /// Waits until the stream is linked to the device. A stream without any link, such as one of a
     /// paused native client, is only told where to go: it links when it plays.
-    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<()> {
+    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome> {
         let node = self.node(stream)?;
         let Some(direction) = node.stream_direction() else {
             let label = node.label();
@@ -364,9 +364,10 @@ impl RoutingBackend for PipeWire {
                 let target = g.node(stream).and_then(|n| n.target.as_ref());
                 target.is_none().then_some(())
             };
-            return self.wait_for(cleared).ok_or_else(|| {
+            let cleared = self.wait_for(cleared).ok_or_else(|| {
                 RoutingError::NotApplied(format!("{} still has a target", node.label()))
             });
+            return cleared.map(|()| MoveOutcome::Moved);
         };
         let device = self.node(device)?;
         let fits = match direction {
@@ -381,10 +382,23 @@ impl RoutingBackend for PipeWire {
             )));
         }
         let was_linked = !self.graph().devices_of(stream).is_empty();
-        self.set_target(stream, Some(&device.serial.to_string()))?;
+        let target = device.serial.to_string();
+        self.set_target(stream, Some(&target))?;
+        if !was_linked {
+            let told = |g: &Graph| (g.node(stream)?.target.as_ref() == Some(&target)).then_some(());
+            return match self.wait_for(told) {
+                Some(()) => Ok(MoveOutcome::Pending),
+                None => Err(RoutingError::NotApplied(format!(
+                    "{} was not told to play to {}: is a session manager such as WirePlumber \
+                     running?",
+                    node.label(),
+                    device.label()
+                ))),
+            };
+        }
         let moved = |g: &Graph| g.devices_of(stream).contains(&device.id).then_some(());
-        if self.wait_for(moved).is_some() || !was_linked {
-            return Ok(());
+        if self.wait_for(moved).is_some() {
+            return Ok(MoveOutcome::Moved);
         }
         // Do not leave a request behind that may come true at any later time.
         self.set_target(stream, node.target.as_deref())?;
@@ -429,7 +443,7 @@ impl RoutingBackend for PipeWire {
         self.set_metadata(0, key, value.as_deref().map(|v| (v, "Spa:String:JSON")))?;
         let applied = |g: &Graph| {
             let configured = g.configured_defaults.get(direction) == name;
-            let present = name.is_some_and(|n| g.device(direction, n).is_some());
+            let present = name.is_some_and(|n| g.devices(direction).any(|d| d.name == n));
             // Of a device that is not there, the choice is only remembered.
             let effective = !present || g.defaults.get(direction) == name;
             (configured && effective).then_some(())

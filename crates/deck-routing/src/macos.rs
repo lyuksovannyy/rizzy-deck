@@ -6,8 +6,9 @@
 //! [`create_device`](RoutingBackend::create_device) is `Unsupported` and names BlackHole.
 //! Installed virtual devices (BlackHole, Loopback, Soundflower, VB-CABLE) are found by
 //! [`detect_cables`](crate::detect_cables), and the [`Router`](crate::Router) uses one as the
-//! deck's microphone: such a device is an output and an input at once, and the input repeats the
-//! output.
+//! deck's microphone, and a second one as the stream output: such a device is an output and an input
+//! at once, and the input repeats the output. A device with both, such as a headset, is two nodes of the same name in the graph, a
+//! sink and a source, because each side has its own volume.
 //!
 //! What works without a driver is combining existing devices:
 //! [`create_aggregate`](RoutingBackend::create_aggregate) makes a multi-output device, which plays
@@ -27,7 +28,7 @@
 //!
 //! The graph is polled about once a second.
 
-use crate::backend::{GraphEvent, RoutingBackend, check_level};
+use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
 use crate::device::{
     AggregateSpec, Capabilities, DeviceSpec, VirtualDevice, detect_cables, virtual_product,
 };
@@ -35,6 +36,7 @@ use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeClass, NodeId, NodeState, PortId, Volume};
 use crate::live::{LiveGraph, Poller};
 use crate::ownership::{OwnerTag, stale_devices};
+use crate::side::{device_side, split_side};
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -279,7 +281,7 @@ impl CoreAudio {
     /// Connects to the audio system.
     pub fn open(namespace: &str) -> Result<Self> {
         let live = Arc::new(LiveGraph::default());
-        live.set(read_graph()?);
+        live.update(read_graph)?;
         let poller = Poller::start(live.clone(), POLL_INTERVAL, read_graph).map_err(|e| {
             RoutingError::Os {
                 call: "spawn",
@@ -294,8 +296,7 @@ impl CoreAudio {
     }
 
     fn refresh(&self) -> Result<Arc<Graph>> {
-        self.live.set(read_graph()?);
-        Ok(self.live.get())
+        self.live.update(read_graph)
     }
 
     fn node(&self, id: NodeId) -> Result<Node> {
@@ -303,8 +304,8 @@ impl CoreAudio {
         node.ok_or_else(|| RoutingError::NotFound(format!("audio node {id}")))
     }
 
-    /// A device whose volume is to be changed, as an object id.
-    fn volume_device(&self, id: NodeId) -> Result<(ObjectId, Node)> {
+    /// A device whose volume is to be changed, as an object id and the scope of its side.
+    fn volume_device(&self, id: NodeId) -> Result<(ObjectId, u32, Node)> {
         let node = self.node(id)?;
         if node.stream_direction().is_some() {
             return Err(RoutingError::unsupported(
@@ -312,7 +313,8 @@ impl CoreAudio {
                 "macOS has no interface for it; change the volume in the application",
             ));
         }
-        Ok((object_id(id)?, node))
+        let (object, side) = device_object(id)?;
+        Ok((object, scope(side), node))
     }
 
     fn uid(&self, name: &str) -> String {
@@ -321,23 +323,21 @@ impl CoreAudio {
 
     fn destroy(&self, node: &Node) -> Result<()> {
         // SAFETY: any id is allowed; that of another kind of device is an error.
-        let status = unsafe { AudioHardwareDestroyAggregateDevice(object_id(node.id)?) };
+        let status = unsafe { AudioHardwareDestroyAggregateDevice(device_object(node.id)?.0) };
         check("AudioHardwareDestroyAggregateDevice", status)?;
         self.refresh().map(drop)
     }
 }
 
-fn object_id(id: NodeId) -> Result<ObjectId> {
-    id.0.try_into()
-        .map_err(|_| RoutingError::NotFound(format!("audio node {id}")))
+fn device_object(id: NodeId) -> Result<(ObjectId, Direction)> {
+    split_side(id).ok_or_else(|| RoutingError::NotFound(format!("audio device {id}")))
 }
 
-/// The scope with the volume of a device: a microphone's is its input.
-fn volume_scope(node: &Node) -> u32 {
-    if node.is_sink() {
-        SCOPE_OUTPUT
-    } else {
-        SCOPE_INPUT
+/// The scope with the streams and the volume of one side of a device.
+fn scope(side: Direction) -> u32 {
+    match side {
+        Direction::Playback => SCOPE_OUTPUT,
+        Direction::Recording => SCOPE_INPUT,
     }
 }
 
@@ -355,7 +355,8 @@ fn no_driver(what: &str) -> RoutingError {
     RoutingError::unsupported(
         what,
         "macOS needs a driver for this: install BlackHole (brew install blackhole-2ch, or \
-         https://existential.audio/blackhole/) and choose \"BlackHole 2ch\" in the routing settings",
+         https://existential.audio/blackhole/). It is then used as the microphone; for more devices, \
+         install blackhole-16ch and blackhole-64ch as well",
     )
 }
 
@@ -378,8 +379,9 @@ impl RoutingBackend for CoreAudio {
             .any(|c| c.is_usable())
         {
             notes.push(
-                "For a virtual microphone, install BlackHole (brew install blackhole-2ch). macOS \
-                 cannot create audio devices without a driver."
+                "For a virtual microphone, a stream output or mixer channels, install BlackHole \
+                 (brew install blackhole-2ch). macOS cannot create audio devices without a driver, \
+                 and each of them needs a device of its own."
                     .to_owned(),
             );
         }
@@ -476,7 +478,9 @@ impl RoutingBackend for CoreAudio {
         };
         check("AudioHardwareCreateAggregateDevice", status)?;
         let graph = self.refresh()?;
-        let node = graph.node(NodeId(id.into()));
+        // Microphones combined have no output side.
+        let sides = [Direction::Playback, Direction::Recording];
+        let node = sides.iter().find_map(|s| graph.node(device_side(id, *s)));
         node.map(device).ok_or_else(|| {
             RoutingError::NotApplied(format!("{:?} did not appear", spec.description))
         })
@@ -498,7 +502,12 @@ impl RoutingBackend for CoreAudio {
         let graph = self.snapshot()?;
         let stale = stale_devices(&graph, &self.owner, OwnerTag::is_alive);
         let mut names = Vec::new();
+        let mut destroyed = std::collections::BTreeSet::new();
         for node in stale.iter().filter_map(|id| graph.node(*id)) {
+            // Both sides of a device are nodes.
+            if !destroyed.insert(&node.name) {
+                continue;
+            }
             self.destroy(node)?;
             names.push(node.description.clone());
         }
@@ -513,7 +522,7 @@ impl RoutingBackend for CoreAudio {
         Err(no_links())
     }
 
-    fn move_stream(&self, _: NodeId, _: Option<NodeId>) -> Result<()> {
+    fn move_stream(&self, _: NodeId, _: Option<NodeId>) -> Result<MoveOutcome> {
         Err(RoutingError::unsupported(
             "moving an application to another device",
             "macOS has no interface for it: choose the device in the application, or install \
@@ -523,8 +532,8 @@ impl RoutingBackend for CoreAudio {
 
     fn set_volume(&self, node: NodeId, level: f32) -> Result<()> {
         let level = check_level(level, 1.0)?;
-        let (device, node) = self.volume_device(node)?;
-        let mut addresses = elements(device, VOLUME, volume_scope(&node));
+        let (device, scope, node) = self.volume_device(node)?;
+        let mut addresses = elements(device, VOLUME, scope);
         addresses.retain(|a| settable(device, *a));
         if addresses.is_empty() {
             return Err(RoutingError::Invalid(format!(
@@ -539,8 +548,8 @@ impl RoutingBackend for CoreAudio {
     }
 
     fn set_mute(&self, node: NodeId, muted: bool) -> Result<()> {
-        let (device, node) = self.volume_device(node)?;
-        let mut addresses = elements(device, MUTE, volume_scope(&node));
+        let (device, scope, node) = self.volume_device(node)?;
+        let mut addresses = elements(device, MUTE, scope);
         addresses.retain(|a| settable(device, *a));
         if addresses.is_empty() {
             return Err(RoutingError::Invalid(format!(
@@ -566,7 +575,11 @@ impl RoutingBackend for CoreAudio {
             Direction::Playback => DEFAULT_OUTPUT,
             Direction::Recording => DEFAULT_INPUT,
         };
-        set(SYSTEM, Address::global(selector), object_id(device.id)?)?;
+        set(
+            SYSTEM,
+            Address::global(selector),
+            device_object(device.id)?.0,
+        )?;
         // The change is carried out by another process.
         let applied = |g: &Graph| (g.defaults.get(direction) == Some(&device.name)).then_some(());
         for _ in 0..20 {
@@ -583,12 +596,14 @@ impl RoutingBackend for CoreAudio {
 }
 
 fn read_graph() -> Result<Graph> {
-    let mut graph = Graph::default();
+    let mut graph = Graph {
+        has_session_manager: true,
+        ..Graph::default()
+    };
     for device in get_ids(SYSTEM, Address::global(DEVICES))? {
         // A device may be unplugged while it is looked at.
-        match device_node(device) {
-            Ok(Some(node)) => drop(graph.nodes.insert(node.id, node)),
-            Ok(None) => {}
+        match device_nodes(device) {
+            Ok(nodes) => graph.nodes.extend(nodes.into_iter().map(|n| (n.id, n))),
             Err(error) => log::debug!("skipping audio device {device}: {error}"),
         }
     }
@@ -597,7 +612,7 @@ fn read_graph() -> Result<Graph> {
         (Direction::Recording, DEFAULT_INPUT),
     ] {
         let device = get::<u32>(SYSTEM, Address::global(selector)).ok();
-        let node = device.and_then(|d| graph.node(NodeId(d.into())));
+        let node = device.and_then(|d| graph.node(device_side(d, direction)));
         let name = node.map(|n| n.name.clone());
         graph.defaults.set(direction, name.clone());
         graph.configured_defaults.set(direction, name);
@@ -613,39 +628,40 @@ fn read_graph() -> Result<Graph> {
     Ok(graph)
 }
 
-/// The node of a device, unless it has no streams at all.
-fn device_node(device: ObjectId) -> Result<Option<Node>> {
-    let has_streams = |scope| -> Result<bool> {
-        Ok(!get_ids(device, Address::scoped(STREAMS, scope))?.is_empty())
-    };
-    let class = match (has_streams(SCOPE_OUTPUT)?, has_streams(SCOPE_INPUT)?) {
-        (true, true) => NodeClass::Duplex,
-        (true, false) => NodeClass::Sink,
-        (false, true) => NodeClass::Source,
-        (false, false) => return Ok(None),
-    };
-    let mut node = Node::new(NodeId(device.into()), class);
-    node.name = get_string(device, UID)?;
-    node.description = get_string(device, NAME)?;
-    node.owner = owner_of(&node.name);
-    let transport = get::<u32>(device, Address::global(TRANSPORT)).unwrap_or(0);
-    node.is_virtual = matches!(transport, TRANSPORT_VIRTUAL | TRANSPORT_AGGREGATE)
-        || virtual_product(&node.description).is_some();
-    node.state = match get::<u32>(device, Address::global(IS_RUNNING)) {
-        Ok(0) => NodeState::Idle,
-        Ok(_) => NodeState::Running,
-        Err(_) => NodeState::Unknown,
-    };
-    let scope = volume_scope(&node);
-    let levels = elements(device, VOLUME, scope).into_iter();
-    let levels = levels.filter_map(|a| get::<f32>(device, a).ok());
-    node.volume = levels.reduce(f32::max).map(|level| {
-        let mut mutes = elements(device, MUTE, scope).into_iter().peekable();
-        let has_mute = mutes.peek().is_some();
-        let muted = has_mute && mutes.all(|a| get::<u32>(device, a).is_ok_and(|m| m != 0));
-        Volume { level, muted }
-    });
-    Ok(Some(node))
+/// The nodes of a device: one for each side that has streams.
+fn device_nodes(device: ObjectId) -> Result<Vec<Node>> {
+    let mut nodes = Vec::new();
+    for (side, class) in [
+        (Direction::Playback, NodeClass::Sink),
+        (Direction::Recording, NodeClass::Source),
+    ] {
+        let scope = scope(side);
+        if get_ids(device, Address::scoped(STREAMS, scope))?.is_empty() {
+            continue;
+        }
+        let mut node = Node::new(device_side(device, side), class);
+        node.name = get_string(device, UID)?;
+        node.description = get_string(device, NAME)?;
+        node.owner = owner_of(&node.name);
+        let transport = get::<u32>(device, Address::global(TRANSPORT)).unwrap_or(0);
+        node.is_virtual = matches!(transport, TRANSPORT_VIRTUAL | TRANSPORT_AGGREGATE)
+            || virtual_product(&node.description).is_some();
+        node.state = match get::<u32>(device, Address::global(IS_RUNNING)) {
+            Ok(0) => NodeState::Idle,
+            Ok(_) => NodeState::Running,
+            Err(_) => NodeState::Unknown,
+        };
+        let levels = elements(device, VOLUME, scope).into_iter();
+        let levels = levels.filter_map(|a| get::<f32>(device, a).ok());
+        node.volume = levels.reduce(f32::max).map(|level| {
+            let mut mutes = elements(device, MUTE, scope).into_iter().peekable();
+            let has_mute = mutes.peek().is_some();
+            let muted = has_mute && mutes.all(|a| get::<u32>(device, a).is_ok_and(|m| m != 0));
+            Volume { level, muted }
+        });
+        nodes.push(node);
+    }
+    Ok(nodes)
 }
 
 /// The owner in the UID of a device of ours.
@@ -664,13 +680,13 @@ fn process_nodes(process: ObjectId) -> Vec<Node> {
         (
             NodeClass::PlaybackStream,
             PROCESS_RUNNING_OUTPUT,
-            SCOPE_OUTPUT,
+            Direction::Playback,
             0,
         ),
         (
             NodeClass::RecordingStream,
             PROCESS_RUNNING_INPUT,
-            SCOPE_INPUT,
+            Direction::Recording,
             1,
         ),
     ];
@@ -678,9 +694,9 @@ fn process_nodes(process: ObjectId) -> Vec<Node> {
     directions
         .into_iter()
         .filter(|(_, selector, ..)| running(*selector))
-        .map(|(class, _, scope, side)| {
+        .map(|(class, _, direction, bit)| {
             // Object ids are 32 bits, so these are numbers no device has.
-            let id = (1 << 32) | (u64::from(process) << 1) | side;
+            let id = (1 << 32) | (u64::from(process) << 1) | bit;
             let mut node = Node::new(NodeId(id), class);
             node.name = format!("{bundle}:{}", pid.unwrap_or(0));
             node.app.process_id = pid;
@@ -692,9 +708,9 @@ fn process_nodes(process: ObjectId) -> Vec<Node> {
             };
             node.description.clone_from(&node.app.name);
             node.state = NodeState::Running;
-            let devices = get_ids(process, Address::scoped(PROCESS_DEVICES, scope));
+            let devices = get_ids(process, Address::scoped(PROCESS_DEVICES, scope(direction)));
             let device = devices.unwrap_or_default().first().copied();
-            node.attached_to = device.map(|d| NodeId(d.into()));
+            node.attached_to = device.map(|d| device_side(d, direction));
             node
         })
         .collect()
@@ -751,6 +767,16 @@ mod tests {
         assert_eq!(owner_of(&uid), Some(owner));
         assert_eq!(owner_of("BlackHole2ch_UID"), None);
         assert!(process_start(std::process::id()).is_some_and(|t| t > 0));
+    }
+
+    #[test]
+    fn each_side_has_its_scope() {
+        let scope_of = |side| {
+            let (object, side) = device_object(device_side(9, side)).unwrap();
+            (object, scope(side))
+        };
+        assert_eq!(scope_of(Direction::Playback), (9, SCOPE_OUTPUT));
+        assert_eq!(scope_of(Direction::Recording), (9, SCOPE_INPUT));
     }
 
     #[test]

@@ -363,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn a_macos_device_is_two_nodes_of_one_name() {
+        let cables = detect_cables(&graph(&[
+            ("BlackHole 2ch", NodeClass::Sink),
+            ("BlackHole 2ch", NodeClass::Source),
+            ("BlackHole 16ch", NodeClass::Source),
+            ("BlackHole 16ch", NodeClass::Sink),
+        ]));
+        let sides: Vec<_> = cables.iter().map(|c| (c.sink, c.source)).collect();
+        let node = |id| Some(NodeId(id));
+        assert_eq!(sides, [(node(0), node(1)), (node(3), node(2))]);
+    }
+
+    #[test]
     fn product_names() {
         let product = |name| virtual_product(name).map(VirtualProduct::title);
         assert_eq!(

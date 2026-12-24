@@ -73,6 +73,8 @@ mod mic;
 mod ownership;
 mod router;
 mod rules;
+#[cfg(any(target_os = "macos", test))]
+mod side;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -81,7 +83,7 @@ pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
-pub use backend::{GraphEvent, RoutingBackend, open_backend};
+pub use backend::{GraphEvent, MoveOutcome, RoutingBackend, open_backend};
 pub use config::{ChannelConfig, DeckDevice, RoutingConfig};
 pub use device::{
     AggregateSpec, Capabilities, DeviceSpec, VirtualCable, VirtualDevice, VirtualProduct,

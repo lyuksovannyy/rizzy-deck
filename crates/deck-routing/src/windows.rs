@@ -8,7 +8,8 @@
 //! `Unsupported` and says what to install. Installed virtual devices (VB-CABLE, VoiceMeeter, Steam
 //! Streaming, Elgato Wave Link and others) are found by [`detect_cables`](crate::detect_cables), and
 //! the [`Router`](crate::Router) uses one as the deck's microphone: the mixer plays into its output
-//! ("CABLE Input") and applications record from its input ("CABLE Output").
+//! ("CABLE Input") and applications record from its input ("CABLE Output"). A second cable becomes
+//! the stream output. Channels use the devices chosen in the settings.
 //!
 //! # Moving applications
 //!
@@ -21,6 +22,9 @@
 //!   without either the capability is off.
 //! - The choice is for the process, not for a stream: every stream of the same direction moves.
 //! - Windows remembers it for the executable, until it is reset. Moving back (`None`) does that.
+//! - Sessions belong to one endpoint, so a moved application has a new session, with another node id.
+//!   The router remembers its moves by process. It cannot take back the move of a process that has
+//!   no session at that time.
 //! - Applications that open a device by name rather than the default one ignore it.
 //!
 //! # Default devices
@@ -41,7 +45,7 @@
 //! Sessions, devices, volumes and defaults each have their own callback interface, and moved
 //! sessions report nothing. The graph is polled instead, about once a second.
 
-use crate::backend::{GraphEvent, RoutingBackend, check_level};
+use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
 use crate::device::{Capabilities, DeviceSpec, VirtualDevice, detect_cables, virtual_product};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeClass, NodeId, NodeState, PortId, Volume};
@@ -51,7 +55,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use undocumented::{IPolicyConfig, IPolicyFactory21H2, IPolicyFactoryDownlevel};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, S_OK};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
@@ -64,7 +68,8 @@ use windows::Win32::System::Com::{
     CoTaskMemFree, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows_core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
@@ -121,7 +126,7 @@ impl Wasapi {
         let _ = namespace;
         let com = ComApartment::enter()?;
         let live = Arc::new(LiveGraph::default());
-        live.set(read_graph()?);
+        live.update(read_graph)?;
         let poller = Poller::start(live.clone(), POLL_INTERVAL, read_graph).map_err(|e| {
             RoutingError::Os {
                 call: "spawn",
@@ -147,9 +152,8 @@ impl Wasapi {
     }
 
     fn refresh(&self) {
-        match read_graph() {
-            Ok(graph) => self.live.set(graph),
-            Err(error) => log::warn!("cannot read the audio graph: {error}"),
+        if let Err(error) = self.live.update(read_graph) {
+            log::warn!("cannot read the audio graph: {error}");
         }
     }
 
@@ -199,7 +203,8 @@ fn no_driver(what: &str) -> RoutingError {
     RoutingError::unsupported(
         what,
         "Windows needs a driver for this: install VB-CABLE from https://vb-audio.com/Cable/ and \
-         restart, then choose \"CABLE Input\" in the routing settings",
+         restart. It is then used as the microphone; for more devices, install VB-CABLE A+B from the \
+         same page",
     )
 }
 
@@ -223,8 +228,9 @@ impl RoutingBackend for Wasapi {
             .any(|c| c.is_usable())
         {
             notes.push(
-                "For a virtual microphone, install VB-CABLE from https://vb-audio.com/Cable/. \
-                 Windows cannot create audio devices without a driver."
+                "For a virtual microphone, a stream output or mixer channels, install VB-CABLE \
+                 from https://vb-audio.com/Cable/. Windows cannot create audio devices without a \
+                 driver, and each of them needs a cable of its own."
                     .to_owned(),
             );
         }
@@ -281,7 +287,7 @@ impl RoutingBackend for Wasapi {
     }
 
     /// Moves everything the process plays or records; see the module documentation.
-    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<()> {
+    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome> {
         let node = self.node(stream)?;
         let direction = node
             .stream_direction()
@@ -319,18 +325,20 @@ impl RoutingBackend for Wasapi {
             .map_err(os("SetPersistedDefaultAudioEndpoint"))?;
         let Some(device) = device else {
             self.refresh();
-            return Ok(());
+            return Ok(MoveOutcome::Moved);
         };
         let deadline = Instant::now() + MOVE_TIMEOUT;
         loop {
-            let graph = self.snapshot()?;
+            let graph = self.live.update(read_graph)?;
             let moved = graph
                 .streams(direction)
                 .any(|s| s.app.process_id == Some(process_id) && s.attached_to == Some(device.id));
-            self.live.set(graph);
+            if moved {
+                return Ok(MoveOutcome::Moved);
+            }
             // A silent application opens the new device when it plays again.
-            if moved || node.state != NodeState::Running {
-                return Ok(());
+            if node.state != NodeState::Running {
+                return Ok(MoveOutcome::Pending);
             }
             if Instant::now() > deadline {
                 break;
@@ -371,14 +379,15 @@ impl RoutingBackend for Wasapi {
         let name = name.ok_or_else(|| {
             RoutingError::Invalid("Windows always has a default device; choose one".to_owned())
         })?;
-        if self.snapshot()?.device(direction, name).is_none() {
-            return Err(RoutingError::NotFound(format!("the audio device {name}")));
-        }
+        let graph = self.snapshot()?;
+        let device = graph
+            .device(direction, name)
+            .ok_or_else(|| RoutingError::NotFound(format!("the audio device {name}")))?;
         // SAFETY: a class id and an interface that belong together.
         let config: IPolicyConfig =
             unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
                 .map_err(os("CoCreateInstance(PolicyConfigClient)"))?;
-        let id = HSTRING::from(name);
+        let id = HSTRING::from(&device.name);
         for role in [eConsole, eMultimedia] {
             // SAFETY: the string outlives the call, and the signature is the one the control panel
             // has used since Windows 7.
@@ -462,7 +471,10 @@ fn visit(mut visitor: impl FnMut(Entry<'_>) -> windows_core::Result<()>) -> Resu
 
 fn read_graph() -> Result<Graph> {
     let factory = policy_factory().ok();
-    let mut graph = Graph::default();
+    let mut graph = Graph {
+        has_session_manager: true,
+        ..Graph::default()
+    };
     visit(|entry| {
         let node = match entry {
             Entry::Device { id, device } => device_node(id, device)?,
@@ -602,6 +614,27 @@ fn process_name(process_id: u32) -> Option<String> {
     }
     let path = String::from_utf16_lossy(&path[..len as usize]);
     path.rsplit('\\').next().map(str::to_owned)
+}
+
+/// When a process started, in units of 100 ns; `Some(0)` if it exists but does not tell.
+pub(crate) fn process_start(process_id: u32) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut rest = [FILETIME::default(); 2];
+    let [kernel, user] = &mut rest;
+    // SAFETY: the pointers are valid for the call, and the handle is closed right after its use.
+    let result = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?;
+        let result = GetProcessTimes(process, &mut created, &mut exited, kernel, user);
+        let _ = CloseHandle(process);
+        result
+    };
+    if result.is_err() {
+        return Some(0);
+    }
+    let number = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    // An ended process can still be opened while someone holds a handle to it.
+    (number(exited) == 0).then_some(number(created))
 }
 
 /// Copies a string that COM allocated, and frees it.
@@ -823,6 +856,13 @@ mod tests {
         );
         assert_eq!(unpack_device_id(&packed), Some(id));
         assert_eq!(unpack_device_id(""), None);
+    }
+
+    #[test]
+    fn start_of_a_process() {
+        let started = process_start(std::process::id());
+        assert!(started.is_some_and(|t| t > 0));
+        assert_eq!(started, process_start(std::process::id()));
     }
 
     #[test]

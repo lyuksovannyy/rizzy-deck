@@ -16,6 +16,16 @@ pub enum GraphEvent {
     Connected,
 }
 
+/// What became of a request to move a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// The stream is on the device now, or free to go by itself.
+    Moved,
+    /// The stream is not connected to any device, because it is paused or new. It goes to the
+    /// device when it plays.
+    Pending,
+}
+
 /// The audio graph of one operating system.
 ///
 /// All calls block, for a few milliseconds up to a couple of seconds where a change is awaited, so
@@ -69,8 +79,9 @@ pub trait RoutingBackend: Send + Sync {
     /// Moves an application's stream to a device, and with `None` back to where it goes by itself.
     ///
     /// Where the system can tell, this waits until the stream has moved and returns
-    /// [`RoutingError::NotApplied`] if it did not.
-    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<()>;
+    /// [`RoutingError::NotApplied`] if it did not. A stream that is connected to nothing is only
+    /// told where to go; that is [`MoveOutcome::Pending`].
+    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome>;
 
     /// Sets the level of a device or stream; 1.0 is 100 percent. More than the highest level in
     /// [`Capabilities`] is an error.
