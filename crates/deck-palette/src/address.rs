@@ -13,8 +13,8 @@ pub struct Address {
     pub certain: bool,
 }
 
-/// Generic top-level domains accepted in an address without a scheme. All two-letter ones are, too:
-/// those are countries. The rest of the more than 1000 needs "https://".
+/// Generic top-level domains accepted in an address without a scheme, next to all [`COUNTRIES`]. The
+/// rest of the more than 1000 needs "https://".
 const GENERIC: &[&str] = &[
     "com",
     "net",
@@ -51,8 +51,6 @@ const GENERIC: &[&str] = &[
     "studio",
     "media",
     "video",
-    "tv",
-    "fm",
     "social",
     "chat",
     "community",
@@ -75,7 +73,6 @@ const GENERIC: &[&str] = &[
     "today",
     "zone",
     "run",
-    "sh",
     "rocks",
     "foundation",
     "academy",
@@ -92,7 +89,6 @@ const GENERIC: &[&str] = &[
     "nyc",
     "google",
     "youtube",
-    "gg",
     "ing",
     "how",
     "ink",
@@ -123,9 +119,21 @@ const GENERIC: &[&str] = &[
     "aero",
 ];
 
+/// The country domains, which are all two-letter ones that exist (IANA, December 2026).
+const COUNTRIES: &str = "\
+    ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br \
+    bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do \
+    dz ec ee eg er es et eu fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt \
+    gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp \
+    kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mg mh mk ml mm mn mo mp mq mr ms \
+    mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr \
+    ps pt pw py qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st su sv sx \
+    sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug uk us uy uz va vc ve vg vi vn \
+    vu wf ws ye yt za zm zw";
+
 /// Country domains that are also common file extensions.
 const EXTENSIONS: &[&str] = &[
-    "rs", "md", "py", "sh", "pl", "cc", "ml", "ps", "so", "mk", "gz", "ts", "js", "hs", "vb",
+    "rs", "md", "py", "sh", "pl", "cc", "ml", "ps", "so", "mk", "pm", "tf", "mm",
 ];
 
 /// Endings of names in a private network, where there is rarely a certificate.
@@ -250,7 +258,7 @@ fn judge(host: &str, port: Option<u16>, has_more: bool) -> Option<(&'static str,
         return (named && port.is_some_and(|port| port >= 80)).then_some(("http", false));
     }
     let known = if top.is_ascii() {
-        let country = top.len() == 2 && top.bytes().all(|b| b.is_ascii_alphabetic());
+        let country = COUNTRIES.split(' ').any(|country| country == top);
         country || GENERIC.contains(&top) || top.starts_with("xn--")
     } else {
         top.chars().all(char::is_alphabetic) && top.chars().count() >= 2
@@ -323,6 +331,13 @@ mod tests {
             "/etc/hosts",
             "300.1.1.1",
             "localhost:99999",
+            "main.go",
+            "backup.db",
+            "app.rb",
+            "Main.kt",
+            "x.cs",
+            "lib.ts",
+            "a.tar.xz",
         ] {
             assert_eq!(url(text), None, "{text}");
         }
@@ -335,5 +350,11 @@ mod tests {
         assert!(detect("docs.rs/url").unwrap().certain);
         assert!(!detect("nas:8080").unwrap().certain);
         assert!(detect("example.com").unwrap().certain);
+        for text in ["bbc.co.uk", "twitch.tv", "last.fm", "heise.de"] {
+            assert!(detect(text).unwrap().certain, "{text}");
+        }
+        assert_eq!(COUNTRIES.split(' ').count(), 248);
+        assert!(COUNTRIES.split(' ').all(|country| country.len() == 2));
+        assert!(EXTENSIONS.iter().all(|e| COUNTRIES.contains(e)));
     }
 }
