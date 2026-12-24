@@ -60,12 +60,32 @@ struct Shared {
     config: Negotiated,
     /// What the consumers chose. All of them get the same.
     format: Cell<OutputFormat>,
-    /// The newest frame and its format.
-    frame: RefCell<(OutputFormat, Vec<u8>)>,
+    frame: RefCell<Newest>,
     sequence: Cell<u64>,
     /// All links on the server, with the node each one starts from.
     links: RefCell<HashMap<u32, u32>>,
     hook: Cell<ffi::Hook>,
+}
+
+/// The newest frame.
+struct Newest {
+    /// What it was made for, which need not be what the consumers have chosen since then.
+    format: OutputFormat,
+    data: Vec<u8>,
+}
+
+impl Newest {
+    /// Takes a frame, unless the consumers want another format than it has. That cannot be told from
+    /// its length: NV12 and I420 have the same.
+    fn replace(&mut self, data: &[u8], made_for: OutputFormat, chosen: OutputFormat) -> bool {
+        if made_for != chosen {
+            return false;
+        }
+        self.format = made_for;
+        self.data.clear();
+        self.data.extend_from_slice(data);
+        true
+    }
 }
 
 static STREAM_EVENTS: ffi::StreamEvents = ffi::StreamEvents {
@@ -137,7 +157,10 @@ impl Node {
                 fps: config.fps,
             },
             format: Cell::new(config.format),
-            frame: RefCell::new((config.format, Vec::new())),
+            frame: RefCell::new(Newest {
+                format: config.format,
+                data: Vec::new(),
+            }),
             sequence: Cell::new(0),
             links: RefCell::default(),
             hook: Cell::new(ffi::Hook::new()),
@@ -307,23 +330,18 @@ impl Output for Node {
         ))
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), VcamError> {
+    fn write(&mut self, data: &[u8], made_for: Negotiated) -> Result<(), VcamError> {
         let shared = self.shared();
         let _locked = Locked::new(shared);
         if let Some(error) = shared.error.borrow().as_ref() {
             return Err(VcamError::backend("lost the PipeWire camera", error));
         }
-        {
-            let mut frame = shared.frame.borrow_mut();
-            // `negotiated` may have changed since the caller asked; then this frame is of no use,
-            // and the next one will be right.
-            let format = shared.format.get();
-            if data.len() != format.frame_len(shared.config.width, shared.config.height) {
-                return Ok(());
-            }
-            frame.0 = format;
-            frame.1.clear();
-            frame.1.extend_from_slice(data);
+        let taken = shared
+            .frame
+            .borrow_mut()
+            .replace(data, made_for.format, shared.format.get());
+        if !taken {
+            return Ok(());
         }
         if shared.state.get() == ffi::STATE_STREAMING {
             // SAFETY: the stream is live. `on_process` follows on the loop thread. When another node
@@ -500,7 +518,10 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         let spa = &*(*buffer).buffer;
         if spa.n_datas > 0 {
             let block = &*spa.datas;
-            let (format, frame) = &*shared.frame.borrow();
+            let Newest {
+                format,
+                data: frame,
+            } = &*shared.frame.borrow();
             let fits = !block.data.is_null()
                 && *format == shared.format.get()
                 && frame.len() <= block.maxsize as usize;
@@ -597,4 +618,25 @@ unsafe extern "C" fn on_global(
 unsafe extern "C" fn on_global_remove(data: *mut c_void, id: u32) {
     // SAFETY: called by the library with our pointer.
     unsafe { shared(data) }.links.borrow_mut().remove(&id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_for_a_former_format_is_dropped() {
+        let mut newest = Newest {
+            format: OutputFormat::Nv12,
+            data: Vec::new(),
+        };
+        let nv12 = vec![1; OutputFormat::Nv12.frame_len(16, 16)];
+        assert!(newest.replace(&nv12, OutputFormat::Nv12, OutputFormat::Nv12));
+        // The consumers changed to I420 while a frame was converted to NV12. Its length would fit.
+        let late = vec![2; OutputFormat::I420.frame_len(16, 16)];
+        assert!(!newest.replace(&late, OutputFormat::Nv12, OutputFormat::I420));
+        assert_eq!((newest.format, &newest.data), (OutputFormat::Nv12, &nv12));
+        assert!(newest.replace(&late, OutputFormat::I420, OutputFormat::I420));
+        assert_eq!((newest.format, &newest.data), (OutputFormat::I420, &late));
+    }
 }

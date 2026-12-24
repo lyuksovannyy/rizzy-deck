@@ -15,6 +15,7 @@
 
 use super::mapping::Mapping;
 use super::{TimerPrecision, registry};
+use crate::modes::{FAST_FILTER, LEGACY_FILTER, Mode};
 use crate::shared_memory::FrameChannel;
 use crate::{Converter, Fit, OutputFormat, Pacer, placeholder};
 use std::collections::VecDeque;
@@ -60,7 +61,6 @@ pub(super) const ATTRIBUTE_FPS: GUID = GUID::from_u128(0x4a48d0cf_fa68_4d0b_aa04
 const STREAM_ID: u32 = 0;
 /// Samples that may be on their way through the camera service at once.
 const SAMPLES: u32 = 10;
-const COMMON_SIZES: [(u32, u32); 4] = [(1920, 1080), (1280, 720), (960, 540), (640, 480)];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing here leaves a value half changed.
@@ -71,31 +71,7 @@ fn pair(high: u32, low: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
-/// The size and rate of a media type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Mode {
-    width: u32,
-    height: u32,
-    fps: u32,
-}
-
 impl Mode {
-    /// What the camera offers, with what the program asked for first.
-    fn offered(first: Self) -> Vec<Self> {
-        let mut modes = Vec::new();
-        let sizes = std::iter::once((first.width, first.height)).chain(COMMON_SIZES);
-        for (width, height) in sizes {
-            // Programs that know nothing about camera profiles get at most 30.
-            for fps in [first.fps, first.fps.min(30)] {
-                let mode = Self { width, height, fps };
-                if !modes.contains(&mode) {
-                    modes.push(mode);
-                }
-            }
-        }
-        modes
-    }
-
     fn from_attributes(attributes: &IMFAttributes) -> Self {
         // SAFETY: a valid interface and keys.
         let (size, fps) = unsafe {
@@ -212,7 +188,8 @@ impl Stream {
         unsafe {
             let descriptor = MFCreateStreamDescriptor(STREAM_ID, &types)?;
             let handler = descriptor.GetMediaTypeHandler()?;
-            handler.SetCurrentMediaType(types.first().and_then(Option::as_ref))?;
+            let default = types.get(Mode::default_of(modes));
+            handler.SetCurrentMediaType(default.and_then(Option::as_ref))?;
             let attributes = new_attributes()?;
             for store in [&attributes, &descriptor.cast()?] {
                 store.SetGUID(&MF_DEVICESTREAM_STREAM_CATEGORY, &PINNAME_VIDEO_CAPTURE)?;
@@ -676,16 +653,13 @@ impl MediaSource {
             settings.CopyAllItems(&attributes)?;
             let profiles = MFCreateSensorProfileCollection()?;
             // The first profile is mandatory: it is what programs get that know no profiles.
-            let mut wanted = vec![(KSCAMERAPROFILE_Legacy, w!("((RES==;FRT<=30,1;SUT==))"))];
-            if modes.iter().any(|mode| mode.fps >= 60) {
-                wanted.push((
-                    KSCAMERAPROFILE_HighFrameRate,
-                    w!("((RES==;FRT>=60,1;SUT==))"),
-                ));
+            let mut wanted = vec![(KSCAMERAPROFILE_Legacy, LEGACY_FILTER)];
+            if modes.iter().any(|mode| mode.is_fast()) {
+                wanted.push((KSCAMERAPROFILE_HighFrameRate, FAST_FILTER));
             }
             for (kind, filter) in wanted {
                 let profile = MFCreateSensorProfile(&kind, 0, PCWSTR::null())?;
-                profile.AddProfileFilter(STREAM_ID, filter)?;
+                profile.AddProfileFilter(STREAM_ID, &HSTRING::from(filter))?;
                 profiles.AddProfile(&profile)?;
             }
             attributes.SetUnknown(&MF_DEVICEMFT_SENSORPROFILE_COLLECTION, &profiles)?;
@@ -1142,18 +1116,5 @@ mod tests {
     #[test]
     fn the_class_has_one_name() {
         assert_eq!(CLSID_TEXT, format!("{{{CLSID:?}}}"));
-    }
-
-    #[test]
-    fn what_was_asked_for_comes_first() {
-        let first = Mode {
-            width: 1280,
-            height: 720,
-            fps: 60,
-        };
-        let modes = Mode::offered(first);
-        assert_eq!(modes[0], first);
-        assert_eq!(modes[1], Mode { fps: 30, ..first });
-        assert_eq!(modes.len(), 2 * COMMON_SIZES.len());
     }
 }

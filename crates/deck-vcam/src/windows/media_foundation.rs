@@ -4,7 +4,7 @@
 use super::mapping::Mapping;
 use super::{TimerPrecision, media_source, registry};
 use crate::backend::{Negotiated, Output};
-use crate::shared_memory::FrameChannel;
+use crate::shared_memory::{FrameChannel, ReadWatch};
 use crate::{BackendKind, CameraDevice, OutputFormat, Setup, VcamConfig, VcamError};
 use deck_core::platform::PlatformError;
 use std::ffi::c_void;
@@ -24,8 +24,6 @@ use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, s, w};
 
 /// How often to look whether the camera service wants frames.
 const ATTACH_INTERVAL: Duration = Duration::from_millis(100);
-/// Without a look from the camera service for this long, nobody watches.
-const DETACH_AFTER: Duration = Duration::from_secs(1);
 
 /// `MFCreateVirtualCamera`. Looked up at run time: a program that imports it does not start on
 /// Windows 10.
@@ -69,19 +67,25 @@ pub(super) fn check() -> Result<(), VcamError> {
             "the camera component is registered, but {} is missing",
             dll.display()
         ))),
-        None => Err(unavailable("the camera component is not registered")),
+        None if component().is_some() => Err(unavailable("the camera component is not registered")),
+        None => Err(unavailable(format!(
+            "this build does not include the camera component, {} next to the program",
+            media_source::DLL_NAME
+        ))),
     }
 }
 
+/// The DLL that came with this program, if it did.
+fn component() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dll = exe.parent()?.join(media_source::DLL_NAME);
+    dll.is_file().then_some(dll)
+}
+
+/// The error with the way to register the component, if there is one to register.
 fn unavailable(reason: impl Into<String>) -> VcamError {
-    let dll = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(media_source::DLL_NAME)))
-        .unwrap_or_else(|| PathBuf::from(media_source::DLL_NAME));
-    VcamError::Unavailable {
-        backend: BackendKind::MediaFoundation,
-        reason: reason.into(),
-        setup: Some(Box::new(Setup {
+    let setup = component().map(|dll| {
+        Box::new(Setup {
             summary:
                 "Register it in a terminal that runs as administrator. The file must be where \
                       all users can read it, such as below C:\\Program Files, because the camera \
@@ -89,7 +93,12 @@ fn unavailable(reason: impl Into<String>) -> VcamError {
                     .to_owned(),
             commands: vec![format!("regsvr32 \"{}\"", dll.display())],
             files: Vec::new(),
-        })),
+        })
+    });
+    VcamError::Unavailable {
+        backend: BackendKind::MediaFoundation,
+        reason: reason.into(),
+        setup,
     }
 }
 
@@ -125,8 +134,6 @@ struct Attached {
     channel: FrameChannel,
     /// What `channel` points into.
     _memory: Mapping,
-    reads: u32,
-    seen: Instant,
 }
 
 pub(super) struct MediaFoundation {
@@ -134,6 +141,7 @@ pub(super) struct MediaFoundation {
     device: CameraDevice,
     config: Negotiated,
     attached: Option<Attached>,
+    watch: ReadWatch,
     looked: Option<Instant>,
     _precision: TimerPrecision,
     // Last, so that everything else is released before COM ends.
@@ -175,6 +183,7 @@ impl MediaFoundation {
                 fps: config.fps,
             },
             attached: None,
+            watch: ReadWatch::default(),
             looked: None,
             _precision: TimerPrecision::new(),
             _runtime: runtime,
@@ -218,13 +227,10 @@ impl MediaFoundation {
 
     /// Follows the media source coming and going with the programs that watch.
     fn look(&mut self, now: Instant) {
-        if let Some(attached) = &mut self.attached {
-            let reads = attached.channel.reads();
-            if reads != attached.reads {
-                attached.reads = reads;
-                attached.seen = now;
-            } else if now - attached.seen > DETACH_AFTER {
-                // Letting go frees the memory; if the source comes back, there is new one.
+        if let Some(attached) = &self.attached {
+            if !self.watch.update(attached.channel.reads(), now) {
+                // Letting go frees the memory if the source is gone; when it comes back, there is
+                // new one.
                 self.attached = None;
             }
             return;
@@ -241,13 +247,13 @@ impl MediaFoundation {
             // SAFETY: the mapping has the size asked for, is aligned to 64 KiB, and lives in the
             // same value as the channel.
             let channel = unsafe { FrameChannel::new(memory.base()) };
-            let reads = channel.reads();
-            self.attached = Some(Attached {
-                channel,
-                _memory: memory,
-                reads,
-                seen: now,
-            });
+            // A paused source still has the memory, but nobody watches.
+            if self.watch.update(channel.reads(), now) {
+                self.attached = Some(Attached {
+                    channel,
+                    _memory: memory,
+                });
+            }
         }
     }
 }
@@ -283,12 +289,13 @@ impl Output for MediaFoundation {
         Ok(Some(u32::from(self.attached.is_some())))
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), VcamError> {
-        // The size may have changed since the frame was made. The channel ignores frames of a wrong
-        // length, and the next one will be right.
-        let Negotiated { width, height, .. } = self.negotiated();
+    fn write(&mut self, data: &[u8], made_for: Negotiated) -> Result<(), VcamError> {
+        // The channel stores the size with the frame. If the source has asked for another one since
+        // then, it ignores this frame, and the next one will be right.
         if let Some(attached) = &self.attached {
-            attached.channel.write(width, height, data);
+            attached
+                .channel
+                .write(made_for.width, made_for.height, data);
         }
         Ok(())
     }

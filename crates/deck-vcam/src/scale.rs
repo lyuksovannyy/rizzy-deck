@@ -1,6 +1,8 @@
 //! Separable scaling of 8-bit planes with a triangle filter: bilinear when enlarging, a weighted
 //! average over the covered area when shrinking, so that small text does not turn into noise.
 
+use std::ops::Range;
+
 /// Weights are 2.14 fixed point.
 const WEIGHT_BITS: u32 = 14;
 /// Bits dropped after the horizontal pass, which leaves its results in 15 bits.
@@ -100,11 +102,13 @@ pub(crate) struct Work {
     sums: Vec<u32>,
 }
 
-/// Scales one plane with `C` interleaved channels. `out` begins at the first output pixel.
+/// Scales the output rows `rows` of one plane with `C` interleaved channels. `out` begins at the first
+/// pixel of the first of them. Any split of a plane into such bands gives the same result.
 pub(crate) fn scale_plane<const C: usize>(
     source: &[u8],
     stride: usize,
     (x, y): (&Axis, &Axis),
+    rows: Range<usize>,
     out: &mut [u8],
     out_stride: usize,
     work: &mut Work,
@@ -113,7 +117,7 @@ pub(crate) fn scale_plane<const C: usize>(
     work.rows.resize(row_len * y.taps, 0);
     work.held.clear();
     work.held.resize(y.taps, None);
-    for (index, out) in out.chunks_mut(out_stride).take(y.len()).enumerate() {
+    for (index, out) in rows.zip(out.chunks_mut(out_stride)) {
         work.sums.clear();
         work.sums.resize(row_len, 1 << (FINAL_SHIFT - 1));
         for (tap, weight) in y.weights(index).iter().enumerate() {
@@ -139,22 +143,45 @@ pub(crate) fn scale_plane<const C: usize>(
 }
 
 fn scale_row<const C: usize>(source: &[u8], x: &Axis, out: &mut [u16]) {
-    let groups = x.weights.chunks_exact(x.taps);
-    for ((first, weights), out) in x
-        .first
-        .iter()
-        .zip(groups)
-        .zip(out.as_chunks_mut::<C>().0.iter_mut())
-    {
-        let pixels = source[first * C..][..weights.len() * C].as_chunks::<C>().0;
-        let mut sums = [1u32 << (ROW_SHIFT - 1); C];
-        for (pixel, weight) in pixels.iter().zip(weights) {
-            for (sum, value) in sums.iter_mut().zip(pixel) {
-                *sum += u32::from(*value) * u32::from(*weight);
+    // With a constant number the compiler unrolls the sums. That takes a fifth to a third off the
+    // whole conversion for the most common ratios, up to three times smaller.
+    match x.taps {
+        3 => scale_row_with::<C, 3>(source, x, out),
+        4 => scale_row_with::<C, 4>(source, x, out),
+        5 => scale_row_with::<C, 5>(source, x, out),
+        6 => scale_row_with::<C, 6>(source, x, out),
+        7 => scale_row_with::<C, 7>(source, x, out),
+        _ => {
+            let groups = x.weights.chunks_exact(x.taps);
+            let out = out.as_chunks_mut::<C>().0.iter_mut();
+            for ((first, weights), out) in x.first.iter().zip(groups).zip(out) {
+                let pixels = source[first * C..][..weights.len() * C].as_chunks::<C>().0;
+                *out = weigh(pixels, weights);
             }
         }
-        *out = sums.map(|sum| (sum >> ROW_SHIFT) as u16);
     }
+}
+
+fn scale_row_with<const C: usize, const TAPS: usize>(source: &[u8], x: &Axis, out: &mut [u16]) {
+    let groups = x.weights.as_chunks::<TAPS>().0;
+    let source = source.as_chunks::<C>().0;
+    let out = out.as_chunks_mut::<C>().0.iter_mut();
+    for ((first, weights), out) in x.first.iter().zip(groups).zip(out) {
+        if let Some(pixels) = source[*first..].first_chunk::<TAPS>() {
+            *out = weigh(pixels, weights);
+        }
+    }
+}
+
+#[inline(always)]
+fn weigh<const C: usize>(pixels: &[[u8; C]], weights: &[u16]) -> [u16; C] {
+    let mut sums = [1u32 << (ROW_SHIFT - 1); C];
+    for (pixel, weight) in pixels.iter().zip(weights) {
+        for (sum, value) in sums.iter_mut().zip(pixel) {
+            *sum += u32::from(*value) * u32::from(*weight);
+        }
+    }
+    sums.map(|sum| (sum >> ROW_SHIFT) as u16)
 }
 
 #[cfg(test)]
@@ -170,6 +197,7 @@ mod tests {
             source,
             source.len(),
             (&x, &y),
+            0..1,
             &mut line,
             out,
             &mut Work::default(),
@@ -239,6 +267,7 @@ mod tests {
             &source,
             5,
             (&axis, &axis),
+            0..4,
             &mut out,
             9,
             &mut Work::default(),

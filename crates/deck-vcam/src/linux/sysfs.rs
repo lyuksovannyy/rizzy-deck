@@ -1,8 +1,10 @@
 //! Finds v4l2loopback devices, and out what is missing when there are none.
 
 use crate::{BackendKind, CameraDevice, Setup, SetupFile, VcamError};
+use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// The parts of the file system that tell about the module. Tests make their own.
@@ -114,26 +116,24 @@ impl System {
             .collect()
     }
 
-    /// The devices worth trying to open, best first, or what to do to get one.
+    /// The devices worth trying to open, best first, or what to do to get one. All of them are free
+    /// and may be opened by this program, as far as can be told without doing it.
     pub fn candidates(
         &self,
         name: &str,
         wanted: Option<&Path>,
     ) -> Result<Vec<CameraDevice>, VcamError> {
         let mut devices = self.devices();
+        if devices.is_empty() {
+            return Err(self.missing(name, wanted));
+        }
         if let Some(wanted) = wanted {
             // A link such as /dev/v4l/by-path/... is fine too.
             let target = fs::canonicalize(wanted).unwrap_or_else(|_| wanted.to_owned());
             devices.retain(|device| device.path == target || device.path == wanted);
             if devices.is_empty() {
-                return Err(unavailable(
-                    format!("{} is not a v4l2loopback device", wanted.display()),
-                    None,
-                ));
+                return Err(self.not_loopback(name, wanted));
             }
-        }
-        if devices.is_empty() {
-            return Err(self.missing(name));
         }
         if devices.iter().all(|device| device.free == Some(false)) {
             let names: Vec<String> = devices
@@ -145,23 +145,25 @@ impl System {
                     "another program already sends to {}. Stop it, or add a device",
                     names.join(", ")
                 ),
-                wanted.is_none().then(|| {
-                    // The module only takes options when it is loaded, so name what is there too.
-                    let mut labels: Vec<(u32, &str)> = devices
-                        .iter()
-                        .filter_map(|device| Some((number_of(&device.path)?, &*device.name)))
-                        .collect();
-                    labels.push((self.free_number(), name));
-                    setup(
-                        "Close all programs that use the camera, then load the module again with \
-                         one more device:",
-                        &["sudo modprobe -r v4l2loopback"],
-                        &labels,
-                    )
-                }),
+                wanted
+                    .is_none()
+                    .then(|| self.one_more(name, self.free_number())),
             ));
         }
         devices.retain(|device| device.free != Some(false));
+        let mut refused = None;
+        devices.retain(|device| match may_open(&device.path) {
+            Ok(()) => true,
+            Err(error) => {
+                refused.get_or_insert(open_error(&device.path, error));
+                false
+            }
+        });
+        if let Some(refused) = refused
+            && devices.is_empty()
+        {
+            return Err(refused);
+        }
         devices.sort_by_key(|device| {
             (
                 device.name != name,
@@ -179,8 +181,49 @@ impl System {
         (10..).find(|number| !taken.contains(number)).unwrap_or(10)
     }
 
-    fn missing(&self, name: &str) -> VcamError {
-        let labels = [(self.free_number(), name)];
+    /// How to add a device to those that are there.
+    fn one_more(&self, name: &str, number: u32) -> Setup {
+        // The module only takes options when it is loaded, so name what is there too.
+        let devices = self.devices();
+        let mut labels: Vec<(u32, &str)> = devices
+            .iter()
+            .filter_map(|device| Some((number_of(&device.path)?, &*device.name)))
+            .collect();
+        labels.push((number, name));
+        setup(
+            "Close all programs that use the camera, then load the module again with one more \
+             device:",
+            &["sudo modprobe -r v4l2loopback"],
+            &labels,
+        )
+    }
+
+    /// The number of a wanted device, if it is a plain path that is still free.
+    fn free_number_of(&self, wanted: &Path) -> Option<u32> {
+        let number = number_of(wanted).filter(|number| !self.numbers().contains(number))?;
+        (wanted == self.dev.join(format!("video{number}"))).then_some(number)
+    }
+
+    /// The error for a wanted device that is not among those of the module.
+    fn not_loopback(&self, name: &str, wanted: &Path) -> VcamError {
+        match self.free_number_of(wanted) {
+            Some(number) => unavailable(
+                format!("there is no {}", wanted.display()),
+                Some(self.one_more(name, number)),
+            ),
+            None => unavailable(
+                format!("{} is not a v4l2loopback device", wanted.display()),
+                None,
+            ),
+        }
+    }
+
+    /// The error when the module has no devices at all.
+    fn missing(&self, name: &str, wanted: Option<&Path>) -> VcamError {
+        let number = wanted
+            .and_then(|wanted| self.free_number_of(wanted))
+            .unwrap_or_else(|| self.free_number());
+        let labels = [(number, name)];
         if self.module().exists() {
             return unavailable(
                 "the v4l2loopback module is loaded but has no devices",
@@ -217,8 +260,28 @@ impl System {
     }
 }
 
-/// The error for a device that exists but cannot be opened.
+/// Whether this program may read and write a file.
+fn may_open(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: a C string that is valid for the call.
+    match unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The error for a device that the module has but that cannot be opened.
 pub(super) fn open_error(path: &Path, error: io::Error) -> VcamError {
+    if error.kind() == io::ErrorKind::NotFound {
+        return unavailable(
+            format!(
+                "the module has a device, but this program cannot see {}. It probably runs in a \
+                 sandbox or container without access to devices",
+                path.display()
+            ),
+            None,
+        );
+    }
     if error.kind() == io::ErrorKind::PermissionDenied {
         return unavailable(
             format!("you have no permission to use {}", path.display()),
@@ -296,6 +359,7 @@ fn read(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     struct Fake {
@@ -338,7 +402,7 @@ mod tests {
             if let Some(state) = state {
                 self.write(&format!("{device}/state"), &format!("{state}\n"));
             }
-            self
+            self.write(&format!("dev/video{number}"), "")
         }
 
         fn names(&self, wanted: &str) -> Vec<String> {
@@ -417,9 +481,55 @@ mod tests {
         let devices = fake.system.candidates("a", Some(&wanted)).unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].name, "b");
+        // A webcam, and no device at all.
+        fake.write("sys/class/video4linux/video0/name", "Webcam\n");
         let other = fake.system.dev.join("video0");
         let error = fake.system.candidates("a", Some(&other)).unwrap_err();
         assert!(error.to_string().contains("is not a v4l2loopback device"));
+        assert_eq!(error.setup(), None);
+        let other = fake.system.dev.join("video12");
+        let error = fake.system.candidates("a", Some(&other)).unwrap_err();
+        assert!(error.to_string().contains("there is no "), "{error}");
+        let commands = &error.setup().unwrap().commands;
+        assert!(commands[1].contains("video_nr=10,11,12 "), "{commands:?}");
+    }
+
+    #[test]
+    fn a_wanted_device_without_the_module_comes_with_the_commands() {
+        let fake = Fake::new();
+        let wanted = fake.system.dev.join("video7");
+        let error = fake.system.candidates("a", Some(&wanted)).unwrap_err();
+        assert!(error.to_string().contains("not installed"), "{error}");
+        let commands = &error.setup().unwrap().commands;
+        assert!(commands[0].contains("video_nr=7 "), "{commands:?}");
+    }
+
+    #[test]
+    fn devices_that_cannot_be_opened_are_not_available() {
+        let fake = Fake::new();
+        fake.load("10,11", "Y,Y")
+            .loopback(10, "a", Some("output"))
+            .loopback(11, "b", Some("output"));
+        // A sandbox shows /sys but not the device.
+        let node = |number: u32| fake.system.dev.join(format!("video{number}"));
+        fs::remove_file(node(10)).unwrap();
+        assert_eq!(fake.names("a"), ["b"]);
+        fs::remove_file(node(11)).unwrap();
+        let (reason, setup) = fake.problem();
+        assert!(reason.contains("cannot see"), "{reason}");
+        assert!(reason.contains("video10"), "{reason}");
+        assert_eq!(setup, None);
+
+        fake.write("dev/video11", "");
+        fs::set_permissions(node(11), fs::Permissions::from_mode(0o400)).unwrap();
+        if may_open(&node(11)).is_ok() {
+            // Root may do everything.
+            return;
+        }
+        fs::remove_dir_all(fake.dir.path().join("sys/class/video4linux/video10")).unwrap();
+        let (reason, setup) = fake.problem();
+        assert!(reason.contains("no permission"), "{reason}");
+        assert!(setup.unwrap().commands[0].contains("-aG video"));
     }
 
     #[test]

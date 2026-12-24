@@ -37,7 +37,9 @@ pub struct VcamConfig {
     pub fps: u32,
     /// Which way to go about it.
     pub backend: BackendPreference,
-    /// A particular device (`/dev/video10`), for v4l2loopback.
+    /// A particular device, as [`CameraDevice::path`] gives it: `/dev/video10` for v4l2loopback.
+    /// [`BackendPreference::Auto`] then uses no other backend, so opening fails if the device cannot
+    /// be used. PipeWire, Media Foundation and macOS have no such paths and ignore it.
     pub device: Option<PathBuf>,
     /// The pixel format, for the backends that leave a choice: v4l2loopback uses exactly this one,
     /// PipeWire offers it first.
@@ -126,6 +128,10 @@ pub struct VcamStatus {
     /// Frames given to the camera, repeated ones included. While nobody watches, only two per
     /// second are.
     pub frames_written: u64,
+    /// Frames the camera should have shown but did not, because converting them took longer than
+    /// there is time at this rate, or this computer had no time for it. If it keeps growing, fewer
+    /// frames per second than [`Self::fps`] arrive.
+    pub frames_skipped: u64,
     /// Why the camera stopped, if it did. Open a new one to go on.
     pub failure: Option<String>,
 }
@@ -242,7 +248,7 @@ impl VirtualCamera {
     /// Makes the camera appear, showing the placeholder.
     ///
     /// With [`BackendPreference::Auto`] and nothing available, the error is about the first backend
-    /// in the list, and [`VcamError::setup`] tells how to get it.
+    /// in the list that the user can do something about, and [`VcamError::setup`] tells what.
     pub fn open(config: VcamConfig) -> Result<Self, VcamError> {
         let config = config.validated()?;
         Self::start(config, backend::open)
@@ -414,6 +420,7 @@ impl Worker {
             picture: self.picture,
             frames_received: 0,
             frames_written: 0,
+            frames_skipped: 0,
             failure: None,
         }
     }
@@ -456,6 +463,8 @@ impl Worker {
             let skipped = pacer.advance(Instant::now());
             if skipped > 0 {
                 log::debug!("the virtual camera was too slow for {skipped} frames");
+                self.shared
+                    .update(|status| status.frames_skipped += skipped);
             }
         }
     }
@@ -590,7 +599,7 @@ impl Worker {
             self.converter.convert(frame, format, &mut self.data)?;
             self.stale = false;
         }
-        self.output.write(&self.data)?;
+        self.output.write(&self.data, self.negotiated)?;
         self.last_write = Some(now);
         self.shared.update(|status| status.frames_written += 1);
         Ok(())
@@ -610,6 +619,8 @@ mod tests {
         consumers: AtomicU32,
         width: AtomicU32,
         broken: AtomicU32,
+        /// Milliseconds that a write takes.
+        slow: AtomicU32,
     }
 
     struct FakeOutput(Arc<Fake>);
@@ -641,7 +652,16 @@ mod tests {
             Ok(Some(self.0.consumers.load(Ordering::SeqCst)))
         }
 
-        fn write(&mut self, data: &[u8]) -> Result<(), VcamError> {
+        fn write(&mut self, data: &[u8], made_for: Negotiated) -> Result<(), VcamError> {
+            let Negotiated {
+                format,
+                width,
+                height,
+                ..
+            } = made_for;
+            assert_eq!(data.len(), format.frame_len(width, height));
+            let slow = self.0.slow.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(slow.into()));
             if self.0.broken.load(Ordering::SeqCst) != 0 {
                 return Err(VcamError::backend("cannot write", "unplugged"));
             }
@@ -777,6 +797,16 @@ mod tests {
                 .drain()
                 .any(|event| matches!(event, VcamEvent::Format { width: 128, .. }))
         );
+    }
+
+    #[test]
+    fn a_camera_that_cannot_keep_up_says_so() {
+        let (fake, camera) = open(None);
+        // Three and a half frames long, so three are missed every time.
+        fake.slow.store(35, Ordering::SeqCst);
+        wait_for("skipped frames", || camera.status().frames_skipped >= 6);
+        let status = camera.status();
+        assert!(status.frames_skipped > status.frames_written, "{status:?}");
     }
 
     #[test]

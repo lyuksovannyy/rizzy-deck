@@ -14,6 +14,8 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
 /// Our own camera first: it has our name, and more programs see it.
 pub(crate) const ORDER: &[BackendKind] = &[BackendKind::MediaFoundation, BackendKind::ObsCamera];
+/// The backends that [`VcamConfig::device`] can be about.
+pub(crate) const WITH_DEVICE: &[BackendKind] = &[BackendKind::ObsCamera];
 
 pub(crate) fn list() -> Vec<BackendInfo> {
     let info = |kind, result| {

@@ -150,7 +150,7 @@ impl Output for Loopback {
         Ok(self.readers)
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), VcamError> {
+    fn write(&mut self, data: &[u8], _made_for: Negotiated) -> Result<(), VcamError> {
         loop {
             match self.file.write(data) {
                 Ok(written) if written == data.len() => return Ok(()),

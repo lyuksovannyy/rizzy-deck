@@ -11,6 +11,8 @@ use sysfs::System;
 
 /// v4l2loopback first: nearly every program sees it, while few take cameras from PipeWire yet.
 pub(crate) const ORDER: &[BackendKind] = &[BackendKind::V4l2Loopback, BackendKind::PipeWire];
+/// The backends that [`VcamConfig::device`] can be about.
+pub(crate) const WITH_DEVICE: &[BackendKind] = &[BackendKind::V4l2Loopback];
 
 pub(crate) fn list() -> Vec<BackendInfo> {
     let system = System::default();

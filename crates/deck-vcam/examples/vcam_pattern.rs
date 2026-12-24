@@ -9,10 +9,15 @@
 //! `--verify` (Linux) reads the camera back like any other program would, with ffmpeg from a
 //! v4l2loopback device or with GStreamer from PipeWire, and checks the colors, the numbers and the
 //! timing of the frames it gets. It ends with an error if anything is wrong.
+//!
+//! `--bench` needs no camera: it scales and converts pictures as fast as it can, 3840x2160 to
+//! 1920x1080 unless told otherwise, and ends with an error if that is too slow for the frame rate.
+//! Only a release build is meant to pass.
 
 use deck_core::media::MediaClock;
+use deck_core::media::PixelFormat;
 use deck_vcam::{
-    Availability, BackendKind, BackendPreference, OutputFormat, TestPattern, VcamConfig,
+    Availability, BackendKind, BackendPreference, Converter, OutputFormat, TestPattern, VcamConfig,
     VcamStatus, VirtualCamera, list_backends,
 };
 use std::error::Error;
@@ -31,7 +36,9 @@ const USAGE: &str = "options:
   --source WxH         size of the pattern, if it is to be scaled (default: that of the camera)
   --fps N              frames per second (default 30)
   --format NAME        yuyv, nv12 or i420 (default yuyv)
-  --verify             read the camera back and check it";
+  --verify             read the camera back and check it
+  --bench              time the conversion instead of opening a camera; without other options, from
+                       3840x2160 to 1920x1080 at 60 frames per second";
 
 /// Frames to ignore when reading back.
 const WARM_UP: u64 = 5;
@@ -39,6 +46,7 @@ const WARM_UP: u64 = 5;
 struct Options {
     seconds: u64,
     verify: bool,
+    bench: bool,
     source: Option<(u32, u32)>,
     config: VcamConfig,
 }
@@ -47,6 +55,7 @@ fn parse() -> Result<Option<Options>, Box<dyn Error>> {
     let mut options = Options {
         seconds: 10,
         verify: false,
+        bench: false,
         source: None,
         config: VcamConfig::default(),
     };
@@ -54,6 +63,12 @@ fn parse() -> Result<Option<Options>, Box<dyn Error>> {
         let (width, height) = text.split_once('x').ok_or("a size is written 1280x720")?;
         Ok((width.parse()?, height.parse()?))
     };
+    if std::env::args().any(|arg| arg == "--bench") {
+        options.bench = true;
+        options.source = Some((3840, 2160));
+        (options.config.width, options.config.height) = (1920, 1080);
+        options.config.fps = 60;
+    }
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value\n{USAGE}"));
@@ -63,6 +78,8 @@ fn parse() -> Result<Option<Options>, Box<dyn Error>> {
                 return Ok(None);
             }
             "--verify" => options.verify = true,
+            // Seen above.
+            "--bench" => {}
             "--seconds" => options.seconds = value()?.parse()?,
             "--fps" => options.config.fps = value()?.parse()?,
             "--device" => options.config.device = Some(value()?.into()),
@@ -128,6 +145,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let fps = options.config.fps;
     let source = options.source.unwrap_or((width, height));
 
+    if options.bench {
+        return bench(&options.config, source);
+    }
     let camera = VirtualCamera::open(options.config)?;
     println!("{:#?}", camera.status());
     let events = camera.events();
@@ -166,8 +186,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let status = camera.status();
     println!(
-        "{} frames received, {} written, {:?} watching, showing {:?}",
-        status.frames_received, status.frames_written, status.consumers, status.picture
+        "{} frames received, {} written, {} skipped, {:?} watching, showing {:?}",
+        status.frames_received,
+        status.frames_written,
+        status.frames_skipped,
+        status.consumers,
+        status.picture
     );
     stop.store(true, Ordering::Relaxed);
     camera.close();
@@ -176,6 +200,37 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err(failure.into());
     }
     result
+}
+
+/// Times the conversion that a camera does for every frame.
+fn bench(config: &VcamConfig, source: (u32, u32)) -> Result<(), Box<dyn Error>> {
+    const ROUNDS: usize = 100;
+    let budget = Duration::from_secs(1) / config.fps.max(1);
+    let picture = TestPattern::new(source.0, source.1).frame(0x5a5a, Duration::ZERO);
+    let mut out = Vec::new();
+    let mut slow = false;
+    for format in [PixelFormat::Bgra8, PixelFormat::Nv12] {
+        let frame = picture.convert_to(format)?;
+        let mut converter = Converter::new(config.width, config.height, config.fit);
+        let mut times = Vec::new();
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            converter.convert(&frame, config.format, &mut out)?;
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        let (median, tail) = (times[ROUNDS / 2], times[ROUNDS * 95 / 100]);
+        println!(
+            "{format:?} {}x{} to {} {}x{}: median {median:.1?}, 95 % below {tail:.1?}, fastest \
+             {:.1?}, {budget:.1?} per frame at {} fps",
+            source.0, source.1, config.format, config.width, config.height, times[0], config.fps
+        );
+        slow |= median > budget;
+    }
+    if slow {
+        return Err("too slow for this frame rate".into());
+    }
+    Ok(())
 }
 
 /// Reads frames as YUYV from another process and checks them.

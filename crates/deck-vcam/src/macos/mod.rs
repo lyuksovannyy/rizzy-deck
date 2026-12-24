@@ -15,6 +15,8 @@ use crate::backend::Output;
 use crate::{Availability, BackendInfo, BackendKind, VcamConfig, VcamError};
 
 pub(crate) const ORDER: &[BackendKind] = &[BackendKind::ObsCamera];
+/// There is only one camera, and it has no path.
+pub(crate) const WITH_DEVICE: &[BackendKind] = ORDER;
 
 pub(crate) fn list() -> Vec<BackendInfo> {
     let (availability, devices) = match obs::find() {

@@ -5,6 +5,7 @@
 //! [`FrameChannel`] is our own, to the media source in the `media_source` module.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::time::{Duration, Instant};
 
 /// The writing side of OBS's queue: a header and three NV12 frames, of which readers take the newest
 /// complete one.
@@ -276,9 +277,59 @@ impl FrameChannel {
     }
 }
 
+/// Tells from [`FrameChannel::reads`] whether somebody watches.
+///
+/// That the memory exists is not enough: the reader keeps it while a program has paused the camera.
+#[derive(Debug, Default)]
+pub(crate) struct ReadWatch {
+    /// The last count, and since when it has been that. Kept while there is no memory, to notice
+    /// that nothing has happened when it is opened again.
+    last: Option<(u32, Instant)>,
+    watched: bool,
+}
+
+impl ReadWatch {
+    /// Without a read for this long, nobody watches.
+    pub const PAUSED_AFTER: Duration = Duration::from_secs(1);
+
+    /// Takes the count and returns whether somebody watches. When memory is seen for the first time
+    /// somebody does, because a program has just started the camera.
+    pub fn update(&mut self, reads: u32, now: Instant) -> bool {
+        match self.last {
+            Some((last, since)) if last == reads => {
+                self.watched &= now.saturating_duration_since(since) <= Self::PAUSED_AFTER;
+            }
+            _ => {
+                self.last = Some((reads, now));
+                self.watched = true;
+            }
+        }
+        self.watched
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_reader_does_not_count_again_until_it_reads() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut watch = ReadWatch::default();
+        assert!(watch.update(0, at(0)));
+        assert!(watch.update(1, at(33)));
+        assert!(watch.update(1, at(1000)));
+        // Paused. The memory is still there, and is looked at again and again.
+        for millis in (1100..5000).step_by(100) {
+            assert!(!watch.update(1, at(millis)), "{millis}");
+        }
+        assert!(watch.update(2, at(5000)));
+        assert!(watch.update(2, at(5900)));
+        assert!(!watch.update(2, at(6100)));
+        // New memory begins at zero.
+        assert!(watch.update(0, at(7000)));
+    }
 
     /// Zeroed memory with the alignment of a page, more or less.
     struct Memory(Vec<u128>, usize);

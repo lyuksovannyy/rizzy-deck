@@ -388,7 +388,7 @@ impl Output for ObsCamera {
         Ok(None)
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), VcamError> {
+    fn write(&mut self, data: &[u8], _made_for: Negotiated) -> Result<(), VcamError> {
         let sample = self.sample(&self.image(data)?)?;
         // SAFETY: both are valid. If it works, the extension's side of the queue releases the sample.
         match unsafe { CMSimpleQueueEnqueue(self.queue.mutable(), sample.0) } {

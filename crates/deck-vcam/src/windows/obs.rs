@@ -64,6 +64,12 @@ pub(super) struct ObsCamera {
 impl ObsCamera {
     pub fn open(config: &VcamConfig) -> Result<Self, VcamError> {
         let mut device = find()?;
+        if let Some(wanted) = &config.device
+            && *wanted != device.path
+        {
+            let reason = format!("{} is not the OBS Virtual Camera", wanted.display());
+            return Err(unavailable(&reason, None));
+        }
         device.free = Some(false);
         let (width, height) = (config.width, config.height);
         let memory = Mapping::create(QUEUE, ObsQueue::size(width, height))
@@ -107,7 +113,7 @@ impl Output for ObsCamera {
         Ok(None)
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), VcamError> {
+    fn write(&mut self, data: &[u8], _made_for: Negotiated) -> Result<(), VcamError> {
         self.queue.write(data, MediaClock::now().as_nanos() as u64);
         Ok(())
     }

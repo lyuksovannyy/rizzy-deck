@@ -66,7 +66,9 @@ impl fmt::Display for BackendKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendPreference {
-    /// The first one that works, in the order of [`list_backends`].
+    /// The first one that works, in the order of [`list_backends`]. With a
+    /// [`VcamConfig::device`], only the one it belongs to: the programs that are to see the camera
+    /// look at that device, so another backend would be of no use to them.
     #[default]
     Auto,
     /// This one or an error.
@@ -195,9 +197,10 @@ pub(crate) trait Output {
     /// How many programs read from the camera now, or `None` if this cannot be told.
     fn consumers(&mut self) -> Result<Option<u32>, VcamError>;
 
-    /// Shows a frame that has the negotiated format and size, without padding. An error means that
-    /// the camera is gone.
-    fn write(&mut self, data: &[u8]) -> Result<(), VcamError>;
+    /// Shows a frame without padding, which was made for `made_for`. If something else was negotiated
+    /// since then, it is dropped, and the next one will be right. An error means that the camera is
+    /// gone.
+    fn write(&mut self, data: &[u8], made_for: Negotiated) -> Result<(), VcamError>;
 }
 
 /// Looks at every backend of this OS, in the order [`BackendPreference::Auto`] tries them.
@@ -209,22 +212,36 @@ pub fn list_backends() -> Vec<BackendInfo> {
 }
 
 pub(crate) fn open(config: &VcamConfig) -> Result<Box<dyn Output>, VcamError> {
-    let kinds = match config.backend {
-        BackendPreference::Only(kind) => return crate::platform::open(kind, config),
-        BackendPreference::Auto => crate::platform::ORDER,
+    let kinds = match (config.backend, &config.device) {
+        (BackendPreference::Only(kind), _) => return crate::platform::open(kind, config),
+        (BackendPreference::Auto, Some(_)) => crate::platform::WITH_DEVICE,
+        (BackendPreference::Auto, None) => crate::platform::ORDER,
     };
-    let mut first = None;
+    first_that_opens(kinds, |kind| crate::platform::open(kind, config))
+}
+
+fn first_that_opens<T>(
+    kinds: &[BackendKind],
+    open: impl Fn(BackendKind) -> Result<T, VcamError>,
+) -> Result<T, VcamError> {
+    let mut best: Option<VcamError> = None;
     for kind in kinds {
-        match crate::platform::open(*kind, config) {
+        match open(*kind) {
             Ok(output) => return Ok(output),
             Err(error) => {
                 log::info!("{kind} cannot be used: {error}");
-                // The first backend is the best one, so how to get it is the best advice.
-                first.get_or_insert(error);
+                // The first backend is the best one, so how to get it is the best advice, if there
+                // is a way.
+                if best
+                    .as_ref()
+                    .is_none_or(|best| best.setup().is_none() && error.setup().is_some())
+                {
+                    best = Some(error);
+                }
             }
         }
     }
-    Err(first.unwrap_or_else(|| no_backend().into()))
+    Err(best.unwrap_or_else(|| no_backend().into()))
 }
 
 pub(crate) fn no_backend() -> deck_core::platform::PlatformError {
@@ -242,4 +259,69 @@ pub(crate) fn wrong_os(kind: BackendKind) -> VcamError {
         BackendKind::ObsCamera => "on Linux, OBS uses v4l2loopback, which is supported directly",
     };
     deck_core::platform::PlatformError::unsupported(kind.title(), hint).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_error_that_helps_is_reported() {
+        let kinds = [
+            BackendKind::MediaFoundation,
+            BackendKind::ObsCamera,
+            BackendKind::PipeWire,
+        ];
+        let unavailable = |backend, helps: bool| VcamError::Unavailable {
+            backend,
+            reason: "x".into(),
+            setup: helps.then(Box::default),
+        };
+        let result = first_that_opens::<()>(&kinds, |kind| {
+            Err(unavailable(kind, kind != BackendKind::MediaFoundation))
+        });
+        assert!(matches!(
+            result,
+            Err(VcamError::Unavailable {
+                backend: BackendKind::ObsCamera,
+                ..
+            })
+        ));
+        let result = first_that_opens::<()>(&kinds, |kind| Err(unavailable(kind, false)));
+        assert!(matches!(
+            result,
+            Err(VcamError::Unavailable {
+                backend: BackendKind::MediaFoundation,
+                ..
+            })
+        ));
+        let result = first_that_opens(&kinds, |kind| match kind {
+            BackendKind::ObsCamera => Ok(kind),
+            other => Err(unavailable(other, true)),
+        });
+        assert_eq!(result.unwrap(), BackendKind::ObsCamera);
+        assert!(first_that_opens::<()>(&[], |_| Ok(())).is_err());
+    }
+
+    /// PipeWire works on most machines, but it is not what was asked for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_device_is_not_replaced_by_another_backend() {
+        let config = VcamConfig {
+            device: Some("/dev/video4711".into()),
+            ..VcamConfig::default()
+        };
+        assert_eq!(config.backend, BackendPreference::Auto);
+        match open(&config).err() {
+            Some(VcamError::Unavailable {
+                backend: BackendKind::V4l2Loopback,
+                reason,
+                ..
+            }) => assert!(
+                reason.contains("video4711") || reason.contains("module"),
+                "{reason}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
 }

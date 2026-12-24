@@ -22,6 +22,9 @@
 //! the first frame and after [`VirtualCamera::clear`] they get a [`placeholder`]. While nobody
 //! watches, it does nearly nothing.
 //!
+//! Large pictures are scaled and converted by a few threads at once. If that is still too slow for the
+//! rate, the camera leaves out frames and counts them in [`VcamStatus::frames_skipped`].
+//!
 //! What differs between systems is behind [`BackendKind`]. [`list_backends`] tells which of them
 //! work here, and if not, why not and what the user can do about it ([`Setup`]). This crate never
 //! runs any of these commands.
@@ -53,8 +56,10 @@
 //!   loads into its camera service. Only a DLL can be one, so it is a separate file,
 //!   `rizzy_deck_camera_source.dll`, built with
 //!   `cargo build --release -p deck-vcam --example rizzy_deck_camera_source`. The installer has to
-//!   put it below `C:\Program Files` (the service cannot read a user's folders) and register it once
-//!   with `regsvr32` as administrator. The code is in the module `media_source`.
+//!   copy it from `target\release\examples` next to the program below `C:\Program Files` (the service
+//!   cannot read a user's folders) and register it once with `regsvr32` as administrator. Without
+//!   the file, the backend says that the build does not include it. The code is in the module
+//!   `media_source`. Programs that do not know camera profiles get at most 30 frames per second.
 //! * **OBS Virtual Camera** (also Windows 10): writes to the shared memory that the camera of an
 //!   installed OBS Studio reads. OBS need not run. Programs see "OBS Virtual Camera", and Windows
 //!   programs that use only Media Foundation do not see it.
@@ -82,6 +87,8 @@ mod backend;
 mod camera;
 mod convert;
 mod error;
+#[cfg(any(windows, test))]
+mod modes;
 mod pacer;
 mod pattern;
 mod scale;
