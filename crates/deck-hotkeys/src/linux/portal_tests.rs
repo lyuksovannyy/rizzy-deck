@@ -1,0 +1,545 @@
+use super::*;
+use crate::{BindingState, HotkeyEvent, HotkeySpec, HotkeyState, HotkeyStatus};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use zbus::object_server::SignalEmitter;
+
+fn keys(text: &str) -> Shortcut {
+    text.parse().unwrap()
+}
+
+fn wanted(id: &str, shortcut: &str) -> Wanted {
+    Wanted {
+        id: id.into(),
+        description: String::new(),
+        trigger: keys(shortcut).to_portal_accelerator().unwrap(),
+        shortcut: Some(keys(shortcut)),
+    }
+}
+
+#[test]
+fn only_changes_of_the_app_are_registered_anew() {
+    let known = |trigger: &str| Registered {
+        trigger: trigger.into(),
+        description: String::new(),
+        granted: true,
+    };
+    let known = BTreeMap::from([
+        ("same".into(), known("CTRL+F1")),
+        ("changed by app".into(), known("CTRL+F1")),
+        ("changed by user".into(), known("CTRL+F1")),
+        ("removed by user".into(), known("CTRL+F1")),
+        ("app follows user".into(), known("CTRL+F1")),
+    ]);
+    let current = [
+        ("same", "Ctrl+F1"),
+        ("changed by app", "Ctrl+F1"),
+        ("changed by user", "Ctrl+F5"),
+        ("removed by user", ""),
+        ("app follows user", "Ctrl+F2"),
+        ("unknown with keys", "Ctrl+F7"),
+        ("interrupted question", ""),
+    ];
+    let current = current.map(|(id, keys)| (id.to_owned(), keys.to_owned()));
+    let wanted = [
+        wanted("same", "Ctrl+F1"),
+        wanted("changed by app", "Ctrl+F2"),
+        wanted("changed by user", "Ctrl+F1"),
+        wanted("removed by user", "Ctrl+F1"),
+        wanted("app follows user", "Ctrl+F2"),
+        wanted("unknown with keys", "Ctrl+F1"),
+        wanted("interrupted question", "Ctrl+F1"),
+        wanted("new", "Ctrl+F1"),
+    ];
+    let outdated = outdated(&wanted, &known, &current.into(), |text| text.parse().ok());
+    assert_eq!(outdated, ["changed by app", "interrupted question"]);
+}
+
+#[test]
+fn desktop_entries_stay_on_their_lines() {
+    let entry = crate::DesktopEntry {
+        exec: "/opt/deck app\nExec=evil".into(),
+        icon: "deck".into(),
+        hidden: true,
+    };
+    assert_eq!(
+        entry_text("Rizzy", &entry),
+        "[Desktop Entry]\nType=Application\nName=Rizzy\nExec=/opt/deck app Exec=evil\nIcon=deck\n\
+         NoDisplay=true\n"
+    );
+}
+
+const APP: &str = "dev.rizzy.deck.test";
+const REQUEST: &str = "/org/freedesktop/portal/desktop/request/1/test";
+
+/// A desktop that treats shortcuts as KDE does.
+#[derive(Default)]
+struct Desktop {
+    app: String,
+    sessions: u32,
+    open: Option<String>,
+    list: Keys,
+    /// What the user was asked about.
+    asked: Vec<Vec<String>>,
+    /// Lets the question stand.
+    hangs: bool,
+    refuses: bool,
+}
+type Shared = Arc<Mutex<Desktop>>;
+
+struct Registry(Shared);
+#[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+impl Registry {
+    fn register(&self, app: String, _options: HashMap<String, OwnedValue>) {
+        self.0.lock().app = app;
+    }
+}
+
+struct Kde(Shared);
+#[zbus::interface(name = "org.kde.KGlobalAccel")]
+impl Kde {
+    #[zbus(name = "unregister")]
+    fn unregister(&self, app: String, id: String) -> bool {
+        assert_eq!(app, APP);
+        self.0.lock().list.remove(&id).is_some()
+    }
+}
+
+struct FakeSession(Shared);
+#[zbus::interface(name = "org.freedesktop.portal.Session")]
+impl FakeSession {
+    fn close(&self) {
+        self.0.lock().open = None;
+    }
+}
+
+fn listed(list: &Keys) -> Vec<(String, Options<'static>)> {
+    list.iter()
+        .map(|(id, keys)| {
+            let about = Options::from([("trigger_description", Value::from(keys.clone()))]);
+            (id.clone(), about)
+        })
+        .collect()
+}
+
+struct GlobalShortcuts(Shared);
+impl GlobalShortcuts {
+    async fn answer(
+        emitter: &SignalEmitter<'_>,
+        code: u32,
+        results: Options<'_>,
+    ) -> OwnedObjectPath {
+        let interface = "org.freedesktop.portal.Request";
+        emitter
+            .connection()
+            .emit_signal(
+                None::<&str>,
+                REQUEST,
+                interface,
+                "Response",
+                &(code, results),
+            )
+            .await
+            .unwrap();
+        OwnedObjectPath::try_from(REQUEST).unwrap()
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
+impl GlobalShortcuts {
+    #[zbus(property, name = "version")]
+    fn version(&self) -> u32 {
+        1
+    }
+
+    async fn create_session(
+        &self,
+        _options: HashMap<String, OwnedValue>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> OwnedObjectPath {
+        let path = {
+            let mut desktop = self.0.lock();
+            assert_eq!(desktop.app, APP);
+            assert_eq!(desktop.open, None, "the last session is still open");
+            desktop.sessions += 1;
+            let path = format!("{PATH}/session/1/test{}", desktop.sessions);
+            desktop.open = Some(path.clone());
+            path
+        };
+        let session = FakeSession(Arc::clone(&self.0));
+        let server = emitter.connection().object_server().clone();
+        server.at(path.as_str(), session).await.unwrap();
+        Self::answer(&emitter, 0, [("session_handle", Value::from(path))].into()).await
+    }
+
+    async fn list_shortcuts(
+        &self,
+        _session: OwnedObjectPath,
+        _options: HashMap<String, OwnedValue>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> OwnedObjectPath {
+        let list = listed(&self.0.lock().list);
+        Self::answer(&emitter, 0, [("shortcuts", Value::from(list))].into()).await
+    }
+
+    async fn bind_shortcuts(
+        &self,
+        session: OwnedObjectPath,
+        shortcuts: Listed,
+        _parent: String,
+        _options: HashMap<String, OwnedValue>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> OwnedObjectPath {
+        let (list, hangs) = {
+            let mut desktop = self.0.lock();
+            assert_eq!(desktop.open.as_deref(), Some(session.as_str()));
+            desktop
+                .list
+                .retain(|id, _| shortcuts.iter().any(|(known, _)| known == id));
+            let mut new = Vec::new();
+            for (id, mut about) in shortcuts {
+                if !desktop.list.contains_key(&id) {
+                    new.push(id.clone());
+                    let trigger = about.remove("preferred_trigger").unwrap();
+                    let trigger = String::try_from(trigger).unwrap();
+                    let keys = Shortcut::from_portal_accelerator(&trigger).unwrap();
+                    let refused = desktop.refuses || desktop.hangs;
+                    let keys = if refused {
+                        String::new()
+                    } else {
+                        keys.to_string()
+                    };
+                    desktop.list.insert(id, keys);
+                }
+            }
+            if !new.is_empty() {
+                desktop.asked.push(new);
+            }
+            (listed(&desktop.list), std::mem::take(&mut desktop.hangs))
+        };
+        if hangs {
+            return OwnedObjectPath::try_from(REQUEST).unwrap();
+        }
+        Self::answer(&emitter, 0, [("shortcuts", Value::from(list))].into()).await
+    }
+}
+
+/// Without any services to start: the usual configuration would bring up the real portal.
+const BUS: &str = r#"<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>"#;
+
+struct Bus {
+    daemon: Child,
+    address: String,
+    desktop: Shared,
+    connection: Connection,
+    dir: tempfile::TempDir,
+}
+
+impl Bus {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("bus.conf");
+        std::fs::write(&config, BUS).unwrap();
+        let mut daemon = Command::new("dbus-daemon")
+            .args(["--nofork", "--nopidfile", "--print-address=1"])
+            .arg(format!("--config-file={}", config.display()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        let output = daemon.stdout.take().unwrap();
+        BufReader::new(output).read_line(&mut address).unwrap();
+        let address = address.trim().to_owned();
+        let desktop = Shared::default();
+        let connection = Self::serve(&address, &desktop);
+        Self {
+            daemon,
+            address,
+            desktop,
+            connection,
+            dir,
+        }
+    }
+
+    fn serve(address: &str, desktop: &Shared) -> Connection {
+        let share = || Arc::clone(desktop);
+        (Builder::address(address).unwrap())
+            .serve_at(PATH, Registry(share()))
+            .and_then(|b| b.serve_at(PATH, GlobalShortcuts(share())))
+            .and_then(|b| b.serve_at("/kglobalaccel", Kde(share())))
+            .and_then(|b| b.name(DESTINATION))
+            .and_then(|b| b.name("org.kde.kglobalaccel"))
+            .and_then(Builder::build)
+            .unwrap()
+    }
+
+    /// The app, from a start to its end.
+    fn app(&self) -> App {
+        let config = HotkeyConfig::new(APP, "Test").with_state_dir(self.dir.path());
+        let hub = Arc::new(Hub::new());
+        let portal = Portal::on_bus(&hub, &config, Some(self.address.clone()));
+        hub.set_backends(vec![Box::new(portal)]);
+        App {
+            events: hub.events(),
+            hub,
+        }
+    }
+
+    fn emit(&self, signal: &str, body: &(impl Serialize + DynamicType)) {
+        (self.connection)
+            .emit_signal(None::<&str>, PATH, SHORTCUTS, signal, body)
+            .unwrap();
+    }
+
+    fn session(&self) -> OwnedObjectPath {
+        self.desktop
+            .lock()
+            .open
+            .clone()
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    fn press(&self, id: &str, down: bool) {
+        let signal = if down { "Activated" } else { "Deactivated" };
+        self.emit(signal, &(self.session(), id, 0u64, Options::new()));
+    }
+
+    /// The user edits keys in the settings.
+    fn edit(&self, id: &str, keys: &str) {
+        let list = {
+            let mut desktop = self.desktop.lock();
+            desktop.list.insert(id.into(), keys.into());
+            listed(&desktop.list)
+        };
+        self.emit("ShortcutsChanged", &(self.session(), list));
+    }
+
+    fn asked(&self) -> Vec<String> {
+        let mut desktop = self.desktop.lock();
+        let asked = std::mem::take(&mut desktop.asked);
+        asked.into_iter().map(|ids| ids.join("+")).collect()
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+struct App {
+    hub: Arc<Hub>,
+    events: Receiver<HotkeyEvent>,
+}
+
+impl App {
+    fn bind(&self, id: &str, shortcut: &str) {
+        let spec = HotkeySpec::new(id, keys(shortcut), "Test");
+        self.hub
+            .update(false, |router, _| router.insert(spec, vec![KIND]))
+            .unwrap();
+    }
+
+    fn unbind(&self, id: &str) {
+        assert!(
+            self.hub
+                .update(false, |router, _| router.remove(id))
+                .unwrap()
+        );
+    }
+
+    fn settle(&self) -> HotkeyStatus {
+        assert!(self.hub.wait_settled(Duration::from_secs(10)));
+        let (bindings, backends, _) = self.hub.status();
+        HotkeyStatus {
+            bindings,
+            backends,
+            capture_problem: None,
+        }
+    }
+
+    /// Waits until a binding is in this state with these keys.
+    fn expect(&self, id: &str, state: BindingState, keys: Option<&str>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.settle();
+            let binding = status.binding(id).unwrap();
+            let effective = binding.effective.map(|keys| keys.to_string());
+            if binding.state == state && effective.as_deref() == keys {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{binding:#?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn hears(&self, id: &str, state: HotkeyState) {
+        let event = self.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((event.id.as_str(), event.state), (id, state));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.hub.close();
+    }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{what} did not happen");
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn asks_once_and_remembers() {
+    let bus = Bus::start();
+    {
+        let app = bus.app();
+        app.bind("a", "Ctrl+F9");
+        app.bind("b", "Ctrl+F10");
+        app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+        assert_eq!(bus.asked(), ["a+b"], "one question for both");
+        bus.press("a", true);
+        bus.press("a", true);
+        app.hears("a", HotkeyState::Pressed);
+        bus.press("a", false);
+        app.hears("a", HotkeyState::Released);
+        bus.edit("b", "Meta+K");
+        app.expect("b", BindingState::Active, Some("Meta+K"));
+        bus.press("a", true);
+        app.hears("a", HotkeyState::Pressed);
+        app.hub.close();
+        app.hears("a", HotkeyState::Released);
+    }
+    assert_eq!(bus.desktop.lock().open, None);
+
+    // The next run registers only one at first: the other keeps the user's keys.
+    let app = bus.app();
+    app.bind("a", "Ctrl+F9");
+    app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+    app.bind("b", "Ctrl+F10");
+    app.expect("b", BindingState::Active, Some("Meta+K"));
+    assert!(bus.asked().is_empty());
+
+    // Other keys from the app are a new question.
+    app.bind("b", "Ctrl+F11");
+    app.expect("b", BindingState::Active, Some("Ctrl+F11"));
+    assert_eq!(bus.asked(), ["b"]);
+    app.unbind("b");
+    wait_until("the removal", || !bus.desktop.lock().list.contains_key("b"));
+    app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn tells_a_refusal_from_keys_the_user_removed() {
+    let bus = Bus::start();
+    bus.desktop.lock().refuses = true;
+    {
+        let app = bus.app();
+        app.bind("a", "Ctrl+F9");
+        app.expect("a", BindingState::Failed, None);
+        // Allowed later, in the settings, and then removed there.
+        bus.edit("a", "Ctrl+F2");
+        app.expect("a", BindingState::Active, Some("Ctrl+F2"));
+        bus.edit("a", "");
+        app.expect("a", BindingState::Disabled, None);
+    }
+    bus.asked();
+    let app = bus.app();
+    app.bind("a", "Ctrl+F9");
+    app.expect("a", BindingState::Disabled, None);
+    assert!(bus.asked().is_empty());
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn an_unanswered_question_is_asked_again_next_time() {
+    let bus = Bus::start();
+    bus.desktop.lock().hangs = true;
+    {
+        let app = bus.app();
+        app.bind("a", "Ctrl+F9");
+        app.expect("a", BindingState::WaitingForUser, None);
+    }
+    assert_eq!(bus.asked(), ["a"]);
+    let app = bus.app();
+    app.bind("a", "Ctrl+F9");
+    app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+    assert_eq!(bus.asked(), ["a"]);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn replacing_everything_removes_leftovers() {
+    let bus = Bus::start();
+    {
+        let app = bus.app();
+        app.bind("a", "Ctrl+F9");
+        app.bind("old", "Ctrl+F10");
+        app.settle();
+    }
+    let app = bus.app();
+    let spec = HotkeySpec::new("a", keys("Ctrl+F9"), "Test");
+    app.hub
+        .update(true, |router, _| router.insert(spec, vec![KIND]))
+        .unwrap();
+    app.settle();
+    assert_eq!(
+        bus.desktop.lock().list,
+        Keys::from([("a".into(), "Ctrl+F9".into())])
+    );
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn survives_a_restart_of_the_portal() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind("a", "Ctrl+F9");
+    app.settle();
+    bus.press("a", true);
+    app.hears("a", HotkeyState::Pressed);
+    bus.connection.release_name(DESTINATION).unwrap();
+    app.hears("a", HotkeyState::Released);
+    app.expect("a", BindingState::Failed, None);
+    bus.desktop.lock().open = None;
+    bus.connection.request_name(DESTINATION).unwrap();
+    app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+    bus.press("a", true);
+    app.hears("a", HotkeyState::Pressed);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn says_that_there_is_no_portal() {
+    let bus = Bus::start();
+    bus.connection.release_name(DESTINATION).unwrap();
+    let app = bus.app();
+    app.bind("a", "Ctrl+F9");
+    app.expect("a", BindingState::Failed, None);
+    let status = app.settle();
+    assert!(
+        status.bindings[0].reason.contains("no portal"),
+        "{status:?}"
+    );
+    assert!(!status.backends[0].available);
+}
