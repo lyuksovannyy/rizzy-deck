@@ -69,6 +69,31 @@ pub(crate) fn check_base_url(provider: &str, url: &str) -> Result<String, AiErro
     Ok(url.to_owned())
 }
 
+/// The environment variable that usually holds the key for a vendor's own server, or an empty string.
+/// A vendor's key must not go anywhere else unless the user says so.
+pub(crate) fn official_key_env(base_url: &str) -> &'static str {
+    let Ok(url) = base_url.trim().parse::<ureq::http::Uri>() else {
+        return "";
+    };
+    if url.scheme_str() != Some("https") {
+        return "";
+    }
+    match url.host().map(str::to_ascii_lowercase).as_deref() {
+        Some("api.anthropic.com") => "ANTHROPIC_API_KEY",
+        Some("api.openai.com") => "OPENAI_API_KEY",
+        Some("openrouter.ai") => "OPENROUTER_API_KEY",
+        _ => "",
+    }
+}
+
+/// The variable to look for a key in: the configured one, or else the server's usual one.
+pub(crate) fn key_env(configured: &str, base_url: &str) -> String {
+    match configured.trim() {
+        "" => official_key_env(base_url).to_owned(),
+        name => name.to_owned(),
+    }
+}
+
 impl Client {
     fn agent(&self) -> Agent {
         // Deprecated in favor of aws-lc for its post-quantum key exchange. That one needs CMake and a
@@ -142,13 +167,21 @@ impl Client {
         }
     }
 
-    /// Read a JSON document. Blocks.
-    pub(crate) fn get_json(&self, path: &str) -> Result<Value, AiError> {
+    /// Get a JSON document, or post `body` for one. Blocks.
+    pub(crate) fn json(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> Result<Value, AiError> {
         // Listings are short, so do not wait as long as for a model that has to be loaded.
         let mut client = self.clone();
         let limit = Duration::from_secs(30);
         client.timeouts.total = Some(self.timeouts.total.map_or(limit, |total| total.min(limit)));
-        read_json(client.call(&client.agent(), path, "application/json", None)?)
+        let agent = client.agent();
+        let to_stop = agent.clone();
+        cancel.on_cancel(move || to_stop.shutdown());
+        read_json(client.call(&agent, path, "application/json", body)?)
     }
 
     /// Post `body` and hand every event to `on_event` until it returns `Break` or the stream ends.
@@ -258,13 +291,27 @@ impl Client {
         let (kind, message) = describe_error(value);
         let message = message.unwrap_or_else(|| "the server gave no reason".to_owned());
         let message = self.redact(&message);
-        if kind.as_deref() == Some("rate_limit_error") {
-            return AiError::RateLimited {
+        let is_limit = matches!(
+            kind.as_deref(),
+            Some("rate_limit_error" | "rate_limit_exceeded")
+        );
+        match error_status(value) {
+            // As in `status_error`, an empty account is not a matter of waiting.
+            Some(429) if kind.as_deref() != Some("insufficient_quota") => AiError::RateLimited {
                 retry_after: None,
                 message,
-            };
+            },
+            _ if is_limit => AiError::RateLimited {
+                retry_after: None,
+                message,
+            },
+            Some(status) => AiError::Http {
+                status,
+                kind,
+                message,
+            },
+            None => AiError::Stream { kind, message },
         }
-        AiError::Stream { kind, message }
     }
 
     fn redact(&self, message: &str) -> String {
@@ -310,15 +357,23 @@ fn describe_error(value: &Value) -> (Option<String>, Option<String>) {
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     };
-    // Anthropic's type is specific. OpenAI's code is, if there is one, except for bare numbers.
+    // Anthropic's type is specific. OpenAI's code is, if there is one, except for bare numbers, with
+    // which OpenRouter sends a type of its own.
     let code = error.get("code").filter(|code| code.is_string());
     let kind = code
         .and_then(text)
+        .or_else(|| error.pointer("/metadata/error_type").and_then(text))
         .or_else(|| error.get("type").and_then(text));
     let message = ["message", "detail"]
         .iter()
         .find_map(|key| error.get(key).and_then(text));
     (kind, message)
+}
+
+/// The HTTP status that OpenRouter, vLLM and others put into the `code` of an error in a stream.
+fn error_status(value: &Value) -> Option<u16> {
+    let code = value.pointer("/error/code")?.as_u64()?;
+    u16::try_from(code).ok().filter(|s| (400..600).contains(s))
 }
 
 /// The wait in `retry-after-ms`, or `retry-after` as seconds or as a date.
@@ -419,6 +474,63 @@ mod tests {
         assert_eq!(describe(r#"{"error":"m"}"#), is(None, "m"));
         assert_eq!(describe(r#"{"detail":"m"}"#), is(None, "m"));
         assert_eq!(describe("[]"), (None, None));
+    }
+
+    #[test]
+    fn errors_inside_a_stream() {
+        let client = Client {
+            base_url: String::new(),
+            headers: Vec::new(),
+            auth: None,
+            timeouts: crate::AiSettings::default().timeouts(),
+        };
+        let error = |text: &str| client.stream_error(&serde_json::from_str(text).unwrap());
+        for limited in [
+            r#"{"error":{"code":429,"message":"m","metadata":{"error_type":"rate_limit_exceeded"}}}"#,
+            r#"{"error":{"code":429,"message":"m"}}"#,
+            r#"{"error":{"type":"requests","code":"rate_limit_exceeded","message":"m"}}"#,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"m"}}"#,
+        ] {
+            let expected = AiError::RateLimited {
+                retry_after: None,
+                message: "m".into(),
+            };
+            assert_eq!(error(limited), expected, "{limited}");
+        }
+        for (failure, transient) in [
+            (r#"{"error":{"code":502,"message":"m"}}"#, true),
+            (r#"{"error":{"code":408,"message":"m"}}"#, true),
+            (
+                r#"{"error":{"message":"m","metadata":{"error_type":"provider_overloaded"}}}"#,
+                true,
+            ),
+            (r#"{"error":{"code":400,"message":"m"}}"#, false),
+            (
+                r#"{"error":{"code":429,"type":"insufficient_quota","message":"m"}}"#,
+                false,
+            ),
+            // Not a status.
+            (r#"{"error":{"code":7,"message":"m"}}"#, false),
+        ] {
+            assert_eq!(error(failure).is_transient(), transient, "{failure}");
+        }
+    }
+
+    #[test]
+    fn vendor_keys_belong_to_the_vendor() {
+        let openai = "https://api.openai.com/v1";
+        assert_eq!(key_env("", openai), "OPENAI_API_KEY");
+        assert_eq!(key_env("MINE", openai), "MINE");
+        for other in [
+            "https://llm.example.com/v1",
+            "http://api.openai.com/v1",
+            "https://api.openai.com.example.com/v1",
+            "https://api.openai.com@example.com/v1",
+            "https://example.com/api.openai.com",
+            "",
+        ] {
+            assert_eq!(key_env("", other), "", "{other}");
+        }
     }
 
     #[test]

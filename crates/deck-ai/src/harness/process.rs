@@ -31,6 +31,9 @@ const STOP_GRACE: Duration = Duration::from_millis(500);
 /// How long to wait for output after the child exited. A background service it started may keep the
 /// pipe open forever.
 const DRAIN: Duration = Duration::from_millis(300);
+/// The same if the service keeps writing. The child's own output was in the pipe when it exited, and
+/// reading that takes no time, so whatever comes this late is not part of the answer.
+const DRAIN_MAX: Duration = Duration::from_secs(1);
 /// How long a child may linger after its final message.
 const LINGER: Duration = Duration::from_secs(3);
 /// How much of the error output is kept.
@@ -105,12 +108,16 @@ pub(crate) fn run(
         })?;
     }
     let stderr = Arc::new(Mutex::new(VecDeque::new()));
+    // Progress reports go there, so it counts as a sign of life.
+    let last_stderr = Arc::new(Mutex::new(started));
     let (stderr_open, stderr_closed) = flume::bounded::<()>(0);
     if let Some(mut pipe) = running.child.stderr.take() {
         let tail = stderr.clone();
+        let last_stderr = last_stderr.clone();
         spawn_thread("ai-stderr", move || {
             let _open = stderr_open;
             read_chunks(&mut pipe, |chunk| {
+                *last_stderr.lock() = Instant::now();
                 let mut tail = tail.lock();
                 tail.extend(chunk);
                 let excess = tail.len().saturating_sub(STDERR_TAIL);
@@ -154,7 +161,9 @@ pub(crate) fn run(
             exited = Some(now);
         }
         if let Some(exited) = exited {
-            if !output_open || now - exited.max(last_output) > DRAIN {
+            // No other limit is needed here, and the total one would turn an answer that is
+            // complete into an error.
+            if !output_open || now - exited.max(last_output) > DRAIN || now - exited > DRAIN_MAX {
                 break;
             }
             continue;
@@ -176,7 +185,7 @@ pub(crate) fn run(
         };
         let timeout = if exceeded(timeouts.total, started) {
             TimeoutKind::Total
-        } else if exceeded(timeouts.idle, last_output) {
+        } else if exceeded(timeouts.idle, last_output.max(*last_stderr.lock())) {
             TimeoutKind::Idle
         } else {
             continue;
@@ -589,12 +598,22 @@ mod tests {
     }
 
     #[test]
+    fn progress_on_the_error_output_is_a_sign_of_life() {
+        let script = "for i in 1 2 3 4 5 6 7 8; do echo working >&2; sleep 0.2; done; echo answer";
+        let (output, exit) = collect(sh(script), limits(800, 0));
+        assert!(exit.unwrap().success);
+        assert_eq!(output, "answer\n");
+        let (_, result) = collect(sh("echo working >&2; sleep 30"), limits(300, 0));
+        assert_eq!(result.unwrap_err(), AiError::Timeout(TimeoutKind::Idle));
+    }
+
+    #[test]
     fn cancelling_kills_stubborn_helpers() {
         // The child ignores SIGTERM, and so does the helper it starts.
         let script = "trap '' TERM; (trap '' TERM; while true; do sleep 0.1; done) & echo $!; \
                       while true; do sleep 0.1; done";
         let (pids, helper) = flume::bounded(1);
-        let chat = crate::ChatHandle::spawn("test", move |_, cancel| {
+        let chat = crate::ChatHandle::spawn("test", true, move |_, cancel| {
             let result = run(sh(script), cancel, limits(0, 0), |chunk| {
                 let _ = pids.try_send(String::from_utf8_lossy(chunk).into_owned());
                 false
@@ -624,6 +643,17 @@ mod tests {
             .arg(output.trim())
             .status()
             .unwrap();
+    }
+
+    #[test]
+    fn a_background_service_that_keeps_writing_does_not_either() {
+        let start = Instant::now();
+        // It ends by itself with the first write after the pipe is closed.
+        let script = "(while echo tick; do sleep 0.05; done) & echo hi; exit 0";
+        let (output, exit) = collect(sh(script), limits(2000, 2000));
+        assert!(exit.unwrap().success);
+        assert!(output.contains("hi"), "{output}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

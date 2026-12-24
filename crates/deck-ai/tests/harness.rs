@@ -17,6 +17,15 @@ struct Setup {
 
 /// Install `script` as every known program, and as a custom command.
 fn setup(script: &str, command: &str, format: OutputFormat) -> Setup {
+    setup_with(script, command, format, |_| {})
+}
+
+fn setup_with(
+    script: &str,
+    command: &str,
+    format: OutputFormat,
+    change: impl FnOnce(&mut AiSettings),
+) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with_root(dir.path().join("deck"));
     let bin = dir.path().join("bin");
@@ -49,11 +58,12 @@ fn setup(script: &str, command: &str, format: OutputFormat) -> Setup {
         "",
         BackendConfig::Command(config),
     ));
-    let settings = AiSettings {
+    let mut settings = AiSettings {
         system_prompt: "Be brief.".into(),
         providers,
         ..AiSettings::default()
     };
+    change(&mut settings);
     let secrets = Secrets::with_env(&paths, |_| None);
     let detector = Detector::with_dirs([bin, "/usr/bin".into(), "/bin".into()]);
     let registry = Registry::with_parts(&paths, settings, secrets, detector);
@@ -122,6 +132,71 @@ fn ollama_streams_text() {
     let events: Vec<_> = chat.events().iter().take(2).collect();
     let delta = |text: &str| ChatEvent::TextDelta(text.into());
     assert_eq!(events, [delta("Hel"), delta("lo")]);
+}
+
+#[test]
+fn ollama_run_picks_a_model_that_can_chat() {
+    let script = "case \"$1 $2\" in\n\
+        'list ') printf 'NAME ID\\nall-minilm 1\\nlaya 2\\nqwen 3\\n';;\n\
+        'show laya') printf '  Capabilities\\n    decision  \\n\\n';;\n\
+        'show qwen') printf '  Capabilities\\n    completion  \\n    tools  \\n\\n';;\n\
+        *) echo \"$1 $2\";;\nesac";
+    let setup = setup_with(script, "", OutputFormat::Text, |settings| {
+        for provider in &mut settings.providers {
+            provider.model.clear();
+        }
+    });
+    let ask = ChatRequest::ask("hi");
+    let chat = setup.registry.chat(Some("ollama"), ask).unwrap();
+    assert_eq!(chat.wait().unwrap().text, "run qwen");
+}
+
+#[test]
+fn thinking_can_be_hidden() {
+    let block = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"D","K":"T"}}}"#;
+    let delta = |kind: &str, key: &str, text: &str| {
+        let line = block.replace('D', kind).replace('K', key);
+        line.replace('T', text)
+    };
+    let claude = [
+        delta("thinking_delta", "thinking", "hm"),
+        delta("text_delta", "text", "answer"),
+        r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}"#.into(),
+    ]
+    .join("\n");
+    let codex = [
+        r#"{"type":"item.completed","item":{"id":"1","type":"reasoning","text":"hm"}}"#,
+        r#"{"type":"item.completed","item":{"id":"2","type":"agent_message","text":"answer"}}"#,
+        r#"{"type":"turn.completed","usage":{}}"#,
+    ]
+    .join("\n");
+    let pi = [
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hm"}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answer"}}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}"#,
+    ]
+    .join("\n");
+    for (id, output) in [
+        ("claude", &claude),
+        ("codex", &codex),
+        ("omp", &pi),
+        ("pi", &pi),
+    ] {
+        for show in [true, false] {
+            let script = format!("cat <<'END'\n{output}\nEND");
+            let setup = setup_with(&script, "", OutputFormat::Text, |settings| {
+                settings.show_thinking = show;
+            });
+            let chat = setup.registry.chat(Some(id), ChatRequest::ask("hi"));
+            let reply = chat.unwrap().wait().unwrap();
+            let thinking = if show { "hm" } else { "" };
+            assert_eq!(
+                (reply.text.as_str(), reply.thinking.as_str()),
+                ("answer", thinking),
+                "{id}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -198,6 +273,7 @@ fn cancelling_kills_the_program() {
         panic!();
     };
     chat.cancel();
+    assert!(chat.wait_stopped(Duration::from_secs(3)));
     assert_eq!(chat.wait().unwrap_err(), AiError::Cancelled);
     // `kill -0` on the negative id asks whether anything is left of the process group.
     let is_running = || {

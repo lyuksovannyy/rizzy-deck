@@ -62,7 +62,7 @@ pub enum AiError {
         /// What is wrong.
         reason: String,
     },
-    /// The server answered with an error status.
+    /// The server answered with an error status, or reported one inside an answer.
     #[error("the server answered {status}: {message}")]
     Http {
         /// The HTTP status.
@@ -135,9 +135,26 @@ impl AiError {
             Self::Http { status, .. } => *status == 408 || *status >= 500,
             Self::Stream { kind, .. } => matches!(
                 kind.as_deref(),
-                Some("overloaded_error" | "api_error" | "timeout_error" | "server_error")
+                Some(
+                    "overloaded_error"
+                        | "api_error"
+                        | "timeout_error"
+                        | "server_error"
+                        // OpenRouter's names.
+                        | "provider_overloaded"
+                        | "provider_unavailable"
+                        | "server"
+                        | "timeout"
+                )
             ),
             _ => false,
+        }
+    }
+
+    pub(crate) fn no_model(provider: &str) -> Self {
+        Self::InvalidConfig {
+            provider: provider.to_owned(),
+            reason: "no model is chosen".to_owned(),
         }
     }
 }

@@ -15,6 +15,9 @@
 //! | pi | `pi -p --mode json --no-session` | not run, from its documentation |
 //! | Gemini CLI | `gemini --output-format stream-json` | not run, from its documentation and source |
 //!
+//! `ollama run` needs a model. Without one, the first of `ollama list` is taken that can chat
+//! according to `ollama show`.
+//!
 //! Codex and opencode send whole messages in these modes, the others stream words. `ollama run`
 //! streams the bare answer; its thinking is hidden, because it could not be told apart reliably. Use
 //! Ollama's HTTP server for thinking, temperature and token counts.
@@ -33,6 +36,7 @@ mod text;
 pub use detect::{Detector, Install};
 
 use crate::chat::CancelToken;
+use crate::openai::{no_chat_model, sounds_like_chat};
 use crate::settings::{AiSettings, CommandConfig, HarnessConfig, ProviderConfig, Timeouts};
 use crate::{AiError, Capabilities, ChatHandle, ChatRequest, ModelInfo, Provider, Readiness, Role};
 use deck_core::paths::Paths;
@@ -327,6 +331,7 @@ struct Runner {
     paths: Paths,
     /// The configured directory, or empty.
     working_dir: String,
+    show_thinking: bool,
 }
 
 impl Runner {
@@ -344,6 +349,7 @@ impl Runner {
             timeouts: settings.timeouts(),
             paths: paths.clone(),
             working_dir: working_dir.trim().to_owned(),
+            show_thinking: settings.show_thinking,
         }
     }
 
@@ -363,25 +369,27 @@ impl Runner {
         }
     }
 
+    /// Run a program for an answer. `args` is called on the worker thread and may block.
     fn chat(
         self,
         path: PathBuf,
-        args: Vec<OsString>,
+        args: impl FnOnce(&Self, &CancelToken) -> Result<Vec<OsString>, AiError> + Send + 'static,
         stdin: Option<String>,
         format: OutputFormat,
         // Kept until the program is done with it.
         system_file: Option<tempfile::NamedTempFile>,
     ) -> Result<ChatHandle, AiError> {
-        let program = Program {
-            path,
-            args,
-            path_var: self.detector.path_var(),
-            dir: Some(self.dir()?),
-            stdin,
-        };
+        let dir = Some(self.dir()?);
         let id = self.id.clone();
-        ChatHandle::spawn(&id, move |sink, cancel| {
+        ChatHandle::spawn(&id, self.show_thinking, move |sink, cancel| {
             let _system_file = system_file;
+            let program = Program {
+                path,
+                args: args(&self, cancel)?,
+                path_var: self.detector.path_var(),
+                dir,
+                stdin,
+            };
             let mut parser = Parser::new(format);
             let exit = process::run(program, cancel, self.timeouts, |chunk| {
                 sink.send_all(parser.feed(chunk));
@@ -406,7 +414,12 @@ impl Runner {
     }
 
     /// Run a command that lists something.
-    fn output(&self, path: PathBuf, args: &[&str]) -> Result<String, AiError> {
+    fn output(
+        &self,
+        path: PathBuf,
+        args: &[&str],
+        cancel: &CancelToken,
+    ) -> Result<String, AiError> {
         let program = Program {
             path,
             args: args.iter().map(OsString::from).collect(),
@@ -419,7 +432,7 @@ impl Runner {
             ..self.timeouts
         };
         let mut output = Vec::new();
-        let exit = process::run(program, &CancelToken::default(), limit, |chunk| {
+        let exit = process::run(program, cancel, limit, |chunk| {
             output.extend_from_slice(chunk);
             false
         })?;
@@ -440,7 +453,6 @@ pub(crate) struct Harness {
     runner: Runner,
     model: String,
     config: HarnessConfig,
-    show_thinking: bool,
 }
 
 impl Harness {
@@ -455,7 +467,6 @@ impl Harness {
             runner: Runner::new(provider, &config.working_dir, settings, detector, paths),
             model: provider.model.trim().to_owned(),
             config: config.clone(),
-            show_thinking: settings.show_thinking,
         }
     }
 
@@ -471,6 +482,44 @@ impl Harness {
             hint: kind.install_hint().to_owned(),
         })
     }
+}
+
+/// The names in the output of `ollama list`.
+fn ollama_models(list: &str) -> impl Iterator<Item = &str> {
+    list.lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+}
+
+/// Whether the output of `ollama show` has the capability to chat. `None` if it has no such list.
+fn ollama_can_chat(show: &str) -> Option<bool> {
+    let mut lines = show.lines().map(str::trim);
+    lines.find(|line| *line == "Capabilities")?;
+    Some(
+        lines
+            .take_while(|line| !line.is_empty())
+            .any(|line| line == "completion"),
+    )
+}
+
+/// The first installed model that can chat.
+fn first_ollama_model(
+    runner: &Runner,
+    path: &std::path::Path,
+    cancel: &CancelToken,
+) -> Result<String, AiError> {
+    let list = runner.output(path.to_owned(), &["list"], cancel)?;
+    let mut others = Vec::new();
+    for model in ollama_models(&list) {
+        if sounds_like_chat(model) {
+            let show = runner.output(path.to_owned(), &["show", model], cancel)?;
+            if ollama_can_chat(&show).unwrap_or(true) {
+                return Ok(model.to_owned());
+            }
+        }
+        others.push(model.to_owned());
+    }
+    Err(no_chat_model(&runner.name, &others))
 }
 
 impl Provider for Harness {
@@ -507,7 +556,8 @@ impl Provider for Harness {
     /// the list is empty.
     fn models(&self) -> Result<Vec<ModelInfo>, AiError> {
         let path = self.find()?;
-        let list = |args: &[&str]| self.runner.output(path.clone(), args);
+        let cancel = CancelToken::default();
+        let list = |args: &[&str]| self.runner.output(path.clone(), args, &cancel);
         Ok(match self.config.harness {
             HarnessKind::Claude => ["opus", "sonnet", "haiku", "fable"]
                 .map(|alias| ModelInfo::new(alias, None))
@@ -533,10 +583,7 @@ impl Provider for Harness {
                     })
                     .collect()
             }
-            HarnessKind::Ollama => list(&["list"])?
-                .lines()
-                .skip(1)
-                .filter_map(|line| line.split_whitespace().next())
+            HarnessKind::Ollama => ollama_models(&list(&["list"])?)
                 .map(|name| ModelInfo::new(name, None))
                 .collect(),
             HarnessKind::Codex | HarnessKind::Gemini | HarnessKind::Pi => Vec::new(),
@@ -548,12 +595,6 @@ impl Provider for Harness {
         let path = self.find()?;
         let kind = self.config.harness;
         let model = request.model().unwrap_or(&self.model);
-        if kind == HarnessKind::Ollama && model.is_empty() {
-            return Err(AiError::InvalidConfig {
-                provider: self.runner.name.clone(),
-                reason: "no model is chosen; `ollama list` shows the installed ones".to_owned(),
-            });
-        }
         if model.starts_with('-') {
             return Err(AiError::InvalidRequest(format!("{model:?} is not a model")));
         }
@@ -566,8 +607,17 @@ impl Provider for Harness {
             &self.config,
             model,
             system_file.as_ref().map(|file| file.path()),
-            self.show_thinking,
+            self.runner.show_thinking,
         );
+        let needs_model = kind == HarnessKind::Ollama && model.is_empty();
+        let (program, config) = (path.clone(), self.config.clone());
+        let args = move |runner: &Runner, cancel: &CancelToken| {
+            if !needs_model {
+                return Ok(args);
+            }
+            let model = first_ollama_model(runner, &program, cancel)?;
+            Ok(arguments(kind, &config, &model, None, runner.show_thinking))
+        };
         let prompt = prompt_text(&request, !kind.takes_system_file());
         let runner = self.runner.clone();
         runner.chat(path, args, Some(prompt), kind.output_format(), system_file)
@@ -593,6 +643,8 @@ pub(crate) struct CustomCommand {
     runner: Runner,
     model: String,
     config: CommandConfig,
+    /// A model for this provider is set elsewhere in the settings.
+    has_default_model: bool,
 }
 
 impl CustomCommand {
@@ -607,6 +659,7 @@ impl CustomCommand {
             runner: Runner::new(provider, &config.working_dir, settings, detector, paths),
             model: provider.model.trim().to_owned(),
             config: config.clone(),
+            has_default_model: settings.default_model_for(&provider.id).is_some(),
         }
     }
 
@@ -654,6 +707,13 @@ impl Provider for CustomCommand {
 
     fn readiness(&self) -> Readiness {
         match self.parse() {
+            Ok((_, words))
+                if self.model.is_empty()
+                    && !self.has_default_model
+                    && words.iter().any(|word| word.contains("{model}")) =>
+            {
+                Readiness::NotReady(AiError::no_model(&self.runner.name))
+            }
             Ok((path, _)) => Readiness::Installed(path),
             Err(error) => Readiness::NotReady(error),
         }
@@ -668,19 +728,23 @@ impl Provider for CustomCommand {
         request.validate()?;
         let (path, templates) = self.parse()?;
         let has = |name: &str| templates.iter().any(|word| word.contains(name));
+        let model = request.model().unwrap_or(&self.model);
+        if model.is_empty() && has("{model}") {
+            return Err(AiError::no_model(&self.runner.name));
+        }
         let prompt = prompt_text(&request, !has("{system}"));
         let values = [
             ("prompt", prompt.as_str()),
             ("system", request.system().unwrap_or_default()),
-            ("model", request.model().unwrap_or(&self.model)),
+            ("model", model),
         ];
         let args = templates
             .iter()
             .map(|word| command::fill(word, &values).into())
-            .collect();
+            .collect::<Vec<OsString>>();
         let stdin = (!has("{prompt}")).then(|| prompt.clone());
         let runner = self.runner.clone();
-        runner.chat(path, args, stdin, self.config.format, None)
+        runner.chat(path, |_, _| Ok(args), stdin, self.config.format, None)
     }
 }
 
@@ -739,6 +803,23 @@ mod tests {
             let args = args(kind, ToolAccess::Configured, "m");
             assert!(!args.contains("yolo") && !args.contains("auto"), "{args}");
         }
+    }
+
+    #[test]
+    fn ollama_tells_which_models_can_chat() {
+        // Recorded with Ollama 0.40.25.
+        let show = |capabilities: &str| {
+            format!(
+                "  Model\n    architecture        qwen2          \n\n  Capabilities\n{capabilities}\n  \
+                 System\n    completion    \n\n"
+            )
+        };
+        let chat = "    completion    \n    tools         \n";
+        assert_eq!(ollama_can_chat(&show(chat)), Some(true));
+        assert_eq!(ollama_can_chat(&show("    decision    \n")), Some(false));
+        assert_eq!(ollama_can_chat("  Model\n    completion\n"), None);
+        let list = "NAME        ID    SIZE    MODIFIED    \na:latest    1     8 MB    now    \n";
+        assert_eq!(ollama_models(list).collect::<Vec<_>>(), ["a:latest"]);
     }
 
     #[test]

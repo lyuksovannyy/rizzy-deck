@@ -7,20 +7,29 @@
 //! up inside the stream; some servers leave out the final `[DONE]`, or answer a streaming request
 //! with one JSON document. Only OpenAI itself wants the token limit as `max_completion_tokens`.
 //!
+//! A local server may be used without choosing a model. The first model it lists that can chat is
+//! taken then. Ollama tells what a model can do (`POST /api/show`); for the others, the name has to
+//! do.
+//!
 //! Run for real against Ollama 0.40.25. The error format was also seen from OpenAI's server; the
 //! other servers were not run.
 
-use crate::chat::EventSink;
-use crate::http::{Auth, Client, Flow, check_base_url, count, event_json, str_field};
+use crate::chat::{CancelToken, EventSink};
+use crate::http::{Auth, Client, Flow, check_base_url, count, event_json, key_env, str_field};
 use crate::settings::{AiSettings, OpenAiConfig, ProviderConfig};
 use crate::sse::SseEvent;
+use crate::types::one_line;
 use crate::{
     AiError, Capabilities, ChatEvent, ChatHandle, ChatRequest, Completion, KeySource, ModelInfo,
     Provider, Readiness, Role, Secrets, StopReason, Usage,
 };
 use serde_json::{Value, json};
 
-#[derive(Clone)]
+/// The model of the OpenAI preset: the one OpenAI's list recommends for everyday work.
+pub(crate) const OPENAI_MODEL: &str = "gpt-6.2-sol";
+/// The model of the OpenRouter preset: its router, which picks a current model for each request.
+pub(crate) const OPENROUTER_MODEL: &str = "openrouter/auto";
+
 pub(crate) struct OpenAi {
     id: String,
     name: String,
@@ -48,13 +57,13 @@ impl OpenAi {
     }
 
     fn auth(&self) -> Result<Option<(Auth, KeySource)>, AiError> {
-        let env = &self.config.api_key_env;
-        let found = self.secrets.find(&self.id, env);
+        let env = key_env(&self.config.api_key_env, &self.config.base_url);
+        let found = self.secrets.find(&self.id, &env);
         match found.map_err(|error| AiError::Local(error.to_string()))? {
             Some((key, source)) => Ok(Some((Auth::Bearer(key), source))),
             None if self.config.requires_key => Err(AiError::MissingKey {
                 provider: self.name.clone(),
-                env: env.clone(),
+                env,
             }),
             None => Ok(None),
         }
@@ -132,7 +141,13 @@ impl Provider for OpenAi {
     }
 
     fn readiness(&self) -> Readiness {
-        match self.auth() {
+        // Hosted services list hundreds of models in no useful order, so the user has to choose.
+        let has_model = !self.model.is_empty()
+            || !self.config.requires_key
+            || self.settings.default_model_for(&self.id).is_some();
+        let usable = check_base_url(&self.name, &self.config.base_url);
+        match usable.and_then(|_| self.auth()) {
+            Ok(_) if !has_model => Readiness::NotReady(AiError::no_model(&self.name)),
             Ok(Some((_, source))) => Readiness::Key(source),
             Ok(None) => Readiness::Server(self.config.base_url.clone()),
             Err(error) => Readiness::NotReady(error),
@@ -140,79 +155,115 @@ impl Provider for OpenAi {
     }
 
     fn models(&self) -> Result<Vec<ModelInfo>, AiError> {
-        let list = self.client()?.get_json("/models")?;
-        // A few servers send the bare array. Ollama sends `null` when it has no models.
-        let data = list.get("data").unwrap_or(&list);
-        if data.is_null() {
-            return Ok(Vec::new());
-        }
-        let data = data
-            .as_array()
-            .ok_or_else(|| AiError::Protocol("the model list has no data".to_owned()))?;
-        Ok(data
-            .iter()
-            .filter(|model| !str_field(model, "id").is_empty())
-            .map(|model| {
-                let name = model.get("name").and_then(Value::as_str);
-                ModelInfo::new(str_field(model, "id"), name)
-            })
-            .collect())
+        list_models(&self.client()?, &CancelToken::default())
     }
 
-    /// Without a model in the request or the settings, the first one the server lists is used.
+    /// Without a model in the request or the settings, a server without a key picks one of its own.
     fn chat(&self, request: ChatRequest) -> Result<ChatHandle, AiError> {
         request.validate()?;
         let client = self.client()?;
         let model = request.model().unwrap_or(&self.model).to_owned();
         if model.is_empty() && self.config.requires_key {
-            // Hosted services list hundreds of models in no useful order.
-            return Err(AiError::InvalidConfig {
-                provider: self.name.clone(),
-                reason: "no model is chosen".to_owned(),
-            });
+            return Err(AiError::no_model(&self.name));
         }
-        let lister = self.clone();
-        ChatHandle::spawn(&self.id, move |sink, cancel| {
-            let model = if model.is_empty() {
-                lister.first_model()?
-            } else {
-                model
-            };
-            if cancel.is_cancelled() {
-                return Err(AiError::Cancelled);
-            }
-            let body = body(&request, &model, &client.base_url);
-            // Both callbacks need it, but only one of them is ever called.
-            let decoder = std::cell::RefCell::new(Decoder::default());
-            client.stream(
-                "/chat/completions",
-                &body,
-                cancel,
-                |event| decoder.borrow_mut().event(&event, sink, &client),
-                |value| decoder.borrow_mut().document(&value, sink, &client),
-            )?;
-            decoder.into_inner().finish()
-        })
+        let name = self.name.clone();
+        ChatHandle::spawn(
+            &self.id,
+            self.settings.show_thinking,
+            move |sink, cancel| {
+                let model = if model.is_empty() {
+                    first_model(&name, &client, cancel)?
+                } else {
+                    model
+                };
+                if cancel.is_cancelled() {
+                    return Err(AiError::Cancelled);
+                }
+                let body = body(&request, &model, &client.base_url);
+                // Both callbacks need it, but only one of them is ever called.
+                let decoder = std::cell::RefCell::new(Decoder::default());
+                client.stream(
+                    "/chat/completions",
+                    &body,
+                    cancel,
+                    |event| decoder.borrow_mut().event(&event, sink, &client),
+                    |value| decoder.borrow_mut().document(&value, sink, &client),
+                )?;
+                decoder.into_inner().finish()
+            },
+        )
     }
 }
 
-impl OpenAi {
-    fn first_model(&self) -> Result<String, AiError> {
-        // Local servers list embedding models too, which cannot chat.
-        let chats = |id: &str| {
-            let id = id.to_lowercase();
-            !["embed", "minilm", "bge-", "rerank"]
-                .iter()
-                .any(|word| id.contains(word))
-        };
-        let first = self.models()?.into_iter().find(|model| chats(&model.id));
-        first
-            .map(|model| model.id)
-            .ok_or_else(|| AiError::InvalidConfig {
-                provider: self.name.clone(),
-                reason: "no model is chosen, and the server has none to offer".to_owned(),
-            })
+fn list_models(client: &Client, cancel: &CancelToken) -> Result<Vec<ModelInfo>, AiError> {
+    let list = client.json("/models", None, cancel)?;
+    // A few servers send the bare array. Ollama sends `null` when it has no models.
+    let data = list.get("data").unwrap_or(&list);
+    if data.is_null() {
+        return Ok(Vec::new());
     }
+    let data = data
+        .as_array()
+        .ok_or_else(|| AiError::Protocol("the model list has no data".to_owned()))?;
+    Ok(data
+        .iter()
+        .filter(|model| !str_field(model, "id").is_empty())
+        .map(|model| {
+            let name = model.get("name").and_then(Value::as_str);
+            ModelInfo::new(str_field(model, "id"), name)
+        })
+        .collect())
+}
+
+/// Whether a model may be able to chat, going by its name. Local servers list embedding models too.
+pub(crate) fn sounds_like_chat(model: &str) -> bool {
+    let model = model.to_lowercase();
+    !["embed", "minilm", "bge-", "rerank"]
+        .iter()
+        .any(|word| model.contains(word))
+}
+
+/// The error if a server or program has models, but none for a chat.
+pub(crate) fn no_chat_model(provider: &str, models: &[String]) -> AiError {
+    let reason = if models.is_empty() {
+        "no model is chosen, and there is none to offer".to_owned()
+    } else {
+        let models = one_line(&models.join(", "), 300);
+        format!("no model is chosen, and none of these can chat: {models}")
+    };
+    AiError::InvalidConfig {
+        provider: provider.to_owned(),
+        reason,
+    }
+}
+
+fn first_model(provider: &str, client: &Client, cancel: &CancelToken) -> Result<String, AiError> {
+    // Ollama's own API is next to the compatible one.
+    let mut ollama = client.base_url.strip_suffix("/v1").map(|root| Client {
+        base_url: root.to_owned(),
+        ..client.clone()
+    });
+    let mut others = Vec::new();
+    for model in list_models(client, cancel)? {
+        let mut can_chat = sounds_like_chat(&model.id);
+        if let Some(server) = ollama.as_ref().filter(|_| can_chat) {
+            let answer = server.json("/api/show", Some(&json!({"model": model.id})), cancel);
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            let answer = answer.unwrap_or_default();
+            match answer["capabilities"].as_array() {
+                Some(known) => can_chat = known.iter().any(|word| word == "completion"),
+                // Another server, or an old Ollama. It would not know about the next model either.
+                None => ollama = None,
+            }
+        }
+        if can_chat {
+            return Ok(model.id);
+        }
+        others.push(model.id);
+    }
+    Err(no_chat_model(provider, &others))
 }
 
 #[derive(Default)]

@@ -3,16 +3,20 @@
 //! Written against API version `2026-10-21`. That version accepts no `temperature`, so
 //! [`ChatRequest::temperature`] is left out and [`Capabilities::temperature`] is false.
 //!
-//! The key comes from the configured variable (`ANTHROPIC_API_KEY`), then from an OAuth token in
-//! `ANTHROPIC_AUTH_TOKEN`, then from the secrets file.
+//! The key comes from the configured variable, then from the secrets file. For Anthropic's own server
+//! the variable is `ANTHROPIC_API_KEY` unless another is configured, and an OAuth token in
+//! `ANTHROPIC_AUTH_TOKEN` is accepted too. Neither is sent to any other server, unless the settings
+//! name the variable for it.
 //!
 //! The request and error shapes were checked against Anthropic's documentation, and the 401 answer
 //! against the real server. No key was available on the development machine, so a successful answer
 //! was only tested with a recorded transcript; the same event stream was seen live through Claude
 //! Code, which passes it on.
 
-use crate::chat::EventSink;
-use crate::http::{Auth, Client, Flow, check_base_url, count, event_json, str_field};
+use crate::chat::{CancelToken, EventSink};
+use crate::http::{
+    Auth, Client, Flow, check_base_url, count, event_json, key_env, official_key_env, str_field,
+};
 use crate::settings::{AiSettings, AnthropicConfig, ProviderConfig};
 use crate::sse::SseEvent;
 use crate::{
@@ -26,6 +30,7 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-6";
 
 const VERSION: &str = "2026-10-21";
 const OFFICIAL_URL: &str = "https://api.anthropic.com";
+const KEY_ENV: &str = "ANTHROPIC_API_KEY";
 const TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 /// The limit covers thinking too, so a low one cuts answers off. Every current model allows this.
@@ -64,11 +69,19 @@ impl Anthropic {
     }
 
     fn auth(&self) -> Result<(Auth, KeySource), AiError> {
-        let env = &self.config.api_key_env;
-        if let Some(key) = self.secrets.env_key(env) {
-            return Ok((Auth::XApiKey(key), KeySource::Environment(env.clone())));
+        let url = &self.config.base_url;
+        let env = key_env(&self.config.api_key_env, url);
+        if let Some(key) = self.secrets.env_key(&env) {
+            let auth = if env == TOKEN_ENV {
+                Auth::Bearer(key)
+            } else {
+                Auth::XApiKey(key)
+            };
+            return Ok((auth, KeySource::Environment(env)));
         }
-        if let Some(token) = self.secrets.env_key(TOKEN_ENV) {
+        if official_key_env(url) == KEY_ENV
+            && let Some(token) = self.secrets.env_key(TOKEN_ENV)
+        {
             return Ok((
                 Auth::Bearer(token),
                 KeySource::Environment(TOKEN_ENV.to_owned()),
@@ -79,7 +92,7 @@ impl Anthropic {
             Some((key, source)) => Ok((Auth::XApiKey(key), source)),
             None => Err(AiError::MissingKey {
                 provider: self.name.clone(),
-                env: env.clone(),
+                env,
             }),
         }
     }
@@ -180,14 +193,18 @@ impl Provider for Anthropic {
     }
 
     fn readiness(&self) -> Readiness {
-        match self.auth() {
+        let usable = check_base_url(&self.name, &self.config.base_url);
+        match usable.and_then(|_| self.auth()) {
             Ok((_, source)) => Readiness::Key(source),
             Err(error) => Readiness::NotReady(error),
         }
     }
 
     fn models(&self) -> Result<Vec<ModelInfo>, AiError> {
-        let list = self.client()?.get_json("/v1/models?limit=1000")?;
+        let cancel = CancelToken::default();
+        let list = self
+            .client()?
+            .json("/v1/models?limit=1000", None, &cancel)?;
         let data = list.get("data").and_then(Value::as_array);
         let data =
             data.ok_or_else(|| AiError::Protocol("the model list has no data".to_owned()))?;
@@ -216,17 +233,21 @@ impl Provider for Anthropic {
             log::debug!("{}: the API takes no temperature, leaving it out", self.id);
         }
         let body = self.body(&request, model, fallback);
-        ChatHandle::spawn(&self.id, move |sink, cancel| {
-            let mut decoder = Decoder::default();
-            client.stream(
-                "/v1/messages",
-                &body,
-                cancel,
-                |event| decoder.event(&event, sink, &client),
-                |_| Err(AiError::Protocol("the server does not stream".to_owned())),
-            )?;
-            decoder.finish()
-        })
+        ChatHandle::spawn(
+            &self.id,
+            self.settings.show_thinking,
+            move |sink, cancel| {
+                let mut decoder = Decoder::default();
+                client.stream(
+                    "/v1/messages",
+                    &body,
+                    cancel,
+                    |event| decoder.event(&event, sink, &client),
+                    |_| Err(AiError::Protocol("the server does not stream".to_owned())),
+                )?;
+                decoder.finish()
+            },
+        )
     }
 }
 

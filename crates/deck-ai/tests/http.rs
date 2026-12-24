@@ -77,6 +77,33 @@ impl Server {
         })
     }
 
+    /// Answer `count` requests with JSON, each on a connection of its own.
+    fn json(count: usize, answer: fn(&Received) -> (&'static str, &'static str)) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, received) = flume::unbounded();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&stream);
+                let (status, body) = answer(&request);
+                let length = body.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close\r\n\
+                     content-length: {length}\r\n\r\n{body}"
+                )
+                .unwrap();
+                sender.send(request).unwrap();
+            }
+        });
+        Self {
+            url,
+            received,
+            thread,
+        }
+    }
+
     fn received(self) -> Received {
         self.thread.join().unwrap();
         self.received.recv().unwrap()
@@ -130,6 +157,7 @@ fn registry(url: &str, change: impl FnOnce(&mut AiSettings)) -> (tempfile::TempD
     let paths = Paths::with_root(dir.path());
     let anthropic = BackendConfig::Anthropic(AnthropicConfig {
         base_url: format!("{url}/"),
+        api_key_env: "ANTHROPIC_API_KEY".into(),
         ..AnthropicConfig::default()
     });
     let open_ai = BackendConfig::OpenAi(OpenAiConfig {
@@ -397,6 +425,181 @@ fn cancelling_before_the_answer_begins() {
     drop(chat);
     wait.recv_timeout(Duration::from_secs(2))
         .expect("the connection stays open");
+}
+
+#[test]
+fn cancelling_while_a_model_is_looked_up() {
+    let (closed, wait) = flume::bounded(1);
+    let server = Server::start(move |stream| {
+        let _ = stream.read(&mut [0; 1]);
+        closed.send(()).unwrap();
+    });
+    let (_dir, registry) = registry(&server.url, |_| {});
+    let chat = registry.chat(Some("o"), ChatRequest::ask("hi")).unwrap();
+    let request = server
+        .received
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(request.line, "GET /v1/models HTTP/1.1");
+    assert!(!chat.wait_stopped(Duration::ZERO));
+    chat.cancel();
+    wait.recv_timeout(Duration::from_secs(2))
+        .expect("the connection stays open");
+    assert!(chat.wait_stopped(Duration::from_secs(2)));
+    assert_eq!(chat.wait().unwrap_err(), AiError::Cancelled);
+}
+
+const ANSWER: &str = r#"{"model":"m","choices":[{"message":{"content":"Hi","reasoning":"Hm."},"finish_reason":"stop"}]}"#;
+
+#[test]
+fn ollama_picks_a_model_that_can_chat() {
+    let server = Server::json(4, |request| {
+        let body = match (request.line.as_str(), request.body["model"].as_str()) {
+            ("GET /v1/models HTTP/1.1", _) => {
+                r#"{"data":[{"id":"all-minilm"},{"id":"laya"},{"id":"qwen"}]}"#
+            }
+            ("POST /api/show HTTP/1.1", Some("laya")) => r#"{"capabilities":["decision"]}"#,
+            ("POST /api/show HTTP/1.1", Some("qwen")) => {
+                r#"{"capabilities":["completion","tools"]}"#
+            }
+            ("POST /v1/chat/completions HTTP/1.1", Some("qwen")) => ANSWER,
+            other => panic!("{other:?}"),
+        };
+        ("200 OK", body)
+    });
+    let (_dir, registry) = registry(&server.url, |_| {});
+    let chat = registry.chat(Some("o"), ChatRequest::ask("hi")).unwrap();
+    assert_eq!(chat.wait().unwrap().text, "Hi");
+    server.thread.join().unwrap();
+}
+
+#[test]
+fn other_servers_use_their_first_model() {
+    let server = Server::json(3, |request| match request.line.as_str() {
+        "GET /v1/models HTTP/1.1" => ("200 OK", r#"{"data":[{"id":"nomic-embed"},{"id":"a"}]}"#),
+        "POST /v1/chat/completions HTTP/1.1" => ("200 OK", ANSWER),
+        _ => ("404 Not Found", r#"{"error":"unknown path"}"#),
+    });
+    let (_dir, registry) = registry(&server.url, |_| {});
+    let chat = registry.chat(Some("o"), ChatRequest::ask("hi")).unwrap();
+    assert_eq!(chat.wait().unwrap().text, "Hi");
+    let last = server.received.iter().last().unwrap();
+    assert_eq!(last.body["model"], "a");
+}
+
+#[test]
+fn a_server_without_a_chat_model_lists_what_it_has() {
+    let server = Server::json(1, |_| ("200 OK", r#"{"data":[{"id":"nomic-embed"}]}"#));
+    let (_dir, registry) = registry(&server.url, |_| {});
+    let chat = registry.chat(Some("o"), ChatRequest::ask("hi")).unwrap();
+    let error = chat.wait().unwrap_err();
+    assert!(matches!(error, AiError::InvalidConfig { .. }));
+    assert!(error.to_string().contains("nomic-embed"), "{error}");
+}
+
+/// Ask a provider that was written by hand, while every key is in the environment, and return the
+/// credentials the server got.
+fn credentials(config: &str, stored: bool) -> (Option<String>, Option<String>) {
+    let server = Server::reply("400 Bad Request", "", "{}");
+    let config = config.replace("URL", &server.url);
+    let config: ProviderConfig = deck_core::toml::from_str(&config).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with_root(dir.path());
+    let secrets = Secrets::with_env(&paths, |name| Some(format!("env-{name}")));
+    if stored {
+        secrets.set("work", "stored-key").unwrap();
+    }
+    let settings = AiSettings {
+        providers: vec![config],
+        ..AiSettings::default()
+    };
+    let registry = Registry::with_parts(&paths, settings, secrets, Detector::with_dirs([]));
+    let request = ChatRequest::ask("hi").with_model("m");
+    let _ = registry.chat(Some("work"), request).unwrap().wait();
+    let received = server.received();
+    let header = |name| received.header(name).map(str::to_owned);
+    (header("authorization"), header("x-api-key"))
+}
+
+#[test]
+fn vendor_keys_do_not_go_to_other_servers() {
+    let some = |text: &str| Some(text.to_owned());
+    let open_ai = "id = 'work'\nkind = 'open_ai'\nbase_url = 'URL/v1'\n";
+    assert_eq!(
+        credentials(open_ai, true),
+        (some("Bearer stored-key"), None)
+    );
+    let keyless = format!("{open_ai}requires_key = false");
+    assert_eq!(credentials(&keyless, false), (None, None));
+    let named = format!("{open_ai}api_key_env = 'WORK_KEY'");
+    assert_eq!(
+        credentials(&named, true),
+        (some("Bearer env-WORK_KEY"), None)
+    );
+
+    let anthropic = "id = 'work'\nkind = 'anthropic'\nbase_url = 'URL'\n";
+    assert_eq!(credentials(anthropic, true), (None, some("stored-key")));
+    let named = format!("{anthropic}api_key_env = 'WORK_KEY'");
+    assert_eq!(credentials(&named, true), (None, some("env-WORK_KEY")));
+    // Unless the settings ask for it.
+    let token = format!("{anthropic}api_key_env = 'ANTHROPIC_AUTH_TOKEN'");
+    assert_eq!(
+        credentials(&token, true),
+        (some("Bearer env-ANTHROPIC_AUTH_TOKEN"), None)
+    );
+}
+
+#[test]
+fn an_oauth_token_does_not_replace_a_missing_key_elsewhere() {
+    let server = Server::reply("400 Bad Request", "", "{}");
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with_root(dir.path());
+    let secrets = Secrets::with_env(&paths, |name| {
+        (name == "ANTHROPIC_AUTH_TOKEN").then(|| "sk-ant-oat".into())
+    });
+    secrets.set("kimi", "kimi-key").unwrap();
+    let config = BackendConfig::Anthropic(AnthropicConfig {
+        base_url: server.url.clone(),
+        api_key_env: "KIMI_KEY".into(),
+        ..AnthropicConfig::default()
+    });
+    let settings = AiSettings {
+        providers: vec![ProviderConfig::new("kimi", "", config)],
+        ..AiSettings::default()
+    };
+    let registry = Registry::with_parts(&paths, settings, secrets, Detector::with_dirs([]));
+    let _ = registry.chat(None, ChatRequest::ask("hi")).unwrap().wait();
+    let received = server.received();
+    assert_eq!(received.header("x-api-key"), Some("kimi-key"));
+    assert_eq!(received.header("authorization"), None);
+}
+
+#[test]
+fn thinking_can_be_hidden() {
+    for (provider, transcript, text) in [
+        (
+            "a",
+            include_str!("fixtures/anthropic_thinking_fallback.sse"),
+            "Hi.",
+        ),
+        (
+            "o",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Hm.\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "Hi",
+        ),
+    ] {
+        for show in [true, false] {
+            let server = Server::sse(transcript);
+            let (_dir, registry) = registry(&server.url, |own| own.show_thinking = show);
+            let request = ChatRequest::ask("hi").with_model("m");
+            let reply = registry.chat(Some(provider), request).unwrap();
+            let reply = reply.wait().unwrap();
+            assert_eq!(
+                (reply.text.as_str(), !reply.thinking.is_empty()),
+                (text, show)
+            );
+        }
+    }
 }
 
 #[test]

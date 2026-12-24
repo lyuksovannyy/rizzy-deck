@@ -3,6 +3,7 @@
 use crate::{AiError, ChatEvent, Completion, ToolActivity, Usage};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::time::Duration;
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -56,10 +57,15 @@ pub(crate) struct EventSink {
     // `None` once the final event is out, so that the receiver sees the channel close.
     sender: Arc<Mutex<Option<flume::Sender<ChatEvent>>>>,
     cancel: CancelToken,
+    /// Whether the user wants to see the reasoning. Some backends send it regardless.
+    show_thinking: bool,
 }
 
 impl EventSink {
     pub(crate) fn send(&self, event: ChatEvent) {
+        if !self.show_thinking && matches!(event, ChatEvent::ThinkingDelta(_)) {
+            return;
+        }
         let empty =
             matches!(&event, ChatEvent::TextDelta(t) | ChatEvent::ThinkingDelta(t) if t.is_empty());
         if empty {
@@ -97,6 +103,8 @@ impl EventSink {
 #[derive(Clone)]
 pub struct Canceller {
     sink: EventSink,
+    /// Nothing is ever sent. The channel closes when the worker is done.
+    worker: flume::Receiver<()>,
 }
 
 impl Canceller {
@@ -104,6 +112,14 @@ impl Canceller {
     pub fn cancel(&self) {
         self.sink.finish(Err(AiError::Cancelled));
         self.sink.cancel.cancel();
+    }
+
+    /// See [`ChatHandle::wait_stopped`].
+    pub fn wait_stopped(&self, limit: Duration) -> bool {
+        matches!(
+            self.worker.recv_timeout(limit),
+            Err(flume::RecvTimeoutError::Disconnected)
+        )
     }
 }
 
@@ -144,6 +160,7 @@ impl ChatHandle {
     /// Run `work` on its own thread. What it returns becomes the final event.
     pub(crate) fn spawn(
         name: &str,
+        show_thinking: bool,
         work: impl FnOnce(&EventSink, &CancelToken) -> Result<Completion, AiError> + Send + 'static,
     ) -> Result<Self, AiError> {
         // Unbounded, so that neither `cancel` nor the worker ever waits for the reader. An answer is
@@ -153,11 +170,17 @@ impl ChatHandle {
         let sink = EventSink {
             sender: Arc::new(Mutex::new(Some(sender))),
             cancel: cancel.clone(),
+            show_thinking,
         };
-        let canceller = Canceller { sink: sink.clone() };
+        let (alive, worker) = flume::bounded(0);
+        let canceller = Canceller {
+            sink: sink.clone(),
+            worker,
+        };
 
-        /// Ends the stream even if the worker panics.
-        struct Finisher(EventSink);
+        /// Ends the stream even if the worker panics. The sender goes last, which tells
+        /// `wait_stopped` that nothing is left.
+        struct Finisher(EventSink, #[allow(dead_code)] flume::Sender<()>);
         impl Drop for Finisher {
             fn drop(&mut self) {
                 let stopped = AiError::Protocol("the worker stopped unexpectedly".to_owned());
@@ -169,7 +192,7 @@ impl ChatHandle {
         std::thread::Builder::new()
             .name(format!("ai-{name}"))
             .spawn(move || {
-                let finisher = Finisher(sink);
+                let finisher = Finisher(sink, alive);
                 let result = work(&finisher.0, &cancel);
                 // A cancelled read fails in all sorts of ways; the reason is the cancellation.
                 let result = if cancel.is_cancelled() {
@@ -192,7 +215,8 @@ impl ChatHandle {
     ///
     /// Returns at once. Unless the answer had already ended, the next final event is
     /// [`AiError::Cancelled`], and nothing follows it. In the background the connection is shut down,
-    /// or the harness and everything it started is killed.
+    /// or the harness and everything it started is killed; [`wait_stopped`](Self::wait_stopped) waits
+    /// for that.
     pub fn cancel(&self) {
         self.canceller.cancel();
     }
@@ -200,6 +224,15 @@ impl ChatHandle {
     /// A handle that only cancels, for another thread or a button.
     pub fn canceller(&self) -> Canceller {
         self.canceller.clone()
+    }
+
+    /// Block until nothing of the request is left: the connection is closed, the harness has ended or
+    /// was killed, and the worker thread is done. Returns false if that takes longer than `limit`.
+    ///
+    /// Call it after [`cancel`](Self::cancel) before the application exits. A harness gets half a
+    /// second to stop by itself, and nobody would kill it if the process ended before that.
+    pub fn wait_stopped(&self, limit: Duration) -> bool {
+        self.canceller.wait_stopped(limit)
     }
 
     /// Whether the final event was sent. It may still be waiting in the channel.
@@ -250,7 +283,6 @@ impl Drop for ChatHandle {
 mod tests {
     use super::*;
     use crate::StopReason;
-    use std::time::Duration;
 
     fn done() -> Completion {
         Completion {
@@ -261,7 +293,7 @@ mod tests {
 
     #[test]
     fn collects_an_answer() {
-        let chat = ChatHandle::spawn("test", |sink, _| {
+        let chat = ChatHandle::spawn("test", true, |sink, _| {
             sink.send(ChatEvent::TextDelta("a".into()));
             sink.send(ChatEvent::TextDelta(String::new()));
             sink.send(ChatEvent::ThinkingDelta("t".into()));
@@ -274,9 +306,36 @@ mod tests {
     }
 
     #[test]
+    fn thinking_can_be_hidden() {
+        let chat = ChatHandle::spawn("test", false, |sink, _| {
+            sink.send(ChatEvent::ThinkingDelta("t".into()));
+            sink.send(ChatEvent::TextDelta("a".into()));
+            Ok(done())
+        })
+        .unwrap();
+        let reply = chat.wait().unwrap();
+        assert_eq!((reply.text.as_str(), reply.thinking.as_str()), ("a", ""));
+    }
+
+    #[test]
+    fn waits_for_the_worker_and_not_just_the_event() {
+        let (go, wait) = flume::bounded::<()>(0);
+        let chat = ChatHandle::spawn("test", true, move |_, _| {
+            let _ = wait.recv();
+            Ok(done())
+        })
+        .unwrap();
+        chat.cancel();
+        assert!(chat.is_finished());
+        assert!(!chat.wait_stopped(Duration::from_millis(50)));
+        drop(go);
+        assert!(chat.wait_stopped(Duration::from_secs(5)));
+    }
+
+    #[test]
     fn nothing_follows_cancelled() {
         let (go, wait) = flume::bounded::<()>(0);
-        let chat = ChatHandle::spawn("test", move |sink, cancel| {
+        let chat = ChatHandle::spawn("test", true, move |sink, cancel| {
             cancel.on_cancel(move || drop(go));
             let _ = wait.recv();
             sink.send(ChatEvent::TextDelta("late".into()));
@@ -292,7 +351,7 @@ mod tests {
     #[test]
     fn dropping_the_handle_cancels() {
         let (stopped, wait) = flume::bounded(1);
-        let chat = ChatHandle::spawn("test", move |_, cancel| {
+        let chat = ChatHandle::spawn("test", true, move |_, cancel| {
             cancel.on_cancel(move || stopped.send(()).unwrap());
             Ok(done())
         })
@@ -307,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_panic_ends_the_stream() {
-        let chat = ChatHandle::spawn("test", |_, _| panic!("on purpose")).unwrap();
+        let chat = ChatHandle::spawn("test", true, |_, _| panic!("on purpose")).unwrap();
         assert!(matches!(chat.wait(), Err(AiError::Protocol(_))));
     }
 }

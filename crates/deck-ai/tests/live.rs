@@ -58,23 +58,88 @@ fn answers(id: &str) {
     assert!(text.contains("391"), "{text}");
 }
 
+/// The process groups started by this process: one for each running harness.
+#[cfg(unix)]
+fn groups() -> Vec<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .output()
+        .unwrap();
+    let own = std::process::id();
+    let output = String::from_utf8(output.stdout).unwrap();
+    let row = |line: &str| -> Vec<u32> {
+        let words = line.split_whitespace();
+        words.map(|word| word.parse().unwrap()).collect()
+    };
+    let rows = output.lines().map(row);
+    rows.filter(|row| row[1] == own && row[0] == row[2])
+        .map(|row| row[0])
+        .collect()
+}
+
+/// Whether anything is left of a process group.
+#[cfg(unix)]
+fn group_exists(group: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-o", "pgid=,stat="])
+        .output()
+        .unwrap();
+    let output = String::from_utf8(output.stdout).unwrap();
+    output.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        // A zombie whose parent did not collect it yet is as good as gone.
+        words.next() == Some(&group.to_string()) && !words.next().unwrap().starts_with('Z')
+    })
+}
+
+/// Cancelling ends the event stream at once whether or not the backend stops, so look at that too.
 fn cancels(id: &str) {
     let (_dir, registry) = registry();
     let mut request = ChatRequest::ask("Write a very long story about a marmot.");
     request.model = model(id);
     let chat = registry.chat(Some(id), request).unwrap();
     std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !chat.wait_stopped(Duration::ZERO),
+        "{id} ended too early to be cancelled"
+    );
+    #[cfg(unix)]
+    let groups = groups();
+    #[cfg(unix)]
+    if HarnessKind::ALL.iter().any(|kind| kind.id() == id) {
+        assert_eq!(groups.len(), 1, "{id}");
+    }
+    let canceller = chat.canceller();
     let start = Instant::now();
     chat.cancel();
     assert_eq!(chat.wait().unwrap_err(), AiError::Cancelled);
     assert!(start.elapsed() < Duration::from_millis(200));
+    assert!(
+        canceller.wait_stopped(Duration::from_secs(3)),
+        "the worker of {id} still runs"
+    );
+    println!("{id}: stopped after {:?}", start.elapsed());
+    #[cfg(unix)]
+    for group in groups {
+        while group_exists(group) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{id}: group {group} still runs"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
+
+/// One test at a time: `cancels` looks at the child processes.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 macro_rules! live {
     ($($name:ident: $id:literal,)*) => {$(
         #[test]
         #[ignore = "needs the real backend"]
         fn $name() {
+            let _alone = ALONE.lock().unwrap_or_else(|error| error.into_inner());
             answers($id);
             cancels($id);
         }
@@ -101,6 +166,7 @@ live! {
 #[test]
 #[ignore = "runs the installed programs"]
 fn detection() {
+    let _alone = ALONE.lock().unwrap_or_else(|error| error.into_inner());
     let (_dir, registry) = registry();
     let start = Instant::now();
     for (kind, install) in registry.detector().detect_all() {
@@ -121,6 +187,7 @@ fn detection() {
 #[test]
 #[ignore = "runs the installed programs and asks a local Ollama"]
 fn model_lists() {
+    let _alone = ALONE.lock().unwrap_or_else(|error| error.into_inner());
     let (_dir, registry) = registry();
     let installed = |kind: HarnessKind| registry.detector().find(kind.program()).is_some();
     for kind in HarnessKind::ALL.into_iter().filter(|kind| installed(*kind)) {
