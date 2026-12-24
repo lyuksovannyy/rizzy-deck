@@ -27,7 +27,8 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-input` | Input simulation and focused-window detection |
 | `deck-macros` | Macro model and engine (pushie-compatible) |
 | `deck-dsp` | Effects, voice changers, meters, spectrum (pure DSP, no I/O) |
-| `deck-audio` | Devices, virtual devices, app routing, the mixer graph |
+| `deck-audio` | Devices, streams, resampling, the mixer graph (channels, monitor and stream mixes), meters |
+| `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
 | `deck-soundpad` | Sound library, decoding, playback voices |
 | `deck-capture` | Screen, window, camera and audio capture per OS |
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay |
@@ -73,8 +74,8 @@ never a literal in a view.
   `cargo test -p <crate>`, and `cargo check -p <crate> --target x86_64-pc-windows-gnu`. The macOS target
   (`aarch64-apple-darwin`) is installed too; check it when the crate has no C dependency that needs the SDK.
 - Reference code on this machine (read-only): the Sunbird call recorder at
-  `~/.t3/scratch/2026-12-22-can-you-make-sunbird-discord-35c0f079`, and clones of pushie and beamie under
-  the session scratchpad when a task names them.
+  `~/.t3/scratch/2026-12-22-can-you-make-sunbird-discord-35c0f079`, and clones of pushie and beamie at
+  `~/.cache/rizzy-deck/ref/`. `~/.cache/rizzy-deck/ref/core-api.md` summarizes `deck-core`'s public API.
 
 ## Building on this machine
 
