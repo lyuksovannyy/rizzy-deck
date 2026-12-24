@@ -1,0 +1,321 @@
+//! What goes into and comes out of the manager.
+
+use crate::HotkeyError;
+use deck_core::keys::Modifiers;
+use deck_core::paths::Paths;
+use deck_core::shortcut::{Shortcut, Trigger};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// One of the ways to get a system-wide shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    /// Linux: the desktop itself, through the XDG GlobalShortcuts portal. Keys only.
+    Portal,
+    /// Linux: reading `/dev/input`. Keys and mouse buttons, on any desktop.
+    Evdev,
+    /// Linux: an X11 server. Grabs keys and watches mouse buttons.
+    X11,
+    /// Windows: `RegisterHotKey`. Keys only.
+    WindowsHotkey,
+    /// Windows: low-level keyboard and mouse hooks.
+    WindowsHook,
+    /// macOS: `RegisterEventHotKey`. Keys only, needs no permission.
+    MacHotkey,
+    /// macOS: a `CGEventTap`. Keys and mouse buttons, needs a permission.
+    MacEventTap,
+}
+
+impl BackendKind {
+    /// A name for people.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Portal => "Desktop shortcuts (XDG portal)",
+            Self::Evdev => "Input devices (evdev)",
+            Self::X11 => "X11",
+            Self::WindowsHotkey => "Windows hotkey",
+            Self::WindowsHook => "Windows input hook",
+            Self::MacHotkey => "macOS hotkey",
+            Self::MacEventTap => "macOS event tap",
+        }
+    }
+
+    /// Whether a shortcut served this way is kept from the focused program. Otherwise that
+    /// program sees the key or click too.
+    pub fn consumes(self, shortcut: Shortcut) -> bool {
+        match self {
+            Self::Portal | Self::WindowsHotkey | Self::MacHotkey => true,
+            Self::X11 => !is_observed_only(shortcut),
+            Self::Evdev | Self::WindowsHook | Self::MacEventTap => false,
+        }
+    }
+}
+
+impl fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.title())
+    }
+}
+
+/// Mouse buttons, and modifier keys on their own (push-to-talk on the right Ctrl). No system can
+/// claim these for one program, only watch them.
+pub(crate) fn is_observed_only(shortcut: Shortcut) -> bool {
+    match shortcut.trigger {
+        Trigger::Mouse(_) => true,
+        Trigger::Key(key) => key.as_modifier().is_some(),
+    }
+}
+
+/// Down or up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyState {
+    /// The key or button went down.
+    Pressed,
+    /// It came up again.
+    Released,
+}
+
+impl HotkeyState {
+    pub(crate) const fn from_down(down: bool) -> Self {
+        if down { Self::Pressed } else { Self::Released }
+    }
+}
+
+/// A registered shortcut was pressed or released.
+///
+/// The two always alternate for one id, starting with [`HotkeyState::Pressed`]. A key that
+/// repeats while held does not press again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyEvent {
+    /// The id given to [`register`](crate::HotkeyManager::register).
+    pub id: String,
+    /// What happened.
+    pub state: HotkeyState,
+    /// When. [`MediaClock::at`](deck_core::media::MediaClock::at) converts it to a media time.
+    pub at: Instant,
+}
+
+/// Any key or mouse button, for a macro recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawEvent {
+    /// The key or button.
+    pub input: Trigger,
+    /// What happened. Repeats of a held key are left out.
+    pub state: HotkeyState,
+    /// When.
+    pub at: Instant,
+}
+
+/// A shortcut to register.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeySpec {
+    /// Names the binding in events. The desktop remembers the user's changes under it, so keep it
+    /// the same between runs.
+    pub id: String,
+    /// The keys.
+    pub shortcut: Shortcut,
+    /// What it does, for the desktop's own shortcut settings.
+    pub description: String,
+}
+
+impl HotkeySpec {
+    /// A shortcut from its parts.
+    pub fn new(id: impl Into<String>, shortcut: Shortcut, description: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            shortcut,
+            description: description.into(),
+        }
+    }
+}
+
+/// How far a binding has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingState {
+    /// Being set up; wait a moment.
+    Starting,
+    /// The desktop is asking the user, and nothing else can serve it meanwhile.
+    WaitingForUser,
+    /// It works.
+    Active,
+    /// The user took its keys away in the desktop's settings.
+    Disabled,
+    /// It does not work; [`BindingStatus::reason`] says why.
+    Failed,
+}
+
+/// What one backend made of a binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackendAttempt {
+    /// The backend.
+    pub backend: BackendKind,
+    /// How far it has come.
+    pub state: BindingState,
+    /// The reason, and what to do about it. Empty while starting and when there is nothing to say.
+    pub message: String,
+}
+
+/// The state of one binding, for the user interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BindingStatus {
+    /// The id it was registered with.
+    pub id: String,
+    /// What it does.
+    pub description: String,
+    /// The shortcut that was asked for.
+    pub shortcut: Shortcut,
+    /// The keys that really trigger it, as the desktop words them, if the desktop has a say.
+    pub effective_text: Option<String>,
+    /// The same as a shortcut, unless the desktop's wording cannot be understood. It differs from
+    /// [`Self::shortcut`] after the user changed the keys in the desktop's settings.
+    pub effective: Option<Shortcut>,
+    /// How far it has come.
+    pub state: BindingState,
+    /// The backend that serves it. Only with [`BindingState::Active`].
+    pub backend: Option<BackendKind>,
+    /// Whether the focused program is kept from seeing the shortcut.
+    pub consumed: bool,
+    /// Why it is served the way it is, or not at all, in words for the user.
+    pub reason: String,
+    /// Every backend that was tried, best first.
+    pub attempts: Vec<BackendAttempt>,
+}
+
+/// Whether a backend can be used on this system.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackendStatus {
+    /// The backend.
+    pub backend: BackendKind,
+    /// Whether it can work.
+    pub available: bool,
+    /// What it is good for, or what is missing and how to get it.
+    pub message: String,
+}
+
+/// A snapshot from [`status`](crate::HotkeyManager::status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HotkeyStatus {
+    /// Every binding, by id.
+    pub bindings: Vec<BindingStatus>,
+    /// Every backend of this system, best first.
+    pub backends: Vec<BackendStatus>,
+    /// Why shortcuts cannot be recorded here, if so.
+    pub capture_problem: Option<String>,
+}
+
+impl HotkeyStatus {
+    /// The binding with this id.
+    pub fn binding(&self, id: &str) -> Option<&BindingStatus> {
+        self.bindings.iter().find(|binding| binding.id == id)
+    }
+}
+
+/// Writes the desktop entry that Linux desktops need to know the app by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopEntry {
+    /// The command line (`Exec`).
+    pub exec: String,
+    /// The icon's name or path.
+    pub icon: String,
+    /// Keeps it out of the application menus.
+    pub hidden: bool,
+}
+
+/// How a [`HotkeyManager`](crate::HotkeyManager) works.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct HotkeyConfig {
+    /// The app's reverse-domain id, `io.github.someone.App`.
+    ///
+    /// On Linux the portal files the shortcuts under it and only accepts it if
+    /// `<app_id>.desktop` is installed. Use the app's own: KDE keeps one list per id, and programs
+    /// that share an id delete each other's shortcuts.
+    pub app_id: String,
+    /// The app's name, for messages and a generated desktop entry.
+    pub app_name: String,
+    /// Creates `<app_id>.desktop` in the user's applications directory when no such entry is
+    /// installed. An existing entry is never changed.
+    pub desktop_entry: Option<DesktopEntry>,
+    /// Where to remember what was registered with the desktop. `None` remembers nothing, and the
+    /// desktop then may ask the user again after a restart if they changed the keys there.
+    pub state_dir: Option<PathBuf>,
+    /// The backends to try, best first. Empty picks them for the system.
+    pub backends: Vec<BackendKind>,
+    /// Accepts shortcuts that [`Shortcut::is_valid_global`] warns about, such as a plain letter.
+    pub allow_any_shortcut: bool,
+    /// Input devices whose name starts with one of these are not read (Linux). The virtual devices
+    /// a macro types with belong here, or macros could trigger each other.
+    pub ignored_devices: Vec<String>,
+    /// Lets macOS show its permission prompt when a shortcut needs one.
+    pub ask_for_permission: bool,
+}
+
+impl HotkeyConfig {
+    /// The defaults, remembering the desktop's shortcuts in deck-core's state directory.
+    pub fn new(app_id: impl Into<String>, app_name: impl Into<String>) -> Self {
+        Self {
+            app_id: app_id.into(),
+            app_name: app_name.into(),
+            desktop_entry: None,
+            state_dir: Paths::resolve().ok().map(|paths| paths.state_dir),
+            backends: Vec::new(),
+            allow_any_shortcut: false,
+            ignored_devices: vec![deck_core::paths::APP_DIR.to_owned()],
+            ask_for_permission: true,
+        }
+    }
+
+    /// Sets [`Self::desktop_entry`].
+    pub fn with_desktop_entry(mut self, entry: DesktopEntry) -> Self {
+        self.desktop_entry = Some(entry);
+        self
+    }
+
+    /// Sets [`Self::state_dir`].
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
+    }
+
+    /// Sets [`Self::backends`].
+    pub fn with_backends(mut self, backends: impl IntoIterator<Item = BackendKind>) -> Self {
+        self.backends = backends.into_iter().collect();
+        self
+    }
+}
+
+/// How to record a shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureOptions {
+    /// How long to wait.
+    pub timeout: Duration,
+    /// Keeps the keys from every other program meanwhile, so that recording Super+Space does not
+    /// open the launcher that has it now. Mice are not affected. On macOS this needs the
+    /// Accessibility permission and is skipped without it.
+    pub exclusive: bool,
+    /// Accepts a modifier tapped on its own, such as the right Ctrl for push-to-talk.
+    pub modifier_keys: bool,
+}
+
+impl CaptureOptions {
+    /// Watches only, for this long.
+    pub const fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            exclusive: false,
+            modifier_keys: false,
+        }
+    }
+}
+
+/// What a recording has seen so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaptureProgress {
+    Held(Modifiers),
+    Done(Result<Shortcut, HotkeyError>),
+}
