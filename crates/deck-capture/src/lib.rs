@@ -78,6 +78,8 @@ mod linux;
 mod source;
 mod stream;
 mod tokens;
+#[cfg(windows)]
+mod win;
 
 pub use error::CaptureError;
 pub use source::{
@@ -93,6 +95,8 @@ use tokens::TokenStore;
 
 #[cfg(target_os = "linux")]
 use linux::LinuxPlatform as NativePlatform;
+#[cfg(windows)]
+use win::WindowsPlatform as NativePlatform;
 
 /// What an OS module provides.
 trait Platform {
