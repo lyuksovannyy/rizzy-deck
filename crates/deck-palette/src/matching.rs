@@ -47,6 +47,8 @@ pub struct Matched {
 pub struct TextMatcher {
     lower: String,
     words: Vec<Word>,
+    /// Whether the query has something that no text can match.
+    hopeless: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,36 +63,46 @@ struct Word {
 impl TextMatcher {
     /// Prepares `query`.
     pub fn new(query: &str) -> Self {
-        let words = query
-            .split_whitespace()
-            .filter_map(|word| {
-                let matcher = FuzzyMatcher::new(word);
-                if matcher.is_empty() {
-                    return None;
-                }
-                let perfect = f64::from(matcher.matches(word)?.score);
-                Some(Word {
-                    matcher,
-                    perfect,
-                    weight: word.chars().count() as f64,
-                })
-            })
-            .collect();
+        let lower = query.trim().to_lowercase();
+        let mut words = Vec::new();
+        let mut hopeless = false;
+        for word in query.split_whitespace() {
+            let matcher = FuzzyMatcher::new(word);
+            // Nothing but accents, which are ignored.
+            if matcher.is_empty() {
+                continue;
+            }
+            // A word longer than what the matcher reads of a text does not even match itself.
+            let Some(itself) = matcher.matches(word) else {
+                hopeless = true;
+                break;
+            };
+            words.push(Word {
+                matcher,
+                perfect: f64::from(itself.score),
+                weight: word.chars().count() as f64,
+            });
+        }
+        hopeless |= words.is_empty() && !lower.is_empty();
         Self {
-            lower: query.trim().to_lowercase(),
+            lower,
             words,
+            hopeless,
         }
     }
 
-    /// Whether everything matches.
+    /// Whether the query is empty, so that everything matches.
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
+        self.words.is_empty() && !self.hopeless
     }
 
     /// Matches a row, or returns `None` when a word of the query is in none of its texts.
     pub fn matches(&self, title: &str, fields: &[Field<'_>]) -> Option<Matched> {
         if self.is_empty() {
             return Some(Matched::default());
+        }
+        if self.hopeless {
+            return None;
         }
         let mut indices = Vec::new();
         let (mut total, mut weights) = (0.0, 0.0);
@@ -199,5 +211,16 @@ mod tests {
     #[test]
     fn an_empty_query_matches_with_zero() {
         assert_eq!(score("  ", "Anything", &[]), Some(0.0));
+    }
+
+    #[test]
+    fn a_huge_word_matches_nothing() {
+        let huge = "x".repeat(deck_core::fuzzy::MAX_CANDIDATE_CHARS + 1);
+        assert!(!TextMatcher::new(&huge).is_empty());
+        assert_eq!(score(&huge, "Anything", &["x"]), None);
+        assert_eq!(score(&huge, &huge, &[]), None);
+        assert_eq!(score(&format!("any {huge}"), "Anything", &[]), None);
+        assert_eq!(score("\u{301}", "Anything", &[]), None);
+        assert!(score("any \u{301}", "Anything", &[]).is_some());
     }
 }
