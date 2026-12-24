@@ -1,0 +1,363 @@
+//! KDE Plasma. Wayland clients cannot see each other's windows, but KWin runs scripts that can. The
+//! script in `kwin.js` is loaded over D-Bus, listens to KWin's signals, and calls back over D-Bus.
+
+use super::with_process;
+use crate::error::{InputError, Result};
+use crate::window::{FocusedWindow, Publisher, WindowEvents, WindowWatcher, events};
+use parking_lot::{Condvar, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use zbus::blocking::{Connection, MessageIterator, connection};
+
+const SERVICE: &str = "KWin";
+const KWIN: &str = "org.kde.KWin";
+const SCRIPTING: &str = "org.kde.kwin.Scripting";
+const OBJECT: &str = "/org/rizzydeck/WindowWatcher";
+const INTERFACE: &str = "org.rizzydeck.WindowWatcher";
+const SCRIPT: &str = include_str!("kwin.js");
+const SCRIPT_PREFIX: &str = "rizzy-deck-window-watcher-";
+
+/// How long KWin gets to load the script and report for the first time.
+const FIRST_REPORT: Duration = Duration::from_secs(3);
+
+fn error(error: zbus::Error) -> InputError {
+    InputError::service(SERVICE, error)
+}
+
+/// Watches the focused window of KWin.
+pub struct KdeWatcher(Arc<Inner>);
+
+struct Inner {
+    connection: Connection,
+    shared: Arc<Shared>,
+    script: Script,
+}
+
+/// What the script reported.
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    reported: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// `None` until the first report.
+    window: Option<Option<FocusedWindow>>,
+    listeners: Vec<Publisher>,
+}
+
+impl Shared {
+    fn report(&self, window: Option<FocusedWindow>) {
+        let mut state = self.state.lock();
+        state.window = Some(window.clone());
+        state
+            .listeners
+            .retain_mut(|listener| listener.publish(window.clone()));
+        self.reported.notify_all();
+    }
+}
+
+/// The D-Bus object that the script calls.
+struct Receiver(Arc<Shared>);
+
+#[zbus::interface(name = "org.rizzydeck.WindowWatcher")]
+impl Receiver {
+    /// Everything is a string, because KWin guesses the D-Bus types of numbers.
+    fn focused(&self, exists: String, app_id: String, title: String, pid: String) {
+        let window = (!exists.is_empty()).then(|| with_process(app_id, title, pid.parse().ok()));
+        self.0.report(window);
+    }
+}
+
+/// The script file, and the name of the script in KWin.
+struct Script {
+    name: String,
+    path: PathBuf,
+}
+
+impl Script {
+    fn write(directory: &Path, service: &str) -> std::io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        std::fs::create_dir_all(directory)?;
+        let name = format!(
+            "{SCRIPT_PREFIX}{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = directory.join(format!("{name}.js"));
+        let text = SCRIPT
+            .replace("SERVICE", &format!("{service:?}"))
+            .replace("PATH", &format!("{OBJECT:?}"))
+            .replace("INTERFACE", &format!("{INTERFACE:?}"));
+        std::fs::write(&path, text)?;
+        Ok(Self { name, path })
+    }
+
+    /// Loads and starts the script.
+    fn load(&self, connection: &Connection) -> zbus::Result<()> {
+        // KWin refuses a name it knows already.
+        self.unload(connection)?;
+        let id: i32 = connection
+            .call_method(
+                Some(KWIN),
+                "/Scripting",
+                Some(SCRIPTING),
+                "loadScript",
+                &(self.path.to_string_lossy(), &self.name),
+            )?
+            .body()
+            .deserialize()?;
+        if id < 0 {
+            return Err(zbus::Error::Failure("it did not load the script".into()));
+        }
+        // Plasma 6 has the first path, Plasma 5 the second.
+        let run = |path: String| {
+            connection.call_method(Some(KWIN), path, Some("org.kde.kwin.Script"), "run", &())
+        };
+        run(format!("/Scripting/Script{id}")).or_else(|_| run(format!("/{id}")))?;
+        Ok(())
+    }
+
+    fn unload(&self, connection: &Connection) -> zbus::Result<()> {
+        unload(connection, &self.name)
+    }
+}
+
+fn unload(connection: &Connection, name: &str) -> zbus::Result<()> {
+    connection
+        .call_method(
+            Some(KWIN),
+            "/Scripting",
+            Some(SCRIPTING),
+            "unloadScript",
+            &(name,),
+        )
+        .map(drop)
+}
+
+/// The process that wrote a script file, if it is one of ours.
+fn script_owner(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix(SCRIPT_PREFIX)?.strip_suffix(".js")?;
+    rest.split_once('-')?.0.parse().ok()
+}
+
+/// Removes scripts of processes that ended without cleaning up.
+fn remove_stale(connection: &Connection, directory: &Path) {
+    let Ok(files) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let Some(owner) = script_owner(&name) else {
+            continue;
+        };
+        if !Path::new(&format!("/proc/{owner}")).exists() {
+            log::debug!("removing the KWin script {name} of an ended process");
+            let _ = unload(connection, name.trim_end_matches(".js"));
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+impl KdeWatcher {
+    /// Loads the script into KWin and waits for its first report.
+    pub fn open() -> Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let connection = connection::Builder::session()
+            .and_then(|builder| {
+                builder
+                    .method_timeout(Duration::from_secs(5))
+                    .serve_at(OBJECT, Receiver(shared.clone()))?
+                    .build()
+            })
+            .map_err(error)?;
+        let service = connection
+            .unique_name()
+            .ok_or_else(|| InputError::service(SERVICE, "the D-Bus session gave no name"))?
+            .to_string();
+        let directory = std::env::var_os("XDG_RUNTIME_DIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("rizzy-deck");
+        remove_stale(&connection, &directory);
+        let script = Script::write(&directory, &service)
+            .map_err(|error| InputError::os("writing the KWin script", error))?;
+        // From here on, dropping `watcher` cleans up.
+        let watcher = Self(Arc::new(Inner {
+            connection,
+            shared,
+            script,
+        }));
+        watcher
+            .0
+            .script
+            .load(&watcher.0.connection)
+            .map_err(|e| match e {
+                zbus::Error::MethodError(ref name, ..)
+                    if name.as_str().ends_with("ServiceUnknown") =>
+                {
+                    InputError::unsupported(
+                        "finding the focused window on KDE Plasma",
+                        "KWin is not running in this session",
+                    )
+                }
+                e => error(e),
+            })?;
+        watcher.0.reload_after_restarts()?;
+
+        let mut state = watcher.0.shared.state.lock();
+        if state.window.is_none() {
+            let timeout = watcher.0.shared.reported.wait_for(&mut state, FIRST_REPORT);
+            if timeout.timed_out() && state.window.is_none() {
+                return Err(InputError::service(
+                    SERVICE,
+                    "the script was loaded but did not report; \
+                     see: journalctl --user -b | grep kwin",
+                ));
+            }
+        }
+        drop(state);
+        Ok(watcher)
+    }
+}
+
+impl Inner {
+    /// KWin forgets the script when it restarts. This loads it again.
+    fn reload_after_restarts(&self) -> Result<()> {
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .and_then(|rule| rule.interface("org.freedesktop.DBus"))
+            .and_then(|rule| rule.member("NameOwnerChanged"))
+            .and_then(|rule| rule.arg(0, KWIN))
+            .map_err(error)?
+            .build();
+        let connection = self.connection.clone();
+        let changes = MessageIterator::for_match_rule(rule, &connection, None).map_err(error)?;
+        let script = Script {
+            name: self.script.name.clone(),
+            path: self.script.path.clone(),
+        };
+        std::thread::Builder::new()
+            .name("deck-kwin-restarts".into())
+            .spawn(move || {
+                // Ends when `Inner::drop` closes the connection.
+                for change in changes {
+                    let Ok(change) = change else { break };
+                    let Ok((_, _, owner)) = change.body().deserialize::<(String, String, String)>()
+                    else {
+                        continue;
+                    };
+                    if owner.is_empty() {
+                        continue;
+                    }
+                    log::info!("KWin restarted, loading the window script again");
+                    if let Err(error) = script.load(&connection) {
+                        log::warn!("could not load the window script again: {error}");
+                    }
+                }
+            })
+            .map_err(|error| InputError::os("starting a thread for KWin", error))?;
+        Ok(())
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Err(error) = self.script.unload(&self.connection) {
+            log::debug!("could not unload the KWin script: {error}");
+        }
+        let _ = std::fs::remove_file(&self.script.path);
+        let _ = self.connection.clone().close();
+    }
+}
+
+impl WindowWatcher for KdeWatcher {
+    fn backend(&self) -> &'static str {
+        "kwin"
+    }
+
+    fn current(&self) -> Result<Option<FocusedWindow>> {
+        Ok(self.0.shared.state.lock().window.clone().flatten())
+    }
+
+    fn watch(&self) -> Result<WindowEvents> {
+        // The stream keeps the script alive, even after the watcher is dropped.
+        let inner = self.0.clone();
+        let (mut publisher, events) = events(move || drop(inner));
+        let mut state = self.0.shared.state.lock();
+        publisher.publish(state.window.clone().flatten());
+        state.listeners.push(publisher);
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_gets_its_addresses() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = Script::write(directory.path(), ":1.42").unwrap();
+        let text = std::fs::read_to_string(&script.path).unwrap();
+        assert!(
+            text.contains(
+                r#"callDBus(":1.42", "/org/rizzydeck/WindowWatcher", "org.rizzydeck.WindowWatcher", "Focused""#
+            ),
+            "{text}"
+        );
+        let file = script.path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(script_owner(file), Some(std::process::id()));
+        assert_eq!(script_owner("other.js"), None);
+        assert_eq!(script_owner("rizzy-deck-window-watcher-x-1.js"), None);
+    }
+
+    #[test]
+    fn reports_reach_everyone() {
+        let shared = Shared::default();
+        let (publisher, events) = events(|| {});
+        shared.state.lock().listeners.push(publisher);
+        let window = with_process("app".into(), "one".into(), None);
+        shared.report(Some(window.clone()));
+        shared.report(Some(window.clone()));
+        shared.report(None);
+        assert_eq!(events.try_recv(), Ok(Some(window)));
+        assert_eq!(events.try_recv(), Ok(None));
+        drop(events);
+        shared.report(None);
+        assert!(shared.state.lock().listeners.is_empty());
+        assert_eq!(shared.state.lock().window, Some(None));
+    }
+
+    #[test]
+    #[ignore = "needs KDE Plasma"]
+    fn kwin_reports_the_focused_window() {
+        let watcher = KdeWatcher::open().unwrap();
+        println!("{:?}", watcher.current().unwrap());
+        let events = watcher.watch().unwrap();
+        assert_eq!(events.recv().unwrap(), watcher.current().unwrap());
+        let name = watcher.0.script.name.clone();
+        let loaded = || -> bool {
+            Connection::session()
+                .unwrap()
+                .call_method(
+                    Some(KWIN),
+                    "/Scripting",
+                    Some(SCRIPTING),
+                    "isScriptLoaded",
+                    &(&name,),
+                )
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap()
+        };
+        drop(watcher);
+        assert!(loaded(), "the stream keeps the script");
+        drop(events);
+        assert!(!loaded(), "nothing stays behind in KWin");
+    }
+}
