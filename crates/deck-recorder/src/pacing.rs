@@ -94,8 +94,7 @@ impl FrameRate {
 
     /// When frame `index` begins, counted from frame 0.
     pub fn time_of(self, index: u64) -> Duration {
-        let nanos =
-            u128::from(index) * u128::from(self.den) * 1_000_000_000 / u128::from(self.num);
+        let nanos = u128::from(index) * u128::from(self.den) * 1_000_000_000 / u128::from(self.num);
         Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
     }
 

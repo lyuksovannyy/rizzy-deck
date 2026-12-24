@@ -22,8 +22,14 @@ fn noise(width: u32, height: u32, format: PixelFormat) -> VideoFrame {
 /// The same picture at another address, like the next frame of a live source.
 fn fresh(frame: &VideoFrame) -> VideoFrame {
     let data = Bytes::copy_from_slice(frame.data());
-    VideoFrame::packed(frame.width(), frame.height(), frame.format(), data, frame.pts())
-        .expect("the same size")
+    VideoFrame::packed(
+        frame.width(),
+        frame.height(),
+        frame.format(),
+        data,
+        frame.pts(),
+    )
+    .expect("the same size")
 }
 
 fn item(id: &str, x: f32, y: f32, width: f32, height: f32) -> SceneItem {
@@ -48,12 +54,18 @@ fn time(name: &str, items: Vec<SceneItem>, still: bool, frame: impl Fn(&str) -> 
                     unreachable!("only cameras are used here")
                 };
                 let frame = frame(id.as_str());
-                (item.source.clone(), if still { frame } else { fresh(&frame) })
+                (
+                    item.source.clone(),
+                    if still { frame } else { fresh(&frame) },
+                )
             })
             .collect();
         let start = Instant::now();
         let out = compositor.render(&scene, CanvasSize::FULL_HD, Duration::ZERO, |spec| {
-            frames.iter().find(|(s, _)| s == spec).map(|(_, f)| f.clone())
+            frames
+                .iter()
+                .find(|(s, _)| s == spec)
+                .map(|(_, f)| f.clone())
         });
         spent.push(start.elapsed());
         drop(out);
@@ -87,12 +99,42 @@ fn main() {
 
     time("1080p display 1:1", vec![full("hd")], false, pick);
     time("1080p NV12 source 1:1", vec![full("hd nv12")], false, pick);
-    time("2160p display shrunk to 1080p", vec![full("uhd")], false, pick);
-    time("720p camera enlarged to 1080p", vec![full("camera")], false, pick);
-    time("1080p display + rounded camera", vec![full("hd"), corner.clone()], false, pick);
-    time("2160p display + rounded camera", vec![full("uhd"), corner.clone()], false, pick);
-    time("the same without new frames", vec![full("uhd"), corner], true, pick);
-    time("1080p + 1080p at half opacity", vec![full("camera"), faded], false, pick);
+    time(
+        "2160p display shrunk to 1080p",
+        vec![full("uhd")],
+        false,
+        pick,
+    );
+    time(
+        "720p camera enlarged to 1080p",
+        vec![full("camera")],
+        false,
+        pick,
+    );
+    time(
+        "1080p display + rounded camera",
+        vec![full("hd"), corner.clone()],
+        false,
+        pick,
+    );
+    time(
+        "2160p display + rounded camera",
+        vec![full("uhd"), corner.clone()],
+        false,
+        pick,
+    );
+    time(
+        "the same without new frames",
+        vec![full("uhd"), corner],
+        true,
+        pick,
+    );
+    time(
+        "1080p + 1080p at half opacity",
+        vec![full("camera"), faded],
+        false,
+        pick,
+    );
     time("1080p turned by 90 degrees", vec![turned], false, pick);
 
     let mut out = Vec::new();
@@ -105,5 +147,8 @@ fn main() {
         .collect();
     spent.sort();
     let median = spent[100].as_secs_f64() * 1e3;
-    println!("{:44} median {median:5.2} ms", "1080p BGRA to NV12 for the encoder");
+    println!(
+        "{:44} median {median:5.2} ms",
+        "1080p BGRA to NV12 for the encoder"
+    );
 }

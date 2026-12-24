@@ -240,7 +240,12 @@ impl Encoder {
     }
 
     /// Arguments for the video stream of the output.
-    pub(crate) fn output_args(&self, quality: Quality, size: (u32, u32), rate: FrameRate) -> Vec<String> {
+    pub(crate) fn output_args(
+        &self,
+        quality: Quality,
+        size: (u32, u32),
+        rate: FrameRate,
+    ) -> Vec<String> {
         use VideoCodec::{Av1, H264, Hevc};
         let pick = |values: [u32; 4]| {
             let value = match quality {
@@ -284,7 +289,9 @@ impl Encoder {
                     Av1 => pick([160, 120, 90, 60]),
                     _ => pick([30, 25, 21, 17]),
                 };
-                add(&["-quality", "balanced", "-rc", "cqp", "-qp_i", &qp, "-qp_p", &qp]);
+                add(&[
+                    "-quality", "balanced", "-rc", "cqp", "-qp_i", &qp, "-qp_p", &qp,
+                ]);
                 add(&["-forced_idr", "1"]);
             }
             Backend::VideoToolbox => {
@@ -390,16 +397,25 @@ impl AudioFileFormat {
         }
     }
 
-    pub(crate) fn args(self, kbps: u32) -> Vec<String> {
+    pub(crate) fn codec_args(self, kbps: u32) -> Vec<String> {
         let rate = format!("{}k", kbps.clamp(32, 320));
         let args: &[&str] = match self {
-            Self::Flac => &["-c:a", "flac", "-sample_fmt", "s16", "-f", "flac"],
-            // Beyond 4 GB it needs another kind of header.
-            Self::Wav => &["-c:a", "pcm_s16le", "-rf64", "auto", "-f", "wav"],
-            Self::Mp3 => &["-c:a", "libmp3lame", "-b:a", &rate, "-f", "mp3"],
-            Self::Ogg => &["-c:a", "libopus", "-b:a", &rate, "-f", "ogg"],
+            Self::Flac => &["-c:a", "flac", "-sample_fmt", "s16"],
+            Self::Wav => &["-c:a", "pcm_s16le"],
+            Self::Mp3 => &["-c:a", "libmp3lame", "-b:a", &rate],
+            Self::Ogg => &["-c:a", "libopus", "-b:a", &rate],
         };
         args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    pub(crate) const fn container_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Flac => &["-f", "flac"],
+            // Beyond 4 GB it needs another kind of header.
+            Self::Wav => &["-rf64", "auto", "-f", "wav"],
+            Self::Mp3 => &["-f", "mp3"],
+            Self::Ogg => &["-f", "ogg"],
+        }
     }
 }
 
@@ -631,14 +647,22 @@ mod tests {
         ];
         for backend in ALL {
             for codec in VideoCodec::ALL {
-                for quality in [Quality::Small, Quality::Balanced, Quality::High, Quality::Best] {
+                for quality in [
+                    Quality::Small,
+                    Quality::Balanced,
+                    Quality::High,
+                    Quality::Best,
+                ] {
                     let args = encoder(backend, codec).output_args(
                         quality,
                         (1920, 1080),
                         FrameRate::FPS_60,
                     );
                     for pair in args.chunks(2) {
-                        assert!(pair[0].starts_with('-') && !pair[1].starts_with('-'), "{pair:?}");
+                        assert!(
+                            pair[0].starts_with('-') && !pair[1].starts_with('-'),
+                            "{pair:?}"
+                        );
                     }
                     let mut names: Vec<_> = args.iter().step_by(2).collect();
                     names.sort();
@@ -653,9 +677,15 @@ mod tests {
                 .join(" ")
         };
         let x264 = line(Backend::Software, VideoCodec::H264, Quality::High);
-        assert!(x264.starts_with("-c:v libx264 -preset faster -crf 19 -g 120 "), "{x264}");
+        assert!(
+            x264.starts_with("-c:v libx264 -preset faster -crf 19 -g 120 "),
+            "{x264}"
+        );
         let nvenc = line(Backend::Nvenc, VideoCodec::Av1, Quality::Small);
-        assert!(nvenc.contains("av1_nvenc") && nvenc.contains("-cq 40"), "{nvenc}");
+        assert!(
+            nvenc.contains("av1_nvenc") && nvenc.contains("-cq 40"),
+            "{nvenc}"
+        );
         let vaapi = encoder(Backend::Vaapi, VideoCodec::Hevc);
         assert_eq!(vaapi.device_args()[1], "vaapi=gpu:/dev/dri/renderD128");
         assert!(line(Backend::Vaapi, VideoCodec::Hevc, Quality::Best).contains("-qp 17"));

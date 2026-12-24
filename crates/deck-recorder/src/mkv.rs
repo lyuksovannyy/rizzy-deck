@@ -100,7 +100,14 @@ pub(crate) fn feed_header(video: Option<RawVideo>, audio_tracks: usize) -> Vec<u
         add(1, b"V_UNCOMPRESSED", number, &|entry| {
             // BT.709, limited range, chroma at the left and halfway between two rows.
             let mut color = Vec::new();
-            for (id, value) in [(0x55B1, 1), (0x55B9, 1), (0x55BA, 1), (0x55BB, 1), (0x55B7, 1), (0x55B8, 2)] {
+            for (id, value) in [
+                (0x55B1, 1),
+                (0x55B9, 1),
+                (0x55BA, 1),
+                (0x55BB, 1),
+                (0x55B7, 1),
+                (0x55B8, 2),
+            ] {
                 put_uint(&mut color, id, value);
             }
             let mut video = Vec::new();
@@ -399,7 +406,9 @@ mod tests {
         feed_block(&mut out, 3, Duration::from_secs(9), &[1; 8]).unwrap();
         let items = read_all(&out);
         assert!(matches!(&items[0], Item::Tracks(t) if t.windows(4).any(|w| w == b"NV12")));
-        assert!(matches!(&items[1], Item::Packet(p) if (p.track, p.at_ms, p.data.len()) == (1, 77, 12)));
+        assert!(
+            matches!(&items[1], Item::Packet(p) if (p.track, p.at_ms, p.data.len()) == (1, 77, 12))
+        );
         assert!(matches!(&items[2], Item::Packet(p) if (p.track, p.at_ms) == (3, 9_000_000)));
     }
 

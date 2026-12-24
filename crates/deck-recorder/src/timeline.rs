@@ -14,10 +14,7 @@ pub(crate) fn sample_at(time: Duration) -> u64 {
 /// The time of a sample.
 pub(crate) fn time_of_sample(sample: u64) -> Duration {
     let rate = u64::from(SAMPLE_RATE);
-    Duration::new(
-        sample / rate,
-        (sample % rate * 1_000_000_000 / rate) as u32,
-    )
+    Duration::new(sample / rate, (sample % rate * 1_000_000_000 / rate) as u32)
 }
 
 /// A stretch without a pause.
@@ -223,8 +220,16 @@ mod tests {
         assert_eq!(
             runs,
             [
-                SampleRun { media: 48_000, out: 0, len: 480 },
-                SampleRun { media: 48_960, out: 480, len: 480 },
+                SampleRun {
+                    media: 48_000,
+                    out: 0,
+                    len: 480
+                },
+                SampleRun {
+                    media: 48_960,
+                    out: 480,
+                    len: 480
+                },
             ]
         );
         assert_eq!(time_of_sample(sample_at(ms(1234))), ms(1234));

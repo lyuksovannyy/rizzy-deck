@@ -58,7 +58,9 @@ fn corners(frame: &VideoFrame) -> [[u8; 4]; 4] {
 
 #[test]
 fn own_size_is_exact() {
-    let source = picture(50, 40, |x, y| [x as u8 * 3, y as u8 * 5, (x * y) as u8, 255]);
+    let source = picture(50, 40, |x, y| {
+        [x as u8 * 3, y as u8 * 5, (x * y) as u8, 255]
+    });
     let mut scene = scene(60, 50, vec![SceneItem::new(spec(), 7.0, 3.0, 50.0, 40.0)]);
     scene.background = Rgb::new(9, 8, 7);
     let out = draw(&scene, &source);
@@ -109,7 +111,11 @@ fn turning_keeps_the_box_and_the_shape() {
 
 #[test]
 fn fit_modes() {
-    let wide = picture(80, 20, |x, _| if (20..60).contains(&x) { GREEN } else { RED });
+    let wide = picture(
+        80,
+        20,
+        |x, _| if (20..60).contains(&x) { GREEN } else { RED },
+    );
     let draw = |fit| {
         let mut item = SceneItem::new(spec(), 0.0, 0.0, 40.0, 40.0);
         item.fit = fit;
@@ -164,17 +170,33 @@ fn rounds_corners() {
     item.corner_radius = 10.0;
     let out = draw(&scene(40, 40, vec![item]), &picture(40, 40, |_, _| WHITE));
     assert_eq!(corners(&out), [BLACK; 4]);
-    assert_eq!((at(&out, 20, 0), at(&out, 0, 20), at(&out, 3, 3)), (WHITE, WHITE, WHITE));
+    assert_eq!(
+        (at(&out, 20, 0), at(&out, 0, 20), at(&out, 3, 3)),
+        (WHITE, WHITE, WHITE)
+    );
     // The missing area is that of a square minus its circle.
-    let sum: u32 = out.data().as_chunks::<4>().0.iter().map(|p| u32::from(p[0])).sum();
+    let sum: u32 = out
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from(p[0]))
+        .sum();
     let missing = 1600.0 - f64::from(sum) / 255.0;
-    assert!((missing - (4.0 - std::f64::consts::PI) * 100.0).abs() < 3.0, "{missing}");
+    assert!(
+        (missing - (4.0 - std::f64::consts::PI) * 100.0).abs() < 3.0,
+        "{missing}"
+    );
 }
 
 #[test]
 fn shrinking_averages() {
     // A checkerboard of single pixels becomes an even gray.
-    let board = picture(200, 200, |x, y| if (x + y) % 2 == 0 { WHITE } else { BLACK });
+    let board = picture(
+        200,
+        200,
+        |x, y| if (x + y) % 2 == 0 { WHITE } else { BLACK },
+    );
     let item = SceneItem::new(spec(), 0.0, 0.0, 30.0, 30.0);
     let out = draw(&scene(30, 30, vec![item]), &board);
     for pixel in out.data().as_chunks::<4>().0 {
@@ -243,7 +265,9 @@ fn layers_follow_frames_and_changes() {
 #[test]
 fn draws_yuv_and_mixes() {
     let compositor = Compositor::new();
-    let nv12 = picture(16, 16, |_, _| GREEN).convert_to(PixelFormat::Nv12).unwrap();
+    let nv12 = picture(16, 16, |_, _| GREEN)
+        .convert_to(PixelFormat::Nv12)
+        .unwrap();
     let item = SceneItem::new(spec(), 0.0, 0.0, 16.0, 16.0);
     let green = draw(&scene(16, 16, vec![item]), &nv12);
     assert!(at(&green, 8, 8)[1] > 250 && at(&green, 8, 8)[0] < 5);

@@ -57,7 +57,11 @@ impl Axis {
         let mut weights = vec![0i32; range.len() * taps];
         let mut exact = vec![0f64; taps];
         for (row, dest) in weights.chunks_exact_mut(taps).zip(range) {
-            let dest = if span.flip { span.dest - 1 - dest } else { dest };
+            let dest = if span.flip {
+                span.dest - 1 - dest
+            } else {
+                dest
+            };
             let center = span.from + (dest as f64 + 0.5) * scale - 0.5;
             // The pixels strictly inside the triangle.
             let first = (center - radius).floor() as i64 + 1;
@@ -349,7 +353,10 @@ mod tests {
                     let (start, weights) = axis.taps_of(i);
                     assert_eq!(weights.iter().sum::<i32>(), ONE);
                     assert!(weights.iter().all(|w| (0..=ONE).contains(w)), "{weights:?}");
-                    assert!(start + weights.len() <= source, "{from} {len} {source} {dest}");
+                    assert!(
+                        start + weights.len() <= source,
+                        "{from} {len} {source} {dest}"
+                    );
                     if axis.taps <= SHORT {
                         let short = &axis.short[i * axis.taps..][..axis.taps];
                         assert_eq!(short.iter().sum::<u16>(), 256);

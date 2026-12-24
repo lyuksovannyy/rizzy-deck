@@ -141,7 +141,11 @@ pub fn expand_template(template: &str, context: &NameContext) -> PathBuf {
     let parts: Vec<String> = template
         .split(['/', '\\'])
         .map(fill)
-        .filter(|part| !part.trim_matches(|c: char| c.is_whitespace() || c == '.').is_empty())
+        .filter(|part| {
+            !part
+                .trim_matches(|c: char| c.is_whitespace() || c == '.')
+                .is_empty()
+        })
         .map(|part| sanitize(&part))
         .collect();
     if parts.is_empty() {
@@ -201,8 +205,10 @@ pub(crate) fn ensure_id_folder(
             Err(_) => existing,
         });
     }
-    fs::create_dir_all(&wanted)
-        .map_err(RecorderError::io(format!("cannot create {}", wanted.display())))?;
+    fs::create_dir_all(&wanted).map_err(RecorderError::io(format!(
+        "cannot create {}",
+        wanted.display()
+    )))?;
     Ok(wanted)
 }
 
@@ -228,7 +234,10 @@ mod tests {
         let (day, time) = (date(1_790_000_000_000), time_of_day(1_790_000_000_000));
         assert_eq!(expand("{date} {time}"), format!("{day} {time}"));
         assert_eq!(expand("{year}-{month}-{day}"), day);
-        assert_eq!(expand("{scene}/{kind} {nope}"), "Game_ 1_2/recording {nope}");
+        assert_eq!(
+            expand("{scene}/{kind} {nope}"),
+            "Game_ 1_2/recording {nope}"
+        );
         assert_eq!(expand("../../{kind}"), "recording");
         assert_eq!(expand("/etc/{title}/x"), "etc/x");
         assert_eq!(expand(" . "), format!("{day} {time}"));

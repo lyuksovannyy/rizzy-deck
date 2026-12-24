@@ -45,7 +45,9 @@ mod tests {
         let mut quiet = [[0.5, -0.7]; 100];
         limiter.process(&mut quiet);
         assert_eq!(quiet, [[0.5, -0.7]; 100]);
-        let mut loud: Vec<Stereo> = (0..1000).map(|i| [(i as f32 * 0.1).sin() * 3.0; 2]).collect();
+        let mut loud: Vec<Stereo> = (0..1000)
+            .map(|i| [(i as f32 * 0.1).sin() * 3.0; 2])
+            .collect();
         limiter.process(&mut loud);
         assert!(loud.iter().all(|s| s[0].abs() <= 0.981));
         let mut broken = [[f32::NAN, 1.0], [f32::INFINITY, 0.0], [0.5, 0.5]];

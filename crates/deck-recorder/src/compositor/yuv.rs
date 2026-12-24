@@ -11,7 +11,7 @@ pub(super) fn to_bgra(frame: &VideoFrame) -> (Bytes, usize) {
     let row_len = width * 4;
     let rows = frame.height() as usize;
     match frame.format() {
-        PixelFormat::Bgra8 => return (frame.data().clone(), frame.stride()),
+        PixelFormat::Bgra8 => (frame.data().clone(), frame.stride()),
         PixelFormat::Rgba8 => {
             let mut out = vec![0; row_len * rows];
             let (data, stride) = (frame.data(), frame.stride());
@@ -82,7 +82,8 @@ impl<'a> Chroma<'a> {
         };
         columns.clear();
         let len = (self.width - 1) * self.step + 1;
-        let row = |plane: &'a [u8], y: usize| plane[y * self.stride..][..len].iter().step_by(self.step);
+        let row =
+            |plane: &'a [u8], y: usize| plane[y * self.stride..][..len].iter().step_by(self.step);
         columns.extend(
             row(self.u, near)
                 .zip(row(self.u, far))
@@ -98,7 +99,11 @@ impl<'a> Chroma<'a> {
         if let Some(last) = columns.last().copied() {
             columns.push(last);
         }
-        for ((luma, out), pair) in luma.chunks(2).zip(out.chunks_mut(8)).zip(columns.windows(2)) {
+        for ((luma, out), pair) in luma
+            .chunks(2)
+            .zip(out.chunks_mut(8))
+            .zip(columns.windows(2))
+        {
             let [left, right] = [pair[0], pair[1]];
             let sums = [
                 [2 * left[0], 2 * left[1]],

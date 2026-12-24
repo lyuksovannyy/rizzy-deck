@@ -76,7 +76,11 @@ impl SampleGrid {
                 return false;
             }
             input.drift += (distance - input.drift) * 0.05;
-            let limit = if input.correcting { CORRECT_UNTIL } else { CORRECT_FROM };
+            let limit = if input.correcting {
+                CORRECT_UNTIL
+            } else {
+                CORRECT_FROM
+            };
             input.correcting = input.drift.abs() > limit;
             if input.correcting {
                 // Positive drift: too little sound came, so stretch it.
@@ -164,15 +168,12 @@ fn to_stereo(samples: &[f32], channels: u16, out: &mut Vec<Stereo>) {
         2 => out.extend_from_slice(samples.as_chunks::<2>().0),
         4 => out.extend(samples.as_chunks::<4>().0.iter().map(|s| {
             let volume = 1.0 / (1.0 + SIDE);
-            [
-                (s[0] + s[2] * SIDE) * volume,
-                (s[1] + s[3] * SIDE) * volume,
-            ]
+            [(s[0] + s[2] * SIDE) * volume, (s[1] + s[3] * SIDE) * volume]
         })),
         _ => out.extend(samples.chunks_exact(usize::from(channels)).map(|s| {
             let center = s[2] * SIDE;
             let (mut left, mut right, mut volume) = (s[0] + center, s[1] + center, 1.0 + SIDE);
-            for pair in s.get(4..).unwrap_or_default().chunks_exact(2) {
+            for pair in s.get(4..).unwrap_or_default().as_chunks::<2>().0 {
                 left += pair[0] * SIDE;
                 right += pair[1] * SIDE;
                 volume += SIDE;
@@ -214,7 +215,10 @@ mod tests {
         grid.end_input();
         let got = read(&grid, 47_990, 10_000);
         let at = |i: usize| got[i - 47_990];
-        assert_eq!((at(47_999), at(48_000), at(48_959), at(48_960)), (0.0, 0.5, 0.5, 0.0));
+        assert_eq!(
+            (at(47_999), at(48_000), at(48_959), at(48_960)),
+            (0.0, 0.5, 0.5, 0.0)
+        );
         assert_eq!((at(57_599), at(57_600)), (0.0, 0.25));
     }
 
@@ -243,7 +247,11 @@ mod tests {
         let off = ideal.abs_diff(grid.range().end + 16);
         assert!(off < 300, "{off} samples off");
         let end = grid.range().end;
-        assert!(read(&grid, end - 9000, 9000).iter().all(|s| (s - 0.5).abs() < 0.001));
+        assert!(
+            read(&grid, end - 9000, 9000)
+                .iter()
+                .all(|s| (s - 0.5).abs() < 0.001)
+        );
     }
 
     #[test]

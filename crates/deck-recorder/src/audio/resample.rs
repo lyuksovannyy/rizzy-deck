@@ -180,7 +180,9 @@ mod tests {
     fn shrinking_does_not_alias() {
         let input = sine(96_000.0, 30_000.0, 9600);
         let out = run(96_000, &input);
-        let peak = out[100..4700].iter().fold(0.0f32, |peak, s| peak.max(s[0].abs()));
+        let peak = out[100..4700]
+            .iter()
+            .fold(0.0f32, |peak, s| peak.max(s[0].abs()));
         assert!(peak < 0.001, "{peak}");
     }
 }

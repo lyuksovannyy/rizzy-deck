@@ -48,7 +48,11 @@ impl SpeechLog {
 /// Steady background level in dBFS: a low percentile, so that speech does not raise it. Digital
 /// silence is left out; `None` if there is too little sound to tell.
 fn noise_floor(levels: &[i8]) -> Option<i8> {
-    let mut heard: Vec<i8> = levels.iter().copied().filter(|level| *level > -70).collect();
+    let mut heard: Vec<i8> = levels
+        .iter()
+        .copied()
+        .filter(|level| *level > -70)
+        .collect();
     if heard.len() < 25 {
         return None;
     }
@@ -102,7 +106,9 @@ mod tests {
     use super::*;
 
     fn tone(ms: usize, volume: f32) -> Vec<Stereo> {
-        (0..ms * 48).map(|i| [(i as f32 * 0.1).sin() * volume; 2]).collect()
+        (0..ms * 48)
+            .map(|i| [(i as f32 * 0.1).sin() * volume; 2])
+            .collect()
     }
 
     #[test]

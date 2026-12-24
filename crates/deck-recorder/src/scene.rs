@@ -589,8 +589,12 @@ mod tests {
                 height: 48,
                 fps: FrameRate::FPS_30,
             },
-            SourceSpec::DiscordCamera { user_id: "1".into() },
-            SourceSpec::DiscordStream { user_id: "2".into() },
+            SourceSpec::DiscordCamera {
+                user_id: "1".into(),
+            },
+            SourceSpec::DiscordStream {
+                user_id: "2".into(),
+            },
         ]
     }
 
@@ -631,8 +635,10 @@ mod tests {
 
     #[test]
     fn repairs_and_rejects() {
-        let mut collection = SceneCollection::default();
-        collection.active = SceneId::new("gone");
+        let mut collection = SceneCollection {
+            active: SceneId::new("gone"),
+            ..SceneCollection::default()
+        };
         let fixed = collection.clone().validated().unwrap();
         assert_eq!(fixed.active, fixed.scenes[0].id);
         collection.scenes[0].canvas.width = 0;

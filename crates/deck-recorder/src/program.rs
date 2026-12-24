@@ -1,0 +1,575 @@
+//! The program: the active scene, drawn frame after frame.
+//!
+//! One thread draws for everybody: recording, replay, preview and whoever subscribes, such as the
+//! virtual camera. It sleeps while there is nobody. Frame `n` stands for the moment
+//! `origin + n / fps` of the media clock and is drawn [`VIDEO_DELAY`] later, from the pictures that
+//! were on at that moment.
+
+use crate::compositor::{BufferPool, Compositor, bgra_to_nv12};
+use crate::hub::{SourceHub, VIDEO_DELAY, VideoSource};
+use crate::pacing::{Clock, FrameRate, Pacer, SystemClock};
+use crate::scene::{CanvasSize, Scene, SceneId, SourceSpec};
+use bytes::Bytes;
+use deck_core::color::Rgb;
+use deck_core::media::{LossySender, MediaClock, VideoFrame, VideoRx, lossy_channel};
+use parking_lot::{Condvar, Mutex};
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// A new scene is shown when all of its sources have a picture, or after this long.
+const SWITCH_PATIENCE: Duration = Duration::from_millis(700);
+
+/// Which frames a subscriber gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewOptions {
+    /// The largest size; the frame keeps the shape of the canvas. `None` for the size of the
+    /// program itself, which costs nothing extra.
+    pub max_size: Option<CanvasSize>,
+    /// The highest frame rate. Frames are left out to get below it.
+    pub max_fps: Option<FrameRate>,
+}
+
+impl Default for PreviewOptions {
+    /// 960x540 at 30 fps.
+    fn default() -> Self {
+        Self {
+            max_size: Some(CanvasSize::new(960, 540)),
+            max_fps: Some(FrameRate::FPS_30),
+        }
+    }
+}
+
+/// The size and pace of the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Format {
+    pub size: CanvasSize,
+    pub rate: FrameRate,
+    /// When frame 0 was.
+    pub origin: Duration,
+}
+
+impl Format {
+    /// The start of the first frame at or after a time.
+    pub fn next_frame(&self, time: Duration) -> Duration {
+        let since = time.saturating_sub(self.origin);
+        let index = self.rate.index_at(since);
+        let at = self.origin + self.rate.time_of(index);
+        if at >= time {
+            at
+        } else {
+            self.origin + self.rate.time_of(index + 1)
+        }
+    }
+}
+
+/// A frame for the encoders.
+pub(crate) struct ProgramFrame<'a> {
+    pub frame: &'a VideoFrame,
+    /// Frames left out right before it.
+    pub skipped: u64,
+    nv12: OnceCell<Bytes>,
+    pool: &'a BufferPool,
+}
+
+impl ProgramFrame<'_> {
+    /// The picture as NV12, converted once for all who ask.
+    pub fn nv12(&self) -> Bytes {
+        self.nv12
+            .get_or_init(|| {
+                let mut data = self.pool.take();
+                bgra_to_nv12(self.frame, &mut data);
+                self.pool.share(data)
+            })
+            .clone()
+    }
+}
+
+/// Receives every frame; returns false when it wants no more.
+pub(crate) type Sink = Box<dyn FnMut(&ProgramFrame<'_>) -> bool + Send>;
+
+struct Tap {
+    tx: LossySender<VideoFrame>,
+    options: PreviewOptions,
+    /// The time from which on the next frame is wanted.
+    next: Duration,
+}
+
+struct Fade {
+    from: Arc<Scene>,
+    start: Duration,
+    length: Duration,
+}
+
+struct Pending {
+    scene: Arc<Scene>,
+    fade: Duration,
+    deadline: Instant,
+}
+
+struct State {
+    scene: Arc<Scene>,
+    pending: Option<Pending>,
+    fade: Option<Fade>,
+    /// Holds open the sources that are drawn or about to be.
+    sources: HashMap<SourceSpec, Arc<VideoSource>>,
+    /// How many recordings need the format to stay as it is.
+    locks: usize,
+    format: Option<Format>,
+    sinks: Vec<Sink>,
+    taps: Vec<Tap>,
+    render_time: Duration,
+    stop: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+    hub: SourceHub,
+}
+
+/// Draws the active scene.
+pub(crate) struct Program {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Keeps size and frame rate of the program unchanged while it exists.
+pub(crate) struct FormatLock {
+    shared: Arc<Shared>,
+    pub format: Format,
+}
+
+impl Drop for FormatLock {
+    fn drop(&mut self) {
+        self.shared.state.lock().locks -= 1;
+    }
+}
+
+impl State {
+    /// Opens the sources of the scenes in use and closes all others.
+    fn update_sources(&mut self, hub: &SourceHub) {
+        let scenes = [
+            Some(&self.scene),
+            self.pending.as_ref().map(|p| &p.scene),
+            self.fade.as_ref().map(|f| &f.from),
+        ];
+        let needed: Vec<&SourceSpec> = scenes
+            .into_iter()
+            .flatten()
+            .flat_map(|scene| &scene.items)
+            .filter(|item| item.visible)
+            .map(|item| &item.source)
+            .collect();
+        self.sources.retain(|spec, _| needed.contains(&spec));
+        for spec in needed {
+            if !self.sources.contains_key(spec) {
+                self.sources.insert(spec.clone(), hub.video(spec));
+            }
+        }
+    }
+
+    fn is_used(&self) -> bool {
+        self.locks > 0 || !self.sinks.is_empty() || !self.taps.is_empty()
+    }
+
+    fn is_settled(&self, scene: &Scene) -> bool {
+        let mut items = scene.items.iter().filter(|item| item.visible);
+        items.all(|item| {
+            let source = self.sources.get(&item.source);
+            source.is_none_or(|source| source.is_settled())
+        })
+    }
+
+    /// The format to draw in. It follows the scene unless it is locked.
+    fn update_format(&mut self) -> Format {
+        let size = self.scene.canvas.even();
+        let rate = self.scene.fps;
+        match self.format {
+            Some(format) if self.locks > 0 || (format.size, format.rate) == (size, rate) => format,
+            old => {
+                let origin = match old {
+                    Some(old) if old.rate == rate => old.origin,
+                    _ => MediaClock::now(),
+                };
+                *self.format.insert(Format { size, rate, origin })
+            }
+        }
+    }
+}
+
+impl Program {
+    pub fn start(hub: SourceHub, scene: Scene) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                scene: Arc::new(scene),
+                pending: None,
+                fade: None,
+                sources: HashMap::new(),
+                locks: 0,
+                format: None,
+                sinks: Vec::new(),
+                taps: Vec::new(),
+                render_time: Duration::ZERO,
+                stop: false,
+            }),
+            wake: Condvar::new(),
+            hub,
+        });
+        let run = {
+            let shared = shared.clone();
+            move || draw_frames(&shared)
+        };
+        let thread = thread::Builder::new()
+            .name("deck-program".into())
+            .spawn(run)?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Fixes size and frame rate, and wakes the sources.
+    pub fn lock_format(&self) -> FormatLock {
+        let mut state = self.shared.state.lock();
+        let format = state.update_format();
+        state.locks += 1;
+        state.update_sources(&self.shared.hub);
+        self.shared.wake.notify_all();
+        FormatLock {
+            shared: self.shared.clone(),
+            format,
+        }
+    }
+
+    /// Waits until every source of the scene has a picture or failed, at most for `patience`.
+    pub fn wait_for_sources(&self, patience: Duration) {
+        let end = Instant::now() + patience;
+        loop {
+            let settled = {
+                let state = self.shared.state.lock();
+                state.is_settled(&state.scene)
+            };
+            if settled || Instant::now() >= end {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn add_sink(&self, sink: Sink) {
+        self.shared.state.lock().sinks.push(sink);
+        self.shared.wake.notify_all();
+    }
+
+    /// Frames for a preview or another program. The oldest is dropped when nobody takes them.
+    pub fn subscribe(&self, options: PreviewOptions) -> VideoRx {
+        let (tx, rx) = lossy_channel(2);
+        self.shared.state.lock().taps.push(Tap {
+            tx,
+            options,
+            next: Duration::ZERO,
+        });
+        self.shared.wake.notify_all();
+        rx
+    }
+
+    /// Goes to another scene, fading for this long.
+    pub fn switch(&self, scene: Scene, fade: Duration) {
+        let mut state = self.shared.state.lock();
+        let scene = Arc::new(scene);
+        if state.is_used() {
+            state.pending = Some(Pending {
+                scene,
+                fade,
+                deadline: Instant::now() + SWITCH_PATIENCE,
+            });
+            state.update_sources(&self.shared.hub);
+        } else {
+            state.scene = scene;
+            state.pending = None;
+        }
+    }
+
+    /// Replaces the scenes in use by their edited versions, at once.
+    pub fn update(&self, scenes: &[Scene]) {
+        let mut state = self.shared.state.lock();
+        let edited = |id: &SceneId| scenes.iter().find(|s| s.id == *id).cloned().map(Arc::new);
+        if let Some(scene) = edited(&state.scene.id) {
+            state.scene = scene;
+        }
+        if let Some(pending) = &mut state.pending
+            && let Some(scene) = edited(&pending.scene.id)
+        {
+            pending.scene = scene;
+        }
+        if state.is_used() {
+            state.update_sources(&self.shared.hub);
+        }
+    }
+
+    /// How long drawing the last frame took.
+    pub fn render_time(&self) -> Duration {
+        self.shared.state.lock().render_time
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.shared.state.lock().stop = true;
+        self.shared.wake.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn draw_frames(shared: &Shared) {
+    let mut compositor = Compositor::new();
+    let mut preview = Compositor::new();
+    let pool = BufferPool::default();
+    let mut pacer: Option<(Format, Pacer)> = None;
+    loop {
+        let format = {
+            let mut state = shared.state.lock();
+            state.taps.retain(|tap| !tap.tx.is_closed());
+            while !state.is_used() && !state.stop {
+                // Closes the sources.
+                state.sources.clear();
+                state.fade = None;
+                if let Some(pending) = state.pending.take() {
+                    state.scene = pending.scene;
+                }
+                pacer = None;
+                shared.wake.wait(&mut state);
+            }
+            if state.stop {
+                return;
+            }
+            state.update_sources(&shared.hub);
+            state.update_format()
+        };
+        let pacer = match &mut pacer {
+            Some((old, pacer)) if *old == format => pacer,
+            slot => {
+                let mut pacer = Pacer::new(format.rate, format.origin);
+                // The frames before now are nobody's loss.
+                let _ = pacer.poll(SystemClock.now().saturating_sub(VIDEO_DELAY));
+                &mut slot.insert((format, pacer)).1
+            }
+        };
+        let tick = pacer.wait(&SystemClock, VIDEO_DELAY);
+        draw_frame(shared, format, tick, &mut compositor, &mut preview, &pool);
+    }
+}
+
+fn draw_frame(
+    shared: &Shared,
+    format: Format,
+    tick: crate::pacing::Tick,
+    compositor: &mut Compositor,
+    preview: &mut Compositor,
+    pool: &BufferPool,
+) {
+    let time = tick.due;
+    let started = Instant::now();
+    let (scene, fade, sources) = {
+        let mut state = shared.state.lock();
+        let ready = state.pending.as_ref().is_some_and(|pending| {
+            Instant::now() >= pending.deadline || state.is_settled(&pending.scene)
+        });
+        if ready && let Some(pending) = state.pending.take() {
+            let from = std::mem::replace(&mut state.scene, pending.scene);
+            state.fade = (!pending.fade.is_zero()).then_some(Fade {
+                from,
+                start: time,
+                length: pending.fade,
+            });
+        }
+        let amount = state.fade.as_ref().map(|fade| {
+            let passed = time.saturating_sub(fade.start).as_secs_f32();
+            passed / fade.length.as_secs_f32()
+        });
+        let fade = match (&state.fade, amount) {
+            (Some(fade), Some(amount)) if amount < 1.0 => Some((fade.from.clone(), amount)),
+            _ => None,
+        };
+        if fade.is_none() && state.fade.take().is_some() {
+            state.update_sources(&shared.hub);
+        }
+        (state.scene.clone(), fade, state.sources.clone())
+    };
+    let picture = |spec: &SourceSpec| sources.get(spec)?.frame_at(time);
+    let mut frame = compositor.render(&scene, format.size, time, picture);
+    if let Some((from, amount)) = fade {
+        let from = compositor.render(&from, format.size, time, picture);
+        frame = compositor.mix(&from, &frame, amount);
+    }
+    let render_time = started.elapsed();
+
+    // Taken out, so that a sink may use the program without a deadlock.
+    let (mut sinks, taps) = {
+        let mut state = shared.state.lock();
+        state.render_time = render_time;
+        let mut due = Vec::new();
+        for tap in &mut state.taps {
+            if time < tap.next {
+                continue;
+            }
+            if let Some(rate) = tap.options.max_fps {
+                // Half a frame of slack, or 60 fps limited to 30 would sometimes give 20.
+                let slack = format.rate.interval() / 2;
+                let next = (tap.next + rate.interval()).max(time);
+                tap.next = if rate.interval() > slack * 2 {
+                    next.max(time + slack)
+                } else {
+                    time
+                };
+            }
+            due.push((tap.tx.clone(), tap.options.max_size));
+        }
+        (std::mem::take(&mut state.sinks), due)
+    };
+    let program = ProgramFrame {
+        frame: &frame,
+        skipped: tick.skipped,
+        nv12: OnceCell::new(),
+        pool,
+    };
+    sinks.retain_mut(|sink| sink(&program));
+    {
+        let mut state = shared.state.lock();
+        // Some may have been added meanwhile.
+        sinks.append(&mut state.sinks);
+        state.sinks = sinks;
+    }
+    for (tx, max_size) in taps {
+        let small = max_size.and_then(|max| shrink(format.size, max));
+        let sent = match small {
+            None => frame.clone(),
+            Some(size) => preview.fit(&frame, size, Rgb::new(0, 0, 0)),
+        };
+        // Closed ones are removed before the next frame.
+        let _ = tx.send(sent);
+    }
+}
+
+/// The size of a picture of `size` that has to fit in `max`; `None` if it does already.
+fn shrink(size: CanvasSize, max: CanvasSize) -> Option<CanvasSize> {
+    let (width, height) = (f64::from(size.width), f64::from(size.height));
+    let scale = (f64::from(max.width) / width).min(f64::from(max.height) / height);
+    let side = |len: f64| ((len * scale).round() as u32).max(1);
+    (scale < 1.0).then(|| CanvasSize::new(side(width), side(height)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::BuiltinSources;
+    use crate::events::Events;
+    use crate::scene::SceneItem;
+    use crate::source::NoSources;
+
+    fn colored(color: Rgb) -> Scene {
+        let mut scene = Scene::new("test");
+        scene.canvas = CanvasSize::new(64, 36);
+        scene.fps = FrameRate::FPS_30;
+        scene.with_item(SceneItem::new(
+            SourceSpec::Color { color },
+            0.0,
+            0.0,
+            64.0,
+            36.0,
+        ))
+    }
+
+    fn program(scene: Scene) -> Program {
+        let sources = Arc::new(BuiltinSources::new(NoSources));
+        Program::start(SourceHub::new(sources, Events::new()), scene).unwrap()
+    }
+
+    fn wait_for(frames: &VideoRx, what: impl Fn(&[u8]) -> bool) -> Vec<VideoFrame> {
+        let mut seen = Vec::new();
+        for _ in 0..150 {
+            let frame = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = what(&frame.data()[..4]);
+            seen.push(frame);
+            if done {
+                return seen;
+            }
+        }
+        panic!("it did not appear");
+    }
+
+    #[test]
+    fn frames_are_evenly_spaced_and_scenes_fade() {
+        let program = program(colored(Rgb::new(255, 0, 0)));
+        let everything = PreviewOptions {
+            max_size: None,
+            max_fps: None,
+        };
+        let frames = program.subscribe(everything);
+        wait_for(&frames, |p| p == [0, 0, 255, 255]);
+        program.switch(colored(Rgb::new(0, 0, 255)), Duration::from_millis(300));
+        let seen = wait_for(&frames, |p| p == [255, 0, 0, 255]);
+        let between = seen.iter().filter(|f| f.data()[0] > 0 && f.data()[2] > 0);
+        assert!(between.count() >= 2, "it did not fade");
+        for pair in seen.windows(2) {
+            let step = (pair[1].pts() - pair[0].pts()).as_secs_f64() * 30.0;
+            assert!((step - step.round()).abs() < 1e-3, "off the grid: {step}");
+        }
+    }
+
+    #[test]
+    fn previews_are_small_and_the_format_can_be_locked() {
+        let program = program(colored(Rgb::new(255, 0, 0)));
+        let frames = program.subscribe(PreviewOptions {
+            max_size: Some(CanvasSize::new(32, 32)),
+            max_fps: None,
+        });
+        let frame = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((frame.width(), frame.height()), (32, 18));
+
+        let lock = program.lock_format();
+        let mut large = colored(Rgb::new(0, 255, 0));
+        large.canvas = CanvasSize::new(640, 640);
+        program.switch(large, Duration::ZERO);
+        // Letterboxed into the old shape.
+        let seen = wait_for(&frames, |p| p == [0, 0, 0, 255]);
+        assert_eq!(seen.last().map(|f| (f.width(), f.height())), Some((32, 18)));
+        assert_eq!(program.lock_format().format, lock.format);
+        drop(lock);
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            let frame = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            if frame.height() == 32 {
+                return;
+            }
+        }
+        panic!("the format did not follow the scene");
+    }
+
+    #[test]
+    fn frames_of_a_format() {
+        let format = Format {
+            size: CanvasSize::FULL_HD,
+            rate: FrameRate::FPS_30,
+            origin: Duration::from_secs(10),
+        };
+        let third = Duration::from_nanos(33_333_333);
+        assert_eq!(
+            format.next_frame(Duration::from_secs(3)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            format.next_frame(Duration::from_millis(10_001)),
+            format.origin + third
+        );
+        assert_eq!(
+            format.next_frame(format.origin + third),
+            format.origin + third
+        );
+    }
+}

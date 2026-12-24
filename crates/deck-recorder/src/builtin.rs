@@ -75,7 +75,12 @@ impl<P: SourceProvider> SourceProvider for BuiltinSources<P> {
     }
 }
 
-fn frame(width: u32, height: u32, pixels: Vec<u8>, pts: Duration) -> Result<VideoFrame, SourceError> {
+fn frame(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    pts: Duration,
+) -> Result<VideoFrame, SourceError> {
     VideoFrame::packed(width, height, PixelFormat::Bgra8, pixels, pts)
         .map_err(|error| SourceError::Failed(error.to_string()))
 }
@@ -125,8 +130,16 @@ fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
     };
     let attrs = Attrs::new()
         .family(family)
-        .weight(if source.bold { Weight::BOLD } else { Weight::NORMAL })
-        .style(if source.italic { Style::Italic } else { Style::Normal });
+        .weight(if source.bold {
+            Weight::BOLD
+        } else {
+            Weight::NORMAL
+        })
+        .style(if source.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        });
     let align = match source.align {
         TextAlign::Left => Align::Left,
         TextAlign::Center => Align::Center,
@@ -136,7 +149,11 @@ fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
         0 => None,
         width => Some(width.min(MAX_IMAGE_SIDE) as f32),
     };
-    buffer.set_wrap(if limit.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+    buffer.set_wrap(if limit.is_some() {
+        Wrap::WordOrGlyph
+    } else {
+        Wrap::None
+    });
     buffer.set_size(limit, None);
     buffer.set_text(&source.text, &attrs, Shaping::Advanced, Some(align));
     buffer.shape_until_scroll(false);
@@ -144,7 +161,9 @@ fn draw_text(source: &TextSource) -> Result<VideoFrame, SourceError> {
         let lines = buffer.layout_runs();
         lines.fold(0.0f32, |width, line| width.max(line.line_w))
     };
-    let width = longest(&mut buffer).ceil().clamp(1.0, MAX_IMAGE_SIDE as f32);
+    let width = longest(&mut buffer)
+        .ceil()
+        .clamp(1.0, MAX_IMAGE_SIDE as f32);
     // Lines are aligned within the width of the buffer, which has to be known for that.
     buffer.set_size(Some(limit.unwrap_or(width + 1.0)), None);
     buffer.shape_until_scroll(false);
@@ -295,7 +314,8 @@ fn test_signal(hertz: f64, pulsed: bool) -> Result<AudioStream, SourceError> {
             let samples: Vec<f32> = (tick.index * CHUNK..(tick.index + 1) * CHUNK)
                 .flat_map(|n| {
                     let second = n as f64 / rate as f64;
-                    let loud = !pulsed || is_pulse(Duration::from_secs_f64((n % rate) as f64 / rate as f64));
+                    let loud = !pulsed
+                        || is_pulse(Duration::from_secs_f64((n % rate) as f64 / rate as f64));
                     let value = (second * hertz).fract() * std::f64::consts::TAU;
                     [if loud { value.sin() as f32 * 0.25 } else { 0.0 }; 2]
                 })

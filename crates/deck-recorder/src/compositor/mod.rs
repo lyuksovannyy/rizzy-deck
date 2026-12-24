@@ -14,7 +14,9 @@ mod yuv;
 
 pub(crate) use yuv::bgra_to_nv12;
 
-use crate::scene::{CanvasSize, Crop, FitMode, Flip, ItemId, Rotation, Scene, SceneItem, SourceSpec};
+use crate::scene::{
+    CanvasSize, Crop, FitMode, Flip, ItemId, Rotation, Scene, SceneItem, SourceSpec,
+};
 use bytes::Bytes;
 use deck_core::color::Rgb;
 use deck_core::media::{PixelFormat, VideoFrame};
@@ -450,7 +452,11 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: Vec<u8>) -> Option<
             // Cut the sides that stick out off the source.
             let scale = scale_x.max(scale_y);
             let (keep_x, keep_y) = (scale_x / scale, scale_y / scale);
-            let (keep_x, keep_y) = if turned { (keep_y, keep_x) } else { (keep_x, keep_y) };
+            let (keep_x, keep_y) = if turned {
+                (keep_y, keep_x)
+            } else {
+                (keep_x, keep_y)
+            };
             crop_x += crop_width * (1.0 - keep_x) / 2.0;
             crop_y += crop_height * (1.0 - keep_y) / 2.0;
             crop_width *= keep_x;
@@ -484,8 +490,7 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: Vec<u8>) -> Option<
 
     let half_or_less = |rotation| matches!(rotation, Rotation::Half | Rotation::ThreeQuarters);
     let flip_x = place.flip.horizontal ^ half_or_less(place.rotation);
-    let flip_y =
-        place.flip.vertical ^ matches!(place.rotation, Rotation::Quarter | Rotation::Half);
+    let flip_y = place.flip.vertical ^ matches!(place.rotation, Rotation::Quarter | Rotation::Half);
     let (dest_width, dest_height) = (dest_width as usize, dest_height as usize);
     // A turned picture is scaled lying down: its columns become rows.
     let (dest_x, dest_y, range_x, range_y) = if turned {
@@ -563,7 +568,15 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: Vec<u8>) -> Option<
     };
     layer.opaque = if has_alpha || radius >= 0.5 {
         (0..layer_height)
-            .map(|y| layer.row(y).as_chunks::<4>().0.iter().fold(255, |all, p| all & p[3]) == 255)
+            .map(|y| {
+                layer
+                    .row(y)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .fold(255, |all, p| all & p[3])
+                    == 255
+            })
             .collect()
     } else {
         vec![true; layer_height]
@@ -582,7 +595,9 @@ fn round_corners(
     // How far a pixel center lies inside the band of a corner, or zero outside of it.
     let depth = |at: usize, len: usize| {
         let center = at as f64 + 0.5;
-        (radius - center).max(center - (len as f64 - radius)).max(0.0)
+        (radius - center)
+            .max(center - (len as f64 - radius))
+            .max(0.0)
     };
     for (row, y) in pixels.chunks_exact_mut(columns.len() * 4).zip(rows.clone()) {
         let down = depth(y, height);

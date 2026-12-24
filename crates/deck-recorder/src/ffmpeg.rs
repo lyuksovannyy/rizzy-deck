@@ -240,7 +240,10 @@ mod tests {
         let error = Ffmpeg::locate(Some(Path::new("/nonexistent/ffmpeg"))).unwrap_err();
         assert!(matches!(error, RecorderError::FfmpegMissing { .. }));
         let text = error.to_string();
-        assert!(text.contains("/nonexistent/ffmpeg") && text.contains("Install"), "{text}");
+        assert!(
+            text.contains("/nonexistent/ffmpeg") && text.contains("Install"),
+            "{text}"
+        );
     }
 
     #[test]
