@@ -5,7 +5,9 @@
 //!
 //! The clock of a sound card is not the clock of the computer. A source that slowly falls behind or
 //! gets ahead is played up to half a percent faster or slower until it fits again, which nobody
-//! hears, while a jump of more than [`JUMP`] is taken for a real gap.
+//! hears, while a jump of more than [`JUMP`] is taken for a real gap. So is a smaller one that stays:
+//! late chunks are followed by punctual ones, but after a lost chunk every later one is off by its
+//! length, and pulling that straight slowly would leave sound and picture apart for seconds.
 
 use super::Stereo;
 use super::resample::Resampler;
@@ -20,6 +22,11 @@ const JUMP: f64 = 0.04 * SAMPLE_RATE as f64;
 const CORRECT_FROM: f64 = 0.005 * SAMPLE_RATE as f64;
 const CORRECT_UNTIL: f64 = 0.001 * SAMPLE_RATE as f64;
 const MAX_CORRECTION: f64 = 0.005;
+/// If this many chunks in a row, and at least this many samples, are all off by [`STEP`] or more in
+/// the same direction, something is missing. 8 ms is less than the usual chunks of 10 and 20 ms.
+const STEP: f64 = 0.008 * SAMPLE_RATE as f64;
+const STEP_CHUNKS: u32 = 4;
+const STEP_SAMPLES: usize = SAMPLE_RATE as usize / 20;
 
 /// The recent sound of one source.
 pub(crate) struct SampleGrid {
@@ -41,6 +48,9 @@ struct Input {
     /// The average distance of the chunks from where they were expected, in samples.
     drift: f64,
     correcting: bool,
+    /// Chunks and their samples in a row that were off by [`STEP`], ahead if `early`.
+    off: (u32, usize),
+    early: bool,
 }
 
 impl SampleGrid {
@@ -75,6 +85,18 @@ impl SampleGrid {
             if input.rate != format.sample_rate || distance.abs() > JUMP {
                 return false;
             }
+            let early = distance < 0.0;
+            if distance.abs() < STEP || early != input.early {
+                input.off = (0, 0);
+            }
+            input.early = early;
+            if distance.abs() >= STEP {
+                if input.off.0 >= STEP_CHUNKS && input.off.1 >= STEP_SAMPLES {
+                    return false;
+                }
+                input.off.0 += 1;
+                input.off.1 += self.mapped.len();
+            }
             input.drift += (distance - input.drift) * 0.05;
             let limit = if input.correcting {
                 CORRECT_UNTIL
@@ -96,6 +118,8 @@ impl SampleGrid {
                 next: at,
                 drift: 0.0,
                 correcting: false,
+                off: (0, 0),
+                early: false,
             });
         }
         if let Some(input) = &mut self.input {
@@ -232,6 +256,22 @@ mod tests {
         }
         let got = read(&grid, 48_100, 90_000);
         assert!(got.iter().all(|s| *s == 0.5));
+    }
+
+    #[test]
+    fn a_lost_chunk_does_not_shift_what_follows() {
+        let mut grid = SampleGrid::new(10);
+        // 20 ms packets that count up; two are lost, one after the other.
+        for i in (0..100u64).filter(|i| ![30, 60].contains(i)) {
+            let value = i as f32 / 100.0;
+            let pts = ms(1000 + i * 20);
+            grid.push(&chunk(AudioFormat::MONO_48K, value, 960, pts));
+        }
+        for i in [29, 40, 59, 70, 99u64] {
+            let got = read(&grid, sample_at(ms(1000 + i * 20)) + 300, 300);
+            let right = got.iter().all(|s| (s - i as f32 / 100.0).abs() < 1e-6);
+            assert!(right, "packet {i} is not in its place: {:?}", got[0]);
+        }
     }
 
     #[test]

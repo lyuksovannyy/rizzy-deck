@@ -6,7 +6,7 @@
 //! white.
 
 use crate::error::SourceError;
-use crate::pacing::{FrameRate, Pacer, SystemClock};
+use crate::pacing::{Clock, FrameRate, Pacer, SystemClock};
 use crate::scene::{SourceSpec, TestPattern, TextAlign, TextSource};
 use crate::source::{AudioStream, SourceProvider, VideoStream, send_audio, send_video};
 use cosmic_text::{
@@ -303,15 +303,23 @@ fn draw_line(pixels: &mut [u8], width: u32, index: u64) {
 fn test_signal(hertz: f64, pulsed: bool) -> Result<AudioStream, SourceError> {
     const FORMAT: AudioFormat = AudioFormat::STEREO_48K;
     const CHUNK: u64 = 480;
+    /// In chunks: as many as fit in the channel.
+    const LONGEST_STALL: u64 = 50;
     let (tx, stream) = AudioStream::channel();
     let run = move || {
         let rate = u64::from(FORMAT.sample_rate);
-        let mut pacer = Pacer::new(FrameRate::whole(100), Duration::ZERO);
-        pacer.poll(MediaClock::now());
+        let chunks = FrameRate::whole(100);
+        let mut index = chunks.index_at(MediaClock::now());
         loop {
-            // The chunk of a tick has been played when the next one is due.
-            let tick = pacer.wait(&SystemClock, Duration::from_millis(10));
-            let samples: Vec<f32> = (tick.index * CHUNK..(tick.index + 1) * CHUNK)
+            // A chunk is complete when the next one begins. After a stall, all that is missing
+            // follows at once, like from a sound card.
+            SystemClock.sleep_until(chunks.time_of(index + 1));
+            index = index.max(
+                chunks
+                    .index_at(MediaClock::now())
+                    .saturating_sub(LONGEST_STALL),
+            );
+            let samples: Vec<f32> = (index * CHUNK..(index + 1) * CHUNK)
                 .flat_map(|n| {
                     let second = n as f64 / rate as f64;
                     let loud = !pulsed
@@ -320,12 +328,13 @@ fn test_signal(hertz: f64, pulsed: bool) -> Result<AudioStream, SourceError> {
                     [if loud { value.sin() as f32 * 0.25 } else { 0.0 }; 2]
                 })
                 .collect();
-            let Ok(chunk) = AudioChunk::new(FORMAT, samples, tick.due) else {
+            let Ok(chunk) = AudioChunk::new(FORMAT, samples, chunks.time_of(index)) else {
                 return;
             };
             if !send_audio(&tx, chunk) {
                 return;
             }
+            index += 1;
         }
     };
     spawn("deck-test-audio", run)?;
