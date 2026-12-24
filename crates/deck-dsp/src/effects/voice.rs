@@ -196,6 +196,13 @@ params! {
 
 const MAX_VOCODER_BANDS: usize = 32;
 
+impl VocoderParams {
+    /// Frequency bands in use: `bands` as a whole number.
+    pub fn band_count(&self) -> usize {
+        (self.bands.round() as usize).clamp(8, MAX_VOCODER_BANDS)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct VocoderBand {
     filter: Option<Coeffs>,
@@ -259,22 +266,22 @@ impl Vocoder {
         }
     }
 
-    fn retune(&mut self) {
-        let count = (self.p.bands.round() as usize).clamp(8, MAX_VOCODER_BANDS);
-        if count != self.count {
-            self.count = count;
-            let (low, high) = (90.0f64, 8500.0f64.min(0.42 * f64::from(self.sample_rate)));
-            let step = (high / low).powf(1.0 / (count - 1) as f64);
-            // Neighboring bands meet about 3 dB below their centers.
-            let q = 1.2 * step.sqrt() / (step - 1.0);
-            for (i, band) in self.bands.iter_mut().enumerate() {
-                let freq = low * step.powi(i as i32);
-                // The old filter memory rings out in the new filter, which is short and quiet.
-                band.filter = (i < count).then(|| {
-                    Coeffs::design(Shape::BandPass, f64::from(self.sample_rate), freq, q, 0.0)
-                });
-            }
+    fn design_bands(&mut self) {
+        let count = self.p.band_count();
+        self.count = count;
+        let (low, high) = (90.0f64, 8500.0f64.min(0.42 * f64::from(self.sample_rate)));
+        let step = (high / low).powf(1.0 / (count - 1) as f64);
+        // Neighboring bands meet about 3 dB below their centers.
+        let q = 1.2 * step.sqrt() / (step - 1.0);
+        for (i, band) in self.bands.iter_mut().enumerate() {
+            let freq = low * step.powi(i as i32);
+            band.filter = (i < count).then(|| {
+                Coeffs::design(Shape::BandPass, f64::from(self.sample_rate), freq, q, 0.0)
+            });
         }
+    }
+
+    fn retune(&mut self) {
         self.release = time_coeff(self.p.release_ms * 0.001, self.sample_rate);
         self.freq.set(self.p.freq_hz.log2());
         self.sibilance.set(self.p.sibilance / 100.0);
@@ -326,7 +333,7 @@ impl Effect for Vocoder {
         let sr = self.sample_rate;
         self.attack = time_coeff(0.002, sr);
         self.hiss_filter = Coeffs::design(Shape::HighPass, f64::from(sr), 5000.0, 0.707, 0.0);
-        self.count = 0;
+        self.design_bands();
         self.smoothers()
             .into_iter()
             .for_each(|s| s.prepare(sr, SMOOTH_MS));
@@ -397,7 +404,12 @@ impl Effect for Vocoder {
     }
 
     fn update(&mut self, config: &EffectConfig) {
-        self.p = params_or_return!(config, Vocoder).clone();
+        // Carrier and bands cannot glide; see `EffectConfig::needs_rebuild`.
+        self.p = VocoderParams {
+            carrier: self.p.carrier,
+            bands: self.p.bands,
+            ..params_or_return!(config, Vocoder).clone()
+        };
         self.retune();
     }
 }

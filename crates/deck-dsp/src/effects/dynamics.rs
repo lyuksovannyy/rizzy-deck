@@ -8,7 +8,7 @@ use crate::config::EffectConfig;
 use crate::effect::{Effect, Telemetry};
 use crate::util::biquad::{Biquad, Coeffs, Crossover, Shape};
 use crate::util::delay::Align;
-use crate::util::oversample::Upsampler;
+use crate::util::oversample::PeakFinder;
 use crate::util::smooth::{SMOOTH_MS, Smoothed};
 use crate::util::{db_to_gain, flush, gain_to_db, ms_to_samples, time_coeff};
 
@@ -23,34 +23,95 @@ choice_enum! {
     }
 }
 
+/// Smallest value among the last `len` pushed, in constant amortized time.
+#[derive(Clone, Debug, Default)]
+struct SlidingMin {
+    /// Ring of (value, time) with rising values.
+    queue: Vec<(f32, u64)>,
+    first: usize,
+    count: usize,
+    now: u64,
+    len: u64,
+}
+
+impl SlidingMin {
+    fn new(len: usize) -> Self {
+        Self {
+            queue: vec![(0.0, 0); len + 1],
+            first: 0,
+            count: 0,
+            now: 0,
+            len: len as u64,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, x: f32) -> f32 {
+        let size = self.queue.len();
+        self.now += 1;
+        if self.count > 0 && self.queue[self.first].1 + self.len <= self.now {
+            self.first = (self.first + 1) % size;
+            self.count -= 1;
+        }
+        while self.count > 0 && self.queue[(self.first + self.count - 1) % size].0 >= x {
+            self.count -= 1;
+        }
+        self.queue[(self.first + self.count) % size] = (x, self.now);
+        self.count += 1;
+        self.queue[self.first].0
+    }
+
+    fn clear(&mut self) {
+        self.count = 0;
+        self.first = 0;
+    }
+}
+
+/// How long a peak counts, in milliseconds: one period of the lowest voice, so that the level does
+/// not flutter between its cycles. Kept short, because hold and release times start after it.
+const PEAK_WINDOW_MS: f32 = 15.0;
+
 /// Turns samples into a level in dB.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Detector {
-    level: f32,
-    peak_release: f32,
+    /// Negated recent samples; the smallest one is the peak.
+    recent: SlidingMin,
+    square: f32,
     rms_coeff: f32,
 }
 
 impl Detector {
     fn prepare(&mut self, sample_rate: f32) {
-        // Peaks fall slowly enough to bridge the cycles of a low voice.
-        self.peak_release = time_coeff(0.030, sample_rate);
+        self.recent = SlidingMin::new(ms_to_samples(PEAK_WINDOW_MS, sample_rate).max(1));
         self.rms_coeff = time_coeff(0.010, sample_rate);
-        self.level = 0.0;
+        self.square = 0.0;
     }
 
+    /// Highest level within [`PEAK_WINDOW_MS`].
     #[inline]
     fn peak(&mut self, x: f32) -> f32 {
-        self.level = flush(x.abs().max(self.level * self.peak_release));
-        gain_to_db(self.level)
+        gain_to_db(self.recent.push(-x.abs()))
     }
 
     #[inline]
     fn rms(&mut self, x: f32) -> f32 {
         let square = x * x;
-        self.level = flush(square + (self.level - square) * self.rms_coeff);
-        0.5 * gain_to_db(self.level)
+        self.square = flush(square + (self.square - square) * self.rms_coeff);
+        0.5 * gain_to_db(self.square)
     }
+
+    fn reset(&mut self) {
+        self.recent.clear();
+        self.square = 0.0;
+    }
+}
+
+/// Longest time a fresh effect may take to settle, in milliseconds.
+const MAX_SETTLING_MS: f32 = 400.0;
+
+/// Samples until a level detector and an attack have caught up with the signal.
+fn settling(attack_ms: f32, sample_rate: f32) -> usize {
+    ms_to_samples((30.0 + 3.0 * attack_ms).min(MAX_SETTLING_MS), sample_rate)
 }
 
 /// Moves towards a target with different speeds up and down.
@@ -211,9 +272,11 @@ impl Effect for Compressor {
             } else {
                 loudest(frame)
             };
+            // Both run all the time, so that switching between them needs no start-up.
+            let (peak_db, rms_db) = (self.detector.peak(level), self.detector.rms(level));
             let db = match self.p.detection {
-                Detection::Peak => self.detector.peak(level),
-                Detection::Rms => self.detector.rms(level),
+                Detection::Peak => peak_db,
+                Detection::Rms => rms_db,
             };
             let target = compression(db, self.p.threshold_db, self.p.ratio, self.p.knee_db);
             let reduction = self.reduction.next(target);
@@ -233,10 +296,14 @@ impl Effect for Compressor {
         self.lookahead
     }
 
+    fn settling_samples(&self) -> usize {
+        settling(self.p.attack_ms, self.sample_rate)
+    }
+
     fn reset(&mut self) {
         self.align.clear();
         self.sidechain.reset();
-        self.detector.level = 0.0;
+        self.detector.reset();
         self.reduction.value = 0.0;
         self.makeup.finish();
         self.mix.finish();
@@ -270,63 +337,26 @@ params! {
         /// Time to recover.
         release_ms: num(80.0, 5.0, 1000.0, "ms", Log) "Release";
         /// Also catches peaks between samples, which appear when the signal becomes analog or is
-        /// encoded. Measured at four times the sample rate, as ITU-R BS.1770 describes.
+        /// encoded, and stays 0.3 dB below the ceiling to be safe.
         true_peak: flag(true) "True Peak";
     }
 }
 
-/// Smallest value among the last `len` pushed, in constant amortized time.
-#[derive(Clone, Debug, Default)]
-struct SlidingMin {
-    /// Ring of (value, time) with rising values.
-    queue: Vec<(f32, u64)>,
-    first: usize,
-    count: usize,
-    now: u64,
-    len: u64,
-}
-
-impl SlidingMin {
-    fn new(len: usize) -> Self {
-        Self {
-            queue: vec![(0.0, 0); len + 1],
-            first: 0,
-            count: 0,
-            now: 0,
-            len: len as u64,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, x: f32) -> f32 {
-        let size = self.queue.len();
-        self.now += 1;
-        if self.count > 0 && self.queue[self.first].1 + self.len <= self.now {
-            self.first = (self.first + 1) % size;
-            self.count -= 1;
-        }
-        while self.count > 0 && self.queue[(self.first + self.count - 1) % size].0 >= x {
-            self.count -= 1;
-        }
-        self.queue[(self.first + self.count) % size] = (x, self.now);
-        self.count += 1;
-        self.queue[self.first].0
-    }
-
-    fn clear(&mut self) {
-        self.count = 0;
-        self.first = 0;
-    }
-}
-
 /// Samples by which the true-peak filter lags behind the signal.
-const TRUE_PEAK_DELAY: usize = Upsampler::DELAY.div_ceil(crate::util::oversample::FACTOR);
+const TRUE_PEAK_DELAY: usize = PeakFinder::DELAY;
+/// How far below the ceiling the true-peak mode aims, in dB. Covers what the measurement misses and
+/// what the moving gain adds between the samples.
+const TRUE_PEAK_MARGIN_DB: f32 = 0.3;
 
 /// Look-ahead brick-wall limiter.
 ///
 /// The gain each sample needs is held over the lookahead (sliding minimum) and then averaged over
 /// the same span, which gives a smooth fade that has fully arrived when the peak comes out. The
 /// result can only be lower than needed, so the ceiling holds for every sample by construction.
+///
+/// In true-peak mode the limiter also aims 0.3 dB below the ceiling. Measured with an independent
+/// interpolator, music, speech, full-band noise and bursts close to the Nyquist frequency then stay
+/// below the ceiling between the samples too.
 #[derive(Debug)]
 pub struct Limiter {
     p: LimiterParams,
@@ -335,7 +365,7 @@ pub struct Limiter {
     window: usize,
     align: Align,
     detect_align: Align,
-    upsamplers: Vec<Upsampler>,
+    finders: Vec<PeakFinder>,
     minimum: SlidingMin,
     /// Gain after the release, before averaging.
     envelope: f32,
@@ -349,19 +379,24 @@ pub struct Limiter {
     meter: f32,
 }
 
+/// Highest sample the limiter lets through.
+fn aim(p: &LimiterParams, true_peak: bool) -> f32 {
+    db_to_gain(p.ceiling_db - if true_peak { TRUE_PEAK_MARGIN_DB } else { 0.0 })
+}
+
 impl Limiter {
     /// Creates the effect.
     pub fn new(p: LimiterParams) -> Self {
         Self {
             input: Smoothed::new(db_to_gain(p.gain_db)),
-            ceiling: Smoothed::new(db_to_gain(p.ceiling_db)),
+            ceiling: Smoothed::new(aim(&p, p.true_peak)),
             p,
             sample_rate: 0.0,
             channels: 0,
             window: 1,
             align: Align::default(),
             detect_align: Align::default(),
-            upsamplers: Vec::new(),
+            finders: Vec::new(),
             minimum: SlidingMin::default(),
             envelope: 1.0,
             release: 0.0,
@@ -385,7 +420,7 @@ impl Effect for Limiter {
         self.window = ms_to_samples(self.p.lookahead_ms, self.sample_rate).max(1);
         self.detect_align = Align::new(1, self.detector_delay());
         self.align = Align::new(channels, self.latency_samples());
-        self.upsamplers = vec![Upsampler::new(); if self.p.true_peak { channels } else { 0 }];
+        self.finders = vec![PeakFinder::new(); if self.p.true_peak { channels } else { 0 }];
         self.minimum = SlidingMin::new(self.window);
         self.average = vec![1.0; self.window];
         self.input.prepare(self.sample_rate, SMOOTH_MS);
@@ -406,8 +441,8 @@ impl Effect for Limiter {
             let mut peak = self.detect_align.tick(loudest(frame));
             if self.p.true_peak {
                 let mut between = 0.0f32;
-                for (up, x) in self.upsamplers.iter_mut().zip(frame.iter()) {
-                    between = up.push(*x).iter().fold(between, |p, y| p.max(y.abs()));
+                for (finder, x) in self.finders.iter_mut().zip(frame.iter()) {
+                    between = between.max(finder.push(*x));
                 }
                 // A peak between two samples has to lower both of them.
                 peak = peak.max(between).max(self.last_true_peak);
@@ -440,7 +475,7 @@ impl Effect for Limiter {
     fn reset(&mut self) {
         self.align.clear();
         self.detect_align.clear();
-        self.upsamplers.iter_mut().for_each(Upsampler::reset);
+        self.finders.iter_mut().for_each(PeakFinder::reset);
         self.minimum.clear();
         self.envelope = 1.0;
         self.average.fill(1.0);
@@ -454,7 +489,7 @@ impl Effect for Limiter {
     fn update(&mut self, config: &EffectConfig) {
         let p = params_or_return!(config, Limiter);
         self.input.set(db_to_gain(p.gain_db));
-        self.ceiling.set(db_to_gain(p.ceiling_db));
+        self.ceiling.set(aim(p, self.p.true_peak));
         self.release = time_coeff(p.release_ms * 0.001, self.sample_rate);
     }
 
@@ -556,8 +591,12 @@ impl Effect for Gate {
         0
     }
 
+    fn settling_samples(&self) -> usize {
+        settling(self.p.attack_ms, self.sample_rate)
+    }
+
     fn reset(&mut self) {
-        self.detector.level = 0.0;
+        self.detector.reset();
         self.open = false;
         self.hold = 0;
         self.gain.value = range_gain(self.p.range_db);
@@ -693,8 +732,12 @@ impl Effect for Expander {
         0
     }
 
+    fn settling_samples(&self) -> usize {
+        settling(self.p.attack_ms, self.sample_rate)
+    }
+
     fn reset(&mut self) {
-        self.detector.level = 0.0;
+        self.detector.reset();
         self.open = false;
         self.hold = 0;
         self.gain_db.value = self.p.range_db;
@@ -814,9 +857,13 @@ impl Effect for DeEsser {
         0
     }
 
+    fn settling_samples(&self) -> usize {
+        settling(self.p.attack_ms, self.sample_rate)
+    }
+
     fn reset(&mut self) {
         self.crossover.reset();
-        self.detector.level = 0.0;
+        self.detector.reset();
         self.reduction.value = 0.0;
         self.low_gain.finish();
         self.meter = 0.0;
@@ -1034,7 +1081,7 @@ impl MultibandCompressor {
             sample_rate: 0.0,
             channels: 0,
             splitter: BandSplitter::new(),
-            detectors: [Detector::default(); 4],
+            detectors: std::array::from_fn(|_| Detector::default()),
             reductions: [Ballistics::default(); 4],
             bands: Vec::new(),
             meter: [0.0; 4],
@@ -1106,16 +1153,25 @@ impl Effect for MultibandCompressor {
         0
     }
 
+    fn settling_samples(&self) -> usize {
+        let slowest = self.settings.iter().fold(0.0f32, |a, s| a.max(s[2]));
+        settling(slowest, self.sample_rate)
+    }
+
     fn reset(&mut self) {
         self.splitter.reset();
-        self.detectors.iter_mut().for_each(|d| d.level = 0.0);
+        self.detectors.iter_mut().for_each(Detector::reset);
         self.reductions.iter_mut().for_each(|r| r.value = 0.0);
         self.gains.iter_mut().for_each(Smoothed::finish);
         self.meter = [0.0; 4];
     }
 
     fn update(&mut self, config: &EffectConfig) {
-        self.p = params_or_return!(config, MultibandCompressor).clone();
+        // The band count cannot glide; see `EffectConfig::needs_rebuild`.
+        self.p = MultibandCompressorParams {
+            four_bands: self.p.four_bands,
+            ..params_or_return!(config, MultibandCompressor).clone()
+        };
         self.retune();
     }
 
@@ -1131,7 +1187,7 @@ impl Effect for MultibandCompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{gain_at, peak, rms, run, sine, spread};
+    use crate::test_util::{gain_at, peak, rms, run, sine, spread, true_peak_db};
 
     /// Output level in dB of a steady sine whose peak is at `db`.
     fn steady(fx: &mut dyn Effect, db: f32) -> f32 {
@@ -1287,18 +1343,60 @@ mod tests {
             fx.prepare(48_000, 1, 480);
             let mut s = mono.clone();
             run(&mut fx, &mut s, 1);
-            let mut up = Upsampler::new();
-            let mut top = 0.0f32;
-            for (n, x) in s.iter().enumerate() {
-                let y = up.push(*x);
-                if n > 24_000 {
-                    top = top.max(peak(&y));
-                }
-            }
-            gain_to_db(top)
+            true_peak_db(&s[24_000..30_000])
         };
         assert!(measure(false) > -3.5);
-        assert!((measure(true) + 6.0).abs() < 0.15, "{}", measure(true));
+        assert!((measure(true) + 6.3).abs() < 0.1, "{}", measure(true));
+    }
+
+    /// Hard cases for an interpolator: energy up to the Nyquist frequency, and signals that start
+    /// and stop.
+    #[test]
+    fn true_peaks_stay_below_the_ceiling() {
+        let noise = |cutoff: Option<f64>| -> Vec<f32> {
+            let mut noise = crate::util::osc::Noise::new(11);
+            let mut filters = [Biquad::new(), Biquad::new(), Biquad::new(), Biquad::new()];
+            for (i, f) in filters.iter_mut().enumerate() {
+                f.prepare(48_000.0, 1);
+                if let Some(cutoff) = cutoff {
+                    let q = crate::util::biquad::butterworth_q(4, i);
+                    f.set(Coeffs::design(Shape::LowPass, 48_000.0, cutoff, q, 0.0));
+                    f.finish();
+                }
+            }
+            let mut s: Vec<f32> = (0..24_000).map(|_| noise.next()).collect();
+            filters.iter_mut().for_each(|f| f.process(&mut s));
+            s
+        };
+        let bursts = |freq: f32| -> Vec<f32> {
+            sine(freq, 48_000, 24_000)
+                .iter()
+                .enumerate()
+                .map(|(n, x)| if (n / 700) % 2 == 0 { *x } else { 0.0 })
+                .collect()
+        };
+        for (name, input) in [
+            ("white noise", noise(None)),
+            ("noise to 15 kHz", noise(Some(15_000.0))),
+            ("noise to 18 kHz", noise(Some(18_000.0))),
+            ("bursts at 997 Hz", bursts(997.0)),
+            ("bursts at 11 kHz", bursts(11_025.0)),
+            ("bursts at 0.9 Nyquist", bursts(21_600.0)),
+        ] {
+            for lookahead_ms in [0.5, 3.0] {
+                let mut fx = Limiter::new(LimiterParams {
+                    gain_db: 12.0,
+                    lookahead_ms,
+                    ..Default::default()
+                });
+                fx.prepare(48_000, 1, 480);
+                let mut s = input.clone();
+                run(&mut fx, &mut s, 1);
+                let top = true_peak_db(&s);
+                assert!(top <= -1.0, "{name}, {lookahead_ms} ms: {top} dBTP");
+                assert!(top > -3.0, "{name}, {lookahead_ms} ms: {top} dBTP");
+            }
+        }
     }
 
     #[test]
@@ -1348,9 +1446,61 @@ mod tests {
         let mut s: Vec<f32> = sine(1000.0, 48_000, 9600);
         s.extend(vec![0.001f32; 48_000]);
         run(&mut fx, &mut s, 1);
-        // The detector needs about 125 ms to fall 36 dB, then the hold starts.
-        assert!(s[9600 + 48 * 250] > 0.0009);
-        assert!(s[9600 + 48 * 450] < 0.0001);
+        // The detector forgets a peak after 15 ms, then the hold starts.
+        assert!(s[9600 + 48 * 210] > 0.0009);
+        assert!(s[9600 + 48 * 250] < 0.0001);
+    }
+
+    /// Hold and release set the timing, not the detector.
+    #[test]
+    fn short_releases_are_short() {
+        // Milliseconds from the end of a full-scale sine until a quiet tail has the wanted level.
+        let time = |fx: &mut dyn Effect, done: &dyn Fn(f32) -> bool| {
+            fx.prepare(48_000, 1, 480);
+            let mut s = sine(1000.0, 48_000, 9600);
+            s.extend([0.001; 14_400]);
+            run(fx, &mut s, 1);
+            let last = s[9600..].iter().rposition(|x| !done(*x / 0.001));
+            last.map_or(0.0, |n| n as f32 / 48.0)
+        };
+        let mut gate = Gate::new(GateParams {
+            hold_ms: 0.0,
+            release_ms: 5.0,
+            ..Default::default()
+        });
+        let closed = time(&mut gate, &|gain| gain < 0.01);
+        assert!((15.0..45.0).contains(&closed), "gate: {closed} ms");
+        let mut expander = Expander::new(ExpanderParams {
+            hold_ms: 0.0,
+            release_ms: 5.0,
+            ..Default::default()
+        });
+        let down = time(&mut expander, &|gain| gain < 0.11);
+        assert!((15.0..45.0).contains(&down), "expander: {down} ms");
+        let mut compressor = Compressor::new(CompressorParams {
+            threshold_db: -40.0,
+            ratio: 20.0,
+            release_ms: 5.0,
+            detection: Detection::Peak,
+            ..Default::default()
+        });
+        let recovered = time(&mut compressor, &|gain| gain > 0.9);
+        assert!(
+            (15.0..45.0).contains(&recovered),
+            "compressor: {recovered} ms"
+        );
+    }
+
+    /// The short detector must still bridge the cycles of a deep voice.
+    #[test]
+    fn peak_detection_does_not_flutter_on_a_deep_voice() {
+        let mut detector = Detector::default();
+        detector.prepare(48_000.0);
+        // One pulse per period at 70 Hz.
+        let levels: Vec<f32> = (0..48_000)
+            .map(|n| detector.peak(if n % 685 == 0 { 0.5 } else { 0.01 }))
+            .collect();
+        assert!(levels.iter().all(|db| (db + 6.02).abs() < 0.01));
     }
 
     #[test]

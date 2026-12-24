@@ -60,6 +60,8 @@ pub struct Reverb {
     diffusers: [[(DelayLine, usize); 4]; 2],
     lines: [DelayLine; LINES],
     size: Smoothed,
+    /// Logarithm of the decay time.
+    decay: Smoothed,
     gains: [f32; LINES],
     damping: Smoothed,
     damp_state: [f32; LINES],
@@ -82,6 +84,7 @@ impl Reverb {
             diffusers: Default::default(),
             lines: Default::default(),
             size: Smoothed::new(scale(p.size)),
+            decay: Smoothed::new(p.decay_s.ln()),
             gains: [0.0; LINES],
             damping: Smoothed::new(0.0),
             damp_state: [0.0; LINES],
@@ -103,6 +106,7 @@ impl Reverb {
         self.predelay_samples
             .set(self.p.predelay_ms * 0.001 * sr + 1.0);
         self.size.set(scale(self.p.size));
+        self.decay.set(self.p.decay_s.ln());
         // Quadratic, so the middle of the control is a natural room.
         let d = self.p.damping / 100.0;
         self.damping.set(0.9 * d * d + 0.05 * d);
@@ -112,14 +116,14 @@ impl Reverb {
         self.dry.set(self.p.dry / 100.0);
         let step = std::f32::consts::TAU * 0.6 / sr;
         self.lfo_step = (step.cos(), step.sin());
-        self.update_gains();
     }
 
     /// Feedback gain per line for the wanted decay time at the current size.
     fn update_gains(&mut self) {
         let scale = self.size.value();
+        let decay = self.decay.value().exp();
         for (g, ms) in self.gains.iter_mut().zip(LINE_MS) {
-            *g = 10f32.powf(-3.0 * ms * 0.001 * scale / self.p.decay_s);
+            *g = 10f32.powf(-3.0 * ms * 0.001 * scale / decay);
         }
     }
 }
@@ -139,6 +143,7 @@ impl Effect for Reverb {
         });
         self.lines = LINE_MS.map(|v| DelayLine::new(ms(v + 2.0 * WOBBLE_MS)));
         self.size.prepare(sr, 200.0);
+        self.decay.prepare(sr, 50.0);
         self.predelay_samples.prepare(sr, 100.0);
         for s in [
             &mut self.damping,
@@ -158,9 +163,7 @@ impl Effect for Reverb {
         }
         let to_samples = 0.001 * self.sample_rate;
         for block in interleaved.chunks_mut(32 * self.channels) {
-            if self.size.is_moving() {
-                self.update_gains();
-            }
+            let moving = self.size.is_moving() || self.decay.is_moving();
             for frame in block.chunks_exact_mut(self.channels) {
                 let left = frame[0];
                 let right = if self.channels > 1 { frame[1] } else { left };
@@ -182,6 +185,7 @@ impl Effect for Reverb {
                 }
 
                 let scale = self.size.next() * to_samples;
+                self.decay.next();
                 let damping = self.damping.next();
                 let (c, s) = self.lfo;
                 let (dc, ds) = self.lfo_step;
@@ -213,6 +217,9 @@ impl Effect for Reverb {
                     }
                 }
             }
+            if moving {
+                self.update_gains();
+            }
         }
         // Rounding errors would slowly change the oscillator's amplitude.
         let norm = self.lfo.0.hypot(self.lfo.1).recip();
@@ -235,6 +242,7 @@ impl Effect for Reverb {
         for s in [
             &mut self.predelay_samples,
             &mut self.size,
+            &mut self.decay,
             &mut self.damping,
             &mut self.width,
             &mut self.wet,

@@ -35,6 +35,46 @@ pub fn peak(x: &[f32]) -> f32 {
     x.iter().fold(0.0, |p, v| p.max(v.abs()))
 }
 
+/// Highest level between the samples in dB, by plain interpolation to eight times the rate with 128
+/// taps per step and a parabola on top. Shares no code with the limiter. The outer 64 samples only
+/// serve as neighbors, because a signal that is cut off there would overshoot.
+pub fn true_peak_db(x: &[f32]) -> f32 {
+    const HALF: isize = 64;
+    let kernels: Vec<Vec<f64>> = (0..8)
+        .map(|phase| {
+            (1 - HALF..=HALF)
+                .map(|k| {
+                    let t = k as f64 - f64::from(phase) / 8.0;
+                    let sinc = if t == 0.0 {
+                        1.0
+                    } else {
+                        (TAU / 2.0 * t).sin() / (TAU / 2.0 * t)
+                    };
+                    sinc * (0.5 + 0.5 * (TAU / 2.0 * t / HALF as f64).cos())
+                })
+                .collect()
+        })
+        .collect();
+    let (mut a, mut b, mut top) = (0.0f64, 0.0f64, 0.0f64);
+    for n in HALF..x.len() as isize - HALF {
+        for kernel in &kernels {
+            let around = &x[(n + 1 - HALF) as usize..=(n + HALF) as usize];
+            let c: f64 = around
+                .iter()
+                .zip(kernel)
+                .map(|(x, w)| f64::from(*x) * w)
+                .sum();
+            top = top.max(c.abs());
+            let bend = a - 2.0 * b + c;
+            if b.abs() >= a.abs() && b.abs() >= c.abs() && bend != 0.0 {
+                top = top.max((b - (a - c).powi(2) / (8.0 * bend)).abs());
+            }
+            (a, b) = (b, c);
+        }
+    }
+    20.0 * top.max(1e-10).log10() as f32
+}
+
 /// Runs a signal through an effect in blocks of 480 frames.
 pub fn run(fx: &mut dyn Effect, interleaved: &mut [f32], channels: usize) {
     for block in interleaved.chunks_mut(480 * channels) {

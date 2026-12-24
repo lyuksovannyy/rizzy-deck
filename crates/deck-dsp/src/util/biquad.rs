@@ -1,7 +1,8 @@
-//! Second-order filters: the RBJ audio EQ cookbook designs, with coefficient changes that glide.
+//! Second-order filters: the RBJ audio EQ cookbook designs, with changes that glide.
 //!
-//! Coefficients are interpolated in a straight line. The stable region of a biquad is a triangle in
-//! the (a1, a2) plane, which is convex, so every filter between two stable ones is stable too.
+//! A change crossfades from the old filter to the new one, which starts with the recent past of the
+//! old one. Interpolating the coefficients instead would pass through filters that resemble neither
+//! end and can resonate: a crossover that jumps from 200 to 5000 Hz would thump.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
@@ -182,15 +183,48 @@ impl State {
     }
 }
 
-/// One biquad over several channels whose coefficients glide to new settings.
+/// Filter memory of one channel of a [`Biquad`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Channel {
+    state: State,
+    /// Memory of the filter that is being faded in.
+    next: State,
+    /// The last two inputs, newest first.
+    x: [f64; 2],
+    /// The last two outputs, newest first.
+    y: [f64; 2],
+}
+
+impl Channel {
+    #[inline]
+    fn remember(&mut self, x: f64, y: f64) {
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+    }
+
+    /// The memory a filter would have if it had made the recent outputs itself.
+    fn adopt(&self, c: &Coeffs) -> State {
+        let ([x1, x2], [y1, y2]) = (self.x, self.y);
+        State {
+            z1: c.b1 * x1 - c.a1 * y1 + c.b2 * x2 - c.a2 * y2,
+            z2: c.b2 * x1 - c.a2 * y1,
+        }
+    }
+}
+
+/// One biquad over several channels that glides to new settings.
 #[derive(Clone, Debug)]
 pub(crate) struct Biquad {
     current: Coeffs,
+    /// The filter being faded in, while `remaining` is above zero.
     target: Coeffs,
-    step: Coeffs,
+    /// Settings that arrived during a fade; they get the next one.
+    queued: Option<Coeffs>,
     remaining: u32,
     ramp: u32,
-    states: Vec<State>,
+    /// Share of the new filter.
+    mix: f64,
+    channels: Vec<Channel>,
 }
 
 impl Biquad {
@@ -198,62 +232,78 @@ impl Biquad {
         Self {
             current: Coeffs::IDENTITY,
             target: Coeffs::IDENTITY,
-            step: Coeffs::IDENTITY,
+            queued: None,
             remaining: 0,
             ramp: 1,
-            states: Vec::new(),
+            mix: 0.0,
+            channels: Vec::new(),
         }
     }
 
     pub fn prepare(&mut self, sample_rate: f32, channels: usize) {
         self.ramp = ((sample_rate * 0.001 * super::smooth::SMOOTH_MS) as u32).max(1);
-        self.states = vec![State::default(); channels];
+        self.channels = vec![Channel::default(); channels];
         self.finish();
     }
 
     /// Glides to new coefficients.
     pub fn set(&mut self, target: Coeffs) {
-        if target == self.target {
+        if target == self.queued.unwrap_or(self.target) {
             return;
         }
+        if self.remaining > 0 {
+            self.queued = Some(target);
+        } else {
+            self.begin(target);
+        }
+    }
+
+    fn begin(&mut self, target: Coeffs) {
         self.target = target;
         self.remaining = self.ramp;
-        let n = f64::from(self.ramp);
-        let c = &self.current;
-        self.step = Coeffs {
-            b0: (target.b0 - c.b0) / n,
-            b1: (target.b1 - c.b1) / n,
-            b2: (target.b2 - c.b2) / n,
-            a1: (target.a1 - c.a1) / n,
-            a2: (target.a2 - c.a2) / n,
-        };
+        self.mix = 0.0;
+        for ch in &mut self.channels {
+            ch.next = ch.adopt(&target);
+        }
     }
 
     pub fn finish(&mut self) {
+        self.target = self.queued.take().unwrap_or(self.target);
         self.current = self.target;
         self.remaining = 0;
     }
 
-    /// Moves the coefficients one sample; call once per frame before `tick`.
+    /// Moves the fade one sample; call once per frame before `tick`.
     #[inline]
     pub fn advance(&mut self) {
         if self.remaining > 0 {
-            self.remaining -= 1;
-            if self.remaining == 0 {
-                self.current = self.target;
-            } else {
-                self.current.b0 += self.step.b0;
-                self.current.b1 += self.step.b1;
-                self.current.b2 += self.step.b2;
-                self.current.a1 += self.step.a1;
-                self.current.a2 += self.step.a2;
+            self.step();
+        }
+    }
+
+    fn step(&mut self) {
+        self.remaining -= 1;
+        self.mix = 1.0 - f64::from(self.remaining) / f64::from(self.ramp);
+        if self.remaining == 0 {
+            self.current = self.target;
+            for ch in &mut self.channels {
+                ch.state = ch.next;
+            }
+            if let Some(target) = self.queued.take() {
+                self.begin(target);
             }
         }
     }
 
     #[inline]
     pub fn tick(&mut self, channel: usize, x: f64) -> f64 {
-        self.states[channel].tick(&self.current, x)
+        let ch = &mut self.channels[channel];
+        let mut y = ch.state.tick(&self.current, x);
+        if self.remaining > 0 {
+            y += (ch.next.tick(&self.target, x) - y) * self.mix;
+        }
+        ch.remember(x, y);
+        y
     }
 
     /// Whether this section currently does nothing, so it can be skipped.
@@ -262,37 +312,52 @@ impl Biquad {
     }
 
     pub fn process(&mut self, interleaved: &mut [f32]) {
-        let channels = self.states.len();
-        if self.is_identity() || channels == 0 {
+        let channels = self.channels.len();
+        if channels == 0 {
             return;
         }
-        let ramping = (self.remaining as usize * channels).min(interleaved.len());
-        let (moving, steady) = interleaved.split_at_mut(ramping);
-        for frame in moving.chunks_exact_mut(channels) {
-            self.advance();
-            for (x, state) in frame.iter_mut().zip(&mut self.states) {
-                *x = state.tick(&self.current, f64::from(*x)) as f32;
+        if self.is_identity() {
+            // Only the recent past matters, for the next change.
+            let tail = interleaved.len().saturating_sub(2 * channels);
+            for frame in interleaved[tail..].chunks_exact(channels) {
+                for (ch, x) in self.channels.iter_mut().zip(frame) {
+                    ch.remember(f64::from(*x), f64::from(*x));
+                }
             }
+            return;
+        }
+        let mut steady = interleaved;
+        while self.remaining > 0 && steady.len() >= channels {
+            let (frame, rest) = steady.split_at_mut(channels);
+            self.advance();
+            for (channel, x) in frame.iter_mut().enumerate() {
+                *x = self.tick(channel, f64::from(*x)) as f32;
+            }
+            steady = rest;
         }
         let c = self.current;
-        for (channel, state) in self.states.iter_mut().enumerate() {
-            let mut s = *state;
+        for (channel, ch) in self.channels.iter_mut().enumerate() {
+            let mut s = *ch;
             for x in steady.iter_mut().skip(channel).step_by(channels) {
-                *x = s.tick(&c, f64::from(*x)) as f32;
+                let input = f64::from(*x);
+                let y = s.state.tick(&c, input);
+                s.remember(input, y);
+                *x = y as f32;
             }
-            *state = s;
+            *ch = s;
         }
         self.flush();
     }
 
     pub fn flush(&mut self) {
-        for state in &mut self.states {
-            state.flush();
+        for ch in &mut self.channels {
+            ch.state.flush();
+            ch.next.flush();
         }
     }
 
     pub fn reset(&mut self) {
-        self.states.fill(State::default());
+        self.channels.fill(Channel::default());
         self.finish();
     }
 }
@@ -434,6 +499,30 @@ mod tests {
             }
             assert!((20.0 * re.hypot(im).log10()).abs() < 0.01);
         }
+    }
+
+    /// The new filter takes over the past of the old one, so a small change is seamless.
+    #[test]
+    fn small_changes_leave_no_trace() {
+        let design = |freq| Coeffs::design(Shape::Peaking, 48_000.0, freq, 4.0, 12.0);
+        let run = |changes: bool| {
+            let mut f = Biquad::new();
+            f.prepare(48_000.0, 1);
+            f.set(design(100.0));
+            f.finish();
+            let mut s: Vec<f32> = (0..24_000)
+                .map(|n| (TAU * 100.0 / 48_000.0 * f64::from(n)).sin() as f32)
+                .collect();
+            for (i, block) in s.chunks_mut(480).enumerate() {
+                if changes && i >= 20 {
+                    f.set(design(100.0 + 0.01 * (i % 2) as f64));
+                }
+                f.process(block);
+            }
+            s
+        };
+        let (still, moving) = (run(false), run(true));
+        assert!(still.iter().zip(&moving).all(|(a, b)| (a - b).abs() < 0.01));
     }
 
     #[test]

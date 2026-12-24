@@ -158,7 +158,11 @@ impl Effect for Distortion {
     }
 
     fn update(&mut self, config: &EffectConfig) {
-        self.p = params_or_return!(config, Distortion).clone();
+        // The curve cannot glide; see `EffectConfig::needs_rebuild`.
+        self.p = DistortionParams {
+            kind: self.p.kind,
+            ..params_or_return!(config, Distortion).clone()
+        };
         self.retune();
     }
 }

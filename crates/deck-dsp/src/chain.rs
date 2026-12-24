@@ -8,15 +8,18 @@
 //! No edit clicks:
 //!
 //! - Adding, removing and bypassing an effect crossfades between its input and output.
-//! - Moving an effect mutes the chain for about 60 ms (plus the latency of the moved effect), so
-//!   that nobody hears the chain without it. Every effect keeps running and keeps its memory.
-//! - A parameter change glides inside the effect. A change that needs new buffers sends a second
-//!   instance, and the two run side by side during a crossfade.
+//! - Moving an effect fades the output out, changes the order in silence and fades it in again.
+//!   Nobody hears the chain without the moved effect. That takes about 40 ms plus the latency of
+//!   the chain. The moved effect and those it passes start afresh, so their echoes end.
+//! - A parameter change glides inside the effect. A change that needs new buffers or another signal
+//!   path sends a second instance, and the two run side by side during a crossfade. While that
+//!   lasts, further changes of this kind to the same effect replace each other; only the newest
+//!   follows. No other edit waits for them.
 //! - Replacing the whole chain (a preset change) runs the old and the new chain side by side.
 //!
-//! An effect with latency first runs silently until its delay has filled, so a fade never leads
-//! into a gap. If an effect ever produces NaN or infinity it is reset and the block is muted there,
-//! so one bad value cannot poison the rest of the chain.
+//! An effect first runs silently until its delay has filled and its level detector has settled, so
+//! a fade never leads into a gap or a burst. If an effect ever produces NaN or infinity it is reset
+//! and the block is muted there, so one bad value cannot poison the rest of the chain.
 
 use crate::config::EffectConfig;
 use crate::effect::{Effect, Telemetry};
@@ -203,19 +206,19 @@ struct Node {
     effect: Box<dyn Effect>,
     /// The instance `effect` replaces, while both run.
     previous: Option<Box<dyn Effect>>,
+    /// The instance that replaces `effect` as soon as `previous` is gone.
+    next: Option<Box<dyn Effect>>,
     swap: Fade,
     mix: Fade,
     bypassed: bool,
     /// Fading out to be removed.
     dying: bool,
-    /// Fading out to be moved.
-    parked: bool,
     shared: Arc<NodeShared>,
 }
 
 impl Node {
     fn on(&self) -> bool {
-        !(self.bypassed || self.dying || self.parked)
+        !(self.bypassed || self.dying)
     }
 
     /// Starts the fade that fits the current flags.
@@ -224,10 +227,22 @@ impl Node {
             self.mix.to(0.0, 0);
         } else if self.mix.idle() {
             self.effect.reset();
-            self.mix.to(1.0, self.effect.latency_samples());
+            self.mix.to(1.0, run_up(&*self.effect));
         } else {
             self.mix.to(1.0, 0);
         }
+    }
+
+    /// Starts the crossfade to a new instance. Returns the old one if nobody hears it.
+    fn swap_in(&mut self, effect: Box<dyn Effect>) -> Option<Box<dyn Effect>> {
+        let old = std::mem::replace(&mut self.effect, effect);
+        if self.mix.idle() {
+            return Some(old);
+        }
+        self.previous = Some(old);
+        self.swap.value = 0.0;
+        self.swap.to(1.0, run_up(&*self.effect));
+        None
     }
 
     fn process(&mut self, block: &mut [f32], channels: usize, scratch: &mut Scratch) {
@@ -259,6 +274,11 @@ impl Node {
         }
         self.shared.store(&self.effect.telemetry());
     }
+}
+
+/// Frames an effect that starts afresh has to run before it may be heard.
+fn run_up(effect: &dyn Effect) -> usize {
+    effect.latency_samples() + effect.settling_samples()
 }
 
 /// Replaces NaN and infinities by silence. Returns whether there were any.
@@ -297,6 +317,13 @@ impl Rack {
             .sum()
     }
 
+    /// Frames the whole chain has to run after a fresh start before it may be heard.
+    fn run_up(&self) -> usize {
+        let on = self.nodes.iter().filter(|n| n.on());
+        let settling = on.map(|n| n.effect.settling_samples()).max();
+        self.latency() + settling.unwrap_or(0)
+    }
+
     fn process(&mut self, block: &mut [f32], channels: usize, scratch: &mut Scratch) {
         for node in &mut self.nodes {
             node.process(block, channels, scratch);
@@ -318,39 +345,27 @@ impl Rack {
         self.duck.snap();
     }
 
-    /// Marks the fewest effects that must fade out so the rest is already in the wanted order.
-    fn park_for(&mut self, order: &[NodeId]) {
-        // Longest rising subsequence of the wanted positions, in fixed-size arrays.
-        let count = self.nodes.len().min(RACK_CAPACITY);
-        let mut rank = [usize::MAX; RACK_CAPACITY];
-        let mut length = [1usize; RACK_CAPACITY];
-        let mut before = [usize::MAX; RACK_CAPACITY];
-        let mut best = 0;
-        for i in 0..count {
-            let id = self.nodes[i].id;
-            rank[i] = order.iter().position(|o| *o == id).unwrap_or(usize::MAX);
-            for j in 0..i {
-                if rank[j] < rank[i] && length[j] + 1 > length[i] {
-                    length[i] = length[j] + 1;
-                    before[i] = j;
+    /// Puts the nodes in a new order, while the output is silent.
+    ///
+    /// Every effect whose input changes starts afresh. Otherwise a delay that comes out from
+    /// between a boost and a limiter would play its boosted echoes without the limiter.
+    fn reorder(&mut self, order: &[NodeId]) {
+        let mut changed = self.nodes.iter().zip(order).map(|(n, id)| n.id != *id);
+        let first = changed.clone().position(|c| c);
+        let last = changed.rposition(|c| c);
+        self.nodes
+            .sort_unstable_by_key(|n| order.iter().position(|o| *o == n.id));
+        if let (Some(first), Some(last)) = (first, last) {
+            for node in &mut self.nodes[first..=last] {
+                node.mix.snap();
+                node.swap.snap();
+                if !node.mix.idle() {
+                    node.effect.reset();
                 }
             }
-            if length[i] > length[best] {
-                best = i;
-            }
         }
-        let mut keep = [false; RACK_CAPACITY];
-        let mut at = if count == 0 { usize::MAX } else { best };
-        while at != usize::MAX {
-            keep[at] = true;
-            at = before[at];
-        }
-        for (node, keep) in self.nodes.iter_mut().zip(keep) {
-            if !keep {
-                node.parked = true;
-                node.retarget();
-            }
-        }
+        // What was in flight in the old order has left the chain after its latency.
+        self.duck.to(1.0, self.run_up());
     }
 }
 
@@ -585,26 +600,19 @@ impl Chain {
             Command::Update(id, config) => {
                 if let Some(node) = self.rack.find(id) {
                     node.effect.update(&config);
+                    if let Some(next) = &mut node.next {
+                        next.update(&config);
+                    }
                 }
                 self.discard(Garbage::Config(config));
             }
             Command::Rebuild(id, effect) => {
                 let old = match self.rack.find(id) {
                     None => Some(effect),
-                    Some(node) if node.previous.is_some() => {
-                        return Err(Command::Rebuild(id, effect));
-                    }
-                    Some(node) => {
-                        let old = std::mem::replace(&mut node.effect, effect);
-                        if node.mix.idle() {
-                            Some(old)
-                        } else {
-                            node.previous = Some(old);
-                            node.swap.value = 0.0;
-                            node.swap.to(1.0, node.effect.latency_samples());
-                            None
-                        }
-                    }
+                    // Waiting here instead of in the queue keeps the way free for other edits,
+                    // and the newest instance is the only one worth hearing.
+                    Some(node) if node.previous.is_some() => node.next.replace(effect),
+                    Some(node) => node.swap_in(effect),
                 };
                 if let Some(old) = old {
                     self.discard(Garbage::Effect(old));
@@ -614,7 +622,7 @@ impl Chain {
                 if self.reorder.is_some() || self.rack.nodes.iter().any(|n| n.dying) {
                     return Err(Command::Reorder(order));
                 }
-                self.rack.park_for(&order);
+                // The order changes once nobody hears it, in `finish_transitions`.
                 self.rack.duck.to(0.0, 0);
                 self.reorder = Some(order);
             }
@@ -622,17 +630,17 @@ impl Chain {
                 if self.outgoing.is_some() || self.reorder.is_some() {
                     return Err(Command::ReplaceAll(rack));
                 }
-                let latency = rack.latency();
+                let run_up = rack.run_up();
                 self.outgoing = Some(std::mem::replace(&mut self.rack, rack));
                 self.rack_fade.value = 0.0;
-                self.rack_fade.to(1.0, latency);
+                self.rack_fade.to(1.0, run_up);
             }
             Command::Enable(on) => {
                 if on && self.enabled.idle() {
                     for node in &mut self.rack.nodes {
                         node.effect.reset();
                     }
-                    self.enabled.to(1.0, self.rack.latency());
+                    self.enabled.to(1.0, self.rack.run_up());
                 } else {
                     self.enabled.to(f32::from(u8::from(on)), 0);
                 }
@@ -651,7 +659,7 @@ impl Chain {
             self.discard(Garbage::Rack(rack));
         }
         let mut i = 0;
-        while i < self.rack.nodes.len() && self.garbage.slots() > 0 {
+        while i < self.rack.nodes.len() && self.garbage.slots() >= 2 {
             let node = &mut self.rack.nodes[i];
             if node.dying && node.mix.idle() {
                 let node = self.rack.nodes.remove(i);
@@ -661,33 +669,20 @@ impl Chain {
             if node.swap.settled()
                 && let Some(old) = node.previous.take()
             {
+                let next = node.next.take();
+                let unheard = next.and_then(|next| node.swap_in(next));
                 self.discard(Garbage::Effect(old));
+                if let Some(unheard) = unheard {
+                    self.discard(Garbage::Effect(unheard));
+                }
             }
             i += 1;
         }
-        let nodes = &self.rack.nodes;
-        let parked_are_silent = nodes.iter().all(|n| !n.parked || n.mix.idle());
-        // The chain becomes audible again once the moved effects work at full strength.
-        if self.reorder.is_none()
-            && self.rack.duck.target == 0.0
-            && nodes.iter().all(|n| n.mix.settled())
-        {
-            self.rack.duck.to(1.0, 0);
-        }
-        if parked_are_silent
-            && self.rack.duck.idle()
+        if self.rack.duck.idle()
             && self.garbage.slots() > 0
             && let Some(order) = self.reorder.take()
         {
-            self.rack
-                .nodes
-                .sort_unstable_by_key(|n| order.iter().position(|o| *o == n.id));
-            for node in &mut self.rack.nodes {
-                if node.parked {
-                    node.parked = false;
-                    node.retarget();
-                }
-            }
+            self.rack.reorder(&order);
             self.discard(Garbage::Order(order));
         }
     }
@@ -770,11 +765,11 @@ impl ChainHandle {
             id: info.id,
             effect: self.build_effect(&info.config),
             previous: None,
+            next: None,
             swap: Fade::new(1.0, self.spec.sample_rate),
             mix: Fade::new(start, self.spec.sample_rate),
             bypassed: info.bypassed,
             dying: false,
-            parked: false,
             shared: Arc::clone(&info.shared),
         })
     }
@@ -1103,6 +1098,10 @@ mod tests {
         assert_eq!(handle.nodes().len(), 1);
     }
 
+    fn peak(s: &[f32]) -> f32 {
+        s.iter().fold(0.0, |p, x| p.max(x.abs()))
+    }
+
     #[test]
     fn reordering_changes_the_result_without_clicks() {
         let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
@@ -1110,6 +1109,7 @@ mod tests {
         let boost = handle.add(gain(20.0)).unwrap();
         let limiter = LimiterParams {
             ceiling_db: -20.0,
+            true_peak: false,
             ..Default::default()
         };
         let limit = handle.add(EffectConfig::from(limiter)).unwrap();
@@ -1118,7 +1118,6 @@ mod tests {
                 handle.move_to(boost, 1).unwrap();
             }
         });
-        let peak = |s: &[f32]| s.iter().fold(0.0f32, |p, x| p.max(x.abs()));
         assert!(peak(&s[960 * 20..960 * 60]) < 0.101);
         assert!((peak(&s[960 * 80..]) - 1.0).abs() < 0.02);
         // Neither the boost nor the limiter is ever heard alone, which would be 2.5 or 0.25.
@@ -1130,33 +1129,149 @@ mod tests {
         assert_eq!(handle.reorder(&[limit]), Err(ChainError::BadOrder));
     }
 
+    /// Moving a limiter behind a strong boost must not let the boost out, not even through effects
+    /// that hold sound back for a while.
     #[test]
-    fn moving_one_effect_parks_only_that_one() {
+    fn moving_the_limiter_never_lets_a_burst_through() {
+        let echo = DelayParams {
+            time_ms: 40.0,
+            ..Default::default()
+        };
+        let pitch = PitchShiftParams {
+            mode: PitchMode::HighQuality,
+            ..Default::default()
+        };
+        let middle: [&[EffectConfig]; 4] = [
+            &[],
+            &[
+                EffectKind::StereoTools.default_config(),
+                EffectKind::ParametricEq.default_config(),
+            ],
+            &[pitch.into()],
+            &[echo.into()],
+        ];
+        for boost in [20.0, 30.0, 36.0] {
+            for middle in middle {
+                let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+                handle.add(gain(boost)).unwrap();
+                let limit = handle.add(EffectKind::Limiter.default_config()).unwrap();
+                for effect in middle {
+                    handle.add(effect.clone()).unwrap();
+                }
+                handle.add(gain(0.0)).unwrap();
+                let last = handle.nodes().len() - 1;
+                let before = peak(&play(&mut chain, 60, |_| {}));
+                let s = play(&mut chain, 100, |i| match i {
+                    10 => handle.move_to(limit, last).unwrap(),
+                    60 => handle.move_to(limit, 1).unwrap(),
+                    _ => {}
+                });
+                let ceiling = 10f32.powf(-1.0 / 20.0);
+                // The delay adds its echoes behind the limiter while the limiter comes first.
+                let allowed = before.max(ceiling) * 1.001;
+                assert!(
+                    peak(&s) <= allowed,
+                    "{boost} dB, {} effects between: {} over {allowed}",
+                    middle.len(),
+                    peak(&s)
+                );
+                // It is audible again soon.
+                assert!(peak(&s[960 * 40..960 * 60]) > 0.5);
+                assert!(peak(&s[960 * 90..]) > 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn moving_an_effect_keeps_the_others_running() {
         let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
         let ids: Vec<_> = (0..5)
             .map(|i| handle.add(gain(i as f32)).unwrap())
             .collect();
+        handle.set_bypassed(ids[2], true).unwrap();
         play(&mut chain, 10, |_| {});
-        handle.move_to(ids[0], 4).unwrap();
-        chain.take_commands();
-        let parked: Vec<_> = chain
-            .rack
-            .nodes
-            .iter()
-            .filter(|n| n.parked)
-            .map(|n| n.id)
-            .collect();
-        assert_eq!(parked, [ids[0]]);
+        handle.move_to(ids[1], 3).unwrap();
         play(&mut chain, 10, |_| {});
         let order: Vec<_> = chain.rack.nodes.iter().map(|n| n.id).collect();
-        assert_eq!(order, [ids[1], ids[2], ids[3], ids[4], ids[0]]);
-        assert!(
-            chain
-                .rack
-                .nodes
-                .iter()
-                .all(|n| !n.parked && n.mix.value == 1.0)
-        );
+        assert_eq!(order, [ids[0], ids[2], ids[3], ids[1], ids[4]]);
+        for node in &chain.rack.nodes {
+            let level = if node.id == ids[2] { 0.0 } else { 1.0 };
+            assert!(node.mix.settled() && node.mix.value == level);
+        }
+        assert_eq!(chain.rack.duck.value, 1.0);
+    }
+
+    /// A slider drag over a setting that needs a new instance each time.
+    #[test]
+    fn dragging_a_rebuild_does_not_delay_other_edits() {
+        let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+        let limit = handle.add(EffectKind::Limiter.default_config()).unwrap();
+        let volume = handle.add(gain(0.0)).unwrap();
+        play(&mut chain, 10, |_| {});
+        let s = play(&mut chain, 320, |i| {
+            if i % 2 == 0 && i < 300 {
+                let ms = 1.0 + (i / 2) as f32 * 0.1;
+                handle.set_param(limit, "lookahead_ms", ms).unwrap();
+            }
+            if i == 300 {
+                handle.set_param(volume, "gain_db", -12.0).unwrap();
+            }
+            handle.maintain();
+        });
+        assert!(biggest_step(&s) < 0.016);
+        // 20 ms for the glide of the gain and 20 ms of lookahead at most.
+        let after = level_db(&s[960 * 305..960 * 310]);
+        assert!((after + 12.0).abs() < 0.1, "{after}");
+        assert!(chain.stalled.is_none());
+        let node = &chain.rack.nodes[0];
+        assert!(node.previous.is_none() && node.next.is_none());
+        // 1 + 149 * 0.1 ms, plus the delay of the true-peak filter.
+        assert_eq!(node.effect.latency_samples(), 763 - 1 + 32);
+        assert_eq!(handle.latency_samples(), 794);
+    }
+
+    /// Edits right after a rebuild reach the instance that is still waiting for its turn.
+    #[test]
+    fn a_waiting_instance_gets_later_updates() {
+        let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+        let limit = handle.add(EffectKind::Limiter.default_config()).unwrap();
+        play(&mut chain, 10, |_| {});
+        for ms in [5.0, 6.0, 7.0] {
+            handle.set_param(limit, "lookahead_ms", ms).unwrap();
+            chain.process(&mut [0.0; 96]);
+        }
+        assert!(chain.rack.nodes[0].next.is_some());
+        handle.set_param(limit, "gain_db", -6.0).unwrap();
+        let s = play(&mut chain, 40, |_| {});
+        assert!((level_db(&s[960 * 30..]) + 6.0).abs() < 0.05);
+        assert_eq!(handle.latency_samples(), 336 - 1 + 32);
+    }
+
+    /// A compressor with a lot of makeup gain must not start before it compresses.
+    #[test]
+    fn compressors_fade_in_without_a_burst() {
+        let compressor = |lookahead_ms| {
+            EffectConfig::from(CompressorParams {
+                threshold_db: -40.0,
+                ratio: 20.0,
+                attack_ms: 20.0,
+                makeup_db: 24.0,
+                lookahead_ms,
+                ..Default::default()
+            })
+        };
+        let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+        let mut id = None;
+        let s = play(&mut chain, 200, |i| match i {
+            10 => id = Some(handle.add(compressor(0.0)).unwrap()),
+            50 => handle.set_config(id.unwrap(), compressor(5.0)).unwrap(),
+            100 => handle.set_bypassed(id.unwrap(), true).unwrap(),
+            120 => handle.set_bypassed(id.unwrap(), false).unwrap(),
+            160 => drop(handle.replace_all(&[compressor(1.0).into()]).unwrap()),
+            _ => {}
+        });
+        // The input has a peak of 0.25, the compressed signal one of 0.2.
+        assert!(peak(&s) < 0.27, "{}", peak(&s));
     }
 
     #[test]
@@ -1175,7 +1290,7 @@ mod tests {
             }
         });
         assert!(biggest_step(&s) < 0.012);
-        assert_eq!(handle.latency_samples(), 479 + 8);
+        assert_eq!(handle.latency_samples(), 479 + 32);
         assert!(chain.rack.nodes[0].previous.is_none());
         // Turning it into another effect works the same way.
         handle.set_config(id, gain(-6.0)).unwrap();

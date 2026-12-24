@@ -197,13 +197,22 @@ effects! {
 
 impl EffectConfig {
     /// Whether going from `self` to `next` needs a new effect instance, because the change alters
-    /// buffers or latency. All other changes go through [`Effect::update`]. The chain handle
-    /// checks this for you and crossfades to the new instance.
+    /// buffers, latency or the signal path, which cannot glide. All other changes go through
+    /// [`Effect::update`]. The chain handle checks this for you and crossfades to the new instance.
     pub fn needs_rebuild(&self, next: &Self) -> bool {
         match (self, next) {
             (Self::Compressor(a), Self::Compressor(b)) => a.lookahead_ms != b.lookahead_ms,
             (Self::Limiter(a), Self::Limiter(b)) => {
                 a.lookahead_ms != b.lookahead_ms || a.true_peak != b.true_peak
+            }
+            (Self::MultibandCompressor(a), Self::MultibandCompressor(b)) => {
+                a.four_bands != b.four_bands
+            }
+            (Self::Phaser(a), Self::Phaser(b)) => a.stage_count() != b.stage_count(),
+            (Self::Tremolo(a), Self::Tremolo(b)) => a.shape != b.shape,
+            (Self::Distortion(a), Self::Distortion(b)) => a.kind != b.kind,
+            (Self::Vocoder(a), Self::Vocoder(b)) => {
+                a.carrier != b.carrier || a.band_count() != b.band_count()
             }
             (Self::PitchShift(a), Self::PitchShift(b)) => a.mode != b.mode,
             (Self::Robot(a), Self::Robot(b)) => a.mode != b.mode,

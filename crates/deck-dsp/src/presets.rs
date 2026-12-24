@@ -40,6 +40,9 @@ pub enum PresetError {
     /// The name has no letter or digit, so no file can be named after it.
     #[error("a preset name needs at least one letter or digit")]
     BadName,
+    /// Too many other presets already use file names made from this name.
+    #[error("too many presets are called {0}; choose another name")]
+    NameTaken(String),
     /// Reading or writing the file failed.
     #[error(transparent)]
     File(#[from] FsError),
@@ -52,6 +55,9 @@ pub enum PresetError {
         source: std::io::Error,
     },
 }
+
+/// Most presets whose names lead to the same file name.
+const MAX_SAME_NAME: u32 = 1000;
 
 /// The result of [`load_presets`].
 #[derive(Debug, Default)]
@@ -102,24 +108,26 @@ impl ChainPreset {
     /// Saves the preset as `<name>.json` in `dir` and returns the path.
     ///
     /// A preset of the same name is replaced. If another name leads to the same file name, a number
-    /// is added.
+    /// is added. A file of that name that is not a valid preset is left alone in the same way.
     pub fn save(&self, dir: &Path) -> Result<PathBuf, PresetError> {
         let slug = self.slug().ok_or(PresetError::BadName)?;
-        let mut number = 1;
-        let path = loop {
+        for number in 1..=MAX_SAME_NAME {
             let path = if number == 1 {
                 dir.join(format!("{slug}.json"))
             } else {
                 dir.join(format!("{slug}-{number}.json"))
             };
             match load_json::<Self>(&path) {
-                Ok(other) if other.name != self.name => number += 1,
-                Err(e) if !e.is_not_found() => number += 1,
-                _ => break path,
+                Ok(other) if other.name != self.name => continue,
+                Err(FsError::ParseJson { .. }) => continue,
+                // What cannot be read cannot be judged, and the next name would fail the same way.
+                Err(e) if !e.is_not_found() => return Err(e.into()),
+                _ => {}
             }
-        };
-        save_json(&path, self)?;
-        Ok(path)
+            save_json(&path, self)?;
+            return Ok(path);
+        }
+        Err(PresetError::NameTaken(self.name.clone()))
     }
 
     /// Loads one preset and brings its values into range.
@@ -627,7 +635,15 @@ pub fn voice_presets() -> Vec<ChainPreset> {
         voice(
             "Helium",
             "The pitch stays, the throat shrinks.",
-            vec![morph(3.0, 6.0), eq(&[EqBand::high_pass(180.0)]), limit()],
+            vec![
+                FormantShiftParams {
+                    semitones: 6.0,
+                    ..Default::default()
+                }
+                .into(),
+                eq(&[EqBand::high_pass(180.0)]),
+                limit(),
+            ],
         ),
         voice(
             "Baby",
@@ -996,6 +1012,50 @@ mod tests {
         ));
         let odd = ChainPreset::new("CON", vec![]).save(&folder).unwrap();
         assert_eq!(odd.file_name().unwrap(), "con-preset.json");
+    }
+
+    #[test]
+    fn saving_reports_unreadable_places_and_keeps_broken_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let preset = ChainPreset::new("x", vec![]);
+        // This used to try one file name after the other forever.
+        let file = dir.path().join("not a directory");
+        std::fs::write(&file, "text").unwrap();
+        assert!(matches!(preset.save(&file), Err(PresetError::File(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
+        std::fs::write(dir.path().join("x.json"), "{").unwrap();
+        let path = preset.save(dir.path()).unwrap();
+        assert_eq!(path.file_name().unwrap(), "x-2.json");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("x.json")).unwrap(),
+            "{"
+        );
+    }
+
+    #[test]
+    fn a_name_can_run_out_of_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.json"), "{").unwrap();
+        for number in 2..=MAX_SAME_NAME {
+            std::fs::write(dir.path().join(format!("x-{number}.json")), "{").unwrap();
+        }
+        assert!(matches!(
+            ChainPreset::new("x", vec![]).save(dir.path()),
+            Err(PresetError::NameTaken(name)) if name == "x"
+        ));
+    }
+
+    /// The description promises that only the throat changes.
+    #[test]
+    fn helium_keeps_the_pitch() {
+        let presets = voice_presets();
+        let helium = presets.iter().find(|p| p.name == "Helium").unwrap();
+        assert!(helium.effects.iter().all(|s| {
+            s.effect.kind() != EffectKind::PitchShift || s.effect.param("semitones") == Some(0.0)
+        }));
+        let shift = &helium.effects[0].effect;
+        assert_eq!(shift.kind(), EffectKind::FormantShift);
+        assert_eq!(shift.param("semitones"), Some(6.0));
     }
 
     #[test]

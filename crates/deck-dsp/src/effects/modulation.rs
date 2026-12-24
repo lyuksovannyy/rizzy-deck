@@ -293,6 +293,13 @@ params! {
 
 const MAX_STAGES: usize = 12;
 
+impl PhaserParams {
+    /// All-pass stages in use: `stages` rounded to an even number.
+    pub fn stage_count(&self) -> usize {
+        ((self.stages / 2.0).round() as usize * 2).clamp(2, MAX_STAGES)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct PhaserChannel {
     stages: [f32; MAX_STAGES],
@@ -356,7 +363,7 @@ impl Effect for Phaser {
             return;
         }
         let increment = self.p.rate_hz / self.sample_rate;
-        let stages = ((self.p.stages / 2.0).round() as usize * 2).clamp(2, MAX_STAGES);
+        let stages = self.p.stage_count();
         for frame in interleaved.chunks_exact_mut(self.channels.len()) {
             let phase = self.phase.next(increment);
             let low = self.low.next();
@@ -400,7 +407,11 @@ impl Effect for Phaser {
         self.feedback.set(p.feedback / 100.0);
         self.spread.set(p.spread / 100.0);
         self.mix.set(p.mix / 100.0);
-        self.p = p.clone();
+        // The number of stages cannot glide; see `EffectConfig::needs_rebuild`.
+        self.p = PhaserParams {
+            stages: self.p.stages,
+            ..p.clone()
+        };
     }
 }
 
@@ -483,7 +494,11 @@ impl Effect for Tremolo {
         let p = params_or_return!(config, Tremolo);
         self.depth.set(p.depth / 100.0);
         self.spread.set(p.spread / 100.0);
-        self.p = p.clone();
+        // The shape cannot glide; see `EffectConfig::needs_rebuild`.
+        self.p = TremoloParams {
+            shape: self.p.shape,
+            ..p.clone()
+        };
     }
 }
 

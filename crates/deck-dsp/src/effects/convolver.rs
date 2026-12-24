@@ -128,7 +128,6 @@ params! {
         /// Volume of the dry signal. The lowest value turns it off.
         dry_db: num(-80.0, -80.0, 12.0, "dB", Linear) "Dry";
         /// Scales the response to unit energy, so different recordings are about equally loud.
-        /// Applies when the response is loaded.
         normalize: flag(true) "Normalize";
         @extra {
             /// The impulse response. Default none, which passes the signal unchanged.
@@ -172,6 +171,9 @@ pub struct Convolver {
     pos: usize,
     sum: Vec<Bin>,
     time: Vec<f32>,
+    /// Gain that brings the response to unit energy.
+    unit_gain: f32,
+    /// Volume of the response, normalization included.
     wet: Smoothed,
     dry: Smoothed,
 }
@@ -193,10 +195,21 @@ impl Convolver {
             sum: vec![Bin::default(); fft.bins()],
             time: vec![0.0; 2 * PART],
             fft,
+            unit_gain: 1.0,
             wet: Smoothed::new(db_to_gain(p.wet_db)),
             dry: Smoothed::new(dry_gain(p.dry_db)),
             p,
         }
+    }
+
+    fn retune(&mut self) {
+        let normalize = if self.p.normalize {
+            self.unit_gain
+        } else {
+            1.0
+        };
+        self.wet.set(db_to_gain(self.p.wet_db) * normalize);
+        self.dry.set(dry_gain(self.p.dry_db));
     }
 
     /// Finishes a block: queues its spectrum and computes the tail for the next block.
@@ -252,11 +265,9 @@ impl Effect for Convolver {
             })
             .collect();
         // Resampling keeps the wave shape, so the sum over more samples needs a smaller scale.
-        let mut scale = impulse.sample_rate as f32 / sample_rate as f32;
-        if self.p.normalize {
-            let energy = responses.iter().map(|r| dot(r, r)).fold(0.0f32, f32::max);
-            scale = energy.max(1e-12).sqrt().recip();
-        }
+        let scale = impulse.sample_rate as f32 / sample_rate as f32;
+        let energy = responses.iter().map(|r| dot(r, r)).fold(0.0f32, f32::max);
+        self.unit_gain = (energy.max(1e-12).sqrt() * scale).recip();
         for r in &mut responses {
             r.iter_mut().for_each(|x| *x *= scale);
             r.resize(r.len().next_multiple_of(PART).max(PART), 0.0);
@@ -284,6 +295,7 @@ impl Effect for Convolver {
                 ready: vec![0.0; PART],
             })
             .collect();
+        self.retune();
         self.reset();
     }
 
@@ -328,8 +340,10 @@ impl Effect for Convolver {
     fn update(&mut self, config: &EffectConfig) {
         // A new response goes through `needs_rebuild`; it cannot be loaded on the audio thread.
         let p = params_or_return!(config, Convolver);
-        self.wet.set(db_to_gain(p.wet_db));
-        self.dry.set(dry_gain(p.dry_db));
+        self.p.wet_db = p.wet_db;
+        self.p.dry_db = p.dry_db;
+        self.p.normalize = p.normalize;
+        self.retune();
     }
 }
 
@@ -388,6 +402,40 @@ mod tests {
         let mut s = vec![0.5; 9600];
         run(&mut fx, &mut s, 2);
         assert!((s[9000] - 0.5).abs() < 0.01, "{}", s[9000]);
+    }
+
+    /// `normalize` used to be ignored by a running effect.
+    #[test]
+    fn normalize_works_on_a_running_effect() {
+        use crate::chain::{Chain, ProcessSpec};
+        use crate::test_util::peak;
+        let ir: Vec<f32> = (0..4000).map(|n| (-(n as f32) / 400.0).exp()).collect();
+        let settings = |normalize| {
+            EffectConfig::from(ConvolverParams {
+                normalize,
+                impulse: Some(ImpulseResponse::new(48_000, 1, &ir).unwrap()),
+                ..Default::default()
+            })
+        };
+        let level = |chain: &mut Chain| {
+            let mut s = vec![0.01; 960 * 40];
+            s.chunks_mut(960).for_each(|b| chain.process(b));
+            peak(&s[960 * 30..])
+        };
+        let fresh = |normalize| {
+            let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+            handle.add(settings(normalize)).unwrap();
+            level(&mut chain)
+        };
+        let (plain, normalized) = (fresh(false), fresh(true));
+        assert!(plain > 5.0 * normalized);
+        let (mut chain, mut handle) = Chain::new(ProcessSpec::default());
+        let id = handle.add(settings(false)).unwrap();
+        assert!((level(&mut chain) / plain - 1.0).abs() < 1e-3);
+        handle.set_param(id, "normalize", 1.0).unwrap();
+        assert!((level(&mut chain) / normalized - 1.0).abs() < 1e-3);
+        handle.set_param(id, "normalize", 0.0).unwrap();
+        assert!((level(&mut chain) / plain - 1.0).abs() < 1e-3);
     }
 
     #[test]

@@ -34,6 +34,14 @@ pub trait Effect: Send {
     /// Delay between input and output, in frames.
     fn latency_samples(&self) -> usize;
 
+    /// Frames after [`reset`](Self::reset), on top of the latency, until the effect has reacted to
+    /// the level of the signal. A compressor starts without gain reduction, for example, and would
+    /// be too loud until its attack is over. The chain keeps an effect silent for this time before
+    /// it fades it in.
+    fn settling_samples(&self) -> usize {
+        0
+    }
+
     /// Clears delay lines and envelopes, as if the stream had just started.
     fn reset(&mut self);
 
@@ -42,7 +50,7 @@ pub trait Effect: Send {
     /// Values must be in their documented ranges ([`EffectConfig::clamped`]); the chain handle takes
     /// care of that.
     ///
-    /// Settings that change buffers or latency are not applied here:
+    /// Settings that change buffers, latency or the structure of the effect are not applied here:
     /// [`EffectConfig::needs_rebuild`] tells which changes need a new instance.
     fn update(&mut self, config: &EffectConfig) {
         let _ = config;
