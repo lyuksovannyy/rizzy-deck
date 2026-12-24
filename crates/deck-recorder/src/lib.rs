@@ -100,7 +100,7 @@
 //! |---|---|---|---|
 //! | Scenes, compositor, sound | tested | same code, not run on this OS yet | same code, not run on this OS yet |
 //! | Recording, replay | tested | same code, not run on this OS yet | same code, not run on this OS yet |
-//! | Hardware encoders | NVENC and VAAPI tested; Quick Sync, AMF not run yet | NVENC, AMF, Quick Sync: not run yet | VideoToolbox: not run yet |
+//! | Hardware encoders | NVENC tested; VAAPI only by the test encode; Quick Sync, AMF not run yet | NVENC, AMF, Quick Sync: not run yet | VideoToolbox: not run yet |
 //! | ffmpeg | `PATH` | `PATH`, or beside the program | `PATH`, Homebrew, MacPorts |
 //!
 //! ffmpeg is a program the user installs; without it everything but recording works, and that fails

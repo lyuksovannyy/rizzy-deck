@@ -14,7 +14,8 @@
 //! | VideoToolbox | | | yes |
 //! | Software | yes | yes | yes |
 //!
-//! NVENC, VAAPI on AMD and the software encoders were run on the development machine. Quick Sync, AMF and
+//! NVENC and the software encoders have made recordings on the development machine, and VAAPI on AMD
+//! passes the test encode there. Quick Sync, AMF and
 //! VideoToolbox have not been run on real hardware yet; the test encode decides about them as well.
 
 use crate::error::RecorderError;
