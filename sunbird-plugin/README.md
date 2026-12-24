@@ -7,7 +7,8 @@ current call available to rizzy-deck, live:
 - your own microphone, silent while you are muted or deafened in Discord;
 - every Go Live stream you watch, with its sound;
 - every camera Discord receives;
-- who is there, with name, picture, mute, deafen, stream and camera, where the call is, and who speaks.
+- who is there, with name, picture, mute, deafen, stream and camera, where the call is, and who speaks
+  (see [Limits](#limits)).
 
 Nothing is written to disk and nothing goes over the network. Only programs of your own user can
 connect.
@@ -49,15 +50,30 @@ read-only. The recorder keeps cleaning it up and does not notice. What it frees 
 read it is left out (a picture) or bridged (a fraction of a millisecond of sound). Video needs "record
 video" to be on in the recorder.
 
-**Without it** the plugin installs the same hooks itself, with a folder of its own in `/dev/shm`. Pictures
-are written only while rizzy-deck wants them, and sound (96 kB/s per person) is freed every few seconds.
+The plugin cannot ask the recorder whether its hooks work. It therefore says that media can be read only
+after a call has left a file that can be, reports a problem if a call with other people leaves none
+within 10 seconds, and does so at once if the function the recorder must hook is still untouched.
 
-Installing, turning on or turning off one of the two while Discord runs can need a restart of Discord;
-the settings page says so. Do restart after turning the recorder on for the first time: until then it
-shares this plugin's folder and cannot install its own hooks.
+**Without it** the plugin installs the same hooks itself, with a folder of its own in `/dev/shm`. Pictures
+are written only while rizzy-deck wants them and freed as soon as they were read; sound (96 kB/s per
+person) is freed every few seconds.
+
+**A recorder that is turned on while Discord runs** finds this plugin's folder and shares it. While it
+runs, every picture is written for it, it alone frees memory, and the folder stays when this plugin is
+turned off or unloaded. When the recorder is turned off, the plugin takes the folder back; streams and
+cameras that were open have to be opened again. Do restart Discord after turning the recorder on for the
+first time, as it can install its own hooks only then.
+
+If the plugin is reloaded during a call, its hooks for video can come back only after the call. Until
+then there is only sound, and videos the engine writes are thrown away.
+
+Installing, turning on or turning off one of the two can need a restart of Discord; the settings page
+says so.
 
 The hooks look for exact code patterns. After an update of Discord that changes one, the feature that
-needs it stays off, and the page and rizzy-deck say so. Whether they match an installed Discord can be
+needs it stays off. Without the recorder the page and rizzy-deck say so from the start. With the recorder
+they may say so only during the first call, as described above; a stream whose sound arrives and whose
+pictures do not has a note after 5 seconds. Whether the patterns match an installed Discord can be
 checked without starting it:
 
 ```sh
@@ -68,9 +84,12 @@ MEDIA_CORE=$D/lib/discord-phoenix/libdiscord_media_core.so DISCORD=$D/bin/discor
 
 ## Cost
 
-While rizzy-deck is not connected the plugin's threads sleep. With the recorder it then does nothing at
-all; without it, it wakes every 5 seconds in a call to free the sound. Connected, each source costs one
-copy into shared memory, and only if rizzy-deck uses it. If rizzy-deck is too slow, media is dropped;
+While rizzy-deck is not connected the plugin's threads sleep. With the recorder they then only look for
+the first file of the first call, once per second; without it, one wakes every 5 seconds in a call to
+free the sound, or four times a second in the rare case that the hooks for video are missing. In any call
+Discord's cache is asked for the server's name every 30 seconds. Connected, your microphone is recorded
+while you are in a call and not muted, to tell when you speak, and each source costs one copy into
+shared memory, and only if rizzy-deck uses it. If rizzy-deck is too slow, media is dropped;
 Discord never waits.
 
 ## Limits
@@ -81,6 +100,10 @@ Discord never waits.
   capture those directly.
 - A stream or camera that was opened before rizzy-deck connected may be decoded in video memory, where it
   cannot be read. Close and open it again, or turn on "Keep Video Ready".
+- Who speaks is worked out from the sound Discord receives, also if "Voices" is off. Your own speaking
+  comes from your microphone: turn "Your microphone" off, and the plugin never opens it and nobody is
+  told when you speak.
+- The new name of a server arrives up to 30 seconds late, as Sunbird has no signal for it.
 - The microphone is recorded a second time from PulseAudio or PipeWire, so Discord's noise suppression
   does not apply to it.
 

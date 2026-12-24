@@ -11,7 +11,7 @@ const FILE = path.join(__dirname, "..", "rizzy-deck-passthrough.js");
 const SHA = "a".repeat(64);
 const [ME, OTHER_ACCOUNT, ANN, BOB] = ["10", "11", "20", "30"];
 
-function discord({ sql = async () => [], hash = SHA } = {}) {
+function discord({ sql = async () => [], hash = SHA, signals = [] } = {}) {
   const listeners = {};
   const calls = [];
   const unload = [];
@@ -19,7 +19,7 @@ function discord({ sql = async () => [], hash = SHA } = {}) {
   const world = { calls, schema: null, status: { running: true, client: null, error: null, tap: {} } };
   const phoenix = {
     gateway: Object.fromEntries(
-      ["ready", "guildCreate", "channelCreate", "voiceStateUpdate"].map((name) => [name, name]),
+      ["ready", "guildCreate", "channelCreate", "channelUpdate", "voiceStateUpdate", ...signals].map((name) => [name, name]),
     ),
     on: (signal, listener) => (listeners[signal] = listener),
     here: () => ({ userId: ME }),
@@ -158,6 +158,53 @@ test("names direct calls and looks up unknown people", async (t) => {
     state.participants.filter((p) => p.user_id === BOB).map((p) => [p.name, p.avatar]),
     [["bob", "cd"]],
   );
+});
+
+test("passes new names of the channel, the group and the server on", async (t) => {
+  let guildName = "Birds";
+  const sql = async (query, ...args) => {
+    if (!query.includes("FROM guilds WHERE k = ?")) return [];
+    assert.deepEqual(args, ["1".padStart(20, "0")]);
+    return [{ name: guildName }];
+  };
+  const world = discord({ sql });
+  t.after(world.unload);
+  await world.settle();
+  await inCall(world);
+  const place = () => {
+    const { guild_name, channel_name } = world.last("rd_call_state").call;
+    return [guild_name, channel_name];
+  };
+  assert.deepEqual(place(), ["Birds", "Nest"]);
+  world.emit("channelUpdate", { id: "5", name: "Tree", type: 2 });
+  await world.settle();
+  assert.deepEqual(place(), ["Birds", "Tree"]);
+  // Sunbird has no signal for this one.
+  guildName = "Owls";
+  await world.settle();
+  await world.settle();
+  assert.deepEqual(place(), ["Owls", "Tree"]);
+
+  world.emit("channelCreate", { id: "8", type: 3, recipients: [{ id: ANN, username: "ann" }, { id: BOB, username: "bob" }] });
+  world.emit("voiceStateUpdate", { user_id: ME, channel_id: "8", session_id: "s1" });
+  await world.settle();
+  assert.equal(place()[1], "ann, bob");
+  world.emit("channelUpdate", { id: "8", type: 3, name: "Friends" });
+  await world.settle();
+  assert.equal(place()[1], "Friends");
+  world.emit("channelUpdate", { id: "8", name: null });
+  await world.settle();
+  assert.equal(place()[1], "ann, bob");
+});
+
+test("takes a server's new name from the gateway if Sunbird tells it", async (t) => {
+  const world = discord({ signals: ["guildUpdate"] });
+  t.after(world.unload);
+  await world.settle();
+  await inCall(world);
+  world.emit("guildUpdate", { id: "1", name: "Owls" });
+  await world.settle();
+  assert.equal(world.last("rd_call_state").call.guild_name, "Owls");
 });
 
 test("shows how it is going", async (t) => {

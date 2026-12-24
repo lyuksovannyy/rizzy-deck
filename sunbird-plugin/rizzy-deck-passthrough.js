@@ -17,6 +17,8 @@
   const GATHER_MS = 50;
   // Discord may put an unknown user into its cache a little later.
   const LOOK_AGAIN_MS = 5000;
+  // Sunbird does not tell when a server is renamed, but Discord's cache knows.
+  const PLACE_EVERY_MS = 30000;
   const GROUP_CHANNEL = 3;
 
   let native = null;
@@ -33,7 +35,7 @@
     /** By user: { name, avatar } */
     users: new Map(),
     guilds: new Map(),
-    /** By channel: { name, type, peer } */
+    /** By channel: { name, given, people, type, peer } */
     channels: new Map(),
     /** The account that is in a call, or else the one that is open. */
     me: null,
@@ -62,7 +64,7 @@
       type: "multiselect",
       title: "What to Pass Through",
       description:
-        "Discord receives a stream only while you watch it. If neither streams nor cameras were chosen when Discord started, turning them on takes a restart.",
+        "Who speaks is always told, for yourself only with your microphone on. Discord receives a stream only while you watch it. If neither streams nor cameras were chosen when Discord started, turning them on takes a restart.",
       options: [
         { value: "voices", label: "Voices of other people" },
         { value: "microphone", label: "Your microphone" },
@@ -287,16 +289,19 @@
 
   function takeChannel(channel) {
     if (!channel || !channel.id) return;
-    const type = Number(channel.type || 0);
-    const recipients = channel.recipients || [];
-    recipients.forEach(takeUser);
-    const ids = recipients.map((user) => String(user.id)).filter((id) => !known.accounts.has(id));
-    const names = ids.map((id) => (known.users.get(id) || {}).name).filter(Boolean);
-    known.channels.set(String(channel.id), {
-      name: String(channel.name || names.join(", ")),
-      type,
-      peer: type === 1 ? ids[0] : undefined,
-    });
+    // An update may leave out what has not changed.
+    const before = known.channels.get(String(channel.id)) || {};
+    const type = channel.type === undefined ? before.type || 0 : Number(channel.type);
+    let { people = "", peer } = before;
+    if (channel.recipients) {
+      channel.recipients.forEach(takeUser);
+      const ids = channel.recipients.map((user) => String(user.id)).filter((id) => !known.accounts.has(id));
+      people = ids.map((id) => (known.users.get(id) || {}).name).filter(Boolean).join(", ");
+      peer = type === 1 ? ids[0] : undefined;
+    }
+    // A group without a name is called by its people.
+    const given = channel.name === undefined ? before.given : channel.name;
+    known.channels.set(String(channel.id), { name: String(given || people), given, people, type, peer });
   }
 
   const looking = new Set();
@@ -350,6 +355,30 @@
     }
   }
 
+  /** Asks Discord's cache for the names of the place of the call, which may have changed. */
+  async function lookUpPlace() {
+    const current = known.call;
+    if (!phoenix.stores || !current || !current.guild) return;
+    const key = (id) => id.padStart(20, "0");
+    try {
+      const [guild] = await phoenix.stores.sql(
+        "SELECT json_extract(CAST(v AS TEXT), '$.properties.name') AS name FROM guilds WHERE k = ?",
+        key(current.guild),
+      );
+      if (guild && guild.name) known.guilds.set(current.guild, String(guild.name));
+      changedCall();
+    } catch (error) {
+      phoenix.log.warn(`name of the server: ${error}`);
+    }
+  }
+
+  async function watchPlace() {
+    while (!unloaded) {
+      await phoenix.sleep(PLACE_EVERY_MS);
+      if (!unloaded) await lookUpPlace();
+    }
+  }
+
   // ---- Events ----
 
   function on(signal, take) {
@@ -388,7 +417,9 @@
     if (gateway) {
       on(gateway.ready, takeReady);
       on(gateway.guildCreate, takeGuild);
+      on(gateway.guildUpdate, takeGuild);
       on(gateway.channelCreate, takeChannel);
+      on(gateway.channelUpdate, takeChannel);
       on(gateway.voiceStateUpdate, (state) => takeVoice(state));
     }
     // Each account has a cache of its own.
@@ -415,6 +446,7 @@
     configure();
     tellCall();
     watchStatus();
+    watchPlace();
   }
 
   phoenix.onUnload(() => {
