@@ -39,7 +39,8 @@
 //! 1. [`query::route`] reads the start of the input. "=" is for the calculator, "?" for a web
 //!    search, ">" for commands and "@" for the AI; the keyword of a search engine or quick link and
 //!    a space is for that one ("g rust", "yt lofi"). Everything else is for everybody. Prefixes and
-//!    keywords are [settings](settings::PaletteSettings).
+//!    keywords are [settings](settings::PaletteSettings), and those of a provider that is switched off
+//!    mean nothing.
 //! 2. Each [`Provider`] that [accepts](Provider::accepts) the query adds rows, on the calling
 //!    thread. They only look at memory.
 //! 3. Each [`StreamProvider`] that accepts it gets it on a thread of its own. Every query has a
@@ -56,7 +57,7 @@
 //!
 //! Only the text of a web search, to the engine it names, for suggestions; and only once the user
 //! typed "?" or a keyword. The setting `palette.suggestions` turns it off. The usage file holds ids
-//! of rows, never text that was typed.
+//! of rows, never text that was typed: a search counts for its engine if one was named.
 //!
 //! # Platforms
 //!

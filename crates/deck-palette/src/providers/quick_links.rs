@@ -5,9 +5,9 @@ use crate::item::{Accessory, Action, Icon, Item, ItemAction, Section};
 use crate::matching::Field;
 use crate::open::check_url;
 use crate::provider::{Provider, Sink};
-use crate::query::{Query, Route};
+use crate::query::{Query, Route, route};
 use crate::settings::QuickLink;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// The user's links to pages, files and directories. The ids of its rows are "link:" and the name.
 pub struct QuickLinksProvider {
@@ -20,7 +20,9 @@ impl QuickLinksProvider {
         Self { browsers }
     }
 
-    fn row(&self, link: &QuickLink, query: &Query, argument: Option<&str>) -> Item {
+    /// The row of a link, with the text for its placeholder if there is one. `None` if the text
+    /// cannot be part of the link's path.
+    fn row(&self, link: &QuickLink, query: &Query, argument: Option<&str>) -> Option<Item> {
         let takes_text = engines::has_placeholder(&link.target);
         let title = match argument {
             Some(argument) if !argument.is_empty() => {
@@ -29,12 +31,19 @@ impl QuickLinksProvider {
             _ => link.name.clone(),
         };
         let id = format!("link:{}", link.name);
-        let item = if argument.is_none() && takes_text && !link.keyword.is_empty() {
+        // Another link, or a prefix, may have taken the keyword.
+        let input = format!("{} ", link.keyword);
+        let has_keyword = !link.keyword.is_empty()
+            && matches!(
+                route(&format!("{input}x"), query.config()).0,
+                Route::QuickLink { name } if name == link.name
+            );
+        let item = if argument.is_none() && takes_text && has_keyword {
             // It needs a text first.
-            let input = format!("{} ", link.keyword);
             let primary = ItemAction::new("Type Text", Action::SetQuery(input));
             Item::new(&id, title, Section::QuickLinks, primary)
-        } else if let Some(path) = as_path(&link.target) {
+        } else if as_path(&engines::fill_raw(&link.target, "x")).is_some() {
+            let path = path_with(&link.target, argument.unwrap_or_default())?;
             let text = path.to_string_lossy().into_owned();
             Item::new(
                 &id,
@@ -80,8 +89,29 @@ impl QuickLinksProvider {
             item = item.with_accessory(Accessory::Tag(link.keyword.clone()));
         }
         item.accessories.extend(query.alias_tags(&id));
-        item
+        Some(item)
     }
+}
+
+/// The path of a link with `text` in the place of its placeholder. The text is the name of a file or
+/// directory, or a part of it: `None` if it would lead elsewhere, such as "../x" or "a/b".
+fn path_with(target: &str, text: &str) -> Option<PathBuf> {
+    let fill = |text: &str| {
+        as_path(&if target.trim().starts_with("file://") {
+            engines::fill(target, text)
+        } else {
+            engines::fill_raw(target, text)
+        })
+    };
+    let path = fill(text)?;
+    if text.is_empty() {
+        return Some(path);
+    }
+    let shape = |path: &Path| {
+        let parents = path.components().filter(|c| *c == Component::ParentDir);
+        (path.components().count(), parents.count())
+    };
+    (shape(&path) == shape(&fill("x")?)).then_some(path)
 }
 
 /// A target that is a file or directory rather than an address.
@@ -121,7 +151,7 @@ impl Provider for QuickLinksProvider {
         if let Route::QuickLink { name } = query.route() {
             if let Some(link) = links.iter().find(|link| link.name == *name) {
                 let row = self.row(link, query, Some(query.text()));
-                sink.push(row.with_score(100.0));
+                sink.extend(row.map(|row| row.with_score(100.0)));
             }
             return;
         }
@@ -141,7 +171,8 @@ impl Provider for QuickLinksProvider {
             if !link.keyword.is_empty() && link.keyword.eq_ignore_ascii_case(query.text()) {
                 matched.score = crate::query::ALIAS_SCORE;
             }
-            sink.push(self.row(link, query, None).with_match(matched));
+            let row = self.row(link, query, None);
+            sink.extend(row.map(|row| row.with_match(matched)));
         }
     }
 }
@@ -162,6 +193,27 @@ mod tests {
         {
             assert_eq!(as_path("/etc"), Some("/etc".into()));
             assert_eq!(as_path("file:///a%20b"), Some("/a b".into()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn text_is_a_name_in_a_path() {
+        for (target, text, expected) in [
+            ("/notes/{query}.md", "to do", Some("/notes/to do.md")),
+            ("/notes/%s", "50%", Some("/notes/50%")),
+            ("file:///n/{query}.md", "a b#1", Some("/n/a b#1.md")),
+            ("/notes/{query}", "", Some("/notes/")),
+            ("/notes", "", Some("/notes")),
+            ("/notes/{query}", "..", None),
+            ("/notes/{query}", "../x", None),
+            ("/notes/{query}.md", "a/b", None),
+            ("/notes/.{query}", ".", None),
+            ("file:///n/{query}", "..", None),
+            ("file:///n/{query}", "a/b", None),
+        ] {
+            let expected = expected.map(PathBuf::from);
+            assert_eq!(path_with(target, text), expected, "{target} {text}");
         }
     }
 }

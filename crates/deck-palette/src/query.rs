@@ -3,6 +3,7 @@
 use crate::engines::{self, SearchEngine};
 use crate::item::Accessory;
 use crate::matching::{Field, Matched, TextMatcher};
+use crate::providers;
 use crate::settings::PaletteSettings;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,35 +64,59 @@ pub enum Route {
     },
 }
 
-/// Finds the route of an input and the text that is left. Prefixes and keywords of what is switched
-/// off are ordinary text.
+/// Cuts a prefix off the input. One that ends like a word must also be one: "ai" is not the start of
+/// "airplane".
+fn strip_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return None;
+    }
+    let rest = input.strip_prefix(prefix)?;
+    let ends = !prefix.ends_with(char::is_alphanumeric)
+        || rest.is_empty()
+        || rest.starts_with(char::is_whitespace);
+    ends.then_some(rest)
+}
+
+/// The input that [`route`] reads as this prefix and text.
+pub(crate) fn with_prefix(prefix: &str, text: &str) -> String {
+    let prefix = prefix.trim();
+    let space = if prefix.ends_with(char::is_alphanumeric) {
+        " "
+    } else {
+        ""
+    };
+    format!("{prefix}{space}{text}")
+}
+
+/// Finds the route of an input and the text that is left. Prefixes and keywords of what is
+/// [switched off](PaletteSettings::is_enabled) are ordinary text.
 pub fn route<'a>(input: &'a str, config: &Config) -> (Route, &'a str) {
     let settings = &config.settings;
     let input = input.trim_start();
     let mut prefixes = [
         (
             &settings.calculator_prefix,
-            settings.show_calculator,
+            providers::CALCULATOR,
             Route::Calculator,
         ),
         (
             &settings.search_prefix,
-            settings.show_web_search,
+            providers::WEB,
             Route::Search { engine: None },
         ),
         (
             &settings.command_prefix,
-            settings.show_commands,
+            providers::COMMANDS,
             Route::Commands,
         ),
-        (&settings.ai_prefix, settings.show_ai, Route::Ai),
+        (&settings.ai_prefix, providers::AI, Route::Ai),
     ];
     // The longest first, in case one starts with another.
     prefixes.sort_by_key(|(prefix, ..)| std::cmp::Reverse(prefix.len()));
-    for (prefix, enabled, route) in prefixes {
-        if enabled
-            && !prefix.trim().is_empty()
-            && let Some(rest) = input.strip_prefix(prefix.trim())
+    for (prefix, provider, route) in prefixes {
+        if let Some(rest) = strip_prefix(input, prefix)
+            && settings.is_enabled(provider)
         {
             return (route, rest.trim());
         }
@@ -103,12 +128,12 @@ pub fn route<'a>(input: &'a str, config: &Config) -> (Route, &'a str) {
             .quick_links
             .iter()
             .find(|link| is_it(&link.keyword) && engines::has_placeholder(&link.target));
-        if let Some(link) = link.filter(|_| settings.show_quick_links) {
+        if let Some(link) = link.filter(|_| settings.is_enabled(providers::QUICK_LINKS)) {
             let name = link.name.clone();
             return (Route::QuickLink { name }, rest.trim());
         }
         let engine = config.engines.iter().find(|e| is_it(&e.keyword));
-        if let Some(engine) = engine.filter(|_| settings.show_web_search) {
+        if let Some(engine) = engine.filter(|_| settings.is_enabled(providers::WEB)) {
             let engine = Some(engine.id.clone());
             return (Route::Search { engine }, rest.trim());
         }
@@ -304,6 +329,45 @@ mod tests {
         assert_eq!(to("home 42"), Route::Root);
         settings.show_web_search = false;
         assert_eq!(route("g x", &Config::new(settings)).0, Route::Root);
+    }
+
+    #[test]
+    fn hidden_providers_leave_their_prefixes_alone() {
+        let ids = ["calculator", "web", "commands", "ai", "quick_links"];
+        let config = Config::new(PaletteSettings {
+            quick_links: vec![QuickLink {
+                name: "Issue".into(),
+                keyword: "is".into(),
+                target: "https://x.org/{query}".into(),
+                ..QuickLink::default()
+            }],
+            disabled_providers: ids.map(str::to_owned).into(),
+            ..PaletteSettings::default()
+        });
+        for input in ["=1", "?x", "g x", ">x", "@x", "is x"] {
+            assert_eq!(route(input, &config), (Route::Root, input));
+        }
+    }
+
+    #[test]
+    fn a_prefix_that_is_a_word_ends_like_one() {
+        let config = Config::new(PaletteSettings {
+            ai_prefix: "ai ".into(),
+            search_prefix: "web:".into(),
+            ..PaletteSettings::default()
+        });
+        for (input, expected, text) in [
+            ("airplane", Route::Root, "airplane"),
+            ("ai", Route::Ai, ""),
+            ("ai why", Route::Ai, "why"),
+            ("web:x", Route::Search { engine: None }, "x"),
+        ] {
+            assert_eq!(route(input, &config), (expected, text), "{input:?}");
+        }
+        for prefix in ["ai ", "web:", "="] {
+            let input = with_prefix(prefix, "x");
+            assert_eq!(strip_prefix(&input, prefix).map(str::trim), Some("x"));
+        }
     }
 
     #[test]

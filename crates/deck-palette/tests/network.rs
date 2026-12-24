@@ -14,6 +14,7 @@ fn the_builtin_engines_give_suggestions() {
             continue;
         };
         match fetch.get(&url).and_then(|body| parse_suggestions(&body)) {
+            Ok(texts) if texts.is_empty() => failed.push(format!("{}: nothing", engine.name)),
             Ok(texts) => println!("{}: {texts:?}", engine.name),
             Err(error) => failed.push(format!("{}: {error}", engine.name)),
         }

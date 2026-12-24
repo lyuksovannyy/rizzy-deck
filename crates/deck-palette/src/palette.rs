@@ -294,7 +294,7 @@ impl Palette {
     pub fn choose(&self, item: &Item, action: &Action) -> Result<Performed, PerformError> {
         let performed = self.perform(action)?;
         // Copying the path of a program says that it matters, too. Typing a keyword is only half
-        // way: the search that follows is what counts.
+        // way: the search that follows counts, for its engine or link.
         if !matches!(performed, Performed::SetQuery(_)) {
             self.record_use(item);
         }
@@ -340,11 +340,13 @@ impl Palette {
         })
     }
 
-    /// Counts a use of a row, which raises it in later results. Rows made of the query are not
-    /// remembered. [`Self::choose`] does this by itself.
+    /// Counts a use of a row, which raises it, or the row it [counts for](Item::usage_id), in later
+    /// results. Other rows made of the query are not remembered. [`Self::choose`] does this by
+    /// itself.
     pub fn record_use(&self, item: &Item) {
-        if item.tracked {
-            self.shared.usage.record(&item.id);
+        let own = item.tracked.then_some(&item.id);
+        if let Some(id) = item.usage_id.as_ref().or(own) {
+            self.shared.usage.record(id);
         }
     }
 
@@ -385,16 +387,19 @@ impl Shared {
         let new = Arc::new(Config::new(self.settings.get()));
         let engines_changed = new.engines != config.0.engines;
         config.0 = new.clone();
-        drop(config);
+        // Under the lock, so that an older list is never registered last, and so that whoever gets
+        // this configuration can count on its engines being valid settings.
         if engines_changed {
             settings::register(&self.settings, &new.engines, &self.browsers.get());
         }
         new
     }
 
+    /// Offers the browsers there are now in the settings.
     fn register_settings(&self) {
-        let config = self.config();
-        settings::register(&self.settings, &config.engines, &self.browsers.get());
+        self.config();
+        let config = self.config.lock();
+        settings::register(&self.settings, &config.0.engines, &self.browsers.get());
     }
 
     fn rescan(&self) {

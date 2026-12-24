@@ -5,8 +5,8 @@ use crate::engines::{self, SearchEngine};
 use deck_core::keys::{Key, Modifiers};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_core::shortcut::Shortcut;
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 
 /// A link the user defined, found by its name and opened by its keyword.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -15,7 +15,7 @@ pub struct QuickLink {
     /// The name shown, which also identifies it.
     pub name: String,
     /// An address, or the path of a file or directory (`~` is the home directory). An address may
-    /// hold `{query}` for text typed after the keyword.
+    /// hold `{query}` for text typed after the keyword, and so may a path, for a single name in it.
     pub target: String,
     /// A short name; may be empty. "keyword text" fills `{query}`.
     pub keyword: String,
@@ -66,7 +66,8 @@ pub struct PaletteSettings {
     pub show_ai: bool,
     /// Show quick links.
     pub show_quick_links: bool,
-    /// What a calculation starts with; empty for none. The same goes for the other prefixes.
+    /// What a calculation starts with; empty for none. The same goes for the other prefixes. One
+    /// that ends in a letter or digit needs a space after it.
     pub calculator_prefix: String,
     /// What a web search starts with.
     pub search_prefix: String,
@@ -82,7 +83,8 @@ pub struct PaletteSettings {
     pub quick_links: Vec<QuickLink>,
     /// The user's short names for rows.
     pub aliases: Vec<Alias>,
-    /// The ids of other providers, such as those of extensions, that are switched off.
+    /// The ids of providers that are switched off, such as those of extensions. The built-in ones
+    /// have a `show_*` setting as well; either is enough.
     pub disabled_providers: Vec<String>,
 }
 
@@ -133,24 +135,28 @@ impl PaletteSettings {
     }
 }
 
-/// What the choices of engine and browser are, as (id, name).
-///
-/// [`Section::descriptors`] takes no arguments, so what depends on the user and the machine has to
-/// be in a static. It only affects which options the settings page shows.
-static CHOICES: RwLock<Choices> = RwLock::new(Choices {
-    engines: Vec::new(),
-    browsers: Vec::new(),
-});
+thread_local! {
+    /// What the choices of engine and browser are while [`register`] runs.
+    ///
+    /// [`Section::descriptors`] takes no arguments, so what depends on the user and the machine has
+    /// to come from outside. The store calls it on the registering thread, so other threads and
+    /// other stores never see these choices.
+    static CHOICES: RefCell<Choices> = RefCell::default();
+}
 
+/// Engines and browsers as (id, name).
+#[derive(Default)]
 struct Choices {
     engines: Vec<(String, String)>,
     browsers: Vec<(String, String)>,
 }
 
 /// Registers the section in `store` with the engines and browsers there are now, so that the
-/// settings page offers them. [`Palette`](crate::Palette) calls it whenever they change.
+/// settings page offers them and [`SettingsStore::set_value`] takes them.
+/// [`Palette`](crate::Palette) calls it whenever they change. Do not register the section any other
+/// way: it would offer the built-in engines only.
 pub fn register(store: &SettingsStore, engines: &[SearchEngine], browsers: &[Browser]) {
-    *CHOICES.write() = Choices {
+    let choices = Choices {
         engines: engines
             .iter()
             .map(|engine| (engine.id.clone(), engine.name.clone()))
@@ -160,6 +166,7 @@ pub fn register(store: &SettingsStore, engines: &[SearchEngine], browsers: &[Bro
             .map(|browser| (browser.id.to_string(), browser.name.clone()))
             .collect(),
     };
+    CHOICES.set(choices);
     store.register::<PaletteSettings>();
 }
 
@@ -177,10 +184,7 @@ impl Section for PaletteSettings {
                 .with_description(description)
                 .with_keywords(["prefix"])
         };
-        let (engines, browsers) = {
-            let choices = CHOICES.read();
-            (choices.engines.clone(), choices.browsers.clone())
-        };
+        let Choices { engines, browsers } = CHOICES.take();
         let engines = if engines.is_empty() {
             let builtin = engines::builtin().into_iter();
             builtin.map(|engine| (engine.id, engine.name)).collect()
@@ -330,6 +334,24 @@ mod tests {
             let value = store.get_value(&id).unwrap();
             store.set_value(&id, value).unwrap();
         }
+    }
+
+    #[test]
+    fn stores_do_not_share_their_choices() {
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                scope.spawn(move || {
+                    let store = SettingsStore::in_memory();
+                    let engine = format!("engine{thread}");
+                    let engines = [SearchEngine::new(&engine, "X", "x", "https://x.org/%s")];
+                    for _ in 0..200 {
+                        register(&store, &engines, &[]);
+                        let set = store.set_value("palette.default_engine", engine.as_str());
+                        assert!(set.is_ok(), "{set:?}");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

@@ -306,6 +306,19 @@ fn an_exact_alias_is_first() {
     assert_eq!(first.title, "Stop All Sounds");
     assert_eq!(first.accessories, [Accessory::Tag("fi".into())]);
     assert_eq!(deck.titles("fir")[0], "Firefox");
+
+    // Even before a calculation or an address.
+    deck.set(|settings| {
+        settings.aliases = ["1+1", "x.org"]
+            .map(|alias| Alias {
+                alias: alias.into(),
+                item: "command:soundpad.stop".into(),
+            })
+            .into();
+    });
+    for input in ["1+1", "x.org"] {
+        assert_eq!(deck.titles(input)[0], "Stop All Sounds");
+    }
 }
 
 #[test]
@@ -448,6 +461,121 @@ fn the_default_browser_and_engine_are_settings() {
 }
 
 #[test]
+fn a_new_engine_is_valid_whatever_the_browser_scan_does() {
+    let scans = Arc::new(AtomicUsize::new(0));
+    let deck = deck_with(|deps| {
+        deps.browsers = Catalog::new(None, move || {
+            // Every scan finds something else.
+            let id = format!("browser{}", scans.fetch_add(1, Ordering::SeqCst));
+            vec![browser(&id, BrowserFamily::Firefox, true)]
+        });
+    });
+    let browsers = deck.palette.browsers().clone();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        /// Also when an assertion fails, or else the scope would wait forever.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                browsers.refresh();
+            }
+        });
+        for i in 0..500 {
+            let id = format!("mine{i}");
+            let engine = SearchEngine::new(&id, "Mine", "m", "https://my.org/%s");
+            deck.set(|settings| settings.engines = vec![engine]);
+            let _ = deck.palette.query("mine");
+            let set = deck.settings.set_value("palette.default_engine", id);
+            assert!(set.is_ok(), "{set:?}");
+        }
+    });
+    // The last browser is offered, too.
+    let last = browsers.get()[0].id.to_string();
+    deck.settings
+        .set_value("palette.default_browser", last)
+        .unwrap();
+}
+
+#[test]
+fn a_keyword_that_was_taken_is_not_offered() {
+    let deck = deck();
+    deck.set(|settings| {
+        settings.engines = vec![SearchEngine::new("my", "Mine", "g", "https://my.org/%s")];
+        settings.quick_links = vec![
+            QuickLink {
+                name: "Tube".into(),
+                keyword: "yt".into(),
+                target: "https://tube.org/{query}".into(),
+                ..QuickLink::default()
+            },
+            QuickLink {
+                name: "Second".into(),
+                keyword: "yt".into(),
+                target: "https://second.org/{query}".into(),
+                ..QuickLink::default()
+            },
+        ];
+    });
+    let row = |input, id: &str| {
+        let items = deck.palette.query(input).items;
+        items.into_iter().find(|item| item.id == id).unwrap()
+    };
+    for (input, id, home) in [
+        ("google", "engine:google", "https://www.google.com/"),
+        ("youtube", "engine:youtube", "https://www.youtube.com/"),
+        ("second", "link:Second", "https://second.org/"),
+    ] {
+        let row = row(input, id);
+        assert_eq!(
+            deck.choose(&row, &row.primary.action),
+            format!("url {home}")
+        );
+    }
+    assert!(row("google", "engine:google").accessories.is_empty());
+    let set = |text: &str| Action::SetQuery(text.into());
+    assert_eq!(row("mine", "engine:my").primary.action, set("g "));
+    assert_eq!(row("tube", "link:Tube").primary.action, set("yt "));
+}
+
+#[test]
+fn a_search_counts_for_the_engine_it_names() {
+    let deck = deck();
+    assert_eq!(
+        deck.enter("w rust"),
+        "url https://en.wikipedia.org/w/index.php?search=rust"
+    );
+    let empty = deck.palette.query("").items;
+    assert_eq!(empty[0].id, "engine:wikipedia");
+    assert_eq!(empty[0].section, Section::Recent);
+    assert_ne!(empty[1].section, Section::Recent);
+    // Typing the keyword is only the way there.
+    let _ = deck
+        .palette
+        .choose(&empty[0], &empty[0].primary.action)
+        .unwrap();
+    assert!(deck.palette.forget_use("engine:wikipedia"));
+    let _ = deck
+        .palette
+        .choose(&empty[0], &empty[0].primary.action)
+        .unwrap();
+    assert!(!deck.palette.forget_use("engine:wikipedia"));
+}
+
+#[test]
+fn a_huge_word_only_finds_the_fallbacks() {
+    let deck = deck();
+    let items = deck.palette.query(&"x".repeat(1025)).items;
+    let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["web:search", "ai:ask"]);
+}
+
+#[test]
 fn addresses_are_opened() {
     let deck = deck();
     let first = deck.palette.query("localhost:3000").items[0].clone();
@@ -484,6 +612,20 @@ fn quick_links_open_pages_and_folders() {
     let issue = deck.palette.query("issue").items[0].clone();
     assert_eq!(issue.primary.action, Action::SetQuery("is ".into()));
     assert_eq!(deck.enter("tmp"), format!("path {}", folder.display()));
+
+    // Text can be a name in a path as well.
+    let notes = folder.join("{query}.md").to_string_lossy().into_owned();
+    deck.set(|settings| {
+        settings.quick_links = vec![QuickLink {
+            name: "Note".into(),
+            keyword: "n".into(),
+            target: notes,
+            ..QuickLink::default()
+        }];
+    });
+    let todo = folder.join("to do.md");
+    assert_eq!(deck.enter("n to do"), format!("path {}", todo.display()));
+    assert!(deck.titles("n ../secret").is_empty());
 }
 
 #[test]
@@ -517,6 +659,19 @@ fn providers_can_be_switched_off() {
     });
     assert!(deck.titles("recording").is_empty());
     assert!(deck.titles("g zzz").is_empty());
+    // Their prefixes and keywords are ordinary text then.
+    deck.set(|settings| {
+        settings.show_commands = true;
+        settings.show_web_search = true;
+        settings.disabled_providers = vec!["ai".into(), "web".into()];
+        settings.quick_links = vec![QuickLink {
+            name: "g @files".into(),
+            target: "https://x.org".into(),
+            ..QuickLink::default()
+        }];
+    });
+    assert_eq!(deck.titles("@files"), ["g @files"]);
+    assert_eq!(deck.titles("g @files"), ["g @files"]);
     let ids: Vec<_> = deck
         .palette
         .providers()

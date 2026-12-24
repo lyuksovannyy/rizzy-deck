@@ -60,7 +60,7 @@ pub enum Accessory {
 /// The group a row is in. Rows of a section are always next to each other.
 ///
 /// [`Answer`](Self::Answer), [`Url`](Self::Url) and [`Recent`](Self::Recent) come first and
-/// [`Fallback`](Self::Fallback) last. The others are ordered by their best row, so that the best
+/// [`Fallback`](Self::Fallback) last; only a section with an exact alias goes above them. The others are ordered by their best row, so that the best
 /// match is on top; on a tie, and for an empty query, they are in the order below.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Section {
@@ -258,6 +258,9 @@ pub struct Item {
     /// Whether using the row is remembered. Off for rows made of the query, which the usage file
     /// would otherwise turn into a search history.
     pub tracked: bool,
+    /// The id of another row that a use counts for: a search made of the query counts for the row of
+    /// its engine, without what was searched.
+    pub usage_id: Option<String>,
 }
 
 impl Item {
@@ -280,6 +283,7 @@ impl Item {
             primary,
             secondary: Vec::new(),
             tracked: true,
+            usage_id: None,
         }
     }
 
@@ -337,6 +341,13 @@ impl Item {
     #[must_use]
     pub fn untracked(mut self) -> Self {
         self.tracked = false;
+        self
+    }
+
+    /// Makes using the row count for the row `id`.
+    #[must_use]
+    pub fn counts_for(mut self, id: impl Into<String>) -> Self {
+        self.usage_id = Some(id.into());
         self
     }
 }

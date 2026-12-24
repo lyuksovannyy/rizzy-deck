@@ -4,7 +4,7 @@ use crate::engines::SearchEngine;
 use crate::item::{Accessory, Action, Icon, Item, ItemAction, Section};
 use crate::matching::Field;
 use crate::provider::{Provider, Sink};
-use crate::query::{Config, Query, Route};
+use crate::query::{Config, Query, Route, route};
 
 /// Addresses, search engines, and the search that every other text falls back to. The ids of its
 /// rows are "engine:" and the engine's id.
@@ -134,11 +134,8 @@ impl Provider for WebProvider {
     }
 
     fn accepts(&self, query: &Query) -> bool {
-        match query.route() {
-            Route::Search { .. } => true,
-            Route::Root => !query.text().is_empty(),
-            _ => false,
-        }
+        // Even an empty query, for the engines among the recent rows.
+        matches!(query.route(), Route::Root | Route::Search { .. })
     }
 
     fn query(&self, query: &Query, sink: &mut Sink) {
@@ -159,16 +156,20 @@ impl Provider for WebProvider {
                         Item::new("web:home", title, Section::Web, primary)
                             .with_icon(chosen.icon())
                             .with_score(100.0)
-                            .untracked(),
+                            .untracked()
+                            .counts_for(engine_id(chosen)),
                     );
                 }
             } else {
                 // Always above the suggestions.
                 let named = engine.is_some();
-                sink.push(
-                    self.search(chosen, query, Section::Web, named)
-                        .with_score(200.0),
-                );
+                let mut row = self
+                    .search(chosen, query, Section::Web, named)
+                    .with_score(200.0);
+                if named {
+                    row = row.counts_for(engine_id(chosen));
+                }
+                sink.push(row);
             }
             if engine.is_none() {
                 // "?" also is the way to see which engines there are.
@@ -182,7 +183,8 @@ impl Provider for WebProvider {
                     };
                     row.id = format!("web:search:{}", other.id);
                     row.section = Section::Fallback;
-                    sink.push(row.with_score(score).untracked());
+                    let row = row.with_score(score).untracked();
+                    sink.push(row.counts_for(engine_id(other)));
                 }
             }
             return;
@@ -190,7 +192,7 @@ impl Provider for WebProvider {
 
         sink.extend(self.address(query));
         for engine in &config.engines {
-            let id = format!("engine:{}", engine.id);
+            let id = engine_id(engine);
             let fields = [Field::new(&engine.keyword, 0.9)];
             if let Some(mut matched) = query.match_item(&id, &engine.name, &fields) {
                 if matched.score < crate::query::ALIAS_SCORE {
@@ -201,13 +203,18 @@ impl Provider for WebProvider {
                 sink.push(row);
             }
         }
-        if let Some(engine) = config.default_engine() {
+        if let Some(engine) = config.default_engine().filter(|_| !text.is_empty()) {
             sink.push(
                 self.search(engine, query, Section::Fallback, true)
                     .with_score(100.0),
             );
         }
     }
+}
+
+/// The id of an engine's row, which its searches count for.
+pub(crate) fn engine_id(engine: &SearchEngine) -> String {
+    format!("engine:{}", engine.id)
 }
 
 /// The row that starts a search with an engine.
@@ -224,8 +231,14 @@ fn engine_row(engine: &SearchEngine, config: &Config) -> Item {
             },
         )
     });
-    // Without a keyword there is nothing to type, so its page has to do.
-    let search = (!engine.keyword.is_empty()).then(|| {
+    // Without a keyword, or with one that a quick link or another engine took, there is nothing to
+    // type, so its page has to do.
+    let has_keyword = !engine.keyword.is_empty()
+        && matches!(
+            route(&format!("{} x", engine.keyword), config).0,
+            Route::Search { engine: Some(id) } if id == engine.id
+        );
+    let search = has_keyword.then(|| {
         ItemAction::new(
             format!("Search {}", engine.name),
             Action::SetQuery(format!("{} ", engine.keyword)),
@@ -234,16 +247,11 @@ fn engine_row(engine: &SearchEngine, config: &Config) -> Item {
     let mut actions = [search, home, make_default].into_iter().flatten();
     let copy = || ItemAction::new("Copy URL", Action::CopyText(engine.url.clone()));
     let primary = actions.next().unwrap_or_else(copy);
-    let mut item = Item::new(
-        format!("engine:{}", engine.id),
-        &engine.name,
-        Section::Web,
-        primary,
-    )
-    .with_subtitle("Web Search")
-    .with_icon(engine.icon())
-    .with_actions(actions);
-    if !engine.keyword.is_empty() {
+    let mut item = Item::new(engine_id(engine), &engine.name, Section::Web, primary)
+        .with_subtitle("Web Search")
+        .with_icon(engine.icon())
+        .with_actions(actions);
+    if has_keyword {
         item = item.with_accessory(Accessory::Tag(engine.keyword.clone()));
     }
     item

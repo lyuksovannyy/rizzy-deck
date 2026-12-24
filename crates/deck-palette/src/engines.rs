@@ -25,12 +25,17 @@ pub fn has_placeholder(template: &str) -> bool {
 /// Puts the percent-encoded query into a template. Only `{query}` counts when both forms occur, as
 /// `%s` could then be part of an escape.
 pub fn fill(template: &str, query: &str) -> String {
+    fill_raw(template, &encode(query))
+}
+
+/// [`fill`] without the encoding.
+pub(crate) fn fill_raw(template: &str, text: &str) -> String {
     let mark = if template.contains("{query}") {
         "{query}"
     } else {
         "%s"
     };
-    template.replace(mark, &encode(query))
+    template.replace(mark, text)
 }
 
 /// A search engine.

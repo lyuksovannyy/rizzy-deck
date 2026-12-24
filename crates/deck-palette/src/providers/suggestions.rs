@@ -1,6 +1,7 @@
+use super::web;
 use crate::item::{Action, Icon, Item, ItemAction, Section};
 use crate::provider::{Memory, StreamProvider, StreamSink};
-use crate::query::{Query, Route};
+use crate::query::{Query, Route, with_prefix};
 use deck_core::serde_json::{self, Value};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -50,8 +51,9 @@ impl HttpFetch {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
             .timeout_global(Some(Self::TIMEOUT))
-            // Some engines turn away clients they do not know.
-            .user_agent("Mozilla/5.0")
+            // Some engines turn away clients they do not know. Bing answers a mere "Mozilla/5.0"
+            // with nothing.
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")
             .build();
         Self {
             agent: config.into(),
@@ -165,9 +167,10 @@ impl StreamProvider for SuggestionsProvider {
             },
         };
         let own = query.text().to_lowercase();
-        let keyword = match query.route() {
-            Route::Search { engine: Some(_) } => format!("{} ", engine.keyword),
-            _ => config.settings.search_prefix.clone(),
+        let named = matches!(query.route(), Route::Search { engine: Some(_) });
+        let edited = |text: &str| match named {
+            true => format!("{} {text}", engine.keyword),
+            false => with_prefix(&config.settings.search_prefix, text),
         };
         let rows = texts
             .iter()
@@ -182,7 +185,7 @@ impl StreamProvider for SuggestionsProvider {
                     private: false,
                 };
                 let primary = ItemAction::new(format!("Search {}", engine.name), open);
-                Item::new(
+                let mut row = Item::new(
                     format!("suggestion:{text}"),
                     text,
                     Section::Suggestions,
@@ -191,11 +194,15 @@ impl StreamProvider for SuggestionsProvider {
                 .with_icon(Icon::symbol("search"))
                 .with_action(ItemAction::new(
                     "Edit Search",
-                    Action::SetQuery(format!("{keyword}{text}")),
+                    Action::SetQuery(edited(text)),
                 ))
                 .with_action(ItemAction::new("Copy URL", Action::CopyText(url)))
                 .with_score(100.0 - i as f64)
-                .untracked()
+                .untracked();
+                if named {
+                    row = row.counts_for(web::engine_id(engine));
+                }
+                row
             });
         // A newer query replaced this one: nothing to do.
         let _ = sink.push(rows);
@@ -253,6 +260,7 @@ mod tests {
             Action::SetQuery("yt rust language".into())
         );
         assert!(rows.iter().all(|row| !row.tracked));
+        assert_eq!(rows[0].usage_id.as_deref(), Some("engine:youtube"));
 
         // Nothing leaves the machine without a prefix or keyword.
         assert!(!provider.accepts(&Query::parse("rust la", config.clone())));
