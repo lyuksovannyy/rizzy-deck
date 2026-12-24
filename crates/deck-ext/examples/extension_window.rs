@@ -10,6 +10,7 @@
 //! | `--tsx` | Installs and shows the TSX twin from `extensions/examples` |
 //! | `--panel` | Shows the palette panel instead of the page |
 //! | `--broken` | Shows a page that fails, to see the error state (needs `tsx`) |
+//! | `--shaky` | Shows a page that goes on after an error, to see the warning (needs `tsx`) |
 //! | `--light` | Light appearance |
 //! | `--seconds <n>` | Closes after `n` seconds |
 //! | `--screenshot <dir>` | Draws offscreen and writes a PNG for two accents (Linux and macOS) |
@@ -33,6 +34,17 @@ type Failure = Box<dyn std::error::Error>;
 
 const SIZE: (f32, f32) = (760., 720.);
 
+const SHAKY: &str = r#"
+import { mount, View } from "nsh";
+import { DeckField, DeckSection } from "deck/ui";
+mount(() => (
+  <View class="p-6">
+    <DeckSection title="Draft"><DeckField value="What was typed stays" label="Draft" /></DeckSection>
+  </View>
+));
+setTimeout(() => { throw new Error("the feed at https://example.com/a/long/address answered with something that is not a list"); }, 50);
+"#;
+
 #[derive(Clone)]
 struct Options {
     target: Target,
@@ -43,18 +55,21 @@ struct Options {
 
 fn main() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1);
-    let (mut tsx, mut panel, mut broken) = (false, false, false);
+    let (mut tsx, mut panel) = (false, false);
     let mut options = Options {
         target: Target::page("color-tools", "main"),
         mode: ThemeMode::Dark,
         seconds: None,
         screenshots: None,
     };
+    // The id and the code of an extension that fails.
+    let mut failing = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--tsx" => tsx = true,
             "--panel" => panel = true,
-            "--broken" => broken = true,
+            "--broken" => failing = Some(("broken", "throw new Error(\"nothing works\");")),
+            "--shaky" => failing = Some(("shaky", SHAKY)),
             "--light" => options.mode = ThemeMode::Light,
             "--seconds" => options.seconds = Some(args.next().ok_or("--seconds <n>")?.parse()?),
             "--screenshot" => {
@@ -81,21 +96,18 @@ fn main() -> Result<(), Failure> {
         host.enable(&manifest.id)?;
         options.target.extension.clone_from(&manifest.id);
     }
-    if broken {
-        let folder = root.path().join("broken");
+    if let Some((id, code)) = failing {
+        let folder = root.path().join(id);
         std::fs::create_dir(&folder)?;
-        std::fs::write(
-            folder.join("manifest.json"),
-            r#"{ "manifest_version": 1, "id": "broken", "name": "Broken", "version": "1.0.0",
-                 "entry": "App.tsx", "pages": [{ "id": "main", "title": "Broken" }] }"#,
-        )?;
-        std::fs::write(
-            folder.join("App.tsx"),
-            "throw new Error(\"nothing works\");",
-        )?;
+        let manifest = serde_json::json!({
+            "manifest_version": 1, "id": id, "name": id, "version": "1.0.0",
+            "entry": "App.tsx", "pages": [{ "id": "main", "title": "Failing" }]
+        });
+        std::fs::write(folder.join("manifest.json"), manifest.to_string())?;
+        std::fs::write(folder.join("App.tsx"), code)?;
         host.install(&folder, false)?;
-        host.enable("broken")?;
-        options.target.extension = "broken".to_owned();
+        host.enable(id)?;
+        options.target.extension = id.to_owned();
     }
     if panel {
         options.target = Target::panel(options.target.extension, "convert");
