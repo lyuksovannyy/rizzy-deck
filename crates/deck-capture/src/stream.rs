@@ -4,11 +4,12 @@
 //! pictures through a [`Sink`], which converts, scales, paces and hands them over; none of them
 //! deals with channels.
 
-use crate::convert::{self, Crop, RawImage};
+use crate::convert::{self, Crop, RawImage, Scaler};
 use crate::error::CaptureError;
 use crate::source::{CaptureOptions, Size};
 use deck_core::media::{LossySender, MediaClock, PixelFormat, VideoFrame, VideoRx, lossy_channel};
 use parking_lot::Mutex;
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -299,6 +300,7 @@ pub(crate) struct Sink {
     shared: Arc<Shared>,
     pool: BufferPool,
     max_size: Option<Size>,
+    scaler: RefCell<Scaler>,
     interval: Duration,
     next_due: Option<Duration>,
     held_back: Option<VideoFrame>,
@@ -432,7 +434,9 @@ impl Sink {
             let target = size.fit(limit);
             if target != size {
                 let mut scaled = self.pool.take();
-                convert::shrink(&buffer.data, size, target, &mut scaled.data);
+                self.scaler
+                    .borrow_mut()
+                    .shrink(&buffer.data, size, target, &mut scaled.data);
                 (buffer, size) = (scaled, target);
             }
         }
@@ -526,6 +530,7 @@ pub(crate) fn spawn(
         shared: shared.clone(),
         pool: BufferPool::default(),
         max_size: options.max_size,
+        scaler: RefCell::default(),
         interval: options.frame_rate.interval(),
         next_due: None,
         held_back: None,

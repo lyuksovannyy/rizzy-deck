@@ -310,58 +310,194 @@ impl YuvMath {
 }
 
 /// Scales packed BGRA down by averaging the area each new pixel covers. Correct for premultiplied
-/// alpha. `to` must not be larger than `from` in either direction.
-pub(crate) fn shrink(pixels: &[u8], from: Size, to: Size, out: &mut Vec<u8>) {
-    let (from_width, to_width) = (from.width as usize, to.width as usize);
-    let row_len = from_width * 4;
-    let columns = Spans::new(from.width, to.width);
-    let rows = Spans::new(from.height, to.height);
-    let mut sums = vec![0f32; row_len];
-    out.resize(to_width * 4 * to.height as usize, 0);
-    for (y, target) in out.chunks_exact_mut(to_width * 4).enumerate() {
-        sums.fill(0.0);
-        for (row, weight) in rows.of(y) {
-            let row = &pixels[row * row_len..][..row_len];
-            for (sum, value) in sums.iter_mut().zip(row) {
-                *sum += f32::from(*value) * weight;
+/// alpha.
+///
+/// Everything is integer arithmetic on whole rows, written so that the compiler can use SIMD
+/// instructions: rows are added up with weights of 8 bits, which fits into 16 bits without any
+/// rounding, then columns with weights of 14 bits.
+#[derive(Default)]
+pub(crate) struct Scaler {
+    plan: Option<Plan>,
+    /// The weighted sum of the rows that make up a new one.
+    sums: Vec<u16>,
+}
+
+/// What only depends on the sizes, kept for the next picture.
+struct Plan {
+    from: Size,
+    to: Size,
+    rows: Spans,
+    columns: Spans,
+}
+
+const ROW_BITS: u32 = 8;
+const COLUMN_BITS: u32 = 14;
+
+impl Scaler {
+    /// `to` must not be larger than `from` in either direction, and `pixels` must have the size
+    /// `from`.
+    pub(crate) fn shrink(&mut self, pixels: &[u8], from: Size, to: Size, out: &mut Vec<u8>) {
+        let plan = match &mut self.plan {
+            Some(plan) if (plan.from, plan.to) == (from, to) => plan,
+            plan => plan.insert(Plan {
+                from,
+                to,
+                rows: Spans::new(from.height, to.height, ROW_BITS),
+                columns: Spans::new(from.width, to.width, COLUMN_BITS),
+            }),
+        };
+        let row_len = from.width as usize * 4;
+        let target_len = to.width as usize * 4;
+        self.sums.resize(row_len, 0);
+        // Every byte is written below.
+        out.resize(target_len * to.height as usize, 0);
+        let row = |y: usize| &pixels[y * row_len..][..row_len];
+        for (y, target) in out.chunks_exact_mut(target_len).enumerate() {
+            let (first, weights) = plan.rows.of(y);
+            add_rows(&mut self.sums, weights, |index| row(first + index));
+            let sums = self.sums.as_chunks::<4>().0;
+            let target = target.as_chunks_mut::<4>().0;
+            // The usual scales reach no further than four pixels.
+            match plan.columns.taps {
+                1 => add_columns::<1>(sums, &plan.columns, target),
+                2 if plan.columns.halves => halve_columns(sums, target),
+                2 => add_columns::<2>(sums, &plan.columns, target),
+                3 => add_columns::<3>(sums, &plan.columns, target),
+                4 => add_columns::<4>(sums, &plan.columns, target),
+                _ => add_many_columns(sums, &plan.columns, target),
             }
-        }
-        let sums = sums.as_chunks::<4>().0;
-        for (x, pixel) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let mut total = [0.5f32; 4];
-            for (column, weight) in columns.of(x) {
-                for (total, value) in total.iter_mut().zip(&sums[column]) {
-                    *total += value * weight;
-                }
-            }
-            *pixel = total.map(|value| value as u8);
         }
     }
 }
 
-/// Which old rows or columns make up a new one, with weights that sum up to 1.
+/// Sets `sums` to the weighted sum of some rows.
+fn add_rows<'a>(sums: &mut [u16], weights: &[u16], row: impl Fn(usize) -> &'a [u8]) {
+    // Two rows at a time: most new rows are made of two or three.
+    let (pairs, rest) = weights.as_chunks::<2>();
+    for (index, [a_weight, b_weight]) in pairs.iter().enumerate() {
+        let values = row(index * 2).iter().zip(row(index * 2 + 1));
+        // The weights add up to 256, so the sums stay below 65536.
+        let values = values.map(|(a, b)| u16::from(*a) * a_weight + u16::from(*b) * b_weight);
+        store(sums, values, index == 0);
+    }
+    if let [weight] = rest {
+        let values = row(weights.len() - 1)
+            .iter()
+            .map(|value| u16::from(*value) * weight);
+        store(sums, values, pairs.is_empty());
+    }
+}
+
+#[inline(always)]
+fn store(sums: &mut [u16], values: impl Iterator<Item = u16>, first: bool) {
+    if first {
+        for (sum, value) in sums.iter_mut().zip(values) {
+            *sum = value;
+        }
+    } else {
+        for (sum, value) in sums.iter_mut().zip(values) {
+            *sum += value;
+        }
+    }
+}
+
+const ROUND: u32 = 1 << (ROW_BITS + COLUMN_BITS - 1);
+
+/// Adds up `TAPS` neighbors with weights for every new pixel.
+fn add_columns<const TAPS: usize>(sums: &[[u16; 4]], columns: &Spans, out: &mut [[u8; 4]]) {
+    let weights = columns.weights.as_chunks::<TAPS>().0;
+    for ((pixel, first), weights) in out.iter_mut().zip(&columns.first).zip(weights) {
+        let first = *first as usize;
+        let mut total = [ROUND; 4];
+        for (value, weight) in sums[first..first + TAPS].iter().zip(weights) {
+            for (total, value) in total.iter_mut().zip(value) {
+                *total += u32::from(*value) * u32::from(*weight);
+            }
+        }
+        *pixel = total.map(|total| (total >> (ROW_BITS + COLUMN_BITS)) as u8);
+    }
+}
+
+fn add_many_columns(sums: &[[u16; 4]], columns: &Spans, out: &mut [[u8; 4]]) {
+    for (x, pixel) in out.iter_mut().enumerate() {
+        let (first, weights) = columns.of(x);
+        let mut total = [ROUND; 4];
+        for (value, weight) in sums[first..].iter().zip(weights) {
+            for (total, value) in total.iter_mut().zip(value) {
+                *total += u32::from(*value) * u32::from(*weight);
+            }
+        }
+        *pixel = total.map(|total| (total >> (ROW_BITS + COLUMN_BITS)) as u8);
+    }
+}
+
+/// Exactly half the width, as from 4K to 1080p.
+fn halve_columns(sums: &[[u16; 4]], out: &mut [[u8; 4]]) {
+    for (pixel, [a, b]) in out.iter_mut().zip(sums.as_chunks::<2>().0) {
+        *pixel = std::array::from_fn(|i| {
+            let total = u32::from(a[i]) + u32::from(b[i]);
+            ((total + (1 << ROW_BITS)) >> (ROW_BITS + 1)) as u8
+        });
+    }
+}
+
+/// Which old rows or columns make up each new one, and with which weights.
 struct Spans {
-    scale: f64,
-    len: usize,
+    /// The first old index of each new one.
+    first: Vec<u32>,
+    /// How many old ones each new one has. The same for all, with weights of zero as padding.
+    taps: usize,
+    /// `taps` weights for each new one.
+    weights: Vec<u16>,
+    /// Each new one is the average of two of its own.
+    halves: bool,
 }
 
 impl Spans {
-    fn new(from: u32, to: u32) -> Self {
-        Self {
-            scale: f64::from(from) / f64::from(to),
-            len: from as usize,
+    /// The weights of each new one add up to exactly `1 << bits`, so that a flat area keeps its
+    /// color.
+    fn new(from: u32, to: u32, bits: u32) -> Self {
+        let (from_len, to_len) = (u64::from(from), u64::from(to));
+        // Positions are counted in units of `1 / to` old pixels, so that all of them are whole:
+        // new pixel `i` covers `i * from..(i + 1) * from`, old pixel `j` covers
+        // `j * to..(j + 1) * to`.
+        let covered = |i: u64| {
+            let (start, end) = (i * from_len, (i + 1) * from_len);
+            (start / to_len, end.div_ceil(to_len))
+        };
+        let taps = (0..to_len)
+            .map(covered)
+            .map(|(first, end)| end - first)
+            .max()
+            .unwrap_or(1);
+        let mut spans = Self {
+            first: Vec::with_capacity(to as usize),
+            taps: taps as usize,
+            weights: Vec::with_capacity(to as usize * taps as usize),
+            halves: from_len == to_len * 2,
+        };
+        for i in 0..to_len {
+            let (start, end) = (i * from_len, (i + 1) * from_len);
+            // Padding goes in front where there is nothing behind.
+            let first = covered(i).0.min(from_len - taps);
+            spans.first.push(first as u32);
+            // Rounding the running total instead of each weight keeps the sum exact.
+            let share = |upto: u64| {
+                let part = upto.clamp(start, end) - start;
+                ((part << bits) + from_len / 2) / from_len
+            };
+            spans.weights.extend((first..first + taps).map(|j| {
+                // At most `1 << bits`, which fits.
+                (share((j + 1) * to_len) - share(j * to_len)) as u16
+            }));
         }
+        spans
     }
 
-    fn of(&self, index: usize) -> impl Iterator<Item = (usize, f32)> {
-        let start = index as f64 * self.scale;
-        let end = start + self.scale;
-        let scale = self.scale;
-        // Rounding may put the end a hair past the last pixel.
-        (start as usize..(end.ceil() as usize).min(self.len)).map(move |i| {
-            let covered = end.min((i + 1) as f64) - start.max(i as f64);
-            (i, (covered.max(0.0) / scale) as f32)
-        })
+    /// The first old index of a new one, and the weights from there on.
+    fn of(&self, index: usize) -> (usize, &[u16]) {
+        let weights = &self.weights[index * self.taps..][..self.taps];
+        (self.first[index] as usize, weights)
     }
 }
 
@@ -662,19 +798,120 @@ mod tests {
     #[test]
     fn shrinking_averages_areas() {
         let mut out = Vec::new();
+        let mut scaler = Scaler::default();
         // 2x2 to 1x1.
         let data: Vec<u8> = [0, 100, 200, 40].iter().flat_map(|v| [*v; 4]).collect();
-        shrink(&data, Size::new(2, 2), Size::new(1, 1), &mut out);
+        scaler.shrink(&data, Size::new(2, 2), Size::new(1, 1), &mut out);
         assert_eq!(out, [85; 4]);
-        // 3 to 2: the middle pixel is shared.
+        // 3 to 2: the middle pixel is shared, in both directions.
         let data: Vec<u8> = [30, 60, 90].iter().flat_map(|v| [*v; 4]).collect();
-        shrink(&data, Size::new(3, 1), Size::new(2, 1), &mut out);
+        scaler.shrink(&data, Size::new(3, 1), Size::new(2, 1), &mut out);
         assert_eq!(out, [[40; 4], [80; 4]].concat());
-        // A flat picture stays flat at awkward ratios.
-        let data = [255u8, 7, 100, 200].repeat(1366 * 97);
-        shrink(&data, Size::new(1366, 97), Size::new(641, 46), &mut out);
-        assert_eq!(out.len(), 641 * 46 * 4);
-        assert!(out.chunks(4).all(|pixel| pixel == [255, 7, 100, 200]));
+        scaler.shrink(&data, Size::new(1, 3), Size::new(1, 2), &mut out);
+        assert_eq!(out, [[40; 4], [80; 4]].concat());
+        // A flat picture stays flat at awkward ratios, also extreme ones.
+        for (from, to) in [
+            ((1366, 97), (641, 46)),
+            ((3440, 144), (1920, 80)),
+            ((3000, 3), (7, 1)),
+            ((3, 3000), (1, 7)),
+            ((500, 40), (499, 39)),
+        ] {
+            let (from, to) = (Size::new(from.0, from.1), Size::new(to.0, to.1));
+            let data = [255u8, 7, 100, 200].repeat(from.pixels() as usize);
+            scaler.shrink(&data, from, to, &mut out);
+            assert_eq!(out.len() as u64, to.pixels() * 4);
+            let flat = out.chunks(4).all(|pixel| pixel == [255, 7, 100, 200]);
+            assert!(flat, "{from} to {to}");
+        }
+    }
+
+    /// The definition, slowly: every old pixel counts by the area it shares with the new one.
+    fn shrink_exactly(pixels: &[u8], from: Size, to: Size) -> Vec<f64> {
+        let shared = |new: u32, old: u32, from: u32, to: u32| {
+            let scale = f64::from(from) / f64::from(to);
+            let (start, end) = (f64::from(new) * scale, f64::from(new + 1) * scale);
+            (end.min(f64::from(old + 1)) - start.max(f64::from(old))).max(0.0) / scale
+        };
+        let mut out = Vec::new();
+        for y in 0..to.height {
+            for x in 0..to.width {
+                let mut total = [0.0; 4];
+                for (index, pixel) in pixels.chunks(4).enumerate() {
+                    let (old_x, old_y) = (index as u32 % from.width, index as u32 / from.width);
+                    let weight = shared(x, old_x, from.width, to.width)
+                        * shared(y, old_y, from.height, to.height);
+                    for (total, value) in total.iter_mut().zip(pixel) {
+                        *total += f64::from(*value) * weight;
+                    }
+                }
+                out.extend(total);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn shrinking_is_close_to_the_definition_at_every_ratio() {
+        let mut state = 1u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Hard edges are the worst case.
+            if state >> 30 == 0 {
+                0
+            } else {
+                (state >> 22) as u8
+            }
+        };
+        let mut scaler = Scaler::default();
+        let mut out = Vec::new();
+        for (from, to) in [
+            ((32, 18), (16, 9)),
+            ((32, 18), (32, 9)),
+            ((32, 18), (16, 18)),
+            ((32, 18), (11, 6)),
+            ((43, 18), (24, 10)),
+            ((32, 18), (31, 17)),
+            ((40, 21), (9, 5)),
+            ((50, 30), (2, 1)),
+        ] {
+            let (from, to) = (Size::new(from.0, from.1), Size::new(to.0, to.1));
+            let data: Vec<u8> = (0..from.pixels() * 4).map(|_| noise()).collect();
+            scaler.shrink(&data, from, to, &mut out);
+            for (index, (is, exact)) in out.iter().zip(shrink_exactly(&data, from, to)).enumerate()
+            {
+                let error = (f64::from(*is) - exact).abs();
+                assert!(
+                    error < 1.6,
+                    "{from} to {to}, byte {index}: {is} not {exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a benchmark: cargo test -p deck-capture --release -- --ignored --nocapture shrink"]
+    fn shrink_speed() {
+        let hd = Size::new(1920, 1080);
+        for (width, height) in [(3840, 2160), (3440, 1440), (2560, 1440), (1920, 1200)] {
+            let from = Size::new(width, height);
+            let data: Vec<u8> = (0..from.pixels() * 4).map(|i| (i * 7 / 5) as u8).collect();
+            let mut scaler = Scaler::default();
+            let mut out = Vec::new();
+            // The fastest run: other programs can only make it slower.
+            let best = (0..if cfg!(debug_assertions) { 2 } else { 60 })
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    scaler.shrink(&data, from, from.fit(hd), &mut out);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            println!("{from} to {}: {best:?}", from.fit(hd));
+            if !cfg!(debug_assertions) {
+                assert!(best.as_millis() < 8, "{from}: {best:?}");
+            }
+        }
     }
 
     #[test]
