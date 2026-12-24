@@ -18,7 +18,6 @@ use crate::ffmpeg::FfmpegInput;
 use crate::generators::decode_jpeg_into;
 use crate::source::{
     CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate, Size, SourceSpec,
-    choose_camera_format,
 };
 use crate::stream::{Backend, CaptureStream, Sink, StopSignal, pts_from, spawn};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -625,9 +624,6 @@ fn stable_path(path: &Path) -> Option<PathBuf> {
     links.into_iter().next()
 }
 
-/// The largest size worth reading from a camera that nobody gave a limit for.
-const DEFAULT_LIMIT: Size = Size::new(1920, 1080);
-
 fn prepare(
     id: &str,
     options: &CaptureOptions,
@@ -636,12 +632,7 @@ fn prepare(
         source_name: id.into(),
         detail: "it is no camera, or nothing feeds this virtual one right now".into(),
     })?;
-    let format = choose_camera_format(
-        &device.formats(),
-        options.camera_format.as_ref(),
-        options.max_size.unwrap_or(DEFAULT_LIMIT),
-        options.frame_rate,
-    );
+    let format = options.camera_mode(&device.formats());
     Ok((device, format))
 }
 

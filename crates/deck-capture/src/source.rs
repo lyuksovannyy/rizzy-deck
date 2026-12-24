@@ -206,7 +206,8 @@ pub enum SourceSpec {
         /// From the listing.
         id: String,
     },
-    /// A camera through the PipeWire camera portal (Linux), for sandboxes without `/dev/video*`.
+    /// A camera through the PipeWire camera portal (Linux), for sandboxes without `/dev/video*`
+    /// and for sensors that need libcamera. Listed if there is no other camera.
     PortalCamera {
         /// The PipeWire node name; the first camera if `None`.
         #[serde(default)]
@@ -331,7 +332,8 @@ pub struct CaptureOptions {
     pub cursor: bool,
     /// Larger pictures are scaled down to fit into this, keeping their proportions.
     pub max_size: Option<Size>,
-    /// The mode of a camera; the best for `frame_rate` and `max_size` if `None`.
+    /// The mode of a camera; the best for `frame_rate` and `max_size` if `None`. A camera that does
+    /// not have it uses the closest one.
     pub camera_format: Option<CameraFormat>,
     /// Which implementation to use.
     pub backend: BackendChoice,
@@ -406,6 +408,32 @@ pub fn choose_camera_format(
                 .then(excess(a).total_cmp(&excess(b)))
         })
         .cloned()
+}
+
+impl CaptureOptions {
+    /// The camera mode these options lead to.
+    #[cfg_attr(
+        not(any(target_os = "linux", windows, target_os = "macos")),
+        allow(dead_code)
+    )]
+    pub(crate) fn camera_mode(&self, formats: &[CameraFormat]) -> Option<CameraFormat> {
+        /// The largest size worth reading from a camera that nobody gave a limit for.
+        const DEFAULT_LIMIT: Size = Size::new(1920, 1080);
+        choose_camera_format(
+            formats,
+            self.camera_format.as_ref(),
+            self.max_size.unwrap_or(DEFAULT_LIMIT),
+            self.frame_rate,
+        )
+    }
+
+    /// The mode to ask ffmpeg's camera grabbers for, which give up instead of choosing one that
+    /// is close. `formats` may be empty if the camera cannot be asked.
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn ffmpeg_camera_mode(&self, formats: &[CameraFormat]) -> Option<CameraFormat> {
+        self.camera_mode(formats)
+            .or_else(|| self.camera_format.clone())
+    }
 }
 
 /// Finds a window again whose id has changed: the same program with the same title, or else the
@@ -498,6 +526,26 @@ mod tests {
             Size::new(1280, 720)
         );
         assert_eq!(choose_camera_format(&[], None, hd, FrameRate::FPS_30), None);
+    }
+
+    #[test]
+    fn ffmpeg_always_gets_a_mode_the_camera_has() {
+        use CameraEncoding::Nv12;
+        let modes = [mode(1920, 1080, 30, Nv12), mode(1280, 720, 60, Nv12)];
+        let options = CaptureOptions::default();
+        assert_eq!(options.ffmpeg_camera_mode(&modes), Some(modes[0].clone()));
+        let small = CaptureOptions {
+            max_size: Some(Size::new(1280, 720)),
+            ..CaptureOptions::default()
+        };
+        assert_eq!(small.ffmpeg_camera_mode(&modes), Some(modes[1].clone()));
+        // The camera does not tell its modes.
+        assert_eq!(options.ffmpeg_camera_mode(&[]), None);
+        let chosen = CaptureOptions {
+            camera_format: Some(modes[1].clone()),
+            ..CaptureOptions::default()
+        };
+        assert_eq!(chosen.ffmpeg_camera_mode(&[]), Some(modes[1].clone()));
     }
 
     #[test]

@@ -5,9 +5,7 @@ use crate::convert::Layout;
 use crate::error::CaptureError;
 use crate::ffmpeg::FfmpegInput;
 use crate::mac_geometry::{encoding, rate};
-use crate::source::{
-    CameraFormat, CaptureOptions, CaptureSource, FrameRate, Size, SourceSpec, choose_camera_format,
-};
+use crate::source::{CameraFormat, CaptureOptions, CaptureSource, FrameRate, Size, SourceSpec};
 use crate::stream::{Backend, CaptureStream, Sink, StopSignal, spawn};
 use block2::RcBlock;
 use deck_core::media::{LossySender, lossy_channel};
@@ -26,8 +24,6 @@ use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BG
 use objc2_foundation::{NSBundle, NSDictionary, NSError, NSNumber, NSString, ns_string};
 use std::time::{Duration, Instant};
 
-/// The largest size worth reading from a camera that nobody gave a limit for.
-const DEFAULT_LIMIT: Size = Size::new(1920, 1080);
 /// How often to look whether a camera that sends nothing is still there.
 const CHECK: Duration = Duration::from_secs(1);
 
@@ -144,11 +140,12 @@ pub(super) fn ffmpeg_input(
     options: &CaptureOptions,
 ) -> Result<FfmpegInput, CaptureError> {
     autoreleasepool(|_| {
-        // SAFETY: a plain property of a valid object.
-        let name = unsafe { find(id)?.localizedName() }.to_string();
+        let device = find(id)?;
+        let formats: Vec<_> = modes(&device).into_iter().map(|m| m.description).collect();
         Ok(FfmpegInput::MacCamera {
-            name,
-            format: options.camera_format.clone(),
+            // SAFETY: a plain property of a valid object.
+            name: unsafe { device.localizedName() }.to_string(),
+            format: options.ffmpeg_camera_mode(&formats),
         })
     })
 }
@@ -294,13 +291,8 @@ fn capture(
 ) -> Result<(), CaptureError> {
     let modes = modes(device);
     let formats: Vec<CameraFormat> = modes.iter().map(|mode| mode.description.clone()).collect();
-    let chosen = choose_camera_format(
-        &formats,
-        options.camera_format.as_ref(),
-        options.max_size.unwrap_or(DEFAULT_LIMIT),
-        options.frame_rate,
-    );
-    let mode = chosen
+    let mode = options
+        .camera_mode(&formats)
         .and_then(|chosen| modes.iter().find(|mode| mode.description == chosen))
         .ok_or_else(|| CaptureError::NoUsableFormat {
             source_name: "the camera".into(),

@@ -2,6 +2,9 @@
 //!
 //! The source reader delivers the camera's own format, which this crate converts like on Linux.
 //! Only for formats it does not know, such as H.264, Media Foundation decodes to RGB32.
+//!
+//! The source reader works asynchronously: it calls back with every sample, from a thread of its
+//! own. Waiting for one can therefore be interrupted, even if the camera has stalled.
 
 use super::{Com, explain, from_ticks, performance_now};
 use crate::convert::{Layout, RawImage, YuvColor};
@@ -10,31 +13,32 @@ use crate::ffmpeg::FfmpegInput;
 use crate::generators::decode_jpeg_into;
 use crate::source::{
     CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate, Size, SourceSpec,
-    choose_camera_format,
 };
 use crate::stream::{Backend, CaptureStream, Sink, StopSignal, pts_from, spawn};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
+    IMFActivate, IMFAttributes, IMFMediaEvent, IMFMediaSource, IMFMediaType, IMFSample,
+    IMFSourceReader, IMFSourceReaderCallback, IMFSourceReaderCallback_Impl,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
     MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes,
-    MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
     MFNominalRange_0_255, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_I420,
     MFVideoFormat_L8, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_RGB24,
     MFVideoFormat_RGB32, MFVideoFormat_UYVY, MFVideoFormat_YUY2, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{GUID, PWSTR};
+use windows::core::{GUID, HRESULT, PWSTR, Ref, implement};
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-/// The largest size worth reading from a camera that nobody gave a limit for.
-const DEFAULT_LIMIT: Size = Size::new(1920, 1080);
+/// How long to wait for a reader that is asked to give up what it is doing.
+const FLUSH_TIME: Duration = Duration::from_millis(500);
 
 const ENCODINGS: [(GUID, CameraEncoding); 8] = [
     (MFVideoFormat_MJPG, CameraEncoding::Mjpeg),
@@ -160,30 +164,110 @@ fn find(running: &MediaFoundation, id: &str) -> Result<Camera, CaptureError> {
         .ok_or_else(|| CaptureError::NotFound("the camera".into()))
 }
 
+/// What the reader answers to one `ReadSample`.
+struct Read {
+    status: HRESULT,
+    flags: u32,
+    time: i64,
+    sample: Option<IMFSample>,
+}
+
+// SAFETY: samples and their buffers are free-threaded objects of Media Foundation, which itself
+// creates them on one thread and hands them over on another. The rest are numbers.
+unsafe impl Send for Read {}
+
+enum Event {
+    Read(Read),
+    Flushed,
+}
+
+/// Forwards the reader's calls to the capture thread. At most one `ReadSample` is outstanding, so
+/// the channel holds at most one picture.
+#[implement(IMFSourceReaderCallback)]
+struct Callback {
+    events: flume::Sender<Event>,
+}
+
+impl IMFSourceReaderCallback_Impl for Callback_Impl {
+    fn OnReadSample(
+        &self,
+        status: HRESULT,
+        _stream: u32,
+        flags: u32,
+        time: i64,
+        sample: Ref<'_, IMFSample>,
+    ) -> windows::core::Result<()> {
+        // Nobody listens any more while the camera is being closed.
+        let _ = self.events.send(Event::Read(Read {
+            status,
+            flags,
+            time,
+            sample: sample.cloned(),
+        }));
+        Ok(())
+    }
+
+    fn OnFlush(&self, _stream: u32) -> windows::core::Result<()> {
+        let _ = self.events.send(Event::Flushed);
+        Ok(())
+    }
+
+    fn OnEvent(&self, _stream: u32, _event: Ref<'_, IMFMediaEvent>) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
 /// An open camera. Shut down when dropped, which turns off its light.
 struct OpenCamera {
     source: IMFMediaSource,
     reader: IMFSourceReader,
+    events: flume::Receiver<Event>,
 }
 
 impl OpenCamera {
     fn new(camera: &Camera) -> Result<Self, CaptureError> {
+        let (tx, events) = flume::unbounded();
+        let callback: IMFSourceReaderCallback = Callback { events: tx }.into();
         let fail = failed("opening the camera");
         // SAFETY: calls on valid objects.
         unsafe {
             let source: IMFMediaSource = camera.activate.ActivateObject().map_err(&fail)?;
-            let options = attributes(1).map_err(&fail)?;
+            let options = attributes(2).map_err(&fail)?;
             let reader = options
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                .and_then(|()| options.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback))
                 .and_then(|()| MFCreateSourceReaderFromMediaSource(&source, &options));
             match reader {
-                Ok(reader) => Ok(Self { source, reader }),
+                Ok(reader) => Ok(Self {
+                    source,
+                    reader,
+                    events,
+                }),
                 Err(error) => {
                     let _ = source.Shutdown();
                     Err(fail(error))
                 }
             }
         }
+    }
+
+    /// Asks for the next picture, which arrives as an [`Event`].
+    fn request(&self) -> windows::core::Result<()> {
+        // SAFETY: a reader with a callback takes no pointers and returns at once.
+        unsafe { self.reader.ReadSample(STREAM, 0, None, None, None, None) }
+    }
+
+    /// Withdraws a request that has not been answered. Without that, shutting down a camera that
+    /// has stalled could wait for it.
+    fn flush(&self) {
+        // SAFETY: a call on a valid object. With a callback it returns at once.
+        if let Err(error) = unsafe { self.reader.Flush(STREAM) } {
+            log::debug!("cannot flush the camera: {error}");
+            return;
+        }
+        let deadline = Instant::now() + FLUSH_TIME;
+        // A picture that was on its way comes first.
+        while let Ok(Event::Read(_)) = self.events.recv_deadline(deadline) {}
     }
 
     /// The modes of the camera with the index of each.
@@ -267,9 +351,22 @@ pub(super) fn ffmpeg_input(
     options: &CaptureOptions,
 ) -> Result<FfmpegInput, CaptureError> {
     let running = MediaFoundation::new()?;
+    let camera = find(&running, id)?;
+    // A camera that is in use does not tell its modes, but then ffmpeg cannot open it either.
+    let formats: Vec<CameraFormat> = OpenCamera::new(&camera)
+        .map(|open| open.modes().into_iter().map(|(_, format)| format).collect())
+        .unwrap_or_default();
+    let format = options.ffmpeg_camera_mode(&formats).map(|mut format| {
+        if options.camera_format.as_ref() != Some(&format) {
+            // Media Foundation also lists what it converts itself, which DirectShow does not
+            // know. Size and rate are enough for ffmpeg to find a mode, whatever its encoding.
+            format.encoding = CameraEncoding::Other("any".into());
+        }
+        format
+    });
     Ok(FfmpegInput::DirectShow {
-        name: find(&running, id)?.name,
-        format: options.camera_format.clone(),
+        name: camera.name,
+        format,
     })
 }
 
@@ -280,7 +377,9 @@ pub(super) fn open(id: &str, options: &CaptureOptions) -> Result<CaptureStream, 
         let camera = OpenCamera::new(&find(&running, &id)?)?;
         select_mode(&camera, &chosen)?;
         sink.ready();
-        stream(&camera.reader, sink, stop)
+        let result = stream(&camera, sink, stop);
+        camera.flush();
+        result
     })
 }
 
@@ -288,16 +387,12 @@ pub(super) fn open(id: &str, options: &CaptureOptions) -> Result<CaptureStream, 
 fn select_mode(camera: &OpenCamera, options: &CaptureOptions) -> Result<(), CaptureError> {
     let modes = camera.modes();
     let formats: Vec<CameraFormat> = modes.iter().map(|(_, format)| format.clone()).collect();
-    let chosen = choose_camera_format(
-        &formats,
-        options.camera_format.as_ref(),
-        options.max_size.unwrap_or(DEFAULT_LIMIT),
-        options.frame_rate,
-    )
-    .ok_or_else(|| CaptureError::NoUsableFormat {
-        source_name: "the camera".into(),
-        detail: "it lists no video modes".into(),
-    })?;
+    let chosen = options
+        .camera_mode(&formats)
+        .ok_or_else(|| CaptureError::NoUsableFormat {
+            source_name: "the camera".into(),
+            detail: "it lists no video modes".into(),
+        })?;
     let Some((native, _)) = modes.iter().find(|(_, format)| *format == chosen) else {
         return Err(CaptureError::Invalid("the camera mode is gone".into()));
     };
@@ -383,39 +478,32 @@ fn sample_format(reader: &IMFSourceReader, sink: &Sink) -> Result<SampleFormat, 
     }
 }
 
-fn stream(
-    reader: &IMFSourceReader,
-    sink: &mut Sink,
-    stop: &StopSignal,
-) -> Result<(), CaptureError> {
-    let mut format = sample_format(reader, sink)?;
+fn stream(camera: &OpenCamera, sink: &mut Sink, stop: &StopSignal) -> Result<(), CaptureError> {
+    let mut format = sample_format(&camera.reader, sink)?;
     let mut pixels = Vec::new();
     while !stop.is_set() {
-        let (mut flags, mut time) = (0, 0);
-        let mut sample = None;
-        // SAFETY: the pointers are to local variables. This blocks until the next picture.
-        unsafe {
-            reader.ReadSample(
-                STREAM,
-                0,
-                None,
-                Some(&mut flags),
-                Some(&mut time),
-                Some(&mut sample),
-            )
-        }
-        .map_err(failed("reading the camera"))?;
-        let has = |flag: i32| flags & flag as u32 != 0;
+        camera.request().map_err(failed("reading the camera"))?;
+        let event = flume::Selector::new()
+            .recv(stop.receiver(), |_| None)
+            .recv(&camera.events, Result::ok)
+            .wait();
+        let read = match event {
+            Some(Event::Read(read)) => read,
+            // Time to stop. Only that asks for a flush, too.
+            Some(Event::Flushed) | None => return Ok(()),
+        };
+        read.status.ok().map_err(failed("reading the camera"))?;
+        let has = |flag: i32| read.flags & flag as u32 != 0;
         if has(MF_SOURCE_READERF_ERROR.0) || has(MF_SOURCE_READERF_ENDOFSTREAM.0) {
             return Err(CaptureError::Ended("the camera stopped".into()));
         }
         if has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) {
-            format = sample_format(reader, sink)?;
+            format = sample_format(&camera.reader, sink)?;
         }
-        let Some(sample) = sample else {
+        let Some(sample) = read.sample else {
             continue;
         };
-        let pts = pts_from(performance_now(), from_ticks(time));
+        let pts = pts_from(performance_now(), from_ticks(read.time));
         if sink.too_early(pts) {
             continue;
         }
