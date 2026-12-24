@@ -6,6 +6,8 @@
 
 use deck_core::flume::Receiver;
 use gpui_kit::{App, Context, Task};
+use std::future::poll_fn;
+use std::task::Poll;
 
 /// Calls `handler` on the entity for every message of `receiver`, on the main thread and in order.
 ///
@@ -29,6 +31,7 @@ pub fn deliver<E: 'static, M: 'static>(
             {
                 break;
             }
+            yield_now().await;
         }
     })
 }
@@ -43,6 +46,7 @@ pub fn deliver_to_app<M: 'static>(
     cx.spawn(async move |cx| {
         while let Some(batch) = next_batch(&receiver).await {
             cx.update(|cx| handler(batch, cx));
+            yield_now().await;
         }
     })
 }
@@ -51,15 +55,32 @@ pub fn deliver_to_app<M: 'static>(
 async fn next_batch<M>(receiver: &Receiver<M>) -> Option<Vec<M>> {
     let first = receiver.recv_async().await.ok()?;
     let mut batch = vec![first];
-    // Bounded, so that a sender faster than the UI cannot hold this loop forever.
+    // Bounded, so that a sender faster than this loop cannot hold it forever.
     batch.extend(receiver.try_iter().take(receiver.len()));
     Some(batch)
+}
+
+/// Lets everything else that is ready on the main thread run first: input, frames, other tasks. A
+/// channel that never runs dry would otherwise keep its task going without a pause.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::{AppContext as _, TestAppContext};
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     #[derive(Default)]
     struct Log {
@@ -90,6 +111,49 @@ mod tests {
         tx.send(5).unwrap();
         cx.run_until_parked();
         log.read_with(cx, |log, _| assert_eq!(log.messages.last(), Some(&5)));
+    }
+
+    #[gpui_kit::test(iterations = 5)]
+    fn a_channel_that_never_runs_dry_lets_others_run(cx: &mut TestAppContext) {
+        const MESSAGES: u32 = 500;
+        let delivered = Rc::new(Cell::new(0));
+        let (tx, rx) = deck_core::flume::unbounded();
+        let (tx_app, rx_app) = deck_core::flume::unbounded();
+        let count = delivered.clone();
+        let again = tx.clone();
+        let _log = cx.new(|cx| {
+            deliver(rx, cx, move |_: &mut Log, _, _| {
+                count.set(count.get() + 1);
+                if count.get() < MESSAGES {
+                    again.send(0).unwrap();
+                }
+            })
+            .detach();
+            Log::default()
+        });
+        let count = delivered.clone();
+        let again = tx_app.clone();
+        cx.update(|cx| {
+            deliver_to_app(rx_app, cx, move |_, _| {
+                count.set(count.get() + 1);
+                if count.get() < MESSAGES {
+                    again.send(0).unwrap();
+                }
+            })
+            .detach();
+        });
+        tx.send(0).unwrap();
+        tx_app.send(0).unwrap();
+        let seen = Rc::new(Cell::new(None));
+        let (other, delivered_then) = (seen.clone(), delivered.clone());
+        cx.update(|cx| {
+            cx.spawn(async move |_| other.set(Some(delivered_then.get())))
+                .detach();
+        });
+        cx.run_until_parked();
+        assert!(delivered.get() >= MESSAGES);
+        let seen = seen.get().unwrap();
+        assert!(seen < MESSAGES / 2, "the other task waited for {seen}");
     }
 
     #[gpui_kit::test]

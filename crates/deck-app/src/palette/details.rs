@@ -20,7 +20,7 @@ impl Details {
 
     fn scroll_by(&self, lines: f32, window: &Window, cx: &mut Context<Self>) {
         let mut offset = self.scroll.offset();
-        offset.y = (offset.y - u(lines * 32.0).to_pixels(window.rem_size()))
+        offset.y = (offset.y - u(lines * 36.0).to_pixels(window.rem_size()))
             .clamp(-self.scroll.max_offset().y, px(0.0));
         self.scroll.set_offset(offset);
         cx.notify();
@@ -52,7 +52,7 @@ impl Render for Details {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .px(u(18.0))
+            .px(u(20.0))
             .py(u(8.0))
             .text_size(u(text::BODY))
             .line_height(u(20.0))
@@ -60,7 +60,7 @@ impl Render for Details {
                 div()
                     .flex()
                     .gap(u(16.0))
-                    .py(u(6.0))
+                    .py(u(8.0))
                     .child(
                         div()
                             .w(u(144.0))

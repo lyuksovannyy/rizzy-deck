@@ -3,10 +3,12 @@
 use super::model::*;
 use super::{SharedModel, model};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, Keycaps, ListRow, SectionHeader, icon};
+use crate::ui::{EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SectionHeader, icon};
 use crate::{bridge, keys, mod_key};
 use deck_core::flume;
-use gpui_kit::base::{TestSupportExt as _, VirtualListScrollHandle, v_virtual_list};
+use gpui_kit::base::{
+    ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
+};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -14,6 +16,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +51,8 @@ const CONTEXT: &str = "Palette";
 const SEARCH_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 40.0;
 const CALCULATION_HEIGHT: f32 = 96.0;
+/// The widest a text at the end of a row gets, in design pixels: the title matters more.
+const MAX_ACCESSORY: f32 = 280.0;
 const ACTION_HEIGHT: f32 = 32.0;
 const ACTIONS_WIDTH: f32 = 320.0;
 /// The space around the list and between its sections.
@@ -120,7 +125,11 @@ pub struct PaletteView {
     actions_scroll: ScrollHandle,
     pushed: Vec<SubView>,
     notice: Option<Notice>,
+    /// Where the button that opens the actions was drawn last.
+    actions_button: Rc<Cell<Bounds<Pixels>>>,
     _keystrokes: Subscription,
+    /// Ends with the palette, so that a search can tell that nobody waits for it any more.
+    _updates: Task<()>,
 }
 
 /// A line in the footer about the last action.
@@ -148,13 +157,16 @@ impl PaletteView {
         .detach();
 
         let (updates, receiver) = flume::unbounded();
-        bridge::deliver(receiver, cx, |this: &mut Self, answers, cx| {
+        let delivery = bridge::deliver(receiver, cx, |this: &mut Self, answers, cx| {
             let current = this.search.load(Ordering::Relaxed);
             // Each answer is complete, so only the newest matters.
             if let Some((_, results)) = answers.into_iter().rev().find(|(id, _)| *id == current) {
                 this.show(results);
                 cx.notify();
             }
+        });
+        cx.on_release(|this, _| {
+            this.search.fetch_add(1, Ordering::Relaxed);
         })
         .detach();
 
@@ -171,6 +183,8 @@ impl PaletteView {
 
         let mut this = Self {
             _keystrokes: keystrokes,
+            _updates: delivery,
+            actions_button: Rc::default(),
             model: model(cx),
             input,
             search: Arc::default(),
@@ -460,10 +474,14 @@ impl PaletteView {
                     Accessory::None => element,
                     Accessory::Text(text) => element.trailing(
                         div()
-                            .flex_none()
-                            .max_w(relative(0.3))
+                            .min_w_0()
+                            .max_w(u(MAX_ACCESSORY))
                             .truncate()
-                            .text_color(cx.tokens().text_tertiary)
+                            .text_color(if selected {
+                                cx.tokens().text_secondary
+                            } else {
+                                cx.tokens().text_tertiary
+                            })
                             .child(text.clone()),
                     ),
                     Accessory::Shortcut(shortcut) => element.trailing(Keycaps::new(*shortcut)),
@@ -477,7 +495,21 @@ impl PaletteView {
                 output_label,
             } => {
                 let tokens = cx.tokens();
-                let (hovered, pressed) = (tokens.hovered, tokens.pressed);
+                let (rest, hovered, pressed, label_color) = if selected {
+                    (
+                        tokens.selected,
+                        tokens.selected_hover,
+                        tokens.selected_pressed,
+                        tokens.text_secondary,
+                    )
+                } else {
+                    (
+                        tokens.raised,
+                        tokens.pressed,
+                        tokens.pressed,
+                        tokens.text_tertiary,
+                    )
+                };
                 let side = |value: &SharedString, label: &SharedString, color| {
                     div()
                         .flex_1()
@@ -485,7 +517,7 @@ impl PaletteView {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(u(6.0))
+                        .gap(u(4.0))
                         .px(u(12.0))
                         .child(
                             div()
@@ -501,7 +533,7 @@ impl PaletteView {
                                 .max_w_full()
                                 .truncate()
                                 .text_size(u(text::SMALL))
-                                .text_color(tokens.text_tertiary)
+                                .text_color(label_color)
                                 .child(label.clone()),
                         )
                 };
@@ -517,15 +549,11 @@ impl PaletteView {
                     .flex()
                     .items_center()
                     .rounded(px(radius::CONTROL))
-                    .bg(if selected {
-                        tokens.selected
-                    } else {
-                        tokens.raised
-                    })
-                    .when(!selected, |this| this.hover(|style| style.bg(hovered)))
+                    .bg(rest)
+                    .hover(|style| style.bg(hovered))
                     .active(|style| style.bg(pressed))
                     .child(side(input, input_label, tokens.text_secondary))
-                    .child(icon("arrow-right", 16.0, tokens.text_tertiary))
+                    .child(icon("arrow-right", 16.0, label_color))
                     .child(side(output, output_label, tokens.text))
                     .on_click(on_click)
                     .into_any_element()
@@ -546,8 +574,8 @@ impl PaletteView {
             .flex_none()
             .flex()
             .items_center()
-            .gap(u(12.0))
-            .px(u(18.0))
+            .gap(u(ICON_GAP))
+            .px(u(LIST_PADDING + ROW_INSET))
             .child(icon("search", 16.0, tokens.text_tertiary))
             .child(
                 div().flex_1().min_w_0().child(
@@ -588,6 +616,7 @@ impl PaletteView {
         self.measure_lines(window);
         div()
             .id("palette-results")
+            .test_support()
             .role(Role::ListBox)
             .aria_label("Results")
             .size_full()
@@ -645,7 +674,7 @@ impl PaletteView {
             .flex()
             .items_center()
             .gap(u(4.0))
-            .pl(u(18.0))
+            .pl(u(LIST_PADDING + ROW_INSET))
             .pr(u(8.0))
             .text_size(u(text::BODY))
             .child(
@@ -688,6 +717,10 @@ impl PaletteView {
                         "Mod+K",
                         tokens.text_secondary,
                     )
+                    .on_prepaint({
+                        let button = self.actions_button.clone();
+                        move |bounds, _, _| button.set(bounds)
+                    })
                     .on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| {
                             this.toggle_actions(window, cx);
@@ -721,12 +754,17 @@ impl PaletteView {
                 .border_color(tokens.outline)
                 .bg(tokens.panel)
                 .shadow_lg()
-                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.close_actions(window, cx);
+                .overflow_hidden()
+                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    // The click on the button closes the actions; closing them now would make it
+                    // open them again.
+                    if !this.actions_button.get().contains(&event.position) {
+                        this.close_actions(window, cx);
+                    }
                 }))
                 .child(
                     div()
-                        .px(u(6.0))
+                        .px(u(LIST_PADDING))
                         .child(SectionHeader::new(row.title.clone())),
                 )
                 .child(
@@ -735,7 +773,9 @@ impl PaletteView {
                         .track_scroll(&self.actions_scroll)
                         .overflow_y_scroll()
                         .max_h(u(ACTION_HEIGHT * 8.5))
-                        .p(u(6.0))
+                        .px(u(LIST_PADDING))
+                        .pt(u(4.0))
+                        .pb(u(LIST_PADDING))
                         .children(row.actions.iter().enumerate().map(|(index, action)| {
                             let mut element =
                                 ListRow::new(("palette-action", index), action.title.clone())
