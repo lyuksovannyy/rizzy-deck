@@ -25,6 +25,18 @@ pub use platform::Tray;
 #[error("the tray icon is not available: {0}")]
 pub struct TrayError(pub String);
 
+/// Whether the user can see the icon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Status {
+    /// Not known yet.
+    #[default]
+    Starting,
+    /// It is there.
+    Shown,
+    /// The desktop has no tray, or none right now.
+    Missing,
+}
+
 /// The entries of the menu, in order; `None` is a separator.
 const MENU: [Option<Item>; 4] = [
     Some(Item::Palette),

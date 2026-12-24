@@ -14,7 +14,6 @@ use crate::palette::{PaletteEvent, PaletteView};
 use crate::system::native_window;
 use crate::theme::{self, radius};
 use gpui_kit::base::Root;
-use gpui_kit::component::Theme;
 use gpui_kit::*;
 
 /// The size of the palette, in design pixels.
@@ -105,11 +104,7 @@ fn window_kinds(cx: &App) -> Vec<WindowKind> {
 }
 
 fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
-    let scale = f32::from(Theme::global(cx).font_size) / 16.0;
-    let size = size(
-        px(SIZE.0 * scale + 2.0 * SHADOW),
-        px(SIZE.1 * scale + 2.0 * SHADOW),
-    );
+    let size = theme::window_size(SIZE, cx) + size(px(2.0 * SHADOW), px(2.0 * SHADOW));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size, cx)),
         titlebar: None,

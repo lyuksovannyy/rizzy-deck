@@ -4,4 +4,5 @@
 pub mod autostart;
 pub mod icon;
 pub mod native_window;
+pub mod signals;
 pub mod tray;

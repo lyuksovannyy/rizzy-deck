@@ -4,7 +4,7 @@ use crate::assets::Assets;
 use crate::cli::{Cli, HELP, RemoteCommand};
 use crate::ipc::{self, IpcError};
 use crate::services::{Request, Services};
-use crate::system::autostart;
+use crate::system::{autostart, signals};
 use crate::{bridge, commands, logging, pages, palette, shell, theme};
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
@@ -48,7 +48,10 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
     let instance = match ipc::claim(&paths) {
         Ok(Some(instance)) => instance,
         Ok(None) => {
-            return match ipc::send(&paths, &command.unwrap_or(RemoteCommand::Show)) {
+            let Some(command) = for_running_instance(command, minimized) else {
+                return ExitCode::SUCCESS;
+            };
+            return match ipc::send(&paths, &command) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error @ IpcError::Refused(_)) => fail(&error),
                 Err(error) => {
@@ -93,38 +96,70 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         log::error!("other processes cannot control this one: {error}");
     }
 
-    gpui_kit::application()
+    if let Err(error) = signals::quit_on_signals(services.requests()) {
+        log::error!("settings may be lost when the process is told to end: {error}");
+    }
+
+    let application = gpui_kit::application()
         .with_assets(Assets)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            let first = first_request(command, minimized, &services.settings.get());
-            install(services, requests, cx);
-            shell::show_tray(cx);
-            follow_autostart(cx);
-            if let Some(request) = first {
-                Services::global(cx).request(request);
-            }
-        });
+        .with_quit_mode(QuitMode::Explicit);
+    // macOS starts no second process when the application is opened again, but asks this one.
+    application.on_reopen(|cx| {
+        if let Some(services) = cx.try_global::<Services>() {
+            services.request(Request::ShowWindow);
+        }
+    });
+    application.run(move |cx| {
+        let first = first(command, minimized, &services.settings.get());
+        install(services, requests, cx);
+        shell::show_tray(cx);
+        follow_autostart(cx);
+        match first {
+            First::Command(command) => carry_out_first(command, cx),
+            First::Window => Services::global(cx).request(Request::ShowWindow),
+            First::Tray => shell::open_without_tray(cx),
+        }
+    });
     log::info!("rizzy-deck ends");
     drop(instance);
     ExitCode::SUCCESS
 }
 
-/// What to do once everything runs.
-fn first_request(
-    command: Option<RemoteCommand>,
-    minimized: bool,
-    general: &General,
-) -> Option<Request> {
+/// What a new process does once everything runs.
+#[derive(Debug, PartialEq)]
+enum First {
+    Command(RemoteCommand),
+    Window,
+    /// Only the tray icon.
+    Tray,
+}
+
+fn first(command: Option<RemoteCommand>, minimized: bool, general: &General) -> First {
     match command {
-        Some(command) => {
-            // Nobody waits for this answer.
-            let (reply, _) = flume::bounded(1);
-            Some(Request::Remote(command, reply))
-        }
-        None if minimized || general.start_minimized => None,
-        None => Some(Request::ShowWindow),
+        Some(command) => First::Command(command),
+        None if minimized || general.start_minimized => First::Tray,
+        None => First::Window,
     }
+}
+
+/// Carries out the command this process was started with. When that fails, the main window opens,
+/// so that the process does not run unseen.
+pub(crate) fn carry_out_first(command: RemoteCommand, cx: &mut App) {
+    let (reply, result) = flume::bounded(1);
+    Services::global(cx).request(Request::Remote(command, reply));
+    cx.spawn(async move |cx| {
+        if let Ok(Err(error)) = result.recv_async().await {
+            log::error!("{error}");
+            cx.update(|cx| Services::global(cx).request(Request::ShowWindow));
+        }
+    })
+    .detach();
+}
+
+/// What to tell the instance that runs already.
+fn for_running_instance(command: Option<RemoteCommand>, minimized: bool) -> Option<RemoteCommand> {
+    // Starting it in the tray again, as a restored session does, should not open its window.
+    command.or((!minimized).then_some(RemoteCommand::Show))
 }
 
 /// Sets up everything but the tray icon and the windows. The Kit must not be initialized yet. The
@@ -178,20 +213,28 @@ mod tests {
     #[test]
     fn starts_with_the_window_unless_told_otherwise() {
         let general = General::default();
-        assert!(matches!(
-            first_request(None, false, &general),
-            Some(Request::ShowWindow)
-        ));
-        assert!(first_request(None, true, &general).is_none());
+        assert_eq!(first(None, false, &general), First::Window);
+        assert_eq!(first(None, true, &general), First::Tray);
         let minimized = General {
             start_minimized: true,
             ..general
         };
-        assert!(first_request(None, false, &minimized).is_none());
+        assert_eq!(first(None, false, &minimized), First::Tray);
         // Asking for the palette opens it even so.
-        assert!(matches!(
-            first_request(Some(RemoteCommand::TogglePalette), false, &minimized),
-            Some(Request::Remote(RemoteCommand::TogglePalette, _))
-        ));
+        let toggle = RemoteCommand::TogglePalette;
+        assert_eq!(
+            first(Some(toggle.clone()), false, &minimized),
+            First::Command(toggle)
+        );
+    }
+
+    #[test]
+    fn a_second_start_shows_the_window_unless_minimized() {
+        assert_eq!(for_running_instance(None, false), Some(RemoteCommand::Show));
+        assert_eq!(for_running_instance(None, true), None);
+        assert_eq!(
+            for_running_instance(Some(RemoteCommand::Hide), false),
+            Some(RemoteCommand::Hide)
+        );
     }
 }

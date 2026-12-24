@@ -5,10 +5,11 @@ use crate::mod_key;
 use crate::pages::{self, FOOTER_PAGES, PageEntry};
 use crate::services::{Request, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
-use crate::ui::{Keycaps, ListRow, icon};
+use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, icon};
 use gpui_kit::base::Root;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{Sizable as _, TitleBar};
+use gpui_kit::component::{Sizable as _, Theme, TitleBar};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
 
@@ -16,6 +17,10 @@ use std::collections::HashMap;
 const SIZE: (f32, f32) = (1080.0, 720.0);
 const MIN_SIZE: (f32, f32) = (820.0, 520.0);
 const SIDEBAR_WIDTH: f32 = 200.0;
+/// The sidebar with icons only.
+const COMPACT_SIDEBAR_WIDTH: f32 = 56.0;
+/// The width of the window, in design pixels, below which the sidebar is compact.
+const COMPACT_BELOW: f32 = 720.0;
 
 const CONTEXT: &str = "Main";
 
@@ -49,6 +54,20 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+fn sidebar_width(window: &Window) -> f32 {
+    if theme::design_width(window) < COMPACT_BELOW {
+        COMPACT_SIDEBAR_WIDTH
+    } else {
+        SIDEBAR_WIDTH
+    }
+}
+
+/// The width a page has in the main window, in design pixels. At a large interface scale this gets
+/// as small as 350, so a page needs a layout for that.
+pub fn page_width(window: &Window) -> f32 {
+    theme::design_width(window) - sidebar_width(window)
+}
+
 /// The view of the main window.
 pub struct MainWindow {
     page: &'static str,
@@ -65,6 +84,21 @@ impl MainWindow {
             views: HashMap::new(),
             focus: cx.focus_handle(),
         };
+        let mut least = min_size(cx);
+        cx.observe_global_in::<Theme>(window, move |_, window, cx| {
+            // GPUI cannot change the minimum of an open window, but it can make room.
+            if least != min_size(cx) {
+                least = min_size(cx);
+                let size = window.viewport_size();
+                if !window.is_maximized()
+                    && !window.is_fullscreen()
+                    && (size.width < least.width || size.height < least.height)
+                {
+                    window.resize(size.max(&least));
+                }
+            }
+        })
+        .detach();
         this.open(page, window, cx);
         this
     }
@@ -112,13 +146,16 @@ impl MainWindow {
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let width = sidebar_width(window);
+        let compact = width < SIDEBAR_WIDTH;
         let tokens = cx.tokens();
         let search = Button::new("search")
             .outline()
             .small()
             .w_full()
             .h(u(32.0))
+            .px(u(if compact { 0.0 } else { ROW_INSET }))
             .tooltip("Search commands and settings")
             .accessibility_label("Search")
             .on_click(|_, _, cx| Services::global(cx).request(Request::ShowPalette))
@@ -127,17 +164,24 @@ impl MainWindow {
                     .w_full()
                     .flex()
                     .items_center()
-                    .gap(u(10.0))
+                    .gap(u(ICON_GAP))
                     .text_size(u(text::BODY))
                     .text_color(tokens.text_tertiary)
                     .child(icon("search", 16.0, tokens.text_tertiary))
-                    .child(div().flex_1().child("Search"))
-                    .child(Keycaps::parse("Mod+K")),
+                    .map(|this| {
+                        if compact {
+                            this.justify_center()
+                        } else {
+                            this.child(div().flex_1().child("Search"))
+                                .child(Keycaps::parse("Mod+K"))
+                        }
+                    }),
             );
         let row = |page: &'static PageEntry| {
             ListRow::new(SharedString::from(format!("page-{}", page.id)), page.title)
                 .icon(page.icon)
                 .height(32.0)
+                .compact(compact)
                 .role(Role::Tab)
                 .tab_stop()
                 .selected(page.id == self.page)
@@ -148,14 +192,15 @@ impl MainWindow {
             .id("sidebar")
             .role(Role::TabList)
             .aria_label("Pages")
-            .w(u(SIDEBAR_WIDTH))
+            .w(u(width))
+            .overflow_y_scroll()
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .gap(u(2.0))
-            .p(u(10.0))
-            .child(div().pb(u(10.0)).child(search))
+            .p(u(8.0))
+            .child(div().flex_none().pb(u(8.0)).child(search))
             .children(top.iter().map(row))
             .child(div().flex_1())
             .children(bottom.iter().map(row))
@@ -163,7 +208,7 @@ impl MainWindow {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (text_color, separator) = (cx.tokens().text, cx.tokens().separator);
         div()
             .key_context(CONTEXT)
@@ -189,7 +234,7 @@ impl Render for MainWindow {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.render_sidebar(cx))
+                    .child(self.render_sidebar(window, cx))
                     .child(div().w(px(1.0)).h_full().bg(separator))
                     .child(
                         div()
@@ -202,15 +247,20 @@ impl Render for MainWindow {
     }
 }
 
+/// The least size of the window at the current interface scale.
+fn min_size(cx: &App) -> Size<Pixels> {
+    theme::window_size(MIN_SIZE, cx)
+}
+
 /// The options the main window opens with.
 pub(super) fn options(cx: &App) -> WindowOptions {
     let bounds = cx
         .global::<Shell>()
         .bounds
-        .unwrap_or_else(|| WindowBounds::centered(None, size(px(SIZE.0), px(SIZE.1)), cx));
+        .unwrap_or_else(|| WindowBounds::centered(None, theme::window_size(SIZE, cx), cx));
     WindowOptions {
         window_bounds: Some(bounds),
-        window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+        window_min_size: Some(min_size(cx)),
         window_background: theme::window_background(cx),
         app_id: Some(APP_ID.to_owned()),
         window_decorations: Some(WindowDecorations::Client),

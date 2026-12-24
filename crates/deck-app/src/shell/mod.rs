@@ -6,13 +6,13 @@
 mod main_window;
 mod palette_window;
 
-pub use main_window::MainWindow;
+pub use main_window::{MainWindow, page_width};
 
 use crate::bridge;
 use crate::cli::RemoteCommand;
 use crate::pages::{self, settings};
 use crate::services::{Request, Services};
-use crate::system::tray::Tray;
+use crate::system::tray::{Status, Tray};
 use crate::theme::{self, ActiveTokens as _, Tokens};
 use deck_core::command::Invocation;
 use deck_core::flume::Receiver;
@@ -27,6 +27,9 @@ pub const APP_ID: &str = "rizzy-deck";
 
 /// How long the process lives on after "quit", for the answer to reach whoever asked.
 const QUIT_DELAY: Duration = Duration::from_millis(50);
+
+/// How long a desktop that is still starting has to come up with a tray.
+const TRAY_PATIENCE: Duration = Duration::from_secs(10);
 
 /// A window that takes a moment to open.
 enum Slot {
@@ -77,6 +80,29 @@ pub fn show_tray(cx: &mut App) {
         if let Some(tray) = &cx.global::<Shell>().tray {
             tray.set_color(color);
         }
+    })
+    .detach();
+}
+
+/// Whether the user can see the tray icon.
+fn tray_status(cx: &App) -> Status {
+    let tray = cx.global::<Shell>().tray.as_ref();
+    tray.map_or(Status::Missing, Tray::status)
+}
+
+/// Opens the main window after a while if there is neither a window nor a tray icon by then, since
+/// nothing would show that the application runs.
+pub fn open_without_tray(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TRAY_PATIENCE).await;
+        cx.update(|cx| {
+            let shell = cx.global::<Shell>();
+            let hidden = matches!((&shell.main, &shell.palette), (Slot::Closed, Slot::Closed));
+            if hidden && tray_status(cx) != Status::Shown {
+                log::warn!("there is no tray icon, so the window opens");
+                main_window::show(cx);
+            }
+        });
     })
     .detach();
 }
@@ -157,9 +183,11 @@ fn open_page(id: &str, cx: &mut App) {
 /// Ends the application, or keeps it running in the tray, after the main window was closed.
 fn main_window_closed(cx: &mut App) {
     let keep_running = Services::global(cx).settings.get::<General>().close_to_tray;
-    // Without a tray icon there would be no way back.
-    if !keep_running || cx.global::<Shell>().tray.is_none() {
-        quit(cx);
+    match tray_status(cx) {
+        Status::Shown if keep_running => {}
+        Status::Starting if keep_running => open_without_tray(cx),
+        // Without a tray icon there would be no way back.
+        _ => quit(cx),
     }
 }
 
@@ -173,4 +201,42 @@ fn quit(cx: &mut App) {
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app;
+    use deck_core::paths::Paths;
+    use deck_core::settings::SettingsStore;
+    use gpui_kit::TestAppContext;
+
+    fn start(cx: &mut TestAppContext) -> Services {
+        let (services, requests) =
+            Services::new(Paths::with_root("/nowhere"), SettingsStore::in_memory());
+        cx.update(|cx| app::install(services.clone(), requests, cx));
+        services
+    }
+
+    #[gpui_kit::test]
+    fn without_a_tray_a_window_opens(cx: &mut TestAppContext) {
+        start(cx);
+        cx.update(open_without_tray);
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        cx.executor().advance_clock(TRAY_PATIENCE);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_first_command_that_fails_does_not_leave_the_process_unseen(cx: &mut TestAppContext) {
+        start(cx);
+        let command = RemoteCommand::Settings {
+            id: Some("bogus.id".into()),
+        };
+        cx.update(|cx| app::carry_out_first(command, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+    }
 }

@@ -1,6 +1,6 @@
 //! The Windows notification area and the macOS menu bar. Not run on either yet.
 
-use super::{Item, MENU, TrayError, images};
+use super::{Item, MENU, Status, TrayError, images};
 use crate::services::Request;
 use deck_core::color::Rgb;
 use deck_core::flume::Sender;
@@ -60,6 +60,11 @@ impl Tray {
             }
         }));
         Ok(Self { icon })
+    }
+
+    /// Whether the user can see the icon. Both systems always have a place for one.
+    pub fn status(&self) -> Status {
+        Status::Shown
     }
 
     /// Redraws the icon in another color.

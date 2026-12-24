@@ -23,7 +23,8 @@ Commands, carried out by the running rizzy-deck (which is started if need be):
   invoke <id> [json]    Run any command of the palette by its id, with JSON arguments
 
 Options:
-  --minimized           Start in the tray without opening a window
+  --minimized           Start in the tray without opening a window; does nothing when
+                        rizzy-deck is running
   -h, --help            Print this help
   -V, --version         Print the version
 

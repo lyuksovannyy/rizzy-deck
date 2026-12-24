@@ -1,32 +1,53 @@
 //! StatusNotifierItem.
 
-use super::{Item, MENU, TrayError, images};
+use super::{Item, MENU, Status, TrayError, images};
 use crate::services::Request;
 use deck_core::color::Rgb;
 use deck_core::flume::{self, Sender};
 use ksni::blocking::TrayMethods as _;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 /// The tray icon, removed when dropped.
 pub struct Tray {
     colors: Sender<Rgb>,
+    status: SharedStatus,
+}
+
+/// Written by the thread that talks to D-Bus.
+type SharedStatus = Arc<Mutex<Status>>;
+
+fn set_status(status: &SharedStatus, now: Status) {
+    // A plain value is never left half written, so a panic elsewhere does not matter.
+    *status.lock().unwrap_or_else(PoisonError::into_inner) = now;
 }
 
 impl Tray {
     /// Shows the icon. Talks to D-Bus on a thread of its own, so a slow bus does not hold up the
-    /// start; a failure there is logged.
+    /// start; [`Self::status`] tells how it went.
     pub fn new(color: Rgb, requests: Sender<Request>) -> Result<Self, TrayError> {
         let (colors, changes) = flume::unbounded();
+        let status = SharedStatus::default();
+        let shared = status.clone();
         thread::Builder::new()
             .name("tray".into())
             .spawn(move || {
                 let item = StatusItem {
                     icons: pixmaps(color),
                     requests,
+                    status: shared.clone(),
                 };
+                // Without a tray the item waits for one, and says so through `tray_unavailable`.
                 let handle = match item.assume_sni_available(true).spawn() {
-                    Ok(handle) => handle,
+                    Ok(handle) => {
+                        let mut status = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *status == Status::Starting {
+                            *status = Status::Shown;
+                        }
+                        handle
+                    }
                     Err(error) => {
+                        set_status(&shared, Status::Missing);
                         log::warn!("{}", TrayError(error.to_string()));
                         return;
                     }
@@ -38,7 +59,12 @@ impl Tray {
                 handle.shutdown().wait();
             })
             .map_err(|error| TrayError(error.to_string()))?;
-        Ok(Self { colors })
+        Ok(Self { colors, status })
+    }
+
+    /// Whether the user can see the icon.
+    pub fn status(&self) -> Status {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Redraws the icon in another color.
@@ -51,6 +77,7 @@ impl Tray {
 struct StatusItem {
     icons: Vec<ksni::Icon>,
     requests: Sender<Request>,
+    status: SharedStatus,
 }
 
 impl ksni::Tray for StatusItem {
@@ -72,6 +99,18 @@ impl ksni::Tray for StatusItem {
 
     fn secondary_activate(&mut self, _x: i32, _y: i32, _token: Option<String>) {
         Item::Palette.send(&self.requests);
+    }
+
+    fn tray_available(&self) {
+        log::info!("the desktop shows the tray icon now");
+        set_status(&self.status, Status::Shown);
+    }
+
+    fn tray_unavailable(&self, reason: ksni::Error) -> bool {
+        log::warn!("{}", TrayError(reason.to_string()));
+        set_status(&self.status, Status::Missing);
+        // Go on, and wait for a tray to come.
+        true
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -117,6 +156,7 @@ mod tests {
         let mut item = StatusItem {
             icons: pixmaps(Rgb::new(1, 2, 3)),
             requests,
+            status: SharedStatus::default(),
         };
         item.activate(0, 0, None);
         assert!(matches!(received.recv(), Ok(Request::ShowWindow)));
@@ -131,6 +171,21 @@ mod tests {
             sent[..],
             [Request::ShowPalette, Request::ShowWindow, Request::Quit]
         ));
+    }
+
+    #[test]
+    fn the_status_follows_the_desktop() {
+        let status = SharedStatus::default();
+        let item = StatusItem {
+            icons: Vec::new(),
+            requests: flume::unbounded().0,
+            status: status.clone(),
+        };
+        assert_eq!(*status.lock().unwrap(), Status::Starting);
+        assert!(item.tray_unavailable(ksni::Error::NoWatcher), "it waits");
+        assert_eq!(*status.lock().unwrap(), Status::Missing);
+        item.tray_available();
+        assert_eq!(*status.lock().unwrap(), Status::Shown);
     }
 
     #[test]
