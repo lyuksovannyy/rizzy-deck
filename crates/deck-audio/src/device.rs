@@ -267,7 +267,9 @@ impl CaptureSink {
         }
     }
 
-    /// Takes one callback's interleaved samples, captured `latency` before `now`.
+    /// Takes one callback's interleaved samples, of which the first was captured `latency` before
+    /// `now`. That is what cpal and the systems below it report, and it includes the time the
+    /// samples themselves took.
     pub fn write<T: Copy>(
         &mut self,
         samples: &[T],
@@ -276,7 +278,11 @@ impl CaptureSink {
         convert: impl Fn(T) -> f32,
     ) {
         self.health.called();
-        store_latency(self.writer.stats(), latency);
+        // The ring accounts for waiting until a delivery is complete, so only what comes on top of
+        // that belongs to the device.
+        let format = self.writer.format();
+        let length = format.duration_of(samples.len() / usize::from(format.channels));
+        store_latency(self.writer.stats(), latency.saturating_sub(length));
         self.writer.write_or_drop(samples, now, convert);
     }
 
@@ -300,7 +306,7 @@ impl PlaybackFeed {
         }
     }
 
-    /// Fills one callback's interleaved samples, heard `latency` after `now`.
+    /// Fills one callback's interleaved samples, of which the first is heard `latency` after `now`.
     pub fn fill(&mut self, samples: &mut [f32], now: Duration, latency: Duration) {
         self.health.called();
         store_latency(self.reader.stats(), latency);
@@ -317,6 +323,7 @@ impl PlaybackFeed {
 fn store_latency(stats: &RingStats, latency: Duration) {
     let new = latency.as_micros().min(5_000_000) as u32;
     let old = stats.device_latency_us.load(Ordering::Relaxed);
+    // Zero is what systems report before they have measured, so it is no basis for smoothing.
     let next = if old == 0 {
         new
     } else {
@@ -378,6 +385,7 @@ mod tests {
     #[test]
     fn the_device_delay_is_smoothed() {
         let stats = RingStats::default();
+        store_latency(&stats, Duration::ZERO);
         store_latency(&stats, Duration::from_millis(10));
         assert_eq!(stats.device_latency_us.load(Ordering::Relaxed), 10_000);
         store_latency(&stats, Duration::from_millis(42));

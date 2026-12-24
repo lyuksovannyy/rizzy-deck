@@ -13,6 +13,12 @@
 //! been produced since. The result is smooth no matter how reader and writer interleave, which lets
 //! the control loop be slow and inaudible. The target is the largest recent burst, plus the largest
 //! recent read, plus a safety margin that grows when a device stream runs dry.
+//!
+//! # Fed rings
+//!
+//! A producer that follows the reader's clock needs none of that. Its reader takes exactly the audio
+//! a block needs and not a frame more, so a producer that delivers one block per block never runs
+//! dry.
 
 use crate::channel_map::{ChannelMap, MAX_DEVICE_CHANNELS};
 use crate::drift::{DriftController, MAX_CORRECTION};
@@ -20,14 +26,14 @@ use crate::error::AudioError;
 use deck_core::media::AudioFormat;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{
-    Adjustable, Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters,
+    Adjustable, Async, FixedAsync, Indexing, Resampler, Resizable, SincInterpolationParameters,
     SincInterpolationType, WindowFunction,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Frames produced per run of the resampler, and the length of the fades around a gap.
+/// Most frames produced per run of the resampler, and the length of the fades around a gap.
 const CHUNK: usize = 64;
 /// How much audio a live reader lets pile up beyond its target before it drops some, in seconds.
 /// Below that the drift control works it off inaudibly.
@@ -35,6 +41,9 @@ const MAX_EXCESS: f64 = 0.06;
 /// How fast the target shrinks once bursts have become smaller, in seconds per second. Following at
 /// once would be heard as a change of pitch.
 const RELEASE: f64 = 0.000_5;
+/// Silent input frames in front of a fed sound that is resampled. The resampler needs up to two
+/// frames more than the ratio says, which a producer of exactly one block per block never has.
+const LEAD: usize = 2;
 /// The largest margin a stream that keeps running dry can reach.
 const MAX_MARGIN: Duration = Duration::from_millis(60);
 
@@ -66,7 +75,8 @@ pub(crate) struct RingStats {
     last_push: AtomicU64,
     /// Largest delivery since the reader last looked, in ring frames.
     burst: AtomicU32,
-    /// Times the reader wanted audio and there was none, except when a stream had not started.
+    /// Times the reader wanted audio and there was none, except when a stream had not started. For a
+    /// fed ring the end of a sound looks the same.
     pub underruns: AtomicU64,
     /// Frames thrown away because the reader was too slow.
     pub dropped: AtomicU64,
@@ -74,7 +84,8 @@ pub(crate) struct RingStats {
     pub drift_ppm: AtomicI32,
     /// Delay through the ring and the resampler, in microseconds.
     pub latency_us: AtomicU32,
-    /// Delay of the device in front of the writer, in microseconds.
+    /// Delay of the device in front of the writer, in microseconds: the age of the last frame of a
+    /// delivery, since the wait for the rest of the delivery is part of `latency_us`.
     pub device_latency_us: AtomicU32,
 }
 
@@ -154,6 +165,8 @@ pub(crate) fn ring(spec: RingSpec) -> Result<(RingWriter, RingReader), AudioErro
         capacity,
         state: State::Filling,
         started: 0,
+        played: false,
+        lead: 0,
         skip: 0,
         control: DriftController::default(),
         target: 0.0,
@@ -278,9 +291,9 @@ enum State {
     /// Waiting for enough audio to start.
     Filling,
     Running,
-    /// The producer had nothing left; this many chunks of silence still push the resampler's tail
-    /// out.
-    Flushing(u8),
+    /// A fed producer had nothing left; this many output frames of silence still push the
+    /// resampler's tail out.
+    Flushing(usize),
 }
 
 /// The consuming end. Never allocates, blocks or fails after it was made.
@@ -307,6 +320,10 @@ pub(crate) struct RingReader {
     state: State,
     /// Output frames since the last start, up to the end of the fade that begins it.
     started: usize,
+    /// Whether audio ever came through, so that the delay is known.
+    played: bool,
+    /// Silent input frames to feed the resampler before the next ones from the ring.
+    lead: usize,
     /// Frames to throw away after fading out.
     skip: usize,
     control: DriftController,
@@ -323,47 +340,95 @@ impl RingReader {
     pub fn read(&mut self, out: &mut [f32], now: Duration) -> bool {
         let out_channels = self.map.output_channels();
         let frames = out.len() / out_channels;
-        if self.pace == Pace::Live {
-            self.regulate(frames, now);
-        } else if self.state == State::Filling && self.fill() > 0 {
-            self.state = State::Running;
-        }
+        let done = match (self.pace, &self.resampler) {
+            (Pace::Live, _) => self.read_live(out, frames, now),
+            (Pace::Fed, Some(_)) => self.read_resampled(out, frames),
+            (Pace::Fed, None) => self.read_copied(out, frames),
+        };
+        out[done * out_channels..].fill(0.0);
+        done > 0
+    }
 
-        let mut active = false;
+    /// Fills the start of `out` and returns how many frames that is, as the other two do.
+    fn read_live(&mut self, out: &mut [f32], frames: usize, now: Duration) -> usize {
+        self.regulate(frames, now);
         let mut done = 0;
         while done < frames {
             if self.chunk_at == CHUNK {
                 if self.state == State::Filling {
                     break;
                 }
-                self.render();
+                self.render(CHUNK);
                 self.chunk_at = 0;
             }
-            active = true;
             let n = (CHUNK - self.chunk_at).min(frames - done);
-            let from = &self.chunk[self.chunk_at * self.width..][..n * self.width];
-            let to = &mut out[done * out_channels..][..n * out_channels];
-            if self.map.is_identity() {
-                to.copy_from_slice(from);
-            } else {
-                from.chunks_exact(self.width)
-                    .zip(to.chunks_exact_mut(out_channels))
-                    .for_each(|(input, output)| self.map.apply(input, output));
-            }
+            self.emit(self.chunk_at, n, out, done);
             self.chunk_at += n;
             done += n;
         }
-        out[done * out_channels..].fill(0.0);
-        active
+        done
     }
 
-    /// Delay from the moment of capture to the output.
-    pub fn total_latency(&self) -> Duration {
-        self.stats.latency()
+    /// Renders no more than this block needs. Audio the producer has yet to deliver is therefore
+    /// only missed when it is really late.
+    fn read_resampled(&mut self, out: &mut [f32], frames: usize) -> usize {
+        if self.state != State::Running && self.fill() > 0 {
+            // After a gap the filter goes on from the silence it was fed, without a click.
+            self.state = State::Running;
+            self.lead = LEAD;
+        }
+        let mut done = 0;
+        while done < frames && self.state != State::Filling {
+            let n = CHUNK.min(frames - done);
+            self.render(n);
+            self.emit(0, n, out, done);
+            done += n;
+        }
+        done
     }
 
-    pub fn is_live(&self) -> bool {
-        self.pace == Pace::Live
+    /// Hands out the samples as they are.
+    fn read_copied(&mut self, out: &mut [f32], frames: usize) -> usize {
+        let ready = self.fill().min(frames);
+        let mut done = 0;
+        while done < ready {
+            let n = CHUNK.min(ready - done);
+            let samples = &mut self.chunk[..n * self.width];
+            if self.consumer.pop_entire_slice(samples).is_err() {
+                // Only this thread removes samples, so what was counted is there.
+                samples.fill(0.0);
+            }
+            self.emit(0, n, out, done);
+            done += n;
+        }
+        if ready > 0 {
+            self.state = State::Running;
+        }
+        if ready < frames && self.state == State::Running {
+            self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+            self.state = State::Filling;
+        }
+        ready
+    }
+
+    /// Maps `frames` frames of `chunk` from `from` on to frame `at` of `out`.
+    fn emit(&self, from: usize, frames: usize, out: &mut [f32], at: usize) {
+        let out_channels = self.map.output_channels();
+        let from = &self.chunk[from * self.width..][..frames * self.width];
+        let to = &mut out[at * out_channels..][..frames * out_channels];
+        if self.map.is_identity() {
+            to.copy_from_slice(from);
+        } else {
+            from.chunks_exact(self.width)
+                .zip(to.chunks_exact_mut(out_channels))
+                .for_each(|(input, output)| self.map.apply(input, output));
+        }
+    }
+
+    /// Delay from the moment of capture to the output, for a live stream that has started. Before
+    /// that nobody knows how large the producer's bursts are.
+    pub fn live_latency(&self) -> Option<Duration> {
+        (self.pace == Pace::Live && self.played).then(|| self.stats.latency())
     }
 
     pub fn stats(&self) -> &Arc<RingStats> {
@@ -436,6 +501,7 @@ impl RingReader {
                     self.control.relax();
                     self.apply_ratio();
                     self.state = State::Running;
+                    self.played = true;
                 }
             }
             State::Running => {
@@ -469,8 +535,15 @@ impl RingReader {
         }
     }
 
-    /// Produces the next chunk, and moves on to the next state at a gap.
-    fn render(&mut self) {
+    /// Produces the next `frames` frames of `chunk`, and moves on to the next state at a gap. Live
+    /// streams always render whole chunks.
+    fn render(&mut self, frames: usize) {
+        if self.pace == Pace::Fed
+            && let Some(resampler) = &mut self.resampler
+        {
+            // At most the size it was made with, which is all it asks for.
+            let _ = resampler.set_chunk_size(frames);
+        }
         let needed = self
             .resampler
             .as_ref()
@@ -480,33 +553,30 @@ impl RingReader {
         } else {
             needed
         };
-        let taken = wanted.min(self.fill());
-        let samples = taken * self.width;
-        if self
-            .consumer
-            .pop_entire_slice(&mut self.input[..samples])
-            .is_err()
-        {
+        let lead = self.lead.min(wanted);
+        self.lead -= lead;
+        let taken = lead + (wanted - lead).min(self.fill());
+        let (silence, samples) = self.input[..taken * self.width].split_at_mut(lead * self.width);
+        silence.fill(0.0);
+        if self.consumer.pop_entire_slice(samples).is_err() {
             // Only this thread removes samples, so what was counted is there.
-            self.input[..samples].fill(0.0);
+            samples.fill(0.0);
         }
         self.resample(needed, taken);
 
         let mut fade_out = false;
         match self.state {
-            State::Flushing(0 | 1) => {
+            State::Flushing(left) if left <= frames => {
                 self.state = State::Filling;
                 self.restart();
             }
-            State::Flushing(left) => self.state = State::Flushing(left - 1),
-            _ if taken < needed && self.pace == Pace::Fed => match &self.resampler {
-                // The end of a sound: let the filter ring out.
-                Some(resampler) => {
-                    let chunks = (2 * resampler.output_delay()).div_ceil(CHUNK);
-                    self.state = State::Flushing(chunks.min(255) as u8);
-                }
-                None => self.state = State::Filling,
-            },
+            State::Flushing(left) => self.state = State::Flushing(left - frames),
+            _ if taken < needed && self.pace == Pace::Fed => {
+                // The end of a sound, or a late producer: let the filter ring out.
+                self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+                let delay = self.resampler.as_ref().map_or(0, Resampler::output_delay);
+                self.state = State::Flushing(2 * delay);
+            }
             _ if taken < needed => {
                 self.stats.underruns.fetch_add(1, Ordering::Relaxed);
                 if self.adaptive {
@@ -545,8 +615,7 @@ impl RingReader {
     fn resample(&mut self, needed: usize, taken: usize) {
         let width = self.width;
         let Some(resampler) = &mut self.resampler else {
-            self.chunk[..taken * width].copy_from_slice(&self.input[..taken * width]);
-            self.chunk[taken * width..].fill(0.0);
+            // Copying needs no rendering, see `read_copied`.
             return;
         };
         let indexing = Indexing {
@@ -677,7 +746,7 @@ mod tests {
                 dropped: stats.dropped.load(Ordering::Relaxed),
                 ppm: f64::from(stats.drift_ppm.load(Ordering::Relaxed)),
                 level,
-                latency: reader.total_latency(),
+                latency: reader.stats().latency(),
             }
         }
     }
@@ -789,7 +858,7 @@ mod tests {
                 let ppm = reader.stats().drift_ppm.load(Ordering::Relaxed);
                 assert!(ppm.abs() < 800, "{ppm} at step {step}");
             }
-            delays.push(reader.total_latency());
+            delays.push(reader.stats().latency());
         }
         assert!(delays[1_900] > Duration::from_millis(49));
         assert!(delays[11_999] < Duration::from_millis(30));
@@ -881,7 +950,61 @@ mod tests {
         assert_eq!(&out[..2_000], &samples[..]);
         assert!(out[2_000..].iter().all(|s| *s == 0.0));
         assert!(!reader.read(&mut out, at(0.1)));
-        assert_eq!(reader.stats().underruns.load(Ordering::Relaxed), 0);
+        assert!(!reader.read(&mut out, at(0.2)));
+        assert_eq!(
+            reader.stats().underruns.load(Ordering::Relaxed),
+            1,
+            "the end"
+        );
+    }
+
+    /// Pushes one block before each read, as a producer that renders along with the mixer does.
+    fn block_by_block(input: AudioFormat, blocks: usize, late: Option<usize>) -> (Vec<f32>, u64) {
+        const FRAMES: usize = 240;
+        let (mut writer, mut reader) = ring(spec(input, ENGINE, Pace::Fed)).unwrap();
+        let channels = usize::from(input.channels);
+        let rate = input.sample_rate as usize;
+        let sample = |i: usize| (i as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin();
+        let mut out = Vec::new();
+        let mut pushed = 0;
+        for block in 0..blocks {
+            if late != Some(block) {
+                let end = (block + 1) * FRAMES * rate / 48_000;
+                let samples: Vec<f32> = (pushed..end)
+                    .flat_map(|i| std::iter::repeat_n(sample(i), channels))
+                    .collect();
+                assert_eq!(writer.write(&samples, at(0.0), |s| s), end - pushed);
+                pushed = end;
+            }
+            let mut read = [9.0; 2 * FRAMES];
+            reader.read(&mut read, at(0.0));
+            out.extend(read.iter().step_by(2));
+        }
+        (out, reader.stats().underruns.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn a_fed_producer_of_one_block_per_block_leaves_no_gaps() {
+        for rate in [48_000, 24_000, 44_100, 22_050, 96_000, 11_025] {
+            for channels in [1, 2, 6] {
+                let (out, underruns) = block_by_block(AudioFormat::new(rate, channels), 400, None);
+                assert_eq!(underruns, 0, "{rate}");
+                let gaps = out.windows(3).skip(600).filter(|w| **w == [0.0; 3]);
+                assert_eq!(gaps.count(), 0, "{rate}");
+                let left = residual(&out[48_000..], 440.0, 48_000.0);
+                assert!(left < 1e-4, "{rate}: {left}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fed_producer_that_is_late_is_counted_and_goes_on_cleanly() {
+        let (out, underruns) = block_by_block(ENGINE, 100, Some(50));
+        assert_eq!(underruns, 1);
+        assert!(out[50 * 240..51 * 240].iter().all(|s| *s == 0.0));
+        let (out, underruns) = block_by_block(AudioFormat::new(24_000, 1), 100, Some(50));
+        assert_eq!(underruns, 1);
+        assert!(residual(&out[60 * 240..], 440.0, 48_000.0) < 1e-4);
     }
 
     #[test]

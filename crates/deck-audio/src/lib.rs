@@ -60,8 +60,9 @@
 //! follows the default device, waits for a missing one, and reopens a stream that failed or went
 //! quiet. A third thread turns tapped audio into chunks.
 //!
-//! The mix function and the device callbacks never allocate, lock, log or block; a test with a
-//! counting allocator (`tests/realtime.rs`) checks it. Commands, replaced objects, samples, meters
+//! The mix function and the device callbacks never allocate, lock, log or block. Tests with a counting
+//! allocator (`tests/realtime.rs`) check the heap part, for the mix function on its own, and for a
+//! running engine with its device callbacks, mix thread and both outputs. Commands, replaced objects, samples, meters
 //! and counters cross threads through lock-free queues and atomics. What cpal and the system do
 //! around a callback is outside this crate's control: cpal's PulseAudio client, for one, takes a
 //! mutex of its own.

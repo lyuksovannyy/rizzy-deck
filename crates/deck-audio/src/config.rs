@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 /// The most channels a mixer can have.
 pub const MAX_CHANNELS: usize = 64;
 
-/// Names a channel. Stays the same in the saved file, whatever the order of the channels.
+/// Names a channel. Stays the same in the saved file, whatever the order of the channels, and is not
+/// given to another channel after this one is removed.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
 )]
@@ -215,6 +216,9 @@ pub struct MixerConfig {
     pub version: u32,
     /// Channels in display order.
     pub channels: Vec<ChannelConfig>,
+    /// The id the next new channel gets; higher than every id used before, so that settings stored
+    /// under the id of a removed channel never end up at another one. Maintained by the mixer.
+    pub next_channel_id: u64,
     /// What the user hears; goes to the default output device at first.
     pub monitor: MixConfig,
     /// What the audience gets; goes nowhere until a device is chosen.
@@ -228,6 +232,7 @@ impl Default for MixerConfig {
         Self {
             version: Self::VERSION,
             channels: Vec::new(),
+            next_channel_id: 1,
             monitor: MixConfig {
                 device: DeviceSelection::Default,
                 ..MixConfig::default()
@@ -292,24 +297,36 @@ impl MixerConfig {
         }
     }
 
-    /// An id no channel uses.
+    /// An id no channel ever had.
     pub(crate) fn free_id(&self) -> ChannelId {
-        let highest = self.channels.iter().map(|channel| channel.id.0).max();
-        ChannelId(highest.map_or(1, |id| id.wrapping_add(1).max(1)))
+        let mut id = ChannelId(self.next_channel_id.max(1));
+        // Only a damaged file gets near the end of the range.
+        while self.channel(id).is_some() {
+            id = ChannelId(id.0.wrapping_add(1).max(1));
+        }
+        id
+    }
+
+    /// Makes sure `id` is not given to a new channel.
+    pub(crate) fn reserve_id(&mut self, id: ChannelId) {
+        self.next_channel_id = self.next_channel_id.max(id.0.saturating_add(1));
     }
 
     /// The same mixer with levels in range, at most [`MAX_CHANNELS`] channels, and unique ids.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.version = Self::VERSION;
+        self.next_channel_id = self.next_channel_id.max(1);
+        for i in 0..self.channels.len() {
+            self.reserve_id(self.channels[i].id);
+        }
         self.channels.truncate(MAX_CHANNELS);
         let mut seen = HashSet::new();
         for i in 0..self.channels.len() {
             if self.channels[i].id == ChannelId(0) || !seen.insert(self.channels[i].id) {
-                let mut id = self.free_id();
-                while !seen.insert(id) {
-                    id = ChannelId(id.0.wrapping_add(1).max(1));
-                }
+                let id = self.free_id();
+                seen.insert(id);
+                self.reserve_id(id);
                 self.channels[i].id = id;
             }
             sanitize_channel(&mut self.channels[i]);
@@ -395,6 +412,8 @@ mod tests {
                 muted: true,
             },
             solo_scope: SoloScope::Both,
+            // Higher ones existed and were removed.
+            next_channel_id: 9,
             ..MixerConfig::default()
         }
     }
@@ -406,6 +425,8 @@ mod tests {
         assert_eq!(MixerConfig::load(&path).unwrap(), MixerConfig::default());
         full().save(&path).unwrap();
         assert_eq!(MixerConfig::load(&path).unwrap(), full());
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"next_channel_id\": 9"));
     }
 
     #[test]
@@ -456,6 +477,20 @@ mod tests {
         assert!(MixerConfig::load(&path).is_err());
         std::fs::write(&path, r#"{ "version": 99 }"#).unwrap();
         assert!(MixerConfig::load(&path).is_err());
+    }
+
+    #[test]
+    fn ids_are_never_given_out_twice() {
+        // A file from before the counter existed starts after its highest id.
+        let old: MixerConfig = serde_json::from_str(r#"{ "channels": [{ "id": 7 }] }"#).unwrap();
+        assert_eq!(old.sanitized().next_channel_id, 8);
+        assert_eq!(full().free_id(), ChannelId(9));
+        // Even the end of the range does not hang or repeat an id.
+        let mut last = full();
+        last.channels[0].id = ChannelId(u64::MAX);
+        last.channels[1].id = ChannelId(0);
+        let last = last.sanitized();
+        assert_eq!(last.channels[1].id, ChannelId(1));
     }
 
     #[test]

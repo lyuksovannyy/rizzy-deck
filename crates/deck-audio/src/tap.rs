@@ -45,9 +45,13 @@ impl TapPoint {
 /// Chunks are 10 ms in the engine's format and follow each other without gaps, silence included.
 /// `pts` is the time the audio was captured: the delay of the device, of the buffer in front of the
 /// mixer and of the processors is subtracted, so taps line up with video. For a mix, whose channels
-/// have different delays, it is the largest delay of any live channel. When a delay changes by more
-/// than 20 ms (another device, a grown buffer) the times make one jump; otherwise they are exact
-/// multiples of the sample period.
+/// have different delays, it is the largest delay of any live channel that can be heard in it. While
+/// there is none, because all are muted, faded out or removed, the times go on as before instead of
+/// jumping back and forth with every press of a mute button.
+///
+/// The times make one jump when the first live audio arrives, since its delay is not known before,
+/// and when the delay changes by more than 20 ms (another device, a grown buffer). Otherwise they are
+/// exact multiples of the sample period.
 #[derive(Debug)]
 pub struct Tap {
     receiver: AudioRx,
@@ -83,19 +87,37 @@ pub(crate) struct TapWriter {
     pub point: TapPoint,
     samples: rtrb::Producer<f32>,
     marks: rtrb::Producer<Mark>,
+    /// Delay of the live audio, as last measured.
+    source: Option<Duration>,
+    /// The whole delay the current run of times is based on.
     latency: Option<Duration>,
     channels: usize,
     dropped: Arc<AtomicU64>,
 }
 
 impl TapWriter {
-    /// Queues a block that is heard at `time` and was captured `latency` earlier.
-    pub fn write(&mut self, block: &[f32], time: Duration, latency: Duration) {
+    /// Queues a block that is heard at `time`, was captured `source` earlier if it holds live audio,
+    /// and spent `processing` in a processor on top of that.
+    pub fn write(
+        &mut self,
+        block: &[f32],
+        time: Duration,
+        source: Option<Duration>,
+        processing: Duration,
+    ) {
         let frames = block.len() / self.channels;
         if self.marks.is_full() || self.samples.push_entire_slice(block).is_err() {
             self.dropped.fetch_add(frames as u64, Ordering::Relaxed);
             return;
         }
+        if source.is_some() {
+            if self.source.is_none() {
+                // Until now the times were a guess, however close.
+                self.latency = None;
+            }
+            self.source = source;
+        }
+        let latency = self.source.unwrap_or_default() + processing;
         // The measured latency moves by fractions of a millisecond; the times must not.
         let latency = match self.latency {
             Some(held) if held.abs_diff(latency) <= JUMP => held,
@@ -149,6 +171,7 @@ pub(crate) fn tap(
         point,
         samples: samples_tx,
         marks: marks_tx,
+        source: None,
         latency: None,
         channels,
         dropped: dropped.clone(),
@@ -230,7 +253,12 @@ mod tests {
         for i in 0..8u32 {
             // The measured latency wobbles.
             let latency = 20 * MS + Duration::from_micros(u64::from(i) * 100);
-            writer.write(&[i as f32; 480], 1_000 * MS + 5 * MS * i, latency);
+            writer.write(
+                &[i as f32; 480],
+                1_000 * MS + 5 * MS * i,
+                Some(latency),
+                Duration::ZERO,
+            );
         }
         assert_eq!(reader.poll(), None);
         let chunks: Vec<_> = tap.receiver().drain().collect();
@@ -246,9 +274,9 @@ mod tests {
     #[test]
     fn a_real_change_of_latency_starts_a_new_run() {
         let (mut writer, mut reader, tap) = tap(1, TapPoint::Mix(MixId::Stream), FORMAT, 240);
-        writer.write(&[0.0; 480], 1_000 * MS, 10 * MS);
-        writer.write(&[0.0; 480], 1_005 * MS, 50 * MS);
-        writer.write(&[0.0; 480], 1_010 * MS, 50 * MS);
+        writer.write(&[0.0; 480], 1_000 * MS, Some(10 * MS), Duration::ZERO);
+        writer.write(&[0.0; 480], 1_005 * MS, Some(50 * MS), Duration::ZERO);
+        writer.write(&[0.0; 480], 1_010 * MS, Some(50 * MS), Duration::ZERO);
         reader.poll();
         let chunks: Vec<_> = tap.receiver().drain().collect();
         assert_eq!(chunks[0].frames(), 240);
@@ -258,10 +286,25 @@ mod tests {
     }
 
     #[test]
+    fn the_first_live_audio_sets_the_times_and_its_absence_keeps_them() {
+        let (mut writer, mut reader, tap) = tap(1, TapPoint::Mix(MixId::Stream), FORMAT, 240);
+        for (i, source) in [None, Some(15 * MS), None, Some(16 * MS)]
+            .into_iter()
+            .enumerate()
+        {
+            writer.write(&[0.0; 480], 1_000 * MS + 5 * MS * i as u32, source, 3 * MS);
+        }
+        reader.poll();
+        let chunks: Vec<_> = tap.receiver().drain().collect();
+        assert_eq!((chunks[0].pts(), chunks[0].frames()), (997 * MS, 240));
+        assert_eq!((chunks[1].pts(), chunks[1].frames()), (987 * MS, 480));
+    }
+
+    #[test]
     fn a_consumer_that_sleeps_costs_audio_but_nothing_else() {
         let (mut writer, mut reader, tap) = tap(1, TapPoint::Mix(MixId::Stream), FORMAT, 240);
         for i in 0..1_000u32 {
-            writer.write(&[0.0; 480], 5 * MS * i, Duration::ZERO);
+            writer.write(&[0.0; 480], 5 * MS * i, None, Duration::ZERO);
             reader.poll();
         }
         assert_eq!(tap.receiver().len(), 64);
@@ -269,7 +312,7 @@ mod tests {
         // The chunk thread itself being late is counted too.
         let before = tap.dropped_frames();
         for i in 0..200u32 {
-            writer.write(&[0.0; 480], 5 * MS * i, Duration::ZERO);
+            writer.write(&[0.0; 480], 5 * MS * i, None, Duration::ZERO);
         }
         assert!(tap.dropped_frames() > before);
     }
@@ -277,7 +320,7 @@ mod tests {
     #[test]
     fn both_ends_notice_the_other_leaving() {
         let (mut writer, mut reader, tap1) = tap(1, TapPoint::Mix(MixId::Stream), FORMAT, 240);
-        writer.write(&[0.5; 480], MS, Duration::ZERO);
+        writer.write(&[0.5; 480], MS, None, Duration::ZERO);
         drop(writer);
         assert_eq!(reader.poll(), Some(TapEnd::Removed));
         assert_eq!(tap1.receiver().recv().unwrap().frames(), 240, "the rest");

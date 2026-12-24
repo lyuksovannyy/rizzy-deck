@@ -5,7 +5,7 @@ use crate::cpal_backend::CpalBackend;
 use crate::device::Backend;
 use crate::error::AudioError;
 use crate::graph::{Graph, queues};
-use crate::handle::{MixerHandle, Shared};
+use crate::handle::{AudioEvent, MixerHandle, Shared};
 use crate::meter::{MeterCell, MeterInput};
 use crate::priority;
 use crate::supervisor::Supervisor;
@@ -156,19 +156,8 @@ impl AudioEngine {
 
         let (stop, shared) = (engine.stop.clone(), handle.shared().clone());
         engine.spawn("audio-devices", move || {
-            let mut supervisor = Supervisor::new(backend, shared, config);
-            let mut promoted = false;
-            while !stop.load(Ordering::Relaxed) {
-                let thread = mix_thread.load(Ordering::Relaxed);
-                if thread != 0 && !promoted {
-                    promoted = true;
-                    supervisor.promote(thread);
-                }
-                supervisor.tick(Instant::now());
-                // Counters become events within a tenth of a second. A disconnected channel cannot
-                // happen, since `shared` holds the sender.
-                let _ = wake.recv_timeout(Duration::from_millis(100));
-            }
+            let supervisor = Supervisor::new(backend, shared.clone(), config);
+            run_devices(supervisor, &shared, &mix_thread, &wake, &stop);
         })?;
         Ok(engine)
     }
@@ -191,7 +180,7 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         // The device thread goes first, so that no stream outlives the mix thread it talks to.
         while let Some(thread) = self.threads.pop() {
             if thread.join().is_err() {
@@ -207,6 +196,37 @@ impl std::fmt::Debug for AudioEngine {
         f.debug_struct("AudioEngine")
             .field("handle", &self.handle)
             .finish_non_exhaustive()
+    }
+}
+
+/// The device thread: looks after the streams, and notices when the mix thread is gone.
+fn run_devices(
+    mut supervisor: Supervisor,
+    shared: &Shared,
+    mix_thread: &AtomicI64,
+    wake: &flume::Receiver<()>,
+    stop: &AtomicBool,
+) {
+    let mut promoted = false;
+    while !stop.load(Ordering::Acquire) {
+        if !shared.is_mixing() {
+            // The mix thread ends because of `stop`, which was set before, or because it panicked.
+            if !stop.load(Ordering::Acquire) {
+                log::error!("the mix thread has died");
+                supervisor.shut_down();
+                shared.events.publish(AudioEvent::EngineFailed);
+            }
+            return;
+        }
+        let thread = mix_thread.load(Ordering::Relaxed);
+        if thread != 0 && !promoted {
+            promoted = true;
+            supervisor.promote(thread);
+        }
+        supervisor.tick(Instant::now());
+        // Counters become events within a tenth of a second. A disconnected channel cannot happen,
+        // since `shared` holds the sender.
+        let _ = wake.recv_timeout(Duration::from_millis(100));
     }
 }
 
@@ -343,5 +363,35 @@ impl OfflineMixer {
     pub fn elapsed(&self) -> Duration {
         let frames = self.blocks as usize * self.block_frames;
         self.handle.format().duration_of(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::NullBackend;
+
+    #[test]
+    fn a_mix_thread_that_dies_is_reported() {
+        for stopping in [false, true] {
+            let mixer = OfflineMixer::new(EngineConfig::default()).unwrap();
+            let handle = mixer.handle();
+            let events = handle.subscribe();
+            // What a panic does to everything the mix thread owns.
+            drop(mixer);
+            let shared = handle.shared().clone();
+            let config = EngineConfig::default();
+            let supervisor = Supervisor::new(Box::new(NullBackend), shared.clone(), config);
+            let (_wake, wake) = flume::bounded(1);
+            let stop = AtomicBool::new(stopping);
+            run_devices(supervisor, &shared, &AtomicI64::new(0), &wake, &stop);
+            let events: Vec<_> = events.drain().collect();
+            let expected: &[_] = if stopping {
+                &[]
+            } else {
+                &[AudioEvent::EngineFailed]
+            };
+            assert_eq!(events, expected);
+        }
     }
 }

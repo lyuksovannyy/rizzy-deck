@@ -20,7 +20,9 @@ use deck_core::bus::Bus;
 use deck_core::flume;
 use deck_core::media::AudioFormat;
 use parking_lot::Mutex;
+use std::any::Any;
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -104,6 +106,17 @@ pub enum AudioEvent {
         /// How many since the last event.
         blocks: u64,
     },
+    /// An effect chain panicked. It was taken out, and the channel or mix goes on without it.
+    ProcessorFailed {
+        /// Where it was.
+        point: MeterPoint,
+        /// The panic's message.
+        reason: String,
+    },
+    /// The mix thread has died, which is a bug. Nothing is mixed any more and every setter returns
+    /// [`AudioError::EngineStopped`]; only a new [`AudioEngine`](crate::AudioEngine) helps. Not sent
+    /// when the engine is dropped.
+    EngineFailed,
     /// Samples went beyond full scale. Sent at most twice a second per point.
     Clipped(MeterPoint),
 }
@@ -308,6 +321,8 @@ impl MixerHandle {
         }
         // Same ids on both sides now; only the order is left.
         control.config.channels = config.channels.clone();
+        let next = control.config.next_channel_id;
+        control.config.next_channel_id = next.max(config.next_channel_id);
         control.send(Command::SetSoloScope(config.solo_scope))?;
         control.config.solo_scope = config.solo_scope;
         for mix in MixId::ALL {
@@ -328,7 +343,7 @@ impl MixerHandle {
 
     /// Adds a channel at the end and returns its id.
     ///
-    /// An id of zero is replaced by a free one; another id must not be in use. Levels out of range
+    /// An id of zero is replaced by one no channel ever had; another id must not be in use. Levels out of range
     /// are clamped.
     pub fn add_channel(&self, mut channel: ChannelConfig) -> Result<ChannelId, AudioError> {
         sanitize_channel(&mut channel);
@@ -653,7 +668,11 @@ impl MixerHandle {
                 format.channels,
                 self.shared.block_frames,
             );
-            ProcessorSlot { processor, latency }
+            ProcessorSlot {
+                processor,
+                latency,
+                panic: None,
+            }
         })
     }
 
@@ -780,6 +799,7 @@ impl Control {
         });
         self.send(Command::AddChannel(Box::new(channel)))?;
         self.channels.insert(config.id, runtime);
+        self.config.reserve_id(config.id);
         self.config.channels.insert(index, config);
         Ok(())
     }
@@ -858,6 +878,12 @@ fn initial_source(source: &SourceConfig, sample_rate: u32) -> RtSource {
             RtSource::Silence
         }
     }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    let text = payload.downcast_ref::<&str>().copied();
+    let text = text.or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    text.unwrap_or("no message").to_owned()
 }
 
 /// A device stream somebody asked for.
@@ -958,7 +984,25 @@ impl Shared {
             control.free_garbage();
             std::mem::take(&mut control.trash)
         };
-        drop(trash);
+        for garbage in trash {
+            if let Garbage::Panicked(point, _, payload) = &garbage {
+                let reason = panic_message(&**payload);
+                log::error!("the processor of {point:?} panicked: {reason}");
+                self.events.publish(AudioEvent::ProcessorFailed {
+                    point: *point,
+                    reason,
+                });
+            }
+            // A processor that has panicked once may do so again when it is dropped.
+            if catch_unwind(AssertUnwindSafe(|| drop(garbage))).is_err() {
+                log::error!("a processor panicked while it was dropped");
+            }
+        }
+    }
+
+    /// Whether the mix thread still takes commands.
+    pub fn is_mixing(&self) -> bool {
+        !self.control.lock().queues.commands.is_abandoned()
     }
 
     /// Ends a tap nobody listens to.

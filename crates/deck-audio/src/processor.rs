@@ -13,6 +13,9 @@
 /// [`latency_samples`](Self::latency_samples) are called on the mix thread: they must not allocate,
 /// lock, log or do I/O. A processor that is replaced or removed is dropped on a normal thread.
 /// Parameters are changed through whatever lock-free means the implementation offers.
+///
+/// A processor that panics is taken out, the mix goes on without it, and
+/// [`AudioEvent::ProcessorFailed`](crate::AudioEvent::ProcessorFailed) tells.
 pub trait Processor: Send {
     /// Allocates for audio of this format, in blocks of at most `max_block` frames.
     fn prepare(&mut self, sample_rate: u32, channels: u16, max_block: usize);

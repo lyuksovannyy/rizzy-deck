@@ -108,15 +108,15 @@ impl Supervisor {
         let new = match self.backend.devices() {
             Ok(devices) => devices,
             Err(error) => {
+                // Not knowing the devices does not mean that they are gone. Streams that did end say
+                // so themselves, or stop calling back.
                 if !std::mem::replace(&mut self.enumeration_failed, true) {
                     log::warn!("cannot list audio devices: {error}");
                 }
-                DeviceList::default()
+                return;
             }
         };
-        if !new.0.is_empty() {
-            self.enumeration_failed = false;
-        }
+        self.enumeration_failed = false;
         let old = std::mem::replace(&mut *self.shared.devices.lock(), new.clone());
         if old == new {
             return;
@@ -131,6 +131,14 @@ impl Supervisor {
             }
         }
         self.shared.events.publish(AudioEvent::DevicesChanged(new));
+    }
+
+    /// Closes every stream because there is no mixer left to serve.
+    pub fn shut_down(&mut self) {
+        for (endpoint, slot) in self.slots.drain() {
+            drop(slot);
+            self.shared.set_state(endpoint, StreamState::Idle);
+        }
     }
 
     fn reconcile(&mut self, now: Instant) {
@@ -400,6 +408,7 @@ mod tests {
     use crate::config::{ChannelConfig, ChannelId, MixId, SourceConfig};
     use crate::engine::OfflineMixer;
     use crate::handle::MixerHandle;
+    use crate::tap::TapPoint;
     use deck_core::flume;
     use deck_core::media::AudioFormat;
     use parking_lot::Mutex;
@@ -412,6 +421,8 @@ mod tests {
         feeds: HashMap<DeviceId, PlaybackFeed>,
         requests: Vec<(DeviceId, Option<u32>)>,
         failure: Option<fn() -> AudioError>,
+        /// How many of the next listings fail.
+        bad_listings: u32,
     }
 
     #[derive(Clone, Default)]
@@ -463,13 +474,19 @@ mod tests {
         fn capture(&self, name: &str, value: f32, now: Duration) {
             let mut world = self.0.lock();
             let sink = world.sinks.get_mut(&id(name)).unwrap();
-            sink.write(&[value; 441], now, Duration::from_millis(3), |s| s);
+            // The first of these samples is 10 ms older than the last.
+            sink.write(&[value; 441], now, Duration::from_millis(13), |s| s);
         }
     }
 
     impl Backend for Fake {
         fn devices(&mut self) -> Result<DeviceList, AudioError> {
-            Ok(self.0.lock().devices.clone())
+            let mut world = self.0.lock();
+            if world.bad_listings > 0 {
+                world.bad_listings -= 1;
+                return Err(AudioError::Timeout("listing devices"));
+            }
+            Ok(world.devices.clone())
         }
 
         fn format(&mut self, _: &DeviceId, _: Direction) -> Result<AudioFormat, AudioError> {
@@ -712,6 +729,106 @@ mod tests {
         assert!(status.latency > Duration::from_millis(15));
         assert!(status.latency < Duration::from_millis(40));
         assert!((rig.handle.meters().channels[0].1.peak[0] - 0.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_listing_that_fails_changes_nothing() {
+        let mut rig = Rig::new();
+        rig.world.plug("mic", Direction::Input, true);
+        rig.world.plug("speakers", Direction::Output, true);
+        rig.mic(DeviceSelection::Default);
+        rig.handle
+            .select_output(MixId::Monitor, DeviceSelection::Default)
+            .unwrap();
+        rig.after(0.0);
+        let devices = rig.handle.devices();
+        rig.events.drain().for_each(drop);
+
+        rig.world.0.lock().bad_listings = 3;
+        for _ in 0..5 {
+            for name in ["mic", "speakers"] {
+                let mut world = rig.world.0.lock();
+                if let Some(sink) = world.sinks.get_mut(&id(name)) {
+                    sink.write(&[0.0; 441], Duration::ZERO, Duration::ZERO, |s| s);
+                }
+                if let Some(feed) = world.feeds.get_mut(&id(name)) {
+                    feed.fill(&mut [0.0; 441], Duration::ZERO, Duration::ZERO);
+                }
+            }
+            rig.after(1.1);
+        }
+        assert_eq!(rig.world.0.lock().bad_listings, 0);
+        assert_eq!(rig.world.0.lock().requests.len(), 2, "nothing was reopened");
+        assert_eq!(rig.handle.devices(), devices);
+        let events: Vec<_> = rig.events.drain().collect();
+        let xrun = |e: &AudioEvent| matches!(e, AudioEvent::Xrun { .. });
+        assert!(events.iter().all(xrun), "{events:?}");
+
+        // A device that really is gone is still noticed.
+        rig.world.unplug("mic");
+        rig.after(1.1);
+        assert!(!rig.world.is_open("mic") && rig.world.is_open("speakers"));
+    }
+
+    /// Records a click through a device with this period, and returns by how many milliseconds the
+    /// time on the tap is off.
+    fn tap_error(period_ms: u64, point: impl Fn(ChannelId) -> TapPoint, tap_first: bool) -> f64 {
+        const MS: Duration = Duration::from_millis(1);
+        /// From the last sample of a period to the callback.
+        const DEVICE: Duration = Duration::from_millis(4);
+        let mut rig = Rig::new();
+        rig.world.plug("mic", Direction::Input, true);
+        let mic = rig.mic(DeviceSelection::Default);
+        rig.supervisor.tick(rig.now);
+        let mut tap = tap_first.then(|| rig.handle.tap(point(mic)).unwrap());
+
+        let period = Duration::from_millis(period_ms);
+        let frames = 441 * period_ms as usize / 10;
+        // A callback at `t` holds what was captured from `t - DEVICE - period` on.
+        let click = 1_000 * MS + period * (3_000 / period_ms as u32) + period / 2;
+        let mut loudest = (0.0f32, Duration::ZERO);
+        for step in 0..1_000u32 {
+            let now = 1_000 * MS + 5 * MS * step;
+            if u64::from(step) * 5 % period_ms == 0 {
+                let first = now - DEVICE - period;
+                let mut samples = vec![0.0f32; frames];
+                if let Some(into) = click.checked_sub(first)
+                    && into < period
+                {
+                    samples[(into.as_secs_f64() * 44_100.0) as usize] = 1.0;
+                }
+                let mut world = rig.world.0.lock();
+                let sink = world.sinks.get_mut(&id("mic")).unwrap();
+                sink.write(&samples, now, DEVICE + period, |s| s);
+            }
+            if step == 400 && tap.is_none() {
+                tap = Some(rig.handle.tap(point(mic)).unwrap());
+            }
+            rig.mixer.process(now);
+            rig.mixer.housekeeping();
+            for chunk in tap.iter().flat_map(|tap| tap.receiver().drain()) {
+                for (i, frame) in chunk.samples().chunks(2).enumerate() {
+                    if frame[0].abs() > loudest.0 {
+                        loudest = (frame[0].abs(), chunk.pts() + chunk.format().duration_of(i));
+                    }
+                }
+            }
+        }
+        assert!(loudest.0 > 0.3, "the click was recorded");
+        (loudest.1.as_secs_f64() - click.as_secs_f64()) * 1e3
+    }
+
+    #[test]
+    fn taps_tell_when_audio_was_captured_whatever_the_period() {
+        for period in [10, 20, 40, 100] {
+            for tap_first in [false, true] {
+                let channel = tap_error(period, TapPoint::ChannelPreFader, tap_first);
+                let mix = tap_error(period, |_| TapPoint::Mix(MixId::Stream), tap_first);
+                println!("{period} ms, tapped first: {tap_first}: {channel:.2} {mix:.2}");
+                assert!(channel.abs() < 0.5, "{period} ms {tap_first}: {channel}");
+                assert!(mix.abs() < 0.5, "{period} ms {tap_first}: {mix}");
+            }
+        }
     }
 
     #[test]

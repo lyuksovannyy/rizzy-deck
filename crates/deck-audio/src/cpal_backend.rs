@@ -11,6 +11,11 @@
 //! Every call into the audio system runs on a short-lived thread with a deadline, because a hung
 //! server would otherwise hang the engine with it. A call that misses the deadline is left behind;
 //! it ends by itself when the server answers or goes away.
+//!
+//! For one call that can take forever: starting a PulseAudio recording waits for the first audio, and
+//! cpal 0.18.2 offers no way to give up. As long as such an attempt is waiting, the same one is not
+//! made again, so a source that stays silent costs one thread and connection per buffer size and not
+//! one more with every retry.
 
 use crate::device::{
     Backend, CaptureSink, DeviceId, DeviceInfo, DeviceList, Direction, OpenStream, PlaybackFeed,
@@ -25,7 +30,7 @@ use cpal::{
 use deck_core::media::{AudioFormat, MediaClock};
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// How long listing devices may take.
@@ -46,6 +51,7 @@ pub struct CpalBackend {
     /// Formats of devices whose host is slow to tell.
     formats: HashMap<(DeviceId, Direction), Option<AudioFormat>>,
     lookups: u32,
+    attempts: Attempts,
 }
 
 impl CpalBackend {
@@ -107,8 +113,9 @@ impl Backend for CpalBackend {
         })?;
         self.formats = formats;
         // After an error the connection may be dead, so the next look makes a new one.
-        if devices.is_ok() {
+        if let Ok(devices) = &devices {
             self.host = Some(host);
+            self.attempts.keep_present(devices);
         }
         devices
     }
@@ -128,6 +135,7 @@ impl Backend for CpalBackend {
         sink: CaptureSink,
     ) -> Result<OpenStream, AudioError> {
         open(
+            &mut self.attempts,
             id,
             Direction::Input,
             request,
@@ -142,6 +150,7 @@ impl Backend for CpalBackend {
         feed: PlaybackFeed,
     ) -> Result<OpenStream, AudioError> {
         open(
+            &mut self.attempts,
             id,
             Direction::Output,
             request,
@@ -169,6 +178,46 @@ fn bounded<T: Send + 'static>(
             AudioError::Backend(format!("a panic while {doing}"))
         }
     })
+}
+
+/// An attempt to open a stream: the device and the wanted buffer size.
+type Attempt = (DeviceId, Direction, Option<u32>);
+
+/// The attempts to open a stream that missed their deadline and are still waiting.
+#[derive(Default)]
+struct Attempts(HashMap<Attempt, Weak<()>>);
+
+impl Attempts {
+    /// Like [`bounded`], but fails at once while the same attempt is still waiting.
+    fn run<T: Send + 'static>(
+        &mut self,
+        attempt: Attempt,
+        limit: Duration,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, AudioError> {
+        const DOING: &str = "opening a stream";
+        self.0.retain(|_, waiting| waiting.strong_count() > 0);
+        if self.0.contains_key(&attempt) {
+            return Err(AudioError::Timeout(DOING));
+        }
+        let token = Arc::new(());
+        let waiting = Arc::downgrade(&token);
+        let result = bounded(limit, DOING, move || {
+            let _token = token;
+            job()
+        });
+        if matches!(result, Err(AudioError::Timeout(_))) {
+            self.0.insert(attempt, waiting);
+        }
+        result
+    }
+
+    /// Forgets devices that are gone. Their attempts may never end, and once they are plugged in
+    /// again they deserve another one.
+    fn keep_present(&mut self, devices: &DeviceList) {
+        self.0
+            .retain(|(id, direction, _), _| devices.find(*direction, id).is_some());
+    }
 }
 
 /// Whether a better host than this one may turn up.
@@ -297,6 +346,7 @@ fn stream_config(
 }
 
 fn open(
+    attempts: &mut Attempts,
     id: &DeviceId,
     direction: Direction,
     request: StreamRequest,
@@ -304,8 +354,9 @@ fn open(
     + Send
     + 'static,
 ) -> Result<OpenStream, AudioError> {
+    let attempt = (id.clone(), direction, request.buffer_frames);
     let id = id.clone();
-    let stream = bounded(OPEN_TIMEOUT, "opening a stream", move || {
+    let stream = attempts.run(attempt, OPEN_TIMEOUT, move || {
         let device = find(&id, direction)?;
         let supported = stream_config(&device, direction)?;
         let format = AudioFormat::new(supported.sample_rate(), supported.channels());
@@ -528,6 +579,45 @@ mod tests {
             panic!("expected by this test")
         });
         assert!(matches!(panicked, Err(AudioError::Backend(_))));
+    }
+
+    #[test]
+    fn an_attempt_that_never_ends_is_not_repeated() {
+        let id = DeviceId::new("pulseaudio:silent");
+        let started = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let limit = Duration::from_millis(20);
+        let mut attempts = Attempts::default();
+        let open = |attempts: &mut Attempts, frames| {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let started = started.clone();
+            let result = attempts.run((id.clone(), Direction::Input, frames), limit, move || {
+                started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = wait.recv();
+            });
+            assert!(matches!(result, Err(AudioError::Timeout(_))));
+            release
+        };
+        let first = open(&mut attempts, Some(480));
+        for _ in 0..10 {
+            open(&mut attempts, Some(480));
+        }
+        let second = open(&mut attempts, Some(1_920));
+        let count = || started.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count(), 2, "one per buffer size");
+
+        // Audio arrives at last, so the thread ends and the next attempt is real.
+        drop(first);
+        while attempts.0.values().filter(|w| w.strong_count() > 0).count() > 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let third = open(&mut attempts, Some(480));
+        assert_eq!(count(), 3);
+
+        // A device that was unplugged gets a new chance.
+        attempts.keep_present(&DeviceList::default());
+        let fourth = open(&mut attempts, Some(480));
+        assert_eq!(count(), 4);
+        drop((second, third, fourth));
     }
 
     #[test]

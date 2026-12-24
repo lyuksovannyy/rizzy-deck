@@ -2,8 +2,9 @@
 
 use deck_audio::gain::{MIN_DB, db_to_gain};
 use deck_audio::{
-    AudioError, ChannelConfig, ChannelId, EngineConfig, MAX_CHANNELS, MixId, MixerConfig,
-    MixerHandle, OfflineMixer, Processor, PushSpec, SoloScope, SourceConfig, TapPoint,
+    AudioError, AudioEvent, ChannelConfig, ChannelId, EngineConfig, MAX_CHANNELS, MeterPoint,
+    MixId, MixerConfig, MixerHandle, OfflineMixer, Processor, PushSource, PushSpec, SoloScope,
+    SourceConfig, TapPoint,
 };
 use deck_core::media::AudioFormat;
 use std::sync::Arc;
@@ -264,6 +265,53 @@ fn processors_run_where_they_belong_and_are_dropped_outside_the_mix() {
     assert_eq!(alive.load(Ordering::Relaxed), 0);
 }
 
+struct Faulty;
+
+impl Processor for Faulty {
+    fn prepare(&mut self, _: u32, _: u16, _: usize) {}
+
+    fn process(&mut self, _: &mut [f32]) {
+        panic!("expected by this test");
+    }
+}
+
+impl Drop for Faulty {
+    fn drop(&mut self) {
+        panic!("expected by this test, too");
+    }
+}
+
+#[test]
+fn a_processor_that_panics_is_taken_out_and_reported() {
+    let mut rig = Rig::new();
+    let events = rig.handle.subscribe();
+    let id = rig.constant(0.1, 0.1);
+    let other = rig.constant(0.2, 0.2);
+    rig.handle
+        .set_processor(id, Some(Box::new(Faulty)))
+        .unwrap();
+    rig.handle
+        .set_mix_processor(STREAM, Some(Box::new(Faulty)))
+        .unwrap();
+    rig.expect([0.3; 2], [0.3; 2]);
+    let failed: Vec<_> = events.drain().collect();
+    let reason = "expected by this test".to_owned();
+    for point in [MeterPoint::Channel(id), MeterPoint::Mix(STREAM)] {
+        let reason = reason.clone();
+        assert!(failed.contains(&AudioEvent::ProcessorFailed { point, reason }));
+    }
+    assert_eq!(failed.len(), 2);
+
+    // The slot is as good as new.
+    let alive = Arc::new(AtomicUsize::new(0));
+    rig.handle
+        .set_processor(id, Some(Gain::new(2.0, &alive)))
+        .unwrap();
+    rig.expect([0.4; 2], [0.4; 2]);
+    rig.handle.remove_channel(other).unwrap();
+    rig.expect([0.2; 2], [0.2; 2]);
+}
+
 #[test]
 fn commands_take_effect_in_order_and_together() {
     let mut rig = Rig::new();
@@ -333,7 +381,9 @@ fn a_configuration_is_applied_and_read_back() {
     );
     config.stream.muted = false;
     rig.handle.apply_config(config.clone()).unwrap();
-    assert_eq!(rig.handle.config(), config);
+    // Only the counter for new ids has moved on.
+    assert_eq!(rig.handle.config(), config.sanitized());
+    assert_eq!(rig.handle.config().next_channel_id, 78);
     // The kept channel goes on playing what was pushed before.
     rig.expect([0.5; 2], [0.25; 2]);
 
@@ -345,6 +395,35 @@ fn a_configuration_is_applied_and_read_back() {
 
     rig.handle.apply_config(MixerConfig::default()).unwrap();
     rig.expect([0.0; 2], [0.0; 2]);
+}
+
+#[test]
+fn the_id_of_a_removed_channel_is_not_given_to_another() {
+    let rig = Rig::new();
+    let add = || {
+        rig.handle
+            .add_channel(ChannelConfig::new("", SourceConfig::None))
+            .unwrap()
+    };
+    let (first, second) = (add(), add());
+    rig.handle.remove_channel(second).unwrap();
+    let third = add();
+    assert!(third != first && third != second);
+    // Neither after loading an older configuration, nor after a restart.
+    rig.handle.remove_channel(third).unwrap();
+    rig.handle.apply_config(MixerConfig::default()).unwrap();
+    let fourth = add();
+    assert!(![first, second, third].contains(&fourth));
+    rig.handle.remove_channel(fourth).unwrap();
+    let json = serde_json::to_string(&rig.handle.config()).unwrap();
+    let restarted = Rig::new();
+    let config = serde_json::from_str(&json).unwrap();
+    restarted.handle.apply_config(config).unwrap();
+    let fifth = restarted
+        .handle
+        .add_channel(ChannelConfig::new("", SourceConfig::None))
+        .unwrap();
+    assert!(![first, second, third, fourth].contains(&fifth));
 }
 
 #[test]
@@ -463,5 +542,105 @@ fn dropped_taps_make_room_for_new_ones() {
         rig.run(1);
         drop(tap);
         rig.run(1);
+    }
+}
+
+/// A live channel that holds back 100 ms, with its producer.
+fn slow_channel(rig: &Rig, config: ChannelConfig) -> (ChannelId, PushSource) {
+    let id = rig.handle.add_channel(config).unwrap();
+    let spec = PushSpec::live(AudioFormat::STEREO_48K).with_margin(Duration::from_millis(100));
+    (id, rig.handle.push_source(id, spec).unwrap())
+}
+
+/// Mixes blocks on the clock push sources use, feeding `source` along the way.
+fn run_live(rig: &mut Rig, blocks: u32, clock: &mut Duration, source: &mut PushSource) {
+    for _ in 0..blocks {
+        source.push(&[0.1; 480]);
+        rig.mixer.process(*clock);
+        rig.mixer.housekeeping();
+        *clock += Duration::from_millis(5);
+        std::thread::sleep(clock.saturating_sub(deck_core::media::MediaClock::now()));
+    }
+}
+
+/// How much earlier than now the last chunk of a new tap on the stream mix is stamped.
+fn stream_delay(rig: &mut Rig, clock: &mut Duration, source: &mut PushSource) -> Duration {
+    let tap = rig.handle.tap(TapPoint::Mix(STREAM)).unwrap();
+    run_live(rig, 4, clock, source);
+    let chunk = tap.receiver().drain().last().unwrap();
+    *clock - (chunk.pts() + chunk.duration())
+}
+
+#[test]
+fn only_live_channels_that_are_heard_delay_a_mix() {
+    let push = || ChannelConfig::new("", SourceConfig::push("x"));
+    let muted = ChannelConfig {
+        muted: true,
+        ..push()
+    };
+    let mut kept_out = push();
+    kept_out.stream.muted = true;
+    let mut turned_down = push();
+    turned_down.stream.gain_db = MIN_DB;
+    let mut no_input = push();
+    no_input.input_gain_db = MIN_DB;
+    for config in [muted, kept_out, turned_down, no_input] {
+        let mut rig = Rig::new();
+        rig.constant(0.1, 0.1);
+        let mut clock = deck_core::media::MediaClock::now();
+        let (_, mut source) = slow_channel(&rig, config);
+        run_live(&mut rig, 40, &mut clock, &mut source);
+        let delay = stream_delay(&mut rig, &mut clock, &mut source);
+        assert_eq!(delay, Duration::ZERO);
+    }
+
+    let mut rig = Rig::new();
+    let mut clock = deck_core::media::MediaClock::now();
+    let (id, mut source) = slow_channel(&rig, push());
+    let recording = rig.handle.tap(TapPoint::Mix(STREAM)).unwrap();
+    run_live(&mut rig, 40, &mut clock, &mut source);
+    let delay = stream_delay(&mut rig, &mut clock, &mut source);
+    assert!(delay > Duration::from_millis(100), "{delay:?}");
+
+    // Shut out by solo, it no longer counts for a new recording, and does not disturb a running one.
+    recording.receiver().drain().for_each(drop);
+    let other = rig.constant(0.1, 0.1);
+    rig.handle.set_solo_scope(SoloScope::Both).unwrap();
+    rig.handle.set_solo(other, true).unwrap();
+    run_live(&mut rig, 5, &mut clock, &mut source);
+    let delay = stream_delay(&mut rig, &mut clock, &mut source);
+    assert_eq!(delay, Duration::ZERO);
+    rig.handle.set_solo(other, false).unwrap();
+    rig.handle.remove_channel(id).unwrap();
+    run_live(&mut rig, 5, &mut clock, &mut source);
+    let delay = stream_delay(&mut rig, &mut clock, &mut source);
+    assert_eq!(delay, Duration::ZERO, "removed");
+    let chunks: Vec<_> = recording.receiver().drain().collect();
+    assert!(chunks.len() > 5);
+    for pair in chunks.windows(2) {
+        assert_eq!(pair[1].pts() - pair[0].pts(), pair[0].duration());
+    }
+}
+
+#[test]
+fn pushing_one_block_per_block_plays_without_a_gap() {
+    for rate in [48_000, 24_000] {
+        let mut rig = Rig::new();
+        let id = rig
+            .handle
+            .add_channel(ChannelConfig::new("", SourceConfig::push("x")))
+            .unwrap();
+        let spec = PushSpec::fed(AudioFormat::new(rate, 1));
+        let mut source = rig.handle.push_source(id, spec).unwrap();
+        let samples = vec![0.5; rate as usize / 200];
+        for block in 0..100 {
+            assert_eq!(source.push(&samples), samples.len());
+            rig.run(1);
+            let output = rig.mixer.output(STREAM);
+            assert!(block < 5 || output.iter().all(|s| (s - 0.5).abs() < 1e-3));
+        }
+        assert_eq!(source.underruns(), 0);
+        rig.run(1);
+        assert_eq!(source.underruns(), 1);
     }
 }

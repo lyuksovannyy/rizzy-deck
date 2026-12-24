@@ -32,7 +32,8 @@ impl PushSpec {
 
     /// Audio that is produced as fast as the mixer takes it: a decoded file. The producer keeps the
     /// buffer topped up and never writes more than [`PushSource::free_frames`]. Playback starts with
-    /// the first sample and, at the mixer's sample rate, is bit-exact.
+    /// the first sample and, at the mixer's sample rate, is bit-exact. One block at a time, just
+    /// before the mixer takes it, is enough.
     pub fn fed(format: AudioFormat) -> Self {
         Self {
             format,
@@ -113,6 +114,13 @@ impl PushSource {
         self.writer.format()
     }
 
+    /// How often the mixer wanted audio and there was none left. The end of a sound counts too, since
+    /// it looks the same from there; a number that grows while a sound plays means that the producer
+    /// is late.
+    pub fn underruns(&self) -> u64 {
+        self.writer.stats().underruns.load(Ordering::Relaxed)
+    }
+
     /// Frames lost so far because they did not fit, or because too much had piled up.
     pub fn dropped_frames(&self) -> u64 {
         self.writer.stats().dropped.load(Ordering::Relaxed)
@@ -164,11 +172,12 @@ impl RtSource {
         }
     }
 
-    /// How long ago the audio read now was captured. Only live sources have an age.
-    pub fn latency(&self) -> Duration {
+    /// How long ago the audio read now was captured. Only live sources that have started have an
+    /// age.
+    pub fn latency(&self) -> Option<Duration> {
         match self {
-            Self::Ring(reader) if reader.is_live() => reader.total_latency(),
-            _ => Duration::ZERO,
+            Self::Ring(reader) => reader.live_latency(),
+            _ => None,
         }
     }
 }

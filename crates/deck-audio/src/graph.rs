@@ -3,14 +3,20 @@
 //! Everything here obeys the real-time rule: no allocation, no locks, no logging, no system calls.
 //! Changes arrive as [`Command`]s through a lock-free queue; whatever a command replaces leaves as
 //! [`Garbage`] through another one and is freed by a normal thread.
+//!
+//! Processors are foreign code. One that panics is taken out and reported, and the mix goes on; only
+//! the panic itself, which allocates, breaks the rule.
 
 use crate::config::{ChannelId, MAX_CHANNELS, MixId, SoloScope};
 use crate::gain::Ramp;
+use crate::handle::MeterPoint;
 use crate::meter::MeterInput;
 use crate::processor::Processor;
 use crate::ring::RingWriter;
 use crate::source::RtSource;
 use crate::tap::{TapPoint, TapWriter};
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -49,6 +55,8 @@ pub(crate) enum Garbage {
     Channel(Box<Channel>),
     Source(Box<RtSource>),
     Processor(ProcessorSlot),
+    /// It panicked, with this payload.
+    Panicked(MeterPoint, ProcessorSlot, Box<dyn Any + Send>),
     Output(Box<RingWriter>),
     Tap(Box<TapWriter>),
 }
@@ -58,6 +66,8 @@ pub(crate) struct ProcessorSlot {
     pub processor: Box<dyn Processor>,
     /// In frames.
     pub latency: Arc<AtomicU32>,
+    /// What it panicked with. From then on audio passes it by until [`Graph::sweep`] takes it out.
+    pub panic: Option<Box<dyn Any + Send>>,
 }
 
 impl ProcessorSlot {
@@ -71,11 +81,27 @@ impl ProcessorSlot {
     /// Runs the processor and returns its delay in frames.
     fn run(slot: &mut Option<Self>, samples: &mut [f32]) -> usize {
         let Some(slot) = slot else { return 0 };
-        slot.processor.process(samples);
+        if slot.panic.is_some() {
+            return 0;
+        }
+        let processor = &mut slot.processor;
+        // Nothing uses the processor again after a panic, so its state may be broken.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            processor.process(samples);
+            processor.latency_samples()
+        }));
+        let latency = match result {
+            Ok(latency) => latency,
+            Err(payload) => {
+                slot.panic = Some(payload);
+                slot.latency.store(0, Ordering::Relaxed);
+                samples.fill(0.0);
+                return 0;
+            }
+        };
         if !samples.iter().all(|sample| sample.is_finite()) {
             samples.fill(0.0);
         }
-        let latency = slot.processor.latency_samples();
         slot.latency
             .store(latency.min(u32::MAX as usize) as u32, Ordering::Relaxed);
         latency
@@ -116,8 +142,10 @@ pub(crate) struct Channel {
     leaving: bool,
     meter: MeterInput,
     block: Vec<f32>,
-    /// Delay from capture to `block`.
-    latency: Duration,
+    /// Delay from capture to `block`, if it holds live audio.
+    latency: Option<Duration>,
+    /// Whether anything of the source gets as far as the faders.
+    audible: bool,
 }
 
 impl Channel {
@@ -139,20 +167,21 @@ impl Channel {
             leaving: false,
             meter: init.meter,
             block: vec![0.0; init.block_samples],
-            latency: Duration::ZERO,
+            latency: None,
+            audible: false,
         }
     }
 
     fn render(&mut self, channels: usize, sample_rate: u32, now: Duration) {
+        // Asked before the gains move, because the block in which one reaches zero is still heard.
+        self.audible = !self.leaving && !self.input_gain.is_silent() && !self.gate.is_silent();
         self.source.read(&mut self.block, channels, now);
         self.input_gain.apply(&mut self.block, channels);
         let delay = ProcessorSlot::run(&mut self.processor, &mut self.block);
         self.gate.apply(&mut self.block, channels);
         self.meter.add(&self.block, channels);
-        self.latency = match self.source.latency() {
-            Duration::ZERO => Duration::ZERO,
-            source => source + frames_to_time(delay, sample_rate),
-        };
+        let source = self.source.latency();
+        self.latency = source.map(|source| source + frames_to_time(delay, sample_rate));
     }
 }
 
@@ -164,6 +193,8 @@ struct Mix {
     output: Option<Box<RingWriter>>,
     meter: MeterInput,
     block: Vec<f32>,
+    /// The largest delay of the live channels that can be heard in this block.
+    latency: Option<Duration>,
 }
 
 fn frames_to_time(frames: usize, sample_rate: u32) -> Duration {
@@ -235,6 +266,7 @@ impl Graph {
                 output: None,
                 meter,
                 block: vec![0.0; samples],
+                latency: None,
             }),
             taps: Vec::with_capacity(MAX_TAPS),
             solo_scope: SoloScope::default(),
@@ -253,11 +285,10 @@ impl Graph {
 
         for mix in &mut self.mixes {
             mix.block.fill(0.0);
+            mix.latency = None;
         }
-        let mut mix_latency = Duration::ZERO;
         for channel in &mut self.channels {
             channel.render(self.width, self.sample_rate, now);
-            mix_latency = mix_latency.max(channel.latency);
             let latency = channel.latency;
             // The taps of a removed channel are gone, and its id may be in use again.
             let taps = if channel.leaving {
@@ -271,6 +302,7 @@ impl Graph {
                 &channel.block,
                 time,
                 latency,
+                Duration::ZERO,
             );
             for mix in MixId::ALL {
                 let ramp = &mut channel.sends[mix.index()].ramp;
@@ -280,12 +312,15 @@ impl Graph {
                 } else {
                     self.scratch.copy_from_slice(&channel.block);
                     ramp.apply(&mut self.scratch, self.width);
-                    let sums = &mut self.mixes[mix.index()].block;
-                    for (sum, sample) in sums.iter_mut().zip(&self.scratch) {
+                    let mix = &mut self.mixes[mix.index()];
+                    for (sum, sample) in mix.block.iter_mut().zip(&self.scratch) {
                         *sum += sample;
                     }
+                    if channel.audible {
+                        mix.latency = mix.latency.max(latency);
+                    }
                 }
-                write_taps(taps, point, &self.scratch, time, latency);
+                write_taps(taps, point, &self.scratch, time, latency, Duration::ZERO);
             }
         }
 
@@ -302,8 +337,9 @@ impl Graph {
                     sample.clamp(-1.0, 1.0)
                 };
             }
-            let latency = mix_latency + frames_to_time(delay, self.sample_rate);
-            write_taps(&mut self.taps, TapPoint::Mix(id), &mix.block, time, latency);
+            let delay = frames_to_time(delay, self.sample_rate);
+            let point = TapPoint::Mix(id);
+            write_taps(&mut self.taps, point, &mix.block, time, mix.latency, delay);
             if let Some(output) = &mut mix.output {
                 output.write_or_drop(&mix.block, now, |sample| sample);
             }
@@ -311,8 +347,27 @@ impl Graph {
         self.sweep();
     }
 
-    /// Lets go of removed channels that have faded out.
+    /// Lets go of removed channels that have faded out, and of processors that panicked.
     fn sweep(&mut self) {
+        let channels = self.channels.iter_mut().map(|channel| {
+            let point = MeterPoint::Channel(channel.id);
+            (point, &mut channel.processor)
+        });
+        let mixes = MixId::ALL.into_iter().zip(&mut self.mixes);
+        let mixes = mixes.map(|(id, mix)| (MeterPoint::Mix(id), &mut mix.processor));
+        for (point, slot) in channels.chain(mixes) {
+            if self.queues.garbage.slots() > 0
+                && let Some(mut broken) = slot.take_if(|slot| slot.panic.is_some())
+                && let Some(payload) = broken.panic.take()
+                && let Err(rtrb::PushError::Full(garbage)) = self
+                    .queues
+                    .garbage
+                    .push(Garbage::Panicked(point, broken, payload))
+            {
+                // Cannot happen after the check above, see `discard`.
+                std::mem::forget(garbage);
+            }
+        }
         while self.queues.garbage.slots() > 0
             && let Some(at) = self
                 .channels
@@ -480,9 +535,10 @@ fn write_taps(
     point: TapPoint,
     block: &[f32],
     time: Duration,
-    latency: Duration,
+    source: Option<Duration>,
+    processing: Duration,
 ) {
     for tap in taps.iter_mut().filter(|tap| tap.point == point) {
-        tap.write(block, time, latency);
+        tap.write(block, time, source, processing);
     }
 }
