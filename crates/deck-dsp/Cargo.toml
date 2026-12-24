@@ -1,0 +1,20 @@
+[package]
+name = "deck-dsp"
+description = "Real-time audio effects, voice changers, meters and presets for rizzy-deck (pure DSP, no I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deck-core = { path = "../deck-core" }
+log = "0.4"
+nnnoiseless = { version = "0.5.2", default-features = false }
+realfft = "3.5"
+rtrb = "0.3.6"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+serde_json = "1.0"
+tempfile = "3.27"
+toml = "1.2"
