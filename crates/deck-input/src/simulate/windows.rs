@@ -1,7 +1,9 @@
 //! `SendInput`. Not run on Windows yet; it compiles for it.
 //!
 //! Keys go out as scan codes, which name positions like [`Key`] does and which games read. The few
-//! keys without a scan code use their virtual-key code. Text goes out as `KEYEVENTF_UNICODE`
+//! keys without a scan code use their virtual-key code, and so do Pause and Num Lock. Rewind, fast
+//! forward, microphone mute and the brightness keys have neither and return
+//! [`InputError::UnmappedKey`]. Text goes out as `KEYEVENTF_UNICODE`
 //! events, which carry the characters themselves, so the layout does not matter.
 //!
 //! Windows drops input for programs that run as administrator, unless this program does too, and it
@@ -98,6 +100,12 @@ fn key_event(key: Key, down: bool) -> Result<INPUT> {
     let up = if down { 0 } else { KEYEVENTF_KEYUP };
     if let Some((code, extended)) = key.to_windows_scancode() {
         let extended = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        // The codes of these two are what a keyboard hook gets. Windows does not find the keys by
+        // them: it takes 0x45 for Num Lock and does not know 0x45 as extended. So the virtual-key
+        // code names the key, and the scan code only goes along for programs that read it.
+        if let (Key::Pause | Key::NumLock, Some(vk)) = (key, key.to_windows_vk()) {
+            return Ok(keyboard(vk, code, extended | up));
+        }
         return Ok(keyboard(0, code, KEYEVENTF_SCANCODE | extended | up));
     }
     let vk = key.to_windows_vk().ok_or(InputError::UnmappedKey {
@@ -198,6 +206,7 @@ impl Backend for SendInputBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_NUMLOCK, VK_PAUSE};
 
     fn parts(input: &INPUT) -> (u16, u16, u32) {
         assert_eq!(input.r#type, INPUT_KEYBOARD);
@@ -219,9 +228,40 @@ mod tests {
                 KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
             )
         );
-        for key in Key::all() {
-            key_event(key, true).unwrap_or_else(|error| panic!("{error}"));
-        }
+    }
+
+    #[test]
+    fn pause_and_num_lock_go_by_virtual_key() {
+        let event = |key, down| parts(&key_event(key, down).unwrap());
+        let (extended, up) = (KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP);
+        assert_eq!(event(Key::Pause, true), (VK_PAUSE, 0x45, 0));
+        assert_eq!(event(Key::Pause, false), (VK_PAUSE, 0x45, up));
+        assert_eq!(event(Key::NumLock, true), (VK_NUMLOCK, 0x45, extended));
+        assert_eq!(
+            event(Key::NumLock, false),
+            (VK_NUMLOCK, 0x45, extended | up)
+        );
+    }
+
+    #[test]
+    fn keys_unknown_to_windows_are_errors() {
+        let unmapped: Vec<Key> = Key::all()
+            .filter(|key| match key_event(*key, true) {
+                Ok(_) => false,
+                Err(InputError::UnmappedKey { key: named, .. }) if named == *key => true,
+                Err(error) => panic!("{error}"),
+            })
+            .collect();
+        assert_eq!(
+            unmapped,
+            [
+                Key::MediaRewind,
+                Key::MediaFastForward,
+                Key::MicMute,
+                Key::BrightnessUp,
+                Key::BrightnessDown,
+            ]
+        );
     }
 
     #[test]
