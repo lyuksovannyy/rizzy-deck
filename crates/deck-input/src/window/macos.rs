@@ -85,6 +85,9 @@ fn title(pid: i32) -> Option<String> {
     // SAFETY: `app` is an AXUIElement.
     unsafe { AXUIElementSetMessagingTimeout(&app, TITLE_TIMEOUT) };
     let window = attribute(&app, "AXFocusedWindow")?;
+    // The timeout of the application does not count for its window.
+    // SAFETY: the value of AXFocusedWindow is an AXUIElement.
+    unsafe { AXUIElementSetMessagingTimeout(&window, TITLE_TIMEOUT) };
     let title = attribute(&window, "AXTitle")?;
     Some(title.downcast_ref::<CFString>()?.to_string())
 }

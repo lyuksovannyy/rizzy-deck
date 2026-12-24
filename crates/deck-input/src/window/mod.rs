@@ -183,6 +183,26 @@ fn events(stop: impl FnOnce() + Send + Sync + 'static) -> (Publisher, WindowEven
     (publisher, events)
 }
 
+/// Watches from a thread. `run` sends to its second argument once: what `stop` needs to end it, or
+/// why it cannot watch. `stop` runs when the stream is dropped, and only if `run` got that far.
+#[cfg(any(target_os = "windows", test))]
+fn watch_thread<T: Send + Sync + 'static>(
+    run: impl FnOnce(Publisher, flume::Sender<Result<T>>) + Send + 'static,
+    stop: impl FnOnce(T) + Send + Sync + 'static,
+) -> Result<WindowEvents> {
+    let (ready, is_ready) = flume::bounded(1);
+    let (publisher, mut events) = events(|| {});
+    std::thread::Builder::new()
+        .name("deck-window-watcher".into())
+        .spawn(move || run(publisher, ready))
+        .map_err(|error| crate::InputError::os("starting the window watcher", error))?;
+    let handle = is_ready
+        .recv()
+        .map_err(|_| crate::InputError::service("the window watcher", "it ended"))??;
+    events._stop = StopGuard(Some(Box::new(move || stop(handle))));
+    Ok(events)
+}
+
 /// Watches by asking again and again, for systems that do not say when the focus changes.
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn poll(
@@ -287,6 +307,53 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "still polling");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Runs `watch_thread` elsewhere, because the mistake to find is that it never returns.
+    fn watch_in_time(
+        run: impl FnOnce(Publisher, flume::Sender<Result<u32>>) + Send + 'static,
+        stopped: flume::Sender<u32>,
+    ) -> Result<WindowEvents> {
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(watch_thread(run, move |handle| {
+                let _ = stopped.send(handle);
+            }));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("watch() hangs")
+    }
+
+    #[test]
+    fn threads_that_cannot_watch_return_the_error() {
+        let (stopped, stops) = flume::unbounded();
+        let result = watch_in_time(
+            |_, ready| {
+                let _ = ready.send(Err(crate::InputError::service("test", "no hook")));
+            },
+            stopped.clone(),
+        );
+        assert!(result.is_err_and(|error| error.to_string().contains("no hook")));
+        // A thread that ends without a word is an error too.
+        assert!(watch_in_time(|_, _| {}, stopped).is_err());
+        assert!(stops.try_recv().is_err(), "there was nothing to stop");
+    }
+
+    #[test]
+    fn threads_are_stopped_with_the_stream() {
+        let (stopped, stops) = flume::unbounded();
+        let events = watch_in_time(
+            |mut publisher, ready| {
+                let _ = ready.send(Ok(7));
+                publisher.publish(None);
+            },
+            stopped,
+        )
+        .unwrap();
+        assert_eq!(events.recv(), Ok(None));
+        assert!(stops.try_recv().is_err());
+        drop(events);
+        assert_eq!(stops.try_recv(), Ok(7));
     }
 
     #[test]

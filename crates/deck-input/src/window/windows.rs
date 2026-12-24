@@ -3,7 +3,7 @@
 //! Store apps live in a window of `ApplicationFrameHost.exe`. The process that is reported is the
 //! one of the window inside, which is the app.
 
-use super::{FocusedWindow, Publisher, WindowEvents, WindowWatcher, events};
+use super::{FocusedWindow, Publisher, WindowEvents, WindowWatcher, watch_thread};
 use crate::error::{InputError, Result};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -15,9 +15,9 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
-    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowTextW,
-    GetWindowThreadProcessId, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    InternalGetWindowText, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
+    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
 };
 use windows_sys::core::BOOL;
 
@@ -37,26 +37,10 @@ impl WindowWatcher for Win32Watcher {
     }
 
     fn watch(&self) -> Result<WindowEvents> {
-        let (ready_tx, ready_rx) = flume::bounded::<Result<u32>>(1);
-        let (stop_tx, stop_rx) = flume::bounded::<()>(0);
-        let (thread_tx, thread_rx) = flume::bounded::<u32>(1);
-        let (publisher, events) = events(move || {
-            drop(stop_tx);
-            if let Ok(thread) = thread_rx.recv() {
-                // SAFETY: no pointers. If the thread is gone, the call fails, which is fine.
-                unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
-            }
-        });
-        std::thread::Builder::new()
-            .name("deck-window-watcher".into())
-            .spawn(move || run(publisher, &ready_tx, &stop_rx))
-            .map_err(|error| InputError::os("starting the window watcher", error))?;
-        let thread = ready_rx
-            .recv()
-            .map_err(|_| InputError::service("Windows", "the window watcher ended"))??;
-        // The channel has room for it and `events` holds the receiver.
-        let _ = thread_tx.send(thread);
-        Ok(events)
+        watch_thread(run, |thread| {
+            // SAFETY: no pointers. If the thread is gone, the call fails, which is fine.
+            unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+        })
     }
 }
 
@@ -66,15 +50,19 @@ thread_local! {
 }
 
 fn publish() {
-    PUBLISHER.with_borrow_mut(|publisher| {
-        if let Some(publisher) = publisher {
-            publisher.publish(foreground());
-        }
+    let window = foreground();
+    let listening = PUBLISHER.with_borrow_mut(|publisher| match publisher {
+        Some(publisher) => publisher.publish(window),
+        None => true,
     });
+    if !listening {
+        // SAFETY: no pointers. It ends the message loop of this thread.
+        unsafe { PostQuitMessage(0) };
+    }
 }
 
 /// Hooks the events and handles messages until `WM_QUIT`.
-fn run(publisher: Publisher, ready: &flume::Sender<Result<u32>>, stopped: &flume::Receiver<()>) {
+fn run(publisher: Publisher, ready: flume::Sender<Result<u32>>) {
     let mut message = MSG::default();
     // SAFETY: `message` is valid for writes. This makes the message queue of the thread, so that
     // `PostThreadMessageW` works from now on.
@@ -96,22 +84,22 @@ fn run(publisher: Publisher, ready: &flume::Sender<Result<u32>>, stopped: &flume
     };
     let hooks = [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_NAMECHANGE].map(hook);
     if hooks.iter().any(|hook| hook.is_null()) {
-        unhook(hooks);
+        // Before `unhook`, which may set another error.
         let error = std::io::Error::last_os_error();
+        unhook(hooks);
         let _ = ready.send(Err(InputError::os("hooking window events", error)));
         return;
     }
     PUBLISHER.set(Some(publisher));
-    publish();
+    // First of all let `watch` return: its caller may be the UI thread, which other windows of this
+    // process need to answer messages.
     // SAFETY: no arguments.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    publish();
     // SAFETY: `message` is valid for writes. The result is 0 for WM_QUIT and -1 for errors.
     while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
         // SAFETY: the message was just filled in.
         unsafe { DispatchMessageW(&message) };
-        if stopped.is_disconnected() {
-            break;
-        }
     }
     unhook(hooks);
     PUBLISHER.set(None);
@@ -161,8 +149,10 @@ fn foreground() -> Option<FocusedWindow> {
     Some(FocusedWindow {
         // SAFETY: the function writes at most as many units as the buffer has.
         app_id: read_text(|buffer, length| unsafe { GetClassNameW(window, buffer, length) }),
+        // `GetWindowTextW` would send a message to windows of this process and wait for the thread
+        // that owns them. This reads what Windows has stored and never waits.
         // SAFETY: the same.
-        title: read_text(|buffer, length| unsafe { GetWindowTextW(window, buffer, length) }),
+        title: read_text(|buffer, length| unsafe { InternalGetWindowText(window, buffer, length) }),
         pid: Some(pid),
         process: file_name(&executable),
         executable,
