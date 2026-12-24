@@ -1,6 +1,7 @@
 //! Putting the rows of all providers in order.
 
 use crate::item::{Item, Section};
+use crate::query::ALIAS_SCORE;
 use std::collections::HashMap;
 
 /// How many rows the "Recent" section has at most.
@@ -10,10 +11,11 @@ const MAX_RECENT: usize = 8;
 ///
 /// Usage adds up to [`MAX_BOOST`](crate::usage::MAX_BOOST) points to a tracked row. The best `limit`
 /// rows are kept, and rows of a section are put together, the section with the best row first (see
-/// [`Section`]). Rows with a fixed place, such as the fallbacks, neither count nor are cut.
+/// [`Section`]). Rows with a fixed place, such as the fallbacks, neither count nor are cut. A section
+/// with a row of at least [`ALIAS_SCORE`], whose alias was typed exactly, is above even an answer.
 ///
 /// With `is_empty`, for an empty query, the most used rows move to a section of their own, and
-/// settings are only shown there.
+/// settings and search engines are only shown there.
 pub fn rank(
     items: impl IntoIterator<Item = Item>,
     boosts: &HashMap<String, f64>,
@@ -57,7 +59,7 @@ pub fn rank(
                 item.section = Section::Recent;
                 top.push(item);
             }
-            _ if is_empty && item.section == Section::Settings => {}
+            _ if is_empty && matches!(item.section, Section::Settings | Section::Web) => {}
             _ => middle.push(item),
         }
     }
@@ -75,8 +77,11 @@ pub fn rank(
     if is_empty {
         sections.sort_by_key(|(section, _)| section.order());
     }
-    let middle = sections.into_iter().flat_map(|(_, rows)| rows);
-    top.into_iter().chain(middle).chain(bottom).collect()
+    let aliased = sections.partition_point(|(_, rows)| rows[0].score >= ALIAS_SCORE);
+    let middle = sections.split_off(aliased);
+    let rows = |sections: Vec<(Section, Vec<Item>)>| sections.into_iter().flat_map(|(_, r)| r);
+    let above = rows(sections).chain(top);
+    above.chain(rows(middle)).chain(bottom).collect()
 }
 
 #[cfg(test)]
@@ -113,6 +118,20 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_alias_is_above_an_answer() {
+        let items = [
+            item("answer", Answer, 0.0),
+            item("url", Section::Url, 100.0),
+            item("a1", Applications, 110.0),
+            item("c1", Commands, 50.0),
+            item("c2", Commands, ALIAS_SCORE),
+        ];
+        let ranked = rank(items, &HashMap::new(), 10, false);
+        // The section stays in one piece.
+        assert_eq!(ids(&ranked), ["c2", "c1", "answer", "url", "a1"]);
+    }
+
+    #[test]
     fn usage_moves_rows_up_but_not_past_a_much_better_match() {
         let boosts = HashMap::from([("used".to_owned(), 25.0)]);
         let rows = |score| {
@@ -137,6 +156,7 @@ mod tests {
         let items = [
             item("set 1", Settings, 0.0),
             item("set 2", Settings, 0.0),
+            item("web 1", Section::Web, 0.0),
             item("app b", Applications, 0.0),
             item("app a", Applications, 0.0),
             item("cmd z", Commands, 0.0),
