@@ -1,0 +1,17 @@
+active: true
+bind_method: evdev
+description: ''
+evdev_hotkey: f16
+evdev_pass_through: false
+id: macro_4e378f18
+loop_while_held: false
+name: ARC -> Emote Loudness
+press_actions:
+- properties:
+    key: K
+  type: key_tap
+release_actions: []
+target_apps:
+- GameThread
+work_only_pressed: false
+xdg_hotkey: ''

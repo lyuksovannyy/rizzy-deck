@@ -1,0 +1,25 @@
+active: true
+bind_method: xdg
+description: ''
+evdev_hotkey: ''
+evdev_pass_through: false
+id: macro_ff8c49cc
+loop_while_held: false
+name: Ctrl + A
+press_actions:
+- properties:
+    key: leftctrl
+  type: key_press
+- properties:
+    key: a
+  type: key_press
+release_actions:
+- properties:
+    key: leftctrl
+  type: key_release
+- properties:
+    key: a
+  type: key_release
+target_apps: []
+work_only_pressed: true
+xdg_hotkey: ''
