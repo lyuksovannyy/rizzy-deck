@@ -116,76 +116,82 @@ pub trait Opener: Send + Sync {
 }
 
 /// The [`Opener`] of this system.
-#[derive(Debug, Default)]
-pub struct SystemOpener {
-    /// Programs that were started and may still run. They are not waited for, only collected once
-    /// they are done, so that they do not stay behind as zombies.
-    children: parking_lot::Mutex<Vec<Child>>,
-}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemOpener;
 
 impl SystemOpener {
     /// The opener.
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
+}
 
-    fn start(&self, command: &mut Command) -> Result<Child, OpenError> {
-        self.collect();
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Signals to the deck's process group, such as Ctrl+C in a terminal, are not theirs.
-            command.process_group(0);
+fn start(command: &mut Command) -> Result<Child, OpenError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Signals to the deck's process group, such as Ctrl+C in a terminal, are not theirs.
+        command.process_group(0);
+    }
+    command.spawn().map_err(|source| OpenError::Start {
+        program: command.get_program().to_string_lossy().into_owned(),
+        source,
+    })
+}
+
+/// Lets a program run on its own. On Unix its parent has to take its exit status, or else it stays
+/// behind as a zombie, so a thread waits for it that does nothing else.
+fn leave(child: Child) {
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let waiting = std::thread::Builder::new()
+            .name("palette-child".into())
+            .stack_size(128 * 1024)
+            .spawn(move || child.wait());
+        if let Err(error) = waiting {
+            log::warn!("cannot wait for a started program: {error}");
         }
-        command.spawn().map_err(|source| OpenError::Start {
-            program: command.get_program().to_string_lossy().into_owned(),
-            source,
-        })
     }
+    #[cfg(not(unix))]
+    drop(child);
+}
 
-    fn collect(&self) {
-        self.children
-            .lock()
-            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-    }
-
-    /// Starts a helper that is expected to finish soon, and waits a moment for it to fail. `None`
-    /// means that it still runs, as `xdg-open` does while the browser it started is open.
-    #[cfg_attr(windows, allow(dead_code))]
-    fn start_and_watch(&self, command: &mut Command) -> Result<Option<ExitStatus>, OpenError> {
-        let mut child = self.start(command)?;
-        let start = Instant::now();
-        while start.elapsed() < PATIENCE {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Ok(Some(status));
-            }
-            std::thread::sleep(Duration::from_millis(10));
+/// Starts a helper that is expected to finish soon, and waits a moment for it to fail. `None` means
+/// that it still runs, as `xdg-open` does while the browser it started is open.
+#[cfg_attr(windows, allow(dead_code))]
+fn start_and_watch(command: &mut Command) -> Result<Option<ExitStatus>, OpenError> {
+    let mut child = start(command)?;
+    let begin = Instant::now();
+    while begin.elapsed() < PATIENCE {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Ok(Some(status));
         }
-        self.children.lock().push(child);
-        Ok(None)
+        std::thread::sleep(Duration::from_millis(10));
     }
+    leave(child);
+    Ok(None)
+}
 
-    fn launch(&self, line: &CommandLine) -> Result<(), OpenError> {
-        let mut command = Command::new(&line.program);
-        command.args(&line.args);
-        let home = std::env::home_dir();
-        if let Some(dir) = line.cwd.as_ref().or(home.as_ref()).filter(|d| d.is_dir()) {
-            command.current_dir(dir);
-        }
-        let child = self.start(&mut command)?;
-        self.children.lock().push(child);
-        Ok(())
+fn launch(line: &CommandLine) -> Result<(), OpenError> {
+    let mut command = Command::new(&line.program);
+    command.args(&line.args);
+    let home = std::env::home_dir();
+    if let Some(dir) = line.cwd.as_ref().or(home.as_ref()).filter(|d| d.is_dir()) {
+        command.current_dir(dir);
     }
+    leave(start(&mut command)?);
+    Ok(())
 }
 
 impl Opener for SystemOpener {
     fn open_url(&self, url: &str) -> Result<(), OpenError> {
         check_url(url)?;
-        platform::open(self, url)
+        platform::open(url)
     }
 
     fn open_path(&self, path: &Path) -> Result<(), OpenError> {
@@ -193,21 +199,21 @@ impl Opener for SystemOpener {
         if !(cfg!(windows) && path.to_string_lossy().starts_with("shell:")) && !path.exists() {
             return Err(OpenError::Missing(path.to_owned()));
         }
-        platform::open(self, path)
+        platform::open(path)
     }
 
     fn reveal_path(&self, path: &Path) -> Result<(), OpenError> {
         if !path.exists() {
             return Err(OpenError::Missing(path.to_owned()));
         }
-        platform::reveal(self, path)
+        platform::reveal(path)
     }
 
     fn run(&self, command: &CommandLine) -> Result<(), OpenError> {
         if command.terminal {
-            self.launch(&platform::in_terminal(command)?)
+            launch(&platform::in_terminal(command)?)
         } else {
-            self.launch(command)
+            launch(command)
         }
     }
 }
@@ -231,11 +237,11 @@ mod platform {
     use super::*;
     use std::ffi::OsStr;
 
-    pub fn open(opener: &SystemOpener, target: impl AsRef<OsStr>) -> Result<(), OpenError> {
+    pub fn open(target: impl AsRef<OsStr>) -> Result<(), OpenError> {
         let target = target.as_ref();
         let mut reason = None;
         for (program, args) in [("xdg-open", &[][..]), ("gio", &["open"][..])] {
-            match opener.start_and_watch(Command::new(program).args(args).arg(target)) {
+            match start_and_watch(Command::new(program).args(args).arg(target)) {
                 Ok(None) => return Ok(()),
                 Ok(Some(status)) if status.success() => return Ok(()),
                 Ok(Some(status)) => reason = Some(format!("{program} failed ({status})")),
@@ -256,12 +262,12 @@ mod platform {
         })
     }
 
-    pub fn reveal(opener: &SystemOpener, path: &Path) -> Result<(), OpenError> {
+    pub fn reveal(path: &Path) -> Result<(), OpenError> {
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         if let Ok(uri) = url::Url::from_file_path(&absolute) {
             // dbus-send splits arrays at commas.
             let uri = uri.as_str().replace(',', "%2C");
-            let shown = opener.start_and_watch(Command::new("dbus-send").args([
+            let shown = start_and_watch(Command::new("dbus-send").args([
                 "--session",
                 "--print-reply",
                 "--dest=org.freedesktop.FileManager1",
@@ -274,7 +280,7 @@ mod platform {
                 return Ok(());
             }
         }
-        open(opener, absolute.parent().unwrap_or(&absolute))
+        open(absolute.parent().unwrap_or(&absolute))
     }
 
     /// Terminals and the arguments after which each takes a command.
@@ -369,12 +375,8 @@ mod platform {
 
     const OPEN: &str = "/usr/bin/open";
 
-    fn watch(
-        opener: &SystemOpener,
-        command: &mut Command,
-        target: &OsStr,
-    ) -> Result<(), OpenError> {
-        match opener.start_and_watch(command)? {
+    fn watch(command: &mut Command, target: &OsStr) -> Result<(), OpenError> {
+        match start_and_watch(command)? {
             Some(status) if !status.success() => Err(OpenError::Refused {
                 target: target.to_string_lossy().into_owned(),
                 reason: format!("open failed ({status})"),
@@ -383,14 +385,14 @@ mod platform {
         }
     }
 
-    pub fn open(opener: &SystemOpener, target: impl AsRef<OsStr>) -> Result<(), OpenError> {
+    pub fn open(target: impl AsRef<OsStr>) -> Result<(), OpenError> {
         let target = target.as_ref();
-        watch(opener, Command::new(OPEN).arg(target), target)
+        watch(Command::new(OPEN).arg(target), target)
     }
 
-    pub fn reveal(opener: &SystemOpener, path: &Path) -> Result<(), OpenError> {
+    pub fn reveal(path: &Path) -> Result<(), OpenError> {
         let command = &mut Command::new(OPEN);
-        watch(opener, command.arg("-R").arg(path), path.as_os_str())
+        watch(command.arg("-R").arg(path), path.as_os_str())
     }
 
     /// Nothing the palette finds on macOS asks for a terminal: programs there are bundles.
@@ -408,17 +410,16 @@ mod platform {
     use std::ffi::OsStr;
     use std::os::windows::process::CommandExt;
 
-    pub fn open(_: &SystemOpener, target: impl AsRef<OsStr>) -> Result<(), OpenError> {
+    pub fn open(target: impl AsRef<OsStr>) -> Result<(), OpenError> {
         crate::windows_shell::execute(target.as_ref())
     }
 
-    pub fn reveal(opener: &SystemOpener, path: &Path) -> Result<(), OpenError> {
+    pub fn reveal(path: &Path) -> Result<(), OpenError> {
         // Explorer has its own quoting rules. A path cannot contain a quote. Its exit code says
         // nothing.
         let mut command = Command::new("explorer.exe");
         command.raw_arg(format!("/select,\"{}\"", path.display()));
-        let child = opener.start(&mut command)?;
-        opener.children.lock().push(child);
+        leave(start(&mut command)?);
         Ok(())
     }
 
@@ -463,19 +464,30 @@ mod tests {
     fn programs_are_started_and_collected() {
         let opener = SystemOpener::new();
         let dir = tempfile::tempdir().unwrap();
+        let script = "echo \"$1\" > out; echo $$ > new; mv new pid";
         let line = CommandLine {
             cwd: Some(dir.path().to_owned()),
-            ..CommandLine::new("sh", ["-c", "echo \"$1\" > out", "sh", "a  b; $HOME"])
+            ..CommandLine::new("sh", ["-c", script, "sh", "a  b; $HOME"])
         };
         opener.run(&line).unwrap();
-        let start = Instant::now();
-        while !opener.children.lock().is_empty() && start.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(5));
-            opener.collect();
-        }
-        assert!(opener.children.lock().is_empty());
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let begin = Instant::now();
+            while !done() {
+                assert!(begin.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let pid = dir.path().join("pid");
+        wait("the program does not finish", &|| pid.exists());
         let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
         assert_eq!(out, "a  b; $HOME\n");
+        // A zombie still has its entry; nothing else is started that could collect it.
+        #[cfg(target_os = "linux")]
+        {
+            let pid = std::fs::read_to_string(pid).unwrap();
+            let entry = Path::new("/proc").join(pid.trim());
+            wait("the program was not collected", &|| !entry.exists());
+        }
 
         let missing = opener.run(&CommandLine::new("deck-no-such-program", [""; 0]));
         assert!(matches!(missing, Err(OpenError::Start { .. })));
