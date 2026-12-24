@@ -85,11 +85,16 @@ mod error;
 mod pacer;
 mod pattern;
 mod scale;
+#[cfg(any(windows, test))]
+mod shared_memory;
 
 #[cfg(target_os = "linux")]
 #[path = "linux/mod.rs"]
 mod platform;
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod platform;
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported.rs"]
 mod platform;
 
@@ -102,3 +107,5 @@ pub use convert::{Converter, Fit, OutputFormat};
 pub use error::VcamError;
 pub use pacer::Pacer;
 pub use pattern::{TestPattern, placeholder};
+#[cfg(windows)]
+pub use platform::media_source;
