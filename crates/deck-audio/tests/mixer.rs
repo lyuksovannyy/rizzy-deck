@@ -1,0 +1,467 @@
+//! The mixing math, the routing and the control side, block by block and without devices.
+
+use deck_audio::gain::{MIN_DB, db_to_gain};
+use deck_audio::{
+    AudioError, ChannelConfig, ChannelId, EngineConfig, MAX_CHANNELS, MixId, MixerConfig,
+    MixerHandle, OfflineMixer, Processor, PushSpec, SoloScope, SourceConfig, TapPoint,
+};
+use deck_core::media::AudioFormat;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const MONITOR: MixId = MixId::Monitor;
+const STREAM: MixId = MixId::Stream;
+
+struct Rig {
+    mixer: OfflineMixer,
+    handle: MixerHandle,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let mixer = OfflineMixer::new(EngineConfig::default()).unwrap();
+        let handle = mixer.handle();
+        Self { mixer, handle }
+    }
+
+    /// Runs long enough for every fade to end.
+    fn settle(&mut self) {
+        self.run(5);
+    }
+
+    fn run(&mut self, blocks: u32) {
+        for _ in 0..blocks {
+            let now = Duration::from_secs(1) + self.mixer.elapsed();
+            self.mixer.process(now);
+            self.mixer.housekeeping();
+        }
+    }
+
+    /// A channel that plays a constant, which makes gains readable.
+    fn constant(&mut self, left: f32, right: f32) -> ChannelId {
+        let id = self
+            .handle
+            .add_channel(ChannelConfig::new("", SourceConfig::push("test")))
+            .unwrap();
+        let spec = PushSpec::fed(AudioFormat::STEREO_48K).with_capacity(Duration::from_secs(5));
+        let mut source = self.handle.push_source(id, spec).unwrap();
+        let samples: Vec<f32> = [left, right].repeat(4 * 48_000);
+        assert_eq!(source.push(&samples), 4 * 48_000);
+        id
+    }
+
+    /// The last frame of a mix.
+    fn level(&self, mix: MixId) -> [f32; 2] {
+        let output = self.mixer.output(mix);
+        [output[output.len() - 2], output[output.len() - 1]]
+    }
+
+    #[track_caller]
+    fn expect(&mut self, monitor: [f32; 2], stream: [f32; 2]) {
+        self.settle();
+        for (mix, wanted) in [(MONITOR, monitor), (STREAM, stream)] {
+            let level = self.level(mix);
+            assert!(
+                level.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-4),
+                "{mix:?}: {level:?}, not {wanted:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn channels_add_up_with_a_fader_of_their_own_in_each_mix() {
+    let mut rig = Rig::new();
+    let a = rig.constant(0.2, 0.1);
+    let b = rig.constant(0.3, -0.3);
+    rig.expect([0.5, -0.2], [0.5, -0.2]);
+
+    let half = -6.0206;
+    rig.handle.set_fader(a, STREAM, half).unwrap();
+    rig.expect([0.5, -0.2], [0.4, -0.25]);
+    rig.handle.set_fader(b, MONITOR, MIN_DB).unwrap();
+    rig.expect([0.2, 0.1], [0.4, -0.25]);
+    rig.handle.set_input_gain(a, half).unwrap();
+    rig.expect([0.1, 0.05], [0.35, -0.275]);
+    rig.handle.set_mix_fader(STREAM, half).unwrap();
+    rig.expect([0.1, 0.05], [0.175, -0.1375]);
+    rig.handle.set_mix_muted(MONITOR, true).unwrap();
+    rig.expect([0.0, 0.0], [0.175, -0.1375]);
+}
+
+#[test]
+fn mute_hear_and_solo_follow_the_two_fader_model() {
+    let mut rig = Rig::new();
+    let mic = rig.constant(0.1, 0.1);
+    let music = rig.constant(0.2, 0.2);
+
+    rig.handle.set_hear_in_monitor(mic, false).unwrap();
+    rig.expect([0.2; 2], [0.3; 2]);
+    assert!(!rig.handle.channel(mic).unwrap().hear_in_monitor());
+    rig.handle.set_hear_in_monitor(mic, true).unwrap();
+    rig.handle.set_send_muted(music, STREAM, true).unwrap();
+    rig.expect([0.3; 2], [0.1; 2]);
+    rig.handle.set_send_muted(music, STREAM, false).unwrap();
+
+    rig.handle.set_solo(mic, true).unwrap();
+    rig.expect([0.1; 2], [0.3; 2]);
+    rig.handle.set_solo_scope(SoloScope::Both).unwrap();
+    rig.expect([0.1; 2], [0.1; 2]);
+    rig.handle.set_solo(music, true).unwrap();
+    rig.expect([0.3; 2], [0.3; 2]);
+    rig.handle.set_solo(mic, false).unwrap();
+    rig.handle.set_solo(music, false).unwrap();
+
+    rig.handle.set_muted(mic, true).unwrap();
+    rig.expect([0.2; 2], [0.2; 2]);
+    // Removing a soloed channel must not leave the others shut out.
+    rig.handle.set_solo(mic, true).unwrap();
+    rig.expect([0.0; 2], [0.0; 2]);
+    rig.handle.remove_channel(mic).unwrap();
+    rig.expect([0.2; 2], [0.2; 2]);
+}
+
+#[test]
+fn linked_faders_move_together() {
+    let rig = Rig::new();
+    let id = rig
+        .handle
+        .add_channel(ChannelConfig::new("", SourceConfig::None))
+        .unwrap();
+    rig.handle.set_fader(id, STREAM, -10.0).unwrap();
+    rig.handle.set_linked(id, true).unwrap();
+    rig.handle.set_fader(id, MONITOR, -5.0).unwrap();
+    let channel = rig.handle.channel(id).unwrap();
+    assert_eq!(channel.monitor.gain_db, -5.0);
+    assert_eq!(channel.stream.gain_db, -15.0);
+    rig.handle.set_fader(id, STREAM, 12.0).unwrap();
+    assert_eq!(rig.handle.channel(id).unwrap().monitor.gain_db, 12.0);
+}
+
+#[test]
+fn every_change_glides() {
+    let mut rig = Rig::new();
+    let id = rig.constant(0.8, 0.8);
+    let mut heard = Vec::new();
+    let mut step = |rig: &mut Rig| {
+        for _ in 0..4 {
+            rig.run(1);
+            heard.extend_from_slice(rig.mixer.output(STREAM));
+        }
+    };
+    step(&mut rig);
+    rig.handle.set_muted(id, true).unwrap();
+    step(&mut rig);
+    rig.handle.set_muted(id, false).unwrap();
+    step(&mut rig);
+    rig.handle.set_fader(id, STREAM, -20.0).unwrap();
+    step(&mut rig);
+    rig.handle.set_mix_muted(STREAM, true).unwrap();
+    step(&mut rig);
+    rig.handle.set_mix_muted(STREAM, false).unwrap();
+    step(&mut rig);
+    rig.handle.remove_channel(id).unwrap();
+    step(&mut rig);
+    assert_eq!(*heard.last().unwrap(), 0.0);
+    let left: Vec<f32> = heard.iter().step_by(2).copied().collect();
+    assert!(left.iter().any(|s| *s > 0.79));
+    let jump = left.windows(2).map(|w| (w[1] - w[0]).abs());
+    assert!(jump.fold(0.0, f32::max) < 0.01);
+}
+
+#[test]
+fn too_much_is_metered_and_limited_to_full_scale() {
+    let mut rig = Rig::new();
+    let a = rig.constant(0.9, 0.0);
+    rig.constant(0.9, 0.0);
+    rig.run(20);
+    assert_eq!(rig.level(STREAM), [1.0, 0.0]);
+    let meters = rig.handle.meters();
+    assert!((meters.stream.peak[0] - 1.8).abs() < 1e-4);
+    assert!((meters.stream.rms[0] - 1.8).abs() < 1e-4);
+    assert_eq!(meters.stream.peak[1], 0.0);
+    assert!(meters.stream.clipped > 0);
+    assert_eq!(meters.channels[0].0, a);
+    assert!((meters.channels[0].1.peak[0] - 0.9).abs() < 1e-4);
+    assert_eq!(meters.channels[0].1.clipped, 0);
+}
+
+/// Multiplies, counts, and remembers how it was prepared.
+struct Gain {
+    factor: f32,
+    latency: usize,
+    prepared: Option<(u32, u16, usize)>,
+    alive: Arc<AtomicUsize>,
+}
+
+impl Gain {
+    fn new(factor: f32, alive: &Arc<AtomicUsize>) -> Box<Self> {
+        alive.fetch_add(1, Ordering::Relaxed);
+        Box::new(Self {
+            factor,
+            latency: 48,
+            prepared: None,
+            alive: alive.clone(),
+        })
+    }
+}
+
+impl Drop for Gain {
+    fn drop(&mut self) {
+        self.alive.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Processor for Gain {
+    fn prepare(&mut self, sample_rate: u32, channels: u16, max_block: usize) {
+        self.prepared = Some((sample_rate, channels, max_block));
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        assert_eq!(self.prepared, Some((48_000, 2, 240)));
+        assert_eq!(samples.len(), 480);
+        samples.iter_mut().for_each(|s| *s *= self.factor);
+    }
+
+    fn latency_samples(&self) -> usize {
+        self.latency
+    }
+}
+
+#[test]
+fn processors_run_where_they_belong_and_are_dropped_outside_the_mix() {
+    let mut rig = Rig::new();
+    let alive = Arc::new(AtomicUsize::new(0));
+    let id = rig.constant(0.1, 0.1);
+    rig.handle
+        .set_processor(id, Some(Gain::new(2.0, &alive)))
+        .unwrap();
+    rig.handle
+        .set_mix_processor(STREAM, Some(Gain::new(3.0, &alive)))
+        .unwrap();
+    rig.expect([0.2; 2], [0.6; 2]);
+    assert_eq!(rig.handle.processor_latency(id), Some(48));
+    assert_eq!(rig.handle.mix_processor_latency(STREAM), 48);
+
+    // Broken output is silenced instead of poisoning the mix.
+    rig.handle
+        .set_processor(id, Some(Gain::new(f32::NAN, &alive)))
+        .unwrap();
+    rig.expect([0.0; 2], [0.0; 2]);
+    assert_eq!(alive.load(Ordering::Relaxed), 2, "the first one is gone");
+    rig.handle.set_processor(id, None).unwrap();
+    rig.handle.set_mix_processor(STREAM, None).unwrap();
+    rig.expect([0.1; 2], [0.1; 2]);
+    assert_eq!(alive.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.handle.processor_latency(id), Some(0));
+
+    rig.handle
+        .set_processor(id, Some(Gain::new(1.0, &alive)))
+        .unwrap();
+    rig.handle.remove_channel(id).unwrap();
+    rig.settle();
+    assert_eq!(alive.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn commands_take_effect_in_order_and_together() {
+    let mut rig = Rig::new();
+    let id = rig.constant(1.0, 1.0);
+    // More changes than fit into one block's queue would, all before the mixer runs once.
+    for i in 0..900 {
+        rig.handle.set_fader(id, STREAM, -(i % 60) as f32).unwrap();
+    }
+    rig.handle.set_fader(id, STREAM, -6.0).unwrap();
+    rig.handle.set_fader(id, MONITOR, -12.0).unwrap();
+    rig.expect([db_to_gain(-12.0); 2], [db_to_gain(-6.0); 2]);
+
+    // Add, change and remove within one block.
+    let ghost = rig
+        .handle
+        .add_channel(ChannelConfig::new(
+            "",
+            SourceConfig::Tone {
+                frequency: 100.0,
+                level_db: 0.0,
+            },
+        ))
+        .unwrap();
+    rig.handle.set_solo(ghost, true).unwrap();
+    rig.handle.remove_channel(ghost).unwrap();
+    rig.expect([db_to_gain(-12.0); 2], [db_to_gain(-6.0); 2]);
+    assert!(matches!(
+        rig.handle.set_solo(ghost, true),
+        Err(AudioError::UnknownChannel(_))
+    ));
+}
+
+#[test]
+fn a_queue_nobody_empties_is_an_error_and_not_a_hang() {
+    let rig = Rig::new();
+    let result = (0..2_000).try_for_each(|_| rig.handle.set_mix_fader(STREAM, 0.0));
+    assert!(matches!(result, Err(AudioError::EngineBusy)));
+    let handle = rig.handle.clone();
+    drop(rig);
+    assert!(matches!(
+        handle.set_mix_fader(STREAM, 0.0),
+        Err(AudioError::EngineStopped)
+    ));
+}
+
+#[test]
+fn a_configuration_is_applied_and_read_back() {
+    let mut rig = Rig::new();
+    let kept = rig.constant(0.5, 0.5);
+    let dropped = rig.constant(0.25, 0.25);
+    let mut config = rig.handle.config();
+    config.channels.retain(|channel| channel.id != dropped);
+    config.channels[0].stream.gain_db = -6.0206;
+    config.channels.insert(
+        0,
+        ChannelConfig {
+            id: ChannelId(77),
+            muted: true,
+            ..ChannelConfig::new(
+                "Tone",
+                SourceConfig::Tone {
+                    frequency: 440.0,
+                    level_db: 0.0,
+                },
+            )
+        },
+    );
+    config.stream.muted = false;
+    rig.handle.apply_config(config.clone()).unwrap();
+    assert_eq!(rig.handle.config(), config);
+    // The kept channel goes on playing what was pushed before.
+    rig.expect([0.5; 2], [0.25; 2]);
+
+    rig.handle.move_channel(kept, 0).unwrap();
+    let order: Vec<_> = rig.handle.config().channels.iter().map(|c| c.id).collect();
+    assert_eq!(order, [kept, ChannelId(77)]);
+    let order: Vec<_> = rig.handle.meters().channels.iter().map(|c| c.0).collect();
+    assert_eq!(order, [kept, ChannelId(77)]);
+
+    rig.handle.apply_config(MixerConfig::default()).unwrap();
+    rig.expect([0.0; 2], [0.0; 2]);
+}
+
+#[test]
+fn limits_and_misuse_are_errors() {
+    let mut rig = Rig::new();
+    let handle = rig.handle.clone();
+    let id = handle
+        .add_channel(ChannelConfig::new("Mic", SourceConfig::default_input()))
+        .unwrap();
+    let push = |id| handle.push_source(id, PushSpec::live(AudioFormat::STEREO_48K));
+    assert!(matches!(push(id), Err(AudioError::NotAPushChannel(_))));
+    assert!(matches!(
+        push(ChannelId(99)),
+        Err(AudioError::UnknownChannel(_))
+    ));
+    assert!(handle.set_input_gain(id, f32::NAN).is_err());
+    handle.set_input_gain(id, 1e9).unwrap();
+    assert_eq!(handle.channel(id).unwrap().input_gain_db, 12.0);
+    let twin = ChannelConfig {
+        id,
+        ..ChannelConfig::new("", SourceConfig::None)
+    };
+    assert!(matches!(
+        handle.add_channel(twin),
+        Err(AudioError::DuplicateChannel(_))
+    ));
+    for _ in 1..MAX_CHANNELS {
+        handle
+            .add_channel(ChannelConfig::new("", SourceConfig::None))
+            .unwrap();
+    }
+    assert!(matches!(
+        handle.add_channel(ChannelConfig::new("", SourceConfig::None)),
+        Err(AudioError::LimitReached { .. })
+    ));
+    rig.settle();
+    assert!(
+        handle
+            .tap(TapPoint::ChannelPreFader(ChannelId(999)))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_push_source_closes_when_its_channel_moves_on() {
+    let mut rig = Rig::new();
+    let id = rig
+        .handle
+        .add_channel(ChannelConfig::new("", SourceConfig::push("soundpad")))
+        .unwrap();
+    assert_eq!(rig.handle.channel_for_key("soundpad"), Some(id));
+    assert_eq!(rig.handle.channel_for_key("other"), None);
+    let spec = PushSpec::fed(AudioFormat::STEREO_48K);
+    let first = rig.handle.push_source(id, spec).unwrap();
+    let mut second = rig.handle.push_source(id, spec).unwrap();
+    rig.settle();
+    assert!(first.is_closed());
+    assert!(!second.is_closed());
+    second.push_i16(&[16_384; 960]);
+    assert_eq!(second.buffered_frames(), 480);
+    rig.run(1);
+    assert!(rig.level(STREAM)[0] > 0.4);
+    rig.settle();
+    assert_eq!(second.buffered_frames(), 0, "played out");
+    rig.handle.set_source(id, SourceConfig::None).unwrap();
+    rig.settle();
+    assert!(second.is_closed());
+}
+
+#[test]
+fn taps_carry_the_right_signal() {
+    let mut rig = Rig::new();
+    let id = rig.constant(0.5, 0.5);
+    rig.handle.set_fader(id, STREAM, -6.0206).unwrap();
+    rig.handle.set_send_muted(id, MONITOR, true).unwrap();
+    rig.handle.set_mix_fader(STREAM, -6.0206).unwrap();
+    rig.settle();
+    let tap = |point| rig.handle.tap(point).unwrap();
+    let taps = [
+        (tap(TapPoint::ChannelPreFader(id)), 0.5),
+        (tap(TapPoint::ChannelPostFader(id, STREAM)), 0.25),
+        (tap(TapPoint::ChannelPostFader(id, MONITOR)), 0.0),
+        (tap(TapPoint::Mix(STREAM)), 0.125),
+        (tap(TapPoint::Mix(MONITOR)), 0.0),
+    ];
+    rig.run(20);
+    for (tap, level) in &taps {
+        let chunks: Vec<_> = tap.receiver().drain().collect();
+        assert_eq!(chunks.len(), 10);
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[1].pts() - pair[0].pts(), Duration::from_millis(10));
+        }
+        assert!(
+            chunks
+                .iter()
+                .flat_map(|chunk| chunk.samples())
+                .all(|s| (s - level).abs() < 1e-4)
+        );
+        assert_eq!(tap.dropped_frames(), 0);
+    }
+    // Removing the channel ends its taps and no other.
+    rig.handle.remove_channel(id).unwrap();
+    rig.settle();
+    for (tap, _) in &taps[..3] {
+        tap.receiver().drain().for_each(drop);
+        assert!(tap.receiver().is_disconnected());
+    }
+    assert!(!taps[3].0.receiver().is_disconnected());
+}
+
+#[test]
+fn dropped_taps_make_room_for_new_ones() {
+    let mut rig = Rig::new();
+    for _ in 0..200 {
+        let tap = rig.handle.tap(TapPoint::Mix(STREAM)).unwrap();
+        rig.run(1);
+        drop(tap);
+        rig.run(1);
+    }
+}
