@@ -1,0 +1,11 @@
+[package]
+name = "rizzy-deck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+nsh-platform-gpui.workspace = true
+nsh-core.workspace = true
+nsh-base.workspace = true

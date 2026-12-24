@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# One GPUI for both frameworks: GPUI Kit on its GPUI Fast backend, which is the
+# GPUI that Native Shell's GPUI backend (nsh-platform-gpui) draws with.
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+nsh-platform-gpui = { version = "0.11.0", default-features = false, features = ["svg"] }
+nsh-core = "0.11.0"
+nsh-base = "0.11.0"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
