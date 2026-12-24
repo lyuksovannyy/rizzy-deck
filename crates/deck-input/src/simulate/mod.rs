@@ -50,11 +50,13 @@ pub trait InputSimulator: Send {
     /// that are stuck for another reason.
     fn key_up(&mut self, key: Key) -> Result<()>;
 
-    /// Presses and releases a key.
+    /// Presses and releases a key. A key that is held is released and pressed again, so that
+    /// applications see one more press, and stays held.
     fn key_tap(&mut self, key: Key) -> Result<()>;
 
     /// Presses a shortcut like a person: modifiers down, the key or button, modifiers up. Modifiers
-    /// that are held already stay held.
+    /// that are held already stay held, and so does the key or button, see
+    /// [`key_tap`](Self::key_tap).
     fn shortcut(&mut self, shortcut: Shortcut) -> Result<()>;
 
     /// Types text, any Unicode. `\n` is Enter and `\t` is Tab. Modifiers held through this
@@ -67,7 +69,8 @@ pub trait InputSimulator: Send {
     /// Lets go of a mouse button.
     fn button_up(&mut self, button: MouseButton) -> Result<()>;
 
-    /// Clicks a mouse button once.
+    /// Clicks a mouse button once. A button that is held is released and pressed again, and stays
+    /// held.
     fn button_click(&mut self, button: MouseButton) -> Result<()>;
 
     /// Moves the pointer to a position on a display or the desktop.
@@ -137,13 +140,15 @@ pub enum TextMethod {
     Auto,
     /// The `virtual-keyboard-v1` Wayland protocol (Sway, Hyprland and others).
     VirtualKeyboard,
-    /// The fake input protocol of KWin (KDE Plasma).
+    /// The fake input protocol of KWin (KDE Plasma 6.6 and later).
     KwinFakeInput,
     /// XTEST with borrowed keycodes (X11).
     X11,
     /// The keys of a US keyboard. The active layout has to be US.
     UsKeys,
-    /// The RemoteDesktop portal, which asks the person for permission.
+    /// The RemoteDesktop portal, which asks the person for permission. It types any text on KDE
+    /// Plasma 6.6 and later. The others lose characters without an error, so there it only takes
+    /// ASCII while the active layout is US.
     Portal,
     /// Copies the text and presses the paste shortcut.
     ClipboardPaste,
@@ -362,6 +367,11 @@ impl<B: Backend> InputSimulator for Simulator<B> {
     }
 
     fn key_tap(&mut self, key: Key) -> Result<()> {
+        if self.keys.contains(&key) {
+            self.key_up(key)?;
+            self.hold();
+            return self.key_down(key);
+        }
         self.key_down(key)?;
         self.hold();
         self.key_up(key)
@@ -415,6 +425,11 @@ impl<B: Backend> InputSimulator for Simulator<B> {
     }
 
     fn button_click(&mut self, button: MouseButton) -> Result<()> {
+        if self.buttons.contains(&button) {
+            self.button_up(button)?;
+            self.hold();
+            return self.button_down(button);
+        }
         self.button_down(button)?;
         self.hold();
         self.button_up(button)
@@ -548,6 +563,37 @@ mod tests {
             s.backend_ref().events(),
             [K(Key::A, true), K(Key::A, false)]
         );
+    }
+
+    #[test]
+    fn taps_press_held_keys_again() {
+        let mut s = simulator();
+        s.key_down(Key::W).unwrap();
+        s.button_down(MouseButton::Left).unwrap();
+        s.backend_ref().take();
+        s.key_tap(Key::W).unwrap();
+        s.button_click(MouseButton::Left).unwrap();
+        s.shortcut("Shift+W".parse().unwrap()).unwrap();
+        assert_eq!(
+            s.backend_ref().take(),
+            [
+                K(Key::W, false),
+                K(Key::W, true),
+                Button(MouseButton::Left, false),
+                Button(MouseButton::Left, true),
+                K(Key::ShiftLeft, true),
+                K(Key::W, false),
+                K(Key::W, true),
+                K(Key::ShiftLeft, false),
+            ]
+        );
+        assert_eq!(s.held_keys(), [Key::W]);
+        assert_eq!(s.held_buttons(), [MouseButton::Left]);
+
+        // If it cannot be pressed again, it does not count as held.
+        s.backend_ref().fail_on(Some(K(Key::W, true)));
+        assert!(s.key_tap(Key::W).is_err());
+        assert!(s.held_keys().is_empty());
     }
 
     #[test]

@@ -5,6 +5,11 @@
 //! desktop: KWin, Mutter, wlroots, Hyprland and the libinput driver of X.Org all stretch such a
 //! device over the rectangle around all displays.
 //!
+//! A desktop does not keep the order of events from different devices if it reads them late. So the
+//! backend waits up to 25 ms whenever the device changes, for example between Ctrl and a click or
+//! between a click and [`move_to`](Backend::move_to), and once more when it is dropped. A desktop
+//! that hangs for longer than that can still mix up the order or miss the last event.
+//!
 //! Other parts of the app that read `/dev/input`, such as global shortcuts, can tell these devices
 //! by [`DEVICE_NAME_PREFIX`] and ignore them.
 
@@ -39,7 +44,8 @@ const UINPUT: &str = "/dev/uinput";
 const SETTLE: Duration = Duration::from_millis(300);
 
 /// How long the compositor may take to read an event that was already written. Text can go another
-/// way than keys, and must not overtake them.
+/// way than keys, and must not overtake them. The same goes for events of two devices: libinput
+/// reads all that one device has before it looks at the next.
 const CATCH_UP: Duration = Duration::from_millis(25);
 
 /// The uinput [`Backend`].
@@ -53,9 +59,17 @@ struct Devices {
     mouse: VirtualDevice,
     pointer: VirtualDevice,
     ready_at: Instant,
-    last_event: Option<Instant>,
+    /// When the last event was written, and to which device.
+    last_event: Option<(Instant, Target)>,
     last_abs: Option<(i32, i32)>,
     wheel: Wheel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Keyboard,
+    Mouse,
+    Pointer,
 }
 
 /// The wheels, in the 120ths of a notch that `REL_WHEEL_HI_RES` counts.
@@ -205,21 +219,25 @@ impl Devices {
         })
     }
 
-    /// Waits until the desktop knows the devices, and notes that an event follows.
-    fn ready(&mut self) {
+    /// Waits until an event for this device can follow: the desktop has to know the devices and to
+    /// have read the events of the others.
+    fn ready(&mut self, target: Target) {
         std::thread::sleep(self.ready_at.saturating_duration_since(Instant::now()));
-        self.last_event = Some(Instant::now());
+        if self.last_event.is_some_and(|(_, last)| last != target) {
+            self.catch_up();
+        }
+        self.last_event = Some((Instant::now(), target));
     }
 
     /// Waits until the compositor has read what was written.
     fn catch_up(&self) {
-        if let Some(at) = self.last_event {
+        if let Some((at, _)) = self.last_event {
             std::thread::sleep(CATCH_UP.saturating_sub(at.elapsed()));
         }
     }
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
-        self.ready();
+        self.ready(Target::Keyboard);
         let event = InputEvent::new(EventType::KEY.0, key.to_evdev(), down.into());
         self.keyboard.emit(&[event]).map_err(write_error)
     }
@@ -229,13 +247,13 @@ impl Devices {
             backend: "uinput",
             button,
         })?;
-        self.ready();
+        self.ready(Target::Mouse);
         let event = InputEvent::new(EventType::KEY.0, code, down.into());
         self.mouse.emit(&[event]).map_err(write_error)
     }
 
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
-        self.ready();
+        self.ready(Target::Pointer);
         let event =
             |code: AbsoluteAxisCode, value| InputEvent::new(EventType::ABSOLUTE.0, code.0, value);
         if self.last_abs == Some((x, y)) {
@@ -260,12 +278,19 @@ impl Devices {
         if moves.is_empty() {
             return Ok(());
         }
-        self.ready();
+        self.ready(Target::Mouse);
         let events: Vec<InputEvent> = moves
             .iter()
             .map(|(code, value)| InputEvent::new(EventType::RELATIVE.0, code.0, *value))
             .collect();
         self.mouse.emit(&events).map_err(write_error)
+    }
+}
+
+impl Drop for Devices {
+    /// The kernel throws away what nobody has read when a device goes away.
+    fn drop(&mut self) {
+        self.catch_up();
     }
 }
 

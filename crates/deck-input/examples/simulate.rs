@@ -54,7 +54,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => return Err("see the comment at the top of examples/simulate.rs".into()),
     }
-    // The devices go away with this process, and the desktop needs a moment to read the last event.
-    std::thread::sleep(Duration::from_millis(100));
     Ok(())
 }

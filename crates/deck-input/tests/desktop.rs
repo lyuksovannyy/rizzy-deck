@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, EventMask,
-    InputFocus, KeyButMask, PropMode,
+    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, InputFocus, KeyButMask, PropMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -445,5 +445,40 @@ fn x11_pointer_and_wheel() {
     becomes((true, true));
     input.release_all().unwrap();
     becomes((false, false));
+
+    // A window under the pointer gets the wheel as buttons.
+    let window = x.generate_id().unwrap();
+    let aux = CreateWindowAux::new()
+        .override_redirect(1)
+        .event_mask(EventMask::BUTTON_PRESS | EventMask::EXPOSURE);
+    x.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        0,
+        0,
+        300,
+        300,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &aux,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    x.map_window(window).unwrap().check().unwrap();
+    input.move_abs(&DisplaySelector::Primary, position).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
     input.scroll(-1.0, 2.0).unwrap();
+    let mut buttons = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while buttons.len() < 3 && Instant::now() < deadline {
+        match x.poll_for_event().unwrap() {
+            Some(Event::ButtonPress(event)) => buttons.push(event.detail),
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(buttons, [5, 5, 6]);
 }

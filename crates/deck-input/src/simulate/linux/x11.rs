@@ -103,6 +103,16 @@ fn coordinate(value: f64) -> i16 {
     value.floor().clamp(i16::MIN.into(), i16::MAX.into()) as i16
 }
 
+/// The wheel is four buttons that click once per notch: up, down, left and right.
+fn wheel_buttons(dx: i32, dy: i32) -> impl Iterator<Item = u8> {
+    [(dy, 4, 5), (dx, 6, 7)]
+        .into_iter()
+        .flat_map(|(count, back, forward)| {
+            let button = if count < 0 { back } else { forward };
+            std::iter::repeat_n(button, count.unsigned_abs() as usize)
+        })
+}
+
 fn press_key(connection: &Xtest, key: Key, down: bool) -> Result<()> {
     let kind = if down {
         KEY_PRESS_EVENT
@@ -151,15 +161,8 @@ impl Backend for XtestBackend {
     }
 
     fn scroll(&mut self, dx: f64, dy: f64) -> Result<()> {
-        // The wheel is four buttons that click once per notch.
-        let (x, y) = (self.wheel.0.take(dx), self.wheel.1.take(dy));
-        for (count, back, forward) in [(y, 4, 5), (x, 6, 7)] {
-            let button = if count < 0 { back } else { forward };
-            for _ in 0..count.abs() {
-                self.connection.click(button)?;
-            }
-        }
-        Ok(())
+        let notches = (self.wheel.0.take(dx), self.wheel.1.take(dy));
+        wheel_buttons(notches.0, notches.1).try_for_each(|button| self.connection.click(button))
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
@@ -284,6 +287,14 @@ mod tests {
     fn keycodes_are_evdev_plus_eight() {
         assert_eq!(keycode(Key::Escape).unwrap(), 9);
         assert_eq!(keycode(Key::A).unwrap(), 38);
+    }
+
+    #[test]
+    fn wheel_buttons_have_a_direction() {
+        let buttons = |dx, dy| wheel_buttons(dx, dy).collect::<Vec<_>>();
+        assert_eq!(buttons(-1, 2), [5, 5, 6]);
+        assert_eq!(buttons(3, -1), [4, 7, 7, 7]);
+        assert!(buttons(0, 0).is_empty());
     }
 
     #[test]

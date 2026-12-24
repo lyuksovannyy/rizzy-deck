@@ -7,6 +7,8 @@ use deck_input::simulate::linux::uinput::{DEVICE_NAME_PREFIX, UinputBackend, che
 use deck_input::{DisplaySelector, InputSimulator, Position, Simulator, TextOptions};
 use evdev::{Device, EventType};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Opens and grabs a device. udev needs a moment to give access to it.
@@ -105,4 +107,75 @@ fn events_come_out_of_the_kernel() {
     drop(input);
     // The kernel reports releases too when a device goes away, so the device is what matters.
     assert!(Device::open(&nodes[0]).is_err());
+}
+
+/// Reads the devices like a desktop that is busy: when something arrives it waits for `stall`, and
+/// then it empties one device after the other, as libinput does. Returns all key and button codes
+/// with their values, and `ABS_X` moves as (0, 0).
+fn read_late(
+    mut devices: [Device; 3],
+    stall: Duration,
+    done: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<(u16, i32)>> {
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        loop {
+            let last = done.load(Ordering::SeqCst);
+            std::thread::sleep(stall);
+            for device in &mut devices {
+                // The device is gone once the simulator is, and with it what was not read.
+                let Ok(events) = device.fetch_events() else {
+                    continue;
+                };
+                all.extend(events.filter_map(|event| match event.event_type() {
+                    EventType::KEY => Some((event.code(), event.value())),
+                    EventType::ABSOLUTE if event.code() == 0 => Some((0, 0)),
+                    _ => None,
+                }));
+            }
+            if last {
+                return all;
+            }
+        }
+    })
+}
+
+#[test]
+#[ignore = "needs write access to /dev/uinput and read access to /dev/input"]
+fn a_busy_desktop_sees_events_in_order() {
+    let backend = UinputBackend::open(TextOptions::default()).unwrap();
+    let mut input = Simulator::new(backend, Duration::from_millis(1));
+    let nodes = input.backend_mut().nodes().unwrap();
+    let devices = nodes.each_ref().map(|node| grab(node));
+    let done = Arc::new(AtomicBool::new(false));
+    let reader = read_late(devices, Duration::from_millis(15), done.clone());
+
+    let (control, left, right) = (Key::ControlLeft.to_evdev(), 272, 273);
+    input.shortcut("Ctrl+MouseRight".parse().unwrap()).unwrap();
+    input.button_click(MouseButton::Left).unwrap();
+    let corner = Position::Fraction { x: 0.1, y: 0.1 };
+    input.move_abs(&DisplaySelector::Desktop, corner).unwrap();
+    input.button_click(MouseButton::Left).unwrap();
+    // The last events come before the devices go away.
+    input.key_tap(Key::F24).unwrap();
+    drop(input);
+    done.store(true, Ordering::SeqCst);
+
+    let f24 = Key::F24.to_evdev();
+    assert_eq!(
+        reader.join().unwrap(),
+        [
+            (control, 1),
+            (right, 1),
+            (right, 0),
+            (control, 0),
+            (left, 1),
+            (left, 0),
+            (0, 0),
+            (left, 1),
+            (left, 0),
+            (f24, 1),
+            (f24, 0),
+        ]
+    );
 }
