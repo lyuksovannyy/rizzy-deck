@@ -14,7 +14,7 @@
 //! Not supported: WMA, AC-3, MIDI, and AAC with gain control or prediction. HE-AAC is decoded, if at
 //! all, without its high band. Such files give [`DecodeError::Unsupported`].
 
-use crate::resample::{ResampleError, STEREO, StreamResampler};
+use crate::resample::{RATES, ResampleError, STEREO, StreamResampler};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -346,6 +346,13 @@ impl FileDecoder {
                 return Err(DecodeError::Damaged {
                     path: self.path.clone(),
                     reason: "it has no sample rate or no channels".into(),
+                });
+            }
+            // Whatever comes later allocates by the rate, and the header can state anything.
+            if !RATES.contains(&rate) {
+                return Err(DecodeError::Unsupported {
+                    path: self.path.clone(),
+                    reason: format!("it has a sample rate of {rate} Hz"),
                 });
             }
             if self.rate != 0 && self.rate != rate {
@@ -770,6 +777,22 @@ mod tests {
         assert!(matches!(missing, DecodeError::Io { .. }));
         let empty = ramp_wav(dir.path(), "empty.wav", 48_000, 2, 0);
         assert!(matches!(probe(&empty), Err(DecodeError::Empty(_))));
+    }
+
+    #[test]
+    fn an_absurd_sample_rate_is_refused_and_an_odd_one_is_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        for rate in [1, 999, 768_001, 199_999_991] {
+            let path = ramp_wav(dir.path(), "absurd.wav", rate, 2, 4_800);
+            let error = probe(&path).unwrap_err();
+            assert!(matches!(error, DecodeError::Unsupported { .. }), "{error}");
+            assert!(error.to_string().contains(&format!("{rate} Hz")), "{error}");
+            assert!(SoundReader::open(&path, 48_000).is_err());
+            assert!(crate::Waveform::compute(&path).is_err());
+        }
+        let path = ramp_wav(dir.path(), "odd.wav", 48_001, 2, 4_800);
+        let samples = read(&path, 48_000, Duration::ZERO, None);
+        assert_eq!(samples.len() / 2, 4_800);
     }
 
     #[test]

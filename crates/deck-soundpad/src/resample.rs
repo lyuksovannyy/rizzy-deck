@@ -1,14 +1,21 @@
 //! Streaming sample-rate conversion for the decoder side (never the audio callback).
 //!
-//! Wraps rubato's FFT resampler so that a clip fed in arbitrary pieces comes out aligned with its
-//! input to within a frame: the filter's start-up delay is removed and exactly `ceil(frames * out / in)` frames are
+//! Wraps rubato so that a clip fed in arbitrary pieces comes out aligned with its input to within a
+//! frame: the filter's start-up delay is removed and exactly `ceil(frames * out / in)` frames are
 //! produced once the input has ended.
+//!
+//! Usual rates go through the FFT resampler. Its size follows from the reduced ratio of the rates, so
+//! rates without a large common divisor use sinc interpolation, whose size does not.
 
 use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Indexing, Resampler as _};
+use rubato::{Async, Fft, FixedAsync, FixedSync, Indexing, Resampler, SincInterpolationParameters};
+use std::ops::RangeInclusive;
 
 /// Interleaved stereo: every buffer in this crate holds two samples per frame.
 pub(crate) const STEREO: usize = 2;
+
+/// The rates that make sense for sound. Anything else is a damaged or hostile header.
+pub(crate) const RATES: RangeInclusive<u32> = 1_000..=768_000;
 
 /// The resampler could not be built or run for the given rates.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -27,9 +34,11 @@ pub(crate) struct StreamResampler {
     from: u32,
     to: u32,
     // `None` when the rates are equal: samples pass through.
-    fft: Option<Box<Fft<f32>>>,
+    engine: Option<Engine>,
     pending: Vec<f32>,
     scratch: Vec<f32>,
+    /// Frames of the filter's start-up at the beginning of the output, and how many are still to come.
+    delay: usize,
     skip: usize,
     frames_in: u64,
     frames_out: u64,
@@ -37,32 +46,58 @@ pub(crate) struct StreamResampler {
 
 impl StreamResampler {
     const CHUNK: usize = 1024;
+    /// The longest FFT to use: 44.1 kHz to 48 kHz reduces to 147:160, odd rates hardly at all.
+    const MAX_FFT: u32 = 4_096;
 
     pub(crate) fn new(from: u32, to: u32) -> Result<Self, ResampleError> {
         let mut resampler = Self {
             from,
             to,
-            fft: None,
+            engine: None,
             pending: Vec::new(),
             scratch: Vec::new(),
+            delay: 0,
             skip: 0,
             frames_in: 0,
             frames_out: 0,
         };
         if from != to {
-            let fft = Fft::new(
-                from as usize,
-                to as usize,
-                Self::CHUNK,
-                STEREO,
-                FixedSync::Both,
-            )
-            .map_err(|error| resampler.error(error))?;
-            resampler.scratch = vec![0.0; fft.output_frames_max() * STEREO];
-            resampler.skip = fft.output_delay();
-            resampler.fft = Some(Box::new(fft));
+            if let Some(rate) = [from, to].into_iter().find(|rate| !RATES.contains(rate)) {
+                return Err(resampler.error(format!("{rate} Hz is out of range")));
+            }
+            let built = if from.max(to) / common_divisor(from, to) <= Self::MAX_FFT {
+                Self::fft(from, to)
+            } else {
+                Self::sinc(from, to)
+            };
+            let (engine, delay) = built.map_err(|error| resampler.error(error))?;
+            resampler.scratch = vec![0.0; engine.output_frames_max() * STEREO];
+            resampler.delay = delay;
+            resampler.skip = delay;
+            resampler.engine = Some(engine);
         }
         Ok(resampler)
+    }
+
+    fn fft(from: u32, to: u32) -> Result<(Engine, usize), EngineError> {
+        let (from, to) = (from as usize, to as usize);
+        let fft = Fft::new(from, to, Self::CHUNK, STEREO, FixedSync::Both)?;
+        let delay = fft.output_delay();
+        Ok((Box::new(fft), delay))
+    }
+
+    fn sinc(from: u32, to: u32) -> Result<(Engine, usize), EngineError> {
+        // The filter is measured in input frames, so it has to grow with the amount of downsampling.
+        // The limit keeps it at a few megabytes.
+        let length = 256 * from.div_ceil(to).min(16) as usize;
+        let parameters = SincInterpolationParameters::default().sinc_len(length);
+        let ratio = f64::from(to) / f64::from(from);
+        let input = FixedAsync::Input;
+        let sinc = Async::new_sinc(ratio, 1.0, &parameters, Self::CHUNK, STEREO, input)?;
+        // `output_delay` (5.1.1) rounds down and leaves out that the first output is already one step
+        // into the input.
+        let delay = (length as f64 / 2.0 * ratio - 1.0).round().max(0.0);
+        Ok((Box::new(sinc), delay as usize))
     }
 
     /// Forgets everything fed so far, ready for another clip.
@@ -70,9 +105,9 @@ impl StreamResampler {
         self.pending.clear();
         self.frames_in = 0;
         self.frames_out = 0;
-        if let Some(fft) = &mut self.fft {
-            fft.reset();
-            self.skip = fft.output_delay();
+        if let Some(engine) = &mut self.engine {
+            engine.reset();
+            self.skip = self.delay;
         }
     }
 
@@ -80,7 +115,12 @@ impl StreamResampler {
     pub(crate) fn push(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<(), ResampleError> {
         debug_assert!(input.len().is_multiple_of(STEREO));
         self.frames_in += (input.len() / STEREO) as u64;
-        let Some(chunk) = self.fft.as_ref().map(|fft| fft.input_frames_next()) else {
+        // The same for every chunk, because both engines are built with a fixed input size.
+        let chunk = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.input_frames_next());
+        let Some(chunk) = chunk else {
             out.extend_from_slice(input);
             return Ok(());
         };
@@ -96,7 +136,7 @@ impl StreamResampler {
 
     /// Ends the input and appends the frames still inside the filter.
     pub(crate) fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), ResampleError> {
-        if self.fft.is_none() {
+        if self.engine.is_none() {
             return Ok(());
         }
         let expected =
@@ -124,10 +164,10 @@ impl StreamResampler {
     ) -> Result<(), ResampleError> {
         let (from, to) = (self.from, self.to);
         let fail = |reason: String| ResampleError { from, to, reason };
-        let Some(fft) = &mut self.fft else {
+        let Some(engine) = &mut self.engine else {
             return Ok(());
         };
-        let frames = partial.unwrap_or_else(|| fft.input_frames_next());
+        let frames = partial.unwrap_or_else(|| engine.input_frames_next());
         let capacity = self.scratch.len() / STEREO;
         let input = &self.pending[start..start + frames * STEREO];
         let input =
@@ -138,7 +178,7 @@ impl StreamResampler {
         if let Some(partial) = partial {
             indexing = indexing.partial_len(partial);
         }
-        let (_, written) = fft
+        let (_, written) = engine
             .process_into_buffer(&input, &mut output, Some(&indexing))
             .map_err(|e| fail(e.to_string()))?;
         let skipped = self.skip.min(written);
@@ -155,6 +195,13 @@ impl StreamResampler {
             reason: error.to_string(),
         }
     }
+}
+
+type Engine = Box<dyn Resampler<f32> + Send>;
+type EngineError = rubato::ResamplerConstructionError;
+
+fn common_divisor(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { common_divisor(b, a % b) }
 }
 
 #[cfg(test)]
@@ -183,7 +230,15 @@ mod tests {
 
     #[test]
     fn output_is_aligned_and_has_the_expected_length() {
-        for (from, to) in [(44_100, 48_000), (96_000, 48_000), (8_000, 48_000)] {
+        for (from, to, tolerance) in [
+            (44_100, 48_000, 1.0),
+            (96_000, 48_000, 1.0),
+            (8_000, 48_000, 1.0),
+            // These have no common divisor to speak of, so they use the other engine.
+            (48_001, 48_000, 0.51),
+            (44_099, 48_000, 0.51),
+            (767_999, 48_000, 0.51),
+        ] {
             let frames = from as usize / 2 + 17;
             let out = run(from, to, &sine(from, 440.0, frames), 333);
             let expected = (frames as u64 * u64::from(to)).div_ceil(u64::from(from)) as usize;
@@ -210,7 +265,10 @@ mod tests {
                 "{from} -> {to}"
             );
             let shift = shifted.atan2(in_phase) / angle(1);
-            assert!(shift.abs() < 1.0, "{from} -> {to}: off by {shift} frames");
+            assert!(
+                shift.abs() < tolerance,
+                "{from} -> {to}: off by {shift} frames"
+            );
             for (i, frame) in middle {
                 let fit = in_phase * angle(i).sin() + shifted * angle(i).cos();
                 assert!(
@@ -239,9 +297,24 @@ mod tests {
     }
 
     #[test]
+    fn odd_rates_take_little_memory_and_absurd_ones_are_refused() {
+        for (from, to) in [(767_999, 48_000), (48_000, 767_999), (1_000, 767_999)] {
+            let resampler = StreamResampler::new(from, to).unwrap();
+            let engine = resampler.engine.as_ref().unwrap();
+            assert_eq!(engine.input_frames_next(), StreamResampler::CHUNK);
+        }
+        for (from, to) in [(0, 48_000), (999, 48_000), (199_999_991, 48_000)] {
+            assert!(StreamResampler::new(from, to).is_err());
+            assert!(StreamResampler::new(to, from).is_err());
+        }
+    }
+
+    #[test]
     fn tiny_and_empty_clips_work() {
         assert!(run(44_100, 48_000, &[], 1).is_empty());
         assert_eq!(run(44_100, 48_000, &[0.5, 0.5], 1).len(), 2 * STEREO);
+        assert!(run(48_001, 48_000, &[], 1).is_empty());
+        assert_eq!(run(48_001, 48_000, &[0.5, 0.5], 1).len(), STEREO);
         assert_eq!(run(48_000, 48_000, &[0.1, 0.2], 1), [0.1, 0.2]);
     }
 }
