@@ -6,8 +6,8 @@
 
 use super::cursor::{BITMAP_LEN, CURSOR_LEN};
 use super::pipewire_stream::{Remote, Target, choice, run, serialize};
-use crate::source::{CaptureOptions, FrameRate, Size};
-use crate::stream::{Backend, Stage, spawn};
+use crate::source::{CameraEncoding, CameraFormat, CaptureOptions, FrameRate, Size};
+use crate::stream::{Backend, CaptureStream, Stage, spawn};
 use pipewire as pw;
 use pw::loop_::Timeout;
 use pw::properties::properties;
@@ -69,6 +69,40 @@ fn format(size: Size) -> Vec<u8> {
             }))),
         ),
     ];
+    serialize(
+        spa_sys::SPA_TYPE_OBJECT_Format,
+        ParamType::EnumFormat,
+        properties,
+    )
+    .unwrap()
+}
+
+/// One mode of a camera; MJPEG without a format.
+fn camera_mode(format: Option<VideoFormat>, size: Size, fps: u32) -> Vec<u8> {
+    let property = |key: FormatProperties, value| Property::new(key.as_raw(), value);
+    let id = |value| Value::Id(Id(value));
+    let subtype = match format {
+        Some(_) => MediaSubtype::Raw,
+        None => MediaSubtype::Mjpg,
+    };
+    let mut properties = vec![
+        property(FormatProperties::MediaType, id(MediaType::Video.as_raw())),
+        property(FormatProperties::MediaSubtype, id(subtype.as_raw())),
+        property(
+            FormatProperties::VideoSize,
+            Value::Rectangle(Rectangle {
+                width: size.width,
+                height: size.height,
+            }),
+        ),
+        property(
+            FormatProperties::VideoFramerate,
+            Value::Fraction(Fraction { num: fps, denom: 1 }),
+        ),
+    ];
+    if let Some(format) = format {
+        properties.push(property(FormatProperties::VideoFormat, id(format.as_raw())));
+    }
     serialize(
         spa_sys::SPA_TYPE_OBJECT_Format,
         ParamType::EnumFormat,
@@ -183,7 +217,10 @@ fn fill(stream: &Stream, size: Size, gray: Option<u8>, pointer: (i32, i32), with
     }
 }
 
-fn produce(orders: flume::Receiver<Order>, node: flume::Sender<u32>) {
+const NODE_NAME: &str = "deck-capture-test";
+
+/// Offers `modes` as a camera would, or behaves like a compositor if there are none.
+fn produce(orders: flume::Receiver<Order>, node: flume::Sender<u32>, modes: &[Vec<u8>]) {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None).unwrap();
     let context = pw::context::ContextRc::new(&main_loop, None).unwrap();
@@ -193,7 +230,8 @@ fn produce(orders: flume::Receiver<Order>, node: flume::Sender<u32>) {
         "deck-capture test",
         properties! {
             *pw::keys::MEDIA_CLASS => "Video/Source",
-            *pw::keys::NODE_NAME => "deck-capture-test",
+            *pw::keys::NODE_NAME => NODE_NAME,
+            *pw::keys::MEDIA_ROLE => if modes.is_empty() { "Screen" } else { "Camera" },
         },
     )
     .unwrap();
@@ -217,7 +255,9 @@ fn produce(orders: flume::Receiver<Order>, node: flume::Sender<u32>) {
             move |stream, (), id, param| {
                 if let Some(param) = param.filter(|_| id == ParamType::Format.as_raw()) {
                     let mut info = VideoInfoRaw::new();
-                    info.parse(param).unwrap();
+                    if info.parse(param).is_err() {
+                        return; // MJPEG
+                    }
                     let size = Size::new(info.size().width, info.size().height);
                     agreed.set(size);
                     update(stream, &buffers(size));
@@ -234,13 +274,18 @@ fn produce(orders: flume::Receiver<Order>, node: flume::Sender<u32>) {
         })
         .register()
         .unwrap();
-    let offer = format(size.get());
+    let own = [format(size.get())];
+    let offers = if modes.is_empty() { &own } else { modes };
+    let mut offers: Vec<&Pod> = offers
+        .iter()
+        .map(|bytes| Pod::from_bytes(bytes).unwrap())
+        .collect();
     stream
         .connect(
             Direction::Output,
             None,
             StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS,
-            &mut [Pod::from_bytes(&offer).unwrap()],
+            &mut offers,
         )
         .unwrap();
     let mut first = true;
@@ -249,6 +294,9 @@ fn produce(orders: flume::Receiver<Order>, node: flume::Sender<u32>) {
             .loop_()
             .iterate(Timeout::Finite(Duration::from_millis(10)));
         // One order at a time, and only when there is somebody to see it.
+        if orders.is_disconnected() && orders.is_empty() {
+            return;
+        }
         if !streaming.get() || agreed.get() != size.get() || next.borrow().is_some() {
             continue;
         }
@@ -268,29 +316,112 @@ fn produce(orders: flume::Receiver<Order>, node: flume::Sender<u32>) {
     }
 }
 
+fn screen(node: u32) -> Target {
+    Target::Screen {
+        node,
+        opaque: true,
+        draw_cursor: true,
+    }
+}
+
+fn open(target: Target, options: CaptureOptions) -> CaptureStream {
+    let options = CaptureOptions {
+        timeout: Duration::from_secs(5),
+        ..options
+    };
+    let own_options = options.clone();
+    spawn(Backend::Portal, &options, move |sink, stop| {
+        let remote = Remote { fd: None, target };
+        run(remote, &own_options, sink, stop, |_| {})
+    })
+    .unwrap()
+}
+
+#[test]
+#[ignore = "needs a running PipeWire daemon with a session manager"]
+fn pipewire_stream_below_one_frame_per_second() {
+    let (order, orders) = flume::unbounded();
+    let (node_tx, node_rx) = flume::bounded(1);
+    let producer = std::thread::spawn(move || produce(orders, node_tx, &[]));
+    let node = node_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let options = CaptureOptions {
+        frame_rate: FrameRate::new(1, 2),
+        ..CaptureOptions::default()
+    };
+    let stream = open(screen(node), options);
+    order.send(Order::Picture(10)).unwrap();
+    let red = |frame: &deck_core::media::VideoFrame| frame.data()[2];
+    let first = stream.next_frame(Duration::from_secs(5)).unwrap();
+    assert_eq!(red(&first), 10);
+    // The next one is due two seconds later, and is the newest of the others.
+    order.send(Order::Picture(20)).unwrap();
+    order.send(Order::Picture(30)).unwrap();
+    assert!(stream.next_frame(Duration::from_secs(1)).is_err());
+    let second = stream.next_frame(Duration::from_secs(5)).unwrap();
+    assert_eq!(red(&second), 30);
+    drop((stream, order));
+    producer.join().unwrap();
+}
+
+#[test]
+#[ignore = "needs a running PipeWire daemon with a session manager"]
+fn pipewire_camera_with_a_chosen_mode() {
+    let (small, large) = (Size::new(640, 480), Size::new(1280, 720));
+    let modes = [
+        camera_mode(Some(VideoFormat::YUY2), large, 10),
+        camera_mode(Some(VideoFormat::YUY2), small, 30),
+        camera_mode(Some(VideoFormat::NV12), small, 30),
+        camera_mode(None, large, 30),
+    ];
+    let (order, orders) = flume::unbounded();
+    let (node_tx, node_rx) = flume::bounded(1);
+    let producer = std::thread::spawn(move || produce(orders, node_tx, &modes));
+    node_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mode = |size, fps, encoding| {
+        Some(CameraFormat {
+            size,
+            frame_rate: FrameRate::new(fps, 1),
+            encoding,
+        })
+    };
+    for (camera_format, expected) in [
+        (mode(small, 30, CameraEncoding::Nv12), "NV12 30 fps"),
+        (mode(large, 10, CameraEncoding::Yuyv), "YUY2 10 fps"),
+        (mode(large, 30, CameraEncoding::Mjpeg), "MJPEG"),
+        (mode(small, 30, CameraEncoding::Yuyv), "YUY2 30 fps"),
+        // Not a mode of this camera: any other will do.
+        (mode(large, 30, CameraEncoding::Rgb), ""),
+    ] {
+        let target = Target::Camera {
+            name: Some(NODE_NAME.into()),
+        };
+        let size = camera_format.as_ref().map(|mode| mode.size);
+        let options = CaptureOptions {
+            camera_format,
+            ..CaptureOptions::default()
+        };
+        let info = open(target, options).info();
+        assert!(info.format.contains(expected), "{expected}: {info:?}");
+        if expected.contains("fps") {
+            assert_eq!(info.source_size, size);
+        }
+    }
+    drop(order);
+    producer.join().unwrap();
+}
+
 #[test]
 #[ignore = "needs a running PipeWire daemon with a session manager"]
 fn pipewire_stream_with_crop_pointer_and_resize() {
     let (order, orders) = flume::unbounded();
     let (node_tx, node_rx) = flume::bounded(1);
-    let producer = std::thread::spawn(move || produce(orders, node_tx));
+    let producer = std::thread::spawn(move || produce(orders, node_tx, &[]));
     let node = node_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let options = CaptureOptions {
         frame_rate: FrameRate::new(1000, 1),
-        timeout: Duration::from_secs(5),
         ..CaptureOptions::default()
     };
-    let own_options = options.clone();
-    let stream = spawn(Backend::Portal, &options, move |sink, stop| {
-        let target = Target::Screen {
-            node,
-            opaque: true,
-            draw_cursor: true,
-        };
-        let remote = Remote { fd: None, target };
-        run(remote, &own_options, sink, stop, |_| {})
-    })
-    .unwrap();
+    let stream = open(screen(node), options);
     assert!(stream.info().stage >= Stage::Negotiated);
 
     // Checks a frame: one color, except for the white pointer.

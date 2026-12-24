@@ -8,7 +8,7 @@ use super::monotonic_now;
 use crate::convert::{Crop, Layout, Orientation, RawImage, YuvColor, to_bgra};
 use crate::error::CaptureError;
 use crate::generators::decode_jpeg_into;
-use crate::source::{CaptureOptions, FrameRate, Size};
+use crate::source::{CameraEncoding, CameraFormat, CaptureOptions, FrameRate, Size};
 use crate::stream::{Sink, Stage, StopSignal, pts_from};
 use deck_core::media::MediaClock;
 use pipewire as pw;
@@ -158,6 +158,7 @@ pub(super) fn run(
     let receiver = Rc::new(RefCell::new(Receiver {
         sink,
         screen,
+        mode: options.camera_format.clone().filter(|_| screen.is_none()),
         format: None,
         clean: Vec::new(),
         clean_size: Size::default(),
@@ -278,6 +279,8 @@ struct Receiver<'a> {
     sink: &'a mut Sink,
     /// `None` for a camera.
     screen: Option<Screen>,
+    /// The camera mode that was asked for.
+    mode: Option<CameraFormat>,
     format: Option<Format>,
     /// The last picture without the pointer, only kept when we draw it.
     clean: Vec<u8>,
@@ -319,7 +322,11 @@ impl Receiver<'_> {
         if kind != MediaType::Video {
             return None;
         }
+        let is_wanted_mode;
         let format = if subtype == MediaSubtype::Mjpg {
+            // The size is not known before the first picture.
+            is_wanted_mode =
+                (self.mode.as_ref()).is_none_or(|mode| mode.encoding == CameraEncoding::Mjpeg);
             self.sink.describe("PipeWire MJPEG", Size::default());
             Format::Jpeg
         } else {
@@ -338,6 +345,9 @@ impl Receiver<'_> {
                 );
                 return None;
             };
+            is_wanted_mode = self.mode.as_ref().is_none_or(|mode| {
+                mode.size == size && raw_format(&mode.encoding) == Some(info.format())
+            });
             let rate = info.framerate();
             let mut description = format!("PipeWire {:?}", info.format());
             // Screens have a rate of zero: they send pictures when something changes.
@@ -347,6 +357,9 @@ impl Receiver<'_> {
             self.sink.describe(description, size);
             Format::Raw { layout, size }
         };
+        if let Some(mode) = self.mode.as_ref().filter(|_| !is_wanted_mode) {
+            log::warn!("the camera cannot do {mode}, using {format:?} instead");
+        }
         self.format = Some(format);
         self.sink.stage(Stage::Negotiated);
         self.sink.ready();
@@ -610,6 +623,7 @@ fn layout_of(format: u32, opaque: bool, color: YuvColor) -> Option<Layout> {
         VideoFormat::UYVY => Layout::Uyvy(color),
         VideoFormat::NV12 => Layout::Nv12(color),
         VideoFormat::I420 => Layout::I420(color),
+        VideoFormat::GRAY8 => Layout::Gray,
         _ => return None,
     };
     Some(match layout {
@@ -633,14 +647,33 @@ const SCREEN_FORMATS: [VideoFormat; 10] = [
     VideoFormat::BGR,
     VideoFormat::RGB,
 ];
-const CAMERA_FORMATS: [VideoFormat; 6] = [
+const CAMERA_FORMATS: [VideoFormat; 9] = [
     VideoFormat::YUY2,
     VideoFormat::UYVY,
     VideoFormat::NV12,
     VideoFormat::I420,
     VideoFormat::BGRx,
+    VideoFormat::RGBx,
     VideoFormat::RGB,
+    VideoFormat::BGR,
+    VideoFormat::GRAY8,
 ];
+
+/// What PipeWire calls an uncompressed camera format; `None` for the others.
+fn raw_format(encoding: &CameraEncoding) -> Option<VideoFormat> {
+    Some(match encoding {
+        CameraEncoding::Yuyv => VideoFormat::YUY2,
+        CameraEncoding::Uyvy => VideoFormat::UYVY,
+        CameraEncoding::Nv12 => VideoFormat::NV12,
+        CameraEncoding::I420 => VideoFormat::I420,
+        CameraEncoding::Bgra => VideoFormat::BGRx,
+        CameraEncoding::Rgba => VideoFormat::RGBx,
+        CameraEncoding::Bgr => VideoFormat::BGR,
+        CameraEncoding::Rgb => VideoFormat::RGB,
+        CameraEncoding::Gray => VideoFormat::GRAY8,
+        CameraEncoding::Mjpeg | CameraEncoding::Other(_) => return None,
+    })
+}
 
 pub(super) fn choice<T: pw::spa::pod::CanonicalFixedSizedPod>(values: ChoiceEnum<T>) -> Choice<T> {
     Choice(ChoiceFlags::empty(), values)
@@ -661,53 +694,84 @@ pub(super) fn serialize(
         .map_err(|error| CaptureError::backend("PipeWire: cannot write a parameter", error))
 }
 
+fn property(key: FormatProperties, value: Value) -> Property {
+    Property::new(key.as_raw(), value)
+}
+
+fn fraction(rate: FrameRate) -> Fraction {
+    Fraction {
+        num: rate.num,
+        denom: rate.den,
+    }
+}
+
+fn rectangle(size: Size) -> Rectangle {
+    Rectangle {
+        width: size.width,
+        height: size.height,
+    }
+}
+
+/// What every format begins with.
+fn video(subtype: MediaSubtype, size: Value, rate: Value) -> Vec<Property> {
+    let id = |value: u32| Value::Id(Id(value));
+    vec![
+        property(FormatProperties::MediaType, id(MediaType::Video.as_raw())),
+        property(FormatProperties::MediaSubtype, id(subtype.as_raw())),
+        property(FormatProperties::VideoSize, size),
+        property(FormatProperties::VideoFramerate, rate),
+    ]
+}
+
+/// Exactly the camera mode that was asked for; `None` if PipeWire has no name for it.
+fn exact_format(mode: &CameraFormat) -> Option<Vec<Property>> {
+    let size = Value::Rectangle(rectangle(mode.size));
+    let rate = Value::Fraction(fraction(mode.frame_rate));
+    if mode.encoding == CameraEncoding::Mjpeg {
+        return Some(video(MediaSubtype::Mjpg, size, rate));
+    }
+    let format = Id(raw_format(&mode.encoding)?.as_raw());
+    let mut raw = video(MediaSubtype::Raw, size, rate);
+    raw.push(property(FormatProperties::VideoFormat, Value::Id(format)));
+    Some(raw)
+}
+
 /// The formats this module can read, as `EnumFormat` parameters in order of preference.
 fn offered_formats(screen: bool, options: &CaptureOptions) -> Result<Vec<Vec<u8>>, CaptureError> {
-    let id = |value: u32| Value::Id(Id(value));
-    let property = |key: FormatProperties, value| Property::new(key.as_raw(), value);
-    let wanted = Fraction {
-        num: options.frame_rate.num,
-        denom: options.frame_rate.den,
-    };
-    let limit = options.max_size.unwrap_or(Size::new(1920, 1080));
-    let common = |subtype: MediaSubtype| {
+    const MAX_SIDE: u32 = 16384;
+    let mode = options.camera_format.as_ref().filter(|_| !screen);
+    let wanted = mode.map_or(options.frame_rate, |mode| mode.frame_rate);
+    let limit = mode
+        .map(|mode| mode.size)
+        .or(options.max_size)
+        .unwrap_or(Size::new(1920, 1080));
+    let common = |subtype| {
         let size = choice(ChoiceEnum::Range {
             default: Rectangle {
-                width: limit.width,
-                height: limit.height,
+                width: limit.width.clamp(1, MAX_SIDE),
+                height: limit.height.clamp(1, MAX_SIDE),
             },
-            min: Rectangle {
-                width: 1,
-                height: 1,
-            },
-            max: Rectangle {
-                width: 16384,
-                height: 16384,
-            },
+            min: rectangle(Size::new(1, 1)),
+            max: rectangle(Size::new(MAX_SIDE, MAX_SIDE)),
         });
         // A rate of zero stands for a variable one. Compositors use it, and throttle to the
         // maximum below. Sources with a rate of their own keep it; the sink paces them.
         let rate = choice(ChoiceEnum::Range {
-            default: wanted,
-            min: Fraction { num: 0, denom: 1 },
-            max: Fraction {
-                num: 1000,
-                denom: 1,
-            },
+            default: fraction(wanted),
+            min: fraction(FrameRate::new(0, 1)),
+            max: fraction(FrameRate::new(1000, 1)),
         });
-        vec![
-            property(FormatProperties::MediaType, id(MediaType::Video.as_raw())),
-            property(FormatProperties::MediaSubtype, id(subtype.as_raw())),
-            property(
-                FormatProperties::VideoSize,
-                Value::Choice(ChoiceValue::Rectangle(size)),
-            ),
-            property(
-                FormatProperties::VideoFramerate,
-                Value::Choice(ChoiceValue::Fraction(rate)),
-            ),
-        ]
+        video(
+            subtype,
+            Value::Choice(ChoiceValue::Rectangle(size)),
+            Value::Choice(ChoiceValue::Fraction(rate)),
+        )
     };
+    let mut offers = Vec::new();
+    if let Some(mode) = mode {
+        // First, because the first offer that the camera can meet is taken.
+        offers.extend(exact_format(mode));
+    }
     let formats: &[VideoFormat] = if screen {
         &SCREEN_FORMATS
     } else {
@@ -723,22 +787,32 @@ fn offered_formats(screen: bool, options: &CaptureOptions) -> Result<Vec<Vec<u8>
         }))),
     ));
     if screen {
+        // Compositors offer a range from 1 fps on. The sink leaves out what is still too much.
+        let slowest = FrameRate::new(1, 1);
+        let highest = if wanted.fps() < 1.0 { slowest } else { wanted };
         raw.push(property(
             FormatProperties::VideoMaxFramerate,
             Value::Choice(ChoiceValue::Fraction(choice(ChoiceEnum::Range {
-                default: wanted,
-                min: Fraction { num: 1, denom: 1 },
-                max: wanted,
+                default: fraction(highest),
+                min: fraction(slowest),
+                max: fraction(highest),
             }))),
         ));
     }
-    let object = spa_sys::SPA_TYPE_OBJECT_Format;
-    let mut all = vec![serialize(object, ParamType::EnumFormat, raw)?];
+    offers.push(raw);
     if !screen {
-        let jpeg = common(MediaSubtype::Mjpg);
-        all.push(serialize(object, ParamType::EnumFormat, jpeg)?);
+        offers.push(common(MediaSubtype::Mjpg));
     }
-    Ok(all)
+    offers
+        .into_iter()
+        .map(|offer| {
+            serialize(
+                spa_sys::SPA_TYPE_OBJECT_Format,
+                ParamType::EnumFormat,
+                offer,
+            )
+        })
+        .collect()
 }
 
 /// The buffers and metadata to use with the agreed format.
@@ -804,4 +878,121 @@ fn buffer_parameters(screen: bool) -> Result<Vec<Vec<u8>>, CaptureError> {
         )?);
     }
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pw::spa::pod::deserialize::PodDeserializer;
+
+    fn offers(screen: bool, options: &CaptureOptions) -> Vec<Vec<Property>> {
+        offered_formats(screen, options)
+            .unwrap()
+            .iter()
+            .map(|bytes| match PodDeserializer::deserialize_any_from(bytes) {
+                Ok((_, Value::Object(object))) => object.properties,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn value(offer: &[Property], key: FormatProperties) -> Option<&Value> {
+        let property = offer.iter().find(|property| property.key == key.as_raw());
+        property.map(|property| &property.value)
+    }
+
+    #[test]
+    fn offered_ranges_are_valid_at_every_rate_and_size() {
+        let ordered = |a: Fraction, b: Fraction| {
+            u64::from(a.num) * u64::from(b.denom) <= u64::from(b.num) * u64::from(a.denom)
+        };
+        for rate in [
+            (1, 10),
+            (1, 2),
+            (999, 1000),
+            (1, 1),
+            (30000, 1001),
+            (1000, 1),
+        ] {
+            for size in [(1, 1), (1920, 1080), (40000, 5)] {
+                for screen in [true, false] {
+                    let options = CaptureOptions {
+                        frame_rate: FrameRate::new(rate.0, rate.1),
+                        max_size: Some(Size::new(size.0, size.1)),
+                        ..CaptureOptions::default()
+                    };
+                    options.validate().unwrap();
+                    let mut ranges = 0;
+                    for property in offers(screen, &options).into_iter().flatten() {
+                        let valid = match &property.value {
+                            Value::Choice(ChoiceValue::Fraction(Choice(
+                                _,
+                                ChoiceEnum::Range { default, min, max },
+                            ))) => ordered(*min, *default) && ordered(*default, *max),
+                            Value::Choice(ChoiceValue::Rectangle(Choice(
+                                _,
+                                ChoiceEnum::Range { default, min, max },
+                            ))) => {
+                                (min.width..=max.width).contains(&default.width)
+                                    && (min.height..=max.height).contains(&default.height)
+                            }
+                            _ => continue,
+                        };
+                        assert!(valid, "{options:?}: {property:?}");
+                        ranges += 1;
+                    }
+                    assert!(ranges >= 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_camera_mode_is_offered_first() {
+        let mode = |encoding| CaptureOptions {
+            camera_format: Some(CameraFormat {
+                size: Size::new(1280, 720),
+                frame_rate: FrameRate::new(24, 1),
+                encoding,
+            }),
+            ..CaptureOptions::default()
+        };
+        let id = |value| Some(Value::Id(Id(value)));
+        let yuyv = offers(false, &mode(CameraEncoding::Yuyv));
+        assert_eq!(yuyv.len(), 3);
+        let first = &yuyv[0];
+        let get = |key| value(first, key).cloned();
+        assert_eq!(
+            get(FormatProperties::VideoFormat),
+            id(VideoFormat::YUY2.as_raw())
+        );
+        assert_eq!(
+            get(FormatProperties::VideoSize),
+            Some(Value::Rectangle(rectangle(Size::new(1280, 720))))
+        );
+        assert_eq!(
+            get(FormatProperties::VideoFramerate),
+            Some(Value::Fraction(Fraction { num: 24, denom: 1 }))
+        );
+        let jpeg = offers(false, &mode(CameraEncoding::Mjpeg));
+        assert_eq!(
+            value(&jpeg[0], FormatProperties::MediaSubtype).cloned(),
+            id(MediaSubtype::Mjpg.as_raw())
+        );
+        // Not a format PipeWire could name, no mode at all, and a screen: the usual offers.
+        assert_eq!(
+            offers(false, &mode(CameraEncoding::Other("H264".into()))).len(),
+            2
+        );
+        assert_eq!(offers(false, &CaptureOptions::default()).len(), 2);
+        assert_eq!(offers(true, &mode(CameraEncoding::Yuyv)).len(), 1);
+    }
+
+    #[test]
+    fn every_offered_format_can_be_read() {
+        for format in SCREEN_FORMATS.iter().chain(&CAMERA_FORMATS) {
+            let layout = layout_of(format.as_raw(), true, YuvColor::CAMERA);
+            assert!(layout.is_some(), "{format:?}");
+        }
+    }
 }

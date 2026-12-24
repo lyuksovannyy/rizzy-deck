@@ -114,6 +114,13 @@ impl Portal {
         }
     }
 
+    fn camera_present(&self) -> Result<bool, CaptureError> {
+        self.property(CAMERA, "IsCameraPresent")?
+            .ok_or_else(|| CaptureError::PortalMissing {
+                reason: "it has no Camera support".into(),
+            })
+    }
+
     /// Calls a method that answers through a request object, and waits for that.
     fn request<B>(
         &self,
@@ -429,6 +436,11 @@ fn ask_for_screen(
     Ok((session, remote))
 }
 
+/// Whether the portal knows of a camera; an error if there is no camera portal.
+pub(super) fn camera_present() -> Result<bool, CaptureError> {
+    Portal::connect(Duration::from_secs(3))?.camera_present()
+}
+
 pub(super) fn open_camera(
     name: Option<String>,
     options: &CaptureOptions,
@@ -436,12 +448,7 @@ pub(super) fn open_camera(
     let own_options = options.clone();
     spawn(Backend::Portal, options, move |sink, stop| {
         let portal = Portal::connect(Duration::from_secs(10))?;
-        let present: bool = portal.property(CAMERA, "IsCameraPresent")?.ok_or_else(|| {
-            CaptureError::PortalMissing {
-                reason: "it has no Camera support".into(),
-            }
-        })?;
-        if !present {
+        if !portal.camera_present()? {
             // Asking for access would only be refused, without a dialog.
             return Err(CaptureError::NotFound("a PipeWire camera".into()));
         }

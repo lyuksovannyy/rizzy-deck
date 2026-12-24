@@ -6,8 +6,8 @@
 //! ```
 //!
 //! On Wayland the system's picker opens, but only the first time: `--again` forgets the choice.
-//! `--id` captures a display from the printed list. `RUST_LOG` is not read; progress is in the
-//! error message.
+//! `--id` captures a display from the printed list, which names displays only outside of Wayland.
+//! `RUST_LOG` is not read; progress is in the error message.
 
 mod shared;
 
