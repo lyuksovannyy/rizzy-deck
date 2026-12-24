@@ -49,7 +49,11 @@
 //!   an `Option` default to `None`, or for shortcuts use [`crate::shortcut::optional`].
 //! - Secrets are stored as plain text, in a file only its owner can read (on Unix).
 //! - Tables and keys the program does not know are kept, so that a newer version's settings survive
-//!   an older one. Comments in the file are not.
+//!   an older one. That includes tables in a list, as long as the program can tell which one is
+//!   which: one that is changed and moved at the same time loses them. Comments are not kept.
+//! - A value that does not load, such as a typo or a choice of a newer version, reads as its
+//!   default, while the rest of the section (and of the table or map it is in) still applies. The
+//!   next change of the section writes that default to the file.
 
 use crate::accent::Accent;
 use crate::bus::Bus;
@@ -141,10 +145,10 @@ pub enum SettingKind {
         /// What follows the number, such as "ms"; may be empty.
         unit: String,
     },
-    /// One of a few values: a string.
+    /// One of a few values: usually a string, or a number for things like a sample rate.
     Choice {
-        /// The value and the label of each option.
-        options: Vec<(String, String)>,
+        /// The value, as the field stores it, and the label of each option.
+        options: Vec<(Value, String)>,
     },
     /// A shortcut recorder: a string for [`Shortcut`], or "" for none (the field needs
     /// [`crate::shortcut::optional`]).
@@ -177,8 +181,9 @@ impl SettingKind {
         }
     }
 
-    /// A [`Choice`](Self::Choice) from (value, label) pairs.
-    pub fn choice<V: Into<String>, L: Into<String>>(
+    /// A [`Choice`](Self::Choice) from (value, label) pairs, such as `("dark", "Dark")` or
+    /// `(48_000, "48 kHz")`.
+    pub fn choice<V: Into<Value>, L: Into<String>>(
         options: impl IntoIterator<Item = (V, L)>,
     ) -> Self {
         Self::Choice {
@@ -206,12 +211,15 @@ impl SettingKind {
                 None => Err(format!("expected a number, got {}", article(value))),
             },
             Self::Choice { options } => {
-                let text = text()?;
-                if options.iter().any(|(value, _)| value == text) {
+                let same = |option: &Value| match (number(option), number(value)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => option == value,
+                };
+                if options.iter().any(|(option, _)| same(option)) {
                     Ok(())
                 } else {
-                    let values: Vec<_> = options.iter().map(|(value, _)| value.as_str()).collect();
-                    Err(format!("{text:?} is not one of {}", values.join(", ")))
+                    let options: Vec<_> = options.iter().map(|(v, _)| v.to_string()).collect();
+                    Err(format!("{value} is not one of {}", options.join(", ")))
                 }
             }
             Self::Shortcut => match text()? {
@@ -298,8 +306,10 @@ struct State {
 struct Registered {
     name: &'static str,
     descriptors: Vec<SettingDescriptor>,
-    /// The section's table with defaults filled in.
+    /// What the section reads as, as a table: defaults filled in, unknown keys left out.
     effective: fn(&Table) -> Table,
+    /// The section's table as stored, but without values that do not load.
+    usable: fn(&Table) -> Table,
     /// Whether a table loads as the section.
     check: fn(Table) -> Result<(), String>,
 }
@@ -386,6 +396,7 @@ impl SettingsStore {
             name: T::NAME,
             descriptors,
             effective: |root| encode(&load::<T>(root)).unwrap_or_default(),
+            usable: |root| read::<T>(root).table,
             check: |table| decode::<T>(table).map(drop).map_err(|e| message(&e)),
         };
         let sections = &mut self.inner.state.write().sections;
@@ -402,13 +413,18 @@ impl SettingsStore {
         all.cloned().collect()
     }
 
-    /// Reads a section. When it is missing or does not load, the result is the default (and the
-    /// latter is logged).
+    /// Reads a section. Whatever is missing or does not load is the default (and the latter is
+    /// logged).
     pub fn get<T: Section>(&self) -> T {
         load(&self.inner.state.read().root)
     }
 
     /// Stores a section and tells subscribers, if that changes anything.
+    ///
+    /// A value that could not be read back, such as a [`MouseButton::Other`] without a name, is an
+    /// error and changes nothing.
+    ///
+    /// [`MouseButton::Other`]: crate::keys::MouseButton::Other
     pub fn set<T: Section>(&self, value: &T) -> Result<(), SettingsError> {
         let mut state = self.inner.state.write();
         let changed = store(&mut state, value)?;
@@ -462,37 +478,43 @@ impl SettingsStore {
             .ok_or_else(|| SettingsError::UnknownSetting(id.to_owned()))?;
         let name = section.name;
         let key = descriptor.key.clone();
-        let effective = (section.effective)(&state.root);
-        let value = match value {
-            Some(value) => {
-                descriptor.kind.check(&value).map_err(invalid)?;
-                Some(like(value, effective.get(&key)))
-            }
-            None => None,
-        };
-        let apply = |mut table: Table| {
-            match &value {
-                Some(value) => table.insert(key.clone(), value.clone()),
-                None => table.remove(&key),
-            };
-            table
-        };
+        // The value to store, and another to try when that one does not load.
+        let mut candidates = [None, None];
+        if let Some(value) = value {
+            descriptor.kind.check(&value).map_err(invalid)?;
+            let current = (section.effective)(&state.root).remove(&key);
+            // An unset `Option` does not tell which kind of number it takes.
+            candidates[1] = whole(&value).filter(|_| current.is_none());
+            candidates[0] = Some(like(value, current.as_ref()));
+        }
         let stored = state.root.get(name).and_then(Value::as_table);
-        let stored = stored.cloned().unwrap_or_default();
-        let loads = |table: &Table| (section.check)(table.clone());
-        let mut table = apply(stored.clone());
-        if loads(&table).is_err() {
-            // Something else in the section may be broken. Everyone sees defaults then, so this
-            // change makes those defaults explicit, keeping the unknown keys if they are not what
-            // is broken.
-            let mut repaired = stored;
-            repaired.extend(effective.clone());
-            table = apply(repaired);
-            if loads(&table).is_err() {
-                table = apply(effective);
-                loads(&table).map_err(invalid)?;
+        // If something else in the section is broken, this change repairs it.
+        let bases = [
+            stored.cloned().unwrap_or_default(),
+            (section.usable)(&state.root),
+        ];
+        let mut found = None;
+        let mut reason = String::new();
+        'search: for base in bases {
+            for (i, value) in candidates.iter().enumerate() {
+                let mut table = base.clone();
+                match value {
+                    Some(value) => table.insert(key.clone(), value.clone()),
+                    None if i == 0 => table.remove(&key),
+                    None => continue,
+                };
+                match (section.check)(table.clone()) {
+                    Ok(()) => {
+                        found = Some(table);
+                        break 'search;
+                    }
+                    // The first candidate is what the caller asked for.
+                    Err(error) if i == 0 => reason = error,
+                    Err(_) => {}
+                }
             }
         }
+        let table = found.ok_or_else(|| invalid(reason))?;
         let changed = state.replace(name, table);
         drop(state);
         self.announce(changed, name);
@@ -595,62 +617,220 @@ fn encode<T: Section>(value: &T) -> Option<Table> {
     Table::try_from(value).ok()
 }
 
-fn load<T: Section>(root: &Table) -> T {
-    let reason = match root.get(T::NAME) {
-        None => return T::default(),
-        Some(Value::Table(table)) => match decode(table.clone()) {
-            Ok(value) => return value,
-            Err(error) => message(&error),
-        },
-        Some(other) => format!("expected a table, got {}", article(other)),
+/// A section as stored.
+struct Loaded<T> {
+    value: T,
+    /// The stored table, with the unknown keys but without what does not load.
+    table: Table,
+    /// What does not load.
+    problem: Option<String>,
+}
+
+/// Reads a section, replacing only what does not load with the default.
+fn read<T: Section>(root: &Table) -> Loaded<T> {
+    let stored = match root.get(T::NAME) {
+        None => {
+            return Loaded {
+                value: T::default(),
+                table: Table::new(),
+                problem: None,
+            };
+        }
+        Some(Value::Table(table)) => table,
+        Some(other) => {
+            return Loaded {
+                value: T::default(),
+                table: Table::new(),
+                problem: Some(format!("expected a table, got {}", article(other))),
+            };
+        }
     };
-    log::warn!("settings section {}: {reason}; using defaults", T::NAME);
-    T::default()
+    if let Ok(value) = decode(stored.clone()) {
+        return Loaded {
+            value,
+            table: stored.clone(),
+            problem: None,
+        };
+    }
+    let mut broken = Vec::new();
+    let table = salvage(
+        stored,
+        encode(&T::default()).unwrap_or_default(),
+        &|table| decode::<T>(table).is_ok(),
+        "",
+        &mut broken,
+    );
+    // Whatever was added to the table loaded, so this fails only if the defaults do not load.
+    let (value, table) = match decode(table.clone()) {
+        Ok(value) => (value, table),
+        Err(_) => (T::default(), Table::new()),
+    };
+    Loaded {
+        value,
+        table,
+        // Not why: serde quotes the value, which may be a secret.
+        problem: Some(format!("cannot read {}", broken.join(", "))),
+    }
+}
+
+/// Puts the entries of `stored` over `base` one by one, leaving out those with which the table does
+/// not load. Tables are gone through in the same way, so one bad entry of a map costs only itself.
+fn salvage(
+    stored: &Table,
+    base: Table,
+    loads: &dyn Fn(Table) -> bool,
+    path: &str,
+    broken: &mut Vec<String>,
+) -> Table {
+    let mut kept = base;
+    for (key, value) in stored {
+        let before = kept.insert(key.clone(), value.clone());
+        if loads(kept.clone()) {
+            continue;
+        }
+        let path = format!("{path}{key}");
+        if let Value::Table(stored) = value {
+            let loads_inner = |inner: Table| {
+                let mut outer = kept.clone();
+                outer.insert(key.clone(), Value::Table(inner));
+                loads(outer)
+            };
+            // A map starts empty; a struct may need its default values.
+            let base = [
+                Some(Table::new()),
+                before.as_ref().and_then(Value::as_table).cloned(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|base| loads_inner(base.clone()));
+            if let Some(base) = base {
+                let inner = salvage(stored, base, &loads_inner, &format!("{path}."), broken);
+                kept.insert(key.clone(), Value::Table(inner));
+                continue;
+            }
+        }
+        broken.push(path);
+        match before {
+            Some(before) => kept.insert(key.clone(), before),
+            None => kept.remove(key),
+        };
+    }
+    kept
+}
+
+fn load<T: Section>(root: &Table) -> T {
+    let loaded = read::<T>(root);
+    if let Some(problem) = loaded.problem {
+        let name = T::NAME;
+        log::warn!("settings section {name}: {problem}; using defaults for what does not load");
+    }
+    loaded.value
 }
 
 /// Puts `value` into its section, keeping keys the type does not know.
 fn store<T: Section>(state: &mut State, value: &T) -> Result<bool, SettingsError> {
-    let new = Table::try_from(value).map_err(|error| SettingsError::Encode {
+    let failed = |reason| SettingsError::Encode {
         section: T::NAME,
-        reason: error.to_string(),
-    })?;
-    let stored = state.root.get(T::NAME).and_then(Value::as_table);
-    let mut table = stored.cloned().unwrap_or_default();
-    // What the type sees in the stored table: keys in here but not in `new` were removed by the
-    // caller, while keys in neither are unknown and stay.
-    let known = decode::<T>(table.clone()).ok().and_then(|old| encode(&old));
-    merge(&mut table, &known.unwrap_or_default(), &new);
-    if decode::<T>(table.clone()).is_err() {
-        // A broken leftover, such as a value of the wrong type for an `Option` that is now `None`.
-        table = new;
+        reason,
+    };
+    let new = Table::try_from(value).map_err(|error| failed(error.to_string()))?;
+    // What the section must read as afterwards.
+    let wanted = decode::<T>(new.clone()).map_err(|error| failed(message(&error)))?;
+    let wanted = encode(&wanted);
+    let is_right = |table: &Table| {
+        let read = decode::<T>(table.clone()).ok();
+        read.and_then(|value| encode(&value)) == wanted
+    };
+    let old = read::<T>(&state.root);
+    // Keys in here but not in `new` were removed by the caller, while stored keys in neither are
+    // unknown and stay.
+    let known = encode(&old.value).unwrap_or_default();
+    let mut table = old.table.clone();
+    merge(&mut table, &known, &new);
+    if !is_right(&table) {
+        // Something kept inside a nested table changes its meaning, so keep only whole unknown keys.
+        table = old.table;
+        table.retain(|key, _| !known.contains_key(key));
+        table.extend(new.clone());
+        if !is_right(&table) {
+            table = new;
+        }
     }
     Ok(state.replace(T::NAME, table))
 }
 
+/// Turns `stored` into `new`, keeping what is in `stored` but not in `known`, which is how the
+/// program read `stored`.
 fn merge(stored: &mut Table, known: &Table, new: &Table) {
     stored.retain(|key, _| new.contains_key(key) || !known.contains_key(key));
     for (key, value) in new {
-        match (stored.get_mut(key), value) {
-            (Some(Value::Table(stored)), Value::Table(value)) => {
-                let empty = Table::new();
-                let known = known.get(key).and_then(Value::as_table).unwrap_or(&empty);
-                merge(stored, known, value);
-            }
-            _ => {
-                stored.insert(key.clone(), value.clone());
-            }
-        }
+        let merged = match stored.remove(key) {
+            Some(old) => merge_value(old, known.get(key), value),
+            None => value.clone(),
+        };
+        stored.insert(key.clone(), merged);
     }
+}
+
+fn merge_value(stored: Value, known: Option<&Value>, new: &Value) -> Value {
+    match (stored, new) {
+        (Value::Table(mut stored), Value::Table(new)) => {
+            let empty = Table::new();
+            let known = known.and_then(Value::as_table).unwrap_or(&empty);
+            merge(&mut stored, known, new);
+            Value::Table(stored)
+        }
+        (Value::Array(stored), Value::Array(new)) => match known.and_then(Value::as_array) {
+            Some(known) if known.len() == stored.len() => {
+                Value::Array(merge_list(stored, known, new))
+            }
+            _ => Value::Array(new.clone()),
+        },
+        _ => new.clone(),
+    }
+}
+
+/// Merges each item with the one it was before: an equal one wherever that is, or else, in a list
+/// of the same length, the one in its place.
+fn merge_list(stored: Vec<Value>, known: &[Value], new: &[Value]) -> Vec<Value> {
+    let same_length = stored.len() == new.len();
+    let mut stored: Vec<_> = stored.into_iter().map(Some).collect();
+    let mut merged: Vec<Option<Value>> = Vec::with_capacity(new.len());
+    for (i, item) in new.iter().enumerate() {
+        let is_it = |j: &usize| stored[*j].is_some() && known[*j] == *item;
+        let from = Some(i)
+            .filter(|i| *i < known.len() && is_it(i))
+            .or_else(|| (0..known.len()).find(is_it));
+        merged.push(from.and_then(|j| {
+            let old = stored[j].take()?;
+            Some(merge_value(old, Some(&known[j]), item))
+        }));
+    }
+    let items = merged.into_iter().zip(new).enumerate();
+    items
+        .map(|(i, (merged, item))| {
+            merged.unwrap_or_else(|| match stored.get_mut(i).and_then(Option::take) {
+                Some(old) if same_length => merge_value(old, Some(&known[i]), item),
+                _ => item.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Turns a number into the kind of number `current` is, when nothing is lost.
 fn like(value: Value, current: Option<&Value>) -> Value {
     match (&value, current) {
         (Value::Integer(n), Some(Value::Float(_))) => Value::Float(*n as f64),
-        (Value::Float(n), Some(Value::Integer(_))) if n.fract() == 0.0 && n.abs() < 1e15 => {
-            Value::Integer(*n as i64)
-        }
+        (Value::Float(_), Some(Value::Integer(_))) => whole(&value).unwrap_or(value),
         _ => value,
+    }
+}
+
+/// A float without a fraction as an integer.
+fn whole(value: &Value) -> Option<Value> {
+    match value {
+        Value::Float(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(Value::Integer(*n as i64)),
+        _ => None,
     }
 }
 
@@ -1015,6 +1195,187 @@ mod tests {
         assert_eq!(store.get::<Demo>(), expected);
         let extra = store.inner.state.read().root["demo"]["extra"].clone();
         assert_eq!(extra, Value::Integer(1));
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Provider {
+        #[default]
+        Claude,
+        OpenAi,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Model {
+        name: String,
+        limits: Vec<u32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Ai {
+        api_key: String,
+        provider: Provider,
+        stream: bool,
+        limit: Option<u32>,
+        fps: u32,
+        models: Vec<Model>,
+        shortcuts: BTreeMap<String, Shortcut>,
+    }
+
+    impl Section for Ai {
+        const NAME: &'static str = "ai";
+
+        fn descriptors() -> Vec<SettingDescriptor> {
+            let new = |key, kind| SettingDescriptor::new(Self::NAME, key, key, kind);
+            vec![
+                new("api_key", SettingKind::Secret),
+                new("stream", SettingKind::Toggle),
+                new("limit", SettingKind::number(0.0, 100.0, 1.0)),
+                new("fps", SettingKind::choice([(30, "30 fps"), (60, "60 fps")])),
+            ]
+        }
+    }
+
+    fn ai(content: &str) -> SettingsStore {
+        let store = Files::new(content).open();
+        store.register::<Ai>();
+        store
+    }
+
+    #[test]
+    fn one_unreadable_value_does_not_cost_the_others() {
+        let content = "[ai]\napi_key = 'sk-1'\nprovider = 'gemini'\nextra = 1\n\
+                       [ai.shortcuts]\na = 'Ctrl+A'\nb = 'Hyper+B'\nc = 'Ctrl+C'\n";
+        let expected = Ai {
+            api_key: "sk-1".into(),
+            shortcuts: ["a", "c"]
+                .map(|k| (k.into(), format!("Ctrl+{k}").parse().unwrap()))
+                .into(),
+            ..Ai::default()
+        };
+        assert_eq!(ai(content).get::<Ai>(), expected);
+        type Change = fn(&SettingsStore) -> Result<(), SettingsError>;
+        let changes: [Change; 4] = [
+            |s| s.set_value("ai.stream", true),
+            |s| s.update::<Ai>(|ai| ai.stream = true),
+            |s| {
+                let ai = s.get::<Ai>();
+                s.set(&Ai { stream: true, ..ai })
+            },
+            |s| {
+                s.set_value("ai.stream", true)?;
+                s.reset_value("ai.fps")
+            },
+        ];
+        for change in changes {
+            let store = ai(content);
+            change(&store).unwrap();
+            let expected = Ai {
+                stream: true,
+                ..expected.clone()
+            };
+            assert_eq!(store.get::<Ai>(), expected);
+            let state = store.inner.state.read();
+            assert_eq!(state.root["ai"]["extra"], Value::Integer(1));
+            assert_eq!(state.root["ai"]["provider"], "claude".into());
+        }
+        let problem = read::<Ai>(&toml::from_str(content).unwrap()).problem;
+        let problem = problem.unwrap();
+        assert_eq!(problem, "cannot read provider, shortcuts.b");
+    }
+
+    #[test]
+    fn what_is_set_is_what_is_read() {
+        // The map is fine but the caller never saw it: `count` breaks the section.
+        let store = Files::new("[demo]\ncount = 'many'\n[demo.volumes]\na = 1\nb = 'x'\n").open();
+        let demo = Demo {
+            count: 1,
+            ..Demo::default()
+        };
+        store.set(&demo).unwrap();
+        assert_eq!(store.get::<Demo>(), demo);
+        store
+            .update::<Demo>(|d| d.volumes.extend([("q".into(), 2)]))
+            .unwrap();
+        let volumes = store.get::<Demo>().volumes;
+        assert_eq!(volumes, BTreeMap::from([("q".into(), 2)]));
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_back_is_refused() {
+        use crate::keys::{Modifiers, MouseButton};
+        let store = SettingsStore::in_memory();
+        store.update::<Demo>(|d| d.count = 42).unwrap();
+        let bad = Shortcut::new(Modifiers::CTRL, MouseButton::Other(20));
+        let error = store.update::<Demo>(|d| d.toggle = Some(bad)).unwrap_err();
+        assert!(matches!(error, SettingsError::Encode { .. }), "{error}");
+        assert_eq!(store.get::<Demo>().count, 42);
+    }
+
+    #[test]
+    fn unknown_keys_in_lists_follow_their_item() {
+        let content = "[[ai.models]]\nname = 'a'\nnewer = 'x'\nlimits = [1]\n\
+                       [[ai.models]]\nname = 'b'\nnewer = 'y'\n";
+        let newer = |store: &SettingsStore| -> Vec<(String, Option<String>)> {
+            let state = store.inner.state.read();
+            let models = state.root["ai"]["models"].as_array().unwrap();
+            let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+            let models = models.iter();
+            models
+                .map(|m| (text(m.get("name")).unwrap(), text(m.get("newer"))))
+                .collect()
+        };
+        type Change = fn(&mut Ai);
+        type Items = &'static [(&'static str, Option<&'static str>)];
+        let cases: [(Change, Items); 6] = [
+            (|ai| ai.stream = true, &[("a", Some("x")), ("b", Some("y"))]),
+            (
+                |ai| ai.models[1].name = "c".into(),
+                &[("a", Some("x")), ("c", Some("y"))],
+            ),
+            (
+                |ai| ai.models.swap(0, 1),
+                &[("b", Some("y")), ("a", Some("x"))],
+            ),
+            (|ai| drop(ai.models.remove(0)), &[("b", Some("y"))]),
+            (
+                |ai| ai.models.insert(0, Model::default()),
+                &[("", None), ("a", Some("x")), ("b", Some("y"))],
+            ),
+            (|ai| ai.models.clear(), &[]),
+        ];
+        for (change, expected) in cases {
+            let store = ai(content);
+            let mut wanted = store.get::<Ai>();
+            change(&mut wanted);
+            store.set(&wanted).unwrap();
+            assert_eq!(store.get::<Ai>(), wanted);
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(name, newer)| ((*name).to_owned(), newer.map(str::to_owned)))
+                .collect();
+            assert_eq!(newer(&store), expected);
+        }
+    }
+
+    #[test]
+    fn numbers_fit_optional_fields_and_choices() {
+        let store = ai("");
+        store.set_value("ai.limit", 30.0).unwrap();
+        assert_eq!(store.get::<Ai>().limit, Some(30));
+        store.reset_value("ai.limit").unwrap();
+        let error = store.set_value("ai.limit", 30.5).unwrap_err().to_string();
+        assert!(error.contains("30.5"), "{error}");
+        store.set_value("ai.fps", 30).unwrap();
+        store.set_value("ai.fps", 60.0).unwrap();
+        assert_eq!(store.get::<Ai>().fps, 60);
+        for bad in [Value::from(50), "60".into()] {
+            let error = store.set_value("ai.fps", bad).unwrap_err().to_string();
+            assert!(error.ends_with("is not one of 30, 60"), "{error}");
+        }
+        assert_eq!(store.get::<Ai>().fps, 60);
     }
 
     #[test]

@@ -5,10 +5,16 @@
 //! accents are ignored. Among all ways a word can match, the best scoring one is used: characters
 //! count more at the start, at word starts, at camelCase humps and in unbroken runs, and gaps and
 //! leftover length cost a little.
+//!
+//! Only the first [`MAX_CANDIDATE_CHARS`] characters of a candidate are looked at.
 
 use std::cell::RefCell;
 use std::ops::Range;
 use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+
+/// How many characters of a candidate are searched. It bounds the time and memory that one huge
+/// candidate, such as a pasted document, can take; titles are far shorter.
+pub const MAX_CANDIDATE_CHARS: usize = 1024;
 
 const MATCH: i32 = 16;
 const BONUS_START: i32 = 12;
@@ -138,7 +144,7 @@ impl Scratch {
     fn read(&mut self, candidate: &str) {
         self.text.clear();
         let mut before: Option<char> = None;
-        for (offset, c) in candidate.char_indices() {
+        for (offset, c) in candidate.char_indices().take(MAX_CANDIDATE_CHARS) {
             let Some(folded) = fold(c) else { continue };
             let bonus = match before {
                 None => BONUS_START,
@@ -418,10 +424,23 @@ mod tests {
 
     #[test]
     fn scores_stay_positive_for_terrible_matches() {
-        let far = format!("x{}a{}b", "-".repeat(3000), "-".repeat(3000));
+        let far = format!("x{}a{}b", "-".repeat(400), "-".repeat(400));
         let m = fuzzy_match("ab", &far).unwrap();
         assert_eq!(m.score, 1);
-        assert_eq!(m.indices, [3001, 6002]);
+        assert_eq!(m.indices, [401, 802]);
+    }
+
+    #[test]
+    fn huge_candidates_are_searched_only_at_the_start() {
+        let text = format!("needle{}tail", "-".repeat(2_000_000));
+        assert_eq!(matched("needle", &text), "needle");
+        assert!(fuzzy_match("tail", &text).is_none());
+        let word = "-".repeat(200);
+        assert!(fuzzy_match(&word, &text).is_some());
+        SCRATCH.with_borrow(|scratch| {
+            assert!(scratch.text.capacity() <= 2 * MAX_CANDIDATE_CHARS);
+            assert!(scratch.from.capacity() <= 2 * MAX_CANDIDATE_CHARS * word.len());
+        });
     }
 
     /// The dynamic program against trying every alignment.

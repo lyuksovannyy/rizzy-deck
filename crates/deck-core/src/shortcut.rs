@@ -172,43 +172,18 @@ impl Shortcut {
     /// The text to show on `platform`: "⌃⇧F9" on macOS, "Win+Space" on Windows, "Super+Space" on
     /// Linux.
     pub fn display_for(self, platform: Platform) -> String {
-        let separator = match platform {
-            Platform::MacOs => "",
-            Platform::Linux | Platform::Windows => "+",
-        };
-        self.parts_for(platform).join(separator)
+        self.parts_for(platform).join(separator(platform))
     }
 
-    /// The keycaps to draw on `platform`, in the order that platform writes them.
+    /// The keycaps to draw on `platform`, in the order that platform writes them. While a shortcut
+    /// is being recorded, [`Modifiers::parts_for`] gives those of the modifiers held so far.
     pub fn parts_for(self, platform: Platform) -> Vec<String> {
-        const CTRL: Modifiers = Modifiers::CTRL;
-        const ALT: Modifiers = Modifiers::ALT;
-        const SHIFT: Modifiers = Modifiers::SHIFT;
-        const META: Modifiers = Modifiers::META;
-        let names = match platform {
-            Platform::MacOs => [(CTRL, "⌃"), (ALT, "⌥"), (SHIFT, "⇧"), (META, "⌘")],
-            Platform::Windows => [
-                (META, "Win"),
-                (CTRL, "Ctrl"),
-                (ALT, "Alt"),
-                (SHIFT, "Shift"),
-            ],
-            Platform::Linux => [
-                (META, "Super"),
-                (CTRL, "Ctrl"),
-                (ALT, "Alt"),
-                (SHIFT, "Shift"),
-            ],
-        };
-        names
-            .into_iter()
-            .filter(|(modifier, _)| self.modifiers.contains(*modifier))
-            .map(|(_, name)| name.to_owned())
-            .chain([match self.trigger {
-                Trigger::Key(key) => key_label(key, platform).to_owned(),
-                Trigger::Mouse(button) => button.label(),
-            }])
-            .collect()
+        let mut parts = self.modifiers.parts_for(platform);
+        parts.push(match self.trigger {
+            Trigger::Key(key) => key_label(key, platform).to_owned(),
+            Trigger::Mouse(button) => button.label(),
+        });
+        parts
     }
 
     /// The form the XDG GlobalShortcuts portal wants as a preferred trigger, such as
@@ -295,6 +270,14 @@ impl Shortcut {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// What goes between keycaps when they are written as text.
+pub(crate) const fn separator(platform: Platform) -> &'static str {
+    match platform {
+        Platform::MacOs => "",
+        Platform::Linux | Platform::Windows => "+",
     }
 }
 

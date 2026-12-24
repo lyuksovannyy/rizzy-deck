@@ -256,7 +256,7 @@ pub enum RegistryChange {
 }
 
 /// The set of commands. Clones share it; every method can be called from any thread, including from
-/// inside a handler.
+/// inside a handler and from the `Drop` of what a handler owns.
 #[derive(Clone)]
 pub struct CommandRegistry {
     commands: Arc<RwLock<BTreeMap<CommandId, (Command, CommandHandler)>>>,
@@ -290,8 +290,11 @@ impl CommandRegistry {
                 None
             }
             Entry::Occupied(mut entry) => {
-                let (old, _) = entry.insert((command, handler));
+                let (old, old_handler) = entry.insert((command, handler));
                 self.changes.publish(RegistryChange::Updated(id));
+                // Dropping a handler runs code that may use the registry, so unlock first.
+                drop(commands);
+                drop(old_handler);
                 Some(old)
             }
         }
@@ -300,10 +303,13 @@ impl CommandRegistry {
     /// Removes a command; returns whether it existed.
     pub fn unregister(&self, id: &str) -> bool {
         let mut commands = self.commands.write();
-        let Some((id, _)) = commands.remove_entry(id) else {
+        let Some((id, removed)) = commands.remove_entry(id) else {
             return false;
         };
         self.changes.publish(RegistryChange::Removed(id));
+        // See `register` for the order.
+        drop(commands);
+        drop(removed);
         true
     }
 
@@ -311,15 +317,15 @@ impl CommandRegistry {
     /// returns how many there were.
     pub fn unregister_prefix(&self, prefix: &str) -> usize {
         let mut commands = self.commands.write();
-        let before = commands.len();
-        commands.retain(|id, _| {
-            let remove = id.is_under(prefix);
-            if remove {
-                self.changes.publish(RegistryChange::Removed(id.clone()));
-            }
-            !remove
-        });
-        before - commands.len()
+        let removed: Vec<_> = commands
+            .extract_if(.., |id, _| id.is_under(prefix))
+            .collect();
+        for (id, _) in &removed {
+            self.changes.publish(RegistryChange::Removed(id.clone()));
+        }
+        // `removed` drops after this, see `register`.
+        drop(commands);
+        removed.len()
     }
 
     /// The command with this id.
@@ -488,6 +494,47 @@ mod tests {
         );
         registry.invoke(&Invocation::new("once")).unwrap();
         assert!(registry.get("once").is_none() && registry.get("next").is_some());
+    }
+
+    #[test]
+    fn dropping_a_handler_may_use_the_registry() {
+        struct Feature(CommandRegistry);
+        impl Drop for Feature {
+            fn drop(&mut self) {
+                self.0.unregister("feature.child");
+            }
+        }
+        let removals: [fn(&CommandRegistry); 3] = [
+            |r| assert!(r.unregister("feature.run")),
+            |r| assert_eq!(r.unregister_prefix("feature.run"), 1),
+            |r| {
+                assert!(
+                    r.register(Command::new("feature.run", "New"), noop())
+                        .is_some()
+                )
+            },
+        ];
+        for remove in removals {
+            let registry = with(&["feature.child"]);
+            let feature = Feature(registry.clone());
+            registry.register(
+                Command::new("feature.run", "Run"),
+                Arc::new(move |_| {
+                    let _owned = &feature;
+                    Ok(())
+                }),
+            );
+            // On another thread, so that a deadlock fails the test instead of hanging it.
+            let (done, finished) = flume::bounded(1);
+            let shared = registry.clone();
+            std::thread::spawn(move || {
+                remove(&shared);
+                let _ = done.send(());
+            });
+            let timeout = std::time::Duration::from_secs(10);
+            finished.recv_timeout(timeout).expect("deadlock or panic");
+            assert!(registry.get("feature.child").is_none());
+        }
     }
 
     #[test]

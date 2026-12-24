@@ -48,8 +48,12 @@ pub mod platform;
 pub mod settings;
 pub mod shortcut;
 
+/// The `bytes` that [`media::VideoFrame`] keeps its pixels in.
+pub use bytes;
 /// The `flume` this crate's channels come from, so that dependents name the same version.
 pub use flume;
+/// The `serde_json` whose [`serde_json::Value`] holds the arguments of a [`command::Invocation`].
+pub use serde_json;
 /// The `toml` whose [`toml::Value`] the settings store speaks.
 pub use toml;
 
@@ -65,8 +69,8 @@ pub mod prelude {
     pub use crate::fuzzy::{FuzzyMatch, FuzzyMatcher, fuzzy_match, rank};
     pub use crate::keys::{Key, Modifiers, MouseButton};
     pub use crate::media::{
-        AudioChunk, AudioFormat, AudioRx, AudioTx, PixelFormat, SourceId, SourceInfo, SourceKind,
-        VideoFrame, VideoRx, VideoTx,
+        AudioChunk, AudioFormat, AudioRx, AudioTx, MediaClock, PixelFormat, SourceId, SourceInfo,
+        SourceKind, VideoFrame, VideoRx, VideoTx,
     };
     pub use crate::paths::Paths;
     pub use crate::platform::{Platform, PlatformError};

@@ -4,14 +4,19 @@
 //! right of Tab on every layout. One table holds the codes, so every conversion agrees:
 //!
 //! - Linux evdev codes (`KEY_*`, `BTN_*`). An X11 keycode is the evdev code plus 8.
-//! - Windows virtual-key codes. Some are shared by two keys that only the "extended" flag tells
-//!   apart, see [`Key::from_windows_vk_extended`].
+//! - Windows scan codes, which are positions like [`Key`] itself. Use them in keyboard hooks, for
+//!   raw input and to simulate keys (`KEYEVENTF_SCANCODE`).
+//! - Windows virtual-key codes, for `RegisterHotKey` and APIs that take nothing else. Windows
+//!   assigns the codes of letters and punctuation by the active layout; the ones here are for the
+//!   US layout, so on AZERTY the key right of Tab reports `VK_A` and converts to [`Key::A`]. Some
+//!   codes are shared by two keys, see [`Key::from_windows_vk_extended`].
 //! - macOS virtual keycodes (`kVK_*`), and the separate codes of its media keys.
 //! - X11 keysyms and their names, which the XDG GlobalShortcuts portal uses. A keysym depends on
 //!   the layout; the ones here are for the US layout.
 //!
 //! A conversion returns `None` when that platform has no code for the key.
 
+use crate::platform::Platform;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{BitOr, BitOrAssign};
@@ -320,6 +325,66 @@ const KEYSYM_ALIASES: &[(u32, &str, Key)] = &[
     (0x1008ff31, "XF86AudioPause", Key::MediaPlayPause),
 ];
 
+/// Windows scan codes (set 1) with the extended flag, for the keys where they are not the evdev
+/// code. The evdev codes 1 to 88 were taken from the same set.
+const WINDOWS_SCANCODES: &[(Key, u16, bool)] = &[
+    // Windows swaps the two: Pause has the code NumLock has on the wire.
+    (Key::Pause, 0x45, false),
+    (Key::NumLock, 0x45, true),
+    (Key::NumpadEqual, 0x59, false),
+    (Key::F13, 0x64, false),
+    (Key::F14, 0x65, false),
+    (Key::F15, 0x66, false),
+    (Key::F16, 0x67, false),
+    (Key::F17, 0x68, false),
+    (Key::F18, 0x69, false),
+    (Key::F19, 0x6a, false),
+    (Key::F20, 0x6b, false),
+    (Key::F21, 0x6c, false),
+    (Key::F22, 0x6d, false),
+    (Key::F23, 0x6e, false),
+    (Key::F24, 0x76, false),
+    (Key::Lang2, 0x71, false),
+    (Key::Lang1, 0x72, false),
+    (Key::IntlRo, 0x73, false),
+    (Key::IntlYen, 0x7d, false),
+    (Key::NumpadComma, 0x7e, false),
+    (Key::MediaPrevious, 0x10, true),
+    (Key::MediaNext, 0x19, true),
+    (Key::NumpadEnter, 0x1c, true),
+    (Key::ControlRight, 0x1d, true),
+    (Key::VolumeMute, 0x20, true),
+    (Key::LaunchCalculator, 0x21, true),
+    (Key::MediaPlayPause, 0x22, true),
+    (Key::MediaStop, 0x24, true),
+    (Key::VolumeDown, 0x2e, true),
+    (Key::VolumeUp, 0x30, true),
+    (Key::BrowserHome, 0x32, true),
+    (Key::NumpadDivide, 0x35, true),
+    (Key::PrintScreen, 0x37, true),
+    (Key::AltRight, 0x38, true),
+    (Key::Home, 0x47, true),
+    (Key::Up, 0x48, true),
+    (Key::PageUp, 0x49, true),
+    (Key::Left, 0x4b, true),
+    (Key::Right, 0x4d, true),
+    (Key::End, 0x4f, true),
+    (Key::Down, 0x50, true),
+    (Key::PageDown, 0x51, true),
+    (Key::Insert, 0x52, true),
+    (Key::Delete, 0x53, true),
+    (Key::MetaLeft, 0x5b, true),
+    (Key::MetaRight, 0x5c, true),
+    (Key::Menu, 0x5d, true),
+    (Key::Sleep, 0x5f, true),
+    (Key::BrowserSearch, 0x65, true),
+    (Key::BrowserRefresh, 0x67, true),
+    (Key::BrowserForward, 0x69, true),
+    (Key::BrowserBack, 0x6a, true),
+    (Key::LaunchMail, 0x6c, true),
+    (Key::LaunchMedia, 0x6d, true),
+];
+
 /// Media keys on macOS, which arrive as system events with their own codes (`NX_KEYTYPE_*`).
 const MACOS_MEDIA: &[(u8, Key)] = &[
     (0, Key::VolumeUp),
@@ -448,7 +513,52 @@ impl Key {
         Self::find(|info| info.evdev == code)
     }
 
-    /// The Windows virtual-key code. Pass [`Self::is_windows_extended`] along when simulating.
+    /// The Windows scan code (set 1) and whether it is extended (`KEYEVENTF_EXTENDEDKEY`). It names
+    /// the position on every layout, so prefer it to [`Self::to_windows_vk`] for simulating keys.
+    pub fn to_windows_scancode(self) -> Option<(u16, bool)> {
+        WINDOWS_SCANCODES
+            .iter()
+            .find(|(key, ..)| *key == self)
+            .map(|(_, code, extended)| (*code, *extended))
+            .or_else(|| match self.to_evdev() {
+                code @ 1..=88 => Some((code, false)),
+                _ => None,
+            })
+    }
+
+    /// The key for a Windows scan code and the extended flag, as in `KBDLLHOOKSTRUCT` and window
+    /// messages. An `0xE0` high byte also counts as the flag.
+    ///
+    /// `RAWKEYBOARD` has the codes from the wire, where NumLock is `0x45` without the flag and
+    /// Pause is `0x1D` with `RI_KEY_E1`; tell these two apart by `VKey` first.
+    pub fn from_windows_scancode(code: u16, extended: bool) -> Option<Self> {
+        let (code, extended) = match code >> 8 {
+            0xe0 => (code & 0xff, true),
+            _ => (code, extended),
+        };
+        match (code, extended) {
+            // Hooks mark the right Shift as extended although the keyboard does not.
+            (0x36, true) => return Some(Self::ShiftRight),
+            // With Alt and with Ctrl held.
+            (0x54, false) => return Some(Self::PrintScreen),
+            (0x46, true) => return Some(Self::Pause),
+            // Older Korean keyboards.
+            (0xf1, false) => return Some(Self::Lang2),
+            (0xf2, false) => return Some(Self::Lang1),
+            _ => {}
+        }
+        WINDOWS_SCANCODES
+            .iter()
+            .find(|(_, c, e)| (*c, *e) == (code, extended))
+            .map(|(key, ..)| *key)
+            .or_else(|| match (code, extended) {
+                (1..=88, false) => Self::from_evdev(code),
+                _ => None,
+            })
+    }
+
+    /// The Windows virtual-key code on a US layout. Pass [`Self::is_windows_extended`] along when
+    /// simulating.
     pub fn to_windows_vk(self) -> Option<u16> {
         present(self.info().vk)
     }
@@ -496,7 +606,7 @@ impl Key {
         )
     }
 
-    /// The key for a Windows virtual-key code when the extended flag is unknown.
+    /// The key for a Windows virtual-key code on a US layout, when the extended flag is unknown.
     ///
     /// `VK_RETURN` is then [`Key::Enter`], and the side-less `VK_SHIFT`, `VK_CONTROL` and `VK_MENU`
     /// are the left keys.
@@ -512,8 +622,11 @@ impl Key {
         }
     }
 
-    /// The key for a Windows virtual-key code and the extended flag of the event, as a keyboard
-    /// hook or raw input reports them. Also recognizes numpad keys while NumLock is off.
+    /// The key for a Windows virtual-key code on a US layout and the extended flag of the event.
+    /// Also recognizes numpad keys while NumLock is off.
+    ///
+    /// Raw input and window messages report both Shift keys as `VK_SHIFT` without telling them
+    /// apart, which gives [`Key::ShiftLeft`] here. [`Self::from_windows_scancode`] knows the side.
     pub fn from_windows_vk_extended(vk: u16, extended: bool) -> Option<Self> {
         Some(match (vk, extended) {
             (0x0d, true) => Self::NumpadEnter,
@@ -543,7 +656,8 @@ impl Key {
         present(code).and_then(|code| Self::find(|info| info.mac == code))
     }
 
-    /// The code macOS uses for this media key in system-defined events (`NX_KEYTYPE_*`).
+    /// The code macOS uses for this media key in system-defined events (`NX_KEYTYPE_*`), for
+    /// simulating it.
     pub fn to_macos_media(self) -> Option<u8> {
         MACOS_MEDIA
             .iter()
@@ -552,7 +666,15 @@ impl Key {
     }
 
     /// The media key for an `NX_KEYTYPE_*` code.
+    ///
+    /// Apple's own keyboards send the fast-forward and rewind codes for the keys that skip tracks,
+    /// so these are [`Key::MediaNext`] and [`Key::MediaPrevious`] here.
     pub fn from_macos_media(code: u8) -> Option<Self> {
+        match code {
+            19 => return Some(Self::MediaNext),
+            20 => return Some(Self::MediaPrevious),
+            _ => {}
+        }
         MACOS_MEDIA
             .iter()
             .find(|(c, _)| *c == code)
@@ -829,6 +951,10 @@ impl FromStr for MouseButton {
 /// A set of modifier keys, without telling left from right.
 ///
 /// Text and serde form joins the names with "+", such as "Ctrl+Shift"; the empty set is "".
+///
+/// To follow key events, keep the set of [`Key`]s that are down and collect it:
+/// `held.iter().copied().collect::<Modifiers>()`. A `Modifiers` alone cannot do it, because
+/// releasing one Ctrl must not clear Ctrl while the other is still held.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct Modifiers(u8);
@@ -900,7 +1026,7 @@ impl Modifiers {
         Self(self.0 & !other.0)
     }
 
-    /// Adds (`on`) or removes the modifiers in `other`; for tracking key events.
+    /// Adds (`on`) or removes the modifiers in `other`.
     pub fn set(&mut self, other: Self, on: bool) {
         *self = if on {
             self.union(other)
@@ -917,6 +1043,41 @@ impl Modifiers {
             .filter(move |modifier| self.contains(*modifier))
     }
 
+    /// The keycaps to draw on `platform`, in the order that platform writes them: "⌃", "⇧" on
+    /// macOS, "Win", "Shift" on Windows.
+    pub fn parts_for(self, platform: Platform) -> Vec<String> {
+        const CTRL: Modifiers = Modifiers::CTRL;
+        const ALT: Modifiers = Modifiers::ALT;
+        const SHIFT: Modifiers = Modifiers::SHIFT;
+        const META: Modifiers = Modifiers::META;
+        let names = match platform {
+            Platform::MacOs => [(CTRL, "⌃"), (ALT, "⌥"), (SHIFT, "⇧"), (META, "⌘")],
+            Platform::Windows => [
+                (META, "Win"),
+                (CTRL, "Ctrl"),
+                (ALT, "Alt"),
+                (SHIFT, "Shift"),
+            ],
+            Platform::Linux => [
+                (META, "Super"),
+                (CTRL, "Ctrl"),
+                (ALT, "Alt"),
+                (SHIFT, "Shift"),
+            ],
+        };
+        names
+            .into_iter()
+            .filter(|(modifier, _)| self.contains(*modifier))
+            .map(|(_, name)| name.to_owned())
+            .collect()
+    }
+
+    /// The text to show on `platform`: "⌃⇧" on macOS, "Win+Shift" on Windows.
+    pub fn display_for(self, platform: Platform) -> String {
+        self.parts_for(platform)
+            .join(crate::shortcut::separator(platform))
+    }
+
     /// The left-hand keys to press for the set, in the order of [`Self::iter`].
     pub fn keys(self) -> impl Iterator<Item = Key> {
         [
@@ -927,6 +1088,15 @@ impl Modifiers {
         ]
         .into_iter()
         .filter(move |key| key.as_modifier().is_some_and(|m| self.contains(m)))
+    }
+}
+
+/// The modifiers that a set of held keys amounts to; other keys do not count.
+impl FromIterator<Key> for Modifiers {
+    fn from_iter<I: IntoIterator<Item = Key>>(keys: I) -> Self {
+        keys.into_iter()
+            .filter_map(Key::as_modifier)
+            .fold(Self::NONE, Self::union)
     }
 }
 
@@ -972,7 +1142,7 @@ impl FromStr for Modifiers {
             return Ok(Self::NONE);
         }
         text.split('+').try_fold(Self::NONE, |set, name| {
-            crate::shortcut::parse_modifier(name, crate::platform::Platform::current())
+            crate::shortcut::parse_modifier(name, Platform::current())
                 .map(|modifier| set | modifier)
                 .ok_or_else(|| ParseKeyError(name.trim().to_owned()))
         })
@@ -1041,8 +1211,17 @@ mod tests {
             if let Some(code) = key.to_macos() {
                 assert_eq!(Key::from_macos(code), Some(key));
             }
+            if let Some((code, extended)) = key.to_windows_scancode() {
+                assert_eq!(Key::from_windows_scancode(code, extended), Some(key));
+                assert_eq!(extended, key.is_windows_extended(), "{key}");
+            }
             if let Some(code) = key.to_macos_media() {
-                assert_eq!(Key::from_macos_media(code), Some(key));
+                let expected = match key {
+                    Key::MediaFastForward => Key::MediaNext,
+                    Key::MediaRewind => Key::MediaPrevious,
+                    key => key,
+                };
+                assert_eq!(Key::from_macos_media(code), Some(expected));
             }
             let json = serde_json::to_string(&key).unwrap();
             assert_eq!(serde_json::from_str::<Key>(&json).unwrap(), key);
@@ -1071,6 +1250,44 @@ mod tests {
         assert_eq!(key(0x0c, false), Some(Key::Numpad5));
         assert_eq!(key(0x11, true), Some(Key::ControlRight));
         assert_eq!(key(0x10, true), Some(Key::ShiftLeft));
+    }
+
+    #[test]
+    fn windows_scancodes_are_positions() {
+        for (key, code) in [
+            (Key::Q, (0x10, false)),
+            (Key::Backslash, (0x2b, false)),
+            (Key::ShiftRight, (0x36, false)),
+            (Key::Numpad7, (0x47, false)),
+            (Key::Home, (0x47, true)),
+            (Key::IntlBackslash, (0x56, false)),
+            (Key::F12, (0x58, false)),
+            (Key::F24, (0x76, false)),
+        ] {
+            assert_eq!(key.to_windows_scancode(), Some(code), "{key}");
+        }
+        let missing: Vec<_> = Key::all()
+            .filter(|key| key.to_windows_scancode().is_none())
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                Key::MediaRewind,
+                Key::MediaFastForward,
+                Key::MicMute,
+                Key::BrightnessUp,
+                Key::BrightnessDown,
+            ]
+        );
+        let key = Key::from_windows_scancode;
+        assert_eq!(key(0x36, true), Some(Key::ShiftRight));
+        assert_eq!(key(0xe01d, false), Some(Key::ControlRight));
+        assert_eq!(key(0x54, false), Some(Key::PrintScreen));
+        // The Shift that keyboards fake around the arrow keys.
+        assert_eq!(key(0x2a, true), None);
+        assert_eq!(key(0, false), None);
+        assert_eq!(key(0x7f, false), None);
+        assert_eq!(key(u16::MAX, true), None);
     }
 
     #[test]
@@ -1196,5 +1413,19 @@ mod tests {
         assert_eq!("".parse(), Ok(Modifiers::NONE));
         assert!("Ctrl+A".parse::<Modifiers>().is_err());
         assert_eq!(serde_json::to_string(&set).unwrap(), "\"Shift+Meta\"");
+        assert_eq!(set.parts_for(Platform::Windows), ["Win", "Shift"]);
+        assert_eq!(set.display_for(Platform::Linux), "Super+Shift");
+        assert_eq!(set.display_for(Platform::MacOs), "⇧⌘");
+        assert_eq!(Modifiers::NONE.display_for(Platform::MacOs), "");
+    }
+
+    #[test]
+    fn held_keys_keep_a_modifier_until_both_sides_are_up() {
+        let mut held = HashSet::from([Key::ControlLeft, Key::ControlRight, Key::A]);
+        let modifiers = |held: &HashSet<Key>| held.iter().copied().collect::<Modifiers>();
+        held.remove(&Key::ControlRight);
+        assert_eq!(modifiers(&held), Modifiers::CTRL);
+        held.remove(&Key::ControlLeft);
+        assert_eq!(modifiers(&held), Modifiers::NONE);
     }
 }

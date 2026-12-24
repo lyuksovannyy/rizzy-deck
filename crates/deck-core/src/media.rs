@@ -4,6 +4,13 @@
 //! that receives one can index into it without checking. Cloning either is cheap: the data is
 //! shared.
 //!
+//! # Time
+//!
+//! Every `pts` is a time of [`MediaClock`], taken when the picture or the first sample was
+//! captured. All sources share that one clock, so audio and video from different crates line up
+//! without knowing of each other. A recorder notes the clock when it starts and subtracts that:
+//! `frame.with_pts(pts.saturating_sub(start))`, dropping what is older than `start`.
+//!
 //! # Moving media between threads
 //!
 //! Use bounded channels, never unbounded ones: a stalled encoder would otherwise eat all memory at
@@ -22,8 +29,8 @@ pub use crate::bus::{LossySender, lossy_channel};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 /// Sends video frames.
 pub type VideoTx = flume::Sender<VideoFrame>;
@@ -47,6 +54,72 @@ pub fn video_channel() -> (VideoTx, VideoRx) {
 /// An audio channel of [`AUDIO_CAPACITY`].
 pub fn audio_channel() -> (AudioTx, AudioRx) {
     flume::bounded(AUDIO_CAPACITY)
+}
+
+/// The clock behind every `pts`: monotonic, the same for the whole process, with an arbitrary zero
+/// shortly before its first use.
+///
+/// Stamp with the capture time, not with the time a frame has made it through processing:
+///
+/// ```
+/// use deck_core::media::MediaClock;
+/// use std::time::{Duration, Instant};
+///
+/// // A callback without a timestamp.
+/// let pts = MediaClock::now();
+/// // One that gives an `Instant`.
+/// let pts = MediaClock::at(Instant::now());
+/// // One with a time of an OS clock (CLOCK_MONOTONIC, QPC, mach time): read that clock now and
+/// // pass the difference.
+/// let (os_now, os_captured) = (Duration::from_millis(5016), Duration::from_millis(5000));
+/// let pts = MediaClock::ago(os_now.saturating_sub(os_captured));
+/// ```
+///
+/// A source with a steady clock of its own, such as an audio device, should stamp its first item
+/// this way and count samples or frames from there, correcting only when it drifts away.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaClock;
+
+impl MediaClock {
+    /// The current time.
+    pub fn now() -> Duration {
+        Self::at(Instant::now())
+    }
+
+    /// The time of an `Instant`; zero if it lies before the start of the clock.
+    pub fn at(instant: Instant) -> Duration {
+        /// Something captured just before anyone first used the clock still gets its own time.
+        const MARGIN: Duration = Duration::from_secs(10);
+        static START: LazyLock<Instant> = LazyLock::new(|| {
+            let now = Instant::now();
+            now.checked_sub(MARGIN).unwrap_or(now)
+        });
+        instant.saturating_duration_since(*START)
+    }
+
+    /// The time `age` ago.
+    pub fn ago(age: Duration) -> Duration {
+        Self::now().saturating_sub(age)
+    }
+}
+
+/// Multiplies red, green and blue by alpha, for BGRA or RGBA pixels with straight alpha, such as
+/// decoded PNG files. [`VideoFrame`]s need it, see [`PixelFormat`]. An incomplete last pixel is
+/// left alone.
+pub fn premultiply_alpha(pixels: &mut [u8]) {
+    for [a, b, c, alpha] in pixels.as_chunks_mut::<4>().0 {
+        for channel in [a, b, c] {
+            *channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Sets alpha to 255, for pixels whose fourth byte means nothing (BGRX, RGBX), as many capture
+/// APIs deliver them.
+pub fn fill_alpha(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
 }
 
 /// Media data that is not what it claims to be.
@@ -92,14 +165,6 @@ pub enum MediaError {
         /// Number of channels.
         channels: u16,
     },
-    /// This conversion is not implemented.
-    #[error("cannot convert {from:?} to {to:?}")]
-    UnsupportedConversion {
-        /// The frame's format.
-        from: PixelFormat,
-        /// The format asked for.
-        to: PixelFormat,
-    },
 }
 
 /// How the pixels of a [`VideoFrame`] are laid out in its one buffer.
@@ -117,7 +182,12 @@ pub enum MediaError {
 ///
 /// The YUV formats are BT.709 limited range (Y 16..=235, U and V 16..=240) with chroma sited at the
 /// left, halfway between two rows, which is what H.264 and HEVC assume by default. BGRA and RGBA
-/// are full-range sRGB; whether alpha is premultiplied is up to the source.
+/// are full-range sRGB.
+///
+/// Alpha is always premultiplied: a half transparent white pixel is 128, 128, 128, 128, and
+/// blending is `source + destination * (1 - alpha)` on the bytes as they are. A source converts
+/// straight alpha with [`premultiply_alpha`], and an opaque one makes sure that alpha is 255, with
+/// [`fill_alpha`] if need be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PixelFormat {
@@ -238,7 +308,7 @@ pub struct VideoFrame {
 impl VideoFrame {
     /// A frame over an existing buffer, which may be longer than needed.
     ///
-    /// `pts` is when the frame was captured, measured from a start all sources of a session share.
+    /// `pts` is when the frame was captured, as a time of [`MediaClock`].
     pub fn new(
         width: u32,
         height: u32,
@@ -301,7 +371,7 @@ impl VideoFrame {
         &self.data
     }
 
-    /// The presentation time.
+    /// When the frame was captured, see [`MediaClock`].
     pub fn pts(&self) -> Duration {
         self.pts
     }
@@ -338,8 +408,9 @@ impl VideoFrame {
 
     /// The frame in another format, without padding, keeping the time.
     ///
-    /// Converts BGRA and RGBA to each other and to both YUV formats (dropping alpha). Asking for
-    /// the format the frame already has returns it as it is, padding included.
+    /// Every format converts to every other. YUV has no alpha: converting to it gives the picture
+    /// over black, and converting from it an opaque one. Asking for the format the frame already
+    /// has returns it as it is, padding included. The only error is a result too large for memory.
     pub fn convert_to(&self, format: PixelFormat) -> Result<Self, MediaError> {
         if format == self.format {
             return Ok(self.clone());
@@ -352,8 +423,8 @@ impl VideoFrame {
     /// Writes the pixels in another format, without padding, over the contents of `out`.
     ///
     /// For encoders and virtual cameras that copy the result anyway: reusing `out` avoids
-    /// allocating every frame. Supports what [`Self::convert_to`] does, and packing any format
-    /// into itself.
+    /// allocating every frame. Converts like [`Self::convert_to`]; the format the frame already has
+    /// is copied without padding.
     pub fn convert_into(&self, format: PixelFormat, out: &mut Vec<u8>) -> Result<(), MediaError> {
         use PixelFormat::{Bgra8, I420, Nv12, Rgba8};
         if format == self.format {
@@ -379,9 +450,95 @@ impl VideoFrame {
             (Rgba8, I420) => self.write_yuv::<0, 2, false>(out),
             (Bgra8, Nv12) => self.write_yuv::<2, 0, true>(out),
             (Rgba8, Nv12) => self.write_yuv::<0, 2, true>(out),
-            (from, to) => return Err(MediaError::UnsupportedConversion { from, to }),
+            (I420 | Nv12, Bgra8) => self.write_rgb::<2, 0>(out),
+            (I420 | Nv12, Rgba8) => self.write_rgb::<0, 2>(out),
+            (I420, Nv12) | (Nv12, I420) => self.repack_chroma(format, out),
+            // Handled above.
+            (Bgra8, Bgra8) | (Rgba8, Rgba8) | (Nv12, Nv12) | (I420, I420) => {}
         }
         Ok(())
+    }
+
+    /// The U and V planes of a YUV frame as (U, V, stride, bytes between samples).
+    fn chroma(&self) -> (&[u8], &[u8], usize, usize) {
+        let first = self.plane_data(1).unwrap_or_default();
+        let stride = self.plane(1).map_or(0, |plane| plane.stride);
+        match self.plane_data(2) {
+            Some(v) => (first, v, stride, 1),
+            None => (first, first.get(1..).unwrap_or_default(), stride, 2),
+        }
+    }
+
+    /// `R` and `B` are the offsets of red and blue in a pixel.
+    fn write_rgb<const R: usize, const B: usize>(&self, out: &mut [u8]) {
+        let width = self.width as usize;
+        let (chroma_width, chroma_rows) = (width.div_ceil(2), self.height.div_ceil(2) as usize);
+        let (u, v, stride, step) = self.chroma();
+        for (y, (luma, out)) in self
+            .rows(0)
+            .zip(out.chunks_exact_mut(width * 4))
+            .enumerate()
+        {
+            // A chroma row lies between its two pixel rows, so each of them is a quarter of the way
+            // to the next chroma row on its side. Beyond the edge the last one repeats.
+            let near = y / 2;
+            let far = if y % 2 == 0 {
+                near.saturating_sub(1)
+            } else {
+                (near + 1).min(chroma_rows - 1)
+            };
+            let rows = [u, v].map(|plane| (&plane[near * stride..], &plane[far * stride..]));
+            let column = |x: usize| {
+                rows.map(|(near, far)| 3 * i32::from(near[x * step]) + i32::from(far[x * step]))
+            };
+            // Chroma lies on the even pixels; the odd ones are halfway between two samples.
+            let mut left = column(0);
+            for (x, (luma, out)) in luma.chunks(2).zip(out.chunks_mut(8)).enumerate() {
+                let right = if x + 1 < chroma_width {
+                    column(x + 1)
+                } else {
+                    left
+                };
+                let sums = [
+                    [2 * left[0], 2 * left[1]],
+                    [left[0] + right[0], left[1] + right[1]],
+                ];
+                for ((y, sum), pixel) in luma.iter().zip(sums).zip(out.as_chunks_mut::<4>().0) {
+                    let [r, g, b] = rgb_of(*y, sum);
+                    pixel[R] = r;
+                    pixel[1] = g;
+                    pixel[B] = b;
+                    pixel[3] = 255;
+                }
+                left = right;
+            }
+        }
+    }
+
+    /// Copies a YUV frame to the other YUV format.
+    fn repack_chroma(&self, format: PixelFormat, out: &mut [u8]) {
+        let width = self.width as usize;
+        let luma_stride = format.min_stride(self.width);
+        let (luma, chroma) = out.split_at_mut(luma_stride * self.height as usize);
+        for (row, out) in self.rows(0).zip(luma.chunks_exact_mut(luma_stride)) {
+            out[..width].copy_from_slice(row);
+            // The padding of an odd NV12 row.
+            out[width..].fill(0);
+        }
+        let (chroma_width, chroma_rows) = (width.div_ceil(2), self.height.div_ceil(2) as usize);
+        let samples = chroma_width * chroma_rows;
+        let (u, v, stride, step) = self.chroma();
+        for row in 0..chroma_rows {
+            for x in 0..chroma_width {
+                let (from, to) = (row * stride + x * step, row * chroma_width + x);
+                let (u_at, v_at) = match format {
+                    PixelFormat::Nv12 => (to * 2, to * 2 + 1),
+                    _ => (to, samples + to),
+                };
+                chroma[u_at] = u[from];
+                chroma[v_at] = v[from];
+            }
+        }
     }
 
     fn swap_red_and_blue(&self, out: &mut [u8]) {
@@ -471,6 +628,15 @@ fn chroma_of([r, g, b]: [i32; 3]) -> [u8; 2] {
     ]
 }
 
+/// The inverse of the above, from Y and the sums of 8 (weighted) samples of U and V:
+///   R = 255/219 (Y - 16) + 1.5748 * 255/224 (V - 128), and so on.
+fn rgb_of(y: u8, [u, v]: [i32; 2]) -> [u8; 3] {
+    let y = 76309 * (i32::from(y) - 16) + (1 << 15);
+    let (u, v) = (u - 128 * 8, v - 128 * 8);
+    [y + 14686 * v, y - 1747 * u - 4366 * v, y + 17305 * u]
+        .map(|value| (value >> 16).clamp(0, 255) as u8)
+}
+
 impl fmt::Debug for VideoFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VideoFrame")
@@ -536,7 +702,7 @@ pub struct AudioChunk {
 impl AudioChunk {
     /// A chunk of interleaved samples (left, right, left, right, ...), possibly empty.
     ///
-    /// `pts` is when the first sample was captured, on the same clock as [`VideoFrame::pts`].
+    /// `pts` is when the first sample was captured, as a time of [`MediaClock`].
     pub fn new(
         format: AudioFormat,
         samples: impl Into<Arc<[f32]>>,
@@ -576,7 +742,7 @@ impl AudioChunk {
         &self.samples
     }
 
-    /// When the first sample plays.
+    /// When the first sample was captured, see [`MediaClock`].
     pub fn pts(&self) -> Duration {
         self.pts
     }
@@ -915,13 +1081,16 @@ mod tests {
     #[test]
     fn converting_into_a_reused_buffer_leaves_nothing_behind() {
         let frame = bgra(3, 3, 2, |x, _| [x as u8; 3]);
-        for format in [Bgra8, Rgba8, Nv12, I420] {
-            let mut dirty = vec![0xaa; 1000];
-            let mut clean = Vec::new();
-            frame.convert_into(format, &mut dirty).unwrap();
-            frame.convert_into(format, &mut clean).unwrap();
-            assert_eq!(dirty, clean, "{format:?}");
-            assert!(VideoFrame::packed(3, 3, format, clean, T).is_ok());
+        for from in [Bgra8, Rgba8, Nv12, I420] {
+            let frame = frame.convert_to(from).unwrap();
+            for format in [Bgra8, Rgba8, Nv12, I420] {
+                let mut dirty = vec![0xaa; 1000];
+                let mut clean = Vec::new();
+                frame.convert_into(format, &mut dirty).unwrap();
+                frame.convert_into(format, &mut clean).unwrap();
+                assert_eq!(dirty, clean, "{from:?} to {format:?}");
+                assert!(VideoFrame::packed(3, 3, format, clean, T).is_ok());
+            }
         }
     }
 
@@ -936,16 +1105,128 @@ mod tests {
     }
 
     #[test]
-    fn yuv_cannot_be_converted_back() {
-        let frame = VideoFrame::packed(2, 2, I420, vec![0; 6], T).unwrap();
+    fn solid_colors_survive_yuv_and_back() {
+        for color in [
+            [0, 0, 0],
+            [255, 255, 255],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [47, 191, 113],
+            [128, 128, 128],
+        ] {
+            let frame = bgra(5, 3, 3, |_, _| color);
+            for yuv in [I420, Nv12] {
+                let yuv = frame.convert_to(yuv).unwrap();
+                let rgba = yuv.convert_to(Rgba8).unwrap();
+                assert_eq!((rgba.stride(), rgba.pts()), (20, T));
+                for pixel in rgba.data().chunks(4) {
+                    for (value, expected) in pixel.iter().zip([color[0], color[1], color[2], 255]) {
+                        assert!(value.abs_diff(expected) <= 2, "{color:?}: {pixel:?}");
+                    }
+                }
+                let bgra = yuv.convert_to(Bgra8).unwrap();
+                let swapped = rgba.convert_to(Bgra8).unwrap();
+                assert_eq!(bgra.data(), swapped.data());
+            }
+        }
+    }
+
+    /// Converting to RGB against the definition, with padded planes and odd sizes.
+    #[test]
+    fn chroma_is_interpolated_from_where_it_is_sited() {
+        for (width, height) in [(1, 1), (2, 2), (5, 3), (4, 5), (7, 6)] {
+            let (stride, pad) = (width as usize + 3, 3);
+            let half = stride.div_ceil(2);
+            let len = I420.buffer_len(width, height, stride).unwrap();
+            // Close enough to gray that nothing is clipped.
+            let data: Vec<u8> = (0..len).map(|i| 110 + (i * 37 % 40) as u8).collect();
+            let frame = VideoFrame::new(width, height, I420, stride, data.clone(), T).unwrap();
+            let rgb = frame.convert_to(Rgba8).unwrap();
+            let luma_len = stride * height as usize;
+            let (cw, ch) = (width.div_ceil(2) as i64, height.div_ceil(2) as i64);
+            let chroma = |plane: usize, x: i64, y: i64| {
+                let (x, y) = (x.clamp(0, cw - 1) as usize, y.clamp(0, ch - 1) as usize);
+                f64::from(data[luma_len + plane * half * ch as usize + y * half + x])
+            };
+            assert_eq!(pad, stride - width as usize);
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    // The position in chroma samples.
+                    let (cx, cy) = (x as f64 / 2.0, (y as f64 - 0.5) / 2.0);
+                    let (x0, y0) = (cx.floor(), cy.floor());
+                    let (fx, fy) = (cx - x0, cy - y0);
+                    let at = |plane, dx, dy| chroma(plane, x0 as i64 + dx, y0 as i64 + dy);
+                    let sample = |p| {
+                        (1.0 - fy) * ((1.0 - fx) * at(p, 0, 0) + fx * at(p, 1, 0))
+                            + fy * ((1.0 - fx) * at(p, 0, 1) + fx * at(p, 1, 1))
+                    };
+                    let luma = (f64::from(data[y * stride + x]) - 16.0) * 255.0 / 219.0;
+                    let [u, v] = [0, 1].map(|p| (sample(p) - 128.0) * 255.0 / 224.0);
+                    let (r, b) = (luma + 1.5748 * v, luma + 1.8556 * u);
+                    let g = (luma - 0.2126 * r - 0.0722 * b) / 0.7152;
+                    let pixel = &rgb.data()[(y * width as usize + x) * 4..][..4];
+                    for (value, expected) in pixel.iter().zip([r, g, b]) {
+                        let off = (f64::from(*value) - expected).abs();
+                        assert!(off <= 1.0, "{width}x{height} at {x},{y}: {pixel:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_and_i420_convert_without_loss() {
+        for (width, height) in [(1, 1), (4, 2), (5, 3), (6, 5)] {
+            for stride in [width as usize + 1, width as usize + 4] {
+                let stride = stride.next_multiple_of(2);
+                for (from, to) in [(I420, Nv12), (Nv12, I420)] {
+                    let len = from.buffer_len(width, height, stride).unwrap();
+                    let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                    let frame = VideoFrame::new(width, height, from, stride, data, T).unwrap();
+                    let other = frame.convert_to(to).unwrap();
+                    assert!(other.rows(0).eq(frame.rows(0)));
+                    let back = other.convert_to(from).unwrap();
+                    for plane in 0..from.plane_count() {
+                        assert!(back.rows(plane).eq(frame.rows(plane)), "{from:?} {plane}");
+                    }
+                    assert_eq!(
+                        other.convert_to(Bgra8).unwrap(),
+                        frame.convert_to(Bgra8).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_helpers_follow_the_contract() {
+        let mut pixels = [255, 128, 0, 128, 9, 9, 9, 0, 1, 2, 3, 255, 200, 200];
+        premultiply_alpha(&mut pixels);
         assert_eq!(
-            frame.convert_to(Bgra8),
-            Err(MediaError::UnsupportedConversion {
-                from: I420,
-                to: Bgra8
-            })
+            pixels,
+            [128, 64, 0, 128, 0, 0, 0, 0, 1, 2, 3, 255, 200, 200]
         );
-        assert_eq!(frame.convert_to(I420), Ok(frame));
+        fill_alpha(&mut pixels);
+        assert_eq!(
+            pixels,
+            [128, 64, 0, 255, 0, 0, 0, 255, 1, 2, 3, 255, 200, 200]
+        );
+    }
+
+    #[test]
+    fn the_media_clock_is_shared_and_monotonic() {
+        let before = Instant::now();
+        let first = MediaClock::now();
+        let second = std::thread::spawn(MediaClock::now).join().unwrap();
+        assert!(second >= first);
+        // An instant from before the first use has its own time.
+        let earlier = MediaClock::at(before);
+        assert!(earlier <= first);
+        let later = before + Duration::from_millis(250);
+        assert_eq!(MediaClock::at(later) - earlier, Duration::from_millis(250));
+        assert!(MediaClock::ago(Duration::from_millis(1)) < MediaClock::now());
+        assert_eq!(MediaClock::ago(Duration::MAX), Duration::ZERO);
     }
 
     #[test]
