@@ -1,6 +1,6 @@
 //! Numbers to text.
 
-use crate::number::Number;
+use crate::number::{Number, clean};
 use crate::units::{Quantity, Unit};
 use crate::value::Value;
 
@@ -40,6 +40,8 @@ pub(crate) enum Style {
     Radix(u32),
     /// As a sum of units, largest first: `5 ft 3 in`.
     Split(Vec<Unit>),
+    /// A moment to the second, because seconds were asked for.
+    Seconds,
 }
 
 /// The text to show and the text to copy.
@@ -67,7 +69,7 @@ pub(crate) fn format(value: &Value, style: &Style, format: NumberFormat) -> (Str
             let local = moment.local;
             let (hour, minute, _) = local.time();
             // Seconds matter in what was typed, but are noise in "now + 3 h".
-            let shown = if moment.unix_time.is_some() {
+            let shown = if moment.unix_time.is_some() && !matches!(style, Style::Seconds) {
                 format!("{} {hour:02}:{minute:02}", local.date)
             } else {
                 local.to_string()
@@ -81,8 +83,8 @@ pub(crate) fn format(value: &Value, style: &Style, format: NumberFormat) -> (Str
 }
 
 fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String, String) {
-    let Quantity { value, unit } = quantity;
-    let label = unit.label(*value);
+    let (value, unit) = (clean(quantity.value), &quantity.unit);
+    let label = unit.label(value);
     let with_label = |number: String| {
         // The degree of an angle hugs its number; `°C` does not.
         if label == "°" {
@@ -94,10 +96,10 @@ fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String
     if let Some(decimals) = unit.as_currency().and_then(|currency| currency.decimals) {
         // A fraction of a cent keeps its significant digits.
         let smallest = 0.5 * 10_f64.powi(-(decimals as i32));
-        if *value == 0.0 || (value.abs() >= smallest && value.abs() < 1e15) {
+        if value == 0.0 || (value.abs() >= smallest && value.abs() < 1e15) {
             return (
-                with_label(fixed(*value, decimals, format)),
-                with_label(fixed(*value, decimals, PLAIN)),
+                with_label(fixed(value, decimals, format)),
+                with_label(fixed(value, decimals, PLAIN)),
             );
         }
     }
@@ -106,8 +108,8 @@ fn quantity(quantity: &Quantity, style: &Style, format: NumberFormat) -> (String
         _ => None,
     };
     (
-        shown.unwrap_or_else(|| with_label(float(*value, QUANTITY_DIGITS, format))),
-        with_label(float(*value, MAX_DIGITS, PLAIN)),
+        shown.unwrap_or_else(|| with_label(float(value, QUANTITY_DIGITS, format))),
+        with_label(float(value, MAX_DIGITS, PLAIN)),
     )
 }
 
@@ -227,7 +229,7 @@ fn significant(value: f64, digits: i32) -> (String, i32) {
 }
 
 fn fixed(value: f64, decimals: usize, format: NumberFormat) -> String {
-    let scaled = crate::number::clean(value * 10_f64.powi(decimals as i32)).round();
+    let scaled = clean(value * 10_f64.powi(decimals as i32)).round();
     let text = format!("{:.decimals$}", scaled.abs() / 10_f64.powi(decimals as i32));
     let sign = if scaled < 0.0 { "-" } else { "" };
     match text.split_once('.') {

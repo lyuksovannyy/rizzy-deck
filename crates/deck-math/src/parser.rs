@@ -125,6 +125,8 @@ pub(crate) struct Ast {
     pub nodes: Vec<(Node, Span)>,
     /// The variable to assign the result to.
     pub assign: Option<String>,
+    /// Amounts typed with a lower-case `w`. They are watts, or weeks where only a duration makes sense.
+    pub weeks: Vec<NodeId>,
 }
 
 /// Parses an input. With `units_first`, a name that is both a variable and a unit means the unit.
@@ -138,11 +140,13 @@ pub(crate) fn parse(input: &str, session: &Session, units_first: bool) -> Result
         units_first,
         depth: 0,
         no_units: false,
+        weeks: Vec::new(),
     };
     let assign = parser.statement()?;
     Ok(Ast {
         nodes: parser.nodes,
         assign,
+        weeks: parser.weeks,
     })
 }
 
@@ -155,6 +159,8 @@ struct Parser<'a> {
     depth: usize,
     /// Set in exponents: the unit in `10^3 km` belongs to the power.
     no_units: bool,
+    /// See [`Ast::weeks`].
+    weeks: Vec<NodeId>,
 }
 
 type Parsed<T = NodeId> = Result<T, MathError>;
@@ -417,7 +423,9 @@ impl Parser<'_> {
         let unit = if self.eat_word("time") {
             None
         } else {
+            let is_lone_w = self.ident(0) == Some("w");
             match self.unit(false)? {
+                Some(unit) if is_lone_w && is_symbol(&unit, "W") => Some(Unit::named("week").parts),
                 Some(unit) => Some(unit),
                 None => return Ok(false),
             }
@@ -697,9 +705,15 @@ impl Parser<'_> {
         if self.no_units || matches!(self.nodes[node].0, Node::Unit(_) | Node::Scale(..)) {
             return Ok(node);
         }
+        let is_lone_w = self.ident(0) == Some("w");
         let Some(mut first) = self.part_unit(None)? else {
             return Ok(node);
         };
+        // In `2w 3d`, `w` means weeks.
+        let is_lone_w = is_lone_w && is_symbol(&first, "W");
+        if is_lone_w && self.is_time_next() {
+            first = Unit::named("week").parts;
+        }
         let start = self.span_of(node);
         // In `5m 30s`, `m` means minutes.
         if is_symbol(&first, "m")
@@ -710,7 +724,11 @@ impl Parser<'_> {
         }
         let mut last = single_row(&first);
         let span = start.join(self.previous_span());
+        let is_watt = is_symbol(&first, "W");
         let whole = self.push(Node::Scale(node, first), span);
+        if is_lone_w && is_watt {
+            self.weeks.push(whole);
+        }
         let mut parts = vec![whole];
         while let Some((dim, factor)) = last {
             let saved = (self.pos, self.nodes.len());
@@ -718,28 +736,26 @@ impl Parser<'_> {
                 self.pos += 1;
             }
             let begin = self.span();
-            let Tok::Num {
+            let number = if let Some(fraction) = self.fraction(Some(dim)) {
+                fraction
+            } else if let Tok::Num {
                 value,
                 based: false,
             } = *self.tok(0)
-            else {
+            {
+                self.pos += 1;
+                let based = false;
+                self.push(Node::Number { value, based }, begin)
+            } else {
                 self.pos = saved.0;
                 break;
             };
-            self.pos += 1;
             let unit = self.part_unit(Some(dim))?;
             let next = unit.as_ref().and_then(single_row);
             match (unit, next) {
                 (Some(unit), Some((next_dim, next_factor)))
                     if next_dim == dim && next_factor < factor =>
                 {
-                    let number = self.push(
-                        Node::Number {
-                            value,
-                            based: false,
-                        },
-                        begin,
-                    );
                     let span = begin.join(self.previous_span());
                     parts.push(self.push(Node::Scale(number, unit), span));
                     last = next;
@@ -758,6 +774,83 @@ impl Parser<'_> {
         Ok(self.push(Node::Compound(parts), span))
     }
 
+    /// Whether an amount of time comes next, as after `2w` in `2w 3d`.
+    fn is_time_next(&self) -> bool {
+        let ahead = usize::from(self.word(0) == "and");
+        matches!(self.tok(ahead), Tok::Num { based: false, .. })
+            && self.ident(ahead + 1).is_some_and(|name| {
+                name == "m"
+                    || units::lookup(name).is_some_and(|unit| Unit::single(unit).dim() == TIME)
+            })
+    }
+
+    /// The numerator and denominator of an `a/b` written without spaces, `ahead` tokens from here.
+    fn slashed(&self, ahead: usize) -> Option<(Number, Number)> {
+        let integer = |ahead| match self.tok(ahead) {
+            Tok::Num {
+                value: Number::Int(int),
+                based: false,
+            } => Some(*int),
+            _ => None,
+        };
+        let (a, b) = (integer(ahead)?, integer(ahead + 2)?);
+        let is_tight = |ahead| self.is_glued(ahead) && self.is_glued(ahead + 1);
+        (*self.tok(ahead + 1) == Tok::Slash && is_tight(ahead + 1) && b != 0)
+            .then_some((Number::Int(a), Number::Int(b)))
+    }
+
+    /// Whether nothing separates the token `ahead` of here from the one before it.
+    fn is_glued(&self, ahead: usize) -> bool {
+        let index = self.pos + ahead;
+        index > 0
+            && index < self.tokens.len()
+            && self.tokens[index - 1].span.end == self.tokens[index].span.start
+    }
+
+    /// The amount in `1/2 inch` and `5 1/2 in`, if a unit follows it. Everywhere else `/` is a division,
+    /// also in `100 / 4 s` with spaces and in `6/1/2 in`.
+    fn fraction(&mut self, context: Option<Dim>) -> Option<NodeId> {
+        let after_division =
+            self.pos > 0 && self.tokens[self.pos - 1].tok == Tok::Slash && self.is_glued(0);
+        if self.no_units || after_division {
+            return None;
+        }
+        let start = self.pos;
+        let (whole, (a, b)) = match (self.tok(0), self.slashed(0), self.slashed(1)) {
+            (_, Some(fraction), _) => (None, fraction),
+            (
+                Tok::Num {
+                    value: value @ Number::Int(_),
+                    based: false,
+                },
+                _,
+                Some((a, b)),
+            ) if a.to_f64() < b.to_f64() => (Some(*value), (a, b)),
+            _ => return None,
+        };
+        let slash = start + usize::from(whole.is_some()) + 1;
+        self.pos = slash + 2;
+        let after = self.pos;
+        let has_unit = matches!(self.part_unit(context), Ok(Some(_)));
+        self.pos = after;
+        if !has_unit {
+            self.pos = start;
+            return None;
+        }
+        let mut literal = |value, token: usize| {
+            let span = self.tokens[token].span;
+            let based = false;
+            self.push(Node::Number { value, based }, span)
+        };
+        let whole = whole.map(|whole| literal(whole, start));
+        let (a, b) = (literal(a, slash - 1), literal(b, slash + 1));
+        let fraction = self.binary(BinaryOp::Div, a, b, false);
+        Some(match whole {
+            Some(whole) => self.binary(BinaryOp::Add, whole, fraction, false),
+            None => fraction,
+        })
+    }
+
     /// The unit after a number, including `'` and `"`. `context` is the dimension of the part before, which
     /// tells feet from arc minutes and metres from minutes.
     fn part_unit(&mut self, context: Option<Dim>) -> Parsed<Option<RawUnit>> {
@@ -774,15 +867,24 @@ impl Parser<'_> {
             }
             _ => {}
         }
-        if context == Some(TIME) && self.ident(0) == Some("m") {
+        if context == Some(TIME)
+            && let Some(unit) = match self.ident(0) {
+                Some("m") => Some("min"),
+                Some("w") => Some("week"),
+                _ => None,
+            }
+        {
             self.pos += 1;
-            return Ok(named("min"));
+            return Ok(named(unit));
         }
         self.unit(false)
     }
 
     fn primary(&mut self) -> Parsed {
         let span = self.span();
+        if let Some(fraction) = self.fraction(None) {
+            return Ok(fraction);
+        }
         match self.tok(0).clone() {
             Tok::Num { value, based } => {
                 self.pos += 1;
@@ -1121,6 +1223,22 @@ impl Parser<'_> {
                 self.pos += words;
                 return Some((unit, 1));
             }
+        }
+        // `sqft`, `cuft`
+        let prefix = match lower.get(..2) {
+            Some("sq") => 2,
+            Some("cu") => 3,
+            _ => 1,
+        };
+        if prefix > 1
+            && let Some(unit) = first
+                .get(2..)
+                .and_then(units::lookup)
+                .or_else(|| units::lookup(lower.get(2..)?))
+            && Self::is_length(unit)
+        {
+            self.pos += 1;
+            return Some((unit, prefix));
         }
         let power = match first.chars().last()? {
             '2' => 2,

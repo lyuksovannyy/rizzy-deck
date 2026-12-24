@@ -176,6 +176,10 @@ fn random_tokens_never_panic() {
         "km/h",
         "L",
         "W",
+        "w",
+        "sqft",
+        "1/2",
+        "feb 29",
         "J",
         "Hz",
         "deg",
@@ -238,6 +242,9 @@ fn mutated_inputs_never_panic() {
         "now + 1 h 30 min 5 s",
         "175 cm to ft and in",
         "1° 30' 10\" in rad",
+        "5 ft 3 1/2 in to cm",
+        "2w 3d + 1/2 day in w",
+        "months since feb 29 at 9:00",
     ];
     let session = session();
     let mut random = Random(3);

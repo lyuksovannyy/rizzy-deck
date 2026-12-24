@@ -42,7 +42,10 @@
 //! * `%` is a modulo if a value follows and a percentage otherwise. Modulo takes the sign of the divisor.
 //! * `1,234` groups digits, `3,14` and `0,125` are decimal. Between the arguments of a function a comma
 //!   separates; write `max(1,5; 2,5)` for decimal commas there.
+//! * `1/2 inch` and `5 1/2 in` are fractions if the slash has no spaces around it. With spaces it divides:
+//!   `100 / 4 s` is 25 Hz.
 //! * `mb` means megabytes; bits need their case (`Mb`) or name (`Mbit`).
+//! * `w` means watts, and weeks where only a time makes sense: `2w 3d`, `today + 2w`, `2w in days`.
 //! * `in` is an inch where a unit belongs and a conversion everywhere else: `5 in in cm`.
 //! * Variables hide units of the same name, unless the input only makes sense with the unit.
 //! * `log` is the decimal logarithm; `log(x, b)` has the base `b`.
@@ -60,7 +63,8 @@
 //!
 //! The unit table (`units`) has one row per unit: its dimension, factor and names. Units multiply and divide
 //! by dimension, so `km/h` and `100 MB / 50 Mbps` need no rows of their own. `month` and `year` are calendar
-//! steps when added to a date and mean lengths (30.436875 and 365.2425 days) otherwise.
+//! steps when added to a date or counted between dates, and mean lengths (30.436875 and 365.2425 days)
+//! otherwise.
 //!
 //! # Platforms
 //!

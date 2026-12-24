@@ -108,6 +108,110 @@ fn floating_point_noise_is_hidden() {
         ("0.3 % 0.1", "0"),
         ("19.99 * 3", "59.97"),
         ("1234567890.12 + 0.01", "1,234,567,890.13"),
+        ("1000.3 % 0.1", "0"),
+        ("100000.3 % 0.1", "0"),
+        ("4.35 * 100 in hex", "0x1B3"),
+        ("sqrt(2)^2 in hex", "0x2"),
+        ("(0.1 * 30)!", "6"),
+        ("4.35 * 100 and 255", "179"),
+        ("gcd(4.35 * 100, 10)", "5"),
+        ("(3 m)^(sqrt(2)^2)", "9 m²"),
+    ]);
+}
+
+/// The copied text has more digits than the shown one, and so shows more noise.
+#[test]
+fn copied_conversions_have_no_noise() {
+    let session = session();
+    let copy = |input: &str| session.preview(input).unwrap().copy_text;
+    for (input, expected) in [
+        ("1 day 2 h 3 min in s", "93780 s"),
+        ("1 day + 2 h + 3 min in s", "93780 s"),
+        ("1 yd 2 ft in in", "60 in"),
+        ("5 ft 3 in to cm", "160.02 cm"),
+        ("100 min in days in s", "6000 s"),
+        ("2 lb 3 oz in oz", "35 oz"),
+        ("1 week 1 day 1 h 1 min 1 s in s", "694861 s"),
+        ("0.1 h + 0.2 h", "0.3 h"),
+    ] {
+        assert_eq!(copy(input), expected, "{input}");
+    }
+    for total in (1..700_000).step_by(997) {
+        let (days, hours) = (total / 86_400, total / 3_600 % 24);
+        let (minutes, seconds) = (total / 60 % 60, total % 60);
+        let input = format!("{days} days {hours} h {minutes} min {seconds} s in s");
+        assert_eq!(copy(&input), format!("{total} s"), "{input}");
+    }
+    for inches in 1..500 {
+        let input = format!("{} ft {} in to in", inches / 12, inches % 12);
+        assert_eq!(copy(&input), format!("{inches} in"), "{input}");
+    }
+}
+
+#[test]
+fn fractions_before_units() {
+    check(&[
+        ("1/2 inch to mm", "12.7 mm"),
+        ("1/2\" in mm", "12.7 mm"),
+        ("3/4 cup in ml", "177.441177375 mL"),
+        ("1/2 h in min", "30 min"),
+        ("1/2 mile in km", "0.804672 km"),
+        ("5 1/2 in to cm", "13.97 cm"),
+        ("5 ft 3 1/2 in to in", "63.5 in"),
+        ("5 ft 1/2 in to in", "60.5 in"),
+        ("-1/2 inch to mm", "-12.7 mm"),
+        ("3 * 1/2 inch", "1.5 in"),
+        ("1/2 km + 1/4 km", "0.75 km"),
+        ("1/2 m^2 in cm2", "5,000 cm²"),
+        ("1/2 km/h in m/h", "500 m/h"),
+        ("100 km / 1/2 h", "200 km/h"),
+        ("now + 1/2 h", "2026-12-24 17:35 (Thursday)"),
+        ("100/4 s", "25 s"),
+        // Divisions
+        ("100 / 4 s", "25 Hz"),
+        ("100 km/2 h", "50 km/h"),
+        ("100 km / 2 h", "50 km/h"),
+        ("6/1/2 s", "3 Hz"),
+        (
+            "1/2 in hex",
+            "error: only whole numbers can be written in another base Span { start: 0, end: 10 }",
+        ),
+        ("6/2(1+2)", "9"),
+        ("2^1/2", "1"),
+        ("2^1/2 s", "1 Hz"),
+    ]);
+    fails(&[
+        ("1/0 inch", MathErrorKind::DivisionByZero, "0 inch"),
+        ("5 1/2", MathErrorKind::Syntax, "1"),
+    ]);
+    assert!(is_math_like("1/2 inch to mm"));
+}
+
+#[test]
+fn a_lone_w_is_a_watt_unless_it_has_to_be_a_week() {
+    check(&[
+        ("100 w in kw", "0.1 kW"),
+        ("60 w * 3 h", "180 Wh"),
+        ("60 w * 3 h in kwh", "0.18 kWh"),
+        ("2w 3d in days", "17 days"),
+        ("2w3d in days", "17 days"),
+        ("2w and 1 day in days", "15 days"),
+        ("1 month 2w in days", "44.436875 days"),
+        ("2w in days", "14 days"),
+        ("w until 2027-01-07", "2 weeks"),
+        ("w in kw", "0.001 kW"),
+        ("60 w * 30 min", "30 Wh"),
+        ("60 w * 30 s", "1,800 J"),
+        ("2w + 3 days", "2 weeks 3 days"),
+        ("3 days + 2w", "17 days"),
+        ("today + 2w", "2027-01-07 (Thursday)"),
+        ("2w ago", "2026-12-10 (Thursday)"),
+        ("2w from today", "2027-01-07 (Thursday)"),
+        ("2 weeks in days", "14 days"),
+    ]);
+    fails(&[
+        ("2 W in days", MathErrorKind::UnitMismatch, "2 W in days"),
+        ("today + 2 W", MathErrorKind::UnitMismatch, "today + 2 W"),
     ]);
 }
 
@@ -214,7 +318,17 @@ fn functions() {
         ("median(1, 2, 3, 10)", "2.5"),
         ("gcd(12, 18, 24)", "6"),
         ("lcm(4, 6, 10)", "60"),
+        ("lcm(10^30, 10^30+1)", "1e60"),
+        ("floor(123456789012345.7)", "123,456,789,012,345"),
+        ("floor(99999999999999.96)", "99,999,999,999,999"),
+        ("ceil(100000000000000.1)", "100,000,000,000,001"),
+        ("round(1e200, -100)", "1e200"),
+        ("cos(1001 pi / 2)", "0"),
         ("ncr(52, 5)", "2,598,960"),
+        (
+            "ncr(128, 64)",
+            "23,951,146,041,928,082,866,135,587,776,380,551,750",
+        ),
         ("npr(5, 2)", "20"),
         ("phi^2 - phi", "1"),
         ("tau / pi", "2"),
@@ -349,6 +463,11 @@ fn unit_conversions() {
         ("1 year in days", "365.2425 days"),
         ("10^3 m to km", "1 km"),
         ("10 km -> mi", "6.21371192 mi"),
+        ("5 sqft in m2", "0.4645152 m²"),
+        ("100 m^2 in sqm", "100 m²"),
+        ("1 sqkm in SqM", "1,000,000 m²"),
+        ("1 cuft in l", "28.316846592 L"),
+        ("2 cups in ml", "473.176473 mL"),
     ]);
 }
 
@@ -449,6 +568,35 @@ fn dates() {
         ("17:30 + 45 min", "2026-12-24 18:15 (Thursday)"),
         ("2026-12-24T17:30 + 45 min", "2026-12-24 18:15 (Thursday)"),
         ("tomorrow at 9:00 + 30 min", "2026-12-25 09:30 (Friday)"),
+        ("days until feb 29", "432 days"),
+        ("days since feb 29", "1,029 days"),
+        (
+            "feb 29 + 1 day",
+            "error: there is no such date Span { start: 0, end: 6 }",
+        ),
+        ("hours until dec 24 at 18:05:33", "1 h"),
+        ("hours until dec 24 at 16:05:33", "8,759 h"),
+        ("hours since dec 24 at 18:05:33", "8,759 h"),
+        ("months until 2027-12-24", "12 months"),
+        ("months until 2026-11-24", "-1 month"),
+        ("years since 2000-12-24", "26 years"),
+        ("months between 2026-01-01 and 2026-12-01", "11 months"),
+        ("months between 2026-01-31 and 2026-02-28", "1 month"),
+        ("months between 2026-01-01 and 2026-02-15", "1.5 months"),
+        (
+            "months between 9999-12-01 and 9999-12-31",
+            "0.967741935 months",
+        ),
+        ("time from 2026-01-01 to 2026-12-01 in months", "11 months"),
+        (
+            "months between 2026-01-01 and 2026-12-01 in days",
+            "334 days",
+        ),
+        ("now + 30 s", "2026-12-24 17:06:03 (Thursday)"),
+        ("now + 1 h 30 s", "2026-12-24 18:06:03 (Thursday)"),
+        ("now + 120 s", "2026-12-24 17:07 (Thursday)"),
+        ("now", "2026-12-24 17:05 (Thursday)"),
+        ("30 s ago", "2026-12-24 17:05:03 (Thursday)"),
     ]);
     let evaluation = session().preview("now + 3 h").unwrap();
     assert_eq!(evaluation.copy_text, "2026-12-24 20:05:33");
@@ -475,6 +623,16 @@ fn hours_from_now_cross_a_clock_change() {
             ("now + 1 day", "1970-01-02 01:00 (Friday)"),
             ("(now + 1 day) - now", "23 h"),
             ("(now + 2 h) - now in min", "120 min"),
+            ("hours until 1970-01-01 04:00", "2 h"),
+            ("time until 1970-01-01 04:00", "2 h"),
+            ("hours until 1970-01-02", "22 h"),
+            ("hours between now and 1970-01-02 01:00", "23 h"),
+            ("hours between 1970-01-02 01:00 and now", "-23 h"),
+            // Days are those of the calendar.
+            ("days until 1970-01-02", "1 day"),
+            ("days between now and 1970-01-02 01:00", "1 day"),
+            // The clock never shows 02:30 that day.
+            ("hours until 1970-01-01 02:30", "1 h 30 min"),
         ],
     );
 }
@@ -546,6 +704,14 @@ fn errors_point_at_the_problem() {
         ("2.5 in hex", Domain, "2.5 in hex"),
         ("171!", Overflow, "171!"),
         ("999999999999!", Overflow, "999999999999!"),
+        ("1e300!", Overflow, "1e300!"),
+        ("2^127 in hex", Overflow, "2^127 in hex"),
+        ("tan(1001 pi / 2)", Domain, "tan(1001 pi / 2)"),
+        (
+            "123456789012345.7 in hex",
+            Domain,
+            "123456789012345.7 in hex",
+        ),
         ("10^400", Overflow, "10^400"),
         ("2 +", Syntax, ""),
         ("2 + * 3", Syntax, "*"),
@@ -670,6 +836,10 @@ fn detection() {
         "C:\\Windows",
         "ans",
         "a = hello",
+        "day to day",
+        "hour to hour",
+        "minute to minutes",
+        "day to day to day",
     ] {
         assert!(!is_math_like(other), "{other}");
     }

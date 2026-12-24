@@ -1,6 +1,7 @@
 //! Evaluates the flat tree of the parser, front to back.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
+use std::cmp::Ordering;
 
 use crate::date::{DAY_SECONDS, Date, DateTime, out_of_range};
 use crate::error::{Fail, MathError, MathErrorKind, Span};
@@ -21,6 +22,8 @@ pub(crate) fn evaluate(ast: &Ast, session: &Session) -> Result<(Value, Style), M
         session,
         values: Vec::with_capacity(ast.nodes.len()),
         now: OnceCell::new(),
+        seconds_matter: Cell::new(false),
+        relative: relative_date(ast),
     };
     for (node, span) in &ast.nodes {
         let value = evaluator.node(node).map_err(|fail| {
@@ -53,6 +56,44 @@ struct Evaluator<'a> {
     values: Vec<Value>,
     /// Read once, so that `now - now` is zero.
     now: OnceCell<Moment>,
+    /// Set when a number of seconds is added to a point in time.
+    seconds_matter: Cell<bool>,
+    relative: Option<RelativeDate>,
+}
+
+/// The date without a year in `until dec 25` (the next one) or `since dec 25 at 9:00` (the last one).
+struct RelativeDate {
+    node: NodeId,
+    /// 1 for the next, -1 for the last one.
+    direction: i32,
+    time: Option<(u8, u8, u8)>,
+}
+
+fn relative_date(ast: &Ast) -> Option<RelativeDate> {
+    ast.nodes.iter().find_map(|(node, _)| {
+        let (end, direction) = match node {
+            Node::Between {
+                from: None,
+                to: Some(end),
+                ..
+            } => (*end, 1),
+            Node::Between {
+                from: Some(end),
+                to: None,
+                ..
+            } => (*end, -1),
+            _ => return None,
+        };
+        let (node, time) = match ast.nodes[end].0 {
+            Node::Time(Some(date), time) => (date, Some(time)),
+            _ => (end, None),
+        };
+        matches!(ast.nodes[node].0, Node::Date { year: None, .. }).then_some(RelativeDate {
+            node,
+            direction,
+            time,
+        })
+    })
 }
 
 impl Evaluator<'_> {
@@ -65,11 +106,15 @@ impl Evaluator<'_> {
             }
             _ => {}
         }
+        if matches!(value, Value::Moment(_)) && self.seconds_matter.get() {
+            return Style::Seconds;
+        }
         let Value::Quantity(quantity) = value else {
             return Style::Plain;
         };
         // 1.5 h reads as 1 h 30 min; less than one unit stays a fraction, as asked.
-        if quantity.value.abs() < 1.0 || quantity.value.fract() == 0.0 {
+        let count = clean(quantity.value);
+        if count.abs() < 1.0 || count.fract() == 0.0 {
             return Style::Plain;
         }
         let Some(parts) = duration_parts(&quantity.unit) else {
@@ -116,11 +161,25 @@ impl Evaluator<'_> {
                 self.with_unit(number.to_f64(), raw)
             }
             Node::Compound(parts) => {
-                let mut total = self.value(parts[0]).clone();
-                for part in &parts[1..] {
-                    total = self.add(&total, self.value(*part), 1)?;
+                let quantities: Vec<_> = parts
+                    .iter()
+                    .filter_map(|id| match self.value(*id) {
+                        Value::Quantity(quantity) => Some(quantity),
+                        _ => None,
+                    })
+                    .collect();
+                let ([first, ..], [.., last]) = (&quantities[..], &quantities[..]) else {
+                    return Err(Fail::mismatch("these parts do not form an amount"));
+                };
+                // Summed in the smallest unit, where the parts are usually whole and the sum is exact.
+                let mut total = 0.0;
+                for part in &quantities {
+                    total += part.value * part.factor_to(&last.unit, None)?;
                 }
-                Ok(total)
+                quantity(
+                    total * last.factor_to(&first.unit, None)?,
+                    first.unit.clone(),
+                )
             }
             Node::Unary(op, id) => unary(*op, self.value(*id)),
             Node::Binary {
@@ -130,7 +189,27 @@ impl Evaluator<'_> {
                 let args: Vec<_> = args.iter().map(|id| self.value(*id)).collect();
                 self.call(*func, &args)
             }
-            Node::Convert(id, target) => self.convert(self.value(*id), target),
+            Node::Convert(id, target) => {
+                if let Target::Units(list) = target {
+                    // Months between dates are counted, not converted from a mean length.
+                    if let (Node::Between { unit, from, to }, [raw]) =
+                        (&self.ast.nodes[*id].0, &list[..])
+                        && Unit::from_parts(raw).dim() == TIME
+                        && [Some(raw), unit.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|raw| calendar_months(&Unit::from_parts(raw)).is_some())
+                    {
+                        return self.between(Some(raw), *from, *to);
+                    }
+                    if Unit::from_parts(&list[0]).dim() == TIME
+                        && let Some(weeks) = self.as_weeks(*id)
+                    {
+                        return self.convert(&Value::Quantity(weeks), target);
+                    }
+                }
+                self.convert(self.value(*id), target)
+            }
             Node::PercentOf { part, whole } => {
                 self.percent_of(self.value(*part), self.value(*whole))
             }
@@ -144,12 +223,15 @@ impl Evaluator<'_> {
             Node::Now => Ok(Value::Moment(self.now()?)),
             Node::Today(days) => add_days(self.now()?.local.date, *days).map(Value::Date),
             Node::Date { year, month, day } => {
-                let year = match year {
-                    Some(year) => *year,
-                    None => self.now()?.local.date.year(),
+                let date = match (year, &self.relative) {
+                    (Some(year), _) => Date::new(*year, *month, *day),
+                    // The date being evaluated gets the next place in `values`.
+                    (None, Some(relative)) if relative.node == self.values.len() => {
+                        self.nearest(relative, *month, *day)?
+                    }
+                    (None, _) => Date::new(self.now()?.local.date.year(), *month, *day),
                 };
-                Date::new(year, *month, *day)
-                    .map(Value::Date)
+                date.map(Value::Date)
                     .ok_or_else(|| Fail::new(MathErrorKind::InvalidDate, "there is no such date"))
             }
             Node::Time(date, (hour, minute, second)) => {
@@ -169,8 +251,11 @@ impl Evaluator<'_> {
             }
             Node::Between { unit, from, to } => self.between(unit.as_ref(), *from, *to),
             Node::Ago(id) => {
-                let Value::Quantity(quantity) = self.value(*id) else {
-                    return Err(Fail::mismatch("expected a duration before 'ago'"));
+                let weeks = self.as_weeks(*id);
+                let quantity = match (&weeks, self.value(*id)) {
+                    (Some(weeks), _) => weeks,
+                    (None, Value::Quantity(quantity)) => quantity,
+                    _ => return Err(Fail::mismatch("expected a duration before 'ago'")),
                 };
                 let whole_days = quantity
                     .unit
@@ -203,7 +288,21 @@ impl Evaluator<'_> {
                     (Value::Quantity(_), Value::Date(_) | Value::Moment(_)) if sign > 0 => {
                         self.shift_by_node(right, left_id, 1)
                     }
-                    _ => self.add(left, right, sign),
+                    _ => {
+                        // `2w + 3 days`
+                        let as_time = |id, other: &Value| {
+                            let is_time =
+                                matches!(other, Value::Quantity(q) if q.unit.dim() == TIME);
+                            self.as_weeks(id).filter(|_| is_time).map(Value::Quantity)
+                        };
+                        let left_weeks = as_time(left_id, right);
+                        let right_weeks = as_time(right_id, left);
+                        self.add(
+                            left_weeks.as_ref().unwrap_or(left),
+                            right_weeks.as_ref().unwrap_or(right),
+                            sign,
+                        )
+                    }
                 }
             }
             BinaryOp::Mul => self.multiply(left, right),
@@ -260,7 +359,8 @@ impl Evaluator<'_> {
                     b.factor_to(&a.unit, self.session.rates())?
                 };
                 let sum = add_f64(a.value, f64::from(sign) * b.value * factor);
-                quantity(clean(sum), a.unit.clone())
+                // Not rounded here: a conversion to a smaller unit would multiply the error.
+                quantity(sum, a.unit.clone())
             }
             (Value::Date(_) | Value::Moment(_), Value::Date(_) | Value::Moment(_)) if sign < 0 => {
                 self.difference(right, left)
@@ -348,11 +448,8 @@ impl Evaluator<'_> {
                     return Ok(Value::Number(number));
                 }
                 number
-                    .as_int()
+                    .integer("only whole numbers can be written in another base")
                     .map(|int| Value::Number(Number::Int(int)))
-                    .ok_or_else(|| {
-                        Fail::domain("only whole numbers can be written in another base")
-                    })
             }
             Target::Percent => match value {
                 Value::Percent(_) => Ok(value.clone()),
@@ -497,12 +594,25 @@ impl Evaluator<'_> {
         }
         let mut date = start.clone();
         for part in parts {
-            let Value::Quantity(quantity) = self.value(part) else {
-                return Err(Fail::mismatch("expected a duration here"));
+            let weeks = self.as_weeks(part);
+            let quantity = match (&weeks, self.value(part)) {
+                (Some(weeks), _) => weeks,
+                (None, Value::Quantity(quantity)) => quantity,
+                _ => return Err(Fail::mismatch("expected a duration here")),
             };
             date = self.shift(&date, quantity, sign)?;
         }
         Ok(date)
+    }
+
+    /// The amount of a node in weeks, if it was typed as `2w`. By itself that is two watts.
+    fn as_weeks(&self, id: NodeId) -> Option<Quantity> {
+        match self.value(id) {
+            Value::Quantity(quantity) if self.ast.weeks.contains(&id) => {
+                Some(Quantity::new(quantity.value, Unit::named("week")))
+            }
+            _ => None,
+        }
     }
 
     fn shift(&self, start: &Value, by: &Quantity, sign: i32) -> Outcome {
@@ -524,7 +634,9 @@ impl Evaluator<'_> {
                     Value::Date(date) => move_date(*date).map(Value::Date),
                     Value::Moment(at) => {
                         let date = move_date(at.local.date)?;
-                        Ok(self.move_to(at, DateTime { date, ..at.local }))
+                        Ok(Value::Moment(
+                            self.move_to(at, DateTime { date, ..at.local }),
+                        ))
                     }
                     _ => not_a_date(),
                 };
@@ -544,8 +656,11 @@ impl Evaluator<'_> {
                 let is_clock_time = by.unit.as_row().is_some_and(|row| row.factor < 86_400.0);
                 let Some(unix_time) = at.unix_time.filter(|_| is_clock_time) else {
                     let local = add_seconds(at.local, seconds)?;
-                    return Ok(self.move_to(at, local));
+                    return Ok(Value::Moment(self.move_to(at, local)));
                 };
+                if seconds % 60 != 0 {
+                    self.seconds_matter.set(true);
+                }
                 let unix_time = unix_time.saturating_add(seconds);
                 let local = self.session.clock().local(unix_time);
                 Ok(Value::Moment(Moment {
@@ -559,7 +674,7 @@ impl Evaluator<'_> {
 
     /// The moment at which the clock shows `local`, found from a known moment. There is none with a Unix
     /// time if a daylight saving change skips that local time.
-    fn move_to(&self, from: &Moment, local: DateTime) -> Value {
+    fn move_to(&self, from: &Moment, local: DateTime) -> Moment {
         let clock = self.session.clock();
         let unix_time = from.unix_time.and_then(|unix_time| {
             let guess = unix_time.checked_add(local.to_seconds() - from.local.to_seconds())?;
@@ -568,12 +683,36 @@ impl Evaluator<'_> {
             let unix_time = guess.checked_add(local.to_seconds() - shown.to_seconds())?;
             (clock.local(unix_time) == Some(local)).then_some(unix_time)
         });
-        Value::Moment(Moment { local, unix_time })
+        Moment { local, unix_time }
+    }
+
+    /// Seconds from one date to another: those that pass if `elapsed`, else the difference of the wall clocks,
+    /// which is what days are counted in. The two differ across a daylight saving change.
+    fn seconds_between(&self, from: &Value, to: &Value, elapsed: bool) -> Outcome<i64> {
+        let (start, end) = (wall(from)?, wall(to)?);
+        // A typed time has no Unix time by itself, but it can be found from a known moment.
+        let known = [from, to].into_iter().find_map(|value| match value {
+            Value::Moment(at) if at.unix_time.is_some() => Some(at),
+            _ => None,
+        });
+        if let (Some(known), true) = (known, elapsed) {
+            let unix_time = |value: &Value, local| match value {
+                Value::Moment(Moment {
+                    unix_time: Some(unix_time),
+                    ..
+                }) => Some(*unix_time),
+                _ => self.move_to(known, local).unix_time,
+            };
+            if let (Some(from), Some(to)) = (unix_time(from, start), unix_time(to, end)) {
+                return Ok(to.saturating_sub(from));
+            }
+        }
+        Ok(end.to_seconds() - start.to_seconds())
     }
 
     /// The time from one date to another, in days between dates and in what fits otherwise.
     fn difference(&self, from: &Value, to: &Value) -> Outcome {
-        let seconds = seconds_between(from, to)?;
+        let seconds = self.seconds_between(from, to, true)?;
         if let (Value::Date(_), Value::Date(_)) = (from, to) {
             return quantity(seconds as f64 / DAY_SECONDS as f64, Unit::named("day"));
         }
@@ -605,60 +744,50 @@ impl Evaluator<'_> {
             })
         };
         let from_value = match from {
-            Some(id) => self.nearest(id, to.is_none(), -1)?,
+            Some(id) => self.value(id).clone(),
             None => present(to)?,
         };
         let to_value = match to {
-            Some(id) => self.nearest(id, from.is_none(), 1)?,
+            Some(id) => self.value(id).clone(),
             None => present(from)?,
         };
         let Some(unit) = unit else {
             return self.difference(&from_value, &to_value);
         };
-        let seconds = seconds_between(&from_value, &to_value)? as f64;
+        if let Some(months) = calendar_months(&unit) {
+            let count = months_between(wall(&from_value)?, wall(&to_value)?);
+            return quantity(count / months, unit);
+        }
+        let seconds = self.seconds_between(&from_value, &to_value, !counts_days)? as f64;
         Quantity::new(seconds, Unit::named("s"))
             .convert(&unit, None)
             .map(Value::Quantity)
     }
 
-    /// The date of a node. If it was typed without a year and is `relative` to now, the next one (for
-    /// `until`, direction 1) or the last one (for `since`, direction -1) is meant.
-    fn nearest(&self, id: NodeId, relative: bool, direction: i32) -> Outcome {
-        let value = self.value(id);
-        let (
-            Node::Date {
-                year: None,
-                month,
-                day,
-            },
-            Value::Date(date),
-            true,
-        ) = (&self.ast.nodes[id].0, value, relative)
-        else {
-            return Ok(value.clone());
-        };
-        let today = self.now()?.local.date;
-        let wrong_side = if direction > 0 {
-            *date < today
+    /// The first day with this month and day, from today on in the direction. Leap days are at most eight
+    /// years apart.
+    fn nearest(&self, relative: &RelativeDate, month: u8, day: u8) -> Outcome<Option<Date>> {
+        let now = self.now()?.local;
+        let wrong_side = if relative.direction > 0 {
+            Ordering::Less
         } else {
-            *date > today
+            Ordering::Greater
         };
-        if !wrong_side {
-            return Ok(value.clone());
-        }
-        Date::new(date.year() + direction, *month, *day)
-            .map(Value::Date)
-            .ok_or_else(|| Fail::new(MathErrorKind::InvalidDate, "there is no such date"))
+        // By the day, or to the second if a time was typed.
+        let side = |date: Date| match relative.time {
+            Some((hour, minute, second)) => {
+                DateTime::new(date, hour, minute, second).map(|at| at.cmp(&now))
+            }
+            None => Some(date.cmp(&now.date)),
+        };
+        Ok((0..=8)
+            .filter_map(|years| Date::new(now.date.year() + relative.direction * years, month, day))
+            .find(|date| side(*date) != Some(wrong_side)))
     }
 }
 
 fn sorted_units(list: &[RawUnit]) -> Vec<Unit> {
-    let mut units: Vec<Unit> = list
-        .iter()
-        .map(|parts| Unit {
-            parts: parts.clone(),
-        })
-        .collect();
+    let mut units: Vec<Unit> = list.iter().map(|parts| Unit::from_parts(parts)).collect();
     let size = |unit: &Unit| unit.as_row().map_or(0.0, |row| row.factor);
     units.sort_by(|a, b| size(b).total_cmp(&size(a)));
     units.dedup();
@@ -680,29 +809,42 @@ fn add_seconds(at: DateTime, seconds: i64) -> Outcome<DateTime> {
     DateTime::from_seconds(at.to_seconds() + seconds).ok_or_else(out_of_range)
 }
 
-fn seconds_between(from: &Value, to: &Value) -> Outcome<i64> {
-    let wall = |value: &Value| match value {
-        Value::Date(date) => Ok(DateTime::midnight(*date).to_seconds()),
-        Value::Moment(at) => Ok(at.local.to_seconds()),
+/// What the wall clock shows at a date or a point in time.
+fn wall(value: &Value) -> Outcome<DateTime> {
+    match value {
+        Value::Date(date) => Ok(DateTime::midnight(*date)),
+        Value::Moment(at) => Ok(at.local),
         other => Err(Fail::mismatch(format!(
             "expected a date, not {}",
             other.describe()
         ))),
-    };
-    if let (
-        Value::Moment(Moment {
-            unix_time: Some(from),
-            ..
-        }),
-        Value::Moment(Moment {
-            unix_time: Some(to),
-            ..
-        }),
-    ) = (from, to)
-    {
-        return Ok(to.saturating_sub(*from));
     }
-    Ok(wall(to)? - wall(from)?)
+}
+
+/// Whole calendar months, plus the rest as a fraction of the month it falls into. This is the inverse of
+/// adding months to a date.
+fn months_between(from: DateTime, to: DateTime) -> f64 {
+    if to < from {
+        return -months_between(to, from);
+    }
+    let after = |months: i64| {
+        let date = from.date.add_months(months)?;
+        Some(DateTime { date, ..from })
+    };
+    let index = |date: Date| i64::from(date.year()) * 12 + i64::from(date.month());
+    let mut whole = index(to.date) - index(from.date);
+    if after(whole).is_none_or(|at| at > to) {
+        whole -= 1;
+    }
+    let Some(start) = after(whole) else {
+        return whole as f64;
+    };
+    let rest = to.to_seconds() - start.to_seconds();
+    // Only December 9999, which has 31 days, has no next month.
+    let length = after(whole + 1).map_or(31 * DAY_SECONDS, |end| {
+        end.to_seconds() - start.to_seconds()
+    });
+    whole as f64 + rest as f64 / length as f64
 }
 
 fn quantity(value: f64, unit: Unit) -> Outcome {
@@ -773,7 +915,8 @@ fn power(base: &Value, exponent: &Value) -> Outcome {
     let Value::Quantity(q) = base else {
         return scalar(base)?.pow(exponent).map(Value::Number);
     };
-    match exponent.as_int().and_then(|i| i32::try_from(i).ok()) {
+    let whole = exponent.integer("").ok();
+    match whole.and_then(|i| i32::try_from(i).ok()) {
         Some(0) => Ok(Value::Number(Number::Int(1))),
         Some(exponent) => {
             let (value, unit) = q.powi(exponent)?;
@@ -787,11 +930,11 @@ fn power(base: &Value, exponent: &Value) -> Outcome {
 }
 
 fn integer(value: &Value) -> Outcome<i128> {
-    let number = match value {
-        Value::Number(number) => number.as_int(),
-        _ => None,
-    };
-    number.ok_or_else(|| Fail::domain("bitwise operations need whole numbers"))
+    let message = "bitwise operations need whole numbers";
+    match value {
+        Value::Number(number) => number.integer(message),
+        _ => Err(Fail::domain(message)),
+    }
 }
 
 fn bitwise(op: BinaryOp, left: &Value, right: &Value) -> Outcome {

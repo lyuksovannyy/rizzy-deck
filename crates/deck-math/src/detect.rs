@@ -1,7 +1,7 @@
 //! Tells calculations from everything else that is typed into a palette.
 
 use crate::error::MathErrorKind;
-use crate::parser::{Ast, Node, UnaryOp};
+use crate::parser::{Ast, Node, RawUnit, Target, UnaryOp};
 use crate::session::Session;
 
 /// The input counts as math if it parses, calculates something, and either works or fails for a reason
@@ -16,7 +16,7 @@ pub(crate) fn is_math_like(session: &Session, input: &str) -> bool {
     if ast.assign.is_some() {
         return result.is_ok();
     }
-    if is_plain_value(&ast) {
+    if is_plain_value(&ast) || converts_to_itself(&ast) {
         return false;
     }
     if !input.contains(|c: char| c.is_ascii_digit()) {
@@ -45,6 +45,24 @@ fn is_juxtaposed(node: &Node) -> bool {
         node,
         Node::Binary { implicit: true, .. } | Node::Call { parens: false, .. } | Node::Scale(..)
     )
+}
+
+/// Whether a unit without a number is converted to the same unit, as in `day to day`.
+fn converts_to_itself(ast: &Ast) -> bool {
+    let mut id = ast.nodes.len().saturating_sub(1);
+    let mut target: Option<&RawUnit> = None;
+    loop {
+        match &ast.nodes[id].0 {
+            Node::Convert(inner, Target::Units(units))
+                if units.len() == 1 && target.is_none_or(|target| *target == units[0]) =>
+            {
+                target = Some(&units[0]);
+                id = *inner;
+            }
+            Node::Unit(unit) => return target == Some(unit),
+            _ => return false,
+        }
+    }
 }
 
 /// Whether the result is what was typed, like `42`, `-5`, `10 km` or `2026-12-24`.

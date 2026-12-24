@@ -1,7 +1,7 @@
 //! The named functions on plain numbers and lists.
 
 use crate::error::{Fail, MathErrorKind};
-use crate::number::{Number, clean};
+use crate::number::{Number, clean, whole_tolerance};
 
 /// The unit plain numbers are in when they are used as angles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -214,9 +214,12 @@ impl Func {
 }
 
 fn natural(x: Number) -> Result<i128, Fail> {
-    x.as_int()
-        .filter(|i| *i >= 0)
-        .ok_or_else(|| Fail::domain("this needs whole numbers that are not negative"))
+    let message = "this needs whole numbers that are not negative";
+    let int = x.integer(message)?;
+    if int < 0 {
+        return Err(Fail::domain(message));
+    }
+    Ok(int)
 }
 
 fn sqrt(x: Number) -> Result<Number, Fail> {
@@ -244,42 +247,55 @@ fn cbrt(x: Number) -> Number {
 fn integral(x: Number, f: fn(f64) -> f64) -> Number {
     match x {
         Number::Int(_) => x,
-        // Cleaned first, so that floor(0.1 * 30) is 3 and not 2.
-        Number::Float(value) => Number::exact(f(clean(value))),
+        Number::Float(value) => {
+            // floor(4.35 * 100) is 435, although the product is just below it.
+            let nearest = value.round();
+            let means_nearest = (value - nearest).abs() <= whole_tolerance(value);
+            Number::exact(if means_nearest { nearest } else { f(value) })
+        }
     }
 }
 
 fn round(x: Number, digits: Number) -> Result<Number, Fail> {
-    let digits = digits
-        .as_int()
-        .ok_or_else(|| Fail::domain("the number of digits has to be a whole number"))?;
+    let digits = digits.integer("the number of digits has to be a whole number")?;
     if digits >= 0 {
         let (Number::Float(value), 0..=20) = (x, digits) else {
             return Ok(x);
         };
         let scale = 10_f64.powi(digits as i32);
-        let scaled = clean(value * scale).round() / scale;
+        // 1.005 * 100 is just short of the half it stands for.
+        let scaled = value * scale;
+        let magnitude = (scaled.abs() + whole_tolerance(scaled)).round();
+        let scaled = magnitude.copysign(scaled) / scale;
         return Ok(if scaled.is_finite() {
             Number::exact(scaled)
         } else {
             x
         });
     }
-    let Some(scale) = u32::try_from(digits.unsigned_abs())
+    let exact_scale = u32::try_from(digits.unsigned_abs())
         .ok()
-        .and_then(|d| 10_i128.checked_pow(d))
-    else {
-        return Ok(Number::Int(0));
-    };
-    if let Some(value) = x.as_int() {
+        .and_then(|d| 10_i128.checked_pow(d));
+    if let (Some(value), Some(scale)) = (x.as_int(), exact_scale) {
         let (quotient, remainder) = (value / scale, value % scale);
         let up = i128::from(remainder.unsigned_abs() >= (scale / 2).unsigned_abs());
         if let Some(rounded) = (quotient + up * value.signum()).checked_mul(scale) {
             return Ok(Number::Int(rounded));
         }
     }
-    let scale = scale as f64;
-    Number::finite((x.to_f64() / scale).round() * scale)
+    // Read as decimals, because `powi` is off in the last digits for large powers.
+    let decimal = |text: String| text.parse().unwrap_or(f64::INFINITY);
+    let power = digits.unsigned_abs();
+    let scale: f64 = decimal(format!("1e{power}"));
+    let value = x.to_f64();
+    if value.abs() < scale / 2.0 {
+        return Ok(Number::Int(0));
+    }
+    let quotient = value / scale;
+    if quotient.fract() == 0.0 {
+        return Ok(x);
+    }
+    Number::finite(decimal(format!("{}e{power}", quotient.round())))
 }
 
 fn logarithm(x: f64, f: fn(f64) -> f64) -> Result<Number, Fail> {
@@ -326,13 +342,13 @@ fn trig(func: Func, x: f64, mode: AngleMode) -> Result<Number, Fail> {
         Func::Cos => x.cos(),
         _ => x.tan(),
     };
-    if func == Func::Tan && value.abs() > 1e15 {
+    // sin(pi) is not zero because pi is not pi; the error grows with the argument.
+    let is_noise =
+        |value: f64| x.abs() > 1e-3 && value.abs() <= (2.0 * f64::EPSILON * x.abs()).min(1e-9);
+    if func == Func::Tan && is_noise(x.cos()) {
         return undefined();
     }
-    // sin(pi) is not zero because pi is not pi; the error grows with the argument.
-    let noise = 2.0 * f64::EPSILON * x.abs();
-    let is_noise = x.abs() > 1e-3 && value.abs() <= noise.min(1e-9);
-    Number::finite(if is_noise { 0.0 } else { value })
+    Number::finite(if is_noise(value) { 0.0 } else { value })
 }
 
 /// The sine of an angle in degrees, exact where the result is rational.
@@ -408,29 +424,39 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
 }
 
 fn lcm(args: &[Number]) -> Result<Number, Fail> {
-    let mut result = 1_i128;
-    for arg in args {
-        let next = natural(arg.abs())?;
-        if next == 0 {
-            return Ok(Number::Int(0));
-        }
-        result = (result / gcd(result, next))
-            .checked_mul(next)
-            .ok_or_else(Fail::overflow)?;
+    let args = args
+        .iter()
+        .map(|arg| natural(arg.abs()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if args.contains(&0) {
+        return Ok(Number::Int(0));
     }
-    Ok(Number::Int(result))
+    let mut result = Number::Int(1);
+    for (index, next) in args.iter().enumerate() {
+        let common = match result {
+            Number::Int(so_far) => gcd(so_far, *next),
+            // gcd(lcm(a, b), c) = lcm(gcd(a, c), gcd(b, c)), which divides c and therefore is still exact.
+            Number::Float(_) => args[..index].iter().fold(1, |common, arg| {
+                let shared = gcd(*arg, *next);
+                common / gcd(common, shared) * shared
+            }),
+        };
+        result = result.mul(Number::Int(next / common))?;
+    }
+    Ok(result)
 }
 
 pub(crate) fn factorial(x: Number) -> Result<Number, Fail> {
-    let n = x
-        .as_int()
-        .filter(|n| *n >= 0)
-        .ok_or_else(|| Fail::domain("only whole numbers from 0 have a factorial"))?;
-    if n > 170 {
+    let message = "only whole numbers from 0 have a factorial";
+    if x.to_f64() > 170.0 {
         return Err(Fail::new(
             MathErrorKind::Overflow,
             "factorials above 170! are too large",
         ));
+    }
+    let n = x.integer(message)?;
+    if n < 0 {
+        return Err(Fail::domain(message));
     }
     (2..=n).try_fold(Number::Int(1), |product, i| product.mul(Number::Int(i)))
 }
@@ -444,7 +470,11 @@ fn combinations(n: i128, k: i128) -> Result<Number, Fail> {
     let mut rounded = 1.0_f64;
     for i in 1..=k {
         // Every prefix of the product is itself a binomial coefficient, so the division is exact.
-        exact = exact.and_then(|v| v.checked_mul(n - k + i)).map(|v| v / i);
+        // Dividing first keeps the intermediate results below the final one.
+        exact = exact.and_then(|v| {
+            let common = gcd(v, i);
+            (v / common).checked_mul((n - k + i) / (i / common))
+        });
         rounded *= (n - k + i) as f64 / i as f64;
         // Each factor is at least 2, so this ends the loop after about a thousand steps.
         if rounded.is_infinite() {
@@ -478,16 +508,25 @@ mod tests {
     #[test]
     fn combinatorics_against_pascal() {
         let mut row = vec![1_i128];
-        for n in 0..=120_i128 {
+        let mut n = 0;
+        loop {
             for (k, expected) in row.iter().enumerate() {
                 let got = combinations(n, k as i128).unwrap();
-                assert_eq!(got, Number::Int(*expected), "ncr({n}, {k})");
+                assert!(
+                    matches!(got, Number::Int(got) if got == *expected),
+                    "ncr({n}, {k})"
+                );
             }
-            let mut next = vec![1];
-            next.extend(row.windows(2).map(|pair| pair[0] + pair[1]));
-            next.push(1);
-            row = next;
+            let sums = row.windows(2).map(|pair| pair[0].checked_add(pair[1]));
+            let Some(sums) = sums.collect::<Option<Vec<_>>>() else {
+                break;
+            };
+            row = [vec![1], sums, vec![1]].concat();
+            n += 1;
         }
+        assert_eq!(n, 130);
+        let next = combinations(132, 66).unwrap();
+        assert!(matches!(next, Number::Float(f) if (f / 3.773_9e38 - 1.0).abs() < 1e-2));
         assert!(combinations(10_i128.pow(18), 5 * 10_i128.pow(17)).is_err());
         assert!(permutations(i128::MAX, i128::MAX - 1).is_err());
         assert_eq!(permutations(5, 2).unwrap(), Number::Int(20));
@@ -510,7 +549,29 @@ mod tests {
         }
         assert_eq!(call("tan", &[45.0], deg).unwrap(), 1.0);
         assert!(call("tan", &[90.0], deg).is_err());
-        assert!(call("tan", &[std::f64::consts::FRAC_PI_2], AngleMode::Radians).is_err());
+        for odd in [1.0, -1.0, 3.0, 1001.0, 123_457.0] {
+            let right = odd * std::f64::consts::FRAC_PI_2;
+            assert!(call("tan", &[right], AngleMode::Radians).is_err(), "{odd}");
+            // Close to a right angle is not a right angle.
+            assert!(call("tan", &[right + 1e-6], AngleMode::Radians).is_ok());
+        }
+        assert_eq!(call("tan", &[0.0], AngleMode::Radians).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn least_common_multiples() {
+        let big = 10_i128.pow(30);
+        let lcm = |args: &[i128]| {
+            let args: Vec<_> = args.iter().map(|i| Number::Int(*i)).collect();
+            super::lcm(&args).unwrap()
+        };
+        assert!(matches!(lcm(&[4, -6, 10]), Number::Int(60)));
+        assert!(matches!(lcm(&[big, big + 1, 0]), Number::Int(0)));
+        let float = lcm(&[big, big + 1]).to_f64();
+        assert!((float / 1e60 - 1.0).abs() < 1e-14);
+        // Arguments that share factors with an overflowed result do not count twice.
+        assert_eq!(lcm(&[big, big + 1, 1000, big, big + 1]).to_f64(), float);
+        assert_eq!(lcm(&[big, big + 1, 3 * big]).to_f64(), float * 3.0);
     }
 
     #[test]
@@ -535,7 +596,28 @@ mod tests {
         assert_eq!(call("round", &[-1250.0, -2.0], r).unwrap(), -1300.0);
         assert_eq!(call("round", &[1249.0, -2.0], r).unwrap(), 1200.0);
         assert_eq!(call("round", &[5.0, -300.0], r).unwrap(), 0.0);
-        assert_eq!(call("floor", &[0.1 * 30.0], r).unwrap(), 3.0);
+        assert_eq!(call("round", &[1e200, -100.0], r).unwrap(), 1e200);
+        assert_eq!(call("round", &[1.26e200, -199.0], r).unwrap(), 1.3e200);
+        assert_eq!(call("round", &[-1.26e200, -199.0], r).unwrap(), -1.3e200);
+        assert!(call("round", &[1.79e308, -308.0], r).is_err());
+        assert_eq!(call("round", &[1e200, -201.0], r).unwrap(), 0.0);
+        assert_eq!(call("round", &[6e199, -200.0], r).unwrap(), 1e200);
+        assert_eq!(call("round", &[1e200, -1e12], r).unwrap(), 0.0);
+        assert_eq!(
+            call("round", &[123_456_789_012_344.5], r).unwrap(),
+            123_456_789_012_345.0
+        );
+        assert_eq!(call("floor", &[4.35 * 100.0], r).unwrap(), 435.0);
+        assert_eq!(call("ceil", &[1.1 * 1.1 * 100.0], r).unwrap(), 121.0);
+        for (name, x, expected) in [
+            ("floor", 123_456_789_012_345.7, 123_456_789_012_345.0),
+            ("trunc", 123_456_789_012_345.7, 123_456_789_012_345.0),
+            ("floor", 99_999_999_999_999.96, 99_999_999_999_999.0),
+            ("ceil", 100_000_000_000_000.1, 100_000_000_000_001.0),
+            ("ceil", 1e300, 1e300),
+        ] {
+            assert_eq!(call(name, &[x], r).unwrap(), expected, "{name}({x})");
+        }
         assert_eq!(call("ceil", &[-1.5], r).unwrap(), -1.0);
         assert_eq!(call("trunc", &[-1.5], r).unwrap(), -1.0);
     }

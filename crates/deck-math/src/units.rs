@@ -204,7 +204,7 @@ const EIB: f64 = PIB * KIB;
 /// Base units: metre, kilogram, second, kelvin, byte, radian.
 ///
 /// Where a lower-case spelling is ambiguous (`mb`), the first row that matches wins, so bytes come before
-/// bits and milliwatts before megawatts.
+/// bits and milliwatts before megawatts. A lone `w` is a watt; the parser finds the weeks in `2w 3d`.
 #[rustfmt::skip]
 static UNITS: &[UnitRow] = &[
     // Length
@@ -249,7 +249,7 @@ static UNITS: &[UnitRow] = &[
     unit(TIME, "min", &[], &["minute", "min"], MINUTE),
     unit(TIME, "h", &["hr"], &["hour", "hr"], HOUR),
     worded("day", "days", &["d"], &["day"], DAY),
-    worded("week", "weeks", &["wk", "w"], &["week", "wk"], 7.0 * DAY),
+    worded("week", "weeks", &["wk"], &["week", "wk"], 7.0 * DAY),
     worded("fortnight", "fortnights", &[], &["fortnight"], 14.0 * DAY),
     worded("month", "months", &["mo"], &["month"], YEAR / 12.0),
     worded("year", "years", &["yr", "y"], &["year", "yr"], YEAR),
@@ -358,7 +358,7 @@ static UNITS: &[UnitRow] = &[
     // Power
     unit(POWER, "µW", &["μW", "uW"], &["microwatt"], 1e-6),
     unit(POWER, "mW", &[], &["milliwatt"], 1e-3),
-    unit(POWER, "W", &[], &["watt"], 1.0),
+    unit(POWER, "W", &["w"], &["watt"], 1.0),
     unit(POWER, "kW", &[], &["kilowatt"], 1e3),
     unit(POWER, "MW", &[], &["megawatt"], 1e6),
     unit(POWER, "GW", &[], &["gigawatt"], 1e9),
@@ -461,6 +461,12 @@ impl Unit {
     pub(crate) fn single(unit: UnitRef) -> Self {
         Self {
             parts: vec![(unit, 1)],
+        }
+    }
+
+    pub(crate) fn from_parts(parts: &[(UnitRef, i32)]) -> Self {
+        Self {
+            parts: parts.to_vec(),
         }
     }
 
@@ -606,6 +612,18 @@ fn factor(unit: &Unit, money: Option<UnitRef>, rates: Rates<'_>) -> Result<f64, 
     Ok(product)
 }
 
+/// Removes the error of the division if a whole number of one unit makes the other: a yard is 36 inches.
+fn whole_ratio(ratio: f64) -> f64 {
+    let whole = |x: f64| {
+        let nearest = x.round();
+        (nearest != 0.0 && (x - nearest).abs() <= 4.0 * f64::EPSILON * nearest.abs())
+            .then_some(nearest)
+    };
+    whole(ratio)
+        .or_else(|| whole(1.0 / ratio).map(|inverse| 1.0 / inverse))
+        .unwrap_or(ratio)
+}
+
 fn finite(value: f64) -> Result<f64, Fail> {
     if value.is_finite() {
         Ok(value)
@@ -645,7 +663,8 @@ impl Quantity {
             }
             _ => self.value * self.factor_to(to, rates)?,
         };
-        Ok(Self::new(clean(finite(value)?), to.clone()))
+        // Not rounded here: the error would grow in a further conversion.
+        Ok(Self::new(finite(value)?, to.clone()))
     }
 
     /// How many `to` one of this unit makes, ignoring temperature offsets.
@@ -655,7 +674,8 @@ impl Quantity {
             .iter()
             .map(|(unit, _)| *unit)
             .find(|unit| matches!(unit, UnitRef::Currency(_)));
-        Ok(factor(&self.unit, money, rates)? / factor(to, money, rates)?)
+        let ratio = factor(&self.unit, money, rates)? / factor(to, money, rates)?;
+        Ok(whole_ratio(ratio))
     }
 
     /// The value in base units of the same dimension, ignoring temperature offsets.
@@ -781,7 +801,18 @@ fn normalize(value: f64, parts: Vec<(UnitRef, i32)>) -> Result<(f64, Option<Unit
     };
     if opaque && dim[6] == 0 {
         let quantity = Quantity::new(value, unit.clone());
-        if let Some(simple) = everyday(dim, quantity.base_value()) {
+        let base = clean(quantity.base_value());
+        let is_long = unit
+            .parts
+            .iter()
+            .any(|(part, _)| matches!(part.symbol(), "h" | "min"));
+        // Watts over hours are watt hours, not thousands of joules.
+        let simple = if dim == ENERGY && is_long && base.abs() < 3.6e6 {
+            Some(Unit::named("Wh"))
+        } else {
+            everyday(dim, base)
+        };
+        if let Some(simple) = simple {
             let converted = quantity.convert(&simple, None)?;
             return Ok((converted.value, Some(converted.unit)));
         }
@@ -879,7 +910,7 @@ mod tests {
     fn known_symbols_exist() {
         let used = [
             "m", "kg", "s", "min", "h", "day", "week", "B", "MB", "GB", "MB/s", "km/h", "L", "Pa",
-            "J", "kWh", "W", "kW", "Hz", "N", "ft", "in", "arcmin", "arcsec", "°", "rad",
+            "J", "Wh", "kWh", "W", "kW", "Hz", "N", "ft", "in", "arcmin", "arcsec", "°", "rad",
         ];
         for symbol in used {
             assert_eq!(known(symbol).symbol(), symbol);
@@ -896,9 +927,26 @@ mod tests {
         assert_eq!(symbol("hrs"), Some("h"));
         assert_eq!(symbol("mins"), Some("min"));
         assert_eq!(symbol("mw"), Some("mW"));
+        assert_eq!(symbol("w"), Some("W"));
         assert_eq!(symbol("MW"), Some("MW"));
         assert_eq!(symbol("M"), None);
         assert_eq!(symbol("hello"), None);
+    }
+
+    #[test]
+    fn whole_ratios_are_exact() {
+        for (from, to, expected) in [
+            ("yd", "in", 36.0),
+            ("mi", "ft", 5_280.0),
+            ("lb", "oz", 16.0),
+            ("gal", "tsp", 768.0),
+            ("in", "ft", 1.0 / 12.0),
+            ("min", "day", 1.0 / 1_440.0),
+        ] {
+            let one = Quantity::new(1.0, Unit::named(from));
+            let ratio = one.factor_to(&Unit::named(to), None).unwrap();
+            assert_eq!(ratio, expected, "{from} in {to}");
+        }
     }
 
     #[test]
