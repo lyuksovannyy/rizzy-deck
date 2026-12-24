@@ -18,12 +18,13 @@ pub fn round_corners(window: &Window, radius: f32) {
 
 #[cfg(windows)]
 fn round_corners_windows(window: &Window) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
 
-    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    let Ok(RawWindowHandle::Win32(handle)) =
+        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
     else {
         return;
     };
@@ -46,9 +47,10 @@ fn round_corners_windows(window: &Window) {
 #[cfg(target_os = "macos")]
 fn round_corners_macos(window: &Window, radius: f32) {
     use objc2_app_kit::NSView;
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    let Ok(RawWindowHandle::AppKit(handle)) =
+        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
     else {
         return;
     };

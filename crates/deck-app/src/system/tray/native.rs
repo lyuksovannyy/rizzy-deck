@@ -4,6 +4,7 @@ use super::{Item, MENU, TrayError, images};
 use crate::services::Request;
 use deck_core::color::Rgb;
 use deck_core::flume::Sender;
+use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -35,7 +36,7 @@ impl Tray {
             .build()
             .map_err(|error| fail(&error))?;
 
-        MenuEvent::set_event_handler(Some({
+        MenuEvent::set_event_handler(Some(Arc::new({
             let requests = requests.clone();
             move |event: MenuEvent| {
                 let chosen = MENU
@@ -46,7 +47,7 @@ impl Tray {
                     item.send(&requests);
                 }
             }
-        }));
+        })));
         TrayIconEvent::set_event_handler(Some(move |event| {
             if !cfg!(target_os = "macos")
                 && let TrayIconEvent::Click {
