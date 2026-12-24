@@ -230,6 +230,8 @@ pub struct Y4m {
     /// Number of the next picture to hand out. `None` starts at the newest.
     next: Option<u64>,
     last_ts: u64,
+    /// Up to where memory was given back.
+    released: u64,
 }
 
 const FRAME: &[u8] = b"FRAME\n";
@@ -289,11 +291,23 @@ impl Y4m {
             size,
             next: None,
             last_ts: 0,
+            // The first page has the header.
+            released: PAGE,
         }))
     }
 
     fn stride(&self) -> u64 {
         (FRAME.len() + self.size) as u64
+    }
+
+    /// Gives back the memory of everything before the newest picture. Needs a file that was
+    /// opened for punching.
+    pub fn release(&mut self) -> io::Result<()> {
+        let len = self.file.metadata()?.len();
+        let count = len.saturating_sub(self.header) / self.stride();
+        let newest = self.header + count.saturating_sub(1) * self.stride();
+        self.released = punch(&self.file, self.released, newest);
+        Ok(())
     }
 
     /// Forget where reading was; go on with the newest picture then.
@@ -485,6 +499,15 @@ pub mod tests {
             write(n);
         }
         assert_eq!(read(1_000_000_001), [Some(8), Some(9), Some(10)]);
+        let mut other = Y4m::new(open(&path, true).unwrap()).unwrap().unwrap();
+        other.release().unwrap();
+        let used = std::os::unix::fs::MetadataExt::blocks(&other.file.metadata().unwrap()) * 512;
+        assert!(used <= size as u64 + 3 * PAGE, "{used}");
+        other
+            .read(1, |_, fill| {
+                assert!(fill(&mut vec![0; size]), "the newest stays")
+            })
+            .unwrap();
         write(11);
         let len = std::fs::metadata(&path).unwrap().len();
         punch(&open(&path, true).unwrap(), 0, len);

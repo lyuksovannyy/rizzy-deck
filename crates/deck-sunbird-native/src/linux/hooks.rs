@@ -148,6 +148,28 @@ pub fn video_armed() -> bool {
     NEXT_PICTURE.installed.load(Ordering::Acquire) && NEW_VIDEO.installed.load(Ordering::Acquire)
 }
 
+/// Functions the Call Recorder has to hook and has not, as they still begin the way Discord's
+/// binary does. One that is not found may be hooked, or be another one in this version of Discord.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Untouched {
+    /// Without this hook nothing is dumped.
+    pub setter: bool,
+    /// Without this one most videos cannot be read.
+    pub new_video: bool,
+}
+
+/// What the recorder did not hook. It runs first, so by now it has done what it can.
+pub fn untouched() -> Untouched {
+    scan::media_core().map_or_else(Untouched::default, |core| untouched_in(&core.code))
+}
+
+fn untouched_in(code: &[&[u8]]) -> Untouched {
+    Untouched {
+        setter: code.iter().any(|c| find_setter(c).is_some()),
+        new_video: code.iter().any(|c| find_new_video(c).is_some()),
+    }
+}
+
 fn hook_video(api: &Api, core: &Image) -> Result<(), String> {
     hook_next_picture(api, core)?;
     hook_new_video(api, core)
@@ -406,6 +428,10 @@ static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
 /// Whose pictures are to be written, as `(stream or camera, user)`.
 static WANTED: Mutex<Vec<(bool, String)>> = Mutex::new(Vec::new());
 
+/// Have the pictures of every video written, for the Call Recorder, which could not install its
+/// own hooks. It gives their memory back.
+static WRITE_ALL: AtomicBool = AtomicBool::new(false);
+
 /// The dump thread looks at each open video many times a second.
 const GONE: Duration = Duration::from_secs(3);
 /// Unreadable pictures in a row that are more than a hiccup.
@@ -422,6 +448,11 @@ pub fn dumped() -> Vec<Dumped> {
         })
     })
     .collect()
+}
+
+/// Has the pictures of every video written, whatever [`want_video`] says.
+pub fn write_all(on: bool) {
+    WRITE_ALL.store(on, Ordering::Release);
 }
 
 /// Has pictures of these written and no others: `(whether a stream, user)`.
@@ -497,7 +528,8 @@ unsafe fn look_at(video: &mut DumpedVideo) {
         unsafe { start_new_file(video) };
     }
     // At its limit the engine takes pictures and throws them away without reading them.
-    video.max_frames = if wanted { u64::MAX } else { 0 };
+    let write = wanted || WRITE_ALL.load(Ordering::Acquire);
+    video.max_frames = if write { u64::MAX } else { 0 };
 }
 
 /// # Safety
@@ -890,6 +922,12 @@ pub mod tests {
         ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// As if the hooks for video were there, or not.
+    pub fn pretend_armed(on: bool) {
+        NEXT_PICTURE.installed.store(on, Ordering::Release);
+        NEW_VIDEO.installed.store(on, Ordering::Release);
+    }
+
     #[test]
     fn layouts_are_the_engines() {
         assert_eq!(size_of::<DumpConfig>(), 0x20);
@@ -926,6 +964,16 @@ pub mod tests {
         assert_eq!(find_new_video(&code), None, "the GPU is somewhere else");
         code.extend(READS_GPU);
         assert_eq!(find_new_video(&code), Some(64));
+        let mut all = [setter.as_slice(), &code].concat();
+        let mut check = |at: usize| {
+            all[at] = 0xE9; // a jump, as a hook puts it there
+            let found = untouched_in(&[&[0x90; 9], &all]);
+            (found.setter, found.new_video)
+        };
+        let new_video = setter.len() + 64;
+        assert_eq!(check(setter.len()), (true, true));
+        assert_eq!(check(0), (false, true));
+        assert_eq!(check(new_video), (false, false));
 
         let mut code = vec![0xCC; 8];
         code.extend(EXPIRE_START);
@@ -1024,6 +1072,16 @@ pub mod tests {
         want_video(vec![(true, "200000000000000001".into())]);
         poll(&mut video);
         assert_eq!((video.max_frames, video.size_known), (u64::MAX, 1));
+
+        want_video(Vec::new());
+        poll(&mut video);
+        assert_eq!(video.max_frames, 0);
+        write_all(true);
+        poll(&mut video);
+        assert_eq!(video.max_frames, u64::MAX, "for the recorder");
+        write_all(false);
+        want_video(vec![(true, "200000000000000001".into())]);
+        poll(&mut video);
 
         let mine = || {
             let all = dumped();

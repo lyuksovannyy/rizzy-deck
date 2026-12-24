@@ -1,7 +1,9 @@
 //! The user's own microphone, which Discord does not dump.
 //!
 //! Recorded a second time from PulseAudio or PipeWire with their `parec`, or with FFmpeg, and
-//! only while the app wants it during a call. Tools that turn microphones up and down per
+//! only during a call while the app is connected: to pass it on if the app wants that, and to tell
+//! when the user speaks, which Discord does not tell anybody. The latter ends while the user is
+//! muted. Tools that turn microphones up and down per
 //! program, for push-to-talk for example, go by its name, so it goes by Discord's.
 
 use std::{
@@ -25,7 +27,9 @@ const RATE: u32 = 48_000;
 const PIECE: usize = RATE as usize / 50 * 2;
 /// What the sound server collects before it hands sound out.
 const LATENCY: u64 = 20_000_000;
+/// After the first failure; doubles up to the longest one.
 const RETRY: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
 const NAME: &str = "Discord Rizzy Deck Passthrough";
 
 struct Shared {
@@ -80,9 +84,9 @@ impl Mic {
         self.shared.stream.source == id && self.shared.source == source
     }
 
-    /// Id of the source.
-    pub fn id(&self) -> &str {
-        &self.shared.stream.source
+    /// The sound it passes on.
+    pub fn stream(&self) -> &StreamKey {
+        &self.shared.stream
     }
 
     /// Muted in Discord means silence here.
@@ -112,6 +116,15 @@ impl Drop for Mic {
 
 /// `parec` first: it starts faster and adds less delay.
 fn commands(source: &str) -> [Command; 2] {
+    #[cfg(test)]
+    if let Some(script) = source.strip_prefix("sh:") {
+        // Something that needs no sound server.
+        return [(); 2].map(|()| {
+            let mut shell = Command::new("sh");
+            shell.args(["-c", script]);
+            shell
+        });
+    }
     let mut parec = Command::new("parec");
     parec.args(["--raw", "--format=s16le", "--rate=48000", "--channels=1"]);
     parec.args([
@@ -179,6 +192,7 @@ impl Shared {
     }
 
     fn run(&self) {
+        let mut pause = RETRY;
         while !self.stopping() {
             let result = self.spawn();
             // Stopped just before the program was there to be killed.
@@ -189,6 +203,7 @@ impl Shared {
                 Ok(output) => {
                     let heard = self.listen(output);
                     if heard {
+                        pause = RETRY;
                         "it ended".to_owned()
                     } else {
                         "there is no such microphone, or no sound server".to_owned()
@@ -204,7 +219,8 @@ impl Shared {
                 log::warn!("microphone: {problem}");
                 self.core.waker.wake();
             }
-            self.waker.wait(Some(RETRY));
+            self.waker.wait(Some(pause));
+            pause = (pause * 2).min(LONGEST_RETRY);
         }
         self.kill();
     }

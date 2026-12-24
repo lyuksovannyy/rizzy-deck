@@ -3,6 +3,10 @@
 //! Raw video is far too much for a disk, so the folder is in memory, and what was read is given
 //! back by punching holes. The layout is that of the Discord Call Recorder,
 //! `<base>/<pid>-<n>/media`, next to a file that is locked for as long as the process lives.
+//!
+//! The two plugins also put a folder away in the same way, so that each can go on with what the
+//! other one left: `media` is renamed to `abandoned`, and a file takes its place, which keeps the
+//! engine from making new files.
 
 use std::{
     collections::HashMap,
@@ -57,12 +61,32 @@ pub fn is_live(media: &Path) -> bool {
         && File::open(own.join("lock")).is_ok_and(|lock| !try_lock(&lock))
 }
 
+/// The thread of the Discord Call Recorder that empties its folder. It runs from the moment the
+/// recorder is loaded until it has read the last of the folder.
+const RECORDER_THREAD: &str = "cr-ingest";
+
+/// Whether a thread of this process has this name.
+fn has_thread(name: &str) -> bool {
+    let threads = fs::read_dir("/proc/self/task").into_iter().flatten();
+    threads.flatten().any(|thread| {
+        fs::read_to_string(thread.path().join("comm")).is_ok_and(|n| n.trim_end() == name)
+    })
+}
+
+/// Whether the Call Recorder is running in this process.
+pub fn recorder_runs() -> bool {
+    has_thread(RECORDER_THREAD)
+}
+
 /// A folder of ours.
 #[derive(Debug, Clone)]
 pub struct Spool {
     pub media: PathBuf,
     /// Why there cannot be raw video.
     pub no_video: Option<String>,
+    /// Whether the Call Recorder is running. It uses our folder if it was turned on when the
+    /// engine dumped into that already.
+    pub recorder_runs: fn() -> bool,
 }
 
 impl Spool {
@@ -83,6 +107,7 @@ impl Spool {
                     return Ok(Self {
                         media,
                         no_video: None,
+                        recorder_runs,
                     });
                 }
                 Ok(_) => "memory cannot be given back".to_owned(),
@@ -93,6 +118,7 @@ impl Spool {
         Ok(Self {
             media: claim(disk)?,
             no_video: Some(problem),
+            recorder_runs,
         })
     }
 
@@ -102,38 +128,89 @@ impl Spool {
         (ours && is_live(media)).then(|| Self {
             media: media.to_owned(),
             no_video: None,
+            recorder_runs,
         })
+    }
+
+    /// Where the files are right now: the recorder puts the folder away when it is turned off.
+    pub fn folder(&self) -> Option<PathBuf> {
+        folder(&self.media)
+    }
+
+    /// Whether the recorder reads this folder and gives its memory back.
+    pub fn is_shared(&self) -> bool {
+        self.media.is_dir() && (self.recorder_runs)()
     }
 
     /// Nobody will give memory back any more, but the engine goes on. What it has open goes to
     /// `/dev/null` instead, and new connections find no folder.
     pub fn abandon(&self) {
-        if let Ok(null) = File::options().write(true).open("/dev/null") {
-            for file in engine_files(&self.media) {
-                // SAFETY: replaces a descriptor of the engine, which was one for a file in our
-                // folder a moment ago. The engine only appends to it.
-                unsafe { libc::dup3(null.as_raw_fd(), file.fd, libc::O_CLOEXEC) };
+        if self.media.is_dir() {
+            // First, so that nothing new appears while the rest is done.
+            let old = self.media.with_file_name(ABANDONED);
+            let _ = fs::remove_dir_all(&old);
+            if fs::rename(&self.media, old).is_err() {
+                sink(&engine_files(&self.media));
+                let _ = fs::remove_dir_all(&self.media);
             }
+            let _ = File::create(&self.media);
         }
-        let _ = fs::remove_dir_all(&self.media);
-        let _ = File::create(&self.media);
+        let Some(folder) = self.folder() else {
+            return;
+        };
+        sink(&engine_files(&folder));
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 
-    /// Undoes [`Spool::abandon`] for new connections. Whether it was abandoned.
+    /// Undoes [`Spool::abandon`], or the same by the recorder, for new connections. Whether there
+    /// was something to undo.
     pub fn resume(&self) -> bool {
         let abandoned = self.media.is_file();
         if abandoned {
             let _ = fs::remove_file(&self.media);
-            let _ = private_dir(&self.media);
+            if fs::rename(self.media.with_file_name(ABANDONED), &self.media).is_err() {
+                let _ = private_dir(&self.media);
+            }
         }
         abandoned
     }
+
+    /// Throws away the videos the engine is writing, for as long as they are open.
+    pub fn drop_videos(&self) {
+        let Some(folder) = self.folder() else {
+            return;
+        };
+        let mut videos = engine_files(&folder);
+        videos.retain(|file| file.path.extension().is_some_and(|e| e == "y4m"));
+        sink(&videos);
+        for video in videos {
+            let _ = fs::remove_file(video.path);
+        }
+    }
 }
 
-/// Where the recorder moves its folder when it is unloaded.
-pub fn abandoned_by_recorder(media: &Path) -> Option<PathBuf> {
-    let old = media.with_file_name("abandoned");
-    (!media.is_dir() && old.is_dir()).then_some(old)
+const ABANDONED: &str = "abandoned";
+
+/// Where the files of the folder `media` are, which may have been put away.
+pub fn folder(media: &Path) -> Option<PathBuf> {
+    if media.is_dir() {
+        return Some(media.to_owned());
+    }
+    Some(media.with_file_name(ABANDONED)).filter(|old| old.is_dir())
+}
+
+/// Lets the engine write to `/dev/null` instead.
+fn sink(files: &[EngineFile]) {
+    let Ok(null) = File::options().write(true).open("/dev/null") else {
+        return;
+    };
+    for file in files {
+        // SAFETY: replaces a descriptor of the engine, which was one for a file in our folder a
+        // moment ago. The engine only appends to it.
+        unsafe { libc::dup3(null.as_raw_fd(), file.fd, libc::O_CLOEXEC) };
+    }
 }
 
 fn room(path: &Path) -> Result<(), String> {
@@ -240,6 +317,7 @@ fn claim(base: &Path) -> io::Result<PathBuf> {
 struct EngineFile {
     fd: i32,
     inode: u64,
+    path: PathBuf,
 }
 
 /// What the engine has open below `dir`.
@@ -249,14 +327,15 @@ fn engine_files(dir: &Path) -> Vec<EngineFile> {
     };
     let open = fds.flatten().filter_map(|entry| {
         let link = entry.path();
-        if !fs::read_link(&link).ok()?.starts_with(dir) {
+        let path = fs::read_link(&link).ok()?;
+        if !path.starts_with(dir) {
             return None;
         }
         let fd: i32 = entry.file_name().to_str()?.parse().ok()?;
         // SAFETY: asks for the flags of whatever that descriptor is by now.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         let inode = fs::metadata(&link).ok()?.ino();
-        (flags >= 0 && flags & OURS == 0).then_some(EngineFile { fd, inode })
+        (flags >= 0 && flags & OURS == 0).then_some(EngineFile { fd, inode, path })
     });
     open.collect()
 }
@@ -306,7 +385,7 @@ impl Janitor {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::io::Write;
 
     use super::{super::files::tests::folder, *};
@@ -378,23 +457,74 @@ mod tests {
         assert!(!path.exists());
     }
 
+    pub fn spool(dir: &Path) -> Spool {
+        let media = dir.join("media");
+        fs::create_dir(&media).unwrap();
+        Spool {
+            media,
+            no_video: None,
+            recorder_runs: || false,
+        }
+    }
+
     #[test]
     fn an_abandoned_spool_takes_nothing() {
         let dir = folder();
-        let spool = Spool {
-            media: dir.path().join("media"),
-            no_video: None,
-        };
-        fs::create_dir(&spool.media).unwrap();
+        let spool = spool(dir.path());
         let path = spool.media.join("stream-1-user-2-video-3.y4m");
-        let mut engine = File::create(&path).unwrap();
-        let ours = open(&path, true).unwrap();
-        assert_eq!(engine_files(&spool.media).len(), 1);
-        spool.abandon();
-        engine.write_all(&[1; 8192]).unwrap();
-        assert_eq!(ours.metadata().unwrap().len(), 0);
-        assert!(File::create(&path).is_err(), "no folder");
-        assert!(spool.resume() && spool.media.is_dir());
-        assert!(!spool.resume());
+        for by_recorder in [false, true] {
+            let mut engine = File::create(&path).unwrap();
+            let ours = open(&path, true).unwrap();
+            assert_eq!(engine_files(&spool.media).len(), 1);
+            if by_recorder {
+                // It leaves the sound of open connections to whoever comes next.
+                fs::rename(&spool.media, dir.path().join(ABANDONED)).unwrap();
+                File::create(&spool.media).unwrap();
+                assert_eq!(spool.folder().unwrap(), dir.path().join(ABANDONED));
+            }
+            spool.abandon();
+            engine.write_all(&[1; 8192]).unwrap();
+            assert_eq!(ours.metadata().unwrap().len(), 0);
+            assert!(File::create(&path).is_err(), "no folder");
+            // This is what the recorder looks for to go on with a folder.
+            assert!(spool.media.is_file() && dir.path().join(ABANDONED).is_dir());
+            assert!(spool.resume() && spool.media.is_dir());
+            assert!(!spool.resume());
+            assert_eq!(fs::read_dir(&spool.media).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn only_videos_are_dropped() {
+        let dir = folder();
+        let spool = spool(dir.path());
+        let names = ["voice-1-user-2.wav", "voice-1-user-2-video-3.y4m"];
+        let [mut sound, mut video] =
+            names.map(|name| File::create(spool.media.join(name)).unwrap());
+        spool.drop_videos();
+        for file in [&mut sound, &mut video] {
+            file.write_all(&[1; 8192]).unwrap();
+        }
+        assert_eq!(sound.metadata().unwrap().len(), 8192);
+        assert!(!spool.media.join(names[1]).exists());
+        use std::os::unix::fs::FileTypeExt;
+        assert!(video.metadata().unwrap().file_type().is_char_device());
+    }
+
+    #[test]
+    fn threads_are_found_by_name() {
+        assert!(!has_thread("rd-test-thread"));
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("rd-test-thread".into());
+        let thread = thread.spawn(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        ready.recv().unwrap();
+        assert!(has_thread("rd-test-thread"));
+        drop(stop);
+        thread.unwrap().join().unwrap();
+        assert!(RECORDER_THREAD.len() < 16, "longer names are cut");
     }
 }

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use deck_sunbird::{
     avatar_url,
-    protocol::{Call, Participant, Snapshot, Source, SourceType, TapState, TapStatus, source_id},
+    protocol::{
+        Call, Media, Participant, Snapshot, Source, SourceType, StreamKey, TapState, TapStatus,
+        source_id,
+    },
 };
 use serde::Deserialize;
 
@@ -33,8 +36,8 @@ pub struct Person {
     pub camera: bool,
 }
 
-/// How the media of a source is doing, by source id. Missing means not received.
-pub type Received = BTreeMap<String, Health>;
+/// How each stream of media is doing. One that is not in here is not received.
+pub type Received = BTreeMap<StreamKey, Health>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
@@ -45,6 +48,8 @@ pub enum Health {
     Good,
     /// Pictures arrive, but stay in video memory; or the microphone does not work.
     Unreadable,
+    /// The other half of the source has been there for a while, and this one should be.
+    Missing,
 }
 
 /// Whether capturing the microphone is written for this system.
@@ -87,12 +92,19 @@ pub fn snapshot(
         };
         for (_, kind) in kinds.iter().filter(|(on, _)| *on) {
             let id = source_id(&p.user_id, *kind);
-            let (live, note) = judge(*kind, received.get(&id).copied(), tap);
+            let health = |media| {
+                let source = id.clone();
+                received.get(&StreamKey { source, media }).copied()
+            };
+            let (audio, video) = (health(Media::Audio), health(Media::Video));
+            let (audio_live, video_live, note) = judge(*kind, audio, video, tap);
             sources.push(Source {
                 id,
                 kind: *kind,
                 user_id: p.user_id.clone(),
-                live,
+                live: audio_live || video_live,
+                audio_live,
+                video_live,
                 note: note.to_owned(),
             });
         }
@@ -107,37 +119,56 @@ pub fn snapshot(
     }
 }
 
-/// Whether media can flow, and what to tell the user about it.
-fn judge(kind: SourceType, health: Option<Health>, tap: &TapStatus) -> (bool, &str) {
+/// Whether sound and pictures can flow, and what to tell the user about it.
+fn judge(
+    kind: SourceType,
+    audio: Option<Health>,
+    video: Option<Health>,
+    tap: &TapStatus,
+) -> (bool, bool, &str) {
+    const GOOD: Option<Health> = Some(Health::Good);
     if kind == SourceType::Microphone {
-        return match health {
+        return match audio {
             Some(Health::Unreadable) => (
+                false,
                 false,
                 "Your microphone cannot be recorded. Check that parec (PulseAudio utilities) or \
                  FFmpeg is installed and which microphone is chosen in the plugin's settings.",
             ),
-            _ => (true, ""),
+            _ => (true, false, ""),
         };
     }
-    match tap.state {
-        TapState::Ready => {}
-        TapState::AudioOnly if kind == SourceType::Voice => {}
-        TapState::AudioOnly if kind == SourceType::Stream => {
-            // Its sound is there.
-            return (health.is_some(), &tap.message);
+    if !matches!(tap.state, TapState::Ready | TapState::AudioOnly) {
+        return (false, false, &tap.message);
+    }
+    let (audio, pictures) = (
+        kind.has_audio() && audio == GOOD,
+        kind.has_video() && video == GOOD,
+    );
+    let audio_only = tap.state == TapState::AudioOnly;
+    let note = match (kind, video) {
+        _ if pictures => "",
+        (SourceType::Camera, _) if audio_only => &tap.message,
+        (SourceType::Camera, Some(Health::Unreadable)) => {
+            "Its pictures stay in video memory. Close it in Discord and open it again."
         }
-        _ => return (false, &tap.message),
-    }
-    match (health, kind) {
-        (Some(Health::Good), _) => (true, ""),
-        (Some(Health::Unreadable), _) => (
-            false,
-            "Its pictures stay in video memory. Close it in Discord and open it again.",
-        ),
-        (None, SourceType::Stream) => (false, "Watch the stream in Discord to receive it."),
-        (None, SourceType::Camera) => (false, "Open the call in Discord to receive the camera."),
-        (None, _) => (false, "Discord has received nothing from them yet."),
-    }
+        (SourceType::Camera, _) => "Open the call in Discord to receive the camera.",
+        (SourceType::Stream, _) if audio && audio_only => &tap.message,
+        (SourceType::Stream, Some(Health::Unreadable)) if audio => {
+            "Only its sound: its pictures stay in video memory. Close it in Discord and open it \
+             again."
+        }
+        (SourceType::Stream, Some(Health::Unreadable)) => {
+            "Its pictures stay in video memory. Close it in Discord and open it again."
+        }
+        (SourceType::Stream, Some(Health::Missing)) if audio => {
+            "Only its sound arrives. Close it in Discord and open it again to get its pictures."
+        }
+        (SourceType::Stream, _) if !audio => "Watch the stream in Discord to receive it.",
+        (SourceType::Voice, _) if !audio => "Discord has received nothing from them yet.",
+        _ => "",
+    };
+    (audio, pictures, note)
 }
 
 #[cfg(test)]
@@ -165,8 +196,8 @@ mod tests {
     #[test]
     fn sources_follow_settings_and_reception() {
         let received = Received::from([
-            ("discord:30:voice".into(), Health::Good),
-            ("discord:30:camera".into(), Health::Unreadable),
+            (StreamKey::audio("discord:30:voice"), Health::Good),
+            (StreamKey::video("discord:30:camera"), Health::Unreadable),
         ]);
         let all = snapshot(
             &Config::default(),
@@ -207,6 +238,33 @@ mod tests {
             (false, "why")
         );
         assert_eq!(some.participants.len(), 2);
+    }
+
+    #[test]
+    fn sound_and_pictures_of_a_stream_are_told_apart() {
+        use Health::{Good, Missing, Unreadable};
+        let [ready, audio_only, broken] =
+            [TapState::Ready, TapState::AudioOnly, TapState::NeedsRestart].map(tap);
+        let check = |audio, video, tap| {
+            let (audio, video, note) = judge(SourceType::Stream, audio, video, tap);
+            (audio, video, !note.is_empty())
+        };
+        assert_eq!(check(Some(Good), Some(Good), &ready), (true, true, false));
+        // The first picture may take a moment.
+        assert_eq!(check(Some(Good), None, &ready), (true, false, false));
+        assert_eq!(
+            check(Some(Good), Some(Missing), &ready),
+            (true, false, true)
+        );
+        assert_eq!(
+            check(Some(Good), Some(Unreadable), &ready),
+            (true, false, true)
+        );
+        assert_eq!(check(None, Some(Unreadable), &ready), (false, false, true));
+        assert_eq!(check(None, Some(Good), &ready), (false, true, false));
+        assert_eq!(check(None, None, &ready), (false, false, true));
+        assert_eq!(check(Some(Good), None, &audio_only), (true, false, true));
+        assert_eq!(check(Some(Good), Some(Good), &broken), (false, false, true));
     }
 
     #[test]
