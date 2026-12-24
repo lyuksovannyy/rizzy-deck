@@ -1,0 +1,245 @@
+//! `SendInput`. Not run on Windows yet; it compiles for it.
+//!
+//! Keys go out as scan codes, which name positions like [`Key`] does and which games read. The few
+//! keys without a scan code use their virtual-key code. Text goes out as `KEYEVENTF_UNICODE`
+//! events, which carry the characters themselves, so the layout does not matter.
+//!
+//! Windows drops input for programs that run as administrator, unless this program does too, and it
+//! does not say so. Mouse buttons are the physical ones: with swapped buttons in the settings, the
+//! left one is a right click.
+
+use super::{Backend, abs_value};
+use crate::display::{Point, Rect};
+use crate::error::{InputError, Result};
+use deck_core::keys::{Key, MouseButton};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput, VK_RETURN, VK_TAB,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WHEEL_DELTA, XBUTTON1, XBUTTON2};
+
+/// How many events go out in one call. Windows does not mix anything else in between them.
+const BATCH: usize = 64;
+
+/// The `SendInput` [`Backend`].
+pub(super) struct SendInputBackend {
+    wheel: (super::Remainder, super::Remainder),
+}
+
+impl SendInputBackend {
+    pub fn new() -> Self {
+        Self {
+            wheel: Default::default(),
+        }
+    }
+}
+
+fn send(events: &[INPUT]) -> Result<()> {
+    for events in events.chunks(BATCH) {
+        let count = events.len() as u32;
+        // SAFETY: the pointer and the count describe a live slice of initialized structures, and
+        // the size is that of one of them.
+        let sent = unsafe { SendInput(count, events.as_ptr(), size_of::<INPUT>() as i32) };
+        if sent != count {
+            let error = std::io::Error::last_os_error();
+            // ERROR_ACCESS_DENIED: another desktop, such as the lock screen or a UAC prompt.
+            return Err(if error.raw_os_error() == Some(5) {
+                InputError::Permission {
+                    what: "sending input".into(),
+                    fix: "Windows refuses it while the screen is locked or an administrator \
+                          prompt is open. Close it and try again"
+                        .into(),
+                }
+            } else {
+                InputError::os("sending input", error)
+            });
+        }
+    }
+    Ok(())
+}
+
+fn keyboard(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn mouse(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                // Negative wheel turns are passed as the same bits.
+                mouseData: data as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn key_event(key: Key, down: bool) -> Result<INPUT> {
+    let up = if down { 0 } else { KEYEVENTF_KEYUP };
+    if let Some((code, extended)) = key.to_windows_scancode() {
+        let extended = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        return Ok(keyboard(0, code, KEYEVENTF_SCANCODE | extended | up));
+    }
+    let vk = key.to_windows_vk().ok_or(InputError::UnmappedKey {
+        backend: "sendinput",
+        key,
+    })?;
+    let extended = if key.is_windows_extended() {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        0
+    };
+    Ok(keyboard(vk, 0, extended | up))
+}
+
+fn text_events(text: &str) -> Vec<INPUT> {
+    let mut events = Vec::with_capacity(text.len() * 2);
+    let mut units = [0; 2];
+    for character in text.chars() {
+        let vk = match character {
+            '\n' => VK_RETURN,
+            '\t' => VK_TAB,
+            _ => 0,
+        };
+        if vk != 0 {
+            events.extend([keyboard(vk, 0, 0), keyboard(vk, 0, KEYEVENTF_KEYUP)]);
+            continue;
+        }
+        // Characters outside of the BMP take two units: both go down, then both up.
+        let units = character.encode_utf16(&mut units);
+        for up in [0, KEYEVENTF_KEYUP] {
+            events.extend(
+                units
+                    .iter()
+                    .map(|unit| keyboard(0, *unit, KEYEVENTF_UNICODE | up)),
+            );
+        }
+    }
+    events
+}
+
+impl Backend for SendInputBackend {
+    fn name(&self) -> &'static str {
+        "sendinput"
+    }
+
+    fn key(&mut self, key: Key, down: bool) -> Result<()> {
+        send(&[key_event(key, down)?])
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
+        let (press, release, data) = match button {
+            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+            MouseButton::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1),
+            MouseButton::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2),
+            MouseButton::Other(_) => {
+                return Err(InputError::UnmappedButton {
+                    backend: "sendinput",
+                    button,
+                });
+            }
+        };
+        send(&[mouse(0, 0, data.into(), if down { press } else { release })])
+    }
+
+    fn move_to(&mut self, point: Point, desktop: Rect) -> Result<()> {
+        send(&[mouse(
+            abs_value(point.x, desktop.x, desktop.width),
+            abs_value(point.y, desktop.y, desktop.height),
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )])
+    }
+
+    fn move_by(&mut self, dx: i32, dy: i32) -> Result<()> {
+        send(&[mouse(dx, dy, 0, MOUSEEVENTF_MOVE)])
+    }
+
+    fn scroll(&mut self, dx: f64, dy: f64) -> Result<()> {
+        let notch = f64::from(WHEEL_DELTA);
+        // Windows has up as positive.
+        let x = self.wheel.0.take(dx * notch);
+        let y = self.wheel.1.take(-dy * notch);
+        let events: Vec<INPUT> = [(y, MOUSEEVENTF_WHEEL), (x, MOUSEEVENTF_HWHEEL)]
+            .into_iter()
+            .filter(|(amount, _)| *amount != 0)
+            .map(|(amount, flag)| mouse(0, 0, amount, flag))
+            .collect();
+        send(&events)
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        send(&text_events(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(input: &INPUT) -> (u16, u16, u32) {
+        assert_eq!(input.r#type, INPUT_KEYBOARD);
+        // SAFETY: the type says that this is the member in use.
+        let key = unsafe { input.Anonymous.ki };
+        (key.wVk, key.wScan, key.dwFlags)
+    }
+
+    #[test]
+    fn keys_are_scan_codes() {
+        let a = key_event(Key::A, true).unwrap();
+        assert_eq!(parts(&a), (0, 0x1e, KEYEVENTF_SCANCODE));
+        let up = key_event(Key::Up, false).unwrap();
+        assert_eq!(
+            parts(&up),
+            (
+                0,
+                0x48,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+            )
+        );
+        for key in Key::all() {
+            key_event(key, true).unwrap_or_else(|error| panic!("{error}"));
+        }
+    }
+
+    #[test]
+    fn text_is_utf_16() {
+        let events: Vec<_> = text_events("ї😀\n").iter().map(parts).collect();
+        let unicode_up = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        assert_eq!(
+            events,
+            [
+                (0, 0x457, KEYEVENTF_UNICODE),
+                (0, 0x457, unicode_up),
+                (0, 0xd83d, KEYEVENTF_UNICODE),
+                (0, 0xde00, KEYEVENTF_UNICODE),
+                (0, 0xd83d, unicode_up),
+                (0, 0xde00, unicode_up),
+                (VK_RETURN, 0, 0),
+                (VK_RETURN, 0, KEYEVENTF_KEYUP),
+            ]
+        );
+    }
+}

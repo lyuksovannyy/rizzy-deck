@@ -1,0 +1,721 @@
+//! Input simulation: keys, text, mouse buttons, the pointer and the wheel.
+//!
+//! [`open`] picks the backend for the session and returns an [`InputSimulator`]. A backend only
+//! knows how to send one raw event ([`Backend`]); [`Simulator`] adds what all of them share: which
+//! keys and buttons are held, taps, shortcuts, display positions, and letting go of everything when
+//! it is dropped.
+//!
+//! | Backend | Where | Status |
+//! |---|---|---|
+//! | `uinput` | Linux, Wayland and X11 | run on KDE Plasma 6 (Wayland) |
+//! | `xtest` | X11 | run against a separate Xwayland server, not X.Org |
+//! | `sendinput` | Windows | not run on this OS yet |
+//! | `cgevent` | macOS | not run on this OS yet |
+//!
+//! A held modifier also affects what the person at the keyboard types, so keep holds short.
+
+use crate::display::{self, Display, DisplaySelector, Point, Position, Rect};
+use crate::error::{InputError, Result};
+use deck_core::keys::{Key, Modifiers, MouseButton};
+use deck_core::shortcut::{Shortcut, Trigger};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+mod recorder;
+#[cfg(target_os = "windows")]
+mod windows;
+
+pub use recorder::{Recorder, SimulatedEvent};
+
+/// How long the list of displays is used before it is read again.
+const DISPLAYS_TTL: Duration = Duration::from_secs(2);
+
+/// Simulates a keyboard and a mouse.
+///
+/// Keys are positions, as everywhere in `deck-core`: `key_tap(Key::Q)` types "a" on an AZERTY
+/// layout. To type a certain text use [`type_text`](Self::type_text).
+pub trait InputSimulator: Send {
+    /// The name of the backend, for logs and the settings page.
+    fn backend(&self) -> &'static str;
+
+    /// Presses a key and holds it. Does nothing if it is held already.
+    fn key_down(&mut self, key: Key) -> Result<()>;
+
+    /// Lets go of a key. A key that is not held is released all the same, which helps against keys
+    /// that are stuck for another reason.
+    fn key_up(&mut self, key: Key) -> Result<()>;
+
+    /// Presses and releases a key.
+    fn key_tap(&mut self, key: Key) -> Result<()>;
+
+    /// Presses a shortcut like a person: modifiers down, the key or button, modifiers up. Modifiers
+    /// that are held already stay held.
+    fn shortcut(&mut self, shortcut: Shortcut) -> Result<()>;
+
+    /// Types text, any Unicode. `\n` is Enter and `\t` is Tab. Modifiers held through this
+    /// simulator are lifted meanwhile. On Linux see [`linux::text`] for how, and for the limits.
+    fn type_text(&mut self, text: &str) -> Result<()>;
+
+    /// Presses a mouse button and holds it. Does nothing if it is held already.
+    fn button_down(&mut self, button: MouseButton) -> Result<()>;
+
+    /// Lets go of a mouse button.
+    fn button_up(&mut self, button: MouseButton) -> Result<()>;
+
+    /// Clicks a mouse button once.
+    fn button_click(&mut self, button: MouseButton) -> Result<()>;
+
+    /// Moves the pointer to a position on a display or the desktop.
+    fn move_abs(&mut self, display: &DisplaySelector, position: Position) -> Result<()>;
+
+    /// Moves the pointer by an amount, as a mouse would. The pointer acceleration of the system
+    /// applies on Linux and Windows, so the distance on screen can differ.
+    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<()>;
+
+    /// Turns the wheel, in notches. Positive `dy` scrolls down and positive `dx` to the right.
+    /// Fractions scroll smoothly where the system can and add up to whole notches where it cannot.
+    fn scroll(&mut self, dx: f64, dy: f64) -> Result<()>;
+
+    /// The keys that are held, oldest first.
+    fn held_keys(&self) -> &[Key];
+
+    /// The mouse buttons that are held, oldest first.
+    fn held_buttons(&self) -> &[MouseButton];
+
+    /// Lets go of all held keys and buttons, newest first. Tries all of them and returns the first
+    /// error. Dropping the simulator does this too.
+    fn release_all(&mut self) -> Result<()>;
+}
+
+/// Sends raw input events. [`Simulator`] turns it into an [`InputSimulator`].
+pub trait Backend: Send {
+    /// The name, for logs and errors.
+    fn name(&self) -> &'static str;
+    /// Presses or releases a key.
+    fn key(&mut self, key: Key, down: bool) -> Result<()>;
+    /// Presses or releases a mouse button.
+    fn button(&mut self, button: MouseButton, down: bool) -> Result<()>;
+    /// Moves the pointer to a point in desktop coordinates; `desktop` surrounds all displays.
+    fn move_to(&mut self, point: Point, desktop: Rect) -> Result<()>;
+    /// Moves the pointer by an amount.
+    fn move_by(&mut self, dx: i32, dy: i32) -> Result<()>;
+    /// Turns the wheel, see [`InputSimulator::scroll`].
+    fn scroll(&mut self, dx: f64, dy: f64) -> Result<()>;
+    /// Types text that has no control characters but `\n` and `\t`.
+    fn type_text(&mut self, text: &str) -> Result<()>;
+    /// The displays that [`Self::move_to`] works with.
+    fn displays(&mut self) -> Result<Vec<Display>> {
+        display::displays()
+    }
+}
+
+/// Which backend [`open`] uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendChoice {
+    /// The best one for the session.
+    #[default]
+    Auto,
+    /// Linux only: a virtual keyboard and mouse in the kernel.
+    Uinput,
+    /// Linux only: the XTEST extension of an X server. In a Wayland session it reaches X11 windows
+    /// at most, see [`linux::x11`].
+    X11,
+}
+
+/// How text is typed on Linux; other systems have one way that always works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMethod {
+    /// The first way that works for the text and the session, and that the options allow.
+    #[default]
+    Auto,
+    /// The `virtual-keyboard-v1` Wayland protocol (Sway, Hyprland and others).
+    VirtualKeyboard,
+    /// The fake input protocol of KWin (KDE Plasma).
+    KwinFakeInput,
+    /// XTEST with borrowed keycodes (X11).
+    X11,
+    /// The keys of a US keyboard. The active layout has to be US.
+    UsKeys,
+    /// The RemoteDesktop portal, which asks the person for permission.
+    Portal,
+    /// Copies the text and presses the paste shortcut.
+    ClipboardPaste,
+}
+
+/// Options for [`InputSimulator::type_text`]. They only matter on Linux.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextOptions {
+    /// Which way to type.
+    pub method: TextMethod,
+    /// Lets [`TextMethod::Auto`] use the RemoteDesktop portal. The desktop shows a permission
+    /// dialog the first time, so it is off by default.
+    pub allow_portal: bool,
+    /// Where to keep the token that lets the portal skip its dialog next time.
+    pub portal_token_file: Option<PathBuf>,
+    /// Lets [`TextMethod::Auto`] paste through the clipboard as the last resort. It replaces the
+    /// clipboard for a moment, and clipboard managers will see the text, so it is off by default.
+    pub allow_clipboard: bool,
+    /// What pastes in the focused application. Terminals usually want `Ctrl+Shift+V`.
+    pub paste_shortcut: Shortcut,
+    /// How long to wait for the application to take the clipboard before giving up.
+    #[serde(with = "millis")]
+    pub paste_timeout: Duration,
+    /// Says that the active layout is US where the desktop cannot tell.
+    pub assume_us_layout: bool,
+    /// The pause between two characters. Zero is fine for most applications.
+    #[serde(with = "millis")]
+    pub char_delay: Duration,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self {
+            method: TextMethod::Auto,
+            allow_portal: false,
+            portal_token_file: None,
+            allow_clipboard: false,
+            paste_shortcut: Shortcut::new(Modifiers::CTRL, Key::V),
+            paste_timeout: Duration::from_secs(1),
+            assume_us_layout: false,
+            char_delay: Duration::from_millis(1),
+        }
+    }
+}
+
+/// Options for [`open`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SimulatorOptions {
+    /// Which backend to use.
+    pub backend: BackendChoice,
+    /// How long a tap or click holds the key or button. Applications that look at the keyboard once
+    /// per frame, games mostly, miss shorter ones.
+    #[serde(with = "millis")]
+    pub tap_hold: Duration,
+    /// How to type text.
+    pub text: TextOptions,
+}
+
+impl Default for SimulatorOptions {
+    fn default() -> Self {
+        Self {
+            backend: BackendChoice::Auto,
+            tap_hold: Duration::from_millis(12),
+            text: TextOptions::default(),
+        }
+    }
+}
+
+/// Durations as whole milliseconds.
+mod millis {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(u64::try_from(value.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        u64::deserialize(deserializer).map(Duration::from_millis)
+    }
+}
+
+/// Opens the input simulator for this session.
+///
+/// It creates devices or connections, so keep it instead of opening one per action. An error says
+/// what is missing and how to get it, for example the udev rule for `/dev/uinput`.
+pub fn open(options: SimulatorOptions) -> Result<Box<dyn InputSimulator>> {
+    #[cfg(target_os = "linux")]
+    return linux::open(options);
+    #[cfg(target_os = "windows")]
+    return {
+        native_only(options.backend)?;
+        Ok(Box::new(Simulator::new(
+            windows::SendInputBackend::new(),
+            options.tap_hold,
+        )))
+    };
+    #[cfg(target_os = "macos")]
+    return {
+        native_only(options.backend)?;
+        Ok(Box::new(Simulator::new(
+            macos::CgEventBackend::new()?,
+            options.tap_hold,
+        )))
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    return {
+        let _ = options;
+        Err(InputError::unsupported(
+            "input simulation",
+            "it needs Linux, Windows or macOS",
+        ))
+    };
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn native_only(choice: BackendChoice) -> Result<()> {
+    match choice {
+        BackendChoice::Auto => Ok(()),
+        BackendChoice::Uinput | BackendChoice::X11 => Err(InputError::unsupported(
+            "this input backend",
+            "uinput and X11 are for Linux, choose the automatic backend",
+        )),
+    }
+}
+
+/// An [`InputSimulator`] on top of a [`Backend`].
+pub struct Simulator<B: Backend> {
+    backend: B,
+    tap_hold: Duration,
+    keys: Vec<Key>,
+    buttons: Vec<MouseButton>,
+    displays: Option<(Instant, Vec<Display>)>,
+}
+
+impl<B: Backend> Simulator<B> {
+    /// `tap_hold` is [`SimulatorOptions::tap_hold`].
+    pub fn new(backend: B, tap_hold: Duration) -> Self {
+        Self {
+            backend,
+            tap_hold,
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            displays: None,
+        }
+    }
+
+    /// The backend.
+    pub fn backend_ref(&self) -> &B {
+        &self.backend
+    }
+
+    /// The backend. Events sent through it are not tracked as held.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    fn hold(&self) {
+        if !self.tap_hold.is_zero() {
+            std::thread::sleep(self.tap_hold);
+        }
+    }
+
+    fn displays(&mut self) -> Result<&[Display]> {
+        let fresh = matches!(&self.displays, Some((at, _)) if at.elapsed() < DISPLAYS_TTL);
+        if !fresh {
+            self.displays = Some((Instant::now(), self.backend.displays()?));
+        }
+        Ok(self.displays.as_ref().map_or(&[], |(_, list)| list))
+    }
+
+    /// Runs `action` with the keys pressed first and released after, even if `action` fails.
+    fn with_keys(
+        &mut self,
+        keys: impl Iterator<Item = Key>,
+        action: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let mut pressed = Vec::new();
+        let mut result = Ok(());
+        for key in keys {
+            result = self.key_down(key);
+            if result.is_err() {
+                break;
+            }
+            pressed.push(key);
+        }
+        if result.is_ok() {
+            result = action(self);
+        }
+        for key in pressed.into_iter().rev() {
+            result = result.and(self.key_up(key));
+        }
+        result
+    }
+}
+
+impl<B: Backend> InputSimulator for Simulator<B> {
+    fn backend(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    fn key_down(&mut self, key: Key) -> Result<()> {
+        if !self.keys.contains(&key) {
+            self.backend.key(key, true)?;
+            self.keys.push(key);
+        }
+        Ok(())
+    }
+
+    fn key_up(&mut self, key: Key) -> Result<()> {
+        self.backend.key(key, false)?;
+        self.keys.retain(|held| *held != key);
+        Ok(())
+    }
+
+    fn key_tap(&mut self, key: Key) -> Result<()> {
+        self.key_down(key)?;
+        self.hold();
+        self.key_up(key)
+    }
+
+    fn shortcut(&mut self, shortcut: Shortcut) -> Result<()> {
+        let held: Modifiers = self.keys.iter().copied().collect();
+        let missing = shortcut.modifiers.difference(held);
+        self.with_keys(missing.keys(), |this| match shortcut.trigger {
+            Trigger::Key(key) => this.key_tap(key),
+            Trigger::Mouse(button) => this.button_click(button),
+        })
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        let text = clean_text(text)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        let modifiers: Vec<Key> = self
+            .keys
+            .iter()
+            .copied()
+            .filter(|key| key.as_modifier().is_some())
+            .collect();
+        let mut result = Ok(());
+        for key in modifiers.iter().rev() {
+            result = result.and(self.key_up(*key));
+        }
+        if result.is_ok() {
+            result = self.backend.type_text(&text);
+        }
+        for key in modifiers {
+            result = result.and(self.key_down(key));
+        }
+        result
+    }
+
+    fn button_down(&mut self, button: MouseButton) -> Result<()> {
+        if !self.buttons.contains(&button) {
+            self.backend.button(button, true)?;
+            self.buttons.push(button);
+        }
+        Ok(())
+    }
+
+    fn button_up(&mut self, button: MouseButton) -> Result<()> {
+        self.backend.button(button, false)?;
+        self.buttons.retain(|held| *held != button);
+        Ok(())
+    }
+
+    fn button_click(&mut self, button: MouseButton) -> Result<()> {
+        self.button_down(button)?;
+        self.hold();
+        self.button_up(button)
+    }
+
+    fn move_abs(&mut self, display: &DisplaySelector, position: Position) -> Result<()> {
+        let displays = self.displays()?;
+        let point = display::resolve(displays, display, position)?;
+        let desktop = display::desktop_rect(displays).ok_or(InputError::NoDisplay)?;
+        self.backend.move_to(point, desktop)
+    }
+
+    fn move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
+        if (dx, dy) == (0, 0) {
+            return Ok(());
+        }
+        self.backend.move_by(dx, dy)
+    }
+
+    fn scroll(&mut self, dx: f64, dy: f64) -> Result<()> {
+        // Nobody scrolls further; it also keeps every backend's integers in range.
+        let limit = |value: f64| {
+            if value.is_finite() {
+                value.clamp(-1000.0, 1000.0)
+            } else {
+                0.0
+            }
+        };
+        let (dx, dy) = (limit(dx), limit(dy));
+        if (dx, dy) == (0.0, 0.0) {
+            return Ok(());
+        }
+        self.backend.scroll(dx, dy)
+    }
+
+    fn held_keys(&self) -> &[Key] {
+        &self.keys
+    }
+
+    fn held_buttons(&self) -> &[MouseButton] {
+        &self.buttons
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for button in self.buttons.clone().into_iter().rev() {
+            result = result.and(self.button_up(button));
+        }
+        for key in self.keys.clone().into_iter().rev() {
+            result = result.and(self.key_up(key));
+        }
+        result
+    }
+}
+
+impl<B: Backend> Drop for Simulator<B> {
+    fn drop(&mut self) {
+        if let Err(error) = self.release_all() {
+            log::warn!("could not release the held keys: {error}");
+        }
+    }
+}
+
+/// Makes every line end a `\n` and refuses other control characters, before anything is typed.
+fn clean_text(text: &str) -> Result<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    match text
+        .chars()
+        .find(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        Some(character) => Err(InputError::Untypeable { character }),
+        None => Ok(text),
+    }
+}
+
+/// Adds up fractions and gives out the whole part.
+#[derive(Debug, Default, Clone, Copy)]
+#[allow(dead_code)] // Unused where the system scrolls in fractions.
+pub(crate) struct Remainder(f64);
+
+#[allow(dead_code)]
+impl Remainder {
+    pub(crate) fn take(&mut self, amount: f64) -> i32 {
+        // Turning around starts over, or the first notch back would get lost.
+        if amount * self.0 < 0.0 {
+            self.0 = 0.0;
+        }
+        self.0 += amount;
+        // Ten tenths make a whole despite rounding.
+        let whole = (self.0 + self.0.signum() * 1e-6).trunc();
+        self.0 -= whole;
+        whole as i32
+    }
+}
+
+/// The last value of an absolute axis; the first is 0. Windows and the virtual device on Linux both
+/// use this range for the whole desktop.
+#[allow(dead_code)] // macOS takes coordinates.
+pub(crate) const ABS_MAX: i32 = 65535;
+
+/// The axis value for a pixel. libinput and Windows map a value to `value * size / (ABS_MAX + 1)`;
+/// this is the first value that gets to the pixel, so it does not matter whether they round or cut.
+#[allow(dead_code)]
+pub(crate) fn abs_value(position: f64, start: f64, size: f64) -> i32 {
+    if size <= 0.0 {
+        return 0;
+    }
+    let value = (position - start) / size * f64::from(ABS_MAX + 1);
+    // Division can end just above a whole number that it should hit.
+    ((value - 1e-6).ceil() as i32).clamp(0, ABS_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SimulatedEvent::{Button, Key as K, Move, MoveTo, Scroll, Text};
+
+    fn simulator() -> Simulator<Recorder> {
+        Simulator::new(Recorder::new(), Duration::ZERO)
+    }
+
+    #[test]
+    fn holding_twice_presses_once() {
+        let mut s = simulator();
+        s.key_down(Key::A).unwrap();
+        s.key_down(Key::A).unwrap();
+        assert_eq!(s.held_keys(), [Key::A]);
+        s.key_up(Key::A).unwrap();
+        assert!(s.held_keys().is_empty());
+        assert_eq!(
+            s.backend_ref().events(),
+            [K(Key::A, true), K(Key::A, false)]
+        );
+    }
+
+    #[test]
+    fn release_all_lets_go_in_reverse() {
+        let mut s = simulator();
+        s.key_down(Key::ControlLeft).unwrap();
+        s.key_down(Key::A).unwrap();
+        s.button_down(MouseButton::Left).unwrap();
+        s.backend_ref().take();
+        s.release_all().unwrap();
+        assert_eq!(
+            s.backend_ref().events(),
+            [
+                Button(MouseButton::Left, false),
+                K(Key::A, false),
+                K(Key::ControlLeft, false),
+            ]
+        );
+        assert!(s.held_keys().is_empty() && s.held_buttons().is_empty());
+    }
+
+    #[test]
+    fn release_all_goes_on_after_an_error() {
+        let mut s = simulator();
+        s.key_down(Key::A).unwrap();
+        s.key_down(Key::B).unwrap();
+        s.backend_ref().fail_on(Some(K(Key::B, false)));
+        assert!(s.release_all().is_err());
+        // B could not be released, so it still counts as held and can be tried again.
+        assert_eq!(s.held_keys(), [Key::B]);
+        s.backend_ref().fail_on(None);
+        s.release_all().unwrap();
+        assert!(s.held_keys().is_empty());
+    }
+
+    #[test]
+    fn dropping_releases() {
+        let recorder = Recorder::new();
+        let mut s = Simulator::new(recorder.clone(), Duration::ZERO);
+        s.key_down(Key::ShiftLeft).unwrap();
+        s.button_down(MouseButton::Right).unwrap();
+        drop(s);
+        assert_eq!(
+            recorder.events()[2..],
+            [Button(MouseButton::Right, false), K(Key::ShiftLeft, false)]
+        );
+    }
+
+    #[test]
+    fn shortcuts_press_only_missing_modifiers() {
+        let mut s = simulator();
+        s.key_down(Key::ControlRight).unwrap();
+        s.backend_ref().take();
+        s.shortcut("Ctrl+Shift+V".parse().unwrap()).unwrap();
+        assert_eq!(
+            s.backend_ref().events(),
+            [
+                K(Key::ShiftLeft, true),
+                K(Key::V, true),
+                K(Key::V, false),
+                K(Key::ShiftLeft, false),
+            ]
+        );
+        assert_eq!(s.held_keys(), [Key::ControlRight]);
+    }
+
+    #[test]
+    fn failed_shortcuts_leave_no_modifier_behind() {
+        let mut s = simulator();
+        s.backend_ref().fail_on(Some(K(Key::V, true)));
+        assert!(s.shortcut("Ctrl+Alt+V".parse().unwrap()).is_err());
+        assert!(s.held_keys().is_empty());
+        let events = s.backend_ref().events();
+        assert_eq!(events.len(), 4, "{events:?}");
+    }
+
+    #[test]
+    fn typing_lifts_held_modifiers() {
+        let mut s = simulator();
+        s.key_down(Key::ControlLeft).unwrap();
+        s.key_down(Key::A).unwrap();
+        s.backend_ref().take();
+        s.type_text("a\r\nb").unwrap();
+        assert_eq!(
+            s.backend_ref().events(),
+            [
+                K(Key::ControlLeft, false),
+                Text("a\nb".into()),
+                K(Key::ControlLeft, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn control_characters_type_nothing() {
+        let mut s = simulator();
+        assert!(matches!(
+            s.type_text("ab\u{1b}[A"),
+            Err(InputError::Untypeable {
+                character: '\u{1b}'
+            })
+        ));
+        s.type_text("").unwrap();
+        assert!(s.backend_ref().events().is_empty());
+    }
+
+    #[test]
+    fn pointer_goes_to_the_named_display() {
+        let mut s = simulator();
+        s.move_abs(
+            &DisplaySelector::Named("TEST-2".into()),
+            Position::Fraction { x: 0.0, y: 1.0 },
+        )
+        .unwrap();
+        s.move_rel(0, 0).unwrap();
+        s.move_rel(-3, 4).unwrap();
+        s.scroll(0.0, f64::NAN).unwrap();
+        s.scroll(0.0, 1.5).unwrap();
+        assert_eq!(
+            s.backend_ref().events(),
+            [
+                MoveTo(Point {
+                    x: 1920.0,
+                    y: 1079.0
+                }),
+                Move(-3, 4),
+                Scroll(0.0, 1.5),
+            ]
+        );
+    }
+
+    #[test]
+    fn remainders_add_up() {
+        let mut r = Remainder::default();
+        assert_eq!((0..10).map(|_| r.take(0.1)).sum::<i32>(), 1);
+        assert_eq!(r.take(0.75), 0);
+        assert_eq!(r.take(-1.0), -1);
+        assert_eq!(r.take(-2.5), -2);
+        assert_eq!(r.take(-0.5), -1);
+    }
+
+    #[test]
+    fn options_fill_in_missing_fields() {
+        let options: SimulatorOptions =
+            serde_json::from_str(r#"{"tap_hold": 30, "text": {"method": "portal"}}"#).unwrap();
+        assert_eq!(options.tap_hold, Duration::from_millis(30));
+        assert_eq!(options.text.method, TextMethod::Portal);
+        assert_eq!(options.text.paste_shortcut.to_string(), "Ctrl+V");
+        let json = serde_json::to_string(&options).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SimulatorOptions>(&json).unwrap(),
+            options
+        );
+    }
+
+    #[test]
+    fn every_pixel_maps_back_to_itself() {
+        for size in [1.0, 768.0, 1920.0, 7680.0, 15360.0] {
+            for pixel in 0..size as i32 {
+                let value = abs_value(f64::from(pixel) - 100.0, -100.0, size);
+                // What libinput does with it.
+                let back = f64::from(value) * size / f64::from(ABS_MAX + 1);
+                assert_eq!((back + 1e-9) as i32, pixel, "of {size}");
+                assert_eq!(back.round() as i32, pixel, "of {size}");
+            }
+        }
+        assert_eq!(abs_value(1e9, 0.0, 100.0), ABS_MAX);
+        assert_eq!(abs_value(-5.0, 0.0, 100.0), 0);
+        assert_eq!(abs_value(5.0, 0.0, 0.0), 0);
+    }
+}
