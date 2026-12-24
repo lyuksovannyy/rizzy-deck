@@ -164,6 +164,10 @@ fn main_window_closed(cx: &mut App) {
 }
 
 fn quit(cx: &mut App) {
+    // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
+    // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
+    palette_window::hide(cx);
+    main_window::hide(cx);
     cx.spawn(async move |cx| {
         cx.background_executor().timer(QUIT_DELAY).await;
         cx.update(|cx| cx.quit());

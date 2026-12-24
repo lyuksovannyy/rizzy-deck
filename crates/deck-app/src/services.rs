@@ -59,7 +59,7 @@ pub struct Services {
 impl Global for Services {}
 
 impl Services {
-    /// Services over `settings`, and the requests to carry out ([`crate::shell::init`]).
+    /// Services over `settings`, and the requests to carry out ([`crate::shell::install`]).
     pub fn new(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
         let (requests, receiver) = flume::unbounded();
         let services = Self {

@@ -251,13 +251,15 @@ pub(super) fn show(cx: &mut App) {
         cx.update(|cx| {
             let slot = &mut cx.global_mut::<Shell>().main;
             match opened {
-                // Asked to hide while it was opening.
-                Ok(window) if matches!(slot, Slot::Closed) => {
-                    let _ = window.update(cx, |_, window, _| window.remove_window());
-                }
-                Ok(window) => {
+                Ok(window) if matches!(slot, Slot::Opening) => {
                     *slot = Slot::Open(window);
                     cx.activate(true);
+                }
+                // Asked to hide while it was opening, or even to show again, and then another
+                // window was faster.
+                Ok(window) => {
+                    // Fails when the system closed the window first.
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
                 }
                 Err(error) => {
                     *slot = Slot::Closed;

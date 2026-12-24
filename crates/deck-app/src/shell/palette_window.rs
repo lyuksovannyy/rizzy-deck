@@ -15,7 +15,6 @@ use crate::system::native_window;
 use crate::theme::{self, radius};
 use gpui_kit::base::Root;
 use gpui_kit::component::Theme;
-use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::*;
 
 /// The size of the palette, in design pixels.
@@ -45,11 +44,12 @@ pub(super) fn show(cx: &mut App) {
                 Ok(window) => {
                     cx.update(|cx| {
                         let slot = &mut cx.global_mut::<Shell>().palette;
-                        // Asked to hide while it was opening.
-                        if matches!(slot, Slot::Closed) {
-                            close(window, cx);
-                        } else {
+                        if matches!(slot, Slot::Opening) {
                             *slot = Slot::Open(window);
+                        } else {
+                            // Asked to hide while it was opening, or even to show again, and then
+                            // another window was faster.
+                            close(window, cx);
                         }
                     });
                     return;
@@ -79,24 +79,29 @@ fn close(window: WindowHandle<Root>, cx: &mut App) {
 }
 
 /// The kinds of window to try, best first.
+#[cfg(not(target_os = "linux"))]
+fn window_kinds(_: &App) -> Vec<WindowKind> {
+    vec![WindowKind::PopUp]
+}
+
+/// The kinds of window to try, best first.
+#[cfg(target_os = "linux")]
 fn window_kinds(cx: &App) -> Vec<WindowKind> {
-    if !cfg!(target_os = "linux") {
-        return vec![WindowKind::PopUp];
-    }
-    if cx.compositor_name() == "Wayland" {
-        let layer = LayerShellOptions {
-            namespace: APP_ID.to_owned(),
-            layer: Layer::Overlay,
-            // Anchored nowhere is centered.
-            anchor: Anchor::empty(),
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
-            ..Default::default()
-        };
-        vec![WindowKind::LayerShell(layer), WindowKind::Normal]
-    } else {
+    use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+
+    if cx.compositor_name() != "Wayland" {
         // An X11 popup bypasses the window manager and never gets the keyboard.
-        vec![WindowKind::Floating]
+        return vec![WindowKind::Floating];
     }
+    let layer = LayerShellOptions {
+        namespace: APP_ID.to_owned(),
+        layer: Layer::Overlay,
+        // Anchored nowhere is centered.
+        anchor: Anchor::empty(),
+        keyboard_interactivity: KeyboardInteractivity::OnDemand,
+        ..Default::default()
+    };
+    vec![WindowKind::LayerShell(layer), WindowKind::Normal]
 }
 
 fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
@@ -133,6 +138,7 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
             // The first change is the window getting the focus.
             cx.observe_window_activation(window, |_, window, cx| {
                 if !window.is_window_active() {
+                    log::debug!("the palette lost the focus");
                     cx.defer(hide);
                 }
             })
