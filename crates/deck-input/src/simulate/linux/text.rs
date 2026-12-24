@@ -31,7 +31,9 @@
 //!   does not have, and the application is not told. There, and where the version of KWin cannot be
 //!   read, this refuses all but ASCII on a US layout instead of losing text. So GNOME on Wayland
 //!   has no way to type other characters.
-//! - XTEST lends unused keycodes to the characters, as `xdotool` does.
+//! - XTEST lends unused keycodes to the characters, as `xdotool` does. An application that reads its
+//!   input more than 100 ms late can see a keycode after it was given to another character, and then
+//!   shows a wrong one.
 //! - `xdotool` and `ydotool` are not used: the first does what the X11 method does, and the second
 //!   only presses US keys, which is what the US keys method does.
 //!

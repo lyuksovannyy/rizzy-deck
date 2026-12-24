@@ -27,6 +27,10 @@ use x11rb::rust_connection::RustConnection;
 /// they see the change, so a character sent too early would use the old one.
 const MAPPING_PAUSE: Duration = Duration::from_millis(30);
 
+/// How long applications get to read the last characters before their keycodes mean something else.
+/// With 30 ms, a computer under heavy load was seen to mix up long texts.
+const READ_PAUSE: Duration = Duration::from_millis(100);
+
 /// The XTEST [`Backend`].
 pub struct XtestBackend {
     connection: Xtest,
@@ -204,7 +208,10 @@ impl X11Typist {
         }
         let mut result = Ok(());
         let mut borrowed = 0;
-        for (characters, part) in batches(text, unused.len()) {
+        for (index, (characters, part)) in batches(text, unused.len()).into_iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(READ_PAUSE);
+            }
             borrowed = borrowed.max(characters.len());
             result = self.type_batch(&characters, part, &unused, columns, delay);
             if result.is_err() {
@@ -212,7 +219,7 @@ impl X11Typist {
             }
         }
         // The last characters have to be read with the mapping they were sent for.
-        std::thread::sleep(MAPPING_PAUSE);
+        std::thread::sleep(READ_PAUSE);
         for code in &unused[..borrowed] {
             result = result.and(self.map(*code, columns, 0));
         }
@@ -240,8 +247,6 @@ impl X11Typist {
             self.0.send(KEY_RELEASE_EVENT, *code, 0, 0)?;
             std::thread::sleep(delay);
         }
-        // The next batch changes the mapping again.
-        std::thread::sleep(MAPPING_PAUSE);
         Ok(())
     }
 
