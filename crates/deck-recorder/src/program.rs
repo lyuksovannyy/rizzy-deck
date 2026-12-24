@@ -523,6 +523,36 @@ mod tests {
     }
 
     #[test]
+    fn frames_show_what_was_on_at_their_time() {
+        let flash = SourceSpec::TestPattern {
+            pattern: crate::scene::TestPattern::Flash,
+            width: 64,
+            height: 36,
+            fps: FrameRate::FPS_60,
+        };
+        let mut scene = colored(Rgb::new(0, 0, 0));
+        scene.items = vec![SceneItem::new(flash, 0.0, 0.0, 64.0, 36.0)];
+        let program = program(scene);
+        let frames = program.subscribe(PreviewOptions {
+            max_size: None,
+            max_fps: None,
+        });
+        wait_for(&frames, |p| p[0] == 255);
+        let mut wrong = Vec::new();
+        for _ in 0..70 {
+            let frame = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            let into = frame.pts().subsec_nanos();
+            println!("{:?} {}", frame.pts(), frame.data()[0]);
+            // The source has a frame at the start of every second, and at 100 ms.
+            if (frame.data()[0] == 255) != (into < 100_000_000) {
+                wrong.push(frame.pts());
+            }
+        }
+        // A computer that is busy may be late once.
+        assert!(wrong.len() <= 1, "{wrong:?}");
+    }
+
+    #[test]
     fn previews_are_small_and_the_format_can_be_locked() {
         let program = program(colored(Rgb::new(255, 0, 0)));
         let frames = program.subscribe(PreviewOptions {

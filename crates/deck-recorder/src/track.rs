@@ -10,6 +10,7 @@ use crate::error::RecorderError;
 use crate::events::{Events, RecorderEvent};
 use crate::ffmpeg::Ffmpeg;
 use crate::mkv::RawVideo;
+use crate::pacing::FrameRate;
 use crate::pipeline::{AudioPart, Output, Pipeline, VideoPart};
 use crate::ring::Ring;
 use bytes::Bytes;
@@ -23,6 +24,23 @@ use std::time::Duration;
 const MAX_STARTS: usize = 6;
 /// The distance of the black frames that stand for a time before a file was started.
 const PADDING: Duration = Duration::from_secs(1);
+
+/// Real frames can be this far behind the time at which an encoder is replaced.
+const PADDING_MARGIN: Duration = Duration::from_millis(250);
+
+/// The times of black frames for the part of a file before `at`. The last one stays clear of the
+/// first real frame: if both fell on the same frame of the grid, ffmpeg would move the real one, and
+/// with it all that follow, to the next.
+fn padding(at: Duration, rate: FrameRate) -> impl Iterator<Item = Duration> {
+    let margin = PADDING_MARGIN.max(rate.interval() * 2);
+    let later = (1..)
+        .map(|n| PADDING * n)
+        .take_while(move |time| *time + margin <= at);
+    (at >= rate.interval() * 2)
+        .then_some(Duration::ZERO)
+        .into_iter()
+        .chain(later)
+}
 
 /// Where a track goes.
 #[derive(Clone)]
@@ -58,6 +76,8 @@ pub(crate) struct Track {
     video: Option<TrackVideo>,
     audio: AudioPart,
     pipeline: Option<Pipeline>,
+    /// Frames before this time are covered by the padding.
+    video_from: Duration,
     starts: usize,
     files: Vec<PathBuf>,
     dropped: u64,
@@ -85,6 +105,7 @@ impl Track {
             video,
             audio,
             pipeline: None,
+            video_from: Duration::ZERO,
             starts: 0,
             files: Vec::new(),
             dropped: 0,
@@ -137,10 +158,9 @@ impl Track {
             && file.is_some()
         {
             let picture = black(video.raw);
-            let mut padded = Duration::ZERO;
-            while padded < at {
-                pipeline.push_shared_video(padded, picture.clone());
-                padded += PADDING;
+            for time in padding(at, video.raw.rate) {
+                pipeline.push_shared_video(time, picture.clone());
+                self.video_from = time + video.raw.rate.interval();
             }
         }
         self.files.extend(file);
@@ -150,7 +170,9 @@ impl Track {
 
     /// Adds an NV12 picture; one there is no room for is counted as dropped.
     pub fn push_video(&self, at: Duration, picture: Bytes) {
-        if let Some(pipeline) = &self.pipeline {
+        if let Some(pipeline) = &self.pipeline
+            && at >= self.video_from
+        {
             pipeline.push_video(at, picture);
         }
     }
@@ -255,5 +277,26 @@ impl Closing {
             let _ = thread.join();
         }
         self.problem.map_or(result, Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_stays_clear_of_the_first_frame() {
+        let ntsc = FrameRate::new(30_000, 1001).unwrap();
+        for rate in [FrameRate::FPS_30, FrameRate::FPS_60, ntsc] {
+            for index in 0..400 {
+                let at = rate.time_of(index);
+                let times: Vec<_> = padding(at, rate).collect();
+                assert_eq!(times.is_empty(), index < 2);
+                if let Some(last) = times.last() {
+                    assert!(*last + rate.interval() < at, "{last:?} for {at:?}");
+                    assert!(at - *last < PADDING + PADDING_MARGIN);
+                }
+            }
+        }
     }
 }

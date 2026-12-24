@@ -687,7 +687,7 @@ impl Control {
             }
             Request::Replay(false, reply) => {
                 self.stop_replay();
-                let _ = reply.send(Ok(()));
+                self.answer("stopping instant replay", Ok(()), &reply);
             }
             Request::SaveReplay(length, reply) => self.save_replay(length, reply),
             Request::Settings(settings) => self.set_settings(*settings),
@@ -737,8 +737,10 @@ impl Control {
         }
     }
 
-    /// Replies, and tells everybody about a failure.
+    /// Replies, and tells everybody about a failure. The state is up to date before, for those who
+    /// wait for the reply and then look at it.
     fn answer<T>(&self, what: &str, result: Result<T, RecorderError>, reply: &ReplyTo<T>) {
+        self.publish_state(None);
         answer(&self.shared.events, what, result, reply);
     }
 

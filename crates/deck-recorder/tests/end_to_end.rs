@@ -673,3 +673,61 @@ fn dropping_the_recorder_completes_the_file() {
     assert_eq!(kinds(&info), ["video"]);
     assert!(duration(&info) > 1.4);
 }
+
+/// Kills the ffmpeg that writes a file, like a crash of the graphics driver would.
+#[cfg(target_os = "linux")]
+fn kill_writer(file: &Path) {
+    let name = file.display().to_string();
+    let writes_it = |process: &PathBuf| {
+        let line = std::fs::read(process.join("cmdline")).unwrap_or_default();
+        String::from_utf8_lossy(&line).contains(&name)
+    };
+    let processes = std::fs::read_dir("/proc").unwrap();
+    let mut found = processes
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(writes_it);
+    let process = found.next().expect("ffmpeg is running");
+    let status = Command::new("kill")
+        .arg("-KILL")
+        .arg(process.file_name().unwrap())
+        .status();
+    assert!(status.unwrap().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_dead_encoder_is_replaced() {
+    let setup = RecordingSetup {
+        audio: vec![beep()],
+        sources: vec![],
+    };
+    let studio = studio(setup, |_| {});
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    let folder = handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(4000));
+    kill_writer(&folder.join("program.mkv"));
+    sleep(ms(4500));
+    let saved = handle.stop().wait().unwrap();
+    let events: Vec<_> = events.try_iter().collect();
+    let replaced = |e: &RecorderEvent| matches!(e, RecorderEvent::EncoderReplaced { .. });
+    assert!(events.iter().any(replaced), "{events:?}");
+
+    let manifest = Manifest::load(&saved.folder).unwrap();
+    assert!(manifest.complete);
+    assert_eq!(manifest.program.unwrap().more_files, ["program_2.mkv"]);
+    // What was written before is there, without an end or an index.
+    let first = folder.join("program.mkv");
+    let before = times(&first, "v:0").len();
+    assert!(before as f64 > 1.0 * FPS, "only {before} frames survived");
+    // The second file is as long as the recording, and in sync where it has something.
+    let second = folder.join("program_2.mkv");
+    let length = manifest.duration_ms as f64 / 1000.0;
+    let got = duration(&probe(&second));
+    assert!((got - length).abs() < 0.05, "{got} {length}");
+    // The new encoder may have started during a flash, of which only the end is there.
+    let flashes = flashes(&second);
+    assert_in_sync(&flashes[1..], &beeps(&second, 0), 2);
+}
