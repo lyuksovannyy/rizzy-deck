@@ -15,7 +15,7 @@
 //! | 64 | `head: AtomicU64`, items ever written |
 //! | 128 | `tail: AtomicU64`, items ever read |
 //! | 192 | `dropped: AtomicU64`, items thrown away |
-//! | 256 | the slots, each a 64-byte [`ItemHeader`] and the payload, rounded up to 64 bytes |
+//! | 256 | the slots, each a 64-byte header and the payload, rounded up to 64 bytes |
 //!
 //! Item `n` lives in slot `n % slots`. The writer publishes an item with a release store of
 //! `head`, the reader hands it back with a release store of `tail`.
