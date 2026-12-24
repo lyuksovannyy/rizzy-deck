@@ -1,0 +1,1830 @@
+[
+ {
+  "id": 29,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 0,
+   "max-output-ports": 0,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 0,
+   "n-output-ports": 0,
+   "state": "suspended",
+   "error": null,
+   "props": {
+    "factory.name": "support.node.driver",
+    "node.driver": true,
+    "node.group": "pipewire.dummy",
+    "node.loop.name": "data-loop.0",
+    "node.name": "Dummy-Driver",
+    "node.sync-group": "sync.dummy",
+    "object.id": 29,
+    "object.serial": 29
+   },
+   "params": {
+    "Props": [
+     {
+      "clockId": "monotonic"
+     },
+     {
+      "clockDevice": ""
+     },
+     {
+      "clockInterface": ""
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 30,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 0,
+   "max-output-ports": 0,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 0,
+   "n-output-ports": 0,
+   "state": "suspended",
+   "error": null,
+   "props": {
+    "factory.name": "support.node.driver",
+    "node.driver": true,
+    "node.freewheel": true,
+    "node.group": "pipewire.freewheel",
+    "node.loop.name": "data-loop.0",
+    "node.name": "Freewheel-Driver",
+    "node.sync-group": "sync.dummy",
+    "object.id": 30,
+    "object.serial": 30
+   },
+   "params": {
+    "Props": [
+     {
+      "clockId": "monotonic"
+     },
+     {
+      "clockDevice": ""
+     },
+     {
+      "clockInterface": ""
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 33,
+  "type": "PipeWire:Interface:Client",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "change-mask": [
+    "props"
+   ],
+   "props": {
+    "application.name": "WirePlumber",
+    "application.process.binary": "wireplumber",
+    "application.process.id": 1600,
+    "application.version": "0.5.21",
+    "link.max-buffers": 64,
+    "object.id": 33,
+    "object.serial": 33,
+    "pipewire.sec.gid": 1000,
+    "pipewire.sec.pid": 1600,
+    "pipewire.sec.socket": "pipewire-0-manager",
+    "pipewire.sec.uid": 1000
+   }
+  }
+ },
+ {
+  "id": 39,
+  "type": "PipeWire:Interface:Metadata",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x"
+  ],
+  "props": {
+   "client.id": 33,
+   "factory.id": 7,
+   "metadata.name": "default",
+   "module.id": 6,
+   "object.serial": 39
+  },
+  "metadata": [
+   {
+    "subject": 0,
+    "key": "default.configured.audio.sink",
+    "type": "Spa:String:JSON",
+    "value": {
+     "name": "alsa_output.usb-Elgato_Elgato_Wave_3_MK.2_SERIAL0000-00.analog-stereo"
+    }
+   },
+   {
+    "subject": 0,
+    "key": "default.audio.sink",
+    "type": "Spa:String:JSON",
+    "value": {
+     "name": "alsa_output.usb-Elgato_Elgato_Wave_3_MK.2_SERIAL0000-00.analog-stereo"
+    }
+   },
+   {
+    "subject": 0,
+    "key": "default.audio.source",
+    "type": "Spa:String:JSON",
+    "value": {
+     "name": "alsa_input.usb-Elgato_Elgato_Wave_3_MK.2_SERIAL0000-00.analog-stereo"
+    }
+   },
+   {
+    "subject": 112,
+    "key": "target.node",
+    "type": "Spa:Id",
+    "value": -1
+   },
+   {
+    "subject": 151,
+    "key": "target.node",
+    "type": "Spa:Id",
+    "value": -1
+   }
+  ]
+ },
+ {
+  "id": 42,
+  "type": "PipeWire:Interface:Client",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "change-mask": [
+    "props"
+   ],
+   "props": {
+    "application.name": "WirePlumber [client]",
+    "application.process.binary": "wireplumber",
+    "application.process.id": 1600,
+    "application.version": "0.5.21",
+    "link.max-buffers": 64,
+    "object.id": 42,
+    "object.serial": 42,
+    "pipewire.sec.gid": 1000,
+    "pipewire.sec.pid": 1600,
+    "pipewire.sec.socket": "pipewire-0-manager",
+    "pipewire.sec.uid": 1000
+   }
+  }
+ },
+ {
+  "id": 53,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 256,
+   "max-output-ports": 256,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 1,
+   "n-output-ports": 1,
+   "state": "suspended",
+   "error": null,
+   "props": {
+    "client.id": 33,
+    "factory.name": "api.alsa.seq.bridge",
+    "media.class": "Midi/Bridge",
+    "node.driver": true,
+    "node.loop.name": "data-loop.0",
+    "node.name": "Midi-Bridge",
+    "object.id": 53,
+    "object.serial": 53
+   },
+   "params": {
+    "Props": [
+     {
+      "device": "default"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 54,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "format.dsp": "8 bit raw midi",
+    "node.id": 53,
+    "object.id": 54,
+    "object.path": "alsa:seq:default:client_14:playback_0",
+    "object.serial": 54,
+    "port.alias": "Midi Through:Midi Through Port-0",
+    "port.direction": "in",
+    "port.group": "client_14",
+    "port.id": 0,
+    "port.name": "Midi Through: Port-0 (playback)",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 55,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "format.dsp": "8 bit raw midi",
+    "node.id": 53,
+    "object.id": 55,
+    "object.path": "alsa:seq:default:client_14:capture_0",
+    "object.serial": 55,
+    "port.alias": "Midi Through:Midi Through Port-0",
+    "port.direction": "out",
+    "port.group": "client_14",
+    "port.id": 0,
+    "port.name": "Midi Through: Port-0 (capture)",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 58,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 1,
+   "max-output-ports": 1,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 1,
+   "n-output-ports": 1,
+   "state": "suspended",
+   "error": null,
+   "props": {
+    "client.id": 42,
+    "factory.name": "api.bluez5.midi.node",
+    "media.class": "Midi/Bridge",
+    "node.description": "BLE MIDI 1",
+    "node.loop.name": "data-loop.0",
+    "node.name": "bluez_midi.server",
+    "object.id": 58,
+    "object.serial": 58
+   },
+   "params": {
+    "Props": [
+     {
+      "latencyOffsetNsec": 0,
+      "deviceName": "BLE MIDI 1"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 59,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "format.dsp": "8 bit raw midi",
+    "node.id": 58,
+    "object.id": 59,
+    "object.path": "bluez_midi.server:input_0",
+    "object.serial": 59,
+    "port.alias": "in",
+    "port.direction": "in",
+    "port.group": "group.0",
+    "port.id": 0,
+    "port.name": "in",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 60,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "format.dsp": "8 bit raw midi",
+    "node.id": 58,
+    "object.id": 60,
+    "object.path": "bluez_midi.server:output_0",
+    "object.serial": 60,
+    "port.alias": "out",
+    "port.direction": "out",
+    "port.group": "group.0",
+    "port.id": 0,
+    "port.name": "out",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 66,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 129,
+   "max-output-ports": 0,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 2,
+   "n-output-ports": 2,
+   "state": "suspended",
+   "error": null,
+   "props": {
+    "audio.channels": 2,
+    "audio.position": "[ FL, FR ]",
+    "client.id": 33,
+    "device.id": 49,
+    "factory.name": "api.alsa.pcm.sink",
+    "media.class": "Audio/Sink",
+    "node.description": "GB203 High Definition Audio Controller Digital Stereo (HDMI)",
+    "node.driver": true,
+    "node.loop.name": "data-loop.0",
+    "node.name": "alsa_output.pci-0000_01_00.1.hdmi-stereo",
+    "node.nick": "HDMI 0 *",
+    "node.pause-on-idle": false,
+    "object.id": 66,
+    "object.path": "alsa:acp:NVidia:4:playback",
+    "object.serial": 66,
+    "port.group": "playback"
+   },
+   "params": {
+    "Props": [
+     {
+      "volume": 1.0,
+      "mute": false,
+      "channelVolumes": [
+       1.0,
+       1.0
+      ],
+      "channelMap": [
+       "FL",
+       "FR"
+      ],
+      "softMute": false,
+      "softVolumes": [
+       1.0,
+       1.0
+      ],
+      "monitorMute": false,
+      "monitorVolumes": [
+       1.0,
+       1.0
+      ]
+     },
+     {
+      "device": "hdmi:1",
+      "deviceName": "",
+      "cardName": "",
+      "latencyOffsetNsec": 0,
+      "iec958Codecs": [
+       "PCM"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 45,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 129,
+   "max-output-ports": 0,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 2,
+   "n-output-ports": 2,
+   "state": "running",
+   "error": null,
+   "props": {
+    "audio.channels": 2,
+    "audio.position": "[ FL, FR ]",
+    "client.id": 33,
+    "device.id": 51,
+    "factory.name": "api.alsa.pcm.sink",
+    "media.class": "Audio/Sink",
+    "node.description": "Elgato Wave 3 MK.2 Analog Stereo",
+    "node.driver": true,
+    "node.loop.name": "data-loop.0",
+    "node.max-latency": "16384/48000",
+    "node.name": "alsa_output.usb-Elgato_Elgato_Wave_3_MK.2_SERIAL0000-00.analog-stereo",
+    "node.nick": "Elgato Wave 3 MK.2",
+    "node.pause-on-idle": false,
+    "object.id": 45,
+    "object.path": "alsa:acp:MK2:4:playback",
+    "object.serial": 67,
+    "port.group": "playback"
+   },
+   "params": {
+    "Props": [
+     {
+      "volume": 1.0,
+      "mute": false,
+      "channelVolumes": [
+       1.0,
+       1.0
+      ],
+      "channelMap": [
+       "FL",
+       "FR"
+      ],
+      "softMute": false,
+      "softVolumes": [
+       1.0,
+       1.0
+      ],
+      "monitorMute": false,
+      "monitorVolumes": [
+       1.0,
+       1.0
+      ]
+     },
+     {
+      "device": "front:0",
+      "deviceName": "",
+      "cardName": "",
+      "latencyOffsetNsec": 0
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 65,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 0,
+   "max-output-ports": 129,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 0,
+   "n-output-ports": 2,
+   "state": "running",
+   "error": null,
+   "props": {
+    "audio.channels": 2,
+    "audio.position": "[ FL, FR ]",
+    "client.id": 33,
+    "device.id": 51,
+    "factory.name": "api.alsa.pcm.source",
+    "media.class": "Audio/Source",
+    "node.description": "Elgato Wave 3 MK.2 Analog Stereo",
+    "node.driver": true,
+    "node.loop.name": "data-loop.0",
+    "node.max-latency": "16384/48000",
+    "node.name": "alsa_input.usb-Elgato_Elgato_Wave_3_MK.2_SERIAL0000-00.analog-stereo",
+    "node.nick": "Elgato Wave 3 MK.2",
+    "node.pause-on-idle": false,
+    "object.id": 65,
+    "object.path": "alsa:acp:MK2:0:capture",
+    "object.serial": 68,
+    "port.group": "capture"
+   },
+   "params": {
+    "Props": [
+     {
+      "volume": 1.0,
+      "mute": false,
+      "channelVolumes": [
+       1.0,
+       1.0
+      ],
+      "channelMap": [
+       "FL",
+       "FR"
+      ],
+      "softMute": false,
+      "softVolumes": [
+       1.0,
+       1.0
+      ],
+      "monitorMute": false,
+      "monitorVolumes": [
+       1.0,
+       1.0
+      ]
+     },
+     {
+      "device": "front:0",
+      "deviceName": "",
+      "cardName": "",
+      "latencyOffsetNsec": 0
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 64,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 66,
+    "object.id": 64,
+    "object.path": "alsa:acp:NVidia:4:playback:playback_0",
+    "object.serial": 69,
+    "port.alias": "HDMI 0 *:playback_FL",
+    "port.direction": "in",
+    "port.group": "playback",
+    "port.id": 0,
+    "port.name": "playback_FL",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 63,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 66,
+    "object.id": 63,
+    "object.path": "alsa:acp:NVidia:4:playback:playback_1",
+    "object.serial": 70,
+    "port.alias": "HDMI 0 *:playback_FR",
+    "port.direction": "in",
+    "port.group": "playback",
+    "port.id": 1,
+    "port.name": "playback_FR",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 62,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 66,
+    "object.id": 62,
+    "object.path": "alsa:acp:NVidia:4:playback:monitor_0",
+    "object.serial": 71,
+    "port.alias": "HDMI 0 *:monitor_FL",
+    "port.direction": "out",
+    "port.group": "playback",
+    "port.id": 0,
+    "port.monitor": true,
+    "port.name": "monitor_FL"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 67,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 66,
+    "object.id": 67,
+    "object.path": "alsa:acp:NVidia:4:playback:monitor_1",
+    "object.serial": 72,
+    "port.alias": "HDMI 0 *:monitor_FR",
+    "port.direction": "out",
+    "port.group": "playback",
+    "port.id": 1,
+    "port.monitor": true,
+    "port.name": "monitor_FR"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 68,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 45,
+    "object.id": 68,
+    "object.path": "alsa:acp:MK2:4:playback:playback_0",
+    "object.serial": 73,
+    "port.alias": "Elgato Wave 3 MK.2:playback_FL",
+    "port.direction": "in",
+    "port.group": "playback",
+    "port.id": 0,
+    "port.name": "playback_FL",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 69,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 45,
+    "object.id": 69,
+    "object.path": "alsa:acp:MK2:4:playback:playback_1",
+    "object.serial": 74,
+    "port.alias": "Elgato Wave 3 MK.2:playback_FR",
+    "port.direction": "in",
+    "port.group": "playback",
+    "port.id": 1,
+    "port.name": "playback_FR",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 70,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 45,
+    "object.id": 70,
+    "object.path": "alsa:acp:MK2:4:playback:monitor_0",
+    "object.serial": 75,
+    "port.alias": "Elgato Wave 3 MK.2:monitor_FL",
+    "port.direction": "out",
+    "port.group": "playback",
+    "port.id": 0,
+    "port.monitor": true,
+    "port.name": "monitor_FL"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 71,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 45,
+    "object.id": 71,
+    "object.path": "alsa:acp:MK2:4:playback:monitor_1",
+    "object.serial": 76,
+    "port.alias": "Elgato Wave 3 MK.2:monitor_FR",
+    "port.direction": "out",
+    "port.group": "playback",
+    "port.id": 1,
+    "port.monitor": true,
+    "port.name": "monitor_FR"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 72,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 65,
+    "object.id": 72,
+    "object.path": "alsa:acp:MK2:0:capture:capture_0",
+    "object.serial": 77,
+    "port.alias": "Elgato Wave 3 MK.2:capture_FL",
+    "port.direction": "out",
+    "port.group": "capture",
+    "port.id": 0,
+    "port.name": "capture_FL",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 73,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 65,
+    "object.id": 73,
+    "object.path": "alsa:acp:MK2:0:capture:capture_1",
+    "object.serial": 78,
+    "port.alias": "Elgato Wave 3 MK.2:capture_FR",
+    "port.direction": "out",
+    "port.group": "capture",
+    "port.id": 1,
+    "port.name": "capture_FR",
+    "port.physical": true,
+    "port.terminal": true
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 77,
+  "type": "PipeWire:Interface:Client",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "change-mask": [
+    "props"
+   ],
+   "props": {
+    "application.name": "discord-phoenix",
+    "application.process.binary": "discord-phoenix",
+    "application.process.id": 1751,
+    "link.max-buffers": 64,
+    "object.id": 77,
+    "object.serial": 267,
+    "pipewire.sec.gid": 1000,
+    "pipewire.sec.pid": 1751,
+    "pipewire.sec.socket": "pipewire-0",
+    "pipewire.sec.uid": 1000
+   }
+  }
+ },
+ {
+  "id": 112,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 0,
+   "max-output-ports": 129,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 0,
+   "n-output-ports": 2,
+   "state": "running",
+   "error": null,
+   "props": {
+    "application.name": "Discord",
+    "client.id": 77,
+    "media.category": "Playback",
+    "media.class": "Stream/Output/Audio",
+    "media.name": "Discord playback",
+    "media.type": "Audio",
+    "node.async": true,
+    "node.autoconnect": true,
+    "node.driver-id": 45,
+    "node.latency": "480/48000",
+    "node.loop.class": "main",
+    "node.loop.name": "main-loop",
+    "node.name": "discord-playback",
+    "node.want-driver": true,
+    "object.id": 112,
+    "object.register": false,
+    "object.serial": 268,
+    "port.group": "stream.0",
+    "stream.is-live": true,
+    "target.object": "alsa_output.usb-Elgato_Elgato_Wave_3_MK.2_SERIAL0000-00.analog-stereo"
+   },
+   "params": {
+    "Props": [
+     {
+      "volume": 1.0,
+      "mute": false,
+      "channelVolumes": [
+       1.0,
+       1.0
+      ],
+      "channelMap": [
+       "FL",
+       "FR"
+      ],
+      "softMute": false,
+      "softVolumes": [
+       1.0,
+       1.0
+      ],
+      "monitorMute": false,
+      "monitorVolumes": [
+       1.0,
+       1.0
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 140,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 112,
+    "object.id": 140,
+    "object.path": "discord-playback:output_0",
+    "object.serial": 269,
+    "port.alias": "discord-playback:output_FL",
+    "port.direction": "out",
+    "port.group": "stream.0",
+    "port.id": 0,
+    "port.name": "output_FL"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 113,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 112,
+    "object.id": 113,
+    "object.path": "discord-playback:output_1",
+    "object.serial": 270,
+    "port.alias": "discord-playback:output_FR",
+    "port.direction": "out",
+    "port.group": "stream.0",
+    "port.id": 1,
+    "port.name": "output_FR"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 141,
+  "type": "PipeWire:Interface:Link",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x"
+  ],
+  "info": {
+   "output-node-id": 112,
+   "output-port-id": 140,
+   "input-node-id": 45,
+   "input-port-id": 68,
+   "change-mask": [
+    "state",
+    "format",
+    "props"
+   ],
+   "state": "active",
+   "error": null,
+   "format": {
+    "mediaType": "audio",
+    "mediaSubtype": "dsp",
+    "format": "F32P"
+   },
+   "props": {
+    "client.id": 33,
+    "link.async": true,
+    "link.input.node": 45,
+    "link.input.port": 68,
+    "link.output.node": 112,
+    "link.output.port": 140,
+    "object.id": 141,
+    "object.serial": 273
+   }
+  }
+ },
+ {
+  "id": 144,
+  "type": "PipeWire:Interface:Link",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x"
+  ],
+  "info": {
+   "output-node-id": 112,
+   "output-port-id": 113,
+   "input-node-id": 45,
+   "input-port-id": 69,
+   "change-mask": [
+    "state",
+    "format",
+    "props"
+   ],
+   "state": "active",
+   "error": null,
+   "format": {
+    "mediaType": "audio",
+    "mediaSubtype": "dsp",
+    "format": "F32P"
+   },
+   "props": {
+    "client.id": 33,
+    "link.async": true,
+    "link.input.node": 45,
+    "link.input.port": 69,
+    "link.output.node": 112,
+    "link.output.port": 113,
+    "object.id": 144,
+    "object.serial": 274
+   }
+  }
+ },
+ {
+  "id": 145,
+  "type": "PipeWire:Interface:Client",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "change-mask": [
+    "props"
+   ],
+   "props": {
+    "application.name": "Discord Call Recorder",
+    "application.process.binary": "discord-phoenix",
+    "application.process.id": 40132,
+    "client.api": "pipewire-pulse",
+    "link.max-buffers": 64,
+    "node.name": "Discord Call Recorder",
+    "object.id": 145,
+    "object.serial": 275,
+    "pipewire.sec.gid": 1000,
+    "pipewire.sec.pid": 1734,
+    "pipewire.sec.socket": "pipewire-0",
+    "pipewire.sec.uid": 1000,
+    "pulse.server.type": "unix"
+   }
+  }
+ },
+ {
+  "id": 146,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 129,
+   "max-output-ports": 0,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 2,
+   "n-output-ports": 2,
+   "state": "running",
+   "error": null,
+   "props": {
+    "application.name": "Discord Call Recorder",
+    "application.process.binary": "discord-phoenix",
+    "application.process.id": 40132,
+    "client.api": "pipewire-pulse",
+    "client.id": 145,
+    "media.class": "Stream/Input/Audio",
+    "media.name": "record",
+    "node.autoconnect": true,
+    "node.driver-id": 65,
+    "node.latency": "2400/48000",
+    "node.loop.name": "data-loop.0",
+    "node.name": "Discord Call Recorder",
+    "node.rate": "1/48000",
+    "node.want-driver": true,
+    "object.id": 146,
+    "object.register": false,
+    "object.serial": 276,
+    "port.group": "stream.0",
+    "pulse.attr.fragsize": 9600,
+    "pulse.attr.maxlength": 4194304,
+    "pulse.corked": false,
+    "pulse.server.type": "unix",
+    "stream.is-live": true
+   },
+   "params": {
+    "Props": [
+     {
+      "volume": 1.0,
+      "mute": false,
+      "channelVolumes": [
+       1.0,
+       1.0
+      ],
+      "channelMap": [
+       "FL",
+       "FR"
+      ],
+      "softMute": false,
+      "softVolumes": [
+       1.0,
+       1.0
+      ],
+      "monitorMute": false,
+      "monitorVolumes": [
+       1.0,
+       1.0
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 110,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 146,
+    "object.id": 110,
+    "object.path": "Discord Call Recorder:input_0",
+    "object.serial": 277,
+    "port.alias": "Discord Call Recorder:input_FL",
+    "port.direction": "in",
+    "port.group": "stream.0",
+    "port.id": 0,
+    "port.name": "input_FL"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 142,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 146,
+    "object.id": 142,
+    "object.path": "Discord Call Recorder:input_1",
+    "object.serial": 278,
+    "port.alias": "Discord Call Recorder:input_FR",
+    "port.direction": "in",
+    "port.group": "stream.0",
+    "port.id": 1,
+    "port.name": "input_FR"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 143,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 146,
+    "object.id": 143,
+    "object.path": "Discord Call Recorder:monitor_0",
+    "object.serial": 279,
+    "port.alias": "Discord Call Recorder:monitor_FL",
+    "port.direction": "out",
+    "port.group": "stream.0",
+    "port.id": 0,
+    "port.monitor": true,
+    "port.name": "monitor_FL"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 147,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 146,
+    "object.id": 147,
+    "object.path": "Discord Call Recorder:monitor_1",
+    "object.serial": 280,
+    "port.alias": "Discord Call Recorder:monitor_FR",
+    "port.direction": "out",
+    "port.group": "stream.0",
+    "port.id": 1,
+    "port.monitor": true,
+    "port.name": "monitor_FR"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 148,
+  "type": "PipeWire:Interface:Link",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x"
+  ],
+  "info": {
+   "output-node-id": 65,
+   "output-port-id": 72,
+   "input-node-id": 146,
+   "input-port-id": 110,
+   "change-mask": [
+    "state",
+    "format",
+    "props"
+   ],
+   "state": "active",
+   "error": null,
+   "format": {
+    "mediaType": "audio",
+    "mediaSubtype": "dsp",
+    "format": "F32P"
+   },
+   "props": {
+    "client.id": 33,
+    "link.input.node": 146,
+    "link.input.port": 110,
+    "link.output.node": 65,
+    "link.output.port": 72,
+    "object.id": 148,
+    "object.serial": 281
+   }
+  }
+ },
+ {
+  "id": 149,
+  "type": "PipeWire:Interface:Link",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x"
+  ],
+  "info": {
+   "output-node-id": 65,
+   "output-port-id": 73,
+   "input-node-id": 146,
+   "input-port-id": 142,
+   "change-mask": [
+    "state",
+    "format",
+    "props"
+   ],
+   "state": "active",
+   "error": null,
+   "format": {
+    "mediaType": "audio",
+    "mediaSubtype": "dsp",
+    "format": "F32P"
+   },
+   "props": {
+    "client.id": 33,
+    "link.input.node": 146,
+    "link.input.port": 142,
+    "link.output.node": 65,
+    "link.output.port": 73,
+    "object.id": 149,
+    "object.serial": 282
+   }
+  }
+ },
+ {
+  "id": 150,
+  "type": "PipeWire:Interface:Client",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "change-mask": [
+    "props"
+   ],
+   "props": {
+    "application.name": "discord-phoenix",
+    "application.process.binary": "discord-phoenix",
+    "application.process.id": 1751,
+    "link.max-buffers": 64,
+    "object.id": 150,
+    "object.serial": 283,
+    "pipewire.sec.gid": 1000,
+    "pipewire.sec.pid": 1751,
+    "pipewire.sec.socket": "pipewire-0",
+    "pipewire.sec.uid": 1000
+   }
+  }
+ },
+ {
+  "id": 151,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "max-input-ports": 129,
+   "max-output-ports": 0,
+   "change-mask": [
+    "input-ports",
+    "output-ports",
+    "state",
+    "props",
+    "params"
+   ],
+   "n-input-ports": 2,
+   "n-output-ports": 2,
+   "state": "running",
+   "error": null,
+   "props": {
+    "application.name": "Discord",
+    "client.id": 150,
+    "media.category": "Capture",
+    "media.class": "Stream/Input/Audio",
+    "media.name": "Discord capture",
+    "media.type": "Audio",
+    "node.async": true,
+    "node.autoconnect": true,
+    "node.driver-id": 65,
+    "node.latency": "480/48000",
+    "node.loop.class": "main",
+    "node.loop.name": "main-loop",
+    "node.name": "discord-capture",
+    "node.want-driver": true,
+    "object.id": 151,
+    "object.register": false,
+    "object.serial": 284,
+    "port.group": "stream.0",
+    "stream.is-live": true,
+    "target.object": "alsa_input.usb-Elgato_Elgato_Wave_3_MK.2_SERIAL0000-00.analog-stereo"
+   },
+   "params": {
+    "Props": [
+     {
+      "volume": 1.0,
+      "mute": false,
+      "channelVolumes": [
+       1.0
+      ],
+      "channelMap": [
+       "MONO"
+      ],
+      "softMute": false,
+      "softVolumes": [
+       1.0
+      ],
+      "monitorMute": false,
+      "monitorVolumes": [
+       1.0
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "id": 152,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 151,
+    "object.id": 152,
+    "object.path": "discord-capture:input_0",
+    "object.serial": 285,
+    "port.alias": "discord-capture:input_FL",
+    "port.direction": "in",
+    "port.group": "stream.0",
+    "port.id": 0,
+    "port.name": "input_FL"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 153,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "input",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 151,
+    "object.id": 153,
+    "object.path": "discord-capture:input_1",
+    "object.serial": 286,
+    "port.alias": "discord-capture:input_FR",
+    "port.direction": "in",
+    "port.group": "stream.0",
+    "port.id": 1,
+    "port.name": "input_FR"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 154,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FL",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 151,
+    "object.id": 154,
+    "object.path": "discord-capture:monitor_0",
+    "object.serial": 287,
+    "port.alias": "discord-capture:monitor_FL",
+    "port.direction": "out",
+    "port.group": "stream.0",
+    "port.id": 0,
+    "port.monitor": true,
+    "port.name": "monitor_FL"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 155,
+  "type": "PipeWire:Interface:Port",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x",
+   "m"
+  ],
+  "info": {
+   "direction": "output",
+   "change-mask": [
+    "props",
+    "params"
+   ],
+   "props": {
+    "audio.channel": "FR",
+    "format.dsp": "32 bit float mono audio",
+    "node.id": 151,
+    "object.id": 155,
+    "object.path": "discord-capture:monitor_1",
+    "object.serial": 288,
+    "port.alias": "discord-capture:monitor_FR",
+    "port.direction": "out",
+    "port.group": "stream.0",
+    "port.id": 1,
+    "port.monitor": true,
+    "port.name": "monitor_FR"
+   },
+   "params": {}
+  }
+ },
+ {
+  "id": 156,
+  "type": "PipeWire:Interface:Link",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x"
+  ],
+  "info": {
+   "output-node-id": 65,
+   "output-port-id": 72,
+   "input-node-id": 151,
+   "input-port-id": 152,
+   "change-mask": [
+    "state",
+    "format",
+    "props"
+   ],
+   "state": "active",
+   "error": null,
+   "format": {
+    "mediaType": "audio",
+    "mediaSubtype": "dsp",
+    "format": "F32P"
+   },
+   "props": {
+    "client.id": 33,
+    "link.async": true,
+    "link.input.node": 151,
+    "link.input.port": 152,
+    "link.output.node": 65,
+    "link.output.port": 72,
+    "object.id": 156,
+    "object.serial": 289
+   }
+  }
+ },
+ {
+  "id": 157,
+  "type": "PipeWire:Interface:Link",
+  "version": 3,
+  "permissions": [
+   "r",
+   "x"
+  ],
+  "info": {
+   "output-node-id": 65,
+   "output-port-id": 73,
+   "input-node-id": 151,
+   "input-port-id": 153,
+   "change-mask": [
+    "state",
+    "format",
+    "props"
+   ],
+   "state": "active",
+   "error": null,
+   "format": {
+    "mediaType": "audio",
+    "mediaSubtype": "dsp",
+    "format": "F32P"
+   },
+   "props": {
+    "client.id": 33,
+    "link.async": true,
+    "link.input.node": 151,
+    "link.input.port": 153,
+    "link.output.node": 65,
+    "link.output.port": 73,
+    "object.id": 157,
+    "object.serial": 290
+   }
+  }
+ }
+]

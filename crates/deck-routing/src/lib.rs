@@ -1,0 +1,101 @@
+//! Virtual audio devices, per-application stream routing and microphone rules.
+//!
+//! This crate changes the audio graph of the operating system: which devices exist, which
+//! application plays into which of them, and who hears the microphone. It moves no audio itself;
+//! `deck-audio` plays and records through the devices made here.
+//!
+//! # Design
+//!
+//! - [`RoutingBackend`] is the audio system of one OS: a [`Graph`] of nodes, ports and links with
+//!   change events, and operations to change it. [`Capabilities`] tells the UI what works.
+//!   [`open_backend`] opens the one for this machine.
+//! - [`Router`] keeps the graph the way a [`RoutingConfig`] (settings section "routing") wants it:
+//!   it creates the devices of the deck, applies [`RoutingRule`]s to streams as they appear, sets
+//!   the default devices, and puts everything back when dropped.
+//! - [`MicControl`] and [`MicRules`] are the microphone actions of macros, with pushie's rules.
+//! - Devices carry an [`OwnerTag`]. What a crashed run left behind is found by it at the next start.
+//!
+//! # The deck's devices
+//!
+//! | Device | Kind | Use |
+//! |---|---|---|
+//! | "Rizzy Deck: Game", "... Music" and so on | sink | Applications play into it; the mixer records its monitor. |
+//! | "Rizzy Deck Stream" | sink | The mixer plays the stream mix; streaming software records its monitor. |
+//! | "Rizzy Deck Microphone Feed" | sink | The mixer plays the processed microphone. |
+//! | "Rizzy Deck Microphone" | source | Hears the feed. Applications pick it as their microphone. |
+//!
+//! [`Router::resolve`] gives the node of each, so that the mixer need not know their names.
+//!
+//! # Platforms
+//!
+//! | | Linux (PipeWire) | Windows 10 and 11 | macOS |
+//! |---|---|---|---|
+//! | Status | main target, run and tested | written in full, not run on this OS yet | written in full, not run on this OS yet |
+//! | Virtual devices | yes | needs a driver: an installed VB-CABLE, VoiceMeeter or similar is used | needs a driver: BlackHole or similar is used; aggregate and multi-output devices can be created |
+//! | Move applications | each stream | each process, through an undocumented interface | not possible |
+//! | Links, copies | yes | no | no |
+//! | Application volume | 0 to 200 % | 0 to 100 % | not possible |
+//! | Device volume | 0 to 200 % | 0 to 100 % | 0 to 100 %, where the device has one |
+//! | Default devices | yes, restored on exit | yes, through an undocumented interface | yes |
+//! | Changes | as they happen | polled | polled |
+//!
+//! The modules of the backends say how each works and why. On any other system [`open_backend`]
+//! returns an `Unsupported` error.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use deck_routing::*;
+//!
+//! let backend = open_backend(DEFAULT_NAMESPACE)?;
+//! let config = RoutingConfig {
+//!     rules: vec![RoutingRule::playback("Spotify", DeviceRef::Channel("music".into()))],
+//!     ..RoutingConfig::default()
+//! };
+//! let router = Router::start(backend, config, RouterOptions::default())?;
+//! for error in router.reconcile() {
+//!     eprintln!("{error}");
+//! }
+//! let muted = MicControl::new(router.backend().as_ref()).toggle()?;
+//! println!("microphone muted: {muted}");
+//! # Ok::<(), RoutingError>(())
+//! ```
+
+#![warn(missing_docs)]
+
+mod backend;
+mod config;
+mod device;
+mod error;
+mod graph;
+mod live;
+mod mic;
+mod ownership;
+mod router;
+mod rules;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(windows)]
+pub mod windows;
+
+pub use backend::{GraphEvent, RoutingBackend, open_backend};
+pub use config::{ChannelConfig, DeckDevice, RoutingConfig};
+pub use device::{
+    AggregateSpec, Capabilities, DeviceSpec, VirtualCable, VirtualDevice, VirtualProduct,
+    detect_cables, virtual_product,
+};
+pub use error::{Result, RoutingError};
+pub use graph::{
+    AppInfo, Defaults, Direction, Graph, GraphChange, Link, Node, NodeClass, NodeId, NodeState,
+    Port, PortDirection, PortId, Volume, level_to_linear, linear_to_level, pair_ports,
+};
+pub use mic::{MicControl, MicRules};
+pub use ownership::{DEFAULT_NAMESPACE, OwnerTag, ParseOwnerError, stale_devices};
+pub use router::{Router, RouterEvent, RouterOptions};
+pub use rules::{
+    DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode, RoutingRule, is_routable,
+    matches_pattern, plan_routes,
+};
