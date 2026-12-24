@@ -1,0 +1,267 @@
+//! What an extension may reach outside its own view, and the sandbox made of it.
+//!
+//! A manifest declares capabilities; nothing is granted that it does not list. They are enforced
+//! twice: Native Shell's runtime refuses what the [policy](Capabilities::sandbox) leaves out
+//! before it leaves the extension's VM, and the [dispatcher](crate::api::Dispatcher) checks every
+//! call it answers again.
+
+use deck_core::command::CommandId;
+use nsh_core::access;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::error::ManifestError;
+
+/// The URL schemes an extension may ask to open.
+pub const URL_SCHEMES: [&str; 3] = ["https", "http", "mailto"];
+
+const MAX_URL: usize = 8 * 1024;
+
+/// The one host function extensions call ([`crate::api`]).
+pub const HOST_FUNCTION: &str = "deck";
+
+/// What an extension declares it needs. The default is nothing.
+///
+/// Its own settings need no capability: an extension reaches the settings its manifest lists and
+/// no others.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Capabilities {
+    /// The deck commands it may see and invoke: ids ("soundpad.stop-all") or everything below a
+    /// prefix ("soundpad.*").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// It adds rows to the palette for what the user types, so it sees the query.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub palette: bool,
+    /// It shows notifications.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub notifications: bool,
+    /// It writes to and reads the clipboard.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard: bool,
+    /// The schemes of the URLs it opens in the browser or the mail app ([`URL_SCHEMES`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_url: Vec<String>,
+    /// The hosts it exchanges data with, over HTTPS only: "api.example.com" or "*.example.com".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
+}
+
+impl Capabilities {
+    /// Checks every entry; the error names the one that is wrong.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        for (i, pattern) in self.commands.iter().enumerate() {
+            let id = pattern.strip_suffix(".*").unwrap_or(pattern);
+            if !CommandId::new(id).is_well_formed() {
+                return Err(ManifestError::field(
+                    format!("capabilities.commands[{i}]"),
+                    format!(
+                        "\"{pattern}\" is neither a command id nor a prefix ending in \".*\" \
+                         (all commands cannot be asked for)"
+                    ),
+                ));
+            }
+        }
+        for (i, scheme) in self.open_url.iter().enumerate() {
+            if !URL_SCHEMES.contains(&scheme.as_str()) {
+                return Err(ManifestError::field(
+                    format!("capabilities.open_url[{i}]"),
+                    format!("\"{scheme}\" is not one of {}", URL_SCHEMES.join(", ")),
+                ));
+            }
+        }
+        for (i, host) in self.network.iter().enumerate() {
+            let field = || format!("capabilities.network[{i}]");
+            if host.trim() == "*" {
+                return Err(ManifestError::field(
+                    field(),
+                    "name the hosts; \"*\" is not accepted",
+                ));
+            }
+            access::HostPattern::new(host).map_err(|e| ManifestError::field(field(), e))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the command may be seen and invoked.
+    pub fn allows_command(&self, id: &str) -> bool {
+        let id = CommandId::new(id);
+        self.commands
+            .iter()
+            .any(|pattern| match pattern.strip_suffix(".*") {
+                Some(prefix) => id.is_under(prefix),
+                None => id.as_str() == pattern,
+            })
+    }
+
+    /// Whether the URL may be opened: it looks like one and its scheme is declared.
+    pub fn allows_url(&self, url: &str) -> bool {
+        if url.len() > MAX_URL || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return false;
+        }
+        url.split_once(':').is_some_and(|(scheme, _)| {
+            let scheme = scheme.to_ascii_lowercase();
+            URL_SCHEMES.contains(&scheme.as_str()) && self.open_url.contains(&scheme)
+        })
+    }
+
+    /// Whether `granted` covers everything asked for here. The user approves a set of capabilities
+    /// when enabling an extension; an update that asks for more needs a new approval.
+    pub fn within(&self, granted: &Self) -> bool {
+        let list = |ours: &[String], theirs: &[String]| ours.iter().all(|x| theirs.contains(x));
+        let flag = |ours: bool, theirs: bool| theirs || !ours;
+        list(&self.commands, &granted.commands)
+            && list(&self.open_url, &granted.open_url)
+            && list(&self.network, &granted.network)
+            && flag(self.palette, granted.palette)
+            && flag(self.notifications, granted.notifications)
+            && flag(self.clipboard, granted.clipboard)
+    }
+
+    /// One sentence for each capability, to show before the extension is enabled.
+    pub fn describe(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.palette {
+            out.push("See what you type in the palette and add results".to_owned());
+        }
+        if !self.commands.is_empty() {
+            out.push(format!("Run deck commands: {}", self.commands.join(", ")));
+        }
+        if self.clipboard {
+            out.push("Read and change the clipboard".to_owned());
+        }
+        if self.notifications {
+            out.push("Show notifications".to_owned());
+        }
+        if !self.open_url.is_empty() {
+            out.push(format!("Open {} links", self.open_url.join(", ")));
+        }
+        if !self.network.is_empty() {
+            out.push(format!("Connect to {}", self.network.join(", ")));
+        }
+        out
+    }
+
+    /// The sandbox of the extension's code: the Native Shell capabilities these amount to.
+    ///
+    /// Everything not derived from a declaration stays denied: files, processes, raw sockets, web
+    /// views, windows, pickers, audio, system notifications and the application itself. The host
+    /// function is always granted, since the dispatcher decides per call.
+    pub fn sandbox(&self) -> access::Capabilities {
+        let mut nsh = json!({ "host": [HOST_FUNCTION] });
+        if self.clipboard {
+            nsh["clipboard"] = json!(true);
+        }
+        // An empty list of schemes means every scheme to Native Shell.
+        if !self.open_url.is_empty() {
+            nsh["openUrl"] = json!({ "schemes": self.open_url });
+        }
+        if !self.network.is_empty() {
+            let rules: Vec<_> = self
+                .network
+                .iter()
+                .map(|host| json!({ "host": host, "schemes": ["https", "wss"] }))
+                .collect();
+            nsh["network"] = json!({ "http": rules });
+        }
+        access::Capabilities::from_json(&nsh).unwrap_or_else(|error| {
+            // Only an unvalidated manifest gets here; deny everything then.
+            log::error!("capabilities refused by the sandbox: {error}");
+            access::Capabilities::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(json: serde_json::Value) -> Capabilities {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn access_of(caps: &Capabilities) -> access::Access {
+        access::Access {
+            declared: caps.sandbox(),
+            granted: Some(caps.sandbox()),
+        }
+    }
+
+    #[test]
+    fn nothing_is_granted_by_default() {
+        let none = Capabilities::default();
+        assert!(!none.allows_command("soundpad.play"));
+        assert!(!none.allows_url("https://example.com"));
+        let access = access_of(&none);
+        assert!(access.allows_host(HOST_FUNCTION));
+        assert!(!access.allows_host("anything.else"));
+        assert!(!access.allows_clipboard());
+        assert!(!access.allows_http("GET", "https://example.com/"));
+        assert!(!access.allows_open_url("https://example.com/"));
+        assert!(!access.allows_webviews());
+        assert!(!access.allows_process("sh"));
+        assert!(!access.allows_socket("example.com", 443));
+        assert!(!access.allows_notifications());
+        assert!(!access.allows_application());
+        assert!(!access.allows_home_dir());
+        assert!(!access.allows_picker());
+        assert!(!access.allows_audio());
+        assert!(access.declared.windows.is_none());
+        assert!(access.declared.fs.read.is_empty() && access.declared.fs.write.is_empty());
+    }
+
+    #[test]
+    fn a_declaration_reaches_only_what_it_names() {
+        let c = caps(json!({
+            "commands": ["soundpad.stop-all", "audio.*"],
+            "open_url": ["https"],
+            "network": ["*.example.com"],
+            "clipboard": true
+        }));
+        c.validate().unwrap();
+        assert!(c.allows_command("soundpad.stop-all"));
+        assert!(!c.allows_command("soundpad.play"));
+        assert!(c.allows_command("audio.mute.mic"));
+        assert!(!c.allows_command("audiobook.play"));
+        assert!(c.allows_url("HTTPS://example.com"));
+        assert!(!c.allows_url("http://example.com"));
+        assert!(!c.allows_url("no scheme"));
+        assert!(!c.allows_url("https://example.com/\n--flag"));
+
+        let access = access_of(&c);
+        assert!(access.allows_clipboard());
+        assert!(access.allows_http("POST", "https://api.example.com/v1"));
+        assert!(!access.allows_http("GET", "http://api.example.com/v1"));
+        assert!(!access.allows_http("GET", "https://example.org/"));
+        assert!(!access.allows_open_url("mailto:a@example.com"));
+    }
+
+    #[test]
+    fn over_broad_or_malformed_entries_are_refused() {
+        for (json, field) in [
+            (json!({"commands": ["*"]}), "capabilities.commands[0]"),
+            (
+                json!({"commands": ["a.b", "A b"]}),
+                "capabilities.commands[1]",
+            ),
+            (json!({"open_url": ["file"]}), "capabilities.open_url[0]"),
+            (json!({"network": ["*"]}), "capabilities.network[0]"),
+            (json!({"network": ["exa mple"]}), "capabilities.network[0]"),
+        ] {
+            let error = caps(json).validate().unwrap_err();
+            assert!(error.to_string().starts_with(field), "{error}");
+        }
+        let unknown = serde_json::from_value::<Capabilities>(json!({"filesystem": true}));
+        assert!(unknown.unwrap_err().to_string().contains("filesystem"));
+    }
+
+    #[test]
+    fn an_update_asking_for_more_is_not_covered() {
+        let old = caps(json!({"commands": ["a.b"], "palette": true}));
+        assert!(caps(json!({"palette": true})).within(&old));
+        assert!(old.within(&old));
+        assert!(!caps(json!({"commands": ["a.c"]})).within(&old));
+        assert!(!caps(json!({"clipboard": true})).within(&old));
+    }
+}
