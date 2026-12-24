@@ -89,7 +89,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--app-id" => config.app_id = value()?,
             "--state-dir" => config.state_dir = Some(value()?.into()),
             "--seconds" => {
-                deadline = Some(Instant::now() + Duration::from_secs(value()?.parse()?));
+                deadline = Instant::now().checked_add(Duration::from_secs(value()?.parse()?));
             }
             "--desktop-entry" => {
                 config.desktop_entry = Some(DesktopEntry {

@@ -20,11 +20,15 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const KIND: BackendKind = BackendKind::MacEventTap;
+const REFUSED: &str = "macOS refused the event tap.";
 /// How often a missing permission is checked, in seconds.
 const CHECK_EVERY: f64 = 2.0;
+/// After an exclusive recording the tap keeps swallowing until the recorded keys are up, as the
+/// focused program would get their repeats. But not for longer than this after the last of them.
+const LET_GO: Duration = Duration::from_secs(10);
 
 enum Order {
     Bind(Vec<Binding>),
@@ -49,14 +53,18 @@ struct Worker {
 }
 
 impl Worker {
-    fn order(&self, order: Order) {
-        let _ = self.orders.send(order);
+    /// False if the thread is gone.
+    fn order(&self, order: Order) -> bool {
+        if self.thread.is_finished() || self.orders.send(order).is_err() {
+            return false;
+        }
         // SAFETY: both live until the thread ends, which only happens after `Order::Stop` and is
         // waited for.
         unsafe {
             ffi::CFRunLoopSourceSignal(self.alarm.source);
             ffi::CFRunLoopWakeUp(self.alarm.run_loop);
         }
+        true
     }
 }
 
@@ -78,26 +86,30 @@ impl EventTap {
         }
     }
 
-    fn order(&mut self, order: Order) {
-        if self.worker.is_none() {
-            self.worker = self.start();
+    /// The error is a sentence for the user.
+    fn order(&mut self, order: Order) -> Result<(), String> {
+        let worker = match self.worker.take() {
+            Some(worker) => worker,
+            None => self.start()?,
+        };
+        // If the thread died, the next order starts another one.
+        if !worker.order(order) {
+            return Err("The thread of the event tap ended.".to_owned());
         }
-        if let Some(worker) = &self.worker {
-            worker.order(order);
-        }
+        self.worker = Some(worker);
+        Ok(())
     }
 
-    fn start(&self) -> Option<Worker> {
+    fn start(&self) -> Result<Worker, String> {
         let (orders, inbox) = flume::unbounded();
         let (ready, started) = flume::bounded(1);
         let (hub, app_name, ask) = (Arc::clone(&self.hub), self.app_name.clone(), self.ask);
         let thread = std::thread::Builder::new()
             .name("hotkeys-macos".to_owned())
             .spawn(move || run(State::new(hub, app_name, ask), &inbox, &ready))
-            .inspect_err(|error| log::error!("cannot start the event tap thread: {error}"))
-            .ok()?;
-        let alarm = started.recv().ok()?;
-        Some(Worker {
+            .map_err(|error| format!("The event tap's thread cannot be started: {error}."))?;
+        let alarm = (started.recv()).map_err(|_| "macOS gave no run loop source.".to_owned())?;
+        Ok(Worker {
             orders,
             alarm,
             thread,
@@ -117,10 +129,11 @@ impl Backend for EventTap {
         }
     }
 
-    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) {
-        if self.worker.is_some() || !bindings.is_empty() {
-            self.order(Order::Bind(bindings));
+    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) -> Result<(), String> {
+        if self.worker.is_none() && bindings.is_empty() {
+            return Ok(());
         }
+        self.order(Order::Bind(bindings))
     }
 
     fn status(&self) -> BackendStatus {
@@ -145,10 +158,11 @@ impl Backend for EventTap {
         }
     }
 
-    fn observe(&mut self, observe: Observe) {
-        if self.worker.is_some() || observe.all {
-            self.order(Order::Observe(observe));
+    fn observe(&mut self, observe: Observe) -> Result<(), String> {
+        if self.worker.is_none() && !observe.all {
+            return Ok(());
         }
+        self.order(Order::Observe(observe))
     }
 }
 
@@ -232,13 +246,13 @@ fn run(state: State, orders: &Receiver<Order>, ready: &Sender<Alarm>) {
             match order {
                 Order::Stop => break 'running,
                 Order::Bind(bindings) => with_state(|state| state.bind(bindings)),
-                Order::Observe(observe) => with_state(|state| {
-                    state.observe = observe;
-                    state.update();
-                }),
+                Order::Observe(observe) => with_state(|state| state.watch(observe)),
             };
         }
-        with_state(State::retry);
+        with_state(|state| {
+            state.let_go();
+            state.retry();
+        });
     }
     STATE.set(None);
     // SAFETY: created above and released once. The other end waits for this thread before it lets
@@ -347,6 +361,8 @@ struct State {
     matcher: Matcher,
     /// Keys whose press was kept from the other programs, which must not see the release either.
     swallowed: BTreeSet<Trigger>,
+    /// When to give up on their releases, once the recording is over.
+    let_go: Option<Instant>,
     tap: Option<Tap>,
 }
 
@@ -360,6 +376,7 @@ impl State {
             observe: Observe::default(),
             matcher: Matcher::default(),
             swallowed: BTreeSet::new(),
+            let_go: None,
             tap: None,
         }
     }
@@ -369,6 +386,26 @@ impl State {
         self.matcher.set_bindings(list);
         self.bindings = bindings;
         self.update();
+    }
+
+    fn watch(&mut self, observe: Observe) {
+        self.observe = observe;
+        let is_over = !observe.exclusive && !self.swallowed.is_empty();
+        self.let_go = is_over.then(|| Instant::now() + LET_GO);
+        self.update();
+        if observe.all && self.tap.is_none() && access(&self.app_name).is_ok() {
+            self.hub.cannot_observe(KIND, REFUSED);
+        }
+    }
+
+    /// Ends the swallowing after a recording. Not in the callback, which must not close its tap.
+    fn let_go(&mut self) {
+        let is_late = self.let_go.is_some_and(|at| at <= Instant::now());
+        if is_late || (self.let_go.is_some() && self.swallowed.is_empty()) {
+            self.swallowed.clear();
+            self.let_go = None;
+            self.update();
+        }
     }
 
     /// Looks again for a permission that was missing.
@@ -381,11 +418,11 @@ impl State {
 
     /// Opens or closes the tap as it is needed, and reports.
     fn update(&mut self) {
-        if !self.observe.all && self.bindings.is_empty() {
+        if !self.observe.all && self.bindings.is_empty() && self.let_go.is_none() {
             self.close();
             return;
         }
-        let exclusive = self.observe.exclusive && is_trusted();
+        let exclusive = (self.observe.exclusive || self.let_go.is_some()) && is_trusted();
         if (self.tap.as_ref()).is_some_and(|tap| tap.exclusive != exclusive) {
             self.tap = None;
         }
@@ -398,7 +435,7 @@ impl State {
             if result.is_ok() {
                 self.tap = Tap::open(exclusive);
                 if self.tap.is_none() {
-                    result = Err("macOS refused the event tap.".to_owned());
+                    result = Err(REFUSED.to_owned());
                 }
             }
         }
@@ -464,7 +501,11 @@ impl State {
             ffi::kCGEventOtherMouseUp => button(false),
             ffi::kCGEventKeyDown if field(ffi::kCGKeyboardEventAutorepeat) != 0 => {
                 // A repeat follows what happened to the press.
-                return key().is_some_and(|key| self.swallowed.contains(&key.into()));
+                let is_swallowed = key().is_some_and(|key| self.swallowed.contains(&key.into()));
+                if is_swallowed && let Some(at) = &mut self.let_go {
+                    *at = Instant::now() + LET_GO;
+                }
+                return is_swallowed;
             }
             ffi::kCGEventKeyDown => key().map(|key| (key.into(), true)),
             ffi::kCGEventKeyUp => key().map(|key| (key.into(), false)),

@@ -9,6 +9,9 @@
 //! - The hooks serve mouse buttons, lone modifiers, shortcuts that another program has already
 //!   registered, recordings and raw events. They are only installed while needed: a hook sees
 //!   everything the user types and makes every key wait for this process.
+//! - `RegisterHotKey` does not tell the two Enter keys apart: a shortcut with the main one also
+//!   fires for the one on the numpad and keeps it from other programs. One with the numpad's own
+//!   Enter is therefore left to the hook. If both are bound, each key runs its own.
 //! - Neither sees keys typed into a program that runs as administrator, unless this one does too.
 
 use crate::hub::{Backend, Hub, Observe};
@@ -26,7 +29,7 @@ use std::io;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -48,6 +51,9 @@ const WM_ORDERS: u32 = WM_APP + 1;
 const CHECK_EVERY: u32 = 25;
 /// The Ctrl that Windows makes up when AltGr is pressed.
 const ALTGR_CTRL: u32 = 0x21d;
+/// After an exclusive recording the hook stays until the recorded keys are up, as the focused
+/// program would get their repeats. But not for longer than this after the last sign of them.
+const LET_GO: Duration = Duration::from_secs(10);
 
 pub(crate) fn backends(hub: &Arc<Hub>, config: &HotkeyConfig) -> Vec<Box<dyn Backend>> {
     let kinds = match config.backends.as_slice() {
@@ -102,18 +108,26 @@ impl MessageThread {
         Self { orders, id, thread }
     }
 
-    fn order(&self, order: Order) {
-        let _ = self.orders.send(order);
-        if let Ok(id) = self.id {
-            // SAFETY: plain numbers. The thread made its message queue before it gave its id.
-            unsafe { PostThreadMessageW(id, WM_ORDERS, 0, 0) };
+    /// The error is a sentence for the user.
+    fn order(&self, order: Order) -> Result<(), String> {
+        let id = (self.id.as_ref()).map_err(|error| cannot_listen(error))?;
+        let is_over = self.thread.as_ref().is_none_or(JoinHandle::is_finished);
+        if is_over || self.orders.send(order).is_err() {
+            return Err(cannot_listen("its thread ended"));
         }
+        // SAFETY: plain numbers. The thread made its message queue before it gave its id.
+        unsafe { PostThreadMessageW(*id, WM_ORDERS, 0, 0) };
+        Ok(())
     }
+}
+
+fn cannot_listen(why: &str) -> String {
+    format!("Cannot listen for shortcuts: {why}.")
 }
 
 impl Drop for MessageThread {
     fn drop(&mut self) {
-        self.order(Order::Stop);
+        let _ = self.order(Order::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -135,12 +149,14 @@ impl Backend for Windows {
         match shortcut.trigger {
             Trigger::Mouse(button) => is_hook && button.to_windows_vk().is_some(),
             Trigger::Key(_) if is_observed_only(shortcut) => is_hook,
+            // Only the hook can tell it from the main Enter.
+            Trigger::Key(Key::NumpadEnter) => is_hook,
             Trigger::Key(key) => is_hook || key.to_windows_vk().is_some(),
         }
     }
 
-    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) {
-        self.thread.order(Order::Bind(self.kind, bindings));
+    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) -> Result<(), String> {
+        self.thread.order(Order::Bind(self.kind, bindings))
     }
 
     fn status(&self) -> BackendStatus {
@@ -148,7 +164,7 @@ impl Backend for Windows {
             backend: self.kind,
             available: self.thread.id.is_ok(),
             message: match (&self.thread.id, self.kind) {
-                (Err(error), _) => format!("Cannot listen for shortcuts: {error}."),
+                (Err(error), _) => cannot_listen(error),
                 (Ok(_), BackendKind::WindowsHotkey) => {
                     "Registers keys with Windows. It has no mouse buttons.".to_owned()
                 }
@@ -173,10 +189,11 @@ impl Backend for Windows {
         }
     }
 
-    fn observe(&mut self, observe: Observe) {
+    fn observe(&mut self, observe: Observe) -> Result<(), String> {
         if self.kind == BackendKind::WindowsHook {
-            self.thread.order(Order::Observe(observe));
+            self.thread.order(Order::Observe(observe))?;
         }
+        Ok(())
     }
 }
 
@@ -281,10 +298,13 @@ impl Drop for Hook {
 struct State {
     hub: Arc<Hub>,
     orders: Receiver<Order>,
+    is_stopped: bool,
     hotkeys: Vec<Hotkey>,
     next_id: i32,
     /// The registered shortcuts that are down.
     held: Vec<(u64, Key, u16)>,
+    /// Those whose key was already down when they were registered. Its repeats are no press.
+    held_before: Vec<(u64, u16)>,
     /// Runs while something is held.
     timer: usize,
     /// Served by the hooks.
@@ -295,6 +315,10 @@ struct State {
     mouse: Option<Hook>,
     /// Keys whose press was kept from the other programs, which must not see the release either.
     swallowed: BTreeSet<Trigger>,
+    /// When to give up on their releases, once the recording is over.
+    let_go: Option<Instant>,
+    /// The Ctrl that comes with AltGr is down.
+    altgr_ctrl: bool,
 }
 
 thread_local! {
@@ -334,6 +358,7 @@ fn run(state: State, ready: &Sender<u32>) {
             break;
         }
     }
+    with_state(State::give_up);
     // Drops the hooks and hotkeys on this thread.
     STATE.set(None);
 }
@@ -397,9 +422,11 @@ impl State {
         Self {
             hub,
             orders,
+            is_stopped: false,
             hotkeys: Vec::new(),
             next_id: 0,
             held: Vec::new(),
+            held_before: Vec::new(),
             timer: 0,
             watched: Vec::new(),
             matcher: Matcher::default(),
@@ -407,6 +434,8 @@ impl State {
             keyboard: None,
             mouse: None,
             swallowed: BTreeSet::new(),
+            let_go: None,
+            altgr_ctrl: false,
         }
     }
 
@@ -414,10 +443,20 @@ impl State {
     fn obey(&mut self) -> bool {
         while let Ok(order) = self.orders.try_recv() {
             match order {
-                Order::Stop => return false,
+                Order::Stop => {
+                    self.is_stopped = true;
+                    return false;
+                }
                 Order::Observe(observe) => {
                     self.observe = observe;
-                    let _ = self.update_hooks();
+                    let is_over = !observe.exclusive && !self.swallowed.is_empty();
+                    self.let_go = is_over.then(|| Instant::now() + LET_GO);
+                    if let Err(why) = self.update_hooks()
+                        && observe.all
+                    {
+                        self.hub.cannot_observe(BackendKind::WindowsHook, &why);
+                    }
+                    self.start_timer();
                 }
                 Order::Bind(BackendKind::WindowsHotkey, bindings) => self.register(&bindings),
                 Order::Bind(_, bindings) => {
@@ -437,11 +476,43 @@ impl State {
         true
     }
 
+    /// Says that nothing works any more, unless the thread was told to stop.
+    fn give_up(&mut self) {
+        if self.is_stopped {
+            return;
+        }
+        let why = cannot_listen("its thread ended");
+        log::error!("{why}");
+        let fail = |kind, token| (self.hub).report(kind, token, BackendState::Failed(why.clone()));
+        self.hub.cannot_observe(BackendKind::WindowsHook, &why);
+        for hotkey in &self.hotkeys {
+            fail(BackendKind::WindowsHotkey, hotkey.token);
+        }
+        for binding in &self.watched {
+            fail(BackendKind::WindowsHook, binding.token);
+        }
+        // Orders that came in meanwhile, not least because of the above.
+        while let Ok(order) = self.orders.try_recv() {
+            match order {
+                Order::Bind(kind, bindings) => {
+                    bindings.iter().for_each(|it| fail(kind, it.token));
+                }
+                Order::Observe(observe) if observe.all => {
+                    self.hub.cannot_observe(BackendKind::WindowsHook, &why);
+                }
+                Order::Observe(_) => {}
+                Order::Stop => return,
+            }
+        }
+    }
+
     fn register(&mut self, bindings: &[Binding]) {
         self.hotkeys
             .retain(|hotkey| bindings.iter().any(|it| it.token == hotkey.token));
         self.held
             .retain(|(token, ..)| bindings.iter().any(|it| it.token == *token));
+        self.held_before
+            .retain(|(token, _)| bindings.iter().any(|it| it.token == *token));
         for binding in bindings {
             if self.hotkeys.iter().any(|it| it.token == binding.token) {
                 continue;
@@ -450,6 +521,9 @@ impl State {
             self.next_id = self.next_id % 0xbfff + 1;
             let state = match Hotkey::register(self.next_id, binding) {
                 Ok(hotkey) => {
+                    if is_down(hotkey.vk) {
+                        self.held_before.push((hotkey.token, hotkey.vk));
+                    }
                     self.hotkeys.push(hotkey);
                     BackendState::Active(None)
                 }
@@ -458,6 +532,7 @@ impl State {
             (self.hub).report(BackendKind::WindowsHotkey, binding.token, state);
         }
         let _ = self.update_hooks();
+        self.start_timer();
     }
 
     /// Installs and removes the hooks as they are needed.
@@ -465,6 +540,7 @@ impl State {
         let has_mouse = |it: &Binding| it.shortcut.mouse().is_some();
         let keyboard = self.observe.all
             || !self.held.is_empty()
+            || !self.swallowed.is_empty()
             || self.watched.iter().any(|it| !has_mouse(it));
         let mouse = self.observe.all || self.watched.iter().any(has_mouse);
         // The releases of what is held go unseen without the hook, so it must not count as held
@@ -476,10 +552,8 @@ impl State {
         for (token, down) in lost {
             (self.hub).input(BackendKind::WindowsHook, token, down, Instant::now());
         }
-        if !keyboard {
-            self.swallowed.clear();
-        }
         if keyboard && self.keyboard.is_none() {
+            self.altgr_ctrl = false;
             // The next repeat of a key that is already down must not look like a press.
             let is_held = |key: &Key| key.to_windows_vk().is_some_and(is_down);
             for key in Key::all().filter(is_held) {
@@ -518,13 +592,28 @@ impl State {
         let Some(&Hotkey { token, key, vk, .. }) = hotkey else {
             return;
         };
-        if self.held.iter().any(|(held, ..)| *held == token) {
+        let is_repeat = self.held.iter().any(|(held, ..)| *held == token)
+            || self.held_before.iter().any(|(held, _)| *held == token);
+        // The hook, which comes first, has seen which Enter it is.
+        let numpad = Trigger::Key(Key::NumpadEnter);
+        let is_other_enter = key == Key::Enter
+            && self.matcher.is_held(numpad)
+            && (self.watched.iter()).any(|it| it.shortcut.trigger == numpad);
+        if is_repeat || is_other_enter {
             return;
         }
         self.held.push((token, key, vk));
         (self.hub).input(BackendKind::WindowsHotkey, token, true, Instant::now());
         let _ = self.update_hooks();
-        if self.timer == 0 {
+        self.start_timer();
+    }
+
+    fn needs_timer(&self) -> bool {
+        !self.held.is_empty() || !self.held_before.is_empty() || self.let_go.is_some()
+    }
+
+    fn start_timer(&mut self) {
+        if self.timer == 0 && self.needs_timer() {
             // SAFETY: plain numbers; without a window the message goes to this thread.
             self.timer = unsafe { SetTimer(null_mut(), 0, CHECK_EVERY, None) };
         }
@@ -542,10 +631,17 @@ impl State {
         });
     }
 
-    /// `WM_TIMER`: finds the releases that the hook missed.
+    /// `WM_TIMER`: finds the releases that the hook missed, and puts the hook away.
     fn check_held(&mut self) {
         self.release(|_, vk| !is_down(vk));
-        if self.held.is_empty() {
+        self.held_before.retain(|&(_, vk)| is_down(vk));
+        if self.let_go.is_some_and(|at| at <= Instant::now()) {
+            self.swallowed.clear();
+        }
+        if self.swallowed.is_empty() {
+            self.let_go = None;
+        }
+        if !self.needs_timer() {
             if self.timer != 0 {
                 // SAFETY: the timer is ours.
                 unsafe { KillTimer(null_mut(), self.timer) };
@@ -558,7 +654,11 @@ impl State {
 
     /// True to keep the key from the other programs.
     fn key(&mut self, event: &KBDLLHOOKSTRUCT) -> bool {
-        if event.scanCode == ALTGR_CTRL || event.dwExtraInfo == INJECTED_MARKER {
+        if event.scanCode == ALTGR_CTRL {
+            self.altgr_ctrl = event.flags & LLKHF_UP == 0;
+            return false;
+        }
+        if event.dwExtraInfo == INJECTED_MARKER {
             return false;
         }
         let Some(key) = key_of(event) else {
@@ -567,6 +667,15 @@ impl State {
         let down = event.flags & LLKHF_UP == 0;
         if !down {
             self.release(|held, _| held == key);
+            // They share a code, so a new hook takes one that is down for both.
+            let twin = match key {
+                Key::Enter => Some(Trigger::Key(Key::NumpadEnter)),
+                Key::NumpadEnter => Some(Trigger::Key(Key::Enter)),
+                _ => None,
+            };
+            for (token, down) in self.matcher.forget(|held| Some(held) == twin) {
+                (self.hub).input(BackendKind::WindowsHook, token, down, Instant::now());
+            }
         }
         let trigger = Trigger::Key(key);
         let taken = self.input(trigger, down);
@@ -575,7 +684,11 @@ impl State {
             if taken && self.observe.exclusive {
                 self.swallowed.insert(trigger);
             }
-            self.swallowed.contains(&trigger)
+            let is_swallowed = self.swallowed.contains(&trigger);
+            if is_swallowed && let Some(at) = &mut self.let_go {
+                *at = Instant::now() + LET_GO;
+            }
+            is_swallowed
         } else {
             self.swallowed.remove(&trigger)
         }
@@ -610,14 +723,29 @@ impl State {
     /// The modifiers held besides `except`. Windows is asked, as the hooks can miss a release;
     /// but it does not know of the keys that were swallowed.
     fn modifiers(&self, except: Trigger) -> Modifiers {
-        let held = |key: &Key| {
-            let trigger = Trigger::Key(*key);
-            trigger != except
-                && (self.swallowed.contains(&trigger) || key.to_windows_vk().is_some_and(is_down))
-        };
-        let keys = Key::all().filter(|key| key.as_modifier().is_some());
-        keys.filter(held).collect()
+        // A Ctrl that the user holds as well was seen on its own.
+        let is_fake = self.altgr_ctrl && !self.matcher.is_held(Key::ControlLeft.into());
+        modifiers_besides(except, is_fake, |key| {
+            self.swallowed.contains(&Trigger::Key(key)) || key.to_windows_vk().is_some_and(is_down)
+        })
     }
+}
+
+/// The modifiers that are down besides `except`. With `altgr_ctrl` the left Ctrl is the one that
+/// Windows makes up for AltGr. It belongs to shortcuts typed with AltGr, which for Windows is
+/// Ctrl+Alt, but AltGr itself is pressed alone.
+fn modifiers_besides(
+    except: Trigger,
+    altgr_ctrl: bool,
+    is_down: impl Fn(Key) -> bool,
+) -> Modifiers {
+    let is_altgr = except == Trigger::Key(Key::AltRight);
+    Key::all()
+        .filter(|key| key.as_modifier().is_some())
+        .filter(|&key| Trigger::Key(key) != except)
+        .filter(|&key| !(altgr_ctrl && is_altgr && key == Key::ControlLeft))
+        .filter(|&key| is_down(key))
+        .collect()
 }
 
 type Procedure = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
@@ -658,5 +786,42 @@ mod tests {
         assert_eq!(button_of(WM_XBUTTONDOWN, 1 << 16), back);
         assert_eq!(button_of(WM_XBUTTONUP, 3 << 16), None);
         assert_eq!(button_of(0x0200, 0), None);
+    }
+
+    #[test]
+    fn altgr_alone_is_a_lone_modifier() {
+        use crate::matcher::{CaptureFilter, CaptureStep};
+        let altgr = Trigger::Key(Key::AltRight);
+        // What GetAsyncKeyState says after the made-up Ctrl.
+        let ctrl = |key| key == Key::ControlLeft;
+        let held = modifiers_besides(altgr, true, ctrl);
+        assert_eq!(held, Modifiers::NONE);
+        let mut filter = CaptureFilter::new(true);
+        filter.input(altgr, true, held);
+        let done = CaptureStep::Done(Shortcut::new(Modifiers::NONE, Key::AltRight));
+        assert_eq!(filter.input(altgr, false, Modifiers::NONE), done);
+
+        // A real Ctrl counts, and so does either for a key typed with AltGr.
+        assert_eq!(modifiers_besides(altgr, false, ctrl), Modifiers::CTRL);
+        let both = |key| matches!(key, Key::ControlLeft | Key::AltRight);
+        let held = modifiers_besides(Key::Q.into(), true, both);
+        assert_eq!(held, Modifiers::CTRL | Modifiers::ALT);
+    }
+
+    #[test]
+    fn the_numpads_enter_is_left_to_the_hook() {
+        let hub = Arc::new(Hub::new());
+        let thread = Arc::new(MessageThread::start(&hub));
+        let backend = |kind| Windows {
+            kind,
+            thread: Arc::clone(&thread),
+        };
+        let (hotkey, hook) = (
+            backend(BackendKind::WindowsHotkey),
+            backend(BackendKind::WindowsHook),
+        );
+        let numpad = Shortcut::new(Modifiers::CTRL, Key::NumpadEnter);
+        assert!(!hotkey.supports(numpad) && hook.supports(numpad));
+        assert!(hotkey.supports(Shortcut::new(Modifiers::CTRL, Key::Enter)));
     }
 }

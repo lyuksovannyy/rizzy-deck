@@ -81,9 +81,10 @@ impl Backend for Hotkeys {
         code.is_some() && !is_observed_only(shortcut)
     }
 
-    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) {
+    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) -> Result<(), String> {
         let shared = Arc::clone(&self.0);
         on_main(move || shared.apply(&bindings));
+        Ok(())
     }
 
     fn status(&self) -> BackendStatus {

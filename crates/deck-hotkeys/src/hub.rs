@@ -40,7 +40,9 @@ pub(crate) trait Backend: Send {
     /// The bindings it is to serve from now on. It reports on each of them.
     ///
     /// With `prune` these are all there will be, and leftovers of earlier runs can go.
-    fn apply(&mut self, bindings: Vec<Binding>, prune: bool);
+    ///
+    /// An error, a sentence for the user, means that nobody is there to serve or report on them.
+    fn apply(&mut self, bindings: Vec<Binding>, prune: bool) -> Result<(), String>;
 
     /// Whether it can be used on this system.
     fn status(&self) -> BackendStatus;
@@ -51,8 +53,10 @@ pub(crate) trait Backend: Send {
     /// Asks the user for the permission that [`Self::can_observe`] lacks, if that is possible.
     fn ask_to_observe(&self) {}
 
-    /// Starts or stops passing on everything.
-    fn observe(&mut self, _observe: Observe) {}
+    /// Starts or stops passing on everything. The error is as for [`Self::apply`].
+    fn observe(&mut self, _observe: Observe) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Opens the desktop's settings for these shortcuts. `None` if it has none.
     fn open_settings(&mut self) -> Option<Receiver<Result<(), HotkeyError>>> {
@@ -144,13 +148,24 @@ impl Hub {
         )
     }
 
+    #[cfg(test)]
+    pub fn status_of_bindings(&self) -> Vec<BindingStatus> {
+        self.inner.lock().router.status()
+    }
+
     /// Waits until no backend is still starting. False when that takes longer than `timeout`.
     pub fn wait_settled(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut inner = self.inner.lock();
         while !inner.router.is_settled() {
-            if self.settled.wait_until(&mut inner, deadline).timed_out() {
-                return inner.router.is_settled();
+            match deadline {
+                Some(deadline) => {
+                    if self.settled.wait_until(&mut inner, deadline).timed_out() {
+                        return inner.router.is_settled();
+                    }
+                }
+                // Further away than the clock can tell.
+                None => self.settled.wait(&mut inner),
             }
         }
         true
@@ -184,6 +199,13 @@ impl Hub {
         let quiet = inner.quiet_until.is_some_and(|until| at < until);
         let muted = inner.capture.is_some() || quiet || inner.closed;
         inner.router.input(kind, token, down, at, muted);
+        self.settle(inner);
+    }
+
+    /// The backend cannot pass on everything after all. `why` is a sentence for the user.
+    pub fn cannot_observe(&self, kind: BackendKind, why: &str) {
+        let mut inner = self.inner.lock();
+        stop_observing(&mut inner, kind, why);
         self.settle(inner);
     }
 
@@ -244,6 +266,8 @@ impl Hub {
         mut on_held: impl FnMut(Modifiers),
     ) -> Result<Shortcut, HotkeyError> {
         let (progress, updates) = flume::unbounded();
+        // `None` is further away than the clock can tell.
+        let deadline = Instant::now().checked_add(options.timeout);
         let number = {
             let mut inner = self.inner.lock();
             if inner.closed {
@@ -267,21 +291,31 @@ impl Hub {
             self.settle(inner);
             number
         };
-        let deadline = Instant::now() + options.timeout;
+        // `on_held` may panic, and a recording mutes every shortcut.
+        let _guard = CaptureGuard { hub: self, number };
         loop {
-            match updates.recv_deadline(deadline) {
+            let update = match deadline {
+                Some(deadline) => updates.recv_deadline(deadline),
+                None => (updates.recv()).map_err(|_| flume::RecvTimeoutError::Disconnected),
+            };
+            match update {
                 Ok(CaptureProgress::Held(held)) => on_held(held),
                 Ok(CaptureProgress::Done(result)) => return result,
                 Err(flume::RecvTimeoutError::Disconnected) => return Err(HotkeyError::Closed),
                 Err(flume::RecvTimeoutError::Timeout) => {
-                    let mut inner = self.inner.lock();
-                    if (inner.capture.as_ref()).is_some_and(|capture| capture.number == number) {
-                        end_capture(&mut inner, Err(HotkeyError::TimedOut));
-                    }
-                    self.settle(inner);
+                    self.end_capture(number, HotkeyError::TimedOut);
                     // Now there is a result, perhaps one that came in at the last moment.
                 }
             }
+        }
+    }
+
+    /// Ends the recording with this number, if it is still running.
+    fn end_capture(&self, number: u64, why: HotkeyError) {
+        let mut inner = self.inner.lock();
+        if (inner.capture.as_ref()).is_some_and(|capture| capture.number == number) {
+            end_capture(&mut inner, Err(why));
+            self.settle(inner);
         }
     }
 
@@ -299,8 +333,10 @@ impl Hub {
         let backend = observer(&inner).inspect_err(|_| ask_to_observe(&inner))?;
         let receiver = self.raw.subscribe();
         inner.raw_backend = Some(backend);
-        self.settle(inner);
-        Ok(receiver)
+        match self.pass_on(&mut inner) {
+            Some(problem) if inner.raw_backend.is_none() => Err(problem),
+            _ => Ok(receiver),
+        }
     }
 
     /// Ends everything: releases what is held and stops the backends.
@@ -321,28 +357,61 @@ impl Hub {
 
     /// Passes on what the last change caused, in order, and lets go of the lock.
     fn settle(&self, mut guard: MutexGuard<'_, Inner>) {
-        let inner = &mut *guard;
-        for event in inner.router.take_events() {
-            self.events.publish(event);
-        }
-        let prune = std::mem::take(&mut inner.prune);
-        let dirty = inner.router.take_dirty();
-        for backend in &mut inner.backends {
-            if prune || dirty.contains(&backend.kind()) {
-                let bindings = inner.router.bindings_of(backend.kind());
-                backend.apply(bindings, prune);
+        self.pass_on(&mut guard);
+    }
+
+    /// Returns why a backend that was asked to observe cannot do so.
+    fn pass_on(&self, inner: &mut Inner) -> Option<HotkeyError> {
+        let mut prune = std::mem::take(&mut inner.prune);
+        loop {
+            for event in inner.router.take_events() {
+                self.events.publish(event);
             }
+            let dirty = inner.router.take_dirty();
+            if dirty.is_empty() && !prune {
+                break;
+            }
+            for backend in &mut inner.backends {
+                let kind = backend.kind();
+                if !prune && !dirty.contains(&kind) {
+                    continue;
+                }
+                let bindings = inner.router.bindings_of(kind);
+                let tokens: Vec<u64> = bindings.iter().map(|binding| binding.token).collect();
+                if let Err(why) = backend.apply(bindings, prune) {
+                    log::error!("{kind}: {why}");
+                    // That can make it the turn of another backend.
+                    for token in tokens {
+                        let state = BackendState::Failed(why.clone());
+                        inner.router.report(kind, token, state);
+                    }
+                }
+            }
+            prune = false;
         }
         if inner.raw_backend.is_some() && self.raw.subscriber_count() == 0 {
             inner.raw_backend = None;
         }
-        update_observers(inner);
+        let problem = update_observers(inner);
         for status in inner.router.take_changed() {
             self.changes.publish(status);
         }
         if inner.router.is_settled() {
             self.settled.notify_all();
         }
+        problem
+    }
+}
+
+/// Ends the recording when the thread that waits for it leaves, however it does.
+struct CaptureGuard<'a> {
+    hub: &'a Hub,
+    number: u64,
+}
+
+impl Drop for CaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.hub.end_capture(self.number, HotkeyError::Cancelled);
     }
 }
 
@@ -380,7 +449,21 @@ fn end_capture(inner: &mut Inner, result: Result<Shortcut, HotkeyError>) {
     }
 }
 
-fn update_observers(inner: &mut Inner) {
+/// Ends what needs this backend to see everything.
+fn stop_observing(inner: &mut Inner, kind: BackendKind, why: &str) -> HotkeyError {
+    let error = HotkeyError::System(why.trim_end_matches('.').to_owned());
+    if (inner.capture.as_ref()).is_some_and(|capture| capture.backend == kind) {
+        end_capture(inner, Err(error.clone()));
+    }
+    if inner.raw_backend == Some(kind) {
+        log::warn!("no more raw events: {why}");
+        inner.raw_backend = None;
+    }
+    error
+}
+
+fn update_observers(inner: &mut Inner) -> Option<HotkeyError> {
+    let mut failed = Vec::new();
     for backend in &mut inner.backends {
         let kind = backend.kind();
         let capture = (inner.capture.as_ref()).filter(|capture| capture.backend == kind);
@@ -388,20 +471,25 @@ fn update_observers(inner: &mut Inner) {
             all: capture.is_some() || inner.raw_backend == Some(kind),
             exclusive: capture.is_some_and(|capture| capture.exclusive),
         };
-        let known = inner.observing.iter_mut().find(|(known, _)| *known == kind);
-        match known {
-            Some((_, told)) if *told == wanted => {}
-            Some((_, told)) => {
-                *told = wanted;
-                backend.observe(wanted);
-            }
-            None if wanted == Observe::default() => {}
-            None => {
-                inner.observing.push((kind, wanted));
-                backend.observe(wanted);
-            }
+        let known = inner.observing.iter().position(|(known, _)| *known == kind);
+        let known = known.unwrap_or_else(|| {
+            inner.observing.push((kind, Observe::default()));
+            inner.observing.len() - 1
+        });
+        let told = &mut inner.observing[known].1;
+        if *told == wanted {
+            continue;
+        }
+        *told = wanted;
+        if let Err(why) = backend.observe(wanted) {
+            *told = Observe::default();
+            failed.push((kind, why));
         }
     }
+    let errors = failed
+        .into_iter()
+        .map(|(kind, why)| stop_observing(inner, kind, &why));
+    errors.last()
 }
 
 #[cfg(test)]
@@ -416,6 +504,14 @@ mod tests {
         kind: BackendKind,
         told: Sender<String>,
         blind: bool,
+        /// Why it does nothing at all.
+        broken: Option<String>,
+    }
+
+    impl Fake {
+        fn result(&self) -> Result<(), String> {
+            self.broken.clone().map_or(Ok(()), Err)
+        }
     }
 
     impl Backend for Fake {
@@ -425,13 +521,14 @@ mod tests {
         fn supports(&self, _: Shortcut) -> bool {
             true
         }
-        fn apply(&mut self, bindings: Vec<Binding>, prune: bool) {
+        fn apply(&mut self, bindings: Vec<Binding>, prune: bool) -> Result<(), String> {
             let ids: Vec<_> = bindings
                 .iter()
                 .map(|b| format!("{}{}", b.id, b.token))
                 .collect();
             let prune = if prune { " prune" } else { "" };
             let _ = self.told.send(format!("apply {}{prune}", ids.join(",")));
+            self.result()
         }
         fn status(&self) -> BackendStatus {
             BackendStatus {
@@ -450,10 +547,11 @@ mod tests {
                 Ok(())
             }
         }
-        fn observe(&mut self, observe: Observe) {
+        fn observe(&mut self, observe: Observe) -> Result<(), String> {
             let _ = self
                 .told
                 .send(format!("observe {} {}", observe.all, observe.exclusive));
+            self.result()
         }
     }
 
@@ -472,6 +570,7 @@ mod tests {
             kind: KIND,
             told,
             blind,
+            broken: None,
         })]);
         (hub, rx)
     }
@@ -581,5 +680,62 @@ mod tests {
         hub.update(false, |_, _| ()).unwrap();
         let told: Vec<_> = told.drain().collect();
         assert_eq!(told, ["apply a1", "apply a1 prune"]);
+    }
+
+    #[test]
+    fn a_backend_that_cannot_start_hands_over_to_the_next() {
+        let (told, _rx) = flume::unbounded();
+        let hub = Hub::new();
+        let fake = |kind, broken: Option<&str>| -> Box<dyn Backend> {
+            Box::new(Fake {
+                kind,
+                told: told.clone(),
+                blind: false,
+                broken: broken.map(str::to_owned),
+            })
+        };
+        let (first, second) = (BackendKind::X11, BackendKind::Evdev);
+        hub.set_backends(vec![fake(first, Some("No thread.")), fake(second, None)]);
+        let spec = HotkeySpec::new("a", "F9".parse().unwrap(), "");
+        hub.update(false, |router, _| router.insert(spec, vec![first, second]))
+            .unwrap();
+        hub.report(second, 1, BackendState::Active(None));
+        assert!(hub.wait_settled(Duration::MAX));
+        let status = &hub.status_of_bindings()[0];
+        assert_eq!(status.backend, Some(second));
+        assert!(status.reason.starts_with("No thread."), "{status:?}");
+
+        let error = HotkeyError::System("No thread".into());
+        assert_eq!(hub.capture(options(5000), |_| ()), Err(error.clone()));
+        assert_eq!(hub.raw_events().err(), Some(error));
+    }
+
+    #[test]
+    fn a_recording_can_wait_forever() {
+        let (hub, told) = hub(false);
+        let other = Arc::clone(&hub);
+        let options = CaptureOptions::new(Duration::MAX);
+        let thread = std::thread::spawn(move || other.capture(options, |_| ()));
+        while told.recv().unwrap() != "observe true false" {}
+        press(&hub, Key::F9, true, Modifiers::NONE);
+        assert_eq!(thread.join().unwrap(), Ok("F9".parse().unwrap()));
+        assert!(hub.wait_settled(Duration::MAX));
+    }
+
+    #[test]
+    fn a_panic_while_recording_does_not_mute_the_shortcuts() {
+        let (hub, told) = hub(false);
+        let events = hub.events();
+        insert(&hub, "a", "F9");
+        hub.report(KIND, 1, BackendState::Active(None));
+        let other = Arc::clone(&hub);
+        let thread = std::thread::spawn(move || other.capture(options(5000), |_| panic!("test")));
+        while told.recv().unwrap() != "observe true false" {}
+        press(&hub, Key::ControlLeft, true, Modifiers::NONE);
+        assert!(thread.join().is_err());
+        assert_eq!(told.recv().unwrap(), "observe false false");
+        hub.input(KIND, 1, true, Instant::now() + QUIET_AFTER_CAPTURE);
+        assert_eq!(events.len(), 1);
+        assert_eq!(hub.capture(options(1), |_| ()), Err(HotkeyError::TimedOut));
     }
 }

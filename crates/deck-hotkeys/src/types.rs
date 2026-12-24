@@ -19,7 +19,8 @@ pub enum BackendKind {
     Evdev,
     /// Linux: an X11 server. Grabs keys and watches mouse buttons.
     X11,
-    /// Windows: `RegisterHotKey`. Keys only.
+    /// Windows: `RegisterHotKey`. Keys only. A shortcut with the main Enter also takes the one on
+    /// the numpad.
     WindowsHotkey,
     /// Windows: low-level keyboard and mouse hooks.
     WindowsHook,
@@ -292,11 +293,14 @@ impl HotkeyConfig {
 /// How to record a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureOptions {
-    /// How long to wait.
+    /// How long to wait. [`Duration::MAX`] waits until something is pressed.
     pub timeout: Duration,
     /// Keeps the keys from every other program meanwhile, so that recording Super+Space does not
     /// open the launcher that has it now. Mice are not affected. On macOS this needs the
     /// Accessibility permission and is skipped without it.
+    ///
+    /// The recording returns at the press; other programs get the keyboard back when the recorded
+    /// keys are up again.
     pub exclusive: bool,
     /// Accepts a modifier tapped on its own, such as the right Ctrl for push-to-talk.
     pub modifier_keys: bool,

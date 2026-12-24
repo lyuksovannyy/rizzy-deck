@@ -59,7 +59,8 @@
 //!   desktop, once per shortcut. The desktop then lists the shortcuts in its settings, and keys
 //!   changed there are taken over ([`BindingStatus::effective`]).
 //! - **Linux, evdev**: membership of the `input` group. Without it, Wayland has no mouse buttons
-//!   and no recording outside the app's own window.
+//!   and no recording outside the app's own window. Desktops open some gamepads to every program;
+//!   that is not enough, so one keyboard or mouse that cannot be read counts as no access.
 //! - **Windows**: nothing.
 //! - **macOS**: nothing for keys, as long as the app runs an event loop on its main thread. The
 //!   rest needs the Input Monitoring permission; an exclusive recording needs Accessibility.

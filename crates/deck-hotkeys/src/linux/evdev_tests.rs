@@ -2,8 +2,8 @@ use super::*;
 use crate::{CaptureOptions, HotkeyEvent, HotkeySpec, HotkeyState};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 const GROUPS: &str = "root:x:0:\ninput:x:992:ann,bob\nplugdev:x:46:\n";
 
@@ -22,6 +22,89 @@ fn explains_the_missing_group() {
     assert!(odd.contains("Check the permissions"), "{odd}");
     // An unknown group is most likely called what it is called everywhere.
     assert!(no_access("", 5, "", &[]).to_string().contains("\"input\""));
+    let nobody = no_access("nobody:x:65534:\n", 65534, "", &[]);
+    assert!(nobody.to_string().contains("\"input\""));
+}
+
+/// Two directories like those of the kernel. The files of `dev` are plain ones, so only their
+/// permissions count.
+struct FakeNodes {
+    dir: tempfile::TempDir,
+}
+
+impl FakeNodes {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn add(&self, number: u32, name: &str, keys: &str, mode: u32) {
+        let about = self.dir.path().join(format!("sys/event{number}/device"));
+        fs::create_dir_all(about.join("capabilities")).unwrap();
+        fs::write(about.join("name"), format!("{name}\n")).unwrap();
+        fs::write(about.join("capabilities/key"), format!("{keys}\n")).unwrap();
+        let dev = self.dir.path().join("dev");
+        fs::create_dir_all(&dev).unwrap();
+        let node = dev.join(format!("event{number}"));
+        if !node.exists() {
+            fs::write(&node, "").unwrap();
+        }
+        fs::set_permissions(&node, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn access(&self, filter: &Filter) -> Result<(), HotkeyError> {
+        let (dev, sys) = (self.dir.path().join("dev"), self.dir.path().join("sys"));
+        let nodes = Nodes {
+            dev: &dev,
+            sys: &sys,
+            settle: Duration::ZERO,
+        };
+        nodes.access(filter).result
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_readable_gamepad_does_not_hide_that_the_keyboard_is_not() {
+    // SAFETY: always succeeds.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // Root can read everything.
+    }
+    // From a real machine: only the first two are open to every program.
+    let puck = "30000 0 0 e080ffdf01cfffff fffffffffffffffe";
+    let system = "c000 0 0 40000001000000 1200000000 0 100000800000000 40000010cc00 \
+                  10168000000000 0";
+    let keyboard = "1000000000007 ff98007a000007ff febeffdfffefffff fffffffffffffffe";
+    let (open, denied) = (0o600, 0o000);
+    let nodes = FakeNodes::new();
+    let all = Filter::default();
+    nodes.add(14, "Valve Software Steam Controller Puck", puck, open);
+    nodes.add(10, "Dongle System Control", system, open);
+    assert_eq!(nodes.access(&all), Ok(()));
+    // Nobody misses these.
+    nodes.add(0, "Power Button", "8000 10000000000000 0", denied);
+    nodes.add(7, "Video Bus", "3e000b00000000 0 0 0", denied);
+    nodes.add(13, "PC Speaker", "0", denied);
+    assert_eq!(nodes.access(&all), Ok(()));
+
+    nodes.add(12, "Dongle Keyboard", keyboard, denied);
+    let error = nodes.access(&all).unwrap_err();
+    assert!(matches!(error, HotkeyError::Permission { .. }), "{error}");
+    let ignored = Filter {
+        ignored: vec!["Dongle Key".into()],
+        only: None,
+    };
+    assert_eq!(nodes.access(&ignored), Ok(()));
+    nodes.add(12, "Dongle Keyboard", keyboard, open);
+    assert_eq!(nodes.access(&all), Ok(()));
+    nodes.add(9, "Mouse", "ff0000 0 0 0 0", denied);
+    assert!(nodes.access(&all).is_err());
+
+    let only_a_button = FakeNodes::new();
+    only_a_button.add(0, "Power Button", "8000 10000000000000 0", open);
+    let error = only_a_button.access(&all).unwrap_err();
+    assert_eq!(error, HotkeyError::System(NOTHING_CONNECTED.to_owned()));
 }
 
 #[test]
@@ -182,7 +265,7 @@ fn the_kernel_keeps_other_keys_to_itself() {
     let device = VirtualDevice::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     let reader = loop {
-        let mut files = event_files().into_iter();
+        let mut files = Nodes::system().files().into_iter();
         if let Some(reader) = files.find_map(|path| Device::open(&path, &device.only())) {
             break reader;
         }

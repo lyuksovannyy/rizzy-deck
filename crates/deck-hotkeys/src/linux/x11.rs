@@ -7,7 +7,8 @@
 //! Under Wayland the X11 server only hears of input while one of its own windows has the focus, so
 //! this backend is not used there unless the configuration asks for it.
 
-use super::sys::{self, Waker};
+use super::sys;
+use super::worker::{Mailbox, News, Worker};
 use crate::hub::{Backend, Hub, Observe};
 use crate::matcher::Matcher;
 use crate::router::{BackendState, Binding};
@@ -15,13 +16,9 @@ use crate::types::{BackendStatus, is_observed_only};
 use crate::{BackendKind, HotkeyError};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
-use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::io;
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::errors::ReplyError;
@@ -35,24 +32,15 @@ const KIND: BackendKind = BackendKind::X11;
 /// X11 counts evdev codes from 8.
 const CODE_OFFSET: u16 = 8;
 const RECONNECT: Duration = Duration::from_secs(5);
-
-#[derive(Default)]
-struct Orders {
-    stop: bool,
-    bindings: Option<Vec<Binding>>,
-    observe: Observe,
-}
-
-struct Worker {
-    waker: Waker,
-    orders: Arc<Mutex<Orders>>,
-    thread: JoinHandle<()>,
-}
+/// After an exclusive recording the keyboard is kept until the recorded keys are up, but not for
+/// longer than this.
+const LET_GO: Duration = Duration::from_secs(10);
+/// How often the keys are looked at meanwhile, in case a release goes unseen.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 /// The backend. Its thread and connection start with the first binding.
 pub(super) struct X11 {
-    hub: Arc<Hub>,
-    worker: Option<Worker>,
+    worker: Worker,
     /// Why there is no server to talk to.
     problem: Option<String>,
 }
@@ -60,45 +48,13 @@ pub(super) struct X11 {
 impl X11 {
     pub fn new(hub: &Arc<Hub>) -> Self {
         let problem = Server::connect().err();
+        let for_thread = Arc::clone(hub);
         Self {
-            hub: Arc::clone(hub),
-            worker: None,
+            worker: Worker::new(hub, KIND, "hotkeys-x11", move |mailbox| {
+                Client::new(Arc::clone(&for_thread), mailbox).run();
+            }),
             problem: problem.map(|error| format!("The X11 server cannot be used: {error}.")),
         }
-    }
-
-    fn order(&mut self, change: impl FnOnce(&mut Orders)) {
-        if self.worker.is_none() {
-            match self.start() {
-                Ok(worker) => self.worker = Some(worker),
-                Err(error) => log::error!("cannot start the X11 thread: {error}"),
-            }
-        }
-        if let Some(worker) = &self.worker {
-            change(&mut worker.orders.lock());
-            worker.waker.wake();
-        }
-    }
-
-    fn start(&self) -> io::Result<Worker> {
-        let (waker, wake) = Waker::new()?;
-        let orders = Arc::new(Mutex::new(Orders::default()));
-        let client = Client {
-            hub: Arc::clone(&self.hub),
-            orders: Arc::clone(&orders),
-            wake,
-            bindings: Vec::new(),
-            observe: Observe::default(),
-            matcher: Matcher::default(),
-        };
-        let thread = std::thread::Builder::new()
-            .name("hotkeys-x11".to_owned())
-            .spawn(move || client.run())?;
-        Ok(Worker {
-            waker,
-            orders,
-            thread,
-        })
     }
 }
 
@@ -114,10 +70,8 @@ impl Backend for X11 {
         }
     }
 
-    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) {
-        if self.worker.is_some() || !bindings.is_empty() {
-            self.order(|orders| orders.bindings = Some(bindings));
-        }
+    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) -> Result<(), String> {
+        self.worker.apply(bindings)
     }
 
     fn status(&self) -> BackendStatus {
@@ -139,25 +93,18 @@ impl Backend for X11 {
         }
     }
 
-    fn observe(&mut self, observe: Observe) {
-        if self.worker.is_some() || observe.all {
-            self.order(|orders| orders.observe = observe);
-        }
-    }
-}
-
-impl Drop for X11 {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.orders.lock().stop = true;
-            worker.waker.wake();
-            let _ = worker.thread.join();
-        }
+    fn observe(&mut self, observe: Observe) -> Result<(), String> {
+        self.worker.observe(observe)
     }
 }
 
 fn keycode(key: Key) -> Option<u8> {
     u8::try_from(key.to_evdev() + CODE_OFFSET).ok()
+}
+
+fn key_of(code: u32) -> Option<Key> {
+    let code = u16::try_from(code).ok()?.checked_sub(CODE_OFFSET)?;
+    Key::from_evdev(code)
 }
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -313,18 +260,26 @@ impl Server {
                 deviceid: xinput::Device::ALL_MASTER.into(),
                 mask: vec![mask],
             }];
-            self.raw.xinput_xi_select_events(root, &masks)?;
+            // Waited for, so that a look at the keys after this misses nothing in between.
+            self.raw.xinput_xi_select_events(root, &masks)?.check()?;
         }
         Ok(())
     }
 
-    fn keys_down(&self) -> Result<Vec<Key>, Error> {
+    fn codes_down(&self) -> Result<Vec<u8>, Error> {
         let map = self.connection.query_keymap()?.reply()?.keys;
-        let is_down = |code: &u16| map[usize::from(code / 8)] & (1 << (code % 8)) != 0;
-        let codes = (CODE_OFFSET..256).filter(is_down);
-        Ok(codes
-            .filter_map(|code| Key::from_evdev(code - CODE_OFFSET))
-            .collect())
+        let is_down = |code: &u8| map[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+        Ok((0..=u8::MAX).filter(is_down).collect())
+    }
+
+    fn grab_keyboard(&self) -> Result<bool, Error> {
+        let (root, mode) = (self.roots[0], GrabMode::ASYNC);
+        let grab = (self.connection).grab_keyboard(false, root, x11rb::CURRENT_TIME, mode, mode)?;
+        let status = grab.reply()?.status;
+        if status != GrabStatus::SUCCESS {
+            log::debug!("cannot grab the keyboard: {status:?}");
+        }
+        Ok(status == GrabStatus::SUCCESS)
     }
 }
 
@@ -335,11 +290,57 @@ struct Grab {
     token: u64,
 }
 
+/// Keys that were down when they were grabbed. They repeat into the new grab, which must not look
+/// like a press: whoever records a shortcut still holds it when it is registered.
+#[derive(Debug, Default)]
+struct HeldBefore(HashMap<u8, Option<u32>>);
+
+impl HeldBefore {
+    /// `time` is the server's, in milliseconds.
+    fn released(&mut self, code: u8, time: u32) {
+        if let Some(release) = self.0.get_mut(&code) {
+            release.get_or_insert(time);
+        }
+    }
+
+    /// Whether a press is a repeat from before the release, which comes on another connection and
+    /// can be read first.
+    fn hides(&mut self, code: u8, time: u32) -> bool {
+        let hides = match self.0.get(&code) {
+            None => false,
+            Some(None) => true,
+            // The clock wraps around after 49 days.
+            Some(Some(release)) => release.wrapping_sub(time).cast_signed() > 0,
+        };
+        if !hides {
+            self.0.remove(&code);
+        }
+        hides
+    }
+
+    /// Whether the raw events are needed to learn of a release.
+    fn is_waiting(&self) -> bool {
+        self.0.values().any(Option::is_none)
+    }
+}
+
+/// Whether the keyboard is taken from the other programs.
+#[derive(Debug, Default)]
+enum KeyboardGrab {
+    #[default]
+    Off,
+    On,
+    /// Kept until these keys are up: the focused program would get their repeats.
+    Ending {
+        codes: Vec<u8>,
+        until: Instant,
+    },
+}
+
 /// The thread's side.
 struct Client {
     hub: Arc<Hub>,
-    orders: Arc<Mutex<Orders>>,
-    wake: UnixStream,
+    mailbox: Mailbox,
     bindings: Vec<Binding>,
     observe: Observe,
     /// For what is watched rather than grabbed.
@@ -352,11 +353,33 @@ struct Session {
     grabs: Vec<Grab>,
     /// The binding each grabbed key pressed.
     pressed: HashMap<u8, u64>,
+    held_before: HeldBefore,
     watching: bool,
-    keyboard_grabbed: bool,
+    keyboard: KeyboardGrab,
 }
 
 impl Client {
+    fn new(hub: Arc<Hub>, mailbox: Mailbox) -> Self {
+        Self {
+            hub,
+            mailbox,
+            bindings: Vec::new(),
+            observe: Observe::default(),
+            matcher: Matcher::default(),
+        }
+    }
+
+    /// Takes over new orders: whether the bindings are new, or `None` to stop.
+    fn obey(&mut self) -> Option<bool> {
+        let News { bindings, observe } = self.mailbox.read()?;
+        self.observe = observe;
+        let is_new = bindings.is_some();
+        if let Some(bindings) = bindings {
+            self.bindings = bindings;
+        }
+        Some(is_new)
+    }
+
     fn run(mut self) {
         loop {
             match Server::connect() {
@@ -368,25 +391,21 @@ impl Client {
                     self.fail(&format!("The X11 server cannot be used: {error}."));
                 }
             }
-            // Orders wait in their place until the server is back.
             let deadline = Instant::now() + RECONNECT;
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
                 }
-                if sys::poll(&[self.wake.as_fd()], Some(left)).is_err() {
+                if let Err(error) = sys::poll(&[self.mailbox.as_fd()], Some(left)) {
+                    let why = format!("Waiting for the X11 server failed: {error}.");
+                    self.mailbox.give_up(self.bindings, &why);
                     return;
                 }
-                sys::drain(&self.wake);
-                let mut orders = self.orders.lock();
-                if orders.stop {
-                    return;
-                }
-                if let Some(bindings) = orders.bindings.take() {
-                    drop(orders);
-                    self.bindings = bindings;
-                    self.fail("The X11 server cannot be used.");
+                match self.obey() {
+                    None => return,
+                    Some(true) => self.fail("The X11 server cannot be used."),
+                    Some(false) => {}
                 }
             }
         }
@@ -405,42 +424,45 @@ impl Client {
             server,
             grabs: Vec::new(),
             pressed: HashMap::new(),
+            held_before: HeldBefore::default(),
             watching: false,
-            keyboard_grabbed: false,
+            keyboard: KeyboardGrab::Off,
         };
         self.grab_all(&mut session)?;
         self.watch(&mut session)?;
         loop {
             // Handled before every wait: events can already be read while the socket is empty.
             // Raw events first, so that a recording gets a key before the binding it may have.
-            while let Some(event) = session.server.raw.poll_for_event()? {
-                self.handle(&mut session, &event)?;
-            }
-            while let Some(event) = session.server.connection.poll_for_event()? {
-                self.handle(&mut session, &event)?;
+            // Waiting for a reply can bring in more of either.
+            self.let_go(&mut session)?;
+            let mut is_idle = false;
+            while !is_idle {
+                is_idle = true;
+                while let Some(event) = session.server.raw.poll_for_event()? {
+                    self.handle(&mut session, &event)?;
+                    is_idle = false;
+                }
+                while let Some(event) = session.server.connection.poll_for_event()? {
+                    self.handle(&mut session, &event)?;
+                    is_idle = false;
+                }
             }
             session.server.raw.flush()?;
             session.server.connection.flush()?;
             let ready = {
                 let raw = session.server.raw.stream().as_fd();
                 let socket = session.server.connection.stream().as_fd();
-                sys::poll(&[self.wake.as_fd(), socket, raw], None)?
+                let is_ending = matches!(session.keyboard, KeyboardGrab::Ending { .. });
+                let wait = is_ending.then_some(LOOK_EVERY);
+                sys::poll(&[self.mailbox.as_fd(), socket, raw], wait)?
             };
             if ready[0] {
-                sys::drain(&self.wake);
-                let (bindings, observe) = {
-                    let mut orders = self.orders.lock();
-                    if orders.stop {
-                        // Closing the connection gives everything back.
-                        return Ok(());
-                    }
-                    (orders.bindings.take(), orders.observe)
-                };
-                if let Some(bindings) = bindings {
-                    self.bindings = bindings;
-                    self.grab_all(&mut session)?;
+                match self.obey() {
+                    // Closing the connection gives everything back.
+                    None => return Ok(()),
+                    Some(true) => self.grab_all(&mut session)?,
+                    Some(false) => {}
                 }
-                self.observe = observe;
                 self.watch(&mut session)?;
             }
         }
@@ -454,6 +476,8 @@ impl Client {
             server.ungrab(grab.code, grab.mask)?;
         }
         grabs.retain(is_wanted);
+        let mut new = Vec::new();
+        let mut reports = Vec::new();
         for binding in &self.bindings {
             let shortcut = binding.shortcut;
             let state = match shortcut.key().and_then(keycode) {
@@ -464,6 +488,7 @@ impl Client {
                     let mask = server.modifiers.mask_of(shortcut.modifiers);
                     match server.grab(code, mask) {
                         Ok(()) => {
+                            new.push(code);
                             grabs.push(Grab {
                                 code,
                                 mask,
@@ -481,7 +506,7 @@ impl Client {
                 }
                 _ => BackendState::Active(None),
             };
-            self.hub.report(KIND, binding.token, state);
+            reports.push((binding.token, state));
         }
         let watched = self
             .bindings
@@ -489,13 +514,39 @@ impl Client {
             .filter(|it| is_observed_only(it.shortcut));
         self.matcher
             .set_bindings(watched.map(|it| (it.shortcut, it.token)));
+        // The release of a key that already pressed another binding is still to come.
+        new.retain(|code| !session.pressed.contains_key(code));
+        self.note_held(session, &new)?;
+        for (token, state) in reports {
+            self.hub.report(KIND, token, state);
+        }
+        Ok(())
+    }
+
+    /// Finds out which of the keys grabbed just now are down.
+    fn note_held(&mut self, session: &mut Session, codes: &[u8]) -> Result<(), Error> {
+        let down = session.server.codes_down()?;
+        let held: Vec<u8> = (codes.iter().copied())
+            .filter(|code| down.contains(code))
+            .collect();
+        if held.is_empty() {
+            return Ok(());
+        }
+        // A key that is released before it repeats never activates its grab, so only the raw
+        // events tell.
+        let waiting = held.into_iter().map(|code| (code, None));
+        session.held_before.0.extend(waiting);
+        self.watch(session)?;
+        // Released before anyone listened.
+        let down = session.server.codes_down()?;
+        (session.held_before.0).retain(|code, release| release.is_some() || down.contains(code));
         Ok(())
     }
 
     /// Turns the raw events on while something needs them.
     fn watch(&mut self, session: &mut Session) -> Result<(), Error> {
         let watched = self.bindings.iter().any(|it| is_observed_only(it.shortcut));
-        let wanted = self.observe.all || watched;
+        let wanted = self.observe.all || watched || session.held_before.is_waiting();
         if wanted != session.watching {
             session.server.watch(wanted)?;
             session.watching = wanted;
@@ -503,23 +554,40 @@ impl Client {
                 self.hub.input(KIND, token, down, Instant::now());
             }
             if wanted {
-                for key in session.server.keys_down()? {
-                    self.matcher.assume_held(key.into());
+                for code in session.server.codes_down()? {
+                    if let Some(key) = key_of(code.into()) {
+                        self.matcher.assume_held(key.into());
+                    }
                 }
             }
         }
-        let connection = &session.server.connection;
-        if self.observe.exclusive && !session.keyboard_grabbed {
-            let (root, mode) = (session.server.roots[0], GrabMode::ASYNC);
-            let grab = connection.grab_keyboard(false, root, x11rb::CURRENT_TIME, mode, mode)?;
-            let status = grab.reply()?.status;
-            session.keyboard_grabbed = status == GrabStatus::SUCCESS;
-            if !session.keyboard_grabbed {
-                log::debug!("cannot grab the keyboard: {status:?}");
+        match (self.observe.exclusive, &session.keyboard) {
+            (true, KeyboardGrab::Off) => {
+                if session.server.grab_keyboard()? {
+                    session.keyboard = KeyboardGrab::On;
+                }
             }
-        } else if !self.observe.exclusive && session.keyboard_grabbed {
-            connection.ungrab_keyboard(x11rb::CURRENT_TIME)?;
-            session.keyboard_grabbed = false;
+            (true, KeyboardGrab::Ending { .. }) => session.keyboard = KeyboardGrab::On,
+            (false, KeyboardGrab::On) => {
+                session.keyboard = KeyboardGrab::Ending {
+                    codes: session.server.codes_down()?,
+                    until: Instant::now() + LET_GO,
+                };
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Gives the keyboard back once the recorded keys are up.
+    fn let_go(&mut self, session: &mut Session) -> Result<(), Error> {
+        if let KeyboardGrab::Ending { codes, until } = &session.keyboard {
+            let down = session.server.codes_down()?;
+            let is_held = codes.iter().any(|code| down.contains(code));
+            if !is_held || Instant::now() >= *until {
+                (session.server.connection).ungrab_keyboard(x11rb::CURRENT_TIME)?;
+                session.keyboard = KeyboardGrab::Off;
+            }
         }
         Ok(())
     }
@@ -528,6 +596,9 @@ impl Client {
         let now = Instant::now();
         match event {
             Event::KeyPress(event) => {
+                if session.held_before.hides(event.detail, event.time) {
+                    return Ok(());
+                }
                 let held = session.server.modifiers.modifiers_in(event.state.into());
                 let grab = (session.grabs.iter())
                     .find(|grab| grab.code == event.detail && grab.modifiers == held);
@@ -544,7 +615,16 @@ impl Client {
                 }
             }
             Event::XinputRawKeyPress(event) => self.raw_key(event.detail, true, now),
-            Event::XinputRawKeyRelease(event) => self.raw_key(event.detail, false, now),
+            Event::XinputRawKeyRelease(event) => {
+                self.raw_key(event.detail, false, now);
+                if session.held_before.is_waiting()
+                    && let Ok(code) = u8::try_from(event.detail)
+                {
+                    session.held_before.released(code, event.time);
+                    // The raw events may no longer be needed.
+                    self.watch(session)?;
+                }
+            }
             Event::XinputRawButtonPress(event) => self.raw_button(event.detail, true, now),
             Event::XinputRawButtonRelease(event) => self.raw_button(event.detail, false, now),
             Event::MappingNotify(_) => {
@@ -555,6 +635,7 @@ impl Client {
                     }
                     session.server.modifiers = modifiers;
                     self.grab_all(session)?;
+                    self.watch(session)?;
                 }
             }
             Event::Error(error) => log::debug!("X11 error: {error:?}"),
@@ -564,9 +645,7 @@ impl Client {
     }
 
     fn raw_key(&mut self, code: u32, down: bool, at: Instant) {
-        let code = u16::try_from(code).ok();
-        let code = code.and_then(|code| code.checked_sub(CODE_OFFSET));
-        if let Some(key) = code.and_then(Key::from_evdev) {
+        if let Some(key) = key_of(code) {
             self.raw(key.into(), down, at);
         }
     }

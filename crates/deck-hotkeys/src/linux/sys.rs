@@ -102,6 +102,20 @@ impl KeyBits {
     pub const ALL: Self = Self([0xff; KEY_BYTES]);
     pub const NONE: Self = Self([0; KEY_BYTES]);
 
+    /// Reads the form sysfs has: hexadecimal numbers as long as the kernel's `long`, the highest
+    /// first and without leading zeros.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut bits = Self::NONE;
+        let size = size_of::<libc::c_ulong>();
+        for (index, word) in text.split_whitespace().rev().enumerate() {
+            let word = libc::c_ulong::from_str_radix(word, 16).ok()?;
+            for (byte, value) in bits.0.iter_mut().skip(index * size).zip(word.to_le_bytes()) {
+                *byte = value;
+            }
+        }
+        Some(bits)
+    }
+
     pub fn has(&self, code: u16) -> bool {
         (self.0.get(usize::from(code / 8))).is_some_and(|byte| byte & (1 << (code % 8)) != 0)
     }
@@ -285,6 +299,16 @@ mod tests {
         assert_eq!(bits.codes().collect::<Vec<_>>(), codes);
         assert!(!bits.has(u16::MAX));
         assert_eq!(KeyBits::ALL.codes().count(), usize::from(MAX_CODE) + 1);
+        // As in sysfs: a mouse, with the left button at 0x110, on a 64-bit kernel.
+        if cfg!(target_pointer_width = "64") {
+            let mouse = KeyBits::parse("ff0000 0 0 0 2\n").unwrap();
+            let codes: Vec<_> = (0x110..0x118).collect();
+            assert_eq!(
+                mouse.codes().collect::<Vec<_>>(),
+                [&[1], &codes[..]].concat()
+            );
+        }
+        assert!(KeyBits::parse("x").is_none());
     }
 
     #[test]

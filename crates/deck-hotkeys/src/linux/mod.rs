@@ -6,6 +6,7 @@ mod evdev;
 mod layout;
 mod portal;
 mod sys;
+mod worker;
 mod x11;
 
 use crate::hub::{Backend, Hub};

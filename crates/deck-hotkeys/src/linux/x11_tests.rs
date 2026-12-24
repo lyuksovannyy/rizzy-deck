@@ -29,7 +29,7 @@ fn reads_the_modifier_mapping() {
 
 /// Types with XTEST. It has a window, as Xwayland only hears of input while it has the focus. KWin
 /// also needs `XwaylandEisNoPrompt=true` in the `[Xwayland]` group of kwinrc.
-struct Typist(RustConnection, Window);
+struct Typist(RustConnection, Window, Window);
 
 impl Typist {
     fn new() -> Self {
@@ -45,7 +45,16 @@ impl Typist {
             .unwrap();
         connection.map_window(window).unwrap().check().unwrap();
         std::thread::sleep(Duration::from_millis(500));
-        Self(connection, root)
+        Self(connection, root, window)
+    }
+
+    /// Asks for the keys that the window gets.
+    fn listen(&self) {
+        let keys =
+            xproto::ChangeWindowAttributesAux::new().event_mask(xproto::EventMask::KEY_PRESS);
+        (self.0.change_window_attributes(self.2, &keys).unwrap())
+            .check()
+            .unwrap();
     }
 
     fn send(&self, inputs: &[(Trigger, bool)]) {
@@ -157,5 +166,99 @@ fn records_real_keys() {
     assert_eq!(heard(&events), "", "recorded, not run");
     let inputs: Vec<_> = raw.drain().map(|event| event.input).collect();
     assert_eq!(inputs, [CTRL, F16, F16, CTRL, CTRL, F16, F16, CTRL]);
+    hub.close();
+}
+
+#[test]
+fn a_key_held_before_the_grab_hides_only_its_repeats() {
+    let mut held = HeldBefore(HashMap::from([(9, None)]));
+    assert!(held.hides(9, 100) && held.is_waiting());
+    assert!(!held.hides(10, 100));
+    held.released(9, 250);
+    assert!(!held.is_waiting());
+    // Read late, but it happened before the release.
+    assert!(held.hides(9, 249));
+    assert!(!held.hides(9, 251));
+    // From now on it is a key like any other.
+    assert!(!held.hides(9, 240));
+
+    let mut held = HeldBefore(HashMap::from([(9, Some(5))]));
+    assert!(held.hides(9, u32::MAX - 5), "the clock wrapped around");
+}
+
+#[test]
+fn orders_during_an_outage_include_what_to_observe() {
+    let hub = Arc::new(Hub::new());
+    let observe = Observe {
+        all: true,
+        exclusive: true,
+    };
+    let news = News {
+        bindings: None,
+        observe,
+    };
+    let mut client = Client::new(Arc::clone(&hub), Mailbox::with(&hub, KIND, news));
+    assert_eq!(client.obey(), Some(false));
+    assert_eq!(client.observe, observe);
+}
+
+/// Key presses the focused window gets.
+fn leaked(typist: &Typist) -> usize {
+    let mut presses = 0;
+    while let Some(event) = typist.0.poll_for_event().unwrap() {
+        presses += usize::from(matches!(event, Event::KeyPress(_)));
+    }
+    presses
+}
+
+#[test]
+#[ignore = "types with XTEST on the X11 server in DISPLAY"]
+fn what_is_recorded_neither_runs_nor_leaks_while_it_is_held() {
+    let typist = Typist::new();
+    typist.listen();
+    let hub = start();
+    let events = hub.events();
+    // The window does hear what nobody takes.
+    typist.send(&[(F16, true), (F16, false)]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(leaked(&typist), 1);
+
+    for exclusive in [false, true] {
+        let options = CaptureOptions {
+            exclusive,
+            ..CaptureOptions::new(Duration::from_secs(5))
+        };
+        let recorder = Arc::clone(&hub);
+        let thread = std::thread::spawn(move || recorder.capture(options, |_| ()));
+        std::thread::sleep(Duration::from_millis(300));
+        typist.send(&[(CTRL, true), (F16, true)]);
+        assert_eq!(thread.join().unwrap(), Ok("Ctrl+F16".parse().unwrap()));
+        // Longer than it takes for a key to repeat. Without a binding that would take it.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(leaked(&typist) == 0, exclusive);
+        bind(&hub, "new", "Ctrl+F16");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(heard(&events), "", "exclusive: {exclusive}");
+        typist.send(&[(F16, false), (F16, true)]);
+        assert_eq!(heard(&events), "+new", "exclusive: {exclusive}");
+        typist.send(&[(F16, false), (CTRL, false)]);
+        assert_eq!(heard(&events), "-new");
+
+        // Released before it repeats, which the grab does not notice.
+        hub.update(false, |router, _| router.remove("new")).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        typist.send(&[(CTRL, true), (F16, true)]);
+        bind(&hub, "new", "Ctrl+F16");
+        typist.send(&[(F16, false), (F16, true), (F16, false), (CTRL, false)]);
+        assert_eq!(heard(&events), "+new -new");
+        hub.update(false, |router, _| router.remove("new")).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        // The keyboard is back.
+        leaked(&typist);
+        typist.send(&[(F16, true), (F16, false)]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(leaked(&typist), 1, "exclusive: {exclusive}");
+    }
     hub.close();
 }

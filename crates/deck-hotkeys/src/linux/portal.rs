@@ -65,7 +65,8 @@ enum Message {
     Apply(Vec<Binding>, bool),
     Settings(Sender<Result<(), HotkeyError>>),
     Stop,
-    Signal(zbus::Message),
+    /// From the connection with this number.
+    Signal(u32, zbus::Message),
     /// The connection with this number ended.
     Lost(u32),
 }
@@ -74,7 +75,8 @@ enum Message {
 pub(super) struct Portal {
     orders: Sender<Message>,
     availability: Arc<Mutex<Result<(), String>>>,
-    thread: Option<JoinHandle<()>>,
+    /// Or why there is none.
+    thread: Result<JoinHandle<()>, String>,
 }
 
 impl Portal {
@@ -111,8 +113,10 @@ impl Portal {
         let thread = std::thread::Builder::new()
             .name("hotkeys-portal".to_owned())
             .spawn(move || worker.run())
-            .inspect_err(|error| log::error!("cannot start the portal thread: {error}"))
-            .ok();
+            .map_err(|error| format!("Its thread cannot be started: {error}."));
+        if let Err(why) = &thread {
+            *availability.lock() = Err(why.clone());
+        }
         Self {
             orders,
             availability,
@@ -131,8 +135,12 @@ impl Backend for Portal {
         shortcut.key().is_some_and(|key| !is_modifier(key))
     }
 
-    fn apply(&mut self, bindings: Vec<Binding>, prune: bool) {
+    fn apply(&mut self, bindings: Vec<Binding>, prune: bool) -> Result<(), String> {
+        if self.thread.as_ref().map_err(Clone::clone)?.is_finished() {
+            return Err("Its thread has ended.".to_owned());
+        }
         let _ = self.orders.send(Message::Apply(bindings, prune));
+        Ok(())
     }
 
     fn status(&self) -> BackendStatus {
@@ -165,7 +173,7 @@ impl Backend for Portal {
 impl Drop for Portal {
     fn drop(&mut self) {
         let _ = self.orders.send(Message::Stop);
-        if let Some(thread) = self.thread.take() {
+        if let Ok(thread) = std::mem::replace(&mut self.thread, Err(String::new())) {
             let _ = thread.join();
         }
     }
@@ -279,7 +287,7 @@ impl From<zbus::Error> for End {
     }
 }
 
-/// The connection to the portal.
+/// The connection to the portal. Closed when dropped, which also ends the thread that reads it.
 struct Client {
     connection: Connection,
     number: u32,
@@ -292,27 +300,26 @@ impl Client {
             Some(address) => Builder::address(address)?,
             None => Builder::session()?,
         };
-        let connection = builder.method_timeout(CALL_TIMEOUT).build()?;
+        let client = Self {
+            connection: builder.method_timeout(CALL_TIMEOUT).build()?,
+            number,
+            requests: 0,
+        };
         // One stream for everything, so that nothing is seen out of order.
-        let messages = MessageIterator::from(&connection);
+        let messages = MessageIterator::from(&client.connection);
         std::thread::Builder::new()
             .name("hotkeys-dbus".to_owned())
             .spawn(move || {
                 for message in messages {
                     let Ok(message) = message else { break };
                     if message.message_type() == Type::Signal
-                        && inbox.send(Message::Signal(message)).is_err()
+                        && inbox.send(Message::Signal(number, message)).is_err()
                     {
                         break;
                     }
                 }
                 let _ = inbox.send(Message::Lost(number));
             })?;
-        let client = Self {
-            connection,
-            number,
-            requests: 0,
-        };
         for rule in [
             format!("type='signal',sender='{DESTINATION}'"),
             format!("type='signal',sender='{DBUS}',member='NameOwnerChanged',arg0='{DESTINATION}'"),
@@ -418,6 +425,15 @@ impl Client {
     }
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        // The thread that reads it holds on to it otherwise.
+        if let Err(error) = self.connection.clone().close() {
+            log::debug!("closing the connection: {error}");
+        }
+    }
+}
+
 struct Worker {
     hub: Arc<Hub>,
     config: HotkeyConfig,
@@ -473,16 +489,16 @@ impl Worker {
                 Message::Settings(answer) => {
                     let _ = answer.send(self.open_settings());
                 }
-                Message::Signal(signal) => {
+                Message::Signal(number, signal) if self.is_current(number) => {
                     if let Err(why) = self.hear(&signal) {
                         self.fail(&why);
                     }
                 }
-                Message::Lost(number) => {
-                    if (self.client.as_ref()).is_some_and(|client| client.number == number) {
-                        self.fail("The connection to the desktop ended.");
-                    }
+                Message::Lost(number) if self.is_current(number) => {
+                    self.fail("The connection to the desktop ended.");
                 }
+                // Left over from an earlier connection.
+                Message::Signal(..) | Message::Lost(_) => {}
             }
         }
         self.end_session();
@@ -515,11 +531,7 @@ impl Worker {
             self.connections,
             self.sender.clone(),
         );
-        let version = client.and_then(|client| {
-            let version = client.version();
-            let _ = client.connection.close();
-            version
-        });
+        let version = client.and_then(|client| client.version());
         let result = match version.map_err(End::from) {
             Ok(version) => {
                 log::debug!("the desktop has version {version} of the shortcut portal");
@@ -545,11 +557,11 @@ impl Worker {
 
     fn disconnect(&mut self) {
         self.session = None;
-        if let Some(client) = self.client.take()
-            && let Err(error) = client.connection.close()
-        {
-            log::debug!("closing the connection: {error}");
-        }
+        self.client = None;
+    }
+
+    fn is_current(&self, connection: u32) -> bool {
+        (self.client.as_ref()).is_some_and(|client| client.number == connection)
     }
 
     fn end_session(&mut self) {
@@ -638,7 +650,8 @@ impl Worker {
                     ));
                 }
                 Some(Message::Lost(_)) => {}
-                Some(Message::Signal(signal)) => {
+                Some(Message::Signal(from, _)) if from != number => {}
+                Some(Message::Signal(_, signal)) => {
                     if is(&signal, "Response") && signal.header().path() == Some(&handle) {
                         let (code, results) = signal.body().deserialize()?;
                         if code > 1 {

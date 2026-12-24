@@ -84,14 +84,28 @@ struct Desktop {
     /// Lets the question stand.
     hangs: bool,
     refuses: bool,
+    /// Has no desktop entry for the app.
+    unknown_app: bool,
+    registrations: u32,
 }
 type Shared = Arc<Mutex<Desktop>>;
 
 struct Registry(Shared);
 #[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
 impl Registry {
-    fn register(&self, app: String, _options: HashMap<String, OwnedValue>) {
-        self.0.lock().app = app;
+    fn register(
+        &self,
+        app: String,
+        _options: HashMap<String, OwnedValue>,
+    ) -> zbus::fdo::Result<()> {
+        let mut desktop = self.0.lock();
+        desktop.registrations += 1;
+        if desktop.unknown_app {
+            let problem = format!("App info not found for '{app}'");
+            return Err(zbus::fdo::Error::Failed(problem));
+        }
+        desktop.app = app;
+        Ok(())
     }
 }
 
@@ -287,11 +301,21 @@ impl Bus {
         let config = HotkeyConfig::new(APP, "Test").with_state_dir(self.dir.path());
         let hub = Arc::new(Hub::new());
         let portal = Portal::on_bus(&hub, &config, Some(self.address.clone()));
+        let orders = portal.orders.clone();
         hub.set_backends(vec![Box::new(portal)]);
         App {
             events: hub.events(),
             hub,
+            orders,
         }
+    }
+
+    /// How many connections there are, the desktop's own included.
+    fn connections(&self) -> usize {
+        let path = "/org/freedesktop/DBus";
+        let reply = (self.connection).call_method(Some(DBUS), path, Some(DBUS), "ListNames", &());
+        let names: Vec<String> = reply.unwrap().body().deserialize().unwrap();
+        names.iter().filter(|name| name.starts_with(':')).count()
     }
 
     fn emit(&self, signal: &str, body: &(impl Serialize + DynamicType)) {
@@ -342,6 +366,8 @@ impl Drop for Bus {
 struct App {
     hub: Arc<Hub>,
     events: Receiver<HotkeyEvent>,
+    /// Shared with the backend, its worker and every thread that reads a connection.
+    orders: Sender<Message>,
 }
 
 impl App {
@@ -526,6 +552,35 @@ fn survives_a_restart_of_the_portal() {
     app.expect("a", BindingState::Active, Some("Ctrl+F9"));
     bus.press("a", true);
     app.hears("a", HotkeyState::Pressed);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn failed_registrations_leave_no_connection_behind() {
+    let bus = Bus::start();
+    bus.desktop.lock().unknown_app = true;
+    let app = bus.app();
+    for round in 1..=6 {
+        let keys = format!("Ctrl+F{round}");
+        app.bind("a", &keys);
+        app.expect("a", BindingState::Failed, None);
+        wait_until("the registration", || {
+            bus.desktop.lock().registrations >= round
+        });
+    }
+    let status = app.settle();
+    let reason = &status.bindings[0].reason;
+    assert!(reason.contains("dev.rizzy.deck.test.desktop"), "{reason}");
+    wait_until("the end of the connections", || {
+        // The desktop. The senders here, in the backend and in its worker.
+        bus.connections() == 1 && app.orders.sender_count() == 3
+    });
+
+    // It works once the entry is installed.
+    bus.desktop.lock().unknown_app = false;
+    app.bind("a", "Ctrl+F9");
+    app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+    assert_eq!((bus.connections(), app.orders.sender_count()), (2, 4));
 }
 
 #[test]

@@ -8,7 +8,8 @@
 //! [`raw_events`](crate::HotkeyManager::raw_events) see every key. Devices are never grabbed,
 //! except keyboards during an [exclusive](crate::CaptureOptions::exclusive) recording.
 
-use super::sys::{self, Clock, EV_KEY, EV_SYN, KeyBits, SYN_DROPPED, Waker};
+use super::sys::{self, Clock, EV_KEY, EV_SYN, KeyBits, SYN_DROPPED};
+use super::worker::{Mailbox, News, Worker};
 use crate::hub::{Backend, Hub, Observe};
 use crate::matcher::Matcher;
 use crate::router::{BackendState, Binding};
@@ -17,20 +18,19 @@ use crate::{BackendKind, HotkeyConfig, HotkeyError};
 use deck_core::keys::{Key, MouseButton};
 use deck_core::platform::PlatformError;
 use deck_core::shortcut::{Shortcut, Trigger};
-use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 const DIR: &str = "/dev/input";
 const KIND: BackendKind = BackendKind::Evdev;
+const SETTLE: Duration = Duration::from_secs(2);
+const NOTHING_CONNECTED: &str = "No keyboard or mouse is connected";
 
 /// Which devices to read.
 #[derive(Debug, Clone, Default)]
@@ -53,25 +53,10 @@ impl Filter {
     }
 }
 
-#[derive(Default)]
-struct Orders {
-    stop: bool,
-    /// Taken by the thread when they are new.
-    bindings: Option<Vec<Binding>>,
-    observe: Observe,
-}
-
-struct Worker {
-    waker: Waker,
-    orders: Arc<Mutex<Orders>>,
-    thread: JoinHandle<()>,
-}
-
 /// The backend. Its thread starts with the first binding.
 pub(super) struct Evdev {
-    hub: Arc<Hub>,
     filter: Filter,
-    worker: Option<Worker>,
+    worker: Worker,
 }
 
 impl Evdev {
@@ -86,50 +71,11 @@ impl Evdev {
     }
 
     pub fn with_filter(hub: &Arc<Hub>, filter: Filter) -> Self {
-        Self {
-            hub: Arc::clone(hub),
-            filter,
-            worker: None,
-        }
-    }
-
-    fn order(&mut self, change: impl FnOnce(&mut Orders)) {
-        if self.worker.is_none() {
-            match self.start() {
-                Ok(worker) => self.worker = Some(worker),
-                Err(error) => log::error!("cannot start reading input devices: {error}"),
-            }
-        }
-        if let Some(worker) = &self.worker {
-            change(&mut worker.orders.lock());
-            worker.waker.wake();
-        }
-    }
-
-    fn start(&self) -> io::Result<Worker> {
-        let (waker, wake) = Waker::new()?;
-        let orders = Arc::new(Mutex::new(Orders::default()));
-        let reader = Reader {
-            hub: Arc::clone(&self.hub),
-            orders: Arc::clone(&orders),
-            wake,
-            watch: sys::watch_dir(c"/dev/input")
-                .inspect_err(|error| log::warn!("cannot watch {DIR} for new devices: {error}"))
-                .ok(),
-            filter: self.filter.clone(),
-            devices: Vec::new(),
-            matcher: Matcher::default(),
-            bindings: Vec::new(),
-            observe: Observe::default(),
-        };
-        let thread = std::thread::Builder::new()
-            .name("hotkeys-evdev".to_owned())
-            .spawn(move || reader.run())?;
-        Ok(Worker {
-            waker,
-            orders,
-            thread,
-        })
+        let (for_thread, its_filter) = (Arc::clone(hub), filter.clone());
+        let worker = Worker::new(hub, KIND, "hotkeys-evdev", move |mailbox| {
+            Reader::new(Arc::clone(&for_thread), its_filter.clone(), mailbox).run();
+        });
+        Self { filter, worker }
     }
 }
 
@@ -142,42 +88,28 @@ impl Backend for Evdev {
         code_of(shortcut.trigger).is_some()
     }
 
-    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) {
-        if self.worker.is_some() || !bindings.is_empty() {
-            self.order(|orders| orders.bindings = Some(bindings));
-        }
+    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) -> Result<(), String> {
+        self.worker.apply(bindings)
     }
 
     fn status(&self) -> BackendStatus {
-        let access = access();
+        let access = Nodes::system().access(&self.filter).result;
         BackendStatus {
             backend: KIND,
             available: access.is_ok(),
             message: match access {
                 Ok(()) => "Reads keys and mouse buttons from the input devices.".to_owned(),
-                Err(error) => error.to_string(),
+                Err(error) => sentence(&error),
             },
         }
     }
 
     fn can_observe(&self) -> Result<(), HotkeyError> {
-        access()
+        Nodes::system().access(&self.filter).result
     }
 
-    fn observe(&mut self, observe: Observe) {
-        if self.worker.is_some() || observe.all {
-            self.order(|orders| orders.observe = observe);
-        }
-    }
-}
-
-impl Drop for Evdev {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.orders.lock().stop = true;
-            worker.waker.wake();
-            let _ = worker.thread.join();
-        }
+    fn observe(&mut self, observe: Observe) -> Result<(), String> {
+        self.worker.observe(observe)
     }
 }
 
@@ -199,46 +131,138 @@ fn is_useful(keys: &KeyBits) -> bool {
     keys.codes().any(|code| trigger_of(code).is_some())
 }
 
-fn event_files() -> Vec<PathBuf> {
-    let entries = fs::read_dir(DIR).into_iter().flatten().flatten();
-    entries
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
-        .map(|entry| entry.path())
-        .collect()
+/// Whether a device is a keyboard or a mouse, rather than the media or power keys of something.
+/// Programs may lack access to those without any harm.
+fn is_main(keys: &KeyBits) -> bool {
+    /// Escape to F12 with the numpad, and F13 to F24.
+    const TYPING: [std::ops::RangeInclusive<u16>; 2] = [1..=88, 183..=194];
+    let click = MouseButton::Left.to_evdev();
+    click.is_some_and(|code| keys.has(code)) || TYPING.into_iter().flatten().any(|c| keys.has(c))
 }
 
-/// Whether the input devices can be read, or what to do about it.
-fn access() -> Result<(), HotkeyError> {
-    let files = event_files();
-    let can_read = |path: &PathBuf| {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path);
-        // Desktops may open gamepads to everyone, which is no use here.
-        file.is_ok_and(|file| sys::device_keys(&file).is_ok_and(|keys| is_useful(&keys)))
-    };
-    if files.iter().any(can_read) {
-        return Ok(());
+fn open(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Where the kernel lists the input devices.
+struct Nodes<'a> {
+    /// The devices themselves.
+    dev: &'a Path,
+    /// What everyone may know about them.
+    sys: &'a Path,
+    /// How long udev may take to set the permissions of a new device.
+    settle: Duration,
+}
+
+/// What [`Nodes::access`] found.
+struct Access {
+    result: Result<(), HotkeyError>,
+    /// A device is so new that udev may still be setting its permissions. Look again soon.
+    is_settling: bool,
+}
+
+impl Nodes<'static> {
+    fn system() -> Self {
+        Self {
+            dev: Path::new(DIR),
+            sys: Path::new("/sys/class/input"),
+            settle: SETTLE,
+        }
     }
-    let Some(gid) = files
-        .iter()
-        .find_map(|path| Some(fs::metadata(path).ok()?.gid()))
-    else {
-        return Err(PlatformError::unsupported(
-            "Reading the input devices",
-            format!("there are none in {DIR}, which is normal in containers and sandboxes"),
-        )
-        .into());
-    };
-    let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
-    let user = std::env::var("USER").unwrap_or_default();
-    Err(no_access(&group_file, gid, &user, &sys::groups()))
+}
+
+impl Nodes<'_> {
+    fn files(&self) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.dev).into_iter().flatten().flatten();
+        entries
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// The name and keys of a device, which can be read without access to it.
+    fn describe(&self, path: &Path) -> Option<(String, KeyBits)> {
+        let about = self.sys.join(path.file_name()?).join("device");
+        let name = fs::read_to_string(about.join("name")).ok()?;
+        let keys = fs::read_to_string(about.join("capabilities/key")).ok()?;
+        Some((name.trim_end().to_owned(), KeyBits::parse(&keys)?))
+    }
+
+    /// Whether the input devices can be read, or what to do about it.
+    ///
+    /// Desktops open some devices to every program, such as gamepads that also act as a keyboard.
+    /// So one that can be read says nothing about the keyboard the user types on: a single one
+    /// that cannot is a problem.
+    fn access(&self, filter: &Filter) -> Access {
+        let files = self.files();
+        let mut readable = false;
+        let mut is_settling = false;
+        // The groups of what cannot be read: keyboards and mice, and the rest.
+        let (mut denied, mut others) = (None, None);
+        for path in &files {
+            let about = self.describe(path);
+            if (about.as_ref()).is_some_and(|(name, _)| !filter.accepts(name)) {
+                continue;
+            }
+            let keys = about.map(|(_, keys)| keys);
+            match open(path) {
+                Ok(file) => {
+                    let keys = keys.or_else(|| sys::device_keys(&file).ok());
+                    readable |= keys.is_some_and(|keys| is_useful(&keys));
+                }
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    let Ok(node) = fs::metadata(path) else {
+                        continue;
+                    };
+                    if self.is_new(&node) {
+                        is_settling = true;
+                    } else if keys.is_none_or(|keys| is_main(&keys)) {
+                        denied = Some(node.gid());
+                    } else {
+                        others = Some(node.gid());
+                    }
+                }
+                // It was just unplugged.
+                Err(_) => {}
+            }
+        }
+        let result = match denied.or(others.filter(|_| !readable)) {
+            Some(gid) => {
+                let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
+                let user = std::env::var("USER").unwrap_or_default();
+                Err(no_access(&group_file, gid, &user, &sys::groups()))
+            }
+            None if readable => Ok(()),
+            None if files.is_empty() => Err(PlatformError::unsupported(
+                "Reading the input devices",
+                format!("there are none in {DIR}, which is normal in containers and sandboxes"),
+            )
+            .into()),
+            None => Err(HotkeyError::System(NOTHING_CONNECTED.to_owned())),
+        };
+        Access {
+            result,
+            is_settling,
+        }
+    }
+
+    /// Whether udev may not be done with a device: the kernel makes them for root alone.
+    fn is_new(&self, node: &fs::Metadata) -> bool {
+        let changed = Duration::from_secs(node.ctime().max(0).unsigned_abs());
+        let age = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH + changed);
+        age.is_ok_and(|age| age < self.settle)
+    }
 }
 
 /// Explains why devices of the group `gid` cannot be read.
 fn no_access(group_file: &str, gid: u32, user: &str, own_groups: &[u32]) -> HotkeyError {
-    let group = group_file.lines().find_map(|line| {
+    // What the kernel says for a group that a container does not know.
+    const UNKNOWN: u32 = 65534;
+    let mut lines = group_file.lines().filter(|_| gid != UNKNOWN);
+    let group = lines.find_map(|line| {
         let mut fields = line.split(':');
         let (name, _, id, members) = (fields.next()?, fields.next(), fields.next()?, fields.next());
         (id.parse() == Ok(gid)).then_some((name, members.unwrap_or_default()))
@@ -265,6 +289,12 @@ fn no_access(group_file: &str, gid: u32, user: &str, own_groups: &[u32]) -> Hotk
     HotkeyError::Permission { problem, fix }
 }
 
+/// The error as text that others can follow.
+fn sentence(error: &HotkeyError) -> String {
+    let text = error.to_string();
+    format!("{}.", text.trim_end_matches('.'))
+}
+
 struct Device {
     path: PathBuf,
     file: File,
@@ -277,11 +307,7 @@ struct Device {
 
 impl Device {
     fn open(path: &Path, filter: &Filter) -> Option<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-            .ok()?;
+        let file = open(path).ok()?;
         if !filter.accepts(&sys::device_name(&file).unwrap_or_default()) {
             return None;
         }
@@ -317,30 +343,50 @@ impl Device {
 /// The thread's side.
 struct Reader {
     hub: Arc<Hub>,
-    orders: Arc<Mutex<Orders>>,
-    wake: UnixStream,
+    mailbox: Mailbox,
     watch: Option<File>,
     filter: Filter,
     devices: Vec<Device>,
     matcher: Matcher,
     bindings: Vec<Binding>,
     observe: Observe,
+    /// What the bindings were last told. `None` before the first look at the devices.
+    state: Option<BackendState>,
+    /// When to look at a new device again.
+    look_again: Option<Instant>,
 }
 
 impl Reader {
+    fn new(hub: Arc<Hub>, filter: Filter, mailbox: Mailbox) -> Self {
+        Self {
+            hub,
+            mailbox,
+            watch: sys::watch_dir(c"/dev/input")
+                .inspect_err(|error| log::warn!("cannot watch {DIR} for new devices: {error}"))
+                .ok(),
+            filter,
+            devices: Vec::new(),
+            matcher: Matcher::default(),
+            bindings: Vec::new(),
+            observe: Observe::default(),
+            state: None,
+            look_again: None,
+        }
+    }
+
     fn run(mut self) {
         self.scan();
         loop {
-            let mut files = vec![self.wake.as_fd()];
+            let mut files = vec![self.mailbox.as_fd()];
             files.extend(self.watch.as_ref().map(AsFd::as_fd));
             let first = files.len();
             files.extend(self.devices.iter().map(|device| device.file.as_fd()));
-            let ready = match sys::poll(&files, None) {
+            let wait = (self.look_again).map(|at| at.saturating_duration_since(Instant::now()));
+            let ready = match sys::poll(&files, wait) {
                 Ok(ready) => ready,
                 Err(error) => {
                     let why = format!("Waiting for input failed: {error}.");
-                    log::error!("{why}");
-                    self.report(&BackendState::Failed(why));
+                    self.mailbox.give_up(self.bindings, &why);
                     return;
                 }
             };
@@ -354,17 +400,15 @@ impl Reader {
             for index in gone.into_iter().rev() {
                 self.unplug(index);
             }
-            if first > 1 && ready[1] {
-                if let Some(watch) = &self.watch {
-                    sys::drain(watch);
-                }
+            let has_news = first > 1 && ready[1];
+            if has_news && let Some(watch) = &self.watch {
+                sys::drain(watch);
+            }
+            if has_news || self.look_again.is_some_and(|at| at <= Instant::now()) {
                 self.scan();
             }
-            if ready[0] {
-                sys::drain(&self.wake);
-                if !self.obey() {
-                    return;
-                }
+            if ready[0] && !self.obey() {
+                return;
             }
             if self.observe.exclusive {
                 self.grab_idle_keyboards();
@@ -374,12 +418,8 @@ impl Reader {
 
     /// Takes over new orders. False to stop.
     fn obey(&mut self) -> bool {
-        let (bindings, observe) = {
-            let mut orders = self.orders.lock();
-            if orders.stop {
-                return false;
-            }
-            (orders.bindings.take(), orders.observe)
+        let Some(News { bindings, observe }) = self.mailbox.read() else {
+            return false;
         };
         let new_bindings = bindings.is_some();
         if let Some(bindings) = bindings {
@@ -400,8 +440,8 @@ impl Reader {
                 self.ask_for_keys(index);
             }
         }
-        if new_bindings {
-            self.report_all();
+        if new_bindings && let Some(state) = &self.state {
+            self.report(state);
         }
         true
     }
@@ -451,8 +491,7 @@ impl Reader {
     }
 
     fn scan(&mut self) {
-        let was_empty = self.devices.is_empty();
-        for path in event_files() {
+        for path in Nodes::system().files() {
             if self.devices.iter().any(|device| device.path == path) {
                 continue;
             }
@@ -462,9 +501,7 @@ impl Reader {
                 self.ask_for_keys(self.devices.len() - 1);
             }
         }
-        if was_empty && !self.devices.is_empty() {
-            self.report_all();
-        }
+        self.check_access();
     }
 
     fn unplug(&mut self, index: usize) {
@@ -474,9 +511,7 @@ impl Reader {
         }
         let device = self.devices.remove(index);
         log::debug!("{} is gone", device.path.display());
-        if self.devices.is_empty() {
-            self.report_all();
-        }
+        self.check_access();
     }
 
     /// Reads what a device has to say. False once it is gone.
@@ -541,16 +576,19 @@ impl Reader {
         }
     }
 
-    fn report_all(&self) {
-        if !self.devices.is_empty() {
-            self.report(&BackendState::Active(None));
-            return;
-        }
-        let why = match access() {
-            Err(error) => error.to_string(),
-            Ok(()) => "No keyboard or mouse is connected.".to_owned(),
+    /// Tells the bindings when it changes whether the devices can be read.
+    fn check_access(&mut self) {
+        let access = Nodes::system().access(&self.filter);
+        self.look_again = access.is_settling.then(|| Instant::now() + SETTLE);
+        let state = match access.result {
+            Ok(()) if !self.devices.is_empty() => BackendState::Active(None),
+            Ok(()) => BackendState::Failed(format!("{NOTHING_CONNECTED}.")),
+            Err(error) => BackendState::Failed(sentence(&error)),
         };
-        self.report(&BackendState::Failed(why));
+        if self.state.as_ref() != Some(&state) {
+            self.report(&state);
+            self.state = Some(state);
+        }
     }
 
     fn report(&self, state: &BackendState) {
