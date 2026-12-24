@@ -3,11 +3,10 @@
 
 use super::control::SettingControl;
 use crate::theme::{self, ActiveTokens as _, Tokens, radius, text, u};
-use crate::ui::step;
+use crate::ui::{icon, step};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -40,7 +39,9 @@ pub(super) fn theme_picker(
         .tab_index(0)
         .flex()
         .gap(u(8.0))
-        .p(u(3.0))
+        .p(px(3.0))
+        // The previews line up with the other controls; the rings around them stick out.
+        .mr(px(-7.0))
         .rounded(px(radius::PANEL))
         .border_1()
         .border_color(tokens.accent.opacity(0.0))
@@ -67,7 +68,7 @@ pub(super) fn theme_picker(
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(u(6.0))
+                        .gap(u(8.0))
                         .text_size(u(text::BODY))
                         .text_color(if is_selected {
                             tokens.text
@@ -113,7 +114,7 @@ fn preview(theme: Theme, accent: Accent, frame: Hsla) -> impl IntoElement {
             .flex()
             .flex_col()
             .justify_center()
-            .gap(u(5.0))
+            .gap(u(4.0))
             .px(u(8.0))
             .bg(tokens.window)
             .when(left, |this| this.rounded_l(px(radius::CONTROL)))
@@ -143,6 +144,7 @@ pub(super) fn accent_picker(
     appearance: &Appearance,
     picker: &Entity<ColorPickerState>,
     focus: &FocusHandle,
+    window: &Window,
     cx: &mut Context<SettingControl>,
 ) -> AnyElement {
     let tokens = cx.tokens();
@@ -152,13 +154,27 @@ pub(super) fn accent_picker(
     let selected = presets.iter().position(|preset| *preset == accent);
     let ring = move |on: bool| {
         if on {
-            theme::color(accent.color(dark))
+            tokens.accent
         } else {
             tokens.accent.opacity(0.0)
         }
     };
+    let custom = color_button(
+        picker,
+        selected.is_none().then(|| theme::color(accent.color(dark))),
+        selected.is_none(),
+        presets
+            .iter()
+            .map(|preset| theme::color(preset.color(dark)))
+            .collect(),
+        "Custom color".into(),
+        window,
+        cx,
+    );
     div()
         .flex()
+        .flex_wrap()
+        .justify_end()
         .items_center()
         .gap(u(4.0))
         .child(
@@ -170,8 +186,9 @@ pub(super) fn accent_picker(
                 .track_focus(focus)
                 .tab_index(0)
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .p(u(2.0))
+                .p(px(2.0))
                 .rounded_full()
                 .border_1()
                 .border_color(ring(false))
@@ -200,7 +217,14 @@ pub(super) fn accent_picker(
                         .when(!is_selected, |this| {
                             this.hover(|style| style.border_color(hovered))
                         })
-                        .child(div().size(u(16.0)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .size(u(16.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(color.opacity(0.0))
+                                .bg(color),
+                        )
                         .tooltip(|window, cx| Tooltip::new(preset.title()).build(window, cx))
                         .on_click(cx.listener(move |control, _, _, cx| {
                             control.commit(preset.to_string(), cx);
@@ -208,24 +232,67 @@ pub(super) fn accent_picker(
                 })),
         )
         .child(div().w(px(1.0)).h(u(16.0)).mx(u(4.0)).bg(tokens.separator))
+        .child(custom)
+        .into_any_element()
+}
+
+/// A round button that shows a color and opens a picker for it. Without a color it shows that one
+/// can be picked.
+pub(super) fn color_button(
+    picker: &Entity<ColorPickerState>,
+    color: Option<Hsla>,
+    selected: bool,
+    featured: Vec<Hsla>,
+    label: SharedString,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let tokens = cx.tokens();
+    let hidden = tokens.accent.opacity(0.0);
+    // The Kit's picker draws no focus ring of its own.
+    let focused = picker.focus_handle(cx).is_focused(window) && window.last_input_was_keyboard();
+    let (ring, hovered) = (tokens.accent, tokens.outline);
+    let tooltip = label.clone();
+    div()
+        .id("custom-color")
+        .test_support()
+        .relative()
+        .flex_none()
+        // The circle lines up with the other controls; the ring around it sticks out.
+        .mr(px(-4.0))
+        .p(px(2.0))
+        .rounded_full()
+        .border_2()
+        .border_color(if selected || focused { ring } else { hidden })
+        .when(focused, |this| this.bg(tokens.selected))
+        .when(!selected && !focused, |this| {
+            this.hover(|style| style.border_color(hovered))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .child(
             div()
-                .p(px(2.0))
-                .rounded(px(radius::CONTROL))
-                .border_2()
-                .border_color(ring(selected.is_none()))
-                .child(
-                    ColorPicker::new(picker)
-                        .small()
-                        .anchor(Anchor::TopRight)
-                        .featured_colors(
-                            presets
-                                .iter()
-                                .map(|preset| theme::color(preset.color(dark)))
-                                .collect(),
-                        )
-                        .accessibility_label("Custom accent color"),
-                ),
+                .size(u(16.0))
+                .rounded_full()
+                .border_1()
+                .border_color(tokens.outline)
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|this| match color {
+                    Some(color) => this.bg(color),
+                    None => this
+                        .bg(tokens.raised)
+                        .child(icon("plus", 12.0, tokens.text_secondary)),
+                }),
         )
-        .into_any_element()
+        // The picker's own swatch is square, so its button is laid over the circle, invisible.
+        .child(
+            div().absolute().top(px(-2.0)).left(px(-2.0)).child(
+                ColorPicker::new(picker)
+                    .icon(icon("plus", 24.0, hidden))
+                    .anchor(Anchor::TopRight)
+                    .when(!featured.is_empty(), |this| this.featured_colors(featured))
+                    .accessibility_label(label),
+            ),
+        )
 }

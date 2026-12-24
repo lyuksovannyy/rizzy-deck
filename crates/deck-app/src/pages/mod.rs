@@ -23,7 +23,7 @@ pub trait Page: Render + Sized {
     const ID: &'static str;
     /// The title in the sidebar.
     const TITLE: &'static str;
-    /// The Lucide name of the icon; see [`crate::assets`].
+    /// The Lucide name of the icon, such as "sliders-vertical".
     const ICON: &'static str;
 
     /// Runs once when the application starts, before any window opens. Register the feature's

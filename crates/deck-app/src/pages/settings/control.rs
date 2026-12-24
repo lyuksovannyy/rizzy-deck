@@ -4,13 +4,14 @@ use super::appearance;
 use super::shortcut::{Recorded, Recorder, read};
 use crate::services::Services;
 use crate::theme::{self, ActiveTokens as _, text, u};
-use crate::ui::{Segmented, icon, number};
+use crate::ui::{DISABLED, Segmented, icon, number};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, SettingDescriptor, SettingKind};
 use deck_core::shortcut::Shortcut;
 use deck_core::toml::Value;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -30,6 +31,8 @@ const MAX_SLIDER_STEPS: f64 = 400.0;
 const MAX_SEGMENTS: usize = 4;
 /// The width of text fields and sliders, in design pixels.
 const WIDTH: f32 = 240.0;
+const GLASS: &str = "appearance.glass";
+const WINDOW_OPACITY: &str = "appearance.window_opacity";
 
 /// Edits one setting, whatever its kind.
 ///
@@ -39,14 +42,22 @@ pub struct SettingControl {
     setting: SettingDescriptor,
     kind: Kind,
     focus: FocusHandle,
-    /// The value the widget shows. The widgets that keep their own state are updated when the
-    /// store has another one.
-    shown: Option<Value>,
+    /// What the widget was made to show last: a value of the store, and whether for the dark theme,
+    /// in which an accent has another color. The widgets that keep their own state are updated when
+    /// this is not what they should show, or when it is `None`.
+    shown: Option<Shown>,
     /// Something typed that the store does not have, because it is not finished or not valid.
     draft: bool,
     error: Option<SharedString>,
     /// Puts the draft into the store after a pause.
     typing: Option<Task<()>>,
+}
+
+/// See [`SettingControl::shown`].
+#[derive(Clone, PartialEq)]
+struct Shown {
+    value: Option<Value>,
+    dark: bool,
 }
 
 enum Kind {
@@ -90,11 +101,13 @@ impl SettingControl {
         let kind = Self::build(&setting, value.as_ref(), window, cx);
         // Closing the window right after typing must not lose the text.
         cx.on_release(|this, cx| this.commit_draft(cx)).detach();
+        let focus = cx.focus_handle();
+        let dark = cx.tokens().dark;
         Self {
             setting,
             kind,
-            focus: cx.focus_handle(),
-            shown: value,
+            focus,
+            shown: Some(Shown { value, dark }),
             draft: false,
             error: None,
             typing: None,
@@ -125,6 +138,13 @@ impl SettingControl {
                 Kind::Path(Self::text_field(value, false, placeholder, window, cx))
             }
             SettingKind::Number { min, max, step, .. } => {
+                // The rest of the range would do nothing.
+                let least = f64::from(theme::MIN_GLASS_OPACITY);
+                let min = if setting.id == WINDOW_OPACITY {
+                    &least
+                } else {
+                    min
+                };
                 let current = value.and_then(as_number).unwrap_or(*min);
                 if (max - min) / step <= MAX_SLIDER_STEPS {
                     let slider = cx.new(|_| {
@@ -218,7 +238,13 @@ impl SettingControl {
         cx.subscribe_in(field, window, |this, field, event, _, cx| match event {
             InputEvent::Change => {
                 let typed = field.read(cx).value();
-                if this.shown.as_ref().map(as_text).as_deref() == Some(&*typed) {
+                if this.value(cx).as_ref().map(as_text).as_deref() == Some(&*typed) {
+                    // Nothing was typed, or it was taken back.
+                    this.typing = None;
+                    this.draft = false;
+                    if this.error.take().is_some() {
+                        cx.notify();
+                    }
                     return;
                 }
                 this.draft = true;
@@ -227,12 +253,19 @@ impl SettingControl {
                     // Fails when the control is gone, which commits by itself.
                     let _ = this.update(cx, |this, cx| {
                         this.commit_draft(cx);
+                        if !this.draft {
+                            // Whoever is still typing does not want "7." to become "7".
+                            this.shown = Some(this.wanted(cx));
+                        }
                         cx.notify();
                     });
                 }));
             }
             InputEvent::PressEnter { .. } | InputEvent::Blur => {
                 this.commit_draft(cx);
+                if !this.draft {
+                    this.note_shown(cx);
+                }
                 cx.notify();
             }
             InputEvent::Focus => {}
@@ -259,7 +292,12 @@ impl SettingControl {
                 let current = as_accent(this.value(cx).as_ref());
                 // The picker also reports the color it was given.
                 if current.map(|accent| accent.color(cx.tokens().dark)) != Some(picked) {
-                    this.commit(picked.to_hex(), cx);
+                    let preset = Accent::presets().iter().find(|preset| {
+                        matches!(this.kind, Kind::Accent(_))
+                            && preset.color(cx.tokens().dark) == picked
+                    });
+                    let value = preset.map_or_else(|| picked.to_hex(), Accent::to_string);
+                    this.commit(value, cx);
                 }
             }
         })
@@ -272,7 +310,26 @@ impl SettingControl {
         self.error.clone()
     }
 
-    /// Gives the control the keyboard.
+    /// Why the setting has no effect right now, in which case its control is disabled.
+    pub fn unavailable(&self, cx: &App) -> Option<&'static str> {
+        if self.setting.id != WINDOW_OPACITY || cx.tokens().glass {
+            None
+        } else if theme::blur_supported(cx) {
+            Some("Turn on Translucent window first.")
+        } else {
+            Some("This desktop does not blur windows.")
+        }
+    }
+
+    /// What to say about the setting instead of its description, if there is something.
+    pub fn note(&self, cx: &App) -> Option<&'static str> {
+        if self.setting.id == GLASS && !theme::blur_supported(cx) {
+            return Some("This desktop does not blur windows, so they stay solid.");
+        }
+        self.unavailable(cx)
+    }
+
+    /// Gives the control the keyboard. Works before the control was drawn, too.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.kind {
             Kind::Text(field) | Kind::Path(field) | Kind::Number(field) | Kind::List(field) => {
@@ -282,12 +339,53 @@ impl SettingControl {
                 select.update(cx, |select, cx| select.focus(window, cx));
             }
             Kind::Shortcut(recorder) => recorder.focus_handle().focus(window, cx),
-            _ => self.focus.focus(window, cx),
+            Kind::Color(picker) => picker.focus_handle(cx).focus(window, cx),
+            // Each of these is drawn with this handle.
+            Kind::Toggle | Kind::Slider(_) | Kind::Segments | Kind::Theme | Kind::Accent(_) => {
+                self.focus.focus(window, cx);
+            }
         }
     }
 
     fn value(&self, cx: &App) -> Option<Value> {
         Services::global(cx).settings.get_value(&self.setting.id)
+    }
+
+    /// What the widget should show.
+    fn wanted(&self, cx: &App) -> Shown {
+        Shown {
+            value: self.value(cx),
+            dark: cx.tokens().dark,
+        }
+    }
+
+    /// Notes whether the widget shows the value of the store. If it shows another form of it, such
+    /// as "7.4" for a whole number, or came by the value in another way, it is updated.
+    fn note_shown(&mut self, cx: &App) {
+        let wanted = self.wanted(cx);
+        let value = wanted.value.as_ref();
+        let shows = match &self.kind {
+            Kind::Text(field) | Kind::Path(field) | Kind::Number(field) => {
+                field.read(cx).value() == value.map(as_text).unwrap_or_default().as_str()
+            }
+            Kind::Slider(slider) => {
+                let number = f64::from(slider.read(cx).value().start());
+                value == Some(&self.number_value(number, cx))
+            }
+            Kind::Select(select) => {
+                let index = match &self.setting.kind {
+                    SettingKind::Choice { options } => option_index(options, value),
+                    _ => None,
+                };
+                select.read(cx).selected_value().copied() == index
+            }
+            Kind::Color(picker) | Kind::Accent(picker) => {
+                let color = as_accent(value).map(|accent| accent.color(wanted.dark));
+                picker.read(cx).value().map(theme::to_rgb) == color
+            }
+            Kind::Toggle | Kind::Segments | Kind::Shortcut(_) | Kind::List(_) | Kind::Theme => true,
+        };
+        self.shown = shows.then_some(wanted);
     }
 
     /// Stores a value, or says why it cannot be.
@@ -302,13 +400,14 @@ impl SettingControl {
         if settings.get_value(&self.setting.id).as_ref() == Some(&value) {
             self.draft = false;
             self.error = None;
+            self.note_shown(cx);
             return;
         }
         match settings.set_value(&self.setting.id, value.clone()) {
             Ok(()) => {
-                self.shown = settings.get_value(&self.setting.id);
                 self.draft = false;
                 self.error = None;
+                self.note_shown(cx);
             }
             Err(error) => {
                 use deck_core::settings::SettingsError;
@@ -390,6 +489,8 @@ impl SettingControl {
         if let Err(error) = Services::global(cx).settings.reset_value(&self.setting.id) {
             self.error = Some(error.to_string().into());
         }
+        // The store may have had the default all along, under an entry it rejected.
+        self.shown = None;
         cx.notify();
     }
 
@@ -404,6 +505,7 @@ impl SettingControl {
         if let Kind::Shortcut(recorder) = &mut self.kind {
             recorder.stop();
         }
+        self.error = None;
         cx.notify();
     }
 
@@ -412,7 +514,18 @@ impl SettingControl {
             Recorded::Nothing => return,
             Recorded::Cancel => {}
             Recorded::Clear => self.commit("", cx),
-            Recorded::Shortcut(shortcut) => self.commit(shortcut.to_string(), cx),
+            Recorded::Shortcut(shortcut) => {
+                // Such a key would be taken from every other application.
+                if let Err(error) = shortcut.is_valid_global() {
+                    self.error = Some(format!("{error}.").into());
+                    cx.notify();
+                    return;
+                }
+                self.commit(shortcut.to_string(), cx);
+                if self.error.is_some() {
+                    return;
+                }
+            }
         }
         self.stop_recording(cx);
     }
@@ -480,11 +593,12 @@ impl SettingControl {
 
     /// Shows a value of the store in the widgets that keep their own state.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.value(cx);
-        if self.draft || value == self.shown {
+        let wanted = self.wanted(cx);
+        if self.draft || self.shown.as_ref() == Some(&wanted) {
             return;
         }
-        self.shown.clone_from(&value);
+        let value = wanted.value.clone();
+        self.shown = Some(wanted);
         match &self.kind {
             Kind::Text(field) | Kind::Path(field) | Kind::Number(field) => {
                 let text = value.as_ref().map(as_text).unwrap_or_default();
@@ -515,15 +629,43 @@ impl SettingControl {
         }
     }
 
-    fn render_kind(&self, value: Option<&Value>, cx: &mut Context<Self>) -> AnyElement {
+    /// The element around a widget that the Kit gives a focus handle of its own: when
+    /// [`Self::focus`] gets the keyboard, it hands it on to the widget, unless that is disabled.
+    fn focus_scope(&self, disabled: bool) -> Div {
+        let focus = self.focus.clone();
+        div()
+            .relative()
+            .track_focus(&self.focus)
+            .on_prepaint(move |_, window, cx| {
+                if !disabled && focus.is_focused(window) {
+                    // The widget can be reached once this frame is done.
+                    window.defer(cx, move |window, cx| {
+                        if focus.is_focused(window) {
+                            window.focus_next(cx);
+                        }
+                    });
+                }
+            })
+    }
+
+    fn render_kind(
+        &self,
+        value: Option<&Value>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let title = SharedString::from(self.setting.title.clone());
         let id = SharedString::from(self.setting.id.clone());
         let tokens = cx.tokens();
         match &self.kind {
-            Kind::Toggle => Switch::new(id)
-                .checked(value.and_then(Value::as_bool).unwrap_or_default())
-                .accessibility_label(title)
-                .on_change(cx.listener(|this, on: &bool, _, cx| this.commit(*on, cx)))
+            Kind::Toggle => self
+                .focus_scope(false)
+                .child(
+                    Switch::new(id)
+                        .checked(value.and_then(Value::as_bool).unwrap_or_default())
+                        .accessibility_label(title)
+                        .on_change(cx.listener(|this, on: &bool, _, cx| this.commit(*on, cx))),
+                )
                 .into_any_element(),
             Kind::Text(field) => div()
                 .w(u(WIDTH))
@@ -564,15 +706,19 @@ impl SettingControl {
             }
             Kind::Slider(slider) => {
                 let shown = f64::from(slider.read(cx).value().start());
-                div()
+                let disabled = self.unavailable(cx).is_some();
+                self.focus_scope(disabled)
+                    .when(disabled, |this| this.opacity(DISABLED))
                     .w(u(WIDTH))
                     .flex()
                     .items_center()
                     .gap(u(12.0))
                     .child(
-                        div()
-                            .flex_1()
-                            .child(Slider::new(slider).accessibility_label(title)),
+                        div().flex_1().child(
+                            Slider::new(slider)
+                                .disabled(disabled)
+                                .accessibility_label(title),
+                        ),
                     )
                     .child(
                         div()
@@ -614,6 +760,7 @@ impl SettingControl {
                     .collect();
                 let this = cx.entity();
                 Segmented::new(id, title, labels, selected)
+                    .track_focus(&self.focus)
                     .on_change(move |index, _, cx| {
                         this.update(cx, |this, cx| this.choose(index, cx));
                     })
@@ -634,11 +781,11 @@ impl SettingControl {
                     .and_then(|text| text.parse::<Shortcut>().ok());
                 recorder.render(&title, shortcut, cx)
             }
-            Kind::Color(picker) => ColorPicker::new(picker)
-                .small()
-                .anchor(Anchor::TopRight)
-                .accessibility_label(title)
-                .into_any_element(),
+            Kind::Color(picker) => {
+                let color = picker.read(cx).value();
+                appearance::color_button(picker, color, false, Vec::new(), title, window, cx)
+                    .into_any_element()
+            }
             Kind::List(field) => {
                 let items = self.items(cx);
                 let tokens = cx.tokens();
@@ -700,7 +847,7 @@ impl SettingControl {
             }
             Kind::Accent(picker) => {
                 let appearance = Services::global(cx).settings.get::<Appearance>();
-                appearance::accent_picker(&appearance, picker, &self.focus, cx)
+                appearance::accent_picker(&appearance, picker, &self.focus, window, cx)
             }
         }
     }
@@ -750,7 +897,7 @@ fn option_index(options: &[(Value, String)], value: Option<&Value>) -> Option<us
 impl Render for SettingControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let value = self.value(cx);
-        if !self.draft && value != self.shown {
+        if !self.draft && self.shown.as_ref() != Some(&self.wanted(cx)) {
             // The widgets are views of their own and must not change while this one is drawn.
             cx.defer_in(window, |this, window, cx| {
                 this.sync(window, cx);
@@ -758,10 +905,10 @@ impl Render for SettingControl {
             });
         }
         let changed = Services::global(cx).is_default(&self.setting.id) == Some(false);
-        let control = self.render_kind(value.as_ref(), cx);
+        let control = self.render_kind(value.as_ref(), window, cx);
         let color = cx.tokens().text_secondary;
         div()
-            .flex_none()
+            .max_w_full()
             .flex()
             .items_center()
             .gap(u(8.0))
@@ -778,5 +925,53 @@ impl Render for SettingControl {
                 )
             })
             .child(control)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // GPUI has a `test` of its own.
+    use crate::app;
+    use core::prelude::v1::test;
+    use deck_core::paths::Paths;
+    use deck_core::settings::SettingsStore;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::base::Root;
+
+    #[gpui_kit::test]
+    fn the_accent_picker_follows_the_presets_and_the_theme(cx: &mut TestAppContext) {
+        let settings = SettingsStore::in_memory();
+        settings.set_value("appearance.theme", "dark").unwrap();
+        let (services, requests) = Services::new(Paths::with_root("/nowhere"), settings.clone());
+        cx.update(|cx| app::install(services, requests, cx));
+        let accent = settings
+            .all_descriptors()
+            .into_iter()
+            .find(|setting| setting.id == "appearance.accent")
+            .unwrap();
+        let mut control = None;
+        cx.open_window(size(px(600.0), px(200.0)), |window, cx| {
+            let entity = cx.new(|cx| SettingControl::new(accent, window, cx));
+            control = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let control = control.unwrap();
+        let picked = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            control.read_with(cx, |control, cx| match &control.kind {
+                Kind::Accent(picker) => picker.read(cx).value().map(theme::to_rgb),
+                _ => None,
+            })
+        };
+        control.update(cx, |control, cx| control.commit("purple", cx));
+        assert_eq!(picked(cx), Some(Accent::Purple.color(true)));
+        settings.set_value("appearance.theme", "light").unwrap();
+        assert_eq!(picked(cx), Some(Accent::Purple.color(false)));
+        // The picker's own choice of the color of a preset is that preset.
+        assert_eq!(
+            settings.get_value("appearance.accent"),
+            Some(Value::from("purple"))
+        );
     }
 }

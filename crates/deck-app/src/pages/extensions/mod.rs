@@ -9,7 +9,7 @@ mod example;
 use super::Page;
 use crate::services::Services;
 use crate::theme::{self, ActiveTokens as _, Tokens, radius, text, u};
-use crate::ui::{PageScaffold, SectionHeader};
+use crate::ui::{PageScaffold, ROW_INSET, SectionHeader};
 use deck_core::serde_json::json;
 use deck_core::settings::Appearance;
 use gpui_kit::{
@@ -113,9 +113,10 @@ impl Render for ExtensionsPage {
                 .px(u(20.0))
                 .py(u(8.0))
                 .text_size(u(text::BODY))
-                .child(div().ml(u(-10.0)).child(SectionHeader::new("Built in")))
+                .child(div().ml(u(-ROW_INSET)).child(SectionHeader::new("Built in")))
                 .child(
                     div()
+                        .pt(u(4.0))
                         .pb(u(12.0))
                         .text_color(tokens.text_secondary)
                         .child("Extensions draw their interface with Native Shell. This one is part of rizzy-deck."),

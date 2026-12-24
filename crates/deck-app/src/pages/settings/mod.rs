@@ -15,9 +15,11 @@ use crate::bridge;
 use crate::mod_key;
 use crate::palette::section_title;
 use crate::services::{Request, Services};
+use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ListRow, PageScaffold, SectionHeader, icon};
+use crate::ui::{DISABLED, EmptyState, ListRow, PageScaffold, ROW_INSET, SectionHeader, icon};
 use deck_core::settings::SettingDescriptor;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,6 +29,10 @@ use std::time::Duration;
 
 /// How long a setting stays highlighted after the palette has led to it.
 const HIGHLIGHT: Duration = Duration::from_secs(2);
+
+/// The width of the page, in design pixels, below which the sections are above the settings instead
+/// of beside them.
+const STACKED_BELOW: f32 = 560.0;
 
 /// The settings that were asked for before a page existed to show them.
 #[derive(Default)]
@@ -222,35 +228,63 @@ impl SettingsPage {
         let control = self.control(&setting.id, window, cx)?;
         let tokens = cx.tokens();
         let highlighted = self.highlighted.as_ref() == Some(&setting.id);
-        let error = control.read(cx).error();
+        let (error, note, disabled) = {
+            let control = control.read(cx);
+            let disabled = control.unavailable(cx).is_some();
+            (control.error(), control.note(cx), disabled)
+        };
+        let description = note.map_or_else(
+            || SharedString::from(setting.description.clone()),
+            Into::into,
+        );
         Some(
             div()
                 .id(SharedString::from(format!("setting-{}", setting.id)))
+                .test_support()
                 .flex()
+                // The control goes below the text where there is no room for it beside it.
+                .flex_wrap()
                 .items_center()
-                .gap(u(24.0))
-                .px(u(10.0))
+                .justify_end()
+                .gap_x(u(24.0))
+                .gap_y(u(8.0))
+                .px(u(ROW_INSET))
                 .py(u(12.0))
                 .rounded(px(radius::CONTROL))
                 .when(highlighted, |this| this.bg(tokens.selected))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(u(120.0))
+                        .min_w(u(200.0))
                         .flex()
                         .flex_col()
-                        .gap(u(2.0))
-                        .line_height(u(18.0))
-                        .child(setting.title.clone())
-                        .when(!setting.description.is_empty(), |this| {
+                        .line_height(u(20.0))
+                        .child(
+                            div()
+                                .when(disabled, |this| this.opacity(DISABLED))
+                                .child(setting.title.clone()),
+                        )
+                        .when(!description.is_empty(), |this| {
                             this.child(
                                 div()
+                                    .id("description")
+                                    .role(Role::Label)
+                                    .aria_label(description.clone())
+                                    .test_support()
                                     .text_color(tokens.text_secondary)
-                                    .child(setting.description.clone()),
+                                    .child(description),
                             )
                         })
                         .when_some(error, |this, error| {
-                            this.child(div().text_color(tokens.danger).child(error))
+                            this.child(
+                                div()
+                                    .id("error")
+                                    .role(Role::Alert)
+                                    .aria_label(error.clone())
+                                    .test_support()
+                                    .text_color(tokens.danger)
+                                    .child(error),
+                            )
                         }),
                 )
                 .child(control),
@@ -309,13 +343,14 @@ impl Render for SettingsPage {
             rows.push(
                 div()
                     .when(!first, |this| {
-                        this.child(div().h(px(1.0)).mx(u(10.0)).bg(separator))
+                        this.child(div().h(px(1.0)).mx(u(ROW_INSET)).bg(separator))
                     })
                     .children(row)
                     .into_any_element(),
             );
         }
 
+        let stacked = page_width(window) < STACKED_BELOW;
         let tokens = cx.tokens();
         let sections = self
             .sections()
@@ -336,7 +371,7 @@ impl Render for SettingsPage {
             })
             .collect::<Vec<_>>();
 
-        let search = div().w(u(240.0)).child(
+        let search = div().w(u(240.0)).min_w(u(120.0)).child(
             Input::new(&self.search)
                 .id("settings-search")
                 .aria_label("Search settings")
@@ -362,7 +397,7 @@ impl Render for SettingsPage {
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
-                        .px(u(10.0))
+                        .px(u(8.0))
                         .pt(u(4.0))
                         .pb(u(16.0))
                         .children(rows),
@@ -386,22 +421,40 @@ impl Render for SettingsPage {
                     div()
                         .size_full()
                         .flex()
+                        .when(stacked, |this| this.flex_col())
                         .child(
                             div()
                                 .id("settings-sections")
                                 .role(Role::TabList)
                                 .aria_label("Sections")
-                                .w(u(168.0))
                                 .flex_none()
-                                .overflow_y_scroll()
                                 .flex()
-                                .flex_col()
                                 .gap(u(2.0))
-                                .p(u(10.0))
-                                .children(sections),
+                                .p(u(8.0))
+                                .map(|this| {
+                                    if stacked {
+                                        this.w_full().overflow_x_scroll().children(
+                                            sections.into_iter().map(|section| {
+                                                div().w(u(120.0)).flex_none().child(section)
+                                            }),
+                                        )
+                                    } else {
+                                        this.w(u(168.0))
+                                            .h_full()
+                                            .overflow_y_scroll()
+                                            .flex_col()
+                                            .children(sections)
+                                    }
+                                }),
                         )
-                        .child(div().w(px(1.0)).h_full().bg(tokens.separator))
-                        .child(div().flex_1().min_w_0().h_full().child(content)),
+                        .child(div().flex_none().bg(tokens.separator).map(|this| {
+                            if stacked {
+                                this.h(px(1.0)).w_full()
+                            } else {
+                                this.w(px(1.0)).h_full()
+                            }
+                        }))
+                        .child(div().flex_1().min_w_0().min_h_0().child(content)),
                 ),
             )
     }
