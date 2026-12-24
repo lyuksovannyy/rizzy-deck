@@ -58,9 +58,6 @@
 
 #![warn(missing_docs)]
 
-#[cfg(not(any(unix, windows)))]
-compile_error!("deck-sunbird needs Unix domain sockets or named pipes");
-
 pub mod clock;
 mod endpoint;
 #[cfg(feature = "receiver")]

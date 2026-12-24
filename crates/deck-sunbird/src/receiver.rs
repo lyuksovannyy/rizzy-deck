@@ -355,11 +355,22 @@ impl Shared {
     fn set_snapshot(&self, snapshot: Snapshot) {
         let mut state = self.state();
         let events = events::diff(&state.snapshot, &snapshot);
-        state
-            .speaking
-            .retain(|id| snapshot.participants.iter().any(|p| p.user_id == *id));
+        let here = |id: &String| snapshot.participants.iter().any(|p| p.user_id == *id);
+        // Whoever leaves in the middle of a word has stopped speaking.
+        let (speaking, silenced) = std::mem::take(&mut state.speaking)
+            .into_iter()
+            .partition::<BTreeSet<_>, _>(here);
+        state.speaking = speaking;
         state.snapshot = snapshot;
         drop(state);
+        let at = MediaClock::now();
+        for user_id in silenced {
+            self.events.publish(Event::Speaking {
+                user_id,
+                speaking: false,
+                at,
+            });
+        }
         for event in events {
             self.events.publish(event);
         }

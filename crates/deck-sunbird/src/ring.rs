@@ -291,7 +291,9 @@ impl RingWriter {
         }
         if !self.has_room() {
             let dropped = self.shared.counter(DROPPED);
-            dropped.store(dropped.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            // The reader can write here, too, so this may be any number.
+            let count = dropped.load(Ordering::Relaxed).wrapping_add(1);
+            dropped.store(count, Ordering::Relaxed);
             return Push::Full;
         }
         let slot = self.shared.slot(self.head);
@@ -488,6 +490,10 @@ pub(crate) mod tests {
         put(&mut writer, 1, &[1; 8]);
         // The reader claims to be ahead of the writer.
         writer.shared.counter(TAIL).store(50, Ordering::Relaxed);
+        writer
+            .shared
+            .counter(DROPPED)
+            .store(u64::MAX, Ordering::Relaxed);
         assert_eq!(put(&mut writer, 2, &[1]), Push::Full);
         assert!(reader.pop().unwrap().is_some());
         writer.shared.counter(HEAD).store(90, Ordering::Relaxed);

@@ -267,6 +267,15 @@ fn either_side_may_restart() {
         assert_eq!(sound(&discord, "discord:20:voice", round), Published::Sent);
         voice.recv_timeout(SOON).unwrap();
         drop(discord);
+        expect(&events, |e| {
+            matches!(
+                e,
+                Event::Speaking {
+                    speaking: false,
+                    ..
+                }
+            )
+        });
         expect(&events, |e| matches!(e, Event::CallEnded(_)));
         expect(&events, |e| {
             matches!(e, Event::Status(Status::Searching { .. }))
