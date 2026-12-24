@@ -73,6 +73,19 @@ impl Stream {
         Self(command.spawn().expect("pw-cat is installed"))
     }
 
+    /// One that the session manager does not connect to anything.
+    fn unconnected(app: &str, file: &Path) -> Self {
+        let properties =
+            format!("{{ \"application.name\": \"{app}\", \"node.autoconnect\": false }}");
+        let child = Command::new("pw-cat")
+            .args(["--playback", "--raw", "--format", "f32", "--channels", "2"])
+            .args(["--rate", "48000", "--target", "0", "-P", &properties])
+            .arg(file)
+            .stdin(Stdio::null())
+            .spawn();
+        Self(child.expect("pw-cat is installed"))
+    }
+
     fn node(&self, backend: &dyn RoutingBackend) -> Node {
         let pid = self.0.id();
         eventually("the stream", || {
@@ -286,7 +299,9 @@ fn devices_of_a_crashed_process_are_removed() {
 fn mistakes_are_errors() {
     let backend = open("rizzy-test-errors");
     let nowhere = NodeId(4_000_000);
-    let missing = |result: Result<()>| matches!(result, Err(RoutingError::NotFound(_)));
+    fn missing<T>(result: Result<T>) -> bool {
+        matches!(result, Err(RoutingError::NotFound(_)))
+    }
     assert!(missing(backend.set_volume(nowhere, 1.0)));
     assert!(missing(backend.set_mute(nowhere, true)));
     assert!(missing(backend.move_stream(nowhere, None)));
@@ -465,4 +480,280 @@ fn private_microphone_rules_and_automatic_modes() {
     }
     backend.remove_device(&hardware).unwrap();
     backend.remove_device(&speakers).unwrap();
+}
+
+/// Stops or starts a server of the throwaway session.
+fn control(action: &str, server: &str) {
+    let script = std::env::var_os("RIZZY_PRIVATE_CONTROL").expect("set by the script");
+    let status = Command::new(script).args([action, server]).status();
+    assert!(status.unwrap().success(), "{action} {server}");
+}
+
+/// Creates a sink that stands for the hardware and makes it the default.
+fn speakers(backend: &dyn RoutingBackend) -> VirtualDevice {
+    let spec = DeviceSpec::stereo("test.speakers", "Speakers", Direction::Playback);
+    let device = backend.create_device(&spec).unwrap();
+    backend
+        .set_default(Direction::Playback, Some("test.speakers"))
+        .unwrap();
+    device
+}
+
+fn names_of(graph: &Graph, stream: NodeId) -> Vec<String> {
+    let devices = graph.devices_of(stream);
+    devices
+        .iter()
+        .map(|d| graph.nodes[d].name.clone())
+        .collect()
+}
+
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_streams_stay_on_their_channels() {
+    if !is_private() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let silence = dir.path().join("silence.raw");
+    write_sine(&silence, 440.0, 0.0, 60.0);
+    let backend = open("rizzy-test-stay");
+    let hardware = speakers(backend.as_ref());
+    let system = || DeviceRef::Channel("system".into());
+    let config = RoutingConfig {
+        default_sink: Some(system()),
+        rules: vec![RoutingRule::playback("Ruled", system())],
+        ..RoutingConfig::default()
+    };
+    let router = Router::start(backend.clone(), config, options("rizzy-test-stay")).unwrap();
+    assert_eq!(router.reconcile(), []);
+    let on = |stream: &Stream, device: &str| {
+        let id = stream.node(backend.as_ref()).id;
+        let name = format!("rizzy_test_stay.{device}");
+        (names_of(&backend.snapshot().unwrap(), id) == [name]).then_some(())
+    };
+    let change = |change: &dyn Fn(&mut RoutingConfig)| {
+        let mut config = router.config();
+        change(&mut config);
+        router.set_config(config);
+        assert_eq!(router.reconcile(), []);
+    };
+
+    // It is on the rule's device already, but only because that is the default.
+    let ruled = Stream::new("--playback", "Ruled", None, &silence);
+    let id = ruled.node(backend.as_ref()).id;
+    eventually("the rule", || {
+        let target = backend.graph().node(id)?.target.clone();
+        target.map(drop)
+    });
+    backend
+        .set_default(Direction::Playback, Some("test.speakers"))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(on(&ruled, "channel.system"), Some(()));
+
+    // A channel made anew takes its streams along.
+    let manual = Stream::new("--playback", "Manual", None, &silence);
+    let id = manual.node(backend.as_ref()).id;
+    let music = DeviceRef::Channel("music".into());
+    router.move_stream(id, Some(&music)).unwrap();
+    change(&|c| c.channels[1].name = "Tunes".into());
+    eventually("following the channel", || on(&manual, "channel.music"));
+
+    // A move to the microphone survives the end of a copy to it.
+    change(&|c| {
+        c.auto_capture = true;
+        c.rules
+            .push(RoutingRule::playback("Copied", DeviceRef::Microphone));
+    });
+    let copied = Stream::new("--playback", "Copied", None, &silence);
+    eventually("the move", || on(&copied, "microphone_feed"));
+    change(&|c| c.auto_capture = false);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(on(&copied, "microphone_feed"), Some(()));
+
+    drop((ruled, manual, copied));
+    assert_eq!(router.shutdown(), []);
+    backend.set_default(Direction::Playback, None).unwrap();
+    backend.remove_device(&hardware).unwrap();
+}
+
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_stream_without_links_holds_nothing_up() {
+    if !is_private() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let silence = dir.path().join("silence.raw");
+    write_sine(&silence, 440.0, 0.0, 30.0);
+    let backend = open("rizzy-test-idle");
+    let music = DeviceRef::Channel("music".into());
+    let config = RoutingConfig {
+        rules: vec![RoutingRule::playback("*", music)],
+        ..RoutingConfig::default()
+    };
+    let router = Router::start(backend.clone(), config, options("rizzy-test-idle")).unwrap();
+    assert_eq!(router.reconcile(), []);
+    let events = router.subscribe();
+    let idle = Stream::unconnected("Idle", &silence);
+    eventually("being told where to go", || {
+        let graph = backend.graph();
+        let mut streams = graph.streams(Direction::Playback);
+        streams.find(|s| s.app.name == "Idle" && s.target.is_some())?;
+        Some(())
+    });
+    let started = Instant::now();
+    let _playing = Stream::new("--playback", "Playing", None, &silence);
+    let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(&event, RouterEvent::Routed { app, .. } if app == "Playing"));
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    drop(idle);
+}
+
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_everything_comes_back_after_a_restart() {
+    if !is_private() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let silence = dir.path().join("silence.raw");
+    write_sine(&silence, 440.0, 0.0, 60.0);
+    let backend = open("rizzy-test-restart");
+    let hardware = speakers(backend.as_ref());
+    let config = RoutingConfig {
+        rules: vec![RoutingRule::playback(
+            "Player",
+            DeviceRef::Channel("music".into()),
+        )],
+        ..RoutingConfig::default()
+    };
+    let start = |config| {
+        let options = options("rizzy-test-restart");
+        Router::start(backend.clone(), config, options).unwrap()
+    };
+    // Before there is a session manager.
+    control("stop", "wireplumber");
+    eventually("the end of the session manager", || {
+        (!backend.graph().has_session_manager).then_some(())
+    });
+    let router = start(config);
+    let started = Instant::now();
+    let errors = router.reconcile();
+    assert!(matches!(&errors[..], [RoutingError::Unavailable(_)]));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(router.devices().is_empty());
+    control("start", "wireplumber");
+    let complete = || (router.devices().len() == 8).then_some(());
+    eventually("devices with a session manager", complete);
+    let is_routed = |player: &Stream| {
+        let id = player.node(backend.as_ref()).id;
+        let names = names_of(&backend.graph(), id);
+        (names == ["rizzy_test_restart.channel.music"]).then_some(())
+    };
+    let player = Stream::new("--playback", "Player", None, &silence);
+    eventually("the rule", || is_routed(&player));
+
+    // A new session manager.
+    control("stop", "wireplumber");
+    eventually("the end of the session manager", || {
+        (!backend.graph().has_session_manager).then_some(())
+    });
+    control("start", "wireplumber");
+    eventually("another session manager", || {
+        backend.graph().has_session_manager.then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    eventually("the rule with a new session manager", || is_routed(&player));
+    assert_eq!(router.reconcile(), []);
+    drop(player);
+
+    // A new server.
+    for server in ["pipewire-pulse", "wireplumber", "pipewire"] {
+        control("stop", server);
+    }
+    eventually("the end of the server", || {
+        router.devices().is_empty().then_some(())
+    });
+    for server in ["pipewire", "wireplumber", "pipewire-pulse"] {
+        control("start", server);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    eventually("devices on the new server", complete);
+    eventually("a state without errors", || {
+        router.reconcile().is_empty().then_some(())
+    });
+    let ids = [Direction::Playback, Direction::Recording]
+        .map(|d| router.resolve(&DeviceRef::Microphone, d).unwrap().id);
+    assert!(backend.snapshot().unwrap().is_linked(ids[0], ids[1]));
+    let player = Stream::new("--playback", "Player", None, &silence);
+    eventually("the rule on the new server", || is_routed(&player));
+    drop(player);
+    assert_eq!(router.shutdown(), []);
+    assert_eq!(devices_named("rizzy_test_restart"), [""; 0]);
+    backend.set_default(Direction::Playback, None).unwrap();
+    // It went away with the old server.
+    backend.remove_device(&hardware).unwrap();
+}
+
+/// Changes volumes with whatever tool there is. The test below hides one.
+#[test]
+#[ignore = "a helper of another test"]
+fn volumes_without_wpctl() {
+    if std::env::var_os("RIZZY_TEST_NO_WPCTL").is_none() {
+        return;
+    }
+    assert!(Command::new("wpctl").output().is_err(), "it is hidden");
+    let dir = tempfile::tempdir().unwrap();
+    let silence = dir.path().join("silence.raw");
+    write_sine(&silence, 440.0, 0.0, 20.0);
+    let backend = open("rizzy-test-pactl");
+    assert!(backend.capabilities().device_volume);
+    let sink = DeviceSpec::stereo("rizzy_test_pactl.sink", "Sink", Direction::Playback);
+    let source = DeviceSpec::stereo("rizzy_test_pactl.mic", "Mic", Direction::Recording);
+    let devices = [sink, source].map(|s| backend.create_device(&s).unwrap());
+    let [sink, source] = devices.each_ref().map(|d| d.spec.name.as_str());
+    let player = Stream::new("--playback", "Player", Some(sink), &silence);
+    let file = dir.path().join("recording.raw");
+    let recorder = Stream::new("--record", "Recorder", Some(source), &file);
+    let streams = [&player, &recorder].map(|s| s.node(backend.as_ref()).id);
+    for node in devices.iter().map(|d| d.node).chain(streams) {
+        backend.set_volume(node, 1.5).unwrap();
+        backend.set_mute(node, true).unwrap();
+        let volume = || backend.snapshot().unwrap().nodes[&node].volume.unwrap();
+        assert!((volume().level - 1.5).abs() < 0.01, "{:?}", volume());
+        assert!(volume().muted);
+        backend.set_mute(node, false).unwrap();
+        assert!(!volume().muted);
+    }
+    for device in &devices {
+        backend.remove_device(device).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs PipeWire"]
+fn volumes_work_with_pactl_alone() {
+    // A PATH with links to everything else that the backend and the test need.
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    for tool in [
+        "pw-dump",
+        "pw-cli",
+        "pw-link",
+        "pw-metadata",
+        "pw-cat",
+        "pactl",
+    ] {
+        let mut files = std::env::split_paths(&path).map(|d| d.join(tool));
+        let file = files.find(|f| f.is_file()).expect(tool);
+        std::os::unix::fs::symlink(file, dir.path().join(tool)).unwrap();
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "volumes_without_wpctl", "--ignored"])
+        .env("PATH", dir.path())
+        .env("RIZZY_TEST_NO_WPCTL", "1")
+        .status();
+    assert!(status.unwrap().success());
 }

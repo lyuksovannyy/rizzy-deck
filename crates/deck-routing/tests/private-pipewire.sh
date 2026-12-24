@@ -4,6 +4,9 @@
 # a private D-Bus session. Tests can then change defaults and move streams without
 # touching the audio of the person at the keyboard.
 #
+# The command can stop and start the servers, to see what happens when one is gone:
+# "$RIZZY_PRIVATE_CONTROL" stop|start pipewire|wireplumber|pipewire-pulse
+#
 #   crates/deck-routing/tests/private-pipewire.sh cargo test -p deck-routing -- --ignored
 set -euo pipefail
 
@@ -16,17 +19,47 @@ if [[ -z "${RIZZY_PRIVATE_BUS:-}" ]]; then
 fi
 
 root="$(mktemp -d "${TMPDIR:-/tmp}/rizzy-pw.XXXXXX")"
-pids=()
+control="$root/control"
 cleanup() {
-    for ((i = ${#pids[@]} - 1; i >= 0; i--)); do kill "${pids[i]}" 2>/dev/null || true; done
-    wait 2>/dev/null || true
+    for server in pipewire-pulse wireplumber pipewire; do "$control" stop "$server" || true; done
     rm -rf "$root"
 }
 trap cleanup EXIT
 mkdir -m 700 "$root/run" "$root/config" "$root/state"
 
-session=(env -u PIPEWIRE_REMOTE -u PULSE_SERVER "XDG_RUNTIME_DIR=$root/run" "PIPEWIRE_RUNTIME_DIR=$root/run" "XDG_CONFIG_HOME=$root/config"
-    "XDG_STATE_HOME=$root/state")
+cat >"$control" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+root="$root"
+EOF
+cat >>"$control" <<'EOF'
+action="$1" server="$2" pid_file="$root/$2.pid"
+case "$action" in
+stop)
+    [[ -f "$pid_file" ]] || exit 0
+    pid="$(<"$pid_file")"
+    rm -f "$pid_file"
+    kill "$pid" 2>/dev/null || exit 0
+    for _ in $(seq 100); do
+        [[ "$(ps -o stat= -p "$pid" 2>/dev/null)" == [!Z]* ]] || exit 0
+        sleep 0.05
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    ;;
+start)
+    command=("$server")
+    if [[ "$server" == wireplumber ]]; then command+=(-p policy); fi
+    env -u PIPEWIRE_REMOTE -u PULSE_SERVER XDG_RUNTIME_DIR="$root/run" \
+        PIPEWIRE_RUNTIME_DIR="$root/run" XDG_CONFIG_HOME="$root/config" \
+        XDG_STATE_HOME="$root/state" "${command[@]}" >>"$root/$server.log" 2>&1 </dev/null &
+    echo $! >"$pid_file"
+    ;;
+*) exit 2 ;;
+esac
+EOF
+chmod +x "$control"
+
+session=(env -u PIPEWIRE_REMOTE -u PULSE_SERVER "XDG_RUNTIME_DIR=$root/run" "PIPEWIRE_RUNTIME_DIR=$root/run")
 
 wait_for() {
     for _ in $(seq 100); do
@@ -38,16 +71,14 @@ wait_for() {
     return 1
 }
 
-"${session[@]}" pipewire >"$root/pipewire.log" 2>&1 &
-pids+=($!)
+"$control" start pipewire
 wait_for test -S "$root/run/pipewire-0"
-"${session[@]}" wireplumber -p policy >"$root/wireplumber.log" 2>&1 &
-pids+=($!)
-"${session[@]}" pipewire-pulse >"$root/pulse.log" 2>&1 &
-pids+=($!)
+"$control" start wireplumber
+"$control" start pipewire-pulse
 wait_for "${session[@]}" pactl info
 wait_for "${session[@]}" pw-metadata 0 default.audio.sink
 
 # Only the audio session is private; the command keeps its own config directories.
 XDG_RUNTIME_DIR="$root/run" PIPEWIRE_RUNTIME_DIR="$root/run" RIZZY_PRIVATE_PIPEWIRE=1 \
+    RIZZY_PRIVATE_CONTROL="$control" \
     env -u PIPEWIRE_REMOTE -u PULSE_SERVER "$@"
