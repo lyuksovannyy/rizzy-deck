@@ -76,6 +76,12 @@ pub enum ExtError {
     /// The app shows no pages, notifications or links for extensions at the moment.
     #[error("nothing in the app takes requests of extensions now")]
     NobodyListens,
+    /// The extension's background instance failed and is not started again yet.
+    #[error("the extension \"{0}\" failed a moment ago; try again in a few seconds")]
+    Resting(String),
+    /// The extension asked for this too often.
+    #[error("the extension \"{0}\" asks for this too often")]
+    RateLimited(String),
     /// Too many events or commands wait already.
     #[error("extensions are too busy; try again")]
     Busy,

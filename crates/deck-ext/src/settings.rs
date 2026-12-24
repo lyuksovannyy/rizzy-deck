@@ -34,7 +34,7 @@ pub struct SettingSpec {
 
 /// The kind of a setting's value, with the default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SettingValue {
     /// On or off.
     Toggle {
@@ -236,6 +236,11 @@ impl Values {
             path: Some(path),
             values,
         }
+    }
+
+    /// From now on changes stay in memory.
+    pub(crate) fn detach(&mut self) {
+        self.path = None;
     }
 
     #[cfg(test)]

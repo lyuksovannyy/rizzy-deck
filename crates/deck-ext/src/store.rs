@@ -250,8 +250,8 @@ impl Store {
         Ok(())
     }
 
-    /// Removes the extension and its enabled state, and with `data` what it kept.
-    pub fn uninstall(&mut self, id: &str, data: bool) -> Result<(), ExtError> {
+    /// Removes the extension and its enabled state. What it kept stays.
+    pub fn uninstall(&mut self, id: &str) -> Result<(), ExtError> {
         let target = self.extensions.join(id);
         // The id names a path: accept only what discovery could have found.
         if id.starts_with('.') || id.contains(['/', '\\']) || target.symlink_metadata().is_err() {
@@ -262,8 +262,13 @@ impl Store {
         remove(&old)?;
         std::fs::rename(&target, &old).map_err(ExtError::io("cannot remove", &target))?;
         self.set_entry(id, None)?;
-        remove(&old)?;
-        if data && is_id(id) {
+        remove(&old)
+    }
+
+    /// Removes what extension `id` kept.
+    pub fn remove_data(&self, id: &str) -> Result<(), ExtError> {
+        // A directory with a name that is no id has no data; the name is a path here.
+        if is_id(id) {
             remove(&self.data_dir(id))?;
         }
         Ok(())
@@ -471,15 +476,16 @@ mod tests {
         s.enable(&m).unwrap();
         let data = s.data_dir("demo");
         std::fs::create_dir_all(&data).unwrap();
-        s.uninstall("demo", false).unwrap();
+        s.uninstall("demo").unwrap();
         assert!(data.exists());
         assert!(s.discover().unwrap().is_empty());
         assert_eq!(s.status(&m, false), Status::Disabled);
         s.install(source.path(), false).unwrap();
-        s.uninstall("demo", true).unwrap();
+        s.uninstall("demo").unwrap();
+        s.remove_data("demo").unwrap();
         assert!(!data.exists());
         for id in ["demo", "../config", ".old-x", ""] {
-            assert!(s.uninstall(id, true).is_err(), "{id}");
+            assert!(s.uninstall(id).is_err(), "{id}");
         }
         assert!(root.path().exists());
     }

@@ -122,7 +122,10 @@ impl From<SettingError> for ApiError {
 impl From<ExtError> for ApiError {
     fn from(error: ExtError) -> Self {
         let code = match &error {
-            ExtError::NobodyListens | ExtError::Busy => ErrorCode::Unavailable,
+            ExtError::NobodyListens | ExtError::Busy | ExtError::Resting(_) => {
+                ErrorCode::Unavailable
+            }
+            ExtError::RateLimited(_) => ErrorCode::RateLimited,
             _ => ErrorCode::Failed,
         };
         Self::new(code, error.to_string())
@@ -215,7 +218,7 @@ fn answer(extension: &Extension, method: &str, params: &Value) -> Result<Value, 
                     "notifications.show: more than {MAX_NOTICE_TEXT} characters"
                 )));
             }
-            if !extension.take_notice(Instant::now()) {
+            if !extension.notices.take(Instant::now()) {
                 return Err(ApiError::new(
                     ErrorCode::RateLimited,
                     "too many notifications; wait a few seconds",
@@ -233,6 +236,12 @@ fn answer(extension: &Extension, method: &str, params: &Value) -> Result<Value, 
             if !manifest.capabilities.allows_url(&url) {
                 return Err(denied(
                     "that is no URL with a scheme in capabilities.open_url",
+                ));
+            }
+            if !extension.links.take(Instant::now()) {
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    "too many links; wait a few seconds",
                 ));
             }
             extension.publish(HostEvent::OpenUrl {

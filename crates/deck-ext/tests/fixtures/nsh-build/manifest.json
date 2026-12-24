@@ -1,0 +1,8 @@
+{
+  "manifest_version": 1,
+  "id": "built",
+  "name": "Built",
+  "version": "1.0.0",
+  "entry": "out/bundle.js",
+  "pages": [{ "id": "main", "title": "Main" }]
+}

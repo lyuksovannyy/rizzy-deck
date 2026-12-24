@@ -2,8 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use nsh_core::element::Root;
-use nsh_engine::App;
+use std::sync::{Arc, Once};
+
+use nsh_core::element::{Root, engine_context};
+use nsh_engine::{App, EngineContext};
+use serde_json::{Map, Value};
 
 use crate::error::ExtError;
 use crate::manifest::{EntryKind, Manifest};
@@ -18,6 +21,44 @@ pub struct BuiltIn {
     pub manifest: &'static str,
     /// Makes its root component.
     pub root: fn() -> Root,
+}
+
+/// What an instance written in Rust reads as TSX does `host.params`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LaunchParams(pub(crate) Map<String, Value>);
+
+/// Hears of every panic on the thread of an instance's engine, on that thread; what it does must
+/// be short.
+#[derive(Clone)]
+pub(crate) struct OnPanic(Arc<dyn Fn(String) + Send + Sync>);
+
+impl OnPanic {
+    pub(crate) fn new(f: impl Fn(String) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+/// Makes panics of extensions in Rust reach their [`OnPanic`].
+///
+/// Native Shell catches a panic of a component and goes on, and tells nobody: those of tasks and
+/// of listeners to the host's events only go to its log, past any error boundary. The panic hook is
+/// the one place that sees all of them. The one there was before still runs.
+pub(crate) fn watch_panics() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            before(info);
+            // Only the threads of our engines have one.
+            if let Some(on_panic) = engine_context::<OnPanic>() {
+                let what = info.payload_as_str().unwrap_or("a panic");
+                (on_panic.0)(match info.location() {
+                    Some(at) => format!("{what}\n    at {at}"),
+                    None => what.to_owned(),
+                });
+            }
+        }));
+    });
 }
 
 /// Where an extension's code comes from.
@@ -93,11 +134,19 @@ fn load_script(dir: &Path, manifest: &Manifest) -> Result<Program, ExtError> {
 }
 
 impl Program {
-    /// The app, in the sandbox of the manifest's capabilities.
-    pub(crate) fn into_app(self, manifest: &Manifest) -> App {
+    /// The app, in the sandbox of the manifest's capabilities, and what its engine's context has.
+    pub(crate) fn launch(
+        self,
+        manifest: &Manifest,
+        params: Map<String, Value>,
+        on_panic: OnPanic,
+    ) -> (App, EngineContext) {
+        let context = EngineContext::default()
+            .with(LaunchParams(params))
+            .with(on_panic);
         let sandbox = manifest.capabilities.sandbox();
         let id = manifest.command_prefix();
-        match self {
+        let app = match self {
             Self::Rust(root) => App::Rust(root().app_id(&id).capabilities(sandbox)),
             #[cfg(feature = "tsx")]
             Self::Script(code) => App::Js(
@@ -109,6 +158,7 @@ impl Program {
                     })
                     .with_app_id(Some(&id)),
             ),
-        }
+        };
+        (app, context)
     }
 }

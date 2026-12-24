@@ -184,12 +184,103 @@ mod tsx {
         f.host.enable("probe").unwrap();
         let events = f.host.events();
         f.registry.invoke(&Invocation::new("ext.probe.go")).unwrap();
-        loop {
-            match events.recv_timeout(WAIT).unwrap() {
-                HostEvent::Changed => {}
-                event => return event,
+        events.recv_timeout(WAIT).unwrap()
+    }
+
+    #[test]
+    fn uninstalling_with_its_data_stops_a_page_that_keeps_writing() {
+        // Disabled before or not: the page runs on for a moment in both cases.
+        for disable in [false, true] {
+            let f = fixture();
+            let source = tempfile::tempdir().unwrap();
+            let manifest = json!({
+                "manifest_version": 1, "id": "probe", "name": "Probe", "version": "1.0.0",
+                "entry": "App.tsx", "pages": [{ "id": "main", "title": "Main" }]
+            });
+            std::fs::write(source.path().join("manifest.json"), manifest.to_string()).unwrap();
+            std::fs::write(
+                source.path().join("App.tsx"),
+                r#"import { mount, signal, Storage, Text } from "nsh";
+                   const n = signal(0);
+                   mount(() => <Text>{n() > 5 ? "writing" : "starting"}</Text>);
+                   setInterval(() => { n.set(n() + 1); Storage.setItem("k", `secret${n()}`); }, 5);"#,
+            )
+            .unwrap();
+            f.host.install(source.path(), false).unwrap();
+            f.host.enable("probe").unwrap();
+            let (mut app, connection) = open(&f.host, &Target::page("probe", "main"));
+            app.wait_for("writing").unwrap();
+            let dir = f.root.path().join("data/extension-data/probe");
+            assert!(dir.exists());
+            if disable {
+                f.host.disable("probe").unwrap();
             }
+            f.host.uninstall("probe", true).unwrap();
+            assert!(!dir.exists());
+            app.wait(Duration::from_millis(100)).unwrap();
+            drop((app, connection));
+            assert!(!dir.exists(), "disabled before: {disable}");
         }
+    }
+
+    #[test]
+    fn a_command_after_a_crash_long_ago_runs() {
+        let f = fixture();
+        let code = r#"
+            import { host, mount, Storage, View } from "nsh";
+            import { Deck } from "deck/ui";
+            host.on("deck.command", async () => {
+              if (await Storage.getItem("crashed")) {
+                await Deck.call("notifications.show", { title: "ran" });
+                return;
+              }
+              await Storage.setItem("crashed", "yes");
+              const all = [];
+              // Not in the promise, which would only be rejected.
+              setTimeout(() => { for (;;) all.push(new Array(10000).fill(all.length)); }, 0);
+            });
+            mount(() => <View />);
+        "#;
+        let events = f.host.events();
+        run(&f, json!({ "notifications": true }), code);
+        // Native Shell reports the exception first, then that it stopped the code.
+        for _ in 0..2 {
+            let event = events.recv_timeout(WAIT).unwrap();
+            assert!(matches!(event, HostEvent::Failed { .. }), "{event:?}");
+        }
+        let go = Invocation::new("ext.probe.go");
+        let refused = f.registry.invoke(&go).unwrap_err().to_string();
+        assert!(refused.contains("a moment ago"), "{refused}");
+        std::thread::sleep(Duration::from_millis(5100));
+        f.registry.invoke(&go).unwrap();
+        let event = events.recv_timeout(WAIT).unwrap();
+        assert!(
+            matches!(&event, HostEvent::Notify { title, .. } if title == "ran"),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn a_background_that_only_fails_is_stopped_after_a_few_reports() {
+        let f = fixture();
+        let events = f.host.events();
+        let code = r#"
+            import { mount, View } from "nsh";
+            let n = 0;
+            setInterval(() => { throw new Error(`mishap ${n++}`); }, 1);
+            mount(() => <View />);
+        "#;
+        run(&f, json!({}), code);
+        let mut reports = Vec::new();
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
+            let HostEvent::Failed { message, .. } = event else {
+                panic!("{event:?}");
+            };
+            reports.push(message);
+        }
+        assert_eq!(reports.len(), 6, "{reports:?}");
+        assert!(reports[5].contains("too many errors"), "{reports:?}");
+        assert!(!f.host.has_background("probe"));
     }
 
     #[test]
@@ -227,29 +318,17 @@ mod tsx {
         println!("fetch, another host function, eval: {:?}", &results[3..]);
     }
 
-    /// An entry of JavaScript that a build compiled before, as `nsh build` does.
+    /// The `bundle.js` that `nsh build` made of two modules.
     #[test]
-    fn a_prebuilt_module_runs_as_it_is() {
+    fn a_bundle_of_nsh_build_runs_and_calls_the_app() {
         let f = fixture();
-        let source = tempfile::tempdir().unwrap();
-        let manifest = json!({
-            "manifest_version": 1, "id": "built", "name": "Built", "version": "1.0.0",
-            "entry": "dist/bundle.js", "pages": [{ "id": "main", "title": "Main" }]
-        });
-        let code = nsh_bundler::compile_module(
-            "App.tsx",
-            r#"import { host, mount, Text } from "nsh";
-               mount(() => <Text>{`page ${host.params.surface.id}`}</Text>);"#,
-            &[],
-        )
-        .unwrap();
-        std::fs::create_dir(source.path().join("dist")).unwrap();
-        std::fs::write(source.path().join("manifest.json"), manifest.to_string()).unwrap();
-        std::fs::write(source.path().join("dist/bundle.js"), code).unwrap();
-        f.host.install(source.path(), false).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nsh-build");
+        f.host.install(&source, false).unwrap();
         f.host.enable("built").unwrap();
         let (mut app, _connection) = open(&f.host, &Target::page("built", "main"));
         app.wait_for("page main").unwrap();
+        app.press("Ask").unwrap();
+        app.wait_for("version 1.0.0").unwrap();
     }
 
     #[test]

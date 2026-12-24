@@ -22,6 +22,12 @@
 //! | `url.open` | `url` | `open_url` |
 //! | `palette.respond` | `query` (its number), `rows` | `palette` |
 //!
+//! Notifications and links are limited to 5 each in 10 seconds, and so are the pages and panels an
+//! extension's commands open, to 20: past that a call fails with `rate_limited` (a command with
+//! `failed`). An uncaught error in the background is reported to the app, and an instance with more
+//! than 20 in 10 seconds is stopped; it starts again with the next event, 5 seconds later at the
+//! earliest.
+//!
 //! The app's events are in [`event`]. `host.params` holds, from the start, `api`, `surface`
 //! (`kind`, `id`, `params`), `extension`, `settings` and `theme`.
 //!

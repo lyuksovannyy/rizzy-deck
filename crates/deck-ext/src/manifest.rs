@@ -66,7 +66,8 @@ pub struct Manifest {
     /// An image file in the directory ("icon.svg") or the name of one of the app's icons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// The code: one TSX, TS, JSX or JS module, or the `bundle.js` that `nsh build` makes.
+    /// The code, in one file: a TSX, TS, JSX or JS module, or the `bundle.js` that `nsh build`
+    /// makes. Other files of a build are not loaded, see [`EntryKind::Bundle`].
     pub entry: String,
     /// What it may reach.
     #[serde(default)]
@@ -232,6 +233,10 @@ pub struct ViewSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     /// An ES module that runs as it is, such as the `bundle.js` of `nsh build`.
+    ///
+    /// Only this file is read: no chunks (do not build with `--split`) and no `assets/`, so
+    /// images and fonts the code imports are not found. `nsh build` does not know `deck/ui`
+    /// either; bundled code calls the app with `host.call("deck", ...)`, see [`crate::api`].
     Bundle,
     /// TSX, TS or JSX, compiled when it is loaded. One module: it imports only `nsh`, `nsh/*` and
     /// `deck/ui`.
@@ -760,6 +765,11 @@ pub(crate) mod tests {
                 supported: 1
             })
         );
+        let typo = json!({"key": "a", "title": "A", "type": "toggle", "defualt": true});
+        assert!(error(json!({ "settings": [typo] })).contains("defualt"));
+        // `min` is a field of another type.
+        let foreign = json!({"key": "a", "title": "A", "type": "text", "min": 1});
+        assert!(error(json!({ "settings": [foreign] })).contains("min"));
         let message = Manifest::parse("{\n  \"id\": \n}").unwrap_err().to_string();
         assert!(message.contains("line 3"), "{message}");
     }

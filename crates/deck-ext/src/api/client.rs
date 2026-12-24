@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use super::{API_VERSION, ApiError, ErrorCode, PaletteRow, event};
 use crate::capability::HOST_FUNCTION;
-use crate::extension::LaunchParams;
+use crate::code::LaunchParams;
 use crate::host::SurfaceKind;
 
 /// Calls `method` and returns its result.

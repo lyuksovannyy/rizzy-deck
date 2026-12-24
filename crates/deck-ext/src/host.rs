@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use deck_core::bus::Bus;
@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::api::{PaletteRow, event};
-use crate::code::{BuiltIn, Source, runs_scripts};
+use crate::code::{BuiltIn, OnPanic, Source, runs_scripts, watch_panics};
+use crate::data::ExtensionData;
 use crate::error::{ExtError, ManifestError};
 use crate::extension::{Answers, Connection, Extension, Shared, Worker, lock};
 use crate::manifest::{Manifest, RowAction};
@@ -93,12 +94,10 @@ impl Target {
     }
 }
 
-/// What the app is asked to do, or told.
+/// What the app is asked to do, or told. That the extensions themselves changed is told by
+/// [`ExtensionHost::changes`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEvent {
-    /// Extensions were added, removed, enabled or disabled: read
-    /// [`ExtensionHost::extensions`] again.
-    Changed,
     /// Show a page or panel.
     Show(Target),
     /// Show a notification.
@@ -124,7 +123,8 @@ pub enum HostEvent {
         /// The text.
         text: String,
     },
-    /// An extension's background instance failed. A failing page shows its error itself.
+    /// An extension's background instance failed, or an error in it was not caught. Repeated
+    /// errors are told once. A failing page shows its error itself.
     Failed {
         /// Which extension.
         extension: String,
@@ -252,10 +252,27 @@ struct Inner {
     store: Mutex<Store>,
     listed: RwLock<Vec<ExtensionInfo>>,
     loaded: RwLock<BTreeMap<String, Arc<Extension>>>,
+    /// What each extension keeps, while something uses it: engines of an extension that is not
+    /// loaded any more may still.
+    data: Mutex<BTreeMap<String, Weak<ExtensionData>>>,
     query: AtomicU64,
 }
 
-/// The extensions of the app. Clones are the same host.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The registry outlives the host; the commands must not.
+        let loaded = self
+            .loaded
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for extension in loaded.values() {
+            extension.unload();
+        }
+    }
+}
+
+/// The extensions of the app. Clones are the same host; the last one that goes ends the extensions
+/// and takes their commands out of the registry, so a registry has one host at a time.
 #[derive(Clone)]
 pub struct ExtensionHost(Arc<Inner>);
 
@@ -270,11 +287,16 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 impl ExtensionHost {
     /// Opens the store below `paths` and loads the enabled extensions, `builtins` among them.
     /// Contributed commands go to `registry`.
+    ///
+    /// The first call also adds a panic hook to the process, which is how a panic of an extension
+    /// in Rust is noticed. An app with a hook of its own sets it before, or calls the one it
+    /// replaces ([`std::panic::take_hook`]).
     pub fn new(
         paths: &Paths,
         registry: CommandRegistry,
         builtins: &[BuiltIn],
     ) -> Result<Self, ExtError> {
+        watch_panics();
         let worker = |name| {
             Worker::start(name).map_err(|error| ExtError::Start {
                 extension: name.to_owned(),
@@ -289,6 +311,7 @@ impl ExtensionHost {
             shared: Arc::new(Shared {
                 registry,
                 events: Bus::new(),
+                changed: Bus::with_capacity(1),
                 theme: RwLock::default(),
                 commands: worker("ext-commands")?,
                 runtime: worker("ext-runtime")?,
@@ -297,6 +320,7 @@ impl ExtensionHost {
             store: Mutex::new(Store::open(paths)?),
             listed: RwLock::default(),
             loaded: RwLock::default(),
+            data: Mutex::default(),
             query: AtomicU64::new(0),
         }));
         host.reload()?;
@@ -307,6 +331,13 @@ impl ExtensionHost {
     /// notifications, URLs and pages fail.
     pub fn events(&self) -> Receiver<HostEvent> {
         self.0.shared.events.subscribe()
+    }
+
+    /// Receives a message after extensions were added, removed, enabled or disabled: read
+    /// [`ExtensionHost::extensions`] again then. Several changes may come as one message; none
+    /// is lost.
+    pub fn changes(&self) -> Receiver<()> {
+        self.0.shared.changed.subscribe()
     }
 
     /// The directory extensions are installed in.
@@ -383,19 +414,25 @@ impl ExtensionHost {
         Ok(Arc::new(manifest))
     }
 
-    /// Removes an installed extension, and with `data` its settings and storage.
+    /// Removes an installed extension, and with `data` its settings and storage: instances that
+    /// still run then keep nothing more. Blocks while files are written and removed.
     pub fn uninstall(&self, id: &str, data: bool) -> Result<(), ExtError> {
         let mut store = lock(&self.0.store);
         if self.is_builtin(id) {
             return Err(ExtError::BuiltIn(id.to_owned()));
         }
-        // Before its files go: it may be writing to its data.
-        let running = self.loaded(id).ok();
         self.unload(id);
-        if data && let Some(running) = running {
-            running.clear_storage();
-        }
-        let removed = store.uninstall(id, data);
+        let removed = store.uninstall(id).and_then(|()| {
+            if !data {
+                return Ok(());
+            }
+            // First, since a page on the screen may be writing.
+            let used = lock(&self.0.data).remove(id).and_then(|d| d.upgrade());
+            if let Some(used) = used {
+                used.discard();
+            }
+            store.remove_data(id)
+        });
         self.sync(&store, None)?;
         removed
     }
@@ -409,6 +446,17 @@ impl ExtensionHost {
         if let Some(old) = old {
             old.unload();
         }
+    }
+
+    /// What the extension keeps: the same for all that use it at one time.
+    fn data(&self, store: &Store, id: &str) -> Arc<ExtensionData> {
+        let mut used = lock(&self.0.data);
+        if let Some(data) = used.get(id).and_then(Weak::upgrade) {
+            return data;
+        }
+        let data = Arc::new(ExtensionData::open(store.data_dir(id)));
+        used.insert(id.to_owned(), Arc::downgrade(&data));
+        data
     }
 
     /// Makes what runs match the store. `restart` is loaded anew even when it looks unchanged.
@@ -480,13 +528,13 @@ impl ExtensionHost {
             }
         }
         for (id, (manifest, source)) in wanted {
-            let extension =
-                Extension::new(manifest, source, store.data_dir(&id), self.0.shared.clone());
+            let data = self.data(store, &id);
+            let extension = Extension::new(manifest, source, data, self.0.shared.clone());
             write(&self.0.loaded).insert(id, extension.clone());
             extension.register_commands();
         }
         *write(&self.0.listed) = listed;
-        self.0.shared.events.publish(HostEvent::Changed);
+        self.0.shared.changed.publish(());
         Ok(())
     }
 
@@ -643,8 +691,13 @@ impl ExtensionHost {
         &self,
         target: &Target,
     ) -> Result<(nsh_engine::EngineConfig, Connection), ExtError> {
-        self.loaded(&target.extension)?
-            .engine_config(target.kind, &target.id, &target.params)
+        let on_panic = OnPanic::new(|message| log::error!("{message}"));
+        self.loaded(&target.extension)?.engine_config(
+            target.kind,
+            &target.id,
+            &target.params,
+            on_panic,
+        )
     }
 
     /// Whether the extension's background instance runs now.
@@ -670,9 +723,11 @@ fn wants_query(manifest: &Manifest, text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::api::Channel;
-    use crate::api::{ErrorCode, Handler};
+    use crate::api::{ErrorCode, Handler, client};
     use crate::manifest::tests::manifest_json;
     use deck_core::command::{Command, CommandError};
+    use nsh_core::prelude::*;
+    use nsh_core::storage::StorageBackend;
 
     const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -721,8 +776,18 @@ mod tests {
         connection: Connection,
     }
 
-    fn no_root() -> nsh_core::element::Root {
-        nsh_core::element::Root::of::<crate::color_tools::ColorTools>()
+    /// Does what its command's id says, badly.
+    #[component]
+    fn Clumsy() -> impl IntoElement {
+        on_host_event(event::COMMAND, |data| match data["id"].as_str().unwrap() {
+            "listener" => panic!("dropped it at once"),
+            "task" => drop(spawn(async { panic!("dropped it later") })),
+            _ => client::detach(async {
+                client::notify("ran", "").await?;
+                Ok(Value::Null)
+            }),
+        });
+        view()
     }
 
     /// A host with one extension, "demo", whose manifest has the fields of `extra`.
@@ -745,7 +810,7 @@ mod tests {
         let manifest = manifest_json(extra).to_string();
         let builtin = BuiltIn {
             manifest: Box::leak(manifest.into_boxed_str()),
-            root: no_root,
+            root: nsh_core::element::Root::of::<Clumsy>,
         };
         let paths = Paths::with_root(root.path());
         let host = ExtensionHost::new(&paths, registry.clone(), &[builtin]).unwrap();
@@ -858,6 +923,84 @@ mod tests {
         let got: Vec<_> = events.drain().collect();
         assert_eq!(got.len(), 5);
         assert!(matches!(&got[4], HostEvent::OpenUrl { url, .. } if url == "https://example.com/"));
+        for _ in 0..4 {
+            assert_eq!(open("https://example.com/"), Ok(Value::Null));
+        }
+        assert_eq!(open("https://example.com/"), Err(ErrorCode::RateLimited));
+    }
+
+    #[test]
+    fn an_extension_cannot_flood_the_app_with_pages_or_hide_a_change() {
+        let f = fixture(json!({
+            "pages": [{"id": "main", "title": "Main"}],
+            "commands": [
+                {"id": "open", "title": "Open", "action": {"type": "page", "page": "main"}}
+            ]
+        }));
+        let (events, changes) = (f.host.events(), f.host.changes());
+        let open = Invocation::new("ext.demo.open");
+        let shown = (0..100).filter(|_| f.registry.invoke(&open).is_ok());
+        assert_eq!(shown.count(), 20);
+        // Even a queue that something else filled does not take the place of a change.
+        while f.host.0.shared.events.dropped() == 0 {
+            let _ = f.host.loaded("demo").unwrap().publish(HostEvent::Copy {
+                extension: "demo".to_owned(),
+                text: String::new(),
+            });
+        }
+        f.host.disable("demo").unwrap();
+        f.host.enable("demo").unwrap();
+        assert_eq!(changes.drain().count(), 1, "two changes, one message");
+        drop(events);
+    }
+
+    #[test]
+    fn a_panic_in_the_background_is_told_and_the_next_command_restarts_it() {
+        for id in ["listener", "task"] {
+            let f = fixture(json!({
+                "capabilities": {"notifications": true, "palette": true},
+                "commands": [
+                    {"id": "listener", "title": "L"},
+                    {"id": "task", "title": "T"},
+                    {"id": "go", "title": "Go"}
+                ]
+            }));
+            let events = f.host.events();
+            let invoke = |id: &str| {
+                f.registry
+                    .invoke(&Invocation::new(format!("ext.demo.{id}").as_str()))
+            };
+            invoke(id).unwrap();
+            let event = events.recv_timeout(TIMEOUT).unwrap();
+            assert!(
+                matches!(&event, HostEvent::Failed { message, .. } if message.contains("dropped it")),
+                "{event:?}"
+            );
+            // Refused aloud, but a key press in the palette is no reason for a message.
+            let refused = invoke("go").unwrap_err().to_string();
+            assert!(refused.contains("a moment ago"), "{refused}");
+            assert!(f.host.query_palette("x").recv().is_none());
+            assert!(events.is_empty());
+
+            std::thread::sleep(crate::extension::RESTART_DELAY);
+            invoke("go").unwrap();
+            let event = events.recv_timeout(TIMEOUT).unwrap();
+            assert!(
+                matches!(&event, HostEvent::Notify { title, .. } if title == "ran"),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_commands_go_with_the_last_host() {
+        let f = fixture(json!({"commands": [{"id": "go", "title": "Go"}]}));
+        let clone = f.host.clone();
+        drop(f.host);
+        assert!(f.registry.get("ext.demo.go").is_some());
+        drop(clone);
+        assert!(f.registry.get("ext.demo.go").is_none());
+        assert_eq!(f.registry.list().len(), 3, "other commands stay");
     }
 
     #[test]
@@ -1044,9 +1187,12 @@ mod tests {
         };
         assert!(body.starts_with('#'), "{body}");
         // Every instance has this same storage.
-        let (dir, storage) = host.loaded("color-tools").unwrap().storage();
-        assert_eq!(storage.load().unwrap()["saved"], format!("[\"{body}\"]"));
-        assert_eq!(dir, root.path().join("data/extension-data/color-tools/nsh"));
+        let data = &host.loaded("color-tools").unwrap().data;
+        assert_eq!(data.load().unwrap()["saved"], format!("[\"{body}\"]"));
+        assert_eq!(
+            data.storage_dir(),
+            root.path().join("data/extension-data/color-tools/nsh")
+        );
     }
 
     #[cfg(not(feature = "tsx"))]

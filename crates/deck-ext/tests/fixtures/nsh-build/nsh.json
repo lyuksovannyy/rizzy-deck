@@ -1,0 +1,6 @@
+{
+  "name": "Built",
+  "id": "com.example.built",
+  "entry": "src/App.tsx",
+  "capabilities": { "host": ["deck"] }
+}

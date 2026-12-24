@@ -35,9 +35,14 @@
 //! # TSX
 //!
 //! With the cargo feature `tsx`, the entry of an installed extension may be TSX, TypeScript or
-//! JavaScript. It is one module that imports only `nsh`, `nsh/*` and `deck/ui`; larger ones are
-//! bundled with `nsh build`. Without the feature those extensions are listed as
-//! [broken](ExtensionState::Broken), with the reason, and the ones in Rust work.
+//! JavaScript. It is one module that imports only `nsh`, `nsh/*` and `deck/ui`. Without the feature
+//! those extensions are listed as [broken](ExtensionState::Broken), with the reason, and the ones
+//! in Rust work.
+//!
+//! An extension of several modules is bundled with `nsh build`, and its entry is the `bundle.js`
+//! that writes. The app reads that one file: chunks (`--split`), `assets/` and the bytecode are
+//! not supported, and since `nsh build` does not know `deck/ui`, bundled code uses `nsh`,
+//! `nsh/base` and `host.call("deck", ...)` instead.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -46,9 +51,11 @@ pub mod api;
 mod capability;
 mod code;
 pub mod color_tools;
+mod data;
 mod error;
 mod extension;
 mod host;
+mod limit;
 pub mod manifest;
 pub mod settings;
 mod store;
