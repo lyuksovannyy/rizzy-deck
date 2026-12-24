@@ -2,12 +2,15 @@ use super::*;
 use crate::decode::SoundReader;
 use crate::testing::{constant_wav, ramp_wav};
 use std::path::Path;
+use std::time::Instant;
 
 const RATE: u32 = 48_000;
 
 fn player(change: impl FnOnce(&mut PlayerConfig)) -> Player {
     let mut config = PlayerConfig {
         progress_interval: Duration::from_millis(5),
+        // Most tests do not render all the time, and must not depend on how fast they are.
+        stall_timeout: None,
         ..PlayerConfig::default()
     };
     change(&mut config);
@@ -385,6 +388,175 @@ fn an_output_that_goes_away_or_stalls_ends_its_voices() {
     // Nobody calls the renderer any more.
     let id = player.play(&request).unwrap();
     assert_eq!(finished(&events, id), EndReason::NoOutput);
+}
+
+#[test]
+fn a_stalled_output_does_not_hold_up_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = constant_wav(dir.path(), "c.wav", 0.5, 480);
+    let player = player(|config| config.stall_timeout = Some(Duration::from_millis(500)));
+    let request = loaded(&player, &file);
+    let mut monitor = player.renderer(Target::Monitor);
+    let mut microphone = player.renderer(Target::Microphone);
+    let clip = || {
+        let stamp = Stamp::of(&file).unwrap();
+        player.inner().clips.get(&file, stamp).unwrap()
+    };
+    let play = |monitor: &mut Renderer| {
+        // More than its queue holds; what the microphone does not take must not matter.
+        for i in 0..MAX_VOICES * 2 + 50 {
+            render(monitor, 1);
+            player.play(&request).unwrap();
+            assert_eq!(render(monitor, 480)[200], 0.5, "{i}");
+        }
+    };
+    // The microphone has just been made, so it may still start.
+    play(&mut monitor);
+    thread::sleep(Duration::from_millis(600));
+    // Now it counts as not running. What it never took is freed, and it gets nothing new.
+    wait_until("ending", || player.voices().is_empty());
+    wait_until("freeing", || Arc::strong_count(&clip()) == 2);
+    play(&mut monitor);
+    assert!(player.voices().is_empty());
+    render(&mut monitor, 1);
+    player.play(&request).unwrap();
+    assert_eq!(player.voices()[0].targets, Targets::Monitor);
+    render(&mut monitor, 480);
+    let only_others = PlayRequest {
+        targets: Targets::Microphone,
+        ..request.clone()
+    };
+    assert!(matches!(
+        player.play(&only_others),
+        Err(PlayError::NoOutput)
+    ));
+
+    // It is back as soon as it renders again.
+    assert!(render(&mut microphone, 480).iter().all(|&s| s == 0.0));
+    render(&mut monitor, 1);
+    player.play(&request).unwrap();
+    assert_eq!(player.voices()[0].targets, Targets::Both);
+    assert_eq!(render(&mut microphone, 480)[200], 0.5);
+}
+
+#[test]
+fn a_full_queue_is_an_error_only_without_another_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = constant_wav(dir.path(), "c.wav", 0.5, 480);
+    let player = player(|_| {});
+    let request = loaded(&player, &file);
+    let _microphone = player.renderer(Target::Microphone);
+    for _ in 0..MAX_VOICES * 2 {
+        player.play(&request).unwrap();
+    }
+    assert!(matches!(
+        player.play(&request),
+        Err(PlayError::OutputBusy(Target::Microphone))
+    ));
+    let mut monitor = player.renderer(Target::Monitor);
+    player.play(&request).unwrap();
+    assert_eq!(render(&mut monitor, 480)[200], 0.5);
+}
+
+#[test]
+fn a_paused_voice_waits_for_a_stalled_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = constant_wav(dir.path(), "c.wav", 0.5, 4_800);
+    let player = player(|config| config.stall_timeout = Some(Duration::from_millis(200)));
+    let request = loaded(&player, &file);
+    let mut monitor = player.renderer(Target::Monitor);
+    let id = player.play(&request).unwrap();
+    assert!(player.pause(id));
+    thread::sleep(Duration::from_millis(400));
+    render(&mut monitor, 1);
+    assert!(player.resume(id));
+    assert_eq!(render(&mut monitor, 480)[200], 0.5);
+}
+
+#[test]
+fn resuming_never_ends_a_voice() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = constant_wav(dir.path(), "c.wav", 0.5, 480);
+    let player = player(|_| {});
+    let request = PlayRequest {
+        looped: true,
+        ..loaded(&player, &file)
+    };
+    let mut monitor = player.renderer(Target::Monitor);
+    let id = player.play(&request).unwrap();
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut out = [0.0; 2];
+            while !done.load(Ordering::Relaxed) {
+                monitor.render(&mut out, 2, RATE);
+            }
+        });
+        // Let the fade reach zero once; then every pause is quickly there again.
+        player.pause(id);
+        thread::sleep(Duration::from_millis(5));
+        player.resume(id);
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until && player.is_voice_active(id) {
+            player.pause(id);
+            thread::sleep(Duration::from_micros(200));
+            player.resume(id);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert!(player.is_voice_active(id));
+}
+
+#[test]
+fn zero_voices_means_silence_at_any_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    // One ends right after a block, so that it is only left in the converter's history.
+    for frames in [500, 512, 513] {
+        let file = constant_wav(dir.path(), "c.wav", 0.5, frames);
+        let player = player(|_| {});
+        let mut monitor = player.renderer(Target::Monitor);
+        player.play(&loaded(&player, &file)).unwrap();
+        for (rate, size) in [(44_100, 64), (44_100, 1), (96_000, 7), (22_050, 3)] {
+            let mut monitor_calls = 0;
+            let mut last = 1;
+            while last > 0 {
+                let mut out = vec![9.0; size * 2];
+                last = monitor.render(&mut out, 2, rate);
+                assert!(last > 0 || out.iter().all(|&s| s == 0.0), "{frames} {rate}");
+                monitor_calls += 1;
+                assert!(monitor_calls < 5_000);
+            }
+            player.play(&loaded(&player, &file)).unwrap();
+            render(&mut monitor, 1);
+        }
+    }
+}
+
+#[test]
+fn a_streamed_sound_has_progress_when_its_length_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = constant_wav(dir.path(), "c.wav", 0.5, 48_000 * 3);
+    let player = player(|config| {
+        config.memory_limit = Duration::ZERO;
+        config.stream_buffer = Duration::from_millis(100);
+    });
+    let mut monitor = player.renderer(Target::Monitor);
+    let mut request = request(&file);
+    // A little wrong, as a stated length can be.
+    request.duration = Some(Duration::from_millis(3_100));
+    player.play(&request).unwrap();
+    wait_until("the start", || {
+        render(&mut monitor, 480);
+        player.voices()[0].position > Duration::ZERO
+    });
+    let info = player.voices().remove(0);
+    assert_eq!(info.duration, request.duration);
+    assert!(info.progress().is_some_and(|p| p > 0.0 && p < 0.5));
+    wait_until("the end", || {
+        render(&mut monitor, 480);
+        let voices = player.voices();
+        voices.is_empty() || voices[0].duration == Some(Duration::from_secs(3))
+    });
 }
 
 #[test]

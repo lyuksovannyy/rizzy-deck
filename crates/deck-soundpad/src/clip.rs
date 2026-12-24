@@ -48,8 +48,8 @@ impl Stamp {
 }
 
 enum Entry {
-    /// Queued or being decoded.
-    Loading,
+    /// Being decoded. Removing this entry tells the decoding thread that nobody wants the result.
+    Loading(Load),
     Ready {
         clip: Arc<Clip>,
         last_used: u64,
@@ -61,6 +61,8 @@ enum Entry {
 #[derive(Default)]
 struct Entries {
     map: HashMap<PathBuf, (Stamp, Entry)>,
+    /// Files waiting for the loader thread.
+    queued: HashMap<PathBuf, Load>,
     bytes: usize,
     clock: u64,
 }
@@ -69,6 +71,13 @@ impl Entries {
     fn remove(&mut self, path: &Path) {
         if let Some((_, Entry::Ready { clip, .. })) = self.map.remove(path) {
             self.bytes -= clip.bytes();
+        }
+    }
+
+    fn is_loading(&self, path: &Path, stamp: Stamp) -> Option<Load> {
+        match self.map.get(path) {
+            Some((known, Entry::Loading(why))) if *known == stamp => Some(*why),
+            _ => None,
         }
     }
 }
@@ -84,12 +93,12 @@ pub(crate) struct ClipCache {
 }
 
 /// Why a clip is being loaded.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Load {
-    /// It was played: make room for it.
-    Wanted,
     /// It might be played: only while there is room.
     Ahead,
+    /// It was played: make room for it.
+    Wanted,
 }
 
 impl ClipCache {
@@ -117,28 +126,65 @@ impl ClipCache {
         }
     }
 
-    /// Notes that a file is about to be loaded; `false` if there is nothing to do for it.
-    pub(crate) fn begin(&self, path: &Path, stamp: Stamp, why: Load) -> bool {
+    /// Notes that the loader thread should load a file. Returns whether it has to be told; `false`
+    /// means that it knows already.
+    pub(crate) fn queue(&self, path: &Path, why: Load) -> bool {
         let mut entries = self.entries.lock();
-        if entries
-            .map
-            .get(path)
-            .is_some_and(|(known, _)| *known == stamp)
-        {
+        if let Some(queued) = entries.queued.get_mut(path) {
+            *queued = why.max(*queued);
             return false;
+        }
+        entries.queued.insert(path.to_owned(), why);
+        true
+    }
+
+    /// Takes a file off the queue to load it; `false` if there is nothing to do for it.
+    pub(crate) fn begin_queued(&self, path: &Path, stamp: Option<Stamp>) -> bool {
+        let mut entries = self.entries.lock();
+        // Not there any more when it was forgotten in the meantime.
+        let (Some(why), Some(stamp)) = (entries.queued.remove(path), stamp) else {
+            return false;
+        };
+        match entries.map.get_mut(path) {
+            Some((known, entry)) if *known == stamp => {
+                if let Entry::Loading(known) = entry {
+                    *known = why.max(*known);
+                }
+                return false;
+            }
+            _ => {}
         }
         if why == Load::Ahead && entries.bytes >= self.budget {
             return false;
         }
         entries.remove(path);
-        entries.map.insert(path.to_owned(), (stamp, Entry::Loading));
+        entries
+            .map
+            .insert(path.to_owned(), (stamp, Entry::Loading(why)));
         true
     }
 
-    /// Decodes a file announced with [`Self::begin`]. Returns whether it is in memory now.
-    pub(crate) fn load(&self, path: &Path, stamp: Stamp, why: Load) -> Result<bool, DecodeError> {
+    /// Announces a file to load right now, even if another thread is at it or it failed before.
+    pub(crate) fn begin(&self, path: &Path, stamp: Stamp) {
+        let mut entries = self.entries.lock();
+        entries.remove(path);
+        entries
+            .map
+            .insert(path.to_owned(), (stamp, Entry::Loading(Load::Wanted)));
+    }
+
+    /// Decodes an announced file. Returns whether it is in memory now.
+    ///
+    /// If the file was forgotten or replaced in the meantime, the result is thrown away.
+    pub(crate) fn load(&self, path: &Path, stamp: Stamp) -> Result<bool, DecodeError> {
         let decoded = guard(path, || self.decode(path));
         let mut entries = self.entries.lock();
+        let Some(why) = entries.is_loading(path, stamp) else {
+            // Two threads may have loaded it at once.
+            let ready = matches!(entries.map.get(path),
+                Some((known, Entry::Ready { .. })) if *known == stamp);
+            return decoded.map(|_| ready);
+        };
         entries.remove(path);
         let clip = match decoded {
             Ok(Some(samples)) => Clip {
@@ -194,9 +240,11 @@ impl ClipCache {
         Ok(Some(samples))
     }
 
-    /// Forgets a file, for example because it was deleted.
+    /// Forgets a file, for example because it was deleted, also while it is queued or decoded.
     pub(crate) fn forget(&self, path: &Path) {
-        self.entries.lock().remove(path);
+        let mut entries = self.entries.lock();
+        entries.queued.remove(path);
+        entries.remove(path);
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -209,9 +257,12 @@ mod tests {
     use super::*;
     use crate::testing::constant_wav;
 
+    fn begin(cache: &ClipCache, path: &Path, why: Load) -> bool {
+        cache.queue(path, why) && cache.begin_queued(path, Stamp::of(path).ok())
+    }
+
     fn load(cache: &ClipCache, path: &Path, why: Load) -> bool {
-        let stamp = Stamp::of(path).unwrap();
-        cache.begin(path, stamp, why) && cache.load(path, stamp, why).unwrap()
+        begin(cache, path, why) && cache.load(path, Stamp::of(path).unwrap()).unwrap()
     }
 
     fn cached(cache: &ClipCache, path: &Path) -> bool {
@@ -245,9 +296,51 @@ mod tests {
         let cache = ClipCache::new(48_000, 1_000, usize::MAX);
         assert!(!load(&cache, &path, Load::Wanted));
         // Known to be too long, so it is not decoded again.
-        assert!(!cache.begin(&path, Stamp::of(&path).unwrap(), Load::Wanted));
+        assert!(!begin(&cache, &path, Load::Wanted));
         constant_wav(dir.path(), "a.wav", 0.1, 500);
         assert!(!cached(&cache, &path));
         assert!(load(&cache, &path, Load::Wanted) && cached(&cache, &path));
+    }
+
+    #[test]
+    fn a_file_forgotten_before_it_is_loaded_stays_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = constant_wav(dir.path(), "a.wav", 0.1, 100);
+        let stamp = Stamp::of(&path).unwrap();
+        let cache = ClipCache::new(48_000, 1_000, usize::MAX);
+        // While it is decoded.
+        assert!(begin(&cache, &path, Load::Ahead));
+        cache.forget(&path);
+        assert!(!cache.load(&path, stamp).unwrap());
+        cache.begin(&path, stamp);
+        cache.forget(&path);
+        assert!(!cache.load(&path, stamp).unwrap());
+        // While it waits.
+        assert!(cache.queue(&path, Load::Ahead));
+        cache.forget(&path);
+        assert!(!cache.begin_queued(&path, Some(stamp)));
+        assert_eq!(cache.bytes(), 0);
+        assert!(!cached(&cache, &path));
+        // And it can come back.
+        assert!(load(&cache, &path, Load::Ahead) && cached(&cache, &path));
+    }
+
+    #[test]
+    fn two_threads_loading_one_file_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a", "b"].map(|name| constant_wav(dir.path(), name, 0.1, 100));
+        let stamp = Stamp::of(&files[1]).unwrap();
+        // Room for one clip.
+        let cache = ClipCache::new(48_000, 1_000, 900);
+        assert!(load(&cache, &files[0], Load::Ahead));
+        cache.forget(&files[0]);
+        assert!(begin(&cache, &files[1], Load::Ahead));
+        assert!(load(&cache, &files[0], Load::Ahead));
+        // Now it is wanted, so whoever finishes first makes room.
+        cache.begin(&files[1], stamp);
+        assert!(cache.load(&files[1], stamp).unwrap());
+        assert!(cache.load(&files[1], stamp).unwrap());
+        assert_eq!(cache.bytes(), 800);
+        assert!(cached(&cache, &files[1]) && !cached(&cache, &files[0]));
     }
 }

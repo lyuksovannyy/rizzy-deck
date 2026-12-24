@@ -52,11 +52,12 @@
 //! * **Short files** are decoded, resampled and kept in memory ahead of time. **Long ones**, and short
 //!   ones that are not loaded yet, are decoded by a thread for each output while they play, so
 //!   [`Player::play`] never waits for a disk or a decoder.
-//! * [`Renderer::render`] never allocates, frees, locks, waits or logs. What it is done with travels back
-//!   to be freed elsewhere. A test counts allocations to keep it that way.
+//! * [`Renderer::render`] never allocates, frees, waits or logs. What it is done with travels back to be
+//!   freed elsewhere. A test counts allocations to keep it that way.
 //! * **No clicks**: starting, stopping, pausing, trimmed loops and volume changes all have short ramps on
 //!   top of a sound's own linear fades. A whole file that loops is joined as it is.
-//! * An output that is not running cannot hold a voice forever: see [`PlayerConfig::stall_timeout`].
+//! * An output that is not running gets no voices and cannot hold one forever: see
+//!   [`PlayerConfig::stall_timeout`]. So keep rendering while nothing plays.
 //!
 //! # Files
 //!

@@ -11,6 +11,7 @@ pub use render::Renderer;
 use crate::clip::{Clip, ClipCache, Load, Stamp};
 use crate::decode::{DecodeError, duration_to_frames, frames_to_duration};
 use crate::model::{Sound, SoundId, Target, Targets};
+use crate::resample::RATES;
 use deck_core::prelude::Bus;
 use parking_lot::Mutex;
 use render::{OutputShared, Ramps, RendererParts, Source, Tap};
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use stream::StreamJob;
 use voice::{AtomicF32, Control, Envelope, VoiceShared};
 
@@ -67,8 +68,9 @@ pub struct PlayerConfig {
     pub stop_fade: Duration,
     /// How often [`PlayerEvent::Progress`] is sent, and how soon the end of a sound is noticed.
     pub progress_interval: Duration,
-    /// After this long without a render call, an output counts as not running, and voices that only
-    /// wait for it end with [`EndReason::NoOutput`]. `None` waits forever.
+    /// After this long without a render call, an output counts as not running: it gets no new voices
+    /// until it is called again, and voices that only wait for it end with [`EndReason::NoOutput`].
+    /// `None` waits forever.
     pub stall_timeout: Option<Duration>,
 }
 
@@ -113,6 +115,9 @@ pub struct PlayRequest {
     pub looped: bool,
     /// Which outputs hear it.
     pub targets: Targets,
+    /// How long the part between the trim points is, if that is known. Only for
+    /// [`VoiceInfo::duration`]: a streamed file does not tell before it has been read to its end.
+    pub duration: Option<Duration>,
 }
 
 impl PlayRequest {
@@ -128,6 +133,7 @@ impl PlayRequest {
             fade_out: Duration::ZERO,
             looped: false,
             targets: Targets::Both,
+            duration: None,
         }
     }
 
@@ -141,6 +147,7 @@ impl PlayRequest {
             fade_out: sound.fade_out,
             looped: sound.looped,
             targets: sound.targets,
+            duration: sound.duration(),
             ..Self::new(sound.id.clone(), file)
         }
     }
@@ -157,8 +164,8 @@ pub enum PlayError {
         /// What went wrong.
         source: std::io::Error,
     },
-    /// No renderer exists for any output the sound should go to.
-    #[error("no audio output is connected for this sound")]
+    /// No output the sound should go to has a renderer that is being called.
+    #[error("no audio output is running for this sound")]
     NoOutput,
     /// All voices are taken and the policy is [`VoicePolicy::Refuse`].
     #[error("all {0} voices are playing")]
@@ -166,8 +173,8 @@ pub enum PlayError {
     /// The trim leaves nothing to play.
     #[error("nothing is left of the sound between its trim points")]
     EmptyRange,
-    /// An output has stopped taking voices.
-    #[error("the {0:?} output is not running")]
+    /// More sounds were started than the output, the only one left for this sound, has taken.
+    #[error("the {0:?} output is not taking more sounds")]
     OutputBusy(Target),
     /// The system refused another thread.
     #[error("cannot start a decoder thread: {0}")]
@@ -200,7 +207,8 @@ pub struct VoiceInfo {
     pub targets: Targets,
     /// How far into the trimmed sound it is.
     pub position: Duration,
-    /// The length of the trimmed sound; `None` until a streamed file has told.
+    /// The length of the trimmed sound; `None` for a streamed file that has not been read to its end,
+    /// unless [`PlayRequest::duration`] told.
     pub duration: Option<Duration>,
     /// Whether it starts over at the end.
     pub looped: bool,
@@ -251,7 +259,6 @@ struct Voice {
     shared: Arc<VoiceShared>,
     targets: Targets,
     looped: bool,
-    started: Instant,
     /// The rate-independent fade when stopped.
     stop_fade: u32,
     /// Set by whoever ends it early.
@@ -294,8 +301,18 @@ struct Output {
     taps: Producer<Tap>,
     garbage: Consumer<Tap>,
     shared: Arc<OutputShared>,
-    last_beat: u64,
-    beat_at: Instant,
+}
+
+impl Output {
+    /// Whether the renderer still exists.
+    fn is_connected(&self) -> bool {
+        !self.garbage.is_abandoned()
+    }
+
+    fn is_running(&self, stall_timeout: Option<Duration>) -> bool {
+        let idle = self.shared.idle_time();
+        self.is_connected() && stall_timeout.is_none_or(|max| idle <= max)
+    }
 }
 
 #[derive(Default)]
@@ -315,7 +332,8 @@ struct Inner {
     events: Bus<PlayerEvent>,
     quit: AtomicBool,
     wake: flume::Sender<()>,
-    loads: flume::Sender<Option<(PathBuf, Load)>>,
+    /// Files that are queued in `clips`, or `None` to end the loader thread.
+    loads: flume::Sender<Option<PathBuf>>,
 }
 
 /// Plays sounds. Clones control the same player.
@@ -353,7 +371,7 @@ impl Player {
     /// Starts the threads that load sounds and send events. No audio device is opened: give each
     /// output's callback a [`Renderer`].
     pub fn new(mut config: PlayerConfig) -> std::io::Result<Self> {
-        config.sample_rate = config.sample_rate.max(8_000);
+        config.sample_rate = config.sample_rate.clamp(8_000, *RATES.end());
         config.max_voices = config.max_voices.clamp(1, MAX_VOICES);
         config.progress_interval = config.progress_interval.max(Duration::from_millis(5));
         let (wake, woken) = flume::bounded(1);
@@ -414,15 +432,12 @@ impl Player {
         let slots = MAX_VOICES * 2;
         let (taps, incoming) = RingBuffer::new(slots);
         let (garbage_tx, garbage) = RingBuffer::new(slots * 2);
-        let shared = Arc::new(OutputShared {
-            beat: Default::default(),
-            volume: AtomicF32::new(inner.volumes[target.index()].load()),
-        });
+        let volume = inner.volumes[target.index()].load();
+        let shared = Arc::new(OutputShared::new(volume, incoming));
         let rate = inner.config.sample_rate as f32;
         let renderer = Renderer::new(RendererParts {
             target,
             sample_rate: inner.config.sample_rate,
-            incoming,
             garbage: garbage_tx,
             slots,
             shared: shared.clone(),
@@ -436,8 +451,6 @@ impl Player {
             taps,
             garbage,
             shared,
-            last_beat: 0,
-            beat_at: Instant::now(),
         };
         let mut state = inner.state.lock();
         state.detach(target);
@@ -455,6 +468,8 @@ impl Player {
 
     /// Starts a sound. Returns at once: a file that is not in memory yet is streamed, and loaded in
     /// the background for the next time.
+    ///
+    /// Outputs that are not running are left out; see [`PlayerConfig::stall_timeout`].
     pub fn play(&self, request: &PlayRequest) -> Result<VoiceId, PlayError> {
         let inner = self.inner();
         let config = &inner.config;
@@ -480,7 +495,7 @@ impl Player {
             seam: if trimmed { frames(END_FADE) } else { 0 },
             looped: request.looped,
         };
-        let mut length = 0;
+        let mut length = request.duration.map_or(0, |d| duration_to_frames(d, rate));
         let mut range = (0, 0);
         if let Some(clip) = &clip {
             range = clip_range(clip, request, rate);
@@ -492,10 +507,18 @@ impl Player {
 
         let mut state = inner.state.lock();
         state.collect_garbage();
-        let connected = |target: &Target| {
-            request.targets.contains(*target) && state.outputs[target.index()].is_some()
-        };
-        let targets: Vec<_> = Target::ALL.into_iter().filter(connected).collect();
+        let output = |target: &Target| state.outputs[target.index()].as_ref();
+        let mut targets: Vec<_> = Target::ALL
+            .into_iter()
+            .filter(|target| request.targets.contains(*target))
+            .filter(|t| output(t).is_some_and(|o| o.is_running(config.stall_timeout)))
+            .collect();
+        let first = targets.first().copied();
+        // One that stopped just now may be full. That must not keep the others from playing.
+        targets.retain(|target| output(target).is_some_and(|o| !o.taps.is_full()));
+        if let (Some(busy), true) = (first, targets.is_empty()) {
+            return Err(PlayError::OutputBusy(busy));
+        }
         let bits = targets.iter().fold(0, |bits, target| bits | target.bit());
         let Some(targets_used) = Targets::from_bits(bits) else {
             return Err(PlayError::NoOutput);
@@ -535,12 +558,9 @@ impl Player {
             taps.push((target, Tap::new(shared.clone(), target, index == 0, source)));
         }
         for (target, tap) in taps {
-            let Some(output) = &mut state.outputs[target.index()] else {
-                continue;
-            };
-            if output.taps.push(tap).is_err() {
-                shared.kill();
-                return Err(PlayError::OutputBusy(target));
+            if let Some(output) = &mut state.outputs[target.index()] {
+                // There is room: it was checked above, and only the holder of `state` takes any.
+                let _ = output.taps.push(tap);
             }
         }
 
@@ -567,7 +587,6 @@ impl Player {
             shared,
             targets: targets_used,
             looped: request.looped,
-            started: Instant::now(),
             stop_fade: stop_fade as u32,
             end: None,
         });
@@ -578,7 +597,7 @@ impl Player {
         drop(state);
         inner.wake();
         if clip.is_none() {
-            let _ = inner.loads.send(Some((request.file.clone(), Load::Wanted)));
+            inner.queue(&request.file, Load::Wanted);
         }
         Ok(id)
     }
@@ -586,7 +605,7 @@ impl Player {
     /// Decodes a file into memory in the background, if it is short enough and there is room, so that
     /// it starts without delay.
     pub fn preload(&self, file: impl Into<PathBuf>) {
-        let _ = self.inner().loads.send(Some((file.into(), Load::Ahead)));
+        self.inner().queue(&file.into(), Load::Ahead);
     }
 
     /// Like [`Self::preload`], but waits for it and makes room by dropping other sounds. Returns
@@ -601,10 +620,12 @@ impl Player {
         if clips.get(file, stamp).is_some() {
             return Ok(true);
         }
-        clips.load(file, stamp, Load::Wanted)
+        clips.begin(file, stamp);
+        clips.load(file, stamp)
     }
 
-    /// Drops a file from memory. Voices playing it are not affected.
+    /// Drops a file from memory, or keeps it out if it is being loaded. Voices playing it are not
+    /// affected.
     pub fn forget(&self, file: impl AsRef<Path>) {
         self.inner().clips.forget(file.as_ref());
     }
@@ -785,9 +806,10 @@ fn clean_volume(volume: f32) -> f32 {
 impl State {
     /// Lets go of a renderer. It notices, and stops playing what it has.
     fn detach(&mut self, target: Target) {
-        if self.outputs[target.index()].take().is_none() {
+        let Some(mut output) = self.outputs[target.index()].take() else {
             return;
-        }
+        };
+        output.shared.reclaim(&mut output.taps, false);
         for voice in &mut self.voices {
             if voice.shared.unfinished() == target.bit() {
                 voice.end.get_or_insert(EndReason::NoOutput);
@@ -807,6 +829,12 @@ impl State {
 }
 
 impl Inner {
+    fn queue(&self, file: &Path, why: Load) {
+        if self.clips.queue(file, why) {
+            let _ = self.loads.send(Some(file.to_owned()));
+        }
+    }
+
     fn wake(&self) {
         // A full queue means that it is about to wake up anyway.
         let _ = self.wake.try_send(());
@@ -828,7 +856,6 @@ impl Inner {
     fn tick(&self) -> bool {
         let mut state = self.state.lock();
         state.collect_garbage();
-        let now = Instant::now();
         let mut stalled = 0u8;
         for target in Target::ALL {
             let slot = &mut state.outputs[target.index()];
@@ -836,30 +863,23 @@ impl Inner {
                 stalled |= target.bit();
                 continue;
             };
-            // The renderer is gone. Dropping this end drops the taps it never took.
-            if output.taps.is_abandoned() {
-                *slot = None;
-                stalled |= target.bit();
+            if output.is_running(self.config.stall_timeout) {
                 continue;
             }
-            let beat = output.shared.beat.load(Ordering::Relaxed);
-            if beat != output.last_beat {
-                output.last_beat = beat;
-                output.beat_at = now;
-            }
-            let waited = now.saturating_duration_since(output.beat_at);
-            if self.config.stall_timeout.is_some_and(|max| waited > max) {
-                stalled |= target.bit();
+            stalled |= target.bit();
+            if output.is_connected() {
+                output.shared.reclaim(&mut output.taps, true);
+            } else {
+                // The renderer is gone. Dropping this end drops the taps it never took.
+                *slot = None;
             }
         }
         let rate = self.config.sample_rate;
         state.voices.retain_mut(|voice| {
             let unfinished = voice.shared.unfinished();
-            let waited = now.saturating_duration_since(voice.started);
             if unfinished != 0 {
-                let has_waited = self.config.stall_timeout.is_some_and(|max| waited > max);
                 let paused = voice.shared.control() == Control::Pause;
-                if unfinished & !stalled != 0 || !has_waited || paused {
+                if unfinished & !stalled != 0 || paused {
                     if voice.is_active() && !paused {
                         self.events.publish(PlayerEvent::Progress(voice.info(rate)));
                     }
@@ -898,17 +918,16 @@ impl Inner {
     }
 
     /// The loader thread.
-    fn load_all(&self, jobs: &flume::Receiver<Option<(PathBuf, Load)>>) {
+    fn load_all(&self, jobs: &flume::Receiver<Option<PathBuf>>) {
         // `None` is the end; the senders live as long as `self`.
-        while let Ok(Some((path, why))) = jobs.recv() {
+        while let Ok(Some(path)) = jobs.recv() {
             if self.quit.load(Ordering::Acquire) {
                 return;
             }
-            let Ok(stamp) = Stamp::of(&path) else {
-                continue;
-            };
-            if self.clips.begin(&path, stamp, why)
-                && let Err(error) = self.clips.load(&path, stamp, why)
+            let stamp = Stamp::of(&path).ok();
+            if self.clips.begin_queued(&path, stamp)
+                && let Some(stamp) = stamp
+                && let Err(error) = self.clips.load(&path, stamp)
             {
                 log::warn!("cannot load a sound: {error}");
             }

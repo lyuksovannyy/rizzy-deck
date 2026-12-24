@@ -5,9 +5,11 @@ use super::voice::{AtomicF32, Control, Envelope, VoiceShared};
 use crate::clip::Clip;
 use crate::model::Target;
 use crate::resample::STEREO;
+use parking_lot::Mutex;
 use rtrb::{Consumer, Producer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Frames mixed at a time.
 const BLOCK: usize = 256;
@@ -110,9 +112,15 @@ impl Tap {
         }
     }
 
+    pub(super) fn is_paused(&self) -> bool {
+        self.voice.control() == Control::Pause
+    }
+
     /// Adds up to `mix.len() / 2` frames to `mix`; `false` when the voice is over here.
     fn mix(&mut self, mix: &mut [f32], scratch: &mut [f32], ramps: Ramps) -> bool {
-        let (goal, step) = match self.voice.control() {
+        // Read once: a second read could disagree with the first.
+        let control = self.voice.control();
+        let (goal, step) = match control {
             Control::Play => (1.0, ramps.pause),
             Control::Pause => (0.0, ramps.pause),
             Control::Stop => (0.0, 1.0 / self.voice.stop_fade() as f32),
@@ -120,9 +128,8 @@ impl Tap {
         };
         let mut want = mix.len() / STEREO;
         if goal == 0.0 {
-            let paused = self.voice.control() == Control::Pause;
             if !self.started || self.fade <= 0.0 {
-                return paused;
+                return control == Control::Pause;
             }
             // Take no more than the fade needs, so that resuming continues where it stopped.
             want = want.min((self.fade / step).ceil() as usize).max(1);
@@ -182,19 +189,62 @@ fn approach(from: f32, to: f32, share: f32) -> f32 {
 
 /// What the player and the renderer of one target share.
 pub(super) struct OutputShared {
-    /// Counts render calls, to notice an output that is not running.
-    pub(super) beat: AtomicU64,
+    created: Instant,
+    /// When the last render call was, in microseconds after `created`.
+    beat: AtomicU64,
     pub(super) volume: AtomicF32,
+    /// Voices on their way to the renderer. Whoever finds this locked comes back later instead of
+    /// waiting, so it never holds up the audio callback. The player's end is only used to take back
+    /// what an output that is not running will not play.
+    pub(super) incoming: Mutex<Consumer<Tap>>,
+}
+
+impl OutputShared {
+    pub(super) fn new(volume: f32, incoming: Consumer<Tap>) -> Self {
+        Self {
+            created: Instant::now(),
+            beat: AtomicU64::new(0),
+            volume: AtomicF32::new(volume),
+            incoming: Mutex::new(incoming),
+        }
+    }
+
+    fn touch(&self) {
+        let now = self.created.elapsed().as_micros();
+        self.beat.store(now as u64, Ordering::Relaxed);
+    }
+
+    /// How long ago the last render call was, or the creation if there was none.
+    pub(super) fn idle_time(&self) -> Duration {
+        let beat = Duration::from_micros(self.beat.load(Ordering::Relaxed));
+        self.created.elapsed().saturating_sub(beat)
+    }
+
+    /// Frees the voices that wait for the renderer, which ends them here. Paused ones may stay,
+    /// because a paused voice can wait for as long as the user likes.
+    pub(super) fn reclaim(&self, taps: &mut Producer<Tap>, keep_paused: bool) {
+        let Some(mut incoming) = self.incoming.try_lock() else {
+            return;
+        };
+        for _ in 0..incoming.slots() {
+            let Ok(tap) = incoming.pop() else { break };
+            if keep_paused && tap.is_paused() {
+                // There is room: one was just taken out, and only this thread puts any in.
+                let _ = taps.push(tap);
+            }
+        }
+    }
 }
 
 /// Mixes the voices of one [`Target`]; owned by an audio callback.
 ///
 /// Made by [`Player::renderer`](super::Player::renderer). [`Self::render`] never allocates, frees,
-/// locks, logs or waits.
+/// logs or waits. Keep calling it while nothing plays: an output that is silent for
+/// [`PlayerConfig::stall_timeout`](super::PlayerConfig::stall_timeout) counts as not running, and gets
+/// no new sounds until it is called again.
 pub struct Renderer {
     target: Target,
     sample_rate: u32,
-    incoming: Consumer<Tap>,
     garbage: Producer<Tap>,
     taps: Vec<Tap>,
     shared: Arc<OutputShared>,
@@ -214,6 +264,8 @@ struct Converter {
     phase: f64,
     /// The next unread frame of the mix buffer.
     next: usize,
+    /// How many voices are in the mix buffer.
+    voices: usize,
     active: bool,
 }
 
@@ -224,8 +276,16 @@ impl Converter {
             // Fills the history on the first frame.
             phase: 3.0,
             next: BLOCK,
+            voices: 0,
             active: false,
         }
+    }
+
+    /// How many voices are in what was mixed but not yet written.
+    fn pending(&self) -> usize {
+        let in_history = self.history.iter().flatten().any(|&sample| sample != 0.0);
+        let in_block = if self.next < BLOCK { self.voices } else { 0 };
+        in_block.max(in_history.into())
     }
 
     fn interpolate(&self) -> [f32; STEREO] {
@@ -243,7 +303,6 @@ impl Converter {
 pub(super) struct RendererParts {
     pub(super) target: Target,
     pub(super) sample_rate: u32,
-    pub(super) incoming: Consumer<Tap>,
     pub(super) garbage: Producer<Tap>,
     pub(super) slots: usize,
     pub(super) shared: Arc<OutputShared>,
@@ -256,7 +315,6 @@ impl Renderer {
         Self {
             target: parts.target,
             sample_rate: parts.sample_rate,
-            incoming: parts.incoming,
             garbage: parts.garbage,
             taps: Vec::with_capacity(parts.slots),
             volume: parts.master.load() * parts.shared.volume.load(),
@@ -284,10 +342,10 @@ impl Renderer {
     ///
     /// `out` is interleaved with `channels` channels and is overwritten. Mono gets both sides mixed
     /// down; channels after the second are silent. The sum is not limited, so it can exceed 1.0:
-    /// leave that to the mixer, or clamp. Returns 0 when `out` is all silence, so that a mixer can
+    /// leave that to the mixer, or clamp. When this returns 0, `out` is all silence, so a mixer can
     /// skip it.
     pub fn render(&mut self, out: &mut [f32], channels: u16, sample_rate: u32) -> usize {
-        self.shared.beat.fetch_add(1, Ordering::Relaxed);
+        self.shared.touch();
         let channels = usize::from(channels);
         if channels == 0 || sample_rate == 0 {
             out.fill(0.0);
@@ -325,11 +383,12 @@ impl Renderer {
             self.converter.active = true;
         }
         let step = f64::from(self.sample_rate) / f64::from(rate);
-        let mut voices = self.taps.len();
+        let mut voices = self.taps.len().max(self.converter.pending());
         for out in out.chunks_exact_mut(channels) {
             while self.converter.phase >= 1.0 {
                 if self.converter.next == BLOCK {
-                    voices = voices.max(self.mix_block(BLOCK));
+                    self.converter.voices = self.mix_block(BLOCK);
+                    voices = voices.max(self.converter.voices);
                     self.converter.next = 0;
                 }
                 let at = self.converter.next * STEREO;
@@ -346,14 +405,17 @@ impl Renderer {
 
     /// Mixes `frames` frames into the start of `self.mix` and returns the number of voices in it.
     fn mix_block(&mut self, frames: usize) -> usize {
-        while self.taps.len() < self.taps.capacity() {
-            let Ok(tap) = self.incoming.pop() else {
-                break;
-            };
-            self.taps.push(tap);
+        // Only taken by the player for an output that did not run; then the next block gets them.
+        if let Some(mut incoming) = self.shared.incoming.try_lock() {
+            while self.taps.len() < self.taps.capacity() {
+                let Ok(tap) = incoming.pop() else {
+                    break;
+                };
+                self.taps.push(tap);
+            }
         }
         // The player has let go of this renderer, or is gone.
-        let disconnected = self.incoming.is_abandoned();
+        let disconnected = self.garbage.is_abandoned();
         let mix = &mut self.mix[..frames * STEREO];
         mix.fill(0.0);
         let voices = self.taps.len();
