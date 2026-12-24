@@ -178,6 +178,28 @@ fn real_keys_and_buttons() {
 
 #[test]
 #[ignore = "types on a virtual keyboard through /dev/uinput"]
+fn the_kernel_keeps_other_keys_to_itself() {
+    let device = VirtualDevice::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let reader = loop {
+        let mut files = event_files().into_iter();
+        if let Some(reader) = files.find_map(|path| Device::open(&path, &device.only())) {
+            break reader;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    sys::mask_device(&reader.file, &[F16].into_iter().collect()).unwrap();
+    device.send(&[(F17, 1), (F17, 0), (F16, 1), (F16, 0)]);
+    std::thread::sleep(Duration::from_millis(50));
+    let events = sys::read_events(&reader.file).unwrap();
+    let keys: Vec<_> = events.iter().filter(|event| event.kind == EV_KEY).collect();
+    let codes: Vec<_> = keys.iter().map(|event| event.code).collect();
+    assert_eq!(codes, [F16, F16]);
+}
+
+#[test]
+#[ignore = "types on a virtual keyboard through /dev/uinput"]
 fn devices_come_and_go() {
     let name = format!("hotkey plug {}", std::process::id());
     let hub = start(Filter {

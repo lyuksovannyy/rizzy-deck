@@ -66,8 +66,9 @@
 //!
 //! # Status
 //!
-//! - Linux runs on KDE Plasma 6 under Wayland: evdev with real (virtual) devices, the portal with
-//!   KDE's own services, and X11 on Xwayland. Not run on GNOME, Hyprland or an X11 session.
+//! - Linux ran on KDE Plasma 6.8: evdev with `/dev/uinput` devices, the portal with KDE's own
+//!   services in a virtual Wayland session (asking, refusing, changing and removing keys), and X11
+//!   on Xwayland. Not run on GNOME, Hyprland or an X11 session.
 //! - Windows and macOS are complete, but were only compiled. They have not run yet.
 //!
 //! # Privacy

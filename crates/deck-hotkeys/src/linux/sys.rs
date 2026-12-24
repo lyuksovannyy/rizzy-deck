@@ -12,6 +12,8 @@ pub const SYN_DROPPED: u16 = 3;
 /// The highest key code the kernel has.
 pub const MAX_CODE: u16 = 0x2ff;
 const KEY_BYTES: usize = MAX_CODE as usize / 8 + 1;
+// For `mask_device`.
+const _: () = assert!(KEY_BYTES.is_multiple_of(8));
 
 /// Wakes a thread that is in [`poll`].
 pub struct Waker(UnixStream);
@@ -179,7 +181,8 @@ pub fn grab_device(device: &File, on: bool) -> io::Result<()> {
 
 /// Asks the kernel for these keys only, and for nothing but keys.
 pub fn mask_device(device: &File, keys: &KeyBits) -> io::Result<()> {
-    let kinds = [1u8 << EV_KEY, 0, 0, 0];
+    // The kernel refuses a size that is not a multiple of its `long`.
+    let kinds = [1u8 << EV_KEY, 0, 0, 0, 0, 0, 0, 0];
     for (kind, bits) in [(EV_SYN, &kinds[..]), (EV_KEY, &keys.0[..])] {
         let mask = InputMask {
             kind: u32::from(kind),

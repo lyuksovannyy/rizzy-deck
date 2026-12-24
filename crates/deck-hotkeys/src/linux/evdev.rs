@@ -425,9 +425,10 @@ impl Reader {
     fn ask_for_keys(&mut self, index: usize) {
         let wanted = self.wanted();
         let device = &self.devices[index];
-        // An old kernel refuses and sends more than needed, which does no harm.
+        // Kernels before 4.4 lack it and send more than needed. That is ignored here, but it is
+        // not what the user was told.
         if let Err(error) = sys::mask_device(&device.file, &wanted) {
-            log::debug!("{}: no event mask: {error}", device.path.display());
+            log::warn!("{}: no event mask: {error}", device.path.display());
         }
         self.reload(index);
     }
