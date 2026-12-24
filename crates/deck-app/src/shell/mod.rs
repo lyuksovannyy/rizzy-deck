@@ -1,0 +1,172 @@
+//! The windows, and what the rest of the application asks of them.
+//!
+//! GPUI cannot hide a window, so hiding closes it and showing opens a new one. What must survive
+//! that (the page last shown, the size of the window) is kept here.
+
+mod main_window;
+mod palette_window;
+
+pub use main_window::MainWindow;
+
+use crate::bridge;
+use crate::cli::RemoteCommand;
+use crate::pages::{self, settings};
+use crate::services::{Request, Services};
+use crate::system::tray::Tray;
+use crate::theme::{self, ActiveTokens as _, Tokens};
+use deck_core::command::Invocation;
+use deck_core::flume::Receiver;
+use deck_core::settings::General;
+use gpui_kit::base::Root;
+use gpui_kit::{App, Global, WindowBounds, WindowHandle};
+use std::time::Duration;
+
+/// Identifies the windows to the desktop, which finds the icon and the name of the application by
+/// it.
+pub const APP_ID: &str = "rizzy-deck";
+
+/// How long the process lives on after "quit", for the answer to reach whoever asked.
+const QUIT_DELAY: Duration = Duration::from_millis(50);
+
+/// A window that takes a moment to open.
+enum Slot {
+    Closed,
+    Opening,
+    Open(WindowHandle<Root>),
+}
+
+struct Shell {
+    main: Slot,
+    palette: Slot,
+    /// The page the main window shows, or shows next.
+    page: &'static str,
+    /// Where the main window was.
+    bounds: Option<WindowBounds>,
+    tray: Option<Tray>,
+}
+
+impl Global for Shell {}
+
+/// Sets up the windows and carries out the requests from now on. Opens nothing yet.
+pub fn install(requests: Receiver<Request>, cx: &mut App) {
+    main_window::bind_keys(cx);
+    cx.set_global(Shell {
+        main: Slot::Closed,
+        palette: Slot::Closed,
+        page: pages::all()[0].id,
+        bounds: None,
+        tray: None,
+    });
+    bridge::deliver_to_app(requests, cx, |requests, cx| {
+        for request in requests {
+            handle(request, cx);
+        }
+    })
+    .detach();
+}
+
+/// Shows the tray icon, in the accent color.
+pub fn show_tray(cx: &mut App) {
+    let requests = Services::global(cx).requests();
+    match Tray::new(theme::to_rgb(cx.tokens().accent), requests) {
+        Ok(tray) => cx.global_mut::<Shell>().tray = Some(tray),
+        Err(error) => log::warn!("{error}"),
+    }
+    cx.observe_global::<Tokens>(|cx| {
+        let color = theme::to_rgb(cx.tokens().accent);
+        if let Some(tray) = &cx.global::<Shell>().tray {
+            tray.set_color(color);
+        }
+    })
+    .detach();
+}
+
+fn handle(request: Request, cx: &mut App) {
+    match request {
+        Request::TogglePalette => match cx.global::<Shell>().palette {
+            Slot::Closed => palette_window::show(cx),
+            _ => palette_window::hide(cx),
+        },
+        Request::ShowPalette => palette_window::show(cx),
+        Request::HidePalette => palette_window::hide(cx),
+        Request::ShowWindow => main_window::show(cx),
+        Request::HideAll => {
+            palette_window::hide(cx);
+            main_window::hide(cx);
+        }
+        Request::OpenPage(page) => open_page(&page, cx),
+        Request::OpenSetting(id) => {
+            if let Some(id) = id {
+                settings::set_target(id, cx);
+            }
+            open_page(<settings::SettingsPage as pages::Page>::ID, cx);
+        }
+        Request::Quit => quit(cx),
+        Request::Remote(command, reply) => {
+            let result = carry_out(command, cx);
+            if reply.send(result).is_err() {
+                log::debug!("the other process did not wait for the answer");
+            }
+        }
+    }
+}
+
+fn carry_out(command: RemoteCommand, cx: &mut App) -> Result<(), String> {
+    let request = match command {
+        RemoteCommand::TogglePalette => Request::TogglePalette,
+        RemoteCommand::Show => Request::ShowWindow,
+        RemoteCommand::Hide => Request::HideAll,
+        RemoteCommand::Quit => Request::Quit,
+        RemoteCommand::Settings { id } => {
+            let settings = &Services::global(cx).settings;
+            if let Some(id) = &id
+                && settings.get_value(id).is_none()
+            {
+                return Err(format!("there is no setting \"{id}\""));
+            }
+            Request::OpenSetting(id)
+        }
+        RemoteCommand::Invoke { id, args } => {
+            let commands = Services::global(cx).commands.clone();
+            return commands
+                .invoke(&Invocation::with_args(id, args))
+                .map_err(|error| error.to_string());
+        }
+    };
+    handle(request, cx);
+    Ok(())
+}
+
+fn open_page(id: &str, cx: &mut App) {
+    let Some(page) = pages::find(id) else {
+        log::warn!("there is no page {id:?}");
+        return;
+    };
+    cx.global_mut::<Shell>().page = page.id;
+    if let Slot::Open(window) = cx.global::<Shell>().main {
+        // Fails when the window is closing, and then the next one opens at the page.
+        let _ = window.update(cx, |root, window, cx| {
+            if let Ok(view) = root.view().clone().downcast::<MainWindow>() {
+                view.update(cx, |view, cx| view.open(page, window, cx));
+            }
+        });
+    }
+    main_window::show(cx);
+}
+
+/// Ends the application, or keeps it running in the tray, after the main window was closed.
+fn main_window_closed(cx: &mut App) {
+    let keep_running = Services::global(cx).settings.get::<General>().close_to_tray;
+    // Without a tray icon there would be no way back.
+    if !keep_running || cx.global::<Shell>().tray.is_none() {
+        quit(cx);
+    }
+}
+
+fn quit(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(QUIT_DELAY).await;
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
