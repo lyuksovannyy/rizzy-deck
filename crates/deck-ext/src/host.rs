@@ -390,7 +390,11 @@ impl ExtensionHost {
             return Err(ExtError::BuiltIn(id.to_owned()));
         }
         // Before its files go: it may be writing to its data.
+        let running = self.loaded(id).ok();
         self.unload(id);
+        if data && let Some(running) = running {
+            running.clear_storage();
+        }
         let removed = store.uninstall(id, data);
         self.sync(&store, None)?;
         removed
@@ -1040,9 +1044,9 @@ mod tests {
         };
         assert!(body.starts_with('#'), "{body}");
         // Every instance has this same storage.
-        let (_, storage) = host.loaded("color-tools").unwrap().storage();
+        let (dir, storage) = host.loaded("color-tools").unwrap().storage();
         assert_eq!(storage.load().unwrap()["saved"], format!("[\"{body}\"]"));
-        assert!(root.path().join("data/extension-data/color-tools").exists());
+        assert_eq!(dir, root.path().join("data/extension-data/color-tools/nsh"));
     }
 
     #[cfg(not(feature = "tsx"))]

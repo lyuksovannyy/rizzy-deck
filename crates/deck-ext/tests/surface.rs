@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use deck_core::command::CommandRegistry;
 use deck_core::paths::Paths;
 use deck_ext::{ExtensionHost, ExtensionSurface, Target, color_tools};
+#[cfg(feature = "tsx")]
+use gpui_kit::Focusable;
 use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
@@ -16,20 +18,13 @@ use gpui_kit::{
     size,
 };
 
-struct Fixture {
-    cx: HeadlessAppContext,
+struct Fixture<'a> {
+    cx: &'a mut HeadlessAppContext,
     window: AnyWindowHandle,
     surface: Entity<ExtensionSurface>,
 }
 
-fn show(host: &ExtensionHost, target: Target) -> Fixture {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(gpui_kit::assets::Assets),
-        // Nothing here looks at pixels, so no GPU is needed.
-        || Ok(None),
-    );
-    cx.update(gpui_kit::init);
+fn show<'a>(cx: &'a mut HeadlessAppContext, host: &ExtensionHost, target: Target) -> Fixture<'a> {
     let opened = Rc::new(RefCell::new(None));
     cx.update(|cx| {
         let options = WindowOptions {
@@ -57,7 +52,28 @@ fn show(host: &ExtensionHost, target: Target) -> Fixture {
     }
 }
 
-impl Fixture {
+impl Fixture<'_> {
+    #[cfg(feature = "tsx")]
+    fn focus(&mut self) {
+        let surface = self.surface.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                surface.focus_handle(cx).focus(window, cx);
+            })
+            .unwrap();
+    }
+
+    #[cfg(feature = "tsx")]
+    fn has_focus(&mut self) -> bool {
+        let surface = self.surface.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                surface.focus_handle(cx).contains_focused(window, cx)
+            })
+            .unwrap()
+    }
+
     /// Draws frames until `done`: the extension's engine runs in real time on its own thread.
     fn wait(&mut self, what: &str, done: impl Fn(&ExtensionSurface) -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
@@ -84,20 +100,27 @@ fn host(root: &tempfile::TempDir) -> ExtensionHost {
     .unwrap()
 }
 
-/// One test: Native Shell sends to the main thread through one queue per process, so there can be
-/// only one GPUI app at a time, as in the app itself.
+/// One test and one app: Native Shell sends to the main thread through a queue it ties to the first
+/// GPUI app of the process, so views in a second app would hear nothing.
 #[test]
 fn surfaces() {
-    it_follows_its_extension_being_disabled_and_enabled();
-    a_page_that_does_not_exist_is_an_error();
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        // Nothing here looks at pixels, so no GPU is needed.
+        || Ok(None),
+    );
+    cx.update(gpui_kit::init);
+    it_follows_its_extension_being_disabled_and_enabled(&mut cx);
+    a_page_that_does_not_exist_is_an_error(&mut cx);
     #[cfg(feature = "tsx")]
-    it_survives_an_error_and_starts_again();
+    it_survives_an_error_and_starts_again(&mut cx);
 }
 
-fn it_follows_its_extension_being_disabled_and_enabled() {
+fn it_follows_its_extension_being_disabled_and_enabled(cx: &mut HeadlessAppContext) {
     let root = tempfile::tempdir().unwrap();
     let host = host(&root);
-    let mut f = show(&host, Target::page("color-tools", "main"));
+    let mut f = show(cx, &host, Target::page("color-tools", "main"));
     f.wait("start", ExtensionSurface::is_running);
     host.disable("color-tools").unwrap();
     f.wait("disabled", |s| {
@@ -107,17 +130,17 @@ fn it_follows_its_extension_being_disabled_and_enabled() {
     f.wait("enabled again", ExtensionSurface::is_running);
 }
 
-fn a_page_that_does_not_exist_is_an_error() {
+fn a_page_that_does_not_exist_is_an_error(cx: &mut HeadlessAppContext) {
     let root = tempfile::tempdir().unwrap();
     let host = host(&root);
-    let mut f = show(&host, Target::page("color-tools", "nope"));
+    let mut f = show(cx, &host, Target::page("color-tools", "nope"));
     f.wait("the error", |s| {
         s.error().is_some_and(|e| e.contains("no page \"nope\""))
     });
 }
 
 #[cfg(feature = "tsx")]
-fn it_survives_an_error_and_starts_again() {
+fn it_survives_an_error_and_starts_again(cx: &mut HeadlessAppContext) {
     let root = tempfile::tempdir().unwrap();
     let host = host(&root);
     let folder = tempfile::tempdir().unwrap();
@@ -137,10 +160,12 @@ fn it_survives_an_error_and_starts_again() {
     .unwrap();
     host.install(folder.path(), false).unwrap();
     host.enable("shaky").unwrap();
-    let mut f = show(&host, Target::page("shaky", "main"));
+    let mut f = show(cx, &host, Target::page("shaky", "main"));
+    f.focus();
     f.wait("the error", |s| {
         s.error().is_some_and(|e| e.contains("out of the blue"))
     });
+    assert!(f.has_focus(), "the keyboard stays, so Tab reaches Reload");
 
     // The author mends the file and presses Reload.
     std::fs::write(
@@ -154,4 +179,5 @@ fn it_survives_an_error_and_starts_again() {
     })
     .unwrap();
     f.wait("the start", ExtensionSurface::is_running);
+    assert!(f.has_focus(), "the extension has the keyboard again");
 }

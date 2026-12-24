@@ -124,6 +124,25 @@ mod tsx {
     }
 
     #[test]
+    fn uninstalling_with_its_data_forgets_what_a_running_page_saved() {
+        let f = fixture();
+        install(&f);
+        let (mut app, _connection) = open(&f.host, &Target::page(ID, "main"));
+        app.wait_for("Save a color to keep it here.").unwrap();
+        app.press("Save").unwrap();
+        app.wait_for_gone("Save a color to keep it here.", WAIT)
+            .unwrap();
+        // The page still runs, as one on the screen does at that moment.
+        f.host.uninstall(ID, true).unwrap();
+        drop(app);
+        install(&f);
+        let (mut app, _connection) = open(&f.host, &Target::page(ID, "main"));
+        app.wait_for("rgb(34, 197, 94)").unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert!(app.screen().shows("Save a color to keep it here."));
+    }
+
+    #[test]
     fn the_tsx_background_answers_the_palette_and_commands() {
         let f = fixture();
         install(&f);

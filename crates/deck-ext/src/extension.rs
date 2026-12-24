@@ -10,6 +10,7 @@ use deck_core::bus::Bus;
 use deck_core::command::{CommandError, CommandRegistry};
 use flume::{Receiver, Sender};
 use nsh_core::ApproxTextEngine;
+use nsh_core::storage::StorageChange;
 use nsh_engine::{
     AppError, Engine, EngineConfig, EngineContext, FileStorage, HostChannel, MountSink,
     StorageBackend,
@@ -306,6 +307,16 @@ impl Extension {
             .get_or_init(|| FileStorage::open(dir.clone()))
             .clone();
         (dir, storage)
+    }
+
+    /// Empties the storage before its files are removed. Engines that are still stopping hold it
+    /// and write it once more on their way out: what they write is empty then.
+    pub(crate) fn clear_storage(&self) {
+        if let Some(storage) = self.storage.get()
+            && let Err(error) = storage.write(StorageChange::Clear)
+        {
+            log::warn!("extension {}: clearing its storage: {error}", self.id());
+        }
     }
 
     // The palette.

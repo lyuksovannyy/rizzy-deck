@@ -1,6 +1,6 @@
 //! Extensions of rizzy-deck: sandboxed Native Shell views in the GPUI Kit window.
 //!
-//! An extension is a folder with a [manifest](manifest) and a program: a component in TSX or
+//! An extension is a folder with a [manifest] and a program: a component in TSX or
 //! JavaScript, or one in Rust that is [built in](BuiltIn). It adds commands, palette rows, pages in
 //! the main window and panels in the palette. It reaches the app only through the
 //! [host API](api), as far as its [`Capabilities`] go, and nothing else outside its sandbox.
@@ -28,6 +28,9 @@
 //! registry.invoke(&Invocation::new("ext.color-tools.open"))?;
 //! # Ok(()) }
 //! ```
+//!
+//! Nothing here depends on the OS except through GPUI and Native Shell. It has run on Linux; it was
+//! not run on Windows or macOS yet.
 //!
 //! # TSX
 //!
