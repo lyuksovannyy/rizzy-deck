@@ -1,6 +1,7 @@
 //! Drives the palette and the settings the way a user does: with keys and clicks on a window that
 //! is laid out but not shown.
 
+use deck_core::color::Rgb;
 use deck_core::command::Command;
 use deck_core::flume::{Receiver, Sender, unbounded};
 use deck_core::paths::Paths;
@@ -18,7 +19,8 @@ use gpui_kit::{
 use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::palette::{
-    Action, Outcome, PaletteEvent, PaletteModel, PaletteView, Results, Row, Section, Updates,
+    Accessory, Action, Outcome, PaletteEvent, PaletteModel, PaletteView, Results, Row, Section,
+    Updates,
 };
 use rizzy_deck::services::{Request, Services};
 use rizzy_deck::shell::MainWindow;
@@ -41,6 +43,8 @@ struct Sample {
     shortcut: Option<Shortcut>,
     folder: String,
     tags: Vec<String>,
+    tint: Rgb,
+    codec: String,
 }
 
 impl Default for Sample {
@@ -53,6 +57,8 @@ impl Default for Sample {
             shortcut: None,
             folder: String::new(),
             tags: vec!["a".into()],
+            tint: Rgb::new(0x20, 0x40, 0x60),
+            codec: "c0".into(),
         }
     }
 }
@@ -74,6 +80,12 @@ impl SettingsSection for Sample {
             new("shortcut", "Shortcut", SettingKind::Shortcut),
             new("folder", "Folder", SettingKind::Path { directory: true }),
             new("tags", "Tags", SettingKind::List),
+            new("tint", "Tint", SettingKind::Color),
+            new(
+                "codec",
+                "Codec",
+                SettingKind::choice(["c0", "c1", "c2", "c3", "c4", "c5"].map(|c| (c, c))),
+            ),
         ]
     }
 }
@@ -280,6 +292,99 @@ fn the_actions_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_actions_button_opens_and_closes_the_panel(cx: &mut TestAppContext) {
+    setup(cx);
+    use_numbers(cx, 6);
+    let (_view, window) = open_palette(cx);
+    for open in [true, false, true] {
+        click(cx, window, "palette-actions");
+        act(cx, window, |window, _| {
+            assert_eq!(window.try_find("palette-actions-panel").is_some(), open);
+        });
+    }
+    // A press anywhere else closes it, too, and the button opens it again.
+    click(cx, window, "palette-search");
+    act(cx, window, |window, _| {
+        assert!(window.try_find("palette-actions-panel").is_none());
+    });
+    click(cx, window, "palette-actions");
+    act(cx, window, |window, _| {
+        assert!(window.try_find("palette-actions-panel").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_search_ends_with_the_palette(cx: &mut TestAppContext) {
+    setup(cx);
+    let log = use_numbers(cx, 6);
+    let (view, window) = open_palette(cx);
+    let updates = log.borrow().updates.clone().unwrap();
+    assert!(updates.is_wanted());
+    drop(view);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!updates.is_wanted());
+}
+
+#[gpui_kit::test]
+fn long_texts_stay_inside_their_row(cx: &mut TestAppContext) {
+    setup(cx);
+    let long = "A very long title that goes on and on ".repeat(5);
+    let mut action = Action::new("copy", long.clone());
+    action.shortcut = Some("Ctrl+Shift+C".parse().unwrap());
+    let row = Row {
+        subtitle: long.clone().into(),
+        accessory: Accessory::Text(long.clone().into()),
+        actions: vec![Action::new("open", "Open"), action],
+        ..Row::new("long", long, Action::new("open", "Open"))
+    };
+    cx.update(|cx| palette::set_model(Fixed(row), cx));
+    let (_view, window) = open_palette(cx);
+    press(cx, window, &[mod_key!("k")]);
+    act(cx, window, |window, _| {
+        let list = window.find("palette-results").bounds();
+        let panel = window.find("palette-actions-panel").bounds();
+        for (id, around) in [
+            (gpui_kit::ElementId::from(("row", 0usize)), list),
+            (("palette-action", 1usize).into(), panel),
+        ] {
+            let row = window.find(id.clone()).bounds();
+            assert!(row.right() <= around.right());
+            let scope = window.within(id);
+            let (text, trailing) = (scope.find("text").bounds(), scope.find("trailing").bounds());
+            assert!(text.size.width > px(40.0));
+            assert!(text.right() <= trailing.left());
+            assert!(trailing.right() < row.right());
+        }
+        let title = window
+            .within("palette-actions-panel")
+            .find("title")
+            .bounds();
+        assert!(title.right() < panel.right());
+    });
+}
+
+/// Always the same row.
+struct Fixed(Row);
+
+impl PaletteModel for Fixed {
+    fn search(&mut self, _: &str, _: Updates, _: &mut App) -> Results {
+        Results {
+            sections: vec![Section {
+                title: "Only".into(),
+                rows: vec![self.0.clone()],
+            }],
+            loading: false,
+        }
+    }
+
+    fn activate(&mut self, _: &str, _: &str, _: &mut Window, _: &mut App) -> Outcome {
+        Outcome::Stay
+    }
+}
+
+#[gpui_kit::test]
 fn an_action_has_its_own_keys(cx: &mut TestAppContext) {
     setup(cx);
     let log = use_numbers(cx, 6);
@@ -422,6 +527,172 @@ fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
     act(cx, window, |window, cx| window.click(id, cx));
 }
 
+/// Whether something with a name that contains this is on the screen.
+fn has_text(window: &Window, part: &str) -> bool {
+    gpui_kit::base::test_support::snapshots(window)
+        .iter()
+        .any(|element| element.label().is_some_and(|label| label.contains(part)))
+}
+
+/// What stands in the text field of a setting.
+fn field_text(cx: &mut TestAppContext, window: AnyWindowHandle, setting: &str) -> String {
+    // What was put into the store shows with the frame after the next.
+    act(cx, window, |_, _| {});
+    let row = gpui_kit::ElementId::from(gpui_kit::SharedString::from(format!("setting-{setting}")));
+    let mut found = None;
+    act(cx, window, |window, _| {
+        found = gpui_kit::base::test_support::snapshots(window)
+            .iter()
+            .filter(|element| element.path().contains(&row))
+            .find_map(|element| element.value().map(str::to_owned));
+    });
+    found.unwrap_or_else(|| panic!("{setting} has no field"))
+}
+
+/// Opens a setting in the application's own window.
+fn open_setting(cx: &mut TestAppContext, id: &str) -> AnyWindowHandle {
+    cx.update(|cx| pages::settings::focus(id, cx));
+    cx.run_until_parked();
+    let window = cx.windows()[0];
+    act(cx, window, |_, _| {});
+    window
+}
+
+fn setup_with_shell(cx: &mut TestAppContext) -> Services {
+    let (services, requests) =
+        Services::new(Paths::with_root("/nowhere"), SettingsStore::in_memory());
+    services.register_section::<Sample>();
+    cx.update(|cx| app::install(services.clone(), requests, cx));
+    services
+}
+
+/// "Open Setting" of the palette, and `rizzy-deck settings <id>`, with the real windows.
+#[gpui_kit::test]
+fn a_setting_opened_by_its_id_has_the_keyboard(cx: &mut TestAppContext) {
+    let services = setup_with_shell(cx);
+    let value = |id: &str| services.settings.get_value(id);
+    // One of each kind of control, with keys that change it.
+    let cases: [(&str, &[&str]); 12] = [
+        ("general.start_minimized", &["space"]),
+        ("appearance.theme", &["right"]),
+        ("appearance.accent", &["right"]),
+        ("appearance.window_opacity", &["right"]),
+        ("appearance.ui_scale", &["right"]),
+        ("sample.name", &["end", "x", "enter"]),
+        ("sample.key", &["x", "enter"]),
+        ("sample.level", &["end", "1", "enter"]),
+        ("sample.rate", &["left"]),
+        ("sample.shortcut", &["enter", "ctrl-alt-k"]),
+        ("sample.folder", &["x", "enter"]),
+        ("sample.tags", &["x", "enter"]),
+    ];
+    for (id, keys) in cases {
+        // Once with a new window, then with the one that is open.
+        let window = open_setting(cx, id);
+        act(cx, window, |window, _| {
+            let contexts = format!("{:?}", window.context_stack());
+            assert!(contexts.contains("Settings"), "{id}: {contexts}");
+        });
+        let before = value(id);
+        press(cx, window, keys);
+        assert_ne!(value(id), before, "{id}");
+    }
+
+    // The keys of a color and of a list of options open it.
+    for (id, opened) in [("sample.tint", "Palette"), ("sample.codec", "c5")] {
+        let window = open_setting(cx, id);
+        act(cx, window, |window, _| assert!(!has_text(window, opened)));
+        press(cx, window, &["enter"]);
+        act(cx, window, |_, _| {});
+        act(cx, window, |window, _| {
+            assert!(has_text(window, opened), "{id}");
+        });
+        press(cx, window, &["escape"]);
+    }
+
+    // So do the shortcuts of the window.
+    let window = open_setting(cx, "general.start_minimized");
+    press(cx, window, &["ctrl-tab"]);
+    act(cx, window, |window, _| {
+        assert!(window.try_find("general.start_minimized").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_disabled_setting_says_why_and_keeps_the_window_keys(cx: &mut TestAppContext) {
+    let services = setup_with_shell(cx);
+    services
+        .settings
+        .set_value("appearance.glass", false)
+        .unwrap();
+    let window = open_setting(cx, "appearance.window_opacity");
+    act(cx, window, |window, _| {
+        assert!(has_text(window, "Turn on Translucent window first."));
+    });
+    let settings = || services.settings.get::<Appearance>();
+    let before = settings();
+    press(cx, window, &["right"]);
+    assert_eq!(settings(), before);
+    press(cx, window, &["ctrl-tab"]);
+    act(cx, window, |window, _| {
+        assert!(!has_text(window, "Turn on Translucent window first."));
+    });
+}
+
+#[gpui_kit::test]
+fn a_folder_from_the_dialog_is_shown_in_the_field(cx: &mut TestAppContext) {
+    let (services, _requests) = setup(cx);
+    let (_page, window) = open_settings(cx, "sample");
+    click(cx, window, "browse");
+    cx.simulate_path_prompt_response(|_| Some(vec!["/tmp/chosen".into()]));
+    cx.run_until_parked();
+    assert_eq!(services.settings.get::<Sample>().folder, "/tmp/chosen");
+    act(cx, window, |_, _| {});
+    assert_eq!(field_text(cx, window, "sample.folder"), "/tmp/chosen");
+    // Typing goes on from there.
+    click(cx, window, "sample.folder");
+    press(cx, window, &["end"]);
+    type_text(cx, window, "/x");
+    press(cx, window, &["enter"]);
+    assert_eq!(services.settings.get::<Sample>().folder, "/tmp/chosen/x");
+}
+
+#[gpui_kit::test]
+fn a_number_is_shown_as_it_is_stored(cx: &mut TestAppContext) {
+    let services = setup_with_shell(cx);
+    let level = || services.settings.get::<Sample>().level;
+    let window = open_setting(cx, "sample.level");
+    press(cx, window, &[mod_key!("a")]);
+    type_text(cx, window, "7.4");
+    // While the user may still be typing, the field is left alone.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(level(), 7);
+    assert_eq!(field_text(cx, window, "sample.level"), "7.4");
+    press(cx, window, &["enter"]);
+    assert_eq!(field_text(cx, window, "sample.level"), "7");
+    assert_eq!(level(), 7);
+}
+
+#[gpui_kit::test]
+fn reset_takes_back_an_entry_that_was_refused(cx: &mut TestAppContext) {
+    let services = setup_with_shell(cx);
+    let window = open_setting(cx, "sample.level");
+    press(cx, window, &[mod_key!("a")]);
+    type_text(cx, window, "-");
+    press(cx, window, &["enter"]);
+    act(cx, window, |window, _| {
+        assert!(has_text(window, "Enter a number."));
+    });
+    // The store has had the default all along.
+    click(cx, window, "reset-sample.level");
+    assert_eq!(field_text(cx, window, "sample.level"), "5");
+    act(cx, window, |window, _| {
+        assert!(!has_text(window, "Enter a number."));
+    });
+    assert_eq!(services.settings.get::<Sample>().level, 5);
+}
+
 #[gpui_kit::test]
 fn a_switch_changes_the_store_and_follows_it(cx: &mut TestAppContext) {
     let (services, _requests) = setup(cx);
@@ -458,7 +729,12 @@ fn theme_and_accent_change_from_the_keyboard_and_by_click(cx: &mut TestAppContex
     assert_eq!(appearance().accent.to_string(), "purple");
     press(cx, window, &["right"]);
     assert_eq!(appearance().accent.to_string(), "pink");
-    // The Kit's theme follows at once.
+    // The Kit's theme follows at once. Over glass the accent may have to be a little stronger.
+    services
+        .settings
+        .set_value("appearance.glass", false)
+        .unwrap();
+    cx.run_until_parked();
     cx.update(|cx| {
         use gpui_kit::component::ActiveTheme as _;
         let accent = rizzy_deck::theme::to_rgb(cx.theme().primary);
@@ -522,9 +798,18 @@ fn a_shortcut_is_recorded_before_any_key_binding(cx: &mut TestAppContext) {
     let (_page, window) = open_settings(cx, "sample");
     let shortcut = || services.settings.get::<Sample>().shortcut;
     click(cx, window, "record");
+    // A key that is needed for typing is refused, and the recording goes on.
+    press(cx, window, &["a"]);
+    assert_eq!(shortcut(), None);
+    act(cx, window, |window, _| {
+        assert!(has_text(window, "A is used for typing"));
+    });
     // Would open the search of the page.
     press(cx, window, &["ctrl-f"]);
     assert_eq!(shortcut(), Some("Ctrl+F".parse().unwrap()));
+    act(cx, window, |window, _| {
+        assert!(!has_text(window, "A is used for typing"));
+    });
 
     click(cx, window, "record");
     press(cx, window, &["escape"]);

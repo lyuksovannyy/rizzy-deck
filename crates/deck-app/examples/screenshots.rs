@@ -5,14 +5,21 @@
 //! ```
 //!
 //! The windows are the application's own, over an empty in-memory settings store. The results of
-//! "palette-calculation" come from a small model in this file, because the built-in one does not
-//! calculate.
+//! "palette-calculation" and "palette-long" come from a small model in this file, because the
+//! built-in one does not calculate and has short titles.
+//!
+//! Most images are of solid windows. Those named "glass" have the default look: the window is drawn
+//! translucent, and what a desktop would put behind it (a white, a black and a busy picture,
+//! blurred here as a compositor does) is added afterwards. The round corners, the outline and the
+//! shadow belong to a window of a real desktop and are missing here; see "kwin-*.png".
 
 use deck_core::accent::Accent;
 use deck_core::paths::Paths;
 use deck_core::settings::{Appearance, Section, SettingsStore, Theme};
 use gpui_kit::base::Root;
+use gpui_kit::component::Theme as KitTheme;
 use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Pixels, Render, Size, px, size};
+use image::{Rgb, RgbImage};
 use rizzy_deck::assets::Assets;
 use rizzy_deck::palette::{
     Accessory, Action, BuiltinModel, Outcome, PaletteModel, PaletteView, Results, Row, RowIcon,
@@ -20,6 +27,7 @@ use rizzy_deck::palette::{
 };
 use rizzy_deck::services::Services;
 use rizzy_deck::shell::MainWindow;
+use rizzy_deck::theme::ActiveTokens as _;
 use rizzy_deck::{app, mod_key, pages, palette};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -28,6 +36,7 @@ use std::time::Duration;
 
 const PALETTE: Size<Pixels> = size(px(750.0), px(480.0));
 const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
+const SMALLEST: Size<Pixels> = size(px(820.0), px(520.0));
 
 fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(
@@ -49,15 +58,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         let (services, requests) = Services::new(Paths::with_root("/nowhere"), settings.clone());
         app::install(services, requests, cx);
     });
-    let look = |cx: &mut HeadlessAppContext, theme, accent| -> Result<(), Box<dyn Error>> {
-        settings.set(&Appearance {
-            theme,
-            accent,
-            glass: false,
-            ..Default::default()
-        })?;
+    let wear = |cx: &mut HeadlessAppContext, look: Appearance| -> Result<(), Box<dyn Error>> {
+        settings.set(&look)?;
         cx.run_until_parked();
         Ok(())
+    };
+    let look = |cx: &mut HeadlessAppContext, theme, accent| {
+        wear(
+            cx,
+            Appearance {
+                theme,
+                accent,
+                glass: false,
+                ..Default::default()
+            },
+        )
     };
 
     look(&mut cx, Theme::Dark, Accent::Green)?;
@@ -80,6 +95,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     shoot_palette(&mut cx, &out, "palette-no-results", "zzzz", &[])?;
     cx.update(|cx| palette::set_model(Calculator, cx));
     shoot_palette(&mut cx, &out, "palette-calculation", "26.2 mi to km", &[])?;
+    shoot_palette(
+        &mut cx,
+        &out,
+        "palette-long",
+        "long",
+        &[mod_key!("k"), "down"],
+    )?;
     cx.update(|cx| palette::set_model(BuiltinModel, cx));
     shoot_page(&mut cx, &out, "main-window", "mixer")?;
     shoot_page(&mut cx, &out, "extensions", "extensions")?;
@@ -91,7 +113,115 @@ fn main() -> Result<(), Box<dyn Error>> {
     look(&mut cx, Theme::Light, Accent::Blue)?;
     shoot_settings(&mut cx, &out, "settings-appearance-light", Appearance::NAME)?;
     shoot_palette(&mut cx, &out, "palette-light", "op", &[])?;
+
+    // The smallest window, and the largest interface in it.
+    for percent in [100, 150, 200] {
+        wear(
+            &mut cx,
+            Appearance {
+                theme: Theme::Dark,
+                glass: false,
+                ui_scale: f64::from(percent) / 100.0,
+                ..Default::default()
+            },
+        )?;
+        let name = format!("settings-small-{percent}");
+        shoot_settings_in(&mut cx, &out, &name, Appearance::NAME, SMALLEST)?;
+    }
+
+    // An accent that cannot be seen on the window as it is.
+    let midnight = Accent::Custom("#101030".parse()?);
+    look(&mut cx, Theme::Dark, midnight)?;
+    shoot_palette(&mut cx, &out, "palette-dark-accent", "accent", &[])?;
+    shoot_settings(&mut cx, &out, "settings-dark-accent", Appearance::NAME)?;
+
+    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
+        wear(
+            &mut cx,
+            Appearance {
+                theme,
+                ..Default::default()
+            },
+        )?;
+        let palette = format!("glass-palette-{name}");
+        let settings = format!("glass-settings-{name}");
+        for ending in ["", ON_WHITE] {
+            if ending == ON_WHITE {
+                cx.update(whiten_window);
+            }
+            let name = format!("{palette}{ending}");
+            shoot_palette(&mut cx, &out, &name, "accent", &["down"])?;
+            let name = format!("{settings}{ending}");
+            shoot_settings(&mut cx, &out, &name, Appearance::NAME)?;
+        }
+        for name in [palette, settings] {
+            put_behind(&out, &name)?;
+        }
+    }
+    println!("{}", out.display());
     Ok(())
+}
+
+/// Ends the name of an image that [`put_behind`] uses up.
+const ON_WHITE: &str = "-on-white";
+
+/// Draws windows as if they stood in front of white. The renderer draws them in front of black.
+fn whiten_window(cx: &mut App) {
+    let window = gpui_kit::Rgba::from(cx.tokens().window);
+    let blend = |channel: f32| channel * window.a + 1.0 - window.a;
+    let whitened = gpui_kit::Rgba {
+        r: blend(window.r),
+        g: blend(window.g),
+        b: blend(window.b),
+        a: 1.0,
+    };
+    KitTheme::update(cx, |theme| theme.colors.background = whitened.into());
+}
+
+/// Puts white, a busy picture and black behind a translucent window. How much of it shows is told
+/// by the difference between the images of the window in front of white and in front of black.
+fn put_behind(out: &Path, name: &str) -> Result<(), Box<dyn Error>> {
+    let path = out.join(format!("{name}.png"));
+    let white_path = out.join(format!("{name}{ON_WHITE}.png"));
+    let mut window = image::open(&path)?.into_rgb8();
+    let on_white = image::open(&white_path)?.into_rgb8();
+    std::fs::remove_file(white_path)?;
+    let (width, height) = window.dimensions();
+    let busy = image::imageops::blur(&RgbImage::from_fn(width, height, busy), 24.0);
+    for (x, y, pixel) in window.enumerate_pixels_mut() {
+        // Slanted thirds.
+        let place = (x as f32 + y as f32 * 0.25) / (width as f32 + height as f32 * 0.25);
+        let behind = match place {
+            ..0.33 => Rgb([255; 3]),
+            0.33..0.67 => *busy.get_pixel(x, y),
+            _ => Rgb([0; 3]),
+        };
+        let white = on_white.get_pixel(x, y);
+        for channel in 0..3 {
+            let black = f32::from(pixel[channel]);
+            let shows = (f32::from(white[channel]) - black).max(0.0) / 255.0;
+            pixel[channel] = (black + shows * f32::from(behind[channel])).round() as u8;
+        }
+    }
+    window.save(&path)?;
+    Ok(())
+}
+
+/// Something like a desktop full of windows and pictures.
+fn busy(x: u32, y: u32) -> Rgb<u8> {
+    let cell = (x / 90 + y / 70 * 7) % 11;
+    let line = y % 22 < 8 && x % 90 > 12;
+    match (cell, line) {
+        (0 | 5, true) => Rgb([30, 30, 34]),
+        (0 | 5, false) => Rgb([250, 250, 250]),
+        (1 | 8, _) => Rgb([230, 90, 40]),
+        (2 | 9, _) => Rgb([30, 120, 220]),
+        (3, _) => Rgb([20, 20, 24]),
+        (4 | 10, _) => Rgb([90, 190, 90]),
+        (6, true) => Rgb([240, 240, 240]),
+        (6, false) => Rgb([40, 44, 52]),
+        _ => Rgb([240, 200, 60]),
+    }
 }
 
 /// Opens a palette, types and presses keys, and saves what it looks like then.
@@ -142,12 +272,22 @@ fn shoot_settings(
     name: &str,
     section: &'static str,
 ) -> Result<(), Box<dyn Error>> {
+    shoot_settings_in(cx, out, name, section, WINDOW)
+}
+
+fn shoot_settings_in(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    name: &str,
+    section: &'static str,
+    size: Size<Pixels>,
+) -> Result<(), Box<dyn Error>> {
     let entry = pages::find("settings").ok_or("no settings page")?;
     shoot(
         cx,
         out,
         name,
-        WINDOW,
+        size,
         move |window, cx| MainWindow::new(entry, window, cx),
         move |view, window, cx| {
             let page = view.read(cx).current_view();
@@ -198,7 +338,6 @@ fn shoot<V: Render>(
     let image = cx.capture_screenshot(handle)?;
     let path = out.join(format!("{name}.png"));
     image.save(&path)?;
-    println!("{}", path.display());
     cx.update_window(handle, |_, window, _| window.remove_window())?;
     cx.run_until_parked();
     Ok(())
@@ -209,6 +348,9 @@ struct Calculator;
 
 impl PaletteModel for Calculator {
     fn search(&mut self, query: &str, _: Updates, _: &mut App) -> Results {
+        if query == "long" {
+            return long_rows();
+        }
         let copy = Action::new("copy", "Copy Answer");
         Results {
             sections: vec![
@@ -246,5 +388,50 @@ impl PaletteModel for Calculator {
 
     fn activate(&mut self, _: &str, _: &str, _: &mut gpui_kit::Window, _: &mut App) -> Outcome {
         Outcome::Hide
+    }
+}
+
+/// Texts that do not fit, in every place that has one.
+fn long_rows() -> Results {
+    let title = "Quarterly review recording with the whole team, second take";
+    let path = "/home/someone/Videos/Recordings/2026/December/quarterly-review-take-2.mkv";
+    let subtitle = "Recorded yesterday from three sources at 60 frames per second";
+    let open = || Action::new("open", "Open");
+    let row = |id: &'static str, title: &str| Row::new(id, title.to_owned(), open());
+    Results {
+        sections: vec![Group {
+            title: "Recordings".into(),
+            rows: vec![
+                Row {
+                    subtitle: subtitle.into(),
+                    accessory: Accessory::Text(path.into()),
+                    actions: vec![
+                        open(),
+                        Action::new(
+                            "copy",
+                            "Copy the full path of the recording to the clipboard",
+                        )
+                        .with_shortcut("Mod+Shift+C"),
+                        Action::new("delete", "Delete Recording").destructive(),
+                    ],
+                    ..row("all", title)
+                },
+                Row {
+                    accessory: Accessory::Text(path.into()),
+                    ..row("no-subtitle", title)
+                },
+                Row {
+                    subtitle: subtitle.into(),
+                    ..row("no-accessory", "Quarterly review")
+                },
+                Row {
+                    subtitle: subtitle.into(),
+                    accessory: Accessory::Text("Video".into()),
+                    ..row("fits", "Standup")
+                },
+                row("title", &format!("{title}, {title}")),
+            ],
+        }],
+        loading: false,
     }
 }
