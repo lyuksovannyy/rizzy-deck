@@ -1,0 +1,9 @@
+{"type": "init", "timestamp": "2026-01-01T00:00:00.000Z", "session_id": "s", "model": "gemini-example"}
+{"type": "message", "timestamp": "t", "role": "user", "content": "Read note.txt"}
+{"type": "message", "timestamp": "t", "role": "assistant", "content": "I will ", "delta": true}
+{"type": "message", "timestamp": "t", "role": "assistant", "content": "read it.", "delta": true}
+{"type": "tool_use", "timestamp": "t", "tool_name": "read_file", "tool_id": "r1", "parameters": {"file_path": "note.txt"}}
+{"type": "tool_result", "timestamp": "t", "tool_id": "r1", "status": "success", "output": ""}
+{"type": "message", "timestamp": "t", "role": "assistant", "content": "The secret word ", "delta": true}
+{"type": "message", "timestamp": "t", "role": "assistant", "content": "is marmot.", "delta": true}
+{"type": "result", "timestamp": "t", "status": "success", "stats": {"total_tokens": 920, "input_tokens": 900, "output_tokens": 20, "cached": 100, "input": 800, "duration_ms": 10, "tool_calls": 1, "models": {}}}

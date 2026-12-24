@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"0001"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll read `note.txt` now.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/usr/bin/zsh -lc 'cat note.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/usr/bin/zsh -lc 'cat note.txt'","aggregated_output":"the secret word is marmot\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"The secret word is **marmot**.","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":29780,"cached_input_tokens":25859,"cache_write_input_tokens":0,"output_tokens":56,"reasoning_output_tokens":0}}
