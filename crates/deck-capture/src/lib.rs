@@ -75,6 +75,11 @@ mod ffmpeg;
 mod generators;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos/geometry.rs"]
+mod mac_geometry;
+#[cfg(target_os = "macos")]
+mod macos;
 mod source;
 mod stream;
 mod tokens;
@@ -95,6 +100,8 @@ use tokens::TokenStore;
 
 #[cfg(target_os = "linux")]
 use linux::LinuxPlatform as NativePlatform;
+#[cfg(target_os = "macos")]
+use macos::MacPlatform as NativePlatform;
 #[cfg(windows)]
 use win::WindowsPlatform as NativePlatform;
 
