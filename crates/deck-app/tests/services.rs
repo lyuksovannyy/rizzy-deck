@@ -696,9 +696,11 @@ fn what_the_engine_did_becomes_what_the_palette_does(cx: &mut TestAppContext) {
         Outcome::SetQuery(query) if query == "42"
     ));
 
-    // A question goes to whoever takes it, and to the page otherwise.
-    assert!(matches!(choose(cx, "@ why", "ai:ask", "0"), Outcome::Hide));
-    assert_eq!(services.ai.take_pending().unwrap().text, "why");
+    // A question goes to whoever takes it: the answers of the AI page, at first.
+    assert!(matches!(
+        choose(cx, "@ why", "ai:ask", "0"),
+        Outcome::Push(_)
+    ));
     cx.update(|cx| {
         let handler = |prompt: rizzy_deck::services::Prompt, _: &mut _, _: &mut _| {
             Outcome::Done(prompt.text.into())
