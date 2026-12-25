@@ -1,6 +1,6 @@
 //! A field that records a shortcut from the keyboard.
 
-use super::{Keycaps, icon};
+use super::{Keycaps, RevealOnTab as _, icon};
 use crate::bridge;
 use crate::keys;
 use crate::services::{
@@ -440,7 +440,8 @@ impl Render for ShortcutField {
                     })
                     .on_click(cx.listener(|field, _, window, cx| {
                         field.start_recording(window, cx);
-                    })),
+                    }))
+                    .reveal_on_tab(),
             );
         let error = self.error.clone().filter(|_| self.shows_error);
         let hint = (self.hint()).filter(|_| self.shows_error && error.is_none());

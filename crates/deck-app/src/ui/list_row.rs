@@ -1,4 +1,4 @@
-use super::{DISABLED, ICON_GAP, ROW_INSET, icon};
+use super::{DISABLED, ICON_GAP, ROW_INSET, RevealOnTab as _, icon};
 use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -365,5 +365,6 @@ impl RenderOnce for ListRow {
             .when_some(self.on_click.filter(|_| !disabled), |this, handler| {
                 this.on_click(handler)
             })
+            .reveal_on_tab()
     }
 }
