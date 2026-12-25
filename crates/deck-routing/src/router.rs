@@ -1,7 +1,10 @@
 //! Keeps the audio graph the way the configuration wants it.
 
 mod failure;
+mod microphone;
 mod resolve;
+
+pub use microphone::{DirectRecorder, MicrophoneState, RealMicrophone, SystemMicrophone};
 
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend};
 use crate::config::{DeckDevice, RoutingConfig};
@@ -11,8 +14,10 @@ use crate::graph::{Direction, Graph, Node, NodeId, PortId, pair_ports};
 use crate::ownership::{DEFAULT_NAMESPACE, process_start};
 use crate::rules::{DeviceRef, PlannedRoute, RouteMode, RoutingRule, plan_routes};
 use deck_core::bus::Bus;
+use deck_core::fs::Loaded;
 use deck_core::paths::Paths;
 use failure::{Failure, is_temporary, is_timeout};
+use microphone::Takeover;
 use parking_lot::Mutex;
 use resolve::{device_key, own_node, resolve, unresolved, with_setting};
 use serde::{Deserialize, Serialize};
@@ -91,6 +96,8 @@ pub enum RouterEvent {
         /// What was attempted, in the same words.
         action: String,
     },
+    /// [`Router::system_microphone`] is different now.
+    SystemMicrophone(SystemMicrophone),
 }
 
 /// Creates the deck's devices, applies the rules to streams as they appear, and puts everything
@@ -131,6 +138,8 @@ struct Inner {
     stop: AtomicBool,
     /// The configuration is new: what failed before may work now.
     retry: AtomicBool,
+    /// As it was reported last. A lock of its own, so that asking does not wait for the work.
+    microphone: Mutex<SystemMicrophone>,
 }
 
 #[derive(Default)]
@@ -154,6 +163,7 @@ struct State {
     /// By the serials of the output and input node.
     copies: HashMap<(u64, u64), Copied>,
     defaults: SavedDefaults,
+    takeover: Takeover,
 }
 
 /// What a move is remembered by.
@@ -258,6 +268,9 @@ struct SavedDefault {
     previous: Option<String>,
     /// What the router set.
     set: String,
+    /// The default microphone for calls before that, where there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calls: Option<String>,
 }
 
 impl SavedDefaults {
@@ -288,6 +301,7 @@ impl Router {
             wake,
             stop: AtomicBool::new(false),
             retry: AtomicBool::new(false),
+            microphone: Mutex::default(),
         });
         let worker = {
             let inner = inner.clone();
@@ -350,6 +364,12 @@ impl Router {
         failures
             .map(|f| (f.action.clone(), f.error.clone()))
             .collect()
+    }
+
+    /// Whether the deck's microphone is the default input of the system, and which real one it
+    /// stands for. Returns at once.
+    pub fn system_microphone(&self) -> SystemMicrophone {
+        self.inner.microphone.lock().clone()
     }
 
     /// The virtual devices that exist.
@@ -454,6 +474,7 @@ impl Inner {
                 state.copies.clear();
                 state.failed.clear();
                 state.check_defaults = true;
+                state.takeover.lose();
             }
             if again {
                 self.state.lock().failures().for_each(Failure::retry_now);
@@ -468,7 +489,9 @@ impl Inner {
         if state.unfinished {
             return Some(Instant::now());
         }
-        state.failures().filter_map(|f| f.retry_at()).min()
+        let takeover = state.takeover.wake_at();
+        let failures = state.failures().filter_map(|f| f.retry_at());
+        failures.chain(takeover).min()
     }
 
     fn reconcile(&self) -> Vec<RoutingError> {
@@ -529,6 +552,7 @@ impl Inner {
             let action = action.clone();
             self.events.publish(RouterEvent::Resolved { action });
         }
+        self.tell_microphone(state);
     }
 
     /// Reports a failure, unless it is the same as before.
@@ -576,12 +600,12 @@ impl Inner {
     /// Cleans up after a run that did not end properly.
     fn recover(&self, errors: &mut Vec<RoutingError>) {
         if let Some(file) = &self.options.state_file {
-            match deck_core::fs::load_json::<SavedDefaults>(file) {
-                Ok(mut saved) => {
+            match deck_core::fs::load_json_or_set_aside::<SavedDefaults>(file) {
+                Ok(Loaded::Read(mut saved)) => {
                     self.restore_defaults(&mut saved, errors);
                     self.save_defaults(&saved);
                 }
-                Err(error) if error.is_not_found() => {}
+                Ok(Loaded::Missing | Loaded::SetAside(_)) => {}
                 Err(error) => log::warn!("ignoring the saved default devices: {error}"),
             }
         }
@@ -770,6 +794,15 @@ impl Inner {
             if self.is_stopping() {
                 return false;
             }
+            if direction == Direction::Recording {
+                if config.takes_microphone() {
+                    if !self.sync_microphone(config, state, errors) {
+                        return false;
+                    }
+                    continue;
+                }
+                state.takeover = Takeover::default();
+            }
             let graph = self.backend.graph();
             let wanted = wanted
                 .as_ref()
@@ -828,7 +861,12 @@ impl Inner {
                 None => configured.map(str::to_owned),
             };
             let set = node.name.clone();
-            *state.defaults.slot(direction) = Some(SavedDefault { previous, set });
+            let calls = saved.and_then(|s| s.calls.clone());
+            *state.defaults.slot(direction) = Some(SavedDefault {
+                previous,
+                set,
+                calls,
+            });
             // Noted before the change, in case of a crash right after it.
             if config.restore_defaults {
                 self.save_defaults(&state.defaults);
@@ -855,13 +893,7 @@ impl Inner {
             let Some(default) = saved.slot(direction).take() else {
                 continue;
             };
-            let graph = self.backend.graph();
-            if graph.configured_defaults.get(direction) != Some(&default.set) {
-                log::debug!("{} is no longer the default", default.set);
-                continue;
-            }
-            let previous = default.previous.as_deref();
-            if let Err(error) = self.backend.set_default(direction, previous) {
+            if let Err(error) = self.restore_default(direction, &default) {
                 self.fail("restore the default audio device", error, errors);
             }
         }
@@ -898,9 +930,10 @@ impl Inner {
         };
         rules.retain(|rule| rule.enabled);
         self.check_rules(&graph, config, &mut rules, state);
-        let plan = plan_routes(&graph, &rules, std::process::id(), |device, direction| {
+        let mut plan = plan_routes(&graph, &rules, std::process::id(), |device, direction| {
             resolve(&graph, config, state, device, direction)
         });
+        self.plan_direct_recorders(&graph, config, state, &mut plan);
         let (moves, copies): (Vec<_>, Vec<_>) =
             plan.into_iter().partition(|r| r.mode == RouteMode::Move);
         let mut copies = self.wanted_copies(&graph, &moves, &copies, state);
@@ -1440,7 +1473,10 @@ impl Inner {
     }
 
     fn teardown(&self) -> Vec<RoutingError> {
-        let restore = self.config.lock().restore_defaults;
+        let (restore, takes_microphone) = {
+            let config = self.config.lock();
+            (config.restore_defaults, config.takes_microphone())
+        };
         let state = &mut *self.state.lock();
         let mut errors = Vec::new();
         if std::mem::replace(&mut state.closed, true) {
@@ -1458,7 +1494,12 @@ impl Inner {
         // on file, and the next run restores them.
         if graph.has_session_manager {
             // First the defaults, so that streams have somewhere to go.
-            if restore {
+            // The deck's microphone goes with this program, so nobody can be left with it.
+            if !restore {
+                state.defaults.sink = None;
+                state.defaults.source.take_if(|_| !takes_microphone);
+            }
+            if state.defaults != SavedDefaults::default() {
                 let mut saved = std::mem::take(&mut state.defaults);
                 self.restore_defaults(&mut saved, &mut errors);
                 self.save_defaults(&saved);
@@ -1486,6 +1527,8 @@ impl Inner {
                 Err(error) => errors.push(error),
             }
         }
+        state.takeover = Takeover::default();
+        self.show_microphone(SystemMicrophone::default());
         errors
     }
 }

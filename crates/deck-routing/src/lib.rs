@@ -12,6 +12,8 @@
 //! - [`Router`] keeps the graph the way a [`RoutingConfig`] (settings section "routing") wants it:
 //!   it creates the devices of the deck, applies [`RoutingRule`]s to streams as they appear, sets
 //!   the default devices, and puts everything back when dropped.
+//! - The router also makes the deck's microphone the default input of the system, and says which
+//!   real microphone the mixer has to record instead ([`Router::system_microphone`]).
 //! - [`MicControl`] and [`MicRules`] are the microphone actions of macros, with pushie's rules.
 //! - Devices carry an [`OwnerTag`]. What a crashed run left behind is found by it at the next start.
 //!
@@ -98,7 +100,10 @@ pub use graph::{
 };
 pub use mic::{MicControl, MicRules};
 pub use ownership::{DEFAULT_NAMESPACE, OwnerTag, ParseOwnerError, stale_devices};
-pub use router::{Router, RouterEvent, RouterOptions};
+pub use router::{
+    DirectRecorder, MicrophoneState, RealMicrophone, Router, RouterEvent, RouterOptions,
+    SystemMicrophone,
+};
 pub use rules::{
     DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode, RoutingRule, is_routable,
     matches_pattern, plan_routes,

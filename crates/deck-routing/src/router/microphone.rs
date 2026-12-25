@@ -1,0 +1,647 @@
+//! Makes the deck's microphone the default input of the system.
+//!
+//! Applications that record from the default input then hear the processed microphone and the
+//! soundboard. The microphone that was the default is *inherited*: the mixer has to record that one
+//! by its name, never "the default input", which is the deck's own device now.
+//!
+//! The user goes on choosing microphones in the system. Another real microphone that becomes the
+//! default is inherited in turn, and the deck's device is made the default again. A program that
+//! does not accept that would start an endless exchange, so the router gives in after a few rounds
+//! and leaves the default to the other side.
+//!
+//! An application that asked for a real microphone by name goes on recording that one, and is listed.
+//! WirePlumber sees that differently for the device that is the default at that moment: whoever asks
+//! for it follows the default from then on, and so comes along by itself.
+//!
+//! What was the default before is noted in the state file before each change, and put back by
+//! [`Inner::restore_default`].
+
+use super::failure::is_timeout;
+use super::resolve::{resolve, unresolved};
+use super::{Failure, Inner, RouterEvent, SavedDefault, SavedDefaults, State, StreamKey};
+use crate::config::RoutingConfig;
+use crate::error::{Result, RoutingError};
+use crate::graph::{Direction, Graph, Node, NodeId};
+use crate::rules::{DeviceRef, PlannedRoute, RouteMode, is_routable};
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+/// How long another device has to stay the default before it counts as a choice. Desktops go through
+/// several devices while a headset connects.
+#[cfg(not(test))]
+const DEBOUNCE: Duration = Duration::from_millis(700);
+#[cfg(test)]
+const DEBOUNCE: Duration = Duration::from_millis(60);
+/// A change so soon after the deck's own is an answer to it.
+const ANSWER: Duration = Duration::from_secs(5);
+/// How many answers in a row make a tug of war.
+const MOST_ANSWERS: u32 = 3;
+/// How many changes in [`WINDOW`] do so when they are slower.
+const MOST_CHANGES: usize = 10;
+const WINDOW: Duration = Duration::from_secs(600);
+/// How long applications have to follow the new default by themselves.
+#[cfg(not(test))]
+const FOLLOWING: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const FOLLOWING: Duration = Duration::from_millis(60);
+
+/// Where a failure of the takeover is noted, and what was attempted.
+const KEY: &str = "system microphone";
+const ACTION: &str = "keep Rizzy Deck Microphone as the system microphone";
+
+/// Whether the deck's microphone is the default input of the system.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct SystemMicrophone {
+    /// How it stands.
+    pub state: MicrophoneState,
+    /// The real microphone that the deck's stands for, which the mixer records. `None` while the
+    /// deck's is not the default, or if there is no other.
+    pub inherited: Option<RealMicrophone>,
+    /// The applications that record from a real microphone all the same, because they were told to
+    /// use that one.
+    pub direct: Vec<DirectRecorder>,
+}
+
+/// See [`SystemMicrophone::state`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicrophoneState {
+    /// It is not asked for.
+    #[default]
+    Off,
+    /// The device is being made, or the system has not answered yet.
+    Waiting,
+    /// Applications that record from the default input hear the deck.
+    Active,
+    /// It does not work, for this reason.
+    Failed(String),
+}
+
+/// A microphone that is not the deck's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RealMicrophone {
+    /// [`Node::name`], which stays the same when it is plugged in again.
+    pub name: String,
+    /// The name to show.
+    pub label: String,
+    /// Whether it is there.
+    pub is_present: bool,
+    /// Whether it is muted in the system, so that nobody can hear it through the deck either.
+    pub is_muted: bool,
+}
+
+/// An application that records from a microphone of its own choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectRecorder {
+    /// Its stream.
+    pub stream: NodeId,
+    /// Its name.
+    pub app: String,
+    /// The microphone it asked for.
+    pub microphone: String,
+    /// Whether it was moved to the deck's microphone.
+    pub is_moved: bool,
+}
+
+/// What the router knows about the default input it took over.
+#[derive(Default)]
+pub(super) struct Takeover {
+    /// The deck's microphone is the default, as far as the router knows.
+    holds: bool,
+    /// The microphone that is inherited, by name, with the last label it had.
+    chosen: Option<(String, String)>,
+    /// The microphones there were at the last look.
+    known: BTreeSet<String>,
+    /// Another default, and since when.
+    candidate: Option<(String, Instant)>,
+    set_at: Option<Instant>,
+    answers: u32,
+    changes: VecDeque<Instant>,
+    /// Why the router has given in.
+    stopped: Option<RoutingError>,
+    /// The streams that were moved only because of the option, with the microphone they had.
+    moved: HashMap<StreamKey, String>,
+}
+
+impl Takeover {
+    /// The audio system is gone, and its answers with it.
+    pub fn lose(&mut self) {
+        self.holds = false;
+        self.candidate = None;
+        self.set_at = None;
+        self.known.clear();
+        self.moved.clear();
+    }
+
+    /// When to look again without a change of the graph.
+    pub fn wake_at(&self) -> Option<Instant> {
+        let settled = self.set_at.map(|at| at + FOLLOWING);
+        let settled = settled.filter(|at| *at > Instant::now());
+        let decided = self.candidate.as_ref().map(|(_, since)| *since + DEBOUNCE);
+        [settled, decided].into_iter().flatten().min()
+    }
+
+    fn choose(&mut self, node: &Node) {
+        self.chosen = Some((node.name.clone(), node.label().to_owned()));
+    }
+
+    /// The microphone to record: the chosen one, or while that is unplugged and may be replaced,
+    /// another one.
+    fn inherited(&self, graph: &Graph, ours: &Node, may_replace: bool) -> Option<RealMicrophone> {
+        let (name, label) = self.chosen.clone().unzip();
+        let node = name.as_ref().and_then(|name| real(graph, ours, name));
+        let node = node.or_else(|| {
+            let is_free = may_replace || name.is_none();
+            best(graph, Direction::Recording, &ours.name).filter(|_| is_free)
+        });
+        match node {
+            Some(node) => Some(RealMicrophone {
+                name: node.name.clone(),
+                label: node.label().to_owned(),
+                is_present: true,
+                is_muted: node.volume.is_some_and(|volume| volume.muted),
+            }),
+            None => Some(RealMicrophone {
+                name: name?,
+                label: label?,
+                is_present: false,
+                is_muted: false,
+            }),
+        }
+    }
+
+    /// Counts a change by somebody else, and says whether there were too many.
+    fn is_tug_of_war(&mut self) -> bool {
+        let now = Instant::now();
+        let is_answer = self.set_at.is_some_and(|at| at.elapsed() < ANSWER);
+        self.answers = if is_answer { self.answers + 1 } else { 0 };
+        self.changes.push_back(now);
+        self.changes.retain(|at| at.elapsed() < WINDOW);
+        self.answers >= MOST_ANSWERS || self.changes.len() > MOST_CHANGES
+    }
+}
+
+/// Whether a device belongs to somebody else than the deck. `ours` is the default that the deck
+/// sets, which may be an installed cable.
+fn is_foreign(node: &Node, ours: &str) -> bool {
+    node.owner.is_none() && node.name != ours
+}
+
+/// The microphone of this name, if it is one and not the deck's.
+fn real<'a>(graph: &'a Graph, ours: &Node, name: &str) -> Option<&'a Node> {
+    let mut sources = graph.devices(Direction::Recording);
+    sources.find(|n| n.name == name && is_foreign(n, &ours.name))
+}
+
+/// The device that a system would probably choose by itself, without `ours`.
+fn best<'a>(graph: &'a Graph, direction: Direction, ours: &str) -> Option<&'a Node> {
+    let devices = graph.devices(direction).filter(|n| is_foreign(n, ours));
+    // The first of equals.
+    devices.min_by_key(|n| (n.is_virtual, std::cmp::Reverse(n.priority), n.id))
+}
+
+impl Inner {
+    /// Makes the deck's microphone the default input and finds out which one it stands for. Returns
+    /// `false` if it had to stop early.
+    pub(super) fn sync_microphone(
+        &self,
+        config: &RoutingConfig,
+        state: &mut State,
+        errors: &mut Vec<RoutingError>,
+    ) -> bool {
+        let graph = self.backend.graph();
+        let direction = Direction::Recording;
+        let ours = resolve(&graph, config, state, &DeviceRef::Microphone, direction);
+        let Some(ours) = ours.and_then(|id| graph.node(id)) else {
+            // It could not be made, which is reported as such, or its cable is gone.
+            state.takeover.holds = false;
+            self.give_back(state, errors);
+            return true;
+        };
+        if let Some(error) = &state.takeover.stopped {
+            if !state.failed.contains_key(KEY) {
+                let error = error.clone();
+                self.note(&mut state.failed, KEY, ACTION, error);
+            }
+            return true;
+        }
+        if !self.backend.capabilities().set_defaults {
+            if !state.failed.contains_key(KEY) {
+                let error = RoutingError::unsupported(
+                    "changing the default microphone",
+                    format!(
+                        "choose {} in the sound settings of the system",
+                        ours.label()
+                    ),
+                );
+                self.note(&mut state.failed, KEY, ACTION, error);
+            }
+            return true;
+        }
+        // The session manager has not looked at the devices yet.
+        let Some(effective) = graph.defaults.get(direction) else {
+            return true;
+        };
+        let configured = graph.configured_defaults.get(direction);
+        if state.check_defaults && configured.is_none() {
+            // A new session manager has forgotten the default. Nobody has chosen another one.
+            state.takeover.holds = false;
+        }
+        if state.failed.get(KEY).is_some_and(Failure::blocks) {
+            return true;
+        }
+        let now = configured.unwrap_or(effective);
+        if !state.takeover.holds {
+            let saved = state.defaults.source.as_ref();
+            // The default is the router's own doing, and the user's choice is the one before.
+            let replaced = saved.filter(|saved| configured == Some(&saved.set));
+            let replaced = replaced.map(|saved| saved.previous.clone());
+            if saved.is_none() || state.takeover.chosen.is_none() {
+                let user = replaced.clone().flatten();
+                let user = user.as_deref().unwrap_or(effective);
+                let fixed = config.fixed_microphone.as_deref();
+                let fixed = fixed.filter(|_| !config.follow_system_microphone);
+                let node = fixed
+                    .and_then(|name| real(&graph, ours, name))
+                    .or_else(|| real(&graph, ours, user))
+                    .or_else(|| best(&graph, direction, &ours.name))
+                    .cloned();
+                state.takeover.chosen = None;
+                match (node, fixed) {
+                    // It is waited for.
+                    (node, Some(fixed)) if node.as_ref().is_none_or(|n| n.name != fixed) => {
+                        state.takeover.chosen = Some((fixed.to_owned(), fixed.to_owned()));
+                    }
+                    (Some(node), _) => state.takeover.choose(&node),
+                    (None, _) => {}
+                }
+            }
+            if now == ours.name && ours.owner.is_none() && state.defaults.source.is_none() {
+                // The user has made the cable the default, and it stays so without the deck.
+                state.takeover.holds = true;
+                state.failed.remove(KEY);
+                return true;
+            }
+            let previous = match (&state.defaults.source, replaced, configured) {
+                (_, Some(previous), _) => previous,
+                (Some(saved), None, None) => saved.previous.clone(),
+                (_, _, configured) => configured.map(str::to_owned),
+            };
+            return self.take(ours, previous, state);
+        }
+
+        if self.hears_itself(&graph, ours, config, state) {
+            let microphone = state.takeover.chosen.clone().map(|(_, label)| label);
+            let microphone = microphone.unwrap_or_default();
+            let error = RoutingError::Invalid(format!(
+                "{microphone} records from the system microphone itself, so everybody would hear \
+                 an echo. Set a real microphone in the program that makes it, or choose another \
+                 one as the default, then switch this off and on again"
+            ));
+            self.give_back(state, errors);
+            self.give_in(error, state);
+            return true;
+        }
+
+        let calls = self.backend.default_call_microphone();
+        let other = Some(now)
+            .filter(|name| *name != ours.name)
+            .or(calls.as_deref().filter(|name| *name != ours.name));
+        let Some(other) = other else {
+            state.takeover.candidate = None;
+            state.failed.remove(KEY);
+            self.look_for_better(&graph, ours, config, state);
+            return true;
+        };
+        let since = match &state.takeover.candidate {
+            Some((name, since)) if name == other => *since,
+            _ => {
+                state.takeover.candidate = Some((other.to_owned(), Instant::now()));
+                return true;
+            }
+        };
+        if since.elapsed() < DEBOUNCE {
+            return true;
+        }
+        state.takeover.candidate = None;
+        let other_node = graph.nodes.values().find(|n| n.name == other);
+        let label = other_node.map_or(other, Node::label).to_owned();
+        if state.takeover.is_tug_of_war() {
+            let error = RoutingError::Invalid(format!(
+                "another program keeps making {label} the default, so that one stays. Close that \
+                 program or change its settings, then switch this off and on again"
+            ));
+            self.give_in(error, state);
+            return true;
+        }
+        match real(&graph, ours, other) {
+            Some(node) if config.follow_system_microphone => {
+                log::info!("{label} is the microphone from now on");
+                state.takeover.choose(node);
+            }
+            // Chosen before it is plugged in, or not to be followed.
+            Some(_) => {}
+            None if other_node.is_none() => {}
+            None => {
+                let error = RoutingError::Invalid(format!(
+                    "the default input of the system is {label} now, which is no microphone. \
+                     Choose a microphone there, then switch this off and on again"
+                ));
+                self.give_in(error, state);
+                return true;
+            }
+        }
+        self.take(ours, configured.map(str::to_owned), state)
+    }
+
+    /// Notes what was the default and sets the deck's microphone.
+    fn take(&self, ours: &Node, previous: Option<String>, state: &mut State) -> bool {
+        let saved = state.defaults.source.as_ref();
+        let calls = self.backend.default_call_microphone();
+        let is_other = |name: &String| *name != ours.name;
+        let new = SavedDefault {
+            // What is ours already was noted before, unless the file was lost.
+            previous: match previous {
+                Some(name) if name == ours.name => saved.and_then(|s| s.previous.clone()),
+                previous => previous,
+            },
+            set: ours.name.clone(),
+            calls: (calls.clone().filter(is_other)).or_else(|| saved.and_then(|s| s.calls.clone())),
+        };
+        state.defaults.source = Some(new);
+        // Noted before the change, in case of a crash right after it.
+        self.save_defaults(&state.defaults);
+        let result = self
+            .backend
+            .set_default(Direction::Recording, Some(&ours.name))
+            .and_then(|()| match calls.filter(is_other) {
+                Some(_) => self.backend.set_default_call_microphone(&ours.name),
+                None => Ok(()),
+            });
+        match result {
+            Ok(()) => {
+                state.takeover.holds = true;
+                state.takeover.set_at = Some(Instant::now());
+                state.failed.remove(KEY);
+                true
+            }
+            Err(error) => {
+                let timeout = is_timeout(&error);
+                self.note(&mut state.failed, KEY, ACTION, error);
+                !timeout
+            }
+        }
+    }
+
+    /// Leaves the default to somebody else, for as long as the configuration stays.
+    fn give_in(&self, error: RoutingError, state: &mut State) {
+        state.defaults.source = None;
+        self.save_defaults(&state.defaults);
+        state.takeover.holds = false;
+        state.takeover.candidate = None;
+        state.takeover.stopped = Some(error.clone());
+        self.note(&mut state.failed, KEY, ACTION, error);
+    }
+
+    /// Puts the default input back.
+    fn give_back(&self, state: &mut State, errors: &mut Vec<RoutingError>) {
+        if let Some(source) = state.defaults.source.take() {
+            let mut saved = SavedDefaults {
+                source: Some(source),
+                ..SavedDefaults::default()
+            };
+            self.restore_defaults(&mut saved, errors);
+            self.save_defaults(&state.defaults);
+        }
+    }
+
+    /// While the user has chosen no default, the system goes over to a better microphone that is
+    /// plugged in. It does not with the deck's as the default, so this does.
+    fn look_for_better(
+        &self,
+        graph: &Graph,
+        ours: &Node,
+        config: &RoutingConfig,
+        state: &mut State,
+    ) {
+        let sources = graph.devices(Direction::Recording);
+        let sources: Vec<&Node> = sources.filter(|n| is_foreign(n, &ours.name)).collect();
+        let takeover = &mut state.takeover;
+        let is_first = takeover.known.is_empty();
+        let is_free = (state.defaults.source.as_ref()).is_some_and(|s| s.previous.is_none());
+        let chosen = takeover.chosen.as_ref();
+        let current = chosen.and_then(|(name, _)| real(graph, ours, name));
+        if let Some(current) = current
+            && is_free
+            && !is_first
+            && config.follow_system_microphone
+        {
+            let is_new = |n: &&&Node| !takeover.known.contains(&n.name) && !n.is_virtual;
+            let new = sources.iter().filter(is_new).max_by_key(|n| n.priority);
+            if let Some(new) = new.filter(|n| n.priority > current.priority) {
+                log::info!("{} is the microphone from now on", new.label());
+                takeover.choose(new);
+            }
+        }
+        takeover.known = sources.iter().map(|n| n.name.clone()).collect();
+    }
+
+    /// Whether what the deck's microphone gives comes back through the inherited one, which is then
+    /// the product of a filter that records the default input.
+    fn hears_itself(
+        &self,
+        graph: &Graph,
+        ours: &Node,
+        config: &RoutingConfig,
+        state: &State,
+    ) -> bool {
+        let may_replace = config.follow_system_microphone;
+        let inherited = state.takeover.inherited(graph, ours, may_replace);
+        let node = inherited.and_then(|m| graph.node_by_name(&m.name));
+        node.is_some_and(|node| graph.is_heard_in(ours.id, node.id))
+    }
+
+    /// Puts back one default that is still the one the router set.
+    pub(super) fn restore_default(&self, direction: Direction, saved: &SavedDefault) -> Result<()> {
+        let graph = self.backend.graph();
+        let devices = || graph.devices(direction);
+        if let Some(calls) = &saved.calls
+            && self.backend.default_call_microphone().as_ref() == Some(&saved.set)
+            && devices().any(|n| n.name == *calls)
+        {
+            self.backend.set_default_call_microphone(calls)?;
+        }
+        if graph.configured_defaults.get(direction) != Some(&saved.set) {
+            log::debug!("{} is no longer the default", saved.set);
+            return Ok(());
+        }
+        let previous = saved.previous.as_deref();
+        let node = previous.and_then(|name| devices().find(|n| n.name == name));
+        if direction == Direction::Recording {
+            // Whoever has muted the microphone in the system does not expect to be heard now.
+            let is_muted = |node: &Node| node.volume.is_some_and(|volume| volume.muted);
+            let ours = devices().find(|n| n.name == saved.set);
+            let next = node.or_else(|| best(&graph, direction, &saved.set));
+            if let Some(next) = next
+                && ours.is_some_and(is_muted)
+                && !is_muted(next)
+                && let Err(error) = self.backend.set_mute(next.id, true)
+            {
+                log::warn!("cannot mute {}: {error}", next.label());
+            }
+        }
+        let result = self.backend.set_default(direction, previous);
+        match result {
+            // Systems that always have a chosen device cannot go back to one that is gone.
+            Err(RoutingError::NotFound(_) | RoutingError::Invalid(_)) if node.is_none() => {
+                match best(&graph, direction, &saved.set) {
+                    Some(next) => self.backend.set_default(direction, Some(&next.name)),
+                    None => Ok(()),
+                }
+            }
+            result => result,
+        }
+    }
+
+    /// The applications that record from a real microphone although the deck's is the default.
+    fn direct_recorders(&self, graph: &Graph, ours: &Node, state: &State) -> Vec<DirectRecorder> {
+        if !state.takeover.holds {
+            return Vec::new();
+        }
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let streams = graph.streams(Direction::Recording);
+        let streams = streams.filter(|stream| {
+            is_routable(stream, std::process::id())
+                && !stream.captures_monitor
+                // The level meters of the system's mixer, one for each device.
+                && stream.media_name != "Peak detect"
+        });
+        let found = streams.filter_map(|stream| {
+            let devices = graph.devices_of(stream.id);
+            let on_ours = devices.contains(&ours.id);
+            let key = self.key_of(stream, by_process);
+            let microphone = match state.takeover.moved.get(&key).filter(|_| on_ours) {
+                Some(microphone) => microphone.clone(),
+                None if on_ours => return None,
+                None => {
+                    let mut devices = devices.iter().filter_map(|id| graph.node(*id));
+                    let is_real = |n: &&Node| n.is_source() && is_foreign(n, &ours.name);
+                    devices.find(is_real)?.label().to_owned()
+                }
+            };
+            Some(DirectRecorder {
+                stream: stream.id,
+                app: stream.label().to_owned(),
+                microphone,
+                is_moved: on_ours,
+            })
+        });
+        found.collect()
+    }
+
+    /// Adds the moves of the applications that record from a real microphone, if the user wants
+    /// that. Whatever a rule says about them comes first.
+    pub(super) fn plan_direct_recorders(
+        &self,
+        graph: &Graph,
+        config: &RoutingConfig,
+        state: &mut State,
+        plan: &mut Vec<PlannedRoute>,
+    ) {
+        let is_wanted = config.takes_microphone() && config.move_direct_recorders;
+        let direction = Direction::Recording;
+        let ours = resolve(graph, config, state, &DeviceRef::Microphone, direction);
+        let ours = ours.and_then(|id| graph.node(id));
+        let (Some(ours), true, true) = (ours, is_wanted, state.takeover.holds) else {
+            state.takeover.moved.clear();
+            return;
+        };
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let is_settled = (state.takeover.set_at).is_none_or(|at| at.elapsed() >= FOLLOWING);
+        if is_settled {
+            for recorder in self.direct_recorders(graph, ours, state) {
+                if let Some(stream) = graph.node(recorder.stream) {
+                    let key = self.key_of(stream, by_process);
+                    let moved = &mut state.takeover.moved;
+                    moved.entry(key).or_insert(recorder.microphone);
+                }
+            }
+        }
+        let is_moved = |stream: &&Node| {
+            let key = self.key_of(stream, by_process);
+            state.takeover.moved.contains_key(&key)
+        };
+        for stream in graph.streams(direction).filter(is_moved) {
+            let is_move = |r: &PlannedRoute| r.stream == stream.id && r.mode == RouteMode::Move;
+            if !plan.iter().any(is_move) {
+                plan.push(PlannedRoute {
+                    stream: stream.id,
+                    device: ours.id,
+                    mode: RouteMode::Move,
+                    direction,
+                });
+            }
+        }
+    }
+
+    /// Reports how the microphone stands, if that is different now.
+    pub(super) fn tell_microphone(&self, state: &State) {
+        let config = self.config.lock().clone();
+        let graph = self.backend.graph();
+        let status = self.microphone_status(&graph, &config, state);
+        self.show_microphone(status);
+    }
+
+    pub(super) fn show_microphone(&self, status: SystemMicrophone) {
+        let mut shown = self.microphone.lock();
+        if *shown != status {
+            shown.clone_from(&status);
+            drop(shown);
+            self.events.publish(RouterEvent::SystemMicrophone(status));
+        }
+    }
+
+    fn microphone_status(
+        &self,
+        graph: &Graph,
+        config: &RoutingConfig,
+        state: &State,
+    ) -> SystemMicrophone {
+        let direction = Direction::Recording;
+        let device = DeviceRef::Microphone;
+        let new = |state| SystemMicrophone {
+            state,
+            ..SystemMicrophone::default()
+        };
+        if !config.takes_microphone() {
+            return new(MicrophoneState::Off);
+        }
+        if !graph.has_session_manager {
+            return new(MicrophoneState::Waiting);
+        }
+        let ours = resolve(graph, config, state, &device, direction);
+        let Some(ours) = ours.and_then(|id| graph.node(id)) else {
+            return new(match unresolved(config, state, &device, direction) {
+                Some(error) => MicrophoneState::Failed(error.to_string()),
+                None => MicrophoneState::Waiting,
+            });
+        };
+        if let Some(failure) = state.failed.get(KEY) {
+            return new(MicrophoneState::Failed(failure.error.to_string()));
+        }
+        if !state.takeover.holds {
+            return new(MicrophoneState::Waiting);
+        }
+        let is_default = graph.defaults.get(direction) == Some(&ours.name);
+        let may_replace = config.follow_system_microphone;
+        SystemMicrophone {
+            state: match is_default {
+                true => MicrophoneState::Active,
+                false => MicrophoneState::Waiting,
+            },
+            inherited: state.takeover.inherited(graph, ours, may_replace),
+            direct: self.direct_recorders(graph, ours, state),
+        }
+    }
+}

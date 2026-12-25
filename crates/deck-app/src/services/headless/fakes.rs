@@ -496,6 +496,19 @@ impl FakeSound {
         self.add(app, app, NodeClass::RecordingStream)
     }
 
+    /// Plugs in a microphone.
+    pub fn plug_in(&self, name: &str, label: &str) -> NodeId {
+        self.add(name, label, NodeClass::Source)
+    }
+
+    /// The user chooses the default input in the settings of the system.
+    pub fn choose_microphone(&self, name: &str) {
+        self.change(|graph| {
+            graph.defaults.source = Some(name.to_owned());
+            graph.configured_defaults.source = Some(name.to_owned());
+        });
+    }
+
     /// Ends a stream, or unplugs a device.
     pub fn stop(&self, node: NodeId) {
         self.change(|graph| {
@@ -542,6 +555,8 @@ impl FakeSound {
             attached_to: None,
             target: None,
             owner: None,
+            priority: 0,
+            link_group: None,
         };
         self.change(|graph| {
             graph.nodes.insert(id, node);
@@ -666,7 +681,10 @@ impl RoutingBackend for FakeSound {
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<(), RoutingError> {
         self.change(|graph| {
             let name = name.map(str::to_owned);
-            graph.defaults.set(direction, name.clone());
+            // Without a choice, the system takes a device of its own.
+            let first = graph.devices(direction).find(|node| node.owner.is_none());
+            let own = first.map(|node| node.name.clone());
+            graph.defaults.set(direction, name.clone().or(own));
             graph.configured_defaults.set(direction, name);
         });
         Ok(())

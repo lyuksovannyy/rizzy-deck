@@ -83,6 +83,18 @@ pub struct RoutingConfig {
     pub default_source: Option<DeviceRef>,
     /// Put the previous defaults back on exit.
     pub restore_defaults: bool,
+    /// Make the deck's microphone the default input of the system for as long as it exists. The
+    /// microphone that was the default is the mixer's to use; see
+    /// [`Router::system_microphone`](crate::Router::system_microphone).
+    pub system_microphone: bool,
+    /// When another microphone becomes the default of the system meanwhile, use that one from then
+    /// on. Otherwise the first one stays in use.
+    pub follow_system_microphone: bool,
+    /// The one that stays in use, by [`Node::name`](crate::Node::name), also in the next run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_microphone: Option<String>,
+    /// Move the applications that record from a real microphone by name to the deck's as well.
+    pub move_direct_recorders: bool,
 }
 
 impl Default for RoutingConfig {
@@ -110,6 +122,10 @@ impl Default for RoutingConfig {
             default_sink: None,
             default_source: None,
             restore_defaults: true,
+            system_microphone: true,
+            follow_system_microphone: true,
+            fixed_microphone: None,
+            move_direct_recorders: false,
         }
     }
 }
@@ -205,6 +221,16 @@ impl RoutingConfig {
         specs
     }
 
+    /// Whether the deck's microphone is to be the default input. Another device that was chosen as
+    /// the default input comes first.
+    pub fn takes_microphone(&self) -> bool {
+        let is_free = matches!(
+            self.default_source,
+            None | Some(DeviceRef::Default | DeviceRef::Microphone)
+        );
+        self.enabled && self.system_microphone && is_free
+    }
+
     /// The rules in effect: the list, then what the automatic modes stand for.
     pub fn effective_rules(&self) -> Vec<RoutingRule> {
         let mut rules = self.rules.clone();
@@ -257,6 +283,32 @@ impl Section for RoutingConfig {
             toggle("microphone_device", "Virtual microphone")
                 .with_description("A microphone with effects that other applications can pick.")
                 .with_keywords(["mic", "voicemod", "input"]),
+            toggle(
+                "system_microphone",
+                "Use Rizzy Deck Microphone as the system microphone",
+            )
+            .with_description(
+                "Calls and games hear your effects and the soundboard with nothing to set up.",
+            )
+            .with_keywords(["default", "input", "call", "discord", "soundboard"]),
+            toggle(
+                "follow_system_microphone",
+                "Follow the microphone of the system",
+            )
+            .with_description(
+                "When you pick another microphone in the sound settings of the system, the mixer \
+                 records that one. Off keeps the one it has.",
+            )
+            .with_keywords(["default", "headset"]),
+            toggle(
+                "move_direct_recorders",
+                "Also move applications that record from my real microphone",
+            )
+            .with_description(
+                "Applications that were set to your own microphone hear Rizzy Deck instead, until \
+                 it quits.",
+            )
+            .with_keywords(["pinned", "discord", "obs"]),
             new("stream_endpoint", "Stream device", SettingKind::Text)
                 .with_description("An existing output to use as the stream output."),
             new(

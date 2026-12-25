@@ -1456,6 +1456,8 @@ mod tests {
             attached_to: None,
             target: None,
             owner: None,
+            priority: 0,
+            link_group: None,
         }
     }
 

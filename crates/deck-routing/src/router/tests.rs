@@ -15,6 +15,9 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     /// Errors for the next attempts to create a device.
     failures: Mutex<Vec<RoutingError>>,
+    /// There is always a chosen default, and it exists.
+    is_strict: Mutex<bool>,
+    call_microphone: Mutex<Option<String>>,
 }
 
 /// Marks a link that no session manager made.
@@ -29,6 +32,7 @@ impl Fake {
             move_playback: true,
             move_recording: true,
             live_events: true,
+            set_defaults: true,
             max_device_level: 2.0,
             max_stream_level: 2.0,
             ..Capabilities::none()
@@ -44,6 +48,8 @@ impl Fake {
             capabilities,
             calls: Mutex::default(),
             failures: Mutex::default(),
+            is_strict: Mutex::default(),
+            call_microphone: Mutex::default(),
         };
         fake.boot();
         Arc::new(fake)
@@ -308,6 +314,12 @@ impl RoutingBackend for Fake {
     }
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()> {
         self.call(format!("default {direction:?} {name:?}"));
+        if *self.is_strict.lock() {
+            let graph = self.live.get();
+            let name = name.ok_or_else(|| RoutingError::Invalid("choose one".into()))?;
+            let node = graph.node_by_name(name);
+            node.ok_or_else(|| RoutingError::NotFound(name.into()))?;
+        }
         self.change(|g| {
             g.configured_defaults
                 .set(direction, name.map(str::to_owned));
@@ -318,6 +330,13 @@ impl RoutingBackend for Fake {
             let effective = name.unwrap_or(fallback);
             g.defaults.set(direction, Some(effective.to_owned()));
         });
+        Ok(())
+    }
+    fn default_call_microphone(&self) -> Option<String> {
+        self.call_microphone.lock().clone()
+    }
+    fn set_default_call_microphone(&self, name: &str) -> Result<()> {
+        *self.call_microphone.lock() = Some(name.to_owned());
         Ok(())
     }
 }
@@ -493,6 +512,7 @@ fn defaults_are_changed_and_restored() {
     let config = RoutingConfig {
         default_sink: Some(DeviceRef::Channel("system".into())),
         default_source: Some(DeviceRef::Microphone),
+        system_microphone: false,
         ..Default::default()
     };
     let options = RouterOptions {
@@ -597,6 +617,7 @@ fn what_needs_a_driver_is_reported() {
     let fake = Fake::with(Capabilities {
         move_playback: true,
         moves_whole_process: true,
+        set_defaults: true,
         ..Capabilities::none()
     });
     let (router, events) = quiet(&fake);
@@ -989,7 +1010,10 @@ fn sleeper() {
 
 #[test]
 fn without_virtual_devices_an_installed_cable_is_used() {
-    let fake = Fake::with(Capabilities::none());
+    let fake = Fake::with(Capabilities {
+        set_defaults: true,
+        ..Capabilities::none()
+    });
     let sink = fake.add("CABLE Input (VB-Audio Virtual Cable)", NodeClass::Sink);
     let source = fake.add("CABLE Output (VB-Audio Virtual Cable)", NodeClass::Source);
     let mut config = RoutingConfig {
@@ -1133,6 +1157,8 @@ fn private_sinks_serve_the_channels_and_cables_the_rest() {
     let stream = router.resolve(&DeviceRef::Stream, Direction::Playback);
     assert_eq!(stream.map(|node| node.id), Some(cable));
 }
+
+mod microphone;
 
 /// Core Audio in small: the channels are taps, for which macOS asks the user.
 mod taps {

@@ -147,6 +147,12 @@ pub struct Node {
     pub target: Option<String>,
     /// Who created it, if rizzy-deck did.
     pub owner: Option<OwnerTag>,
+    /// How much the system prefers a device as the default while the user has not chosen one; the
+    /// highest wins. 0 where the system does not tell.
+    pub priority: i64,
+    /// What the nodes of one filter or loopback have in common: what goes into one of them comes
+    /// out of the others.
+    pub link_group: Option<String>,
 }
 
 impl Node {
@@ -169,6 +175,8 @@ impl Node {
             attached_to: None,
             target: None,
             owner: None,
+            priority: 0,
+            link_group: None,
         }
     }
 
@@ -390,6 +398,28 @@ impl Graph {
                 .any(|l| l.output_port == *o && l.input_port == *i)
         };
         !pairs.is_empty() && pairs.iter().all(has)
+    }
+
+    /// Whether what a node gives is heard in another one, however many links and filters are
+    /// between them.
+    pub fn is_heard_in(&self, from: NodeId, to: NodeId) -> bool {
+        let mut seen = BTreeSet::from([from]);
+        let mut open = vec![from];
+        while let Some(node) = open.pop() {
+            let linked = self.links.iter().filter(|link| link.output_node == node);
+            let mut next: Vec<NodeId> = linked.map(|link| link.input_node).collect();
+            let group = |id| self.node(id).and_then(|n| n.link_group.as_ref());
+            if let Some(group) = group(node) {
+                let members = self.nodes.values();
+                let members = members.filter(|n| n.link_group.as_ref() == Some(group));
+                next.extend(members.map(|n| n.id));
+            }
+            if next.contains(&to) {
+                return true;
+            }
+            open.extend(next.into_iter().filter(|id| seen.insert(*id)));
+        }
+        false
     }
 
     /// What is different in `newer`.
