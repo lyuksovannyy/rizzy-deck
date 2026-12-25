@@ -1,5 +1,22 @@
 # Roadmap
 
+## Later
+
+Written in part, not a requirement for now. Nothing else in the app depends on it.
+
+### Discord sources
+
+Voices, cameras and streams of a Discord call as sources in the mixer and the recorder, through the Sunbird
+plugin in `sunbird-plugin/` and `crates/deck-sunbird*`.
+
+- State: the plugin, the protocol and the receiver exist for 64-bit Linux and are tested with a pretended
+  call only. They have not been tried in a live call or installed into a real Sunbird.
+- Still to do on Linux: a pass with a live call (who is in the call, who speaks, each voice, camera and
+  stream as its own source, recording people apart, people who join late).
+- Still to do on Windows and macOS: the taps for voices, cameras and streams. They need Discord's own
+  binaries for those systems; today those systems only get who is in the call.
+- Known limit: a person added as a mixer channel can be in a recording twice; the recorder warns about it.
+
 ## Planned
 
 Not started. Both need a phone app for Android and iOS, which does not exist yet.

@@ -232,6 +232,9 @@ installs no input hook.
 
 ## Discord
 
+This part is not a requirement for now and has not been tried in a live call; [docs/ROADMAP.md](docs/ROADMAP.md)
+lists what is left.
+
 Discord calls come from a plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), which runs in Discord
 Phoenix. It passes on who is in the call and, on 64-bit Linux PCs, every voice, stream and camera.
 [sunbird-plugin/README.md](sunbird-plugin/README.md) describes how to install it, what it does inside Discord
