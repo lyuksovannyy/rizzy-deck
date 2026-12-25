@@ -68,6 +68,12 @@ never a literal in a view.
 
 ## Working in this repo
 
+- **Never touch the user's input on this machine.** Do not run code that creates a uinput or other virtual
+  input device, grabs a `/dev/input` device, sends synthetic keys, clicks, motion or wheel events, or installs
+  an input hook: the desktop treats a virtual mouse as a real one, and a test once clicked all over the user's
+  screen. Tests and examples of that kind are written, marked `#[ignore = "creates input devices: run only
+  when asked by the user"]`, and not run. Test the logic through a fake device layer instead. When running the
+  real app, set `RIZZY_DECK_NO_INPUT_DEVICES=1`.
 - Feature work happens in its own git worktree on a `feat/<name>` branch, is committed in small commits and
   pushed to `origin`. `main` only receives merges.
 - Check before you commit: `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`,
