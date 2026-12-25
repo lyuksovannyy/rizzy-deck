@@ -38,8 +38,9 @@ const RIM: f64 = 6.0;
 const CORNER: f64 = 9.0;
 /// The radius of the cursor.
 const DOT: f64 = 8.0;
-/// How much of the accent is in the cursor where nothing can be picked.
-const BLOCKED: f64 = 0.7;
+/// How much of the accent is in the cursor where nothing can be picked. With less, indigo would be
+/// hard to find.
+const BLOCKED: f64 = 0.75;
 /// What can be read, as a ratio of contrast.
 const READABLE: f64 = 4.5;
 /// From the disc to the edge of the picture, for the shadow.
