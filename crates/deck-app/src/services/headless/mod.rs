@@ -45,6 +45,7 @@
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
 //! | The virtual camera | [`FakeCamera`] |
+//! | The mouse of radial menus, and where it is | [`FakeRadial`] |
 //! | Audio devices | None: the mixer runs without any |
 //! | Recordings | Go to "recordings" in the folder of the test. They need ffmpeg |
 //! | Language models | No keys and no programs, so none is available |
@@ -56,10 +57,12 @@
 //! [`ReceiverConfig::endpoint`](deck_sunbird::ReceiverConfig::endpoint) is that address.
 
 mod fakes;
+mod radial;
 #[cfg(any(test, feature = "test-support"))]
 mod window;
 
 pub use fakes::{FakeCamera, FakeScreens, FakeSound};
+pub use radial::FakeRadial;
 #[cfg(any(test, feature = "test-support"))]
 pub use window::settle;
 
@@ -122,6 +125,8 @@ pub struct Headless {
     pub screens: FakeScreens,
     /// The virtual camera.
     pub camera: FakeCamera,
+    /// The mouse, as radial menus take it.
+    pub radial: FakeRadial,
 }
 
 impl Headless {
@@ -163,6 +168,7 @@ impl Headless {
             copied: Copied::default(),
             screens,
             camera: FakeCamera::default(),
+            radial: FakeRadial::default(),
         })
     }
 
@@ -187,6 +193,7 @@ impl Headless {
                 Ok(())
             })),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
+            radial: Some(self.radial.system()),
             ai: Some(Arc::new(move || {
                 // No environment, so no keys, and no folders, so no command line tools.
                 let secrets = deck_ai::Secrets::with_env(&paths, |_| None);

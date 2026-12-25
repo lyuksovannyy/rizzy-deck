@@ -11,7 +11,7 @@
 //! 2. [`Soundpad`], whose player is a source of the mixer, then [`Audio`],
 //! 3. [`Media`]: the screens and Discord, then [`Recorder`], then [`VirtualCamera`],
 //! 4. [`Input`], then [`Macros`], which press keys through it,
-//! 5. [`Ai`] and [`Extensions`],
+//! 5. [`Ai`] and [`Extensions`], then [`Radial`],
 //! 6. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
@@ -30,6 +30,7 @@ mod lifecycle;
 mod macros;
 mod media;
 mod notify;
+pub mod radial;
 mod recorder;
 mod routing;
 mod shortcuts;
@@ -58,6 +59,7 @@ pub use media::{
     Subscription, VideoSource,
 };
 pub use notify::{Level, Notice, Notifier};
+pub use radial::Radial;
 pub use recorder::Recorder;
 pub use routing::{Routing, RoutingServiceError};
 pub use shortcuts::{
@@ -156,6 +158,8 @@ pub struct Services {
     pub input: Input,
     /// Macros.
     pub macros: Macros,
+    /// Radial menus.
+    pub radial: Radial,
     /// Language models.
     pub ai: Ai,
     /// Extensions.
@@ -221,6 +225,7 @@ impl Services {
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &states),
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
             macros: Macros::new(&diagnostics, &states),
+            radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
@@ -293,6 +298,7 @@ impl Services {
             windows,
             clipboard,
             macros,
+            radial,
             ai,
             extensions,
             shortcuts,
@@ -388,6 +394,17 @@ impl Services {
                     &all.input,
                     all.finder.opener().clone(),
                     &all.notify,
+                    &all.lifecycle,
+                );
+            });
+        }
+        if let Some(system) = radial {
+            self.step(ServiceId::Radial, move |all| {
+                (all.radial).start(
+                    system,
+                    &all.paths,
+                    &all.shortcuts,
+                    &all.commands,
                     &all.lifecycle,
                 );
             });
@@ -510,6 +527,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CameraSettings>();
         store.register::<deck_sunbird::SunbirdSettings>();
         store.register::<InputSettings>();
+        store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
     }
     // The palette adds its own to the real store, with the choices of this system.

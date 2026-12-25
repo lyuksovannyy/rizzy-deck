@@ -225,6 +225,11 @@ impl Slots {
             .filter_map(|(slot, item)| Some((slot, item?)))
     }
 
+    /// The items, to change them where they are.
+    pub fn items_mut(&mut self) -> impl Iterator<Item = &mut RadialItem> {
+        self.0.iter_mut().flatten()
+    }
+
     /// The first slot without an item.
     pub fn first_empty(&self) -> Option<usize> {
         self.0.iter().position(Option::is_none)
