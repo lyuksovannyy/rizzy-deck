@@ -2,19 +2,21 @@
 //!
 //! The library, the player, the global shortcuts and the commands belong to
 //! [`crate::services::Soundpad`]; this page shows them. It keeps a copy of the boards, taken again
-//! whenever the library changes, and asks for changes through `Edits`, off the main thread.
+//! whenever the library changes. Copying, changing and playing wait for the library, so all of it
+//! goes through the queues in `edits`, off the main thread.
 //!
 //! - `boards`: the tabs, and what can be done to a board.
 //! - `grid`: the pads, how they are played, and how they are arranged.
 //! - `details` and `waveform`: the panel in which one sound is changed.
 //! - `import`: files, folders and exported boards, from a dialog or dropped onto the page.
-//! - `outputs`: the volumes, and whether others can hear anything.
+//! - `outputs` and `level`: the volumes, and whether others can hear anything.
 
 mod boards;
 mod details;
 mod edits;
 mod grid;
 mod import;
+mod level;
 mod look;
 mod outputs;
 mod waveform;
@@ -24,34 +26,35 @@ pub use details::SoundDetails;
 use super::Page;
 use crate::bridge;
 use crate::mod_key;
-use crate::services::{Notifier, ServiceError, ServiceId, Services};
+use crate::services::{Notifier, Request, ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, Keycaps, PageScaffold, icon};
+use crate::ui::{DISABLED, EmptyState, Keycaps, PageScaffold, icon};
 use boards::Renaming;
 use deck_core::fuzzy::FuzzyMatcher;
 use deck_soundpad::{
     Board, BoardId, EndReason, PlayerEvent, Sound, SoundId, Soundpad, SoundpadSettings,
 };
-use edits::Edits;
+use edits::{Edits, Plays, Snapshot};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use grid::Item;
-use import::Import;
-use look::Named as _;
+use grid::{Found, HeldBy, Item};
+use import::{Import, Imports};
+use look::{Named as _, stop_mark};
 use outputs::{Outputs, Volumes};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// The width of the page, in design pixels, below which there is one thing at a time.
 const NARROW_BELOW: f32 = 640.0;
 /// The width of the panel for one sound, in design pixels.
 const PANEL: f32 = 320.0;
+/// The list of the sounds, in their folder.
+const LIBRARY_FILE: &str = "library.json";
 
 actions!(
     soundpad,
@@ -82,6 +85,8 @@ pub struct SoundpadPage {
     /// The soundpad, once it runs.
     pad: Option<Soundpad>,
     edits: Option<Edits>,
+    plays: Option<Plays>,
+    imports: Option<Imports>,
     /// Why there is none.
     missing: Option<ServiceError>,
     boards: Vec<Board>,
@@ -94,24 +99,29 @@ pub struct SoundpadPage {
     selected: Option<SoundId>,
     /// A sound to select as soon as it is in the library.
     select_soon: Option<SoundId>,
+    /// A board to name as soon as it is in the library.
+    rename_soon: Option<BoardId>,
     details: Option<Entity<SoundDetails>>,
     playing: HashMap<SoundId, Playing>,
     /// Why sounds did not play the last time.
     failures: HashMap<SoundId, SharedString>,
-    /// The pad that is held down.
-    held: Option<SoundId>,
+    /// The pads that are held down, by what holds them.
+    held: HashMap<HeldBy, SoundId>,
+    /// The pad that was dragged last.
+    dragged: Option<SoundId>,
     /// While a pad is dragged: it lands before the pad with this index.
     drop_before: Option<usize>,
     /// Files are over the page.
     files_over: bool,
     renaming: Option<Renaming>,
     import: Option<Import>,
-    waiting_imports: VecDeque<(BoardId, Vec<PathBuf>)>,
     import_news: Option<Task<()>>,
     outputs: Outputs,
     volumes: Volumes,
     /// Pads next to each other in the grid that was drawn last.
     columns: usize,
+    /// How wide each of them is, in design pixels.
+    pad_width: f32,
     focus: FocusHandle,
     tabs_focus: FocusHandle,
     tabs_scroll: ScrollHandle,
@@ -159,7 +169,7 @@ impl Page for SoundpadPage {
                     if let Some(cursor) = this.cursor() {
                         let id = this.items[cursor].sound.id.clone();
                         this.select(&id, window, cx);
-                        this.press_pad(&id, false, cx);
+                        this.press_pad(&id, None, cx);
                     }
                 }
                 _ => {}
@@ -223,16 +233,26 @@ impl Page for SoundpadPage {
         // Nobody sees the key or the button go up in a window that lost the keyboard.
         cx.observe_window_activation(window, |this, window, _| {
             if !window.is_window_active() {
-                this.release_pad();
+                this.release_all();
             }
         })
         .detach();
-        cx.on_release(|this, _| this.release_pad()).detach();
+        cx.on_release(|this, cx| {
+            this.release_all();
+            this.store_renaming(true, cx);
+        })
+        .detach();
+        let focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        // Whatever has the keyboard now is told of the key that goes up.
+        cx.on_blur(&focus, window, |this, _, _| this.release_keys())
+            .detach();
 
         let mut this = Self {
             notify: services.notify.clone(),
             pad: None,
             edits: None,
+            plays: None,
+            imports: None,
             missing: None,
             boards: Vec::new(),
             current: 0,
@@ -241,21 +261,23 @@ impl Page for SoundpadPage {
             search,
             selected: None,
             select_soon: None,
+            rename_soon: None,
             details: None,
             playing: HashMap::new(),
             failures: HashMap::new(),
-            held: None,
+            held: HashMap::new(),
+            dragged: None,
             drop_before: None,
             files_over: false,
             renaming: None,
             import: None,
-            waiting_imports: VecDeque::new(),
             import_news: None,
             outputs: Outputs::look(&services),
             volumes: Volumes::new(cx),
             columns: 1,
-            focus: cx.focus_handle(),
-            tabs_focus: cx.focus_handle(),
+            pad_width: 0.0,
+            focus,
+            tabs_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             tabs_scroll: ScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
             library: None,
@@ -269,7 +291,7 @@ impl Page for SoundpadPage {
     fn shown(&mut self, visible: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
         if !visible {
-            self.release_pad();
+            self.release_all();
         }
         self.watch_player(cx);
     }
@@ -287,14 +309,24 @@ impl SoundpadPage {
                 self.missing = None;
                 if self.pad.is_none() {
                     let events = pad.subscribe();
-                    self.edits = Some(Edits::new(pad.clone(), self.notify.clone(), cx));
+                    let edits = Edits::new(pad.clone(), self.notify.clone(), cx);
+                    self.edits = Some(edits.clone());
+                    self.plays = Some(Plays::new(pad.clone(), cx));
+                    self.open_imports(&pad, cx);
+                    // Once on this thread, so that the page does not begin empty.
+                    self.take(Snapshot::take(&pad), window, cx);
                     self.library = Some(cx.spawn_in(window, async move |this, cx| {
                         while events.recv_async().await.is_ok() {
-                            // One look is enough for all that has happened.
+                            // One copy is enough for all that has happened, also while the last one
+                            // was made: an import does not ask for one per file.
                             for _ in events.try_iter() {}
+                            let Ok(snapshot) = edits.read().recv_async().await else {
+                                break;
+                            };
                             let updated = this.update_in(cx, |this, window, cx| {
-                                this.refresh(cx);
-                                this.sync_details(window, cx);
+                                if edits.has_all(&snapshot) {
+                                    this.take(snapshot, window, cx);
+                                }
                             });
                             if updated.is_err() {
                                 break;
@@ -302,7 +334,6 @@ impl SoundpadPage {
                         }
                     }));
                     self.pad = Some(pad);
-                    self.refresh(cx);
                     self.watch_player(cx);
                 }
             }
@@ -310,6 +341,8 @@ impl SoundpadPage {
                 self.missing = Some(error);
                 self.pad = None;
                 self.edits = None;
+                self.plays = None;
+                self.imports = None;
                 self.library = None;
                 self.player = None;
                 self.details = None;
@@ -319,13 +352,9 @@ impl SoundpadPage {
         cx.notify();
     }
 
-    /// Reads the library again.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(pad) = &self.pad else { return };
-        let (boards, open) = pad.library(|library| {
-            let open = library.current_board().id.clone();
-            (library.boards().to_vec(), open)
-        });
+    /// Shows the library as it is in the copy.
+    fn take(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let Snapshot { boards, open, .. } = snapshot;
         let was = self.board_id();
         self.current = (boards.iter()).position(|b| b.id == open).unwrap_or(0);
         self.boards = boards;
@@ -336,6 +365,18 @@ impl SoundpadPage {
             }
         }
         self.find();
+        self.go_to_new(window, cx);
+        if (self.selected.as_ref()).is_some_and(|id| self.sound(id).is_none()) {
+            self.selected = None;
+        }
+        self.failures
+            .retain(|id, _| (self.boards.iter().flat_map(|b| &b.sounds)).any(|s| s.id == *id));
+        self.sync_details(window, cx);
+        cx.notify();
+    }
+
+    /// Selects a sound that was just added, once it is here.
+    fn select_new(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.select_soon.clone()
             && let Some(index) = self.items.iter().position(|item| item.sound.id == id)
         {
@@ -343,13 +384,19 @@ impl SoundpadPage {
             self.selected = Some(id);
             let row = index / self.columns.max(1);
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            cx.notify();
         }
-        if (self.selected.as_ref()).is_some_and(|id| self.sound(id).is_none()) {
-            self.selected = None;
+    }
+
+    /// Goes to what was just added, once it is here.
+    fn go_to_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_new(cx);
+        if let Some(id) = self.rename_soon.clone()
+            && self.boards.iter().any(|board| board.id == id)
+        {
+            self.rename_soon = None;
+            self.rename_board(&id, window, cx);
         }
-        self.failures
-            .retain(|id, _| (self.boards.iter().flat_map(|b| &b.sounds)).any(|s| s.id == *id));
-        cx.notify();
     }
 
     /// Fills the grid: with the open board, or with what matches the search on any board.
@@ -359,8 +406,7 @@ impl SoundpadPage {
             self.items = (sounds.into_iter().flatten())
                 .map(|sound| Item {
                     sound: sound.clone(),
-                    board: None,
-                    matches: Vec::new(),
+                    found: None,
                 })
                 .collect();
             return;
@@ -371,17 +417,23 @@ impl SoundpadPage {
             for sound in &board.sounds {
                 let by_name = matcher.matches(&sound.name);
                 let by_tag = (sound.tags.iter())
-                    .filter_map(|tag| matcher.matches(tag))
-                    .map(|found| found.score / 2)
-                    .max();
-                let matches = by_name.as_ref().map(|found| found.ranges(&sound.name));
-                let Some(score) = by_name.map(|found| found.score).max(by_tag) else {
+                    .filter_map(|tag| Some((tag, matcher.matches(tag)?)))
+                    .max_by_key(|(_, found)| found.score);
+                let score = by_name.as_ref().map(|found| found.score);
+                let tag_score = by_tag.as_ref().map(|(_, found)| found.score / 2);
+                let Some(score) = score.max(tag_score) else {
                     continue;
                 };
                 let item = Item {
                     sound: sound.clone(),
-                    board: Some(board.name.clone().into()),
-                    matches: matches.unwrap_or_default(),
+                    found: Some(Found {
+                        board: board.name.clone(),
+                        // Otherwise the name already shows why it is here.
+                        tag: by_tag
+                            .filter(|_| by_name.is_none())
+                            .map(|(tag, found)| (tag.clone(), found.ranges(tag))),
+                        name: by_name.map(|found| found.ranges(&sound.name)),
+                    }),
                 };
                 found.push((score, item));
             }
@@ -395,6 +447,7 @@ impl SoundpadPage {
         let outputs = Outputs::look(Services::global(cx));
         if self.outputs != outputs {
             self.outputs = outputs;
+            self.outputs.log();
             self.redraw_details(cx);
             cx.notify();
         }
@@ -587,12 +640,15 @@ impl SoundpadPage {
     }
 
     /// Stops every sound.
-    fn stop_all(&mut self, cx: &mut Context<Self>) {
-        self.held = None;
-        if let Some(pad) = &self.pad {
-            pad.stop_all();
+    fn stop_all(&mut self) {
+        // The soundpad has to know that nothing is held any more, or it takes the next press for a
+        // repeated one.
+        self.release_all();
+        if let Some(plays) = &self.plays {
+            plays.tell(|pad| {
+                pad.stop_all();
+            });
         }
-        self.look_at_player(cx);
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -630,14 +686,20 @@ impl SoundpadPage {
             Some(keys) => format!("Stop every sound (Esc here, {keys} anywhere)"),
             None => "Stop every sound (Esc)".to_owned(),
         };
+        let silent = self.playing.is_empty();
+        let quiet = if silent {
+            tokens.text_secondary.opacity(DISABLED)
+        } else {
+            tokens.text
+        };
         let stop = Button::new("stop-all")
             .outline()
-            .icon(icon("square", 14.0, tokens.text_secondary))
+            .child(stop_mark(12.0, quiet))
             .when(!narrow, |this| this.named("Stop all"))
             .tooltip(tooltip)
             .accessibility_label("Stop all sounds")
-            .disabled(self.playing.is_empty())
-            .on_click(cx.listener(|this, _, _, cx| this.stop_all(cx)));
+            .disabled(silent)
+            .on_click(cx.listener(|this, _, _, _| this.stop_all()));
         // An empty board has the same button in its middle.
         let is_main = !self.items.is_empty() || !self.query.is_empty();
         let color = if is_main {
@@ -702,35 +764,98 @@ impl SoundpadPage {
     }
 
     /// What the page says when there is no soundpad.
-    fn render_missing(&self, cx: &App) -> AnyElement {
-        let known = Services::global(cx).diagnostics.of(ServiceId::Soundpad);
-        let (title, text) = match &self.missing {
+    fn render_missing(&self, cx: &mut Context<Self>) -> AnyElement {
+        let services = Services::global(cx);
+        let (problem, fix) = match &self.missing {
             Some(ServiceError::Starting(_)) => {
                 return EmptyState::new(Self::ICON, "Opening the sounds\u{2026}", "")
                     .into_any_element();
             }
             Some(ServiceError::Unavailable { problem, fix, .. }) => {
-                let known = known.into_iter().find(|known| known.fix.is_some());
-                let fix = fix.clone().or_else(|| known.and_then(|known| known.fix));
-                let fix = fix.unwrap_or_else(|| {
-                    "Repair or move that file, then start rizzy-deck again. Your sounds are kept."
-                        .into()
-                });
-                ("The soundpad did not start", format!("{problem} {fix}"))
+                let known = services.diagnostics.of(ServiceId::Soundpad);
+                let known = || known.into_iter().find_map(|known| known.fix);
+                (problem.clone(), fix.clone().or_else(known))
             }
-            Some(error) => (
-                "The soundpad is not running",
-                format!("{error}. Start rizzy-deck again to use it."),
-            ),
+            Some(error) => (format!("{error}."), None),
             None => return div().into_any_element(),
         };
+        let list = services.paths.data_dir.join("soundpad").join(LIBRARY_FILE);
+        // The library names its file when it is the file that is wrong. It must not be moved away:
+        // the soundpad would begin a new list, and delete the copies of sounds that are not in it.
+        let is_list = problem.contains(LIBRARY_FILE);
+        let (title, text) = if is_list && problem.contains("newer version") {
+            (
+                "The list of your sounds is from a newer rizzy-deck",
+                "Your sounds are still there. Update rizzy-deck to use them.".to_owned(),
+            )
+        } else if is_list {
+            (
+                "The list of your sounds cannot be read",
+                "Your sound files are still there. Repair the list or put a backup in its place, then \
+                 restart rizzy-deck."
+                    .to_owned(),
+            )
+        } else {
+            let fix = fix.unwrap_or_else(|| "Restart rizzy-deck to try again.".into());
+            ("The soundpad did not start", format!("{problem} {fix}"))
+        };
+        let tokens = cx.tokens();
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(u(8.0))
+            .when(is_list, |this| {
+                this.child(
+                    Button::new("show-list")
+                        .primary()
+                        .named("Show the file")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let services = Services::global(cx);
+                            let (opener, notify) =
+                                (services.finder.opener().clone(), services.notify.clone());
+                            let list = list.clone();
+                            let show = async move {
+                                if let Err(error) = opener.reveal_path(&list) {
+                                    notify.error("The file could not be shown", error);
+                                }
+                            };
+                            cx.background_executor().spawn(show).detach();
+                        })),
+                )
+            })
+            .child(
+                Button::new("restart")
+                    .outline()
+                    .named("Restart rizzy-deck")
+                    .on_click(|_, _, cx| Services::global(cx).request(Request::Restart)),
+            );
+        let state = EmptyState::new("circle-alert", title, text.clone()).action(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(u(16.0))
+                .child(buttons)
+                .when(is_list, |this| {
+                    this.child(
+                        div()
+                            .max_w(u(480.0))
+                            .text_center()
+                            .text_size(u(text::SMALL))
+                            .line_height(u(16.0))
+                            .text_color(tokens.text_tertiary)
+                            .child(problem.clone()),
+                    )
+                }),
+        );
         div()
             .id("soundpad-missing")
             .role(Role::Alert)
-            .aria_label(format!("{title}. {text}"))
+            .aria_label(format!("{title}. {text} {problem}"))
             .test_support()
             .size_full()
-            .child(EmptyState::new("circle-alert", title, text))
+            .child(state)
             .into_any_element()
     }
 
@@ -805,12 +930,13 @@ impl Render for SoundpadPage {
         let details = self.details.clone();
         let scaffold = if let Some(details) = details.clone().filter(|_| narrow) {
             // One thing at a time.
+            let [stop, _] = self.render_actions(narrow, cx);
             PageScaffold::new(Self::TITLE)
+                .action(stop)
                 .action(
                     Button::new("back-to-sounds")
                         .outline()
-                        .icon(icon("arrow-left", 16.0, cx.tokens().text_secondary))
-                        .named("All sounds")
+                        .named("Back to sounds")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_details(window, cx);
                         })),
@@ -839,7 +965,7 @@ impl Render for SoundpadPage {
                 .flex()
                 .items_center()
                 .gap(u(8.0))
-                .child(self.render_boards(searching, cx))
+                .child(self.render_boards(searching, narrow, cx))
                 .when(hints, |this| this.child(self.render_hint(cx)))
                 .when(narrow, |this| this.child(self.render_volume_button(cx)));
             let [stop, add] = self.render_actions(narrow, cx);
@@ -873,7 +999,7 @@ impl Render for SoundpadPage {
                                     )
                                 }),
                         )
-                        .when(!narrow, |this| this.child(self.render_bar(cx))),
+                        .when(!narrow, |this| this.child(self.render_bar(width, cx))),
                 )
         };
         root.on_action(cx.listener(|this, _: &Search, window, cx| {
@@ -882,15 +1008,36 @@ impl Render for SoundpadPage {
         }))
         .on_action(cx.listener(|this, _: &AddSounds, _, cx| this.choose_files(cx)))
         .on_action(cx.listener(|this, _: &AddBoard, window, cx| this.add_board(window, cx)))
+        // Wherever the keyboard is by the time the key goes up.
+        .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+            if let Some(key) = HeldBy::key(&event.keystroke.key) {
+                this.release(key);
+            }
+        }))
+        .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, _| {
+            if event.button == MouseButton::Left {
+                this.release(HeldBy::Pointer);
+            }
+        }))
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _| this.release(HeldBy::Pointer)),
+        )
         .on_drag_move(
             cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                 let over = event.bounds.contains(&event.event.position);
+                this.dragged = None;
                 if this.files_over != over {
                     this.files_over = over;
                     cx.notify();
                 }
             }),
         )
+        // They left the window, about which no move tells.
+        .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+            this.files_over = false;
+            cx.notify();
+        }))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
             this.files_over = false;
             this.import(paths.paths().to_vec(), cx);

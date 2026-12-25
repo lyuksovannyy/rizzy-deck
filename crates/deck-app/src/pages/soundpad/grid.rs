@@ -1,13 +1,13 @@
 //! The pads: one for each sound of the open board, or for each sound that was found.
 
 use super::boards::{DragLabel, confirm};
-use super::look::{length, picture};
+use super::look::{length, pad_paint, picture, stop_mark};
 use super::{Playing, SoundpadPage};
-use crate::theme::{ActiveTokens as _, alpha, radius, text, u};
-use crate::ui::{Keycaps, icon};
+use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::{DISABLED, Keycaps, icon};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
-use deck_soundpad::{BoardId, PlayMode, Sound, SoundId};
+use deck_soundpad::{BoardId, PlayMode, Sound, SoundId, Soundpad, SoundpadError};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,23 +21,65 @@ use std::ops::Range;
 const HEIGHT: f32 = 72.0;
 /// The space between pads, in design pixels.
 const GAP: f32 = 8.0;
-/// The least width of a pad, in design pixels.
+/// The least width of a pad, in design pixels, when as many as fit are wanted. Narrower ones, which
+/// the user can ask for, show less.
 const MIN_WIDTH: f32 = 136.0;
+/// The least width of any pad: a short name still fits.
+const LEAST_WIDTH: f32 = 112.0;
+/// The space between the edge of a pad and what is on it, in design pixels.
+const INSET: f32 = 12.0;
+/// The size of the picture on a pad, in design pixels.
+const FACE: f32 = 20.0;
 /// The space at the left and right of the grid, in design pixels.
 const PADDING: f32 = 20.0;
 /// More keys than this do not fit on a pad as keycaps.
 const MOST_KEYCAPS: usize = 3;
-/// How much of its color a pad shows.
-const TINT: f32 = 0.20;
 
 /// A sound on the page.
 #[derive(Clone)]
 pub(super) struct Item {
     pub sound: Sound,
-    /// The board it is on, while sounds of every board are shown.
-    pub board: Option<SharedString>,
-    /// What matches the search, in the name.
-    pub matches: Vec<Range<usize>>,
+    /// How it was found, while sounds of every board are shown.
+    pub found: Option<Found>,
+}
+
+/// Why a sound is in the results of a search, and where it is.
+#[derive(Clone)]
+pub(super) struct Found {
+    pub board: String,
+    /// What matches in the name, if it does.
+    pub name: Option<Vec<Range<usize>>>,
+    /// The tag that matches instead, and what of it.
+    pub tag: Option<(String, Vec<Range<usize>>)>,
+}
+
+impl Found {
+    /// The tag and the board, with what matches.
+    fn note(&self) -> (String, Vec<Range<usize>>) {
+        match &self.tag {
+            Some((tag, matches)) => (format!("{tag} \u{b7} {}", self.board), matches.clone()),
+            None => (self.board.clone(), Vec::new()),
+        }
+    }
+}
+
+/// What holds a pad down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum HeldBy {
+    Space,
+    Enter,
+    Pointer,
+}
+
+impl HeldBy {
+    /// The key with this name, if it plays pads.
+    pub fn key(name: &str) -> Option<Self> {
+        match name {
+            "space" => Some(Self::Space),
+            "enter" => Some(Self::Enter),
+            _ => None,
+        }
+    }
 }
 
 /// A pad on its way to another place.
@@ -47,12 +89,15 @@ pub(super) struct DraggedPad {
     name: SharedString,
 }
 
-/// How many pads of a grid this wide, in design pixels, are next to each other.
+/// How many pads of a grid this wide, in design pixels, are next to each other: as many as `wanted`
+/// if there is room for them.
 pub(super) fn columns(width: f32, wanted: Option<u8>) -> usize {
     let fitting = ((width + GAP) / (MIN_WIDTH + GAP)).floor().max(1.0) as usize;
     match wanted {
-        // Somewhat narrower than usual is what the user asked for.
-        Some(wanted) => usize::from(wanted.max(1)).min(((width + GAP) / 80.0).max(1.0) as usize),
+        Some(wanted) => {
+            let most = ((width + GAP) / (LEAST_WIDTH + GAP)).floor().max(1.0) as usize;
+            usize::from(wanted.max(1)).min(most)
+        }
         None => fitting,
     }
 }
@@ -72,33 +117,79 @@ impl SoundpadPage {
         at.or((!self.items.is_empty()).then_some(0))
     }
 
-    /// A pad goes down, by pointer or key. `held` says that somebody will tell when it goes up.
-    pub(super) fn press_pad(&mut self, id: &SoundId, held: bool, cx: &mut Context<Self>) {
-        let Some(pad) = &self.pad else { return };
-        let mode = self.sound(id).map(|sound| sound.mode);
-        let result = if held && mode == Some(PlayMode::Hold) {
-            self.held = Some(id.clone());
-            pad.press(id)
-        } else {
-            pad.trigger(id)
-        };
-        if let Err(error) = result {
-            self.on_failed(id, error.to_string());
-        }
-        cx.notify();
+    /// Lets the soundpad do something to a sound, which may fail to play.
+    pub(super) fn play(
+        &self,
+        id: &SoundId,
+        act: impl FnOnce(&Soundpad, &SoundId) -> Result<(), SoundpadError> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plays) = &self.plays else { return };
+        let played = id.clone();
+        let failed = plays.run(move |pad| act(pad, &played));
+        let id = id.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(reason) = failed.recv_async().await {
+                // Fails when the page was closed meanwhile.
+                let _ = this.update(cx, |this, cx| {
+                    this.on_failed(&id, reason);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
-    /// The pad that is held goes up.
-    pub(super) fn release_pad(&mut self) {
-        if let (Some(id), Some(pad)) = (self.held.take(), &self.pad) {
-            pad.release(&id);
+    /// A pad goes down. `by` is what will be told of when it goes up, if anything.
+    pub(super) fn press_pad(&mut self, id: &SoundId, by: Option<HeldBy>, cx: &mut Context<Self>) {
+        let mode = self.sound(id).map(|sound| sound.mode);
+        if let Some(by) = by.filter(|_| mode == Some(PlayMode::Hold)) {
+            // Nobody saw it go up the last time.
+            self.release(by);
+            self.held.insert(by, id.clone());
+            self.play(id, |pad, id| pad.press(id).map(drop), cx);
+        } else {
+            self.play(id, |pad, id| pad.trigger(id).map(drop), cx);
         }
+    }
+
+    /// A key or the pointer goes up.
+    pub(super) fn release(&mut self, by: HeldBy) {
+        let Some(id) = self.held.remove(&by) else {
+            return;
+        };
+        let is_held = self.held.values().any(|held| *held == id);
+        if let Some(plays) = self.plays.as_ref().filter(|_| !is_held) {
+            plays.tell(move |pad| {
+                pad.release(&id);
+            });
+        }
+    }
+
+    pub(super) fn release_keys(&mut self) {
+        self.release(HeldBy::Space);
+        self.release(HeldBy::Enter);
+    }
+
+    pub(super) fn release_all(&mut self) {
+        self.release_keys();
+        self.release(HeldBy::Pointer);
     }
 
     pub(super) fn stop_sound(&mut self, id: &SoundId) {
-        if let Some(pad) = &self.pad {
-            pad.player().stop_sound(id);
+        if let Some(plays) = &self.plays {
+            let id = id.clone();
+            plays.tell(move |pad| {
+                pad.player().stop_sound(&id);
+            });
         }
+    }
+
+    /// Something is dragged now: the pad of a sound, or something else.
+    pub(super) fn drag_begins(&mut self, pad: Option<SoundId>) {
+        self.dragged = pad;
+        // Not files, wherever those went.
+        self.files_over = false;
     }
 
     /// Moves a sound by this many places on its board.
@@ -157,7 +248,8 @@ impl SoundpadPage {
                 // Fails when the page was closed meanwhile.
                 let _ = this.update(cx, |this, cx| {
                     this.select_soon = Some(copy);
-                    this.refresh(cx);
+                    // The library may have told of it before this did.
+                    this.select_new(cx);
                 });
             }
         })
@@ -211,7 +303,7 @@ impl SoundpadPage {
         let key = event.keystroke.key.as_str();
         if key == "escape" && !modifiers.modified() {
             if !self.playing.is_empty() {
-                self.stop_all(cx);
+                self.stop_all();
             } else if !self.query.is_empty() {
                 self.clear_search(window, cx);
             } else if self.details.is_some() {
@@ -263,7 +355,7 @@ impl SoundpadPage {
             "enter" | "space" => {
                 if !event.is_held {
                     self.select(&id, window, cx);
-                    self.press_pad(&id, true, cx);
+                    self.press_pad(&id, HeldBy::key(key), cx);
                 }
             }
             "e" => self.open_details(&id, window, cx),
@@ -279,17 +371,11 @@ impl SoundpadPage {
         cx.stop_propagation();
     }
 
-    pub(super) fn on_grid_key_up(&mut self, event: &KeyUpEvent) {
-        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-            self.release_pad();
-        }
-    }
-
     fn render_pad(
         &self,
         index: usize,
         item: &Item,
-        shows_cursor: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.tokens();
@@ -299,20 +385,22 @@ impl SoundpadPage {
         let playing = self.playing.get(&id);
         let failure = self.failures.get(&id).cloned();
         let selected = self.selected.as_ref() == Some(&id);
-        let is_edited = selected && self.details.is_some();
-        let (accent, quiet) = (tokens.accent, tokens.text_tertiary);
-        let fill = match sound.color {
-            Some(color) => alpha(color, TINT),
-            None => tokens.raised,
-        };
-        let border = if is_edited || shows_cursor {
-            accent
+        let is_dragged = self.dragged.as_ref() == Some(&id) && cx.has_active_drag();
+        let is_small = self.pad_width < MIN_WIDTH;
+        let paint = pad_paint(sound.color, tokens);
+        // The accent is for the keyboard and for what plays.
+        let border = if selected {
+            tokens.text_secondary
         } else if playing.is_some() {
-            accent.opacity(0.4)
-        } else if selected {
-            tokens.outline
+            tokens.accent.opacity(0.5)
         } else {
-            accent.opacity(0.0)
+            tokens.separator
+        };
+        // On a color of its own a pad needs a stronger text.
+        let quiet = if sound.color.is_some() {
+            tokens.text
+        } else {
+            tokens.text_secondary
         };
         let label = match playing {
             Some(_) => format!("{name}, playing"),
@@ -331,14 +419,14 @@ impl SoundpadPage {
         };
 
         let face = match &sound.icon {
-            Some(icon) => picture(icon, 20.0, tokens.text_secondary),
-            None => icon("audio-lines", 16.0, quiet).into_any_element(),
+            Some(icon) => picture(icon, FACE, tokens.text_secondary),
+            None => icon("audio-lines", 16.0, tokens.text_secondary).into_any_element(),
         };
         let stop = playing.is_some().then(|| {
             Button::new("stop")
                 .ghost()
                 .xsmall()
-                .icon(icon("square", 12.0, tokens.accent_text))
+                .child(stop_mark(10.0, tokens.text))
                 .tooltip("Stop")
                 .accessibility_label(format!("Stop {name}"))
                 .tab_stop(false)
@@ -347,7 +435,20 @@ impl SoundpadPage {
                     this.stop_sound(&stopped);
                 }))
         });
-        let keys = sound.shortcut.map(|shortcut| keys(shortcut, quiet));
+        let room = self.pad_width - 2.0 * INSET - FACE - 8.0;
+        let keys = (sound.shortcut).map(|shortcut| keys(shortcut, quiet, room, window));
+        let hides_keys = matches!(keys, Some(None));
+        let keys = keys.flatten();
+        let length_of_sound = sound.duration().map(length).unwrap_or_default();
+        let mut all = vec![name.to_string()];
+        if is_small && !length_of_sound.is_empty() {
+            all.push(length_of_sound.clone());
+        }
+        if let Some(shortcut) = sound.shortcut.filter(|_| hides_keys) {
+            all.push(shortcut.display_for(Platform::current()).to_string());
+        }
+        // What a small pad has no room for.
+        let hidden = (is_small || hides_keys).then(|| SharedString::from(all.join(" \u{b7} ")));
         let edit = Button::new("edit")
             .ghost()
             .xsmall()
@@ -396,23 +497,34 @@ impl SoundpadPage {
             );
         let highlight = HighlightStyle {
             font_weight: Some(FontWeight::BOLD),
-            color: Some(tokens.accent_text),
             ..HighlightStyle::default()
         };
-        let title = StyledText::new(name.clone())
-            .with_highlights(item.matches.iter().map(|range| (range.clone(), highlight)));
-        let note = match (playing, &item.board) {
-            (Some(playing), _) if playing.voices > 1 => format!("\u{d7}{}", playing.voices),
+        let title = StyledText::new(name.clone()).with_highlights(
+            (item.found.iter())
+                .flat_map(|found| found.name.iter().flatten())
+                .map(|range| (range.clone(), highlight)),
+        );
+        let plain = |text: String| (text, Vec::new());
+        let (note, note_matches) = match (playing, &item.found) {
+            (Some(playing), _) if playing.voices > 1 => plain(format!("\u{d7}{}", playing.voices)),
             (
                 Some(Playing {
                     left: Some(left), ..
                 }),
                 _,
-            ) => length(*left),
-            (_, Some(board)) => board.to_string(),
-            _ => sound.duration().map(length).unwrap_or_default(),
+            ) => plain(length(*left)),
+            (_, Some(found)) => found.note(),
+            // The name needs the room.
+            (None, None) if is_small => plain(String::new()),
+            _ => plain(length_of_sound),
         };
-        let is_board = playing.is_none() && item.board.is_some();
+        let is_long = playing.is_none() && item.found.is_some();
+        let has_note = !note.is_empty();
+        let note = StyledText::new(note)
+            .with_highlights((note_matches.into_iter()).map(|range| (range, highlight)));
+        let (picture_of_pad, color_of_pad) = (sound.icon.clone(), sound.color);
+        let dragged_from = cx.weak_entity();
+        let read = id.clone();
 
         let pad = div()
             .id(SharedString::from(format!("sound-{id}")))
@@ -430,19 +542,14 @@ impl SoundpadPage {
             .flex()
             .flex_col()
             .justify_between()
-            .p(u(9.0))
+            // With the border.
+            .p(u(INSET - 1.0))
             .rounded(px(radius::CONTROL))
             .border_1()
             .border_color(border)
-            .bg(fill)
-            .children(playing.map(|playing| {
-                sweep(
-                    playing,
-                    sound
-                        .color
-                        .map_or(accent.opacity(0.18), |color| alpha(color, TINT)),
-                )
-            }))
+            .bg(paint.fill)
+            .when(is_dragged, |this| this.opacity(DISABLED))
+            .children(playing.map(|playing| sweep(playing, paint.sweep)))
             // Over the fill, whatever color that has.
             .child(
                 div()
@@ -485,35 +592,57 @@ impl SoundpadPage {
                                 Tooltip::new(failure.clone()).build(window, cx)
                             })
                     }))
-                    .child(
-                        div()
-                            .when(is_board, |this| this.max_w(relative(0.45)))
-                            .when(!is_board, |this| this.flex_none())
-                            .min_w_0()
-                            .truncate()
-                            .text_size(u(text::SMALL))
-                            // On its own color a pad needs a stronger text.
-                            .text_color(tokens.text_secondary)
-                            .child(note),
-                    ),
+                    .when(has_note, |this| {
+                        this.child(
+                            div()
+                                .when(is_long, |this| this.max_w(relative(0.5)))
+                                .when(!is_long, |this| this.flex_none())
+                                .min_w_0()
+                                .truncate()
+                                .text_size(u(text::SMALL))
+                                .text_color(quiet)
+                                .child(note),
+                        )
+                    }),
             )
-            .on_drag(dragged, |dragged, _, _, cx| {
-                let label = dragged.name.clone();
-                cx.new(|_| DragLabel(label))
+            .when_some(hidden, |this, hidden| {
+                this.tooltip(move |window, cx| Tooltip::new(hidden.clone()).build(window, cx))
+            })
+            .on_drag(dragged, move |dragged, _, _, cx| {
+                // Fails when the page is gone.
+                let _ =
+                    dragged_from.update(cx, |page, _| page.drag_begins(Some(dragged.id.clone())));
+                let label = DragLabel {
+                    name: dragged.name.clone(),
+                    icon: picture_of_pad.clone(),
+                    color: color_of_pad,
+                };
+                cx.new(|_| label)
             })
             .map(|this| {
                 if is_hold {
-                    this.on_mouse_down(
+                    // Nobody can hold it through a screen reader: it starts and stops in turn.
+                    this.on_a11y_action(AccessibleAction::Click, {
+                        let page = cx.weak_entity();
+                        move |_, window, cx| {
+                            // Fails when the page is gone.
+                            let _ = page.update(cx, |this, cx| {
+                                this.select(&read, window, cx);
+                                this.press_pad(&read, None, cx);
+                            });
+                        }
+                    })
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             this.select(&pressed, window, cx);
-                            this.press_pad(&pressed, true, cx);
+                            this.press_pad(&pressed, Some(HeldBy::Pointer), cx);
                         }),
                     )
                 } else {
                     this.on_click(cx.listener(move |this, _, window, cx| {
                         this.select(&clicked, window, cx);
-                        this.press_pad(&clicked, false, cx);
+                        this.press_pad(&clicked, None, cx);
                     }))
                 }
             })
@@ -528,6 +657,7 @@ impl SoundpadPage {
         &mut self,
         row: usize,
         shows_cursor: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let columns = self.columns.max(1);
@@ -542,7 +672,8 @@ impl SoundpadPage {
                 let Some(item) = self.items.get(index).cloned() else {
                     return cell;
                 };
-                let pad = self.render_pad(index, &item, cursor == Some(index), cx);
+                let pad = self.render_pad(index, &item, window, cx);
+                let has_keyboard = cursor == Some(index);
                 // Between two pads; at the end of a row it is behind the last one.
                 let is_end = index + 1 == count || (index + 1) % columns == 0;
                 let before = mark == Some(index);
@@ -556,6 +687,18 @@ impl SoundpadPage {
                         .bg(accent)
                 };
                 cell.child(pad)
+                    .when(has_keyboard, |cell| {
+                        cell.child(
+                            div()
+                                .id("keyboard-cursor")
+                                .test_support()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(radius::CONTROL))
+                                .border_2()
+                                .border_color(accent),
+                        )
+                    })
                     .when(before, |cell| {
                         cell.child(line(div().left(u(-GAP / 2.0 - 1.0))))
                     })
@@ -599,11 +742,13 @@ impl SoundpadPage {
             .and_then(|board| board.columns)
             .filter(|_| self.query.is_empty());
         self.columns = columns(width - 2.0 * PADDING, wanted);
+        let gaps = GAP * (self.columns - 1) as f32;
+        self.pad_width = (width - 2.0 * PADDING - gaps) / self.columns as f32;
         let rows = self.items.len().div_ceil(self.columns);
         let shows_cursor = self.focus.is_focused(window) && window.last_input_was_keyboard();
-        let render = cx.processor(move |this, range: Range<usize>, _, cx| {
+        let render = cx.processor(move |this, range: Range<usize>, window: &mut Window, cx| {
             range
-                .map(|row| this.render_row(row, shows_cursor, cx))
+                .map(|row| this.render_row(row, shows_cursor, window, cx))
                 .collect::<Vec<_>>()
         });
         div()
@@ -612,18 +757,8 @@ impl SoundpadPage {
             .aria_label("Sounds")
             .test_support()
             .track_focus(&self.focus)
-            .tab_index(0)
             .size_full()
             .on_key_down(cx.listener(Self::on_grid_key))
-            .on_key_up(cx.listener(|this, event, _, _| this.on_grid_key_up(event)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.release_pad()),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.release_pad()),
-            )
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<DraggedPad>, _, cx| {
                     if !event.bounds.contains(&event.event.position) && this.drop_before.is_some() {
@@ -633,8 +768,6 @@ impl SoundpadPage {
                 }),
             )
             .on_drop(cx.listener(|this, dragged: &DraggedPad, _, cx| {
-                // The button went up, which is all that is said about it here.
-                this.release_pad();
                 this.drop_pad(&dragged.id, cx);
             }))
             .child(
@@ -661,18 +794,40 @@ fn sweep(playing: &Playing, color: Hsla) -> impl IntoElement {
         .bg(color)
 }
 
-/// The keys of a sound: as keycaps, or written if there are too many for a pad.
-fn keys(shortcut: Shortcut, color: Hsla) -> AnyElement {
-    if shortcut.parts_for(Platform::current()).len() <= MOST_KEYCAPS {
-        Keycaps::new(shortcut).into_any_element()
-    } else {
+/// How wide a small text is, in design pixels.
+fn width_of(text: String, window: &Window) -> f32 {
+    let scale = u(1.0).to_pixels(window.rem_size());
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: window.text_style().color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = (window.text_system()).shape_line(text.into(), scale * text::SMALL, &[run], None);
+    line.width() / scale
+}
+
+/// The keys of a sound: as keycaps, or written if there are too many for a pad. Nothing if they do
+/// not fit into this many design pixels.
+fn keys(shortcut: Shortcut, color: Hsla, room: f32, window: &Window) -> Option<AnyElement> {
+    let parts = shortcut.parts_for(Platform::current());
+    if parts.len() <= MOST_KEYCAPS {
+        let gaps = 4.0 * parts.len().saturating_sub(1) as f32;
+        // Two borders and the space at the sides, as `Keycaps` has them.
+        let caps = (parts.into_iter()).map(|part| (width_of(part, window) + 10.0).max(20.0));
+        let fits = caps.sum::<f32>() + gaps <= room;
+        return fits.then(|| Keycaps::new(shortcut).into_any_element());
+    }
+    let text = shortcut.display_for(Platform::current()).to_string();
+    (width_of(text.clone(), window) <= room).then(|| {
         div()
-            .truncate()
             .text_size(u(text::SMALL))
             .text_color(color)
-            .child(shortcut.display_for(Platform::current()).to_string())
+            .child(text)
             .into_any_element()
-    }
+    })
 }
 
 /// What can be done to a sound, for its pad and for the panel.
@@ -703,7 +858,7 @@ pub(super) fn sound_menu(
     let first = if is_playing {
         item("Stop", |page, id, _, _| page.stop_sound(id))
     } else {
-        item("Play", |page, id, _, cx| page.press_pad(id, false, cx))
+        item("Play", |page, id, _, cx| page.press_pad(id, None, cx))
     };
     let (to_page, moved) = (page.clone(), id.clone());
     menu.item(first)
@@ -742,7 +897,10 @@ mod tests {
         assert_eq!(columns(326.0, None), 2);
         assert_eq!(columns(40.0, None), 1);
         assert_eq!(columns(840.0, Some(3)), 3);
-        assert_eq!(columns(326.0, Some(8)), 4);
+        // Never so narrow that a name does not fit.
+        assert_eq!(columns(326.0, Some(8)), 2);
+        assert_eq!(columns(840.0, Some(8)), 7);
+        assert_eq!(columns(40.0, Some(8)), 1);
     }
 
     #[test]

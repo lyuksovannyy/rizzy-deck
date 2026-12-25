@@ -2,10 +2,11 @@
 
 use super::SoundpadPage;
 use super::grid::DraggedPad;
-use super::look::picture;
+use super::look::{pad_paint, picture};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{icon, step};
-use deck_soundpad::{Board, BoardId};
+use deck_core::color::Rgb;
+use deck_soundpad::{Board, BoardId, SoundIcon};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,25 +24,47 @@ pub(super) struct DraggedBoard {
     pub name: SharedString,
 }
 
-/// What follows the pointer while something is dragged.
-pub(super) struct DragLabel(pub SharedString);
+/// The width a tab may have, in design pixels, on a page with room and on a narrow one.
+const TAB: (f32, f32) = (180.0, 120.0);
+/// The width in which tabs that go on fade out, in design pixels.
+const FADE: f32 = 24.0;
+
+/// What follows the pointer while something is dragged: it looks like what it was taken from.
+pub(super) struct DragLabel {
+    pub name: SharedString,
+    pub icon: Option<SoundIcon>,
+    pub color: Option<Rgb>,
+}
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens();
+        let fill = match self.color {
+            Some(_) => pad_paint(self.color, tokens).fill,
+            None => tokens.raised.opacity(0.0),
+        };
         div()
-            .px(u(12.0))
-            .h(u(32.0))
             .max_w(u(200.0))
-            .flex()
-            .items_center()
             .rounded(px(radius::CONTROL))
-            .border_1()
-            .border_color(tokens.accent)
             .bg(tokens.panel)
             .text_size(u(text::BODY))
             .text_color(tokens.text)
-            .child(div().truncate().child(self.0.clone()))
+            .child(
+                div()
+                    .px(u(12.0))
+                    .h(u(32.0))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .rounded(px(radius::CONTROL))
+                    .border_1()
+                    .border_color(tokens.outline)
+                    .bg(fill)
+                    .children(
+                        (self.icon.as_ref()).map(|icon| picture(icon, 16.0, tokens.text_secondary)),
+                    )
+                    .child(div().min_w_0().truncate().child(self.name.clone())),
+            )
     }
 }
 
@@ -55,6 +78,8 @@ pub(super) struct Renaming {
 impl SoundpadPage {
     /// Adds an empty board and asks for its name.
     pub(super) fn add_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The name that is being typed counts.
+        self.end_renaming(true, cx);
         let Some(edits) = &self.edits else { return };
         let added = edits.run(|library| {
             let id = library.add_board("New board")?;
@@ -67,8 +92,9 @@ impl SoundpadPage {
             };
             // Fails when the window was closed meanwhile.
             let _ = this.update_in(cx, |this, window, cx| {
-                this.refresh(cx);
-                this.rename_board(&id, window, cx);
+                // Its tab comes with the next copy of the library, if it is not there yet.
+                this.rename_soon = Some(id);
+                this.go_to_new(window, cx);
             });
         })
         .detach();
@@ -81,6 +107,7 @@ impl SoundpadPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.end_renaming(true, cx);
         let Some(board) = self.boards.iter().find(|board| board.id == *id) else {
             return;
         };
@@ -111,10 +138,17 @@ impl SoundpadPage {
     }
 
     pub(super) fn end_renaming(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if self.renaming.is_some() {
+            self.store_renaming(keep, cx);
+            cx.notify();
+        }
+    }
+
+    /// Ends typing the name of a board, and stores it if it is to be kept.
+    pub(super) fn store_renaming(&mut self, keep: bool, cx: &App) {
         let Some(renaming) = self.renaming.take() else {
             return;
         };
-        cx.notify();
         let name = renaming.field.read(cx).value().trim().to_owned();
         let Some(board) = self.boards.iter_mut().find(|b| b.id == renaming.board) else {
             return;
@@ -233,6 +267,7 @@ impl SoundpadPage {
         index: usize,
         board: &Board,
         searching: bool,
+        narrow: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.tokens();
@@ -263,6 +298,7 @@ impl SoundpadPage {
         let id = board.id.clone();
         let (open, rename) = (id.clone(), id.clone());
         let (target, target_of_pad) = (id.clone(), id.clone());
+        let (picture_of_tab, page) = (board.icon.clone(), cx.weak_entity());
         let name = SharedString::from(board.name.clone());
         let dragged = DraggedBoard {
             id: id.clone(),
@@ -277,7 +313,7 @@ impl SoundpadPage {
             .aria_size_of_set(self.boards.len())
             .test_support()
             .flex_none()
-            .max_w(u(180.0))
+            .max_w(u(if narrow { TAB.1 } else { TAB.0 }))
             .h(u(28.0))
             .px(u(12.0))
             .flex()
@@ -298,9 +334,15 @@ impl SoundpadPage {
             .child(div().min_w_0().truncate().child(name))
             .drag_over::<DraggedPad>(move |style, _, _, _| style.border_color(accent))
             .drag_over::<DraggedBoard>(move |style, _, _, _| style.border_color(accent))
-            .on_drag(dragged, |dragged, _, _, cx| {
-                let label = dragged.name.clone();
-                cx.new(|_| DragLabel(label))
+            .on_drag(dragged, move |dragged, _, _, cx| {
+                // Fails when the page is gone.
+                let _ = page.update(cx, |page, _| page.drag_begins(None));
+                let label = DragLabel {
+                    name: dragged.name.clone(),
+                    icon: picture_of_tab.clone(),
+                    color: None,
+                };
+                cx.new(|_| label)
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedBoard, _, _| {
                 this.drop_board(&dragged.id, &target);
@@ -322,17 +364,46 @@ impl SoundpadPage {
     pub(super) fn render_boards(
         &self,
         searching: bool,
+        narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tabs: Vec<_> = self
             .boards
             .iter()
             .enumerate()
-            .map(|(index, board)| self.render_tab(index, board, searching, cx))
+            .map(|(index, board)| self.render_tab(index, board, searching, narrow, cx))
             .collect();
         let tokens = cx.tokens();
         let (accent, quiet) = (tokens.accent, tokens.text_secondary);
         let page = cx.weak_entity();
+        let (scroll, window_color) = (self.tabs_scroll.clone(), tokens.window);
+        // Tabs go on where they fade out.
+        let fades = canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let width = u(FADE).to_pixels(window.rem_size());
+                let clear = window_color.opacity(0.0);
+                let (behind, most) = (-scroll.offset().x, scroll.max_offset().x);
+                let mut fade = |left: Pixels, angle: f32| {
+                    let edge =
+                        Bounds::new(point(left, bounds.top()), size(width, bounds.size.height));
+                    let gradient = linear_gradient(
+                        angle,
+                        linear_color_stop(clear, 0.0),
+                        linear_color_stop(window_color, 1.0),
+                    );
+                    window.paint_quad(fill(edge, gradient));
+                };
+                if behind > px(1.0) {
+                    fade(bounds.left(), 270.0);
+                }
+                if behind < most - px(1.0) {
+                    fade(bounds.right() - width, 90.0);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
         div()
             .flex_1()
             .min_w_0()
@@ -341,23 +412,30 @@ impl SoundpadPage {
             .gap(u(4.0))
             .child(
                 div()
-                    .id("boards")
-                    .role(Role::TabList)
-                    .aria_label("Boards")
-                    .test_support()
-                    .track_focus(&self.tabs_focus)
-                    .tab_index(0)
+                    .relative()
                     .min_w_0()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.tabs_scroll)
-                    .flex()
-                    .gap(u(2.0))
-                    .rounded(px(radius::CONTROL))
-                    .border_1()
-                    .border_color(accent.opacity(0.0))
-                    .focus_visible(|style| style.border_color(accent))
-                    .on_key_down(cx.listener(Self::on_tabs_key))
-                    .children(tabs),
+                    .child(
+                        div()
+                            .id("boards")
+                            .role(Role::TabList)
+                            .aria_label("Boards")
+                            .test_support()
+                            .track_focus(&self.tabs_focus)
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tabs_scroll)
+                            .flex()
+                            .gap(u(2.0))
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            // The first tab is in line with the title.
+                            .ml(px(-1.0))
+                            .border_color(accent.opacity(0.0))
+                            .focus_visible(|style| style.border_color(accent))
+                            .on_key_down(cx.listener(Self::on_tabs_key))
+                            .children(tabs),
+                    )
+                    .child(fades),
             )
             .child(
                 Button::new("add-board")

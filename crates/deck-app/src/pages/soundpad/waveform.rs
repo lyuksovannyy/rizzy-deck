@@ -1,9 +1,12 @@
 //! The picture of a sound, with handles for where it starts, ends and fades.
 
 use super::details::SoundDetails;
+use super::look::moment;
 use crate::theme::{ActiveTokens as _, radius, u};
 use deck_soundpad::{MAX_FADE, Sound, Waveform};
+use gpui_kit::accesskit::ActionData;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -17,6 +20,9 @@ const HEIGHT: f32 = 80.0;
 const STEPS: (f64, f64) = (0.01, 0.1);
 /// The width of what the pointer can take hold of.
 const GRIP: f32 = 16.0;
+/// The space at the left and right of the picture, in design pixels. The handles at its ends reach
+/// into it.
+const INSET: f32 = 8.0;
 /// A bar of the picture and the space behind it, in pixels.
 const BAR: (f32, f32) = (2.0, 1.0);
 
@@ -24,13 +30,13 @@ const BAR: (f32, f32) = (2.0, 1.0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Handle {
     Start,
-    End,
     FadeIn,
     FadeOut,
+    End,
 }
 
 impl Handle {
-    /// In the order of the Tab key.
+    /// In the order of the Tab key, which is that of the enum, for lists of one thing per handle.
     pub const ALL: [Self; 4] = [Self::Start, Self::FadeIn, Self::FadeOut, Self::End];
 
     pub const fn title(self) -> &'static str {
@@ -100,6 +106,37 @@ impl Cut {
             Handle::End => self.end,
             Handle::FadeIn => self.start + self.fade_in,
             Handle::FadeOut => self.end - self.fade_out,
+        }
+    }
+
+    /// The time of a handle: a moment of the file, or how long a fade is.
+    pub fn time(self, handle: Handle) -> f64 {
+        match handle {
+            Handle::FadeIn => self.fade_in,
+            Handle::FadeOut => self.fade_out,
+            Handle::Start | Handle::End => self.at(handle),
+        }
+    }
+
+    /// Changes the time of a handle, as far as the others let it.
+    pub fn set_time(&mut self, handle: Handle, seconds: f64) {
+        let fade = |room: f64| {
+            let most = room.min(MAX_FADE.as_secs_f64()).max(0.0);
+            ((seconds * 100.0).round() / 100.0).clamp(0.0, most)
+        };
+        match handle {
+            Handle::Start | Handle::End => self.move_to(handle, seconds),
+            Handle::FadeIn => self.fade_in = fade(self.end - self.start - self.fade_out),
+            Handle::FadeOut => self.fade_out = fade(self.end - self.start - self.fade_in),
+        }
+    }
+
+    /// The time of a handle as it is written.
+    pub fn text(self, handle: Handle) -> String {
+        let time = self.time(handle);
+        match handle {
+            Handle::Start | Handle::End => moment(Duration::from_secs_f64(time.max(0.0))),
+            Handle::FadeIn | Handle::FadeOut => format!("{time:.2} s"),
         }
     }
 
@@ -187,6 +224,24 @@ impl SoundDetails {
         };
         cx.stop_propagation();
         cut.move_to(handle, to);
+        self.set_cut(cut, cx);
+    }
+
+    /// Changes the time of a handle to what this makes of it, for assistive technology.
+    fn change_time(
+        &mut self,
+        handle: Handle,
+        change: impl FnOnce(f64) -> f64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut cut) = self.cut() {
+            cut.set_time(handle, change(cut.time(handle)));
+            self.set_cut(cut, cx);
+        }
+    }
+
+    /// Cuts the sound like this from now on.
+    pub(super) fn set_cut(&mut self, cut: Cut, cx: &mut Context<Self>) {
         cut.write(&mut self.sound);
         self.save_cut();
         cx.notify();
@@ -200,11 +255,22 @@ impl SoundDetails {
         let is_dragged = self.dragged == Some(handle);
         let ring = tokens.text;
         let place = relative((cut.at(handle) / cut.length) as f32);
-        let value = match handle {
-            Handle::FadeIn => cut.fade_in,
-            Handle::FadeOut => cut.fade_out,
-            Handle::Start | Handle::End => cut.at(handle),
+        let value = cut.time(handle);
+        let this = cx.weak_entity();
+        // For assistive technology: a step up, a step down, or a time.
+        let act = |change: fn(f64, Option<&ActionData>) -> f64| {
+            let this = this.clone();
+            move |data: Option<&ActionData>, _: &mut Window, cx: &mut App| {
+                // Fails when the panel was closed meanwhile.
+                let _ = this.update(cx, |this, cx| {
+                    this.change_time(handle, |time| change(time, data), cx);
+                });
+            }
         };
+        let tooltip = format!(
+            "{}: drag, or use the arrow keys (Shift for larger steps)",
+            handle.title()
+        );
         let shape = if is_fade {
             div()
                 .mt(u(4.0))
@@ -227,6 +293,16 @@ impl SoundDetails {
             .aria_numeric_value(value)
             .aria_min_numeric_value(0.0)
             .aria_max_numeric_value(cut.length)
+            .aria_numeric_value_step(STEPS.0)
+            .on_a11y_action(AccessibleAction::Increment, act(|time, _| time + STEPS.0))
+            .on_a11y_action(AccessibleAction::Decrement, act(|time, _| time - STEPS.0))
+            .on_a11y_action(
+                AccessibleAction::SetValue,
+                act(|time, data| match data {
+                    Some(ActionData::NumericValue(wanted)) if wanted.is_finite() => *wanted,
+                    _ => time,
+                }),
+            )
             .test_support()
             .group(handle.id())
             .absolute()
@@ -250,6 +326,7 @@ impl SoundDetails {
             .focus_visible(|style| style.border_color(ring))
             .cursor(CursorStyle::ResizeLeftRight)
             .when(is_dragged, |this| this.border_color(accent.opacity(0.5)))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -304,7 +381,12 @@ impl SoundDetails {
             (self.progress).map(|progress| cut.start + f64::from(progress) * (cut.end - cut.start));
         let dragging = self.dragged.is_some();
         let view = cx.entity();
-        frame
+        let picture = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(u(INSET))
+            .right(u(INSET))
             .child(
                 canvas(
                     |_, _, _| {},
@@ -318,8 +400,8 @@ impl SoundDetails {
                 .absolute()
                 .inset_0(),
             )
-            .children(Handle::ALL.map(|handle| self.render_handle(handle, cut, cx)))
-            .into_any_element()
+            .children(Handle::ALL.map(|handle| self.render_handle(handle, cut, cx)));
+        frame.child(picture).into_any_element()
     }
 }
 
@@ -426,6 +508,19 @@ mod tests {
         cut.move_to(Handle::Start, 9.0);
         assert!((cut.end - cut.start - LEAST).abs() < 1e-9);
         assert!(cut.fade_in + cut.fade_out <= LEAST + 1e-9);
+    }
+
+    #[test]
+    fn times_are_set_as_they_are_typed() {
+        let mut cut = Cut::of(&sound(), Duration::from_secs_f64(2.3448));
+        cut.set_time(Handle::FadeOut, 0.5);
+        assert_eq!(cut.text(Handle::FadeOut), "0.50 s");
+        cut.set_time(Handle::FadeIn, 9.0);
+        assert!((cut.fade_in + 0.5 - cut.end).abs() < 1e-9);
+        cut.set_time(Handle::Start, 1.0);
+        assert_eq!(cut.text(Handle::Start), "0:01.00");
+        cut.set_time(Handle::End, 60.0);
+        assert_eq!(cut.end, cut.length);
     }
 
     #[test]

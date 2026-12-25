@@ -5,7 +5,7 @@ use super::look::{Named as _, sentence};
 use crate::bridge;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::icon;
-use deck_core::flume;
+use deck_core::flume::{self, Receiver, Sender};
 use deck_soundpad::decode::{self, DecodeError};
 use deck_soundpad::{BoardId, LibraryError, SoundId, Soundpad};
 use gpui_kit::base::TestSupportExt as _;
@@ -28,12 +28,42 @@ enum News {
     Found(usize),
     /// This file is being read.
     Reading(String),
-    /// This many are done, and the last one became this sound.
+    /// A file became this sound.
     Added(SoundId),
     Failed(Failure),
     /// A bundle became this board.
     Opened(BoardId),
+    /// One of those that were found is over, however it went.
+    Finished,
     Done,
+}
+
+/// Files to add, for the thread that does it.
+struct Batch {
+    board: BoardId,
+    paths: Vec<PathBuf>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Adds files, one batch after the other. All of them are still added when the page goes away.
+#[derive(Clone)]
+pub(super) struct Imports(Sender<Batch>);
+
+impl Imports {
+    fn new(pad: Soundpad, cx: &App) -> (Self, Receiver<News>) {
+        let (batches, queue) = flume::unbounded::<Batch>();
+        let (news, inbox) = flume::unbounded();
+        cx.background_executor()
+            .spawn(async move {
+                // Ends with the page, once nothing is left to add.
+                while let Ok(batch) = queue.recv_async().await {
+                    // Fails when the page is gone, and nobody is left to read it.
+                    work(&pad, batch, |message| drop(news.send(message)));
+                }
+            })
+            .detach();
+        (Self(batches), inbox)
+    }
 }
 
 /// A file that was not added.
@@ -51,12 +81,25 @@ pub(super) struct Import {
     /// The file that is being read; `None` when it is over.
     pub current: Option<SharedString>,
     pub failures: Vec<Failure>,
+    /// How many batches are not over yet.
+    batches: usize,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Import {
-    pub fn is_running(&self) -> bool {
-        self.current.is_some()
+    fn on_news(&mut self, news: &News) {
+        match news {
+            News::Found(count) => (self.total, self.done) = (*count, 0),
+            News::Reading(name) => self.current = Some(name.clone().into()),
+            News::Failed(failure) => self.failures.push(failure.clone()),
+            News::Finished => self.done += 1,
+            News::Done => {
+                self.batches = self.batches.saturating_sub(1);
+                (self.total, self.done) = (0, 0);
+                self.current = (self.batches > 0).then(SharedString::default);
+            }
+            News::Added(_) | News::Opened(_) => {}
+        }
     }
 }
 
@@ -123,16 +166,18 @@ fn why(error: &LibraryError) -> String {
 }
 
 /// Imports everything, on a thread that may take its time.
-fn work(
-    pad: &Soundpad,
-    board: &BoardId,
-    paths: Vec<PathBuf>,
-    cancelled: &AtomicBool,
-    tell: impl Fn(News),
-) {
+fn work(pad: &Soundpad, batch: Batch, tell: impl Fn(News)) {
+    let Batch {
+        board,
+        paths,
+        cancelled,
+    } = batch;
     let mut files = Vec::new();
     let mut bundles = Vec::new();
     for path in paths {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
         if is_bundle(&path) {
             bundles.push(path);
         } else if path.is_dir() {
@@ -172,6 +217,7 @@ fn work(
                 tell(News::Failed(Failure { name, reason }));
             }
         }
+        tell(News::Finished);
     }
     for path in files {
         if cancelled.load(Ordering::Relaxed) {
@@ -179,7 +225,7 @@ fn work(
         }
         let name = name_of(&path);
         tell(News::Reading(name.clone()));
-        for result in pad.import_files(board, [&path]) {
+        for result in pad.import_files(&board, [&path]) {
             tell(match result {
                 Ok(id) => News::Added(id),
                 Err(error) => {
@@ -189,6 +235,7 @@ fn work(
                 }
             });
         }
+        tell(News::Finished);
     }
     tell(News::Done);
 }
@@ -201,34 +248,38 @@ impl SoundpadPage {
         }
     }
 
-    fn import_to(&mut self, board: BoardId, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(pad) = self.pad.clone() else { return };
-        let (news, inbox) = flume::unbounded();
-        let import = self.import.get_or_insert_default();
-        if import.is_running() {
-            // Its successor takes over the count and the errors.
-            self.waiting_imports.push_back((board, paths));
-            return;
-        }
-        *import = Import {
-            current: Some(SharedString::default()),
-            ..Import::default()
-        };
-        let cancelled = import.cancelled.clone();
-        // Goes on when the page is closed: the files are added all the same.
-        cx.background_executor()
-            .spawn(async move {
-                // Fails when the page is gone, and nobody is left to read it.
-                let tell = |message| drop(news.send(message));
-                work(&pad, &board, paths, &cancelled, tell);
-            })
-            .detach();
+    /// Starts what adds files.
+    pub(super) fn open_imports(&mut self, pad: &Soundpad, cx: &mut Context<Self>) {
+        let (imports, inbox) = Imports::new(pad.clone(), cx);
+        self.imports = Some(imports);
         self.import_news = Some(bridge::deliver(inbox, cx, |this, news, cx| {
             for news in news {
                 this.on_import(news, cx);
             }
             cx.notify();
         }));
+    }
+
+    fn import_to(&mut self, board: BoardId, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(imports) = &self.imports else { return };
+        let import = self.import.get_or_insert_default();
+        if import.batches == 0 {
+            // What was left to say about the last one.
+            *import = Import {
+                current: Some(SharedString::default()),
+                ..Import::default()
+            };
+        } else if import.cancelled.load(Ordering::Relaxed) {
+            // Only what came before was cancelled.
+            import.cancelled = Arc::default();
+        }
+        import.batches += 1;
+        // The queue ends only with its last sender.
+        let _ = imports.0.send(Batch {
+            board,
+            paths,
+            cancelled: import.cancelled.clone(),
+        });
         cx.notify();
     }
 
@@ -236,41 +287,20 @@ impl SoundpadPage {
         let Some(import) = &mut self.import else {
             return;
         };
+        import.on_news(&news);
         match news {
-            News::Found(count) => import.total = count,
-            News::Reading(name) => import.current = Some(name.into()),
             News::Added(id) => {
-                import.done += 1;
                 self.select_soon = Some(id);
+                // The library may have told of the sound before this did.
+                self.select_new(cx);
             }
-            News::Failed(failure) => {
-                import.done += 1;
-                import.failures.push(failure);
-            }
-            News::Opened(board) => {
-                import.done += 1;
-                self.open_board(&board);
-            }
-            News::Done => {
-                import.current = None;
-                if import.failures.is_empty() {
-                    self.import = None;
-                }
-                // The library may have told of the last sound before this thread did.
-                self.refresh(cx);
-                if let Some((board, next)) = self.waiting_imports.pop_front() {
-                    let failures = self.import.take().map(|import| import.failures);
-                    self.import_to(board, next, cx);
-                    if let (Some(import), Some(failures)) = (&mut self.import, failures) {
-                        import.failures = failures;
-                    }
-                }
-            }
+            News::Opened(board) => self.open_board(&board),
+            News::Done if import.batches == 0 && import.failures.is_empty() => self.import = None,
+            _ => {}
         }
     }
 
     fn stop_import(&mut self, cx: &mut Context<Self>) {
-        self.waiting_imports.clear();
         if let Some(import) = &self.import {
             import.cancelled.store(true, Ordering::Relaxed);
         }
@@ -425,8 +455,8 @@ impl SoundpadPage {
         }
         let count = import.failures.len();
         let title = match count {
-            1 => "1 file was not added".to_owned(),
-            _ => format!("{count} files were not added"),
+            1 => "1 item was not added".to_owned(),
+            _ => format!("{count} items were not added"),
         };
         let more = count.saturating_sub(SHOWN_ERRORS);
         let rows = import.failures.iter().take(SHOWN_ERRORS).map(|failure| {
@@ -507,6 +537,34 @@ mod tests {
     use super::*;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
+
+    #[test]
+    fn only_what_was_found_counts_as_progress() {
+        let failure = || {
+            News::Failed(Failure {
+                name: "x".into(),
+                reason: "y".into(),
+            })
+        };
+        let mut import = Import {
+            batches: 2,
+            ..Import::default()
+        };
+        // Three folders without sounds, then four files, and a board with a sound left out.
+        for news in [failure(), failure(), failure(), News::Found(5)] {
+            import.on_news(&news);
+        }
+        assert_eq!((import.done, import.total), (0, 5));
+        for news in [failure(), failure(), News::Finished] {
+            import.on_news(&news);
+        }
+        assert_eq!((import.done, import.failures.len()), (1, 5));
+        import.on_news(&News::Done);
+        assert!(import.current.is_some(), "another batch follows");
+        import.on_news(&News::Done);
+        assert!(import.current.is_none());
+        assert_eq!(import.failures.len(), 5);
+    }
 
     #[test]
     fn folders_are_searched_by_name() {

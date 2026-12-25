@@ -1,11 +1,66 @@
 //! How sounds and boards are written and drawn.
 
-use crate::theme::{ActiveTokens as _, text, u};
+use crate::theme::{ActiveTokens as _, Tokens, alpha, over, text, to_rgb, u};
 use crate::ui::icon;
+use deck_core::color::Rgb;
 use deck_soundpad::SoundIcon;
 use gpui_kit::component::button::Button;
 use gpui_kit::*;
 use std::time::Duration;
+
+/// The most a pad shows of its color.
+const TINT: f32 = 0.20;
+/// What text needs against its background, by WCAG AA.
+const TEXT_CONTRAST: f64 = 4.5;
+
+/// The colors of a pad.
+#[derive(Clone, Copy)]
+pub(super) struct PadPaint {
+    pub fill: Hsla,
+    /// What is laid over the fill as far as the sound has played.
+    pub sweep: Hsla,
+}
+
+/// The paint for a pad of this color: as much of it as leaves the text on the pad readable, also
+/// where the sound has played and the pointer is.
+pub(super) fn pad_paint(color: Option<Rgb>, tokens: &Tokens) -> PadPaint {
+    // What is behind the window, if it is translucent, is anything between these.
+    let windows = [Rgb::BLACK, Rgb::WHITE].map(|behind| over(tokens.window, behind));
+    let text = to_rgb(tokens.text_secondary);
+    let paint = |share: f32| {
+        let tint = alpha(color.unwrap_or(to_rgb(tokens.accent)), share);
+        PadPaint {
+            fill: color.map_or(tokens.raised, |_| tint),
+            sweep: tint,
+        }
+    };
+    let is_readable = |paint: &PadPaint| {
+        windows.into_iter().all(|window| {
+            let pad = over(paint.fill, window);
+            let played = over(paint.sweep, pad);
+            [
+                pad,
+                played,
+                over(tokens.hovered, pad),
+                over(tokens.hovered, played),
+                over(tokens.keycap, pad),
+            ]
+            .into_iter()
+            .all(|background| text.contrast(background) >= TEXT_CONTRAST)
+        })
+    };
+    let most = (TINT * 100.0) as u8;
+    (0..=most)
+        .rev()
+        .map(|percent| paint(f32::from(percent) / 100.0))
+        .find(is_readable)
+        .unwrap_or_else(|| paint(0.0))
+}
+
+/// The sign for "stop". The outlined square of the icon set looks like an empty checkbox.
+pub(super) fn stop_mark(size: f32, color: Hsla) -> impl IntoElement {
+    div().flex_none().size(u(size)).rounded(px(2.0)).bg(color)
+}
 
 /// A length for a pad: "0.4 s", "12 s", "1:05".
 pub(super) fn length(time: Duration) -> String {
@@ -25,6 +80,24 @@ pub(super) fn moment(time: Duration) -> String {
     let hundredths = (time.as_secs_f64() * 100.0).round() as u64;
     let (seconds, rest) = (hundredths / 100, hundredths % 100);
     format!("{}:{:02}.{rest:02}", seconds / 60, seconds % 60)
+}
+
+/// Reads what [`moment`] writes, and shorter forms of it, in seconds: "1:05.2", "65,2", "0.5 s".
+pub(super) fn parse_moment(text: &str) -> Option<f64> {
+    let text = text.trim().trim_end_matches(['s', 'S']).trim_end();
+    let mut parts = text.rsplitn(3, ':');
+    let number = |part: &str| {
+        let is_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',');
+        let part = Some(part.trim()).filter(|part| part.chars().all(is_number))?;
+        part.replace(',', ".").parse::<f64>().ok()
+    };
+    let mut seconds = number(parts.next()?)?;
+    for unit in [60.0, 3600.0] {
+        if let Some(part) = parts.next() {
+            seconds += number(part)? * unit;
+        }
+    }
+    Some(seconds)
 }
 
 /// An error of a back end as a sentence: with a capital and a full stop.
@@ -112,6 +185,62 @@ mod tests {
     use super::*;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
+    use deck_core::accent::Accent;
+
+    #[test]
+    fn text_on_a_pad_is_readable_in_every_color() {
+        let own = [0x000000, 0xffffff, 0xf5d90a, 0xffff00, 0x00ffff].map(Rgb::from_u32);
+        for (dark, accent) in [true, false]
+            .into_iter()
+            .flat_map(|dark| Accent::presets().iter().map(move |accent| (dark, *accent)))
+        {
+            for opacity in [1.0, crate::theme::MIN_GLASS_OPACITY] {
+                let tokens = Tokens::new(dark, accent.palette(dark), opacity < 1.0, opacity);
+                let colors = (Accent::presets().iter())
+                    .map(|preset| preset.color(dark))
+                    .chain(own)
+                    .map(Some)
+                    .chain([None]);
+                for color in colors {
+                    let paint = pad_paint(color, &tokens);
+                    for behind in [Rgb::BLACK, Rgb::WHITE] {
+                        let pad = over(paint.fill, over(tokens.window, behind));
+                        let busiest = over(tokens.hovered, over(paint.sweep, pad));
+                        let keycap = over(tokens.keycap, pad);
+                        for (what, background) in
+                            [("rest", pad), ("busy", busiest), ("keycap", keycap)]
+                        {
+                            for text in [tokens.text, tokens.text_secondary] {
+                                let contrast = to_rgb(text).contrast(background);
+                                assert!(
+                                    contrast >= TEXT_CONTRAST,
+                                    "{color:?} {accent} dark={dark} {what}: {contrast:.2}"
+                                );
+                            }
+                        }
+                        // It still is the color that was chosen.
+                        assert!(color.is_none() || paint.fill.a >= 0.05, "{color:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moments_are_read_as_they_are_written() {
+        for (text, seconds) in [
+            ("0:01.25", 1.25),
+            ("1:05,2", 65.2),
+            (" 0.5 s ", 0.5),
+            ("90", 90.0),
+            ("1:00:00", 3600.0),
+        ] {
+            assert_eq!(parse_moment(text), Some(seconds), "{text}");
+        }
+        for text in ["", "soon", "-1", "1:x", "inf", "1:2:3:4"] {
+            assert_eq!(parse_moment(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn times_are_short() {

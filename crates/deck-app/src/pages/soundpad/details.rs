@@ -3,9 +3,12 @@
 use super::SoundpadPage;
 use super::edits::Edits;
 use super::grid::sound_menu;
-use super::look::{Named as _, first_symbol, moment, picture, problem};
+use super::level::{self, LOUDEST};
+use super::look::{Named as _, first_symbol, parse_moment, picture, problem, stop_mark};
+use super::outputs::Outputs;
 use super::waveform::{Cut, Handle, Picture};
 use crate::services::{BindingId, Request, Services};
+use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{Segmented, ShortcutField, ShortcutFieldEvent, icon};
 use deck_core::accent::Accent;
@@ -20,7 +23,8 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,11 +32,11 @@ use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long typing must pause before the name is stored.
-const TYPING_PAUSE: Duration = Duration::from_millis(500);
-/// The loudest a sound gets here, twice its file. Louder ones, from other programs, stay.
-const LOUDEST: f32 = 2.0;
+/// How long typing a name or dragging through colors must pause before it is stored.
+const PAUSE: Duration = Duration::from_millis(500);
 
+/// Emoji next to each other.
+const EMOJI_COLUMNS: usize = 8;
 /// Emoji that soundboards are full of.
 const EMOJI: [&str; 40] = [
     "😂", "🤣", "😎", "😭", "😱", "🤯", "🤔", "🙄", "😴", "🤡", "👏", "👍", "👎", "🙏", "💪", "👀",
@@ -69,6 +73,43 @@ const TARGETS: [(Targets, &str, &str); 3] = [
     ),
 ];
 
+/// The parts of the panel, each of which is scrolled into view when the keyboard comes to it.
+#[derive(Clone, Copy)]
+enum Part {
+    Head,
+    Waveform,
+    Times,
+    Preview,
+    Volume,
+    Repeat,
+    Mode,
+    Targets,
+    Shortcut,
+    ShortcutsOff,
+    Color,
+    Tags,
+}
+
+const PARTS: usize = Part::Tags as usize + 1;
+
+/// Where an arrow key leads to in the grid of emoji.
+fn emoji_step(key: &str, at: usize) -> Option<usize> {
+    let last = EMOJI.len() - 1;
+    match key {
+        "left" => Some(at.saturating_sub(1)),
+        "right" => Some((at + 1).min(last)),
+        "up" => Some(at.checked_sub(EMOJI_COLUMNS).unwrap_or(at)),
+        "down" => Some(
+            Some(at + EMOJI_COLUMNS)
+                .filter(|to| *to <= last)
+                .unwrap_or(at),
+        ),
+        "home" => Some(0),
+        "end" => Some(last),
+        _ => None,
+    }
+}
+
 /// The panel for one sound.
 ///
 /// It shows a copy of the sound that is ahead of the library while something is dragged or typed.
@@ -82,7 +123,13 @@ pub struct SoundDetails {
     typing: Option<Task<()>>,
     emoji: Entity<InputState>,
     emoji_open: bool,
+    /// The keyboard is at this one of [`EMOJI`].
+    emoji_at: usize,
+    emoji_focus: FocusHandle,
     color: Entity<ColorPickerState>,
+    color_focus: FocusHandle,
+    /// The color is not stored yet.
+    coloring: Option<Task<()>>,
     volume: Entity<SliderState>,
     /// The slider of the volume is ahead of the library.
     volume_moves: bool,
@@ -95,7 +142,14 @@ pub struct SoundDetails {
     pub(super) playing: bool,
     /// Why it did not play.
     pub(super) failure: Option<SharedString>,
+    /// The fields for the times of [`Handle::ALL`].
+    times: [Entity<InputState>; 4],
+    /// What they were filled with.
+    shown_times: [String; 4],
     scroll: ScrollHandle,
+    parts: [FocusHandle; PARTS],
+    /// Which child of the scrolled panel each part was the last time.
+    places: [usize; PARTS],
 }
 
 impl SoundDetails {
@@ -137,17 +191,11 @@ impl SoundDetails {
         });
         cx.subscribe(&color, |this, _, event, cx| {
             if let ColorPickerEvent::Change(Some(color)) = event {
-                this.set_color(Some(theme::to_rgb(*color)), cx);
+                this.try_color(Some(theme::to_rgb(*color)), cx);
             }
         })
         .detach();
-        let volume = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(LOUDEST)
-                .step(0.01)
-                .default_value(sound.volume.min(LOUDEST))
-        });
+        let volume = cx.new(|_| level::state(sound.volume));
         cx.subscribe(&volume, |this, _, event, cx| match event {
             SliderEvent::Change(value) => {
                 this.sound.volume = value.start();
@@ -158,11 +206,7 @@ impl SoundDetails {
                 cx.notify();
             }
             SliderEvent::Release(value) => {
-                this.volume_moves = false;
-                this.sound.volume = value.start();
-                let volume = this.sound.volume;
-                this.save(move |sound| sound.volume = volume);
-                cx.notify();
+                this.set_volume(value.start(), cx);
             }
         })
         .detach();
@@ -194,8 +238,43 @@ impl SoundDetails {
             }
         })
         .detach();
-        // Closing the window right after typing must not lose the name.
-        cx.on_release(|this, cx| this.store_name(cx)).detach();
+        let times = Handle::ALL.map(|handle| {
+            let field = cx.new(|cx| InputState::new(window, cx));
+            cx.subscribe_in(&field, window, move |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.end_time(handle, window, cx);
+                }
+            })
+            .detach();
+            field
+        });
+        let parts: [FocusHandle; PARTS] = std::array::from_fn(|_| cx.focus_handle());
+        for (part, focus) in parts.iter().enumerate() {
+            cx.on_focus_in(focus, window, move |this, window, cx| {
+                // The pointer is where it can be seen, and must not lose what it is on.
+                if window.last_input_was_keyboard() {
+                    this.scroll.scroll_to_item(this.places[part]);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        // Closing the window right after a change must not lose it.
+        cx.on_release(|this, cx| {
+            this.store_name(cx);
+            this.store_color();
+            for handle in Handle::ALL {
+                this.store_time(handle, cx);
+            }
+            if this.dragged.is_some() {
+                this.save_cut();
+            }
+            if this.volume_moves {
+                let volume = this.sound.volume;
+                this.save(move |sound| sound.volume = volume);
+            }
+        })
+        .detach();
         let mut this = Self {
             sound,
             pad,
@@ -205,7 +284,11 @@ impl SoundDetails {
             typing: None,
             emoji,
             emoji_open: false,
+            emoji_at: 0,
+            emoji_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             color,
+            color_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            coloring: None,
             volume,
             volume_moves: false,
             shortcut,
@@ -215,7 +298,11 @@ impl SoundDetails {
             progress: None,
             playing: false,
             failure: None,
+            times,
+            shown_times: Default::default(),
             scroll: ScrollHandle::new(),
+            parts,
+            places: [0; PARTS],
         };
         this.load_picture(cx);
         this
@@ -269,6 +356,9 @@ impl SoundDetails {
         } else if (self.volume.read(cx).value().start() - sound.volume.min(LOUDEST)).abs() > 0.004 {
             let volume = sound.volume.min(LOUDEST);
             (self.volume).update(cx, |slider, cx| slider.set_value(volume, window, cx));
+        }
+        if self.coloring.is_some() {
+            sound.color = self.sound.color;
         }
         if self.typing.is_none()
             && sound.name != self.sound.name
@@ -338,7 +428,7 @@ impl SoundDetails {
 
     fn on_name(&mut self, cx: &mut Context<Self>) {
         self.typing = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TYPING_PAUSE).await;
+            cx.background_executor().timer(PAUSE).await;
             // Fails when the panel is gone, which stores the name by itself.
             let _ = this.update(cx, |this, cx| this.store_name(cx));
         }));
@@ -368,11 +458,82 @@ impl SoundDetails {
         cx.notify();
     }
 
+    fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.volume_moves = false;
+        self.sound.volume = volume;
+        self.save(move |sound| sound.volume = volume);
+        cx.notify();
+    }
+
     fn set_color(&mut self, color: Option<Rgb>, cx: &mut Context<Self>) {
-        if self.sound.color != color {
-            self.sound.color = color;
+        self.coloring = None;
+        self.sound.color = color;
+        self.save(move |sound| sound.color = color);
+        cx.notify();
+    }
+
+    /// Shows a color, and stores it when no other one follows: the picker tells of every step of its
+    /// sliders.
+    fn try_color(&mut self, color: Option<Rgb>, cx: &mut Context<Self>) {
+        if self.sound.color == color {
+            return;
+        }
+        self.sound.color = color;
+        self.coloring = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            // Fails when the panel is gone, which stores the color by itself.
+            let _ = this.update(cx, |this, _| this.store_color());
+        }));
+        cx.notify();
+    }
+
+    fn store_color(&mut self) {
+        if self.coloring.take().is_some() {
+            let color = self.sound.color;
             self.save(move |sound| sound.color = color);
+        }
+    }
+
+    /// Takes the time that was typed. Whether there was one.
+    fn store_time(&mut self, handle: Handle, cx: &App) -> bool {
+        let typed = self.times[handle as usize].read(cx).value();
+        // It may show a time that was changed elsewhere since.
+        if typed.as_ref() == self.shown_times[handle as usize] {
+            return false;
+        }
+        let (Some(time), Some(mut cut)) = (parse_moment(&typed), self.cut()) else {
+            return true;
+        };
+        cut.set_time(handle, time);
+        cut.write(&mut self.sound);
+        self.save_cut();
+        true
+    }
+
+    /// Takes the time that was typed, or goes back to what it was if it is none.
+    fn end_time(&mut self, handle: Handle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store_time(handle, cx) {
+            self.show_time(handle, window, cx);
             cx.notify();
+        }
+    }
+
+    fn show_time(&mut self, handle: Handle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cut) = self.cut() else { return };
+        let text = cut.text(handle);
+        let field = &self.times[handle as usize];
+        if field.read(cx).value().as_ref() != text {
+            field.update(cx, |field, cx| field.set_value(text.clone(), window, cx));
+        }
+        self.shown_times[handle as usize] = text;
+    }
+
+    /// Writes the times into their fields, except for one that is being typed.
+    fn show_times(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for handle in Handle::ALL {
+            if !(self.times[handle as usize].focus_handle(cx)).is_focused(window) {
+                self.show_time(handle, window, cx);
+            }
         }
     }
 
@@ -391,27 +552,29 @@ impl SoundDetails {
 
     /// Plays it to the user alone, as it is cut now, or stops it.
     fn preview(&mut self, cx: &mut Context<Self>) {
-        let player = self.pad.player();
-        if self.playing {
-            player.stop_sound(&self.sound.id);
-            return;
-        }
-        let file = self.pad.library(|library| library.file_path(&self.sound));
-        let request = PlayRequest {
-            targets: Targets::Monitor,
-            ..PlayRequest::from_sound(&self.sound, file)
-        };
-        if let Err(error) = player.play(&request) {
-            let (id, error) = (self.sound.id.clone(), error.to_string());
-            // The page keeps what went wrong, for the pad.
-            let _ = (self.page).update(cx, |page, cx| {
-                page.on_failed(&id, error);
-                cx.notify();
-            });
-        }
+        let sound = self.sound.clone();
+        let stops = self.playing;
+        // The page keeps what went wrong, for the pad.
+        let _ = (self.page).update(cx, |page, cx| {
+            if stops {
+                page.stop_sound(&sound.id);
+                return;
+            }
+            let id = sound.id.clone();
+            let play = move |pad: &Soundpad, _: &SoundId| {
+                let file = pad.library(|library| library.file_path(&sound));
+                let request = PlayRequest {
+                    targets: Targets::Monitor,
+                    ..PlayRequest::from_sound(&sound, file)
+                };
+                pad.player().play(&request)?;
+                Ok(())
+            };
+            page.play(&id, play, cx);
+        });
     }
 
-    fn render_head(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_head(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let quiet = cx.tokens().text_secondary;
         let page = self.page.clone();
         let id = self.sound.id.clone();
@@ -444,18 +607,22 @@ impl SoundDetails {
                         },
                     ),
             )
-            .child(
-                Button::new("close-details")
-                    .ghost()
-                    .small()
-                    .icon(icon("x", 16.0, quiet))
-                    .tooltip("Close")
-                    .accessibility_label("Close the panel")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        // The page is not being updated: this is an event of the panel.
-                        let _ = (this.page).update(cx, |page, cx| page.close_details(window, cx));
-                    })),
-            )
+            // A narrow page has the button "Back to sounds" for it.
+            .when(!narrow, |this| {
+                this.child(
+                    Button::new("close-details")
+                        .ghost()
+                        .small()
+                        .icon(icon("x", 16.0, quiet))
+                        .tooltip("Close")
+                        .accessibility_label("Close the panel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            // The page is not being updated: this is an event of the panel.
+                            let _ =
+                                (this.page).update(cx, |page, cx| page.close_details(window, cx));
+                        })),
+                )
+            })
     }
 
     fn render_icon(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -468,6 +635,7 @@ impl SoundDetails {
         let opened = this.clone();
         let has_icon = self.sound.icon.is_some();
         let field = self.emoji.clone();
+        let (at, grid_focus) = (self.emoji_at, self.emoji_focus.clone());
         Popover::new("emoji")
             .open(self.emoji_open)
             .on_open_change(move |open, _, cx| {
@@ -487,59 +655,113 @@ impl SoundDetails {
                     .tooltip("Choose an emoji")
                     .accessibility_label("Emoji"),
             )
-            .content(move |_, _, cx| {
+            .content(move |_, window, cx| {
                 let choose = |emoji: Option<&'static str>| {
                     let this = this.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        let _ = this.update(cx, |this, cx| {
-                            this.emoji_open = false;
-                            this.set_icon(emoji.map(str::to_owned), cx);
-                        });
+                        let _ = this.update(cx, |this, cx| this.choose_emoji(emoji, cx));
                     }
+                };
+                let tokens = cx.tokens();
+                let (accent, hovered, pressed) = (tokens.accent, tokens.hovered, tokens.pressed);
+                let has_keyboard =
+                    grid_focus.is_focused(window) && window.last_input_was_keyboard();
+                let on_key = this.clone();
+                let cell = |index: usize, emoji: &'static str| {
+                    div()
+                        .id(emoji)
+                        .role(Role::ListBoxOption)
+                        .aria_label(emoji)
+                        .aria_selected(index == at)
+                        .test_support()
+                        .size(u(32.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(radius::CONTROL))
+                        .border_2()
+                        .border_color(if has_keyboard && index == at {
+                            accent
+                        } else {
+                            accent.opacity(0.0)
+                        })
+                        .hover(|style| style.bg(hovered))
+                        .active(|style| style.bg(pressed))
+                        .child(picture(&SoundIcon::Emoji(emoji.into()), 20.0, tokens.text))
+                        .on_click(choose(Some(emoji)))
                 };
                 div()
                     .id("emoji-choice")
                     .test_support()
-                    .w(u(264.0))
+                    .w(u(256.0))
                     .flex()
                     .flex_col()
                     .gap(u(8.0))
                     .text_size(u(text::BODY))
                     .child(
-                        Input::new(&field)
-                            .id("emoji-field")
-                            .aria_label("Any emoji")
-                            .text_size(u(text::BODY)),
-                    )
-                    .child(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .children(EMOJI.into_iter().map(|emoji| {
-                                Button::new(emoji)
-                                    .ghost()
-                                    .w(u(32.0))
-                                    .h(u(32.0))
-                                    .p_0()
-                                    .accessibility_label(emoji)
-                                    .child(picture(
-                                        &SoundIcon::Emoji(emoji.into()),
-                                        20.0,
-                                        cx.tokens().text,
-                                    ))
-                                    .on_click(choose(Some(emoji)))
-                            })),
+                            .items_center()
+                            .gap(u(8.0))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&field)
+                                        .id("emoji-field")
+                                        .aria_label("Any emoji")
+                                        .text_size(u(text::BODY)),
+                                ),
+                            )
+                            .when(has_icon, |this| {
+                                this.child(
+                                    Button::new("no-emoji")
+                                        .outline()
+                                        .named("Remove")
+                                        .accessibility_label("Remove the emoji")
+                                        .on_click(choose(None)),
+                                )
+                            }),
                     )
-                    .when(has_icon, |this| {
-                        this.child(
-                            Button::new("no-emoji")
-                                .ghost()
-                                .small()
-                                .named("Remove the emoji")
-                                .on_click(choose(None)),
-                        )
-                    })
+                    .child(
+                        // One stop for Tab, like every group here.
+                        div()
+                            .id("emoji-grid")
+                            .role(Role::ListBox)
+                            .aria_label("Emoji")
+                            .test_support()
+                            .track_focus(&grid_focus)
+                            .on_key_down(move |event, _, cx| {
+                                let key = event.keystroke.key.as_str();
+                                if event.keystroke.modifiers.modified() {
+                                    return;
+                                }
+                                let _ = on_key.update(cx, |this, cx| {
+                                    if matches!(key, "enter" | "space") {
+                                        this.choose_emoji(Some(EMOJI[this.emoji_at]), cx);
+                                    } else if let Some(to) = emoji_step(key, this.emoji_at) {
+                                        this.emoji_at = to;
+                                        cx.notify();
+                                    } else {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                });
+                            })
+                            .children(EMOJI.chunks(EMOJI_COLUMNS).enumerate().map(
+                                |(row, emoji)| {
+                                    let first = row * EMOJI_COLUMNS;
+                                    div().flex().children(
+                                        (emoji.iter().enumerate())
+                                            .map(|(column, emoji)| cell(first + column, emoji)),
+                                    )
+                                },
+                            )),
+                    )
             })
+    }
+
+    fn choose_emoji(&mut self, emoji: Option<&str>, cx: &mut Context<Self>) {
+        self.emoji_open = false;
+        self.set_icon(emoji.map(str::to_owned), cx);
     }
 
     fn render_colors(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -583,7 +805,7 @@ impl SoundDetails {
                     .role(Role::RadioGroup)
                     .aria_label("Color")
                     .test_support()
-                    .tab_index(0)
+                    .track_focus(&self.color_focus)
                     .flex()
                     .flex_wrap()
                     .rounded(px(radius::CONTROL))
@@ -701,22 +923,26 @@ impl SoundDetails {
     }
 
     fn render_times(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let cut = self.cut()?;
-        let tokens = cx.tokens();
-        let at = |seconds: f64| moment(Duration::from_secs_f64(seconds.max(0.0)));
-        let entry = |handle: Handle, value: String| {
+        self.cut()?;
+        let quiet = cx.tokens().text_secondary;
+        let entry = |handle: Handle| {
             div()
                 .flex()
+                .items_center()
                 .justify_between()
-                .w(relative(0.46))
+                .gap(u(8.0))
+                .w(relative(0.47))
+                .child(div().flex_none().text_color(quiet).child(handle.title()))
                 .child(
-                    div()
-                        .text_color(tokens.text_secondary)
-                        .child(handle.title()),
+                    div().w(u(72.0)).child(
+                        Input::new(&self.times[handle as usize])
+                            .id(SharedString::from(format!("{}-time", handle.id())))
+                            .aria_label(handle.title())
+                            .small()
+                            .text_size(u(text::BODY)),
+                    ),
                 )
-                .child(value)
         };
-        let fade = |seconds: f64| format!("{seconds:.2} s");
         Some(
             div()
                 .id("times")
@@ -724,11 +950,8 @@ impl SoundDetails {
                 .flex()
                 .flex_wrap()
                 .justify_between()
-                .line_height(u(20.0))
-                .child(entry(Handle::Start, at(cut.start)))
-                .child(entry(Handle::End, at(cut.end)))
-                .child(entry(Handle::FadeIn, fade(cut.fade_in)))
-                .child(entry(Handle::FadeOut, fade(cut.fade_out))),
+                .gap_y(u(8.0))
+                .children([Handle::Start, Handle::End, Handle::FadeIn, Handle::FadeOut].map(entry)),
         )
     }
 }
@@ -772,6 +995,8 @@ fn choice(title: &'static str, control: impl IntoElement, note: &'static str, cx
 
 impl Render for SoundDetails {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_times(window, cx);
+        let narrow = page_width(window) < super::NARROW_BELOW;
         let tokens = cx.tokens();
         let separator = tokens.separator;
         let quiet = tokens.text_secondary;
@@ -812,9 +1037,14 @@ impl Render for SoundDetails {
                 cx.notify();
             });
         });
+        let hears = |what: fn(&Outputs) -> bool| {
+            (self.page.upgrade()).is_some_and(|page| what(&page.read(cx).outputs))
+        };
+        let nothing_is_heard = hears(|outputs| outputs.mixer.is_some());
         let others_hear_nothing = self.sound.targets.contains(Target::Microphone)
-            && (self.page.upgrade()).is_some_and(|page| page.read(cx).outputs.microphone.is_some());
+            && hears(|outputs| outputs.microphone.is_some());
         let targets_note = match targets {
+            _ if nothing_is_heard => "Nothing is heard until the mixer runs.",
             _ if others_hear_nothing => "Others hear nothing until the virtual microphone works.",
             Some(index) => TARGETS[index].2,
             None => "",
@@ -824,7 +1054,13 @@ impl Render for SoundDetails {
         let preview = Button::new("preview")
             .outline()
             .small()
-            .icon(icon(if playing { "square" } else { "play" }, 14.0, quiet))
+            .map(|this| {
+                if playing {
+                    this.child(stop_mark(12.0, tokens.text))
+                } else {
+                    this.icon(icon("play", 14.0, quiet))
+                }
+            })
             .named(if playing { "Stop" } else { "Preview" })
             .tooltip(if playing {
                 "Stop this sound"
@@ -833,32 +1069,34 @@ impl Render for SoundDetails {
             })
             .on_click(cx.listener(|this, _, _, cx| this.preview(cx)));
 
-        div()
-            .id("sound-details")
-            .role(Role::Group)
-            .aria_label(format!("Edit {}", self.sound.name))
-            .test_support()
-            .key_context("SoundDetails")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !this.shortcut.read(cx).is_recording() {
-                    cx.stop_propagation();
-                    let _ = (this.page).update(cx, |page, cx| page.close_details(window, cx));
-                }
-            }))
-            .p(u(16.0))
-            .flex()
-            .flex_col()
-            .gap(u(12.0))
-            .child(self.render_head(cx))
-            .children(self.failure.clone().map(|failure| problem(failure, cx)))
-            .child(div().flex_none().child(self.render_waveform(cx)))
-            .children(self.render_times(cx))
-            .child(
+        let mut children: Vec<AnyElement> = Vec::new();
+        let (parts, places) = (&self.parts, &mut [0; PARTS]);
+        {
+            let mut add = |part: Option<Part>, element: AnyElement| {
+                let child = div().flex_none();
+                children.push(match part {
+                    Some(part) => {
+                        places[part as usize] = children.len();
+                        (child.track_focus(&parts[part as usize]))
+                            .child(element)
+                            .into_any_element()
+                    }
+                    None => child.child(element).into_any_element(),
+                });
+            };
+            add(
+                Some(Part::Head),
+                self.render_head(narrow, cx).into_any_element(),
+            );
+            if let Some(failure) = self.failure.clone() {
+                add(None, problem(failure, cx).into_any_element());
+            }
+            add(Some(Part::Waveform), self.render_waveform(cx));
+            if let Some(times) = self.render_times(cx) {
+                add(Some(Part::Times), times.into_any_element());
+            }
+            let cut =
                 div()
-                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(u(8.0))
@@ -878,96 +1116,212 @@ impl Render for SoundDetails {
                                     cx.notify();
                                 })),
                         )
-                    }),
-            )
-            .child(line())
-            .child(row(
-                "Volume",
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(u(12.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Slider::new(&self.volume).accessibility_label("Volume")),
-                    )
-                    .child(
-                        div()
-                            .w(u(44.0))
-                            .flex_none()
-                            .text_right()
-                            .child(format!("{:.0} %", self.sound.volume * 100.0)),
-                    ),
+                    });
+            add(Some(Part::Preview), cut.into_any_element());
+            add(None, line().into_any_element());
+            let reset = cx.weak_entity();
+            let volume = level::slider(
+                &self.volume,
+                "Volume".into(),
+                move |_, cx| {
+                    // Fails when the panel was closed meanwhile.
+                    let _ = reset.update(cx, |this, cx| this.set_volume(1.0, cx));
+                },
                 cx,
-            ))
-            .child(row(
-                "Repeat until stopped",
-                Switch::new("loop")
-                    .checked(self.sound.looped)
-                    .accessibility_label("Repeat until stopped")
-                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                        let on = *on;
-                        this.sound.looped = on;
-                        this.save(move |sound| sound.looped = on);
-                        cx.notify();
-                    })),
-                cx,
-            ))
-            .child(line())
-            .child(choice(
-                "When pressed",
-                modes,
-                mode.map_or("", |index| MODES[index].2),
-                cx,
-            ))
-            .child(choice("Who hears it", outputs, targets_note, cx))
-            .child(line())
-            .child(row("Shortcut", self.shortcut.clone(), cx).items_start())
-            .when(!settings.shortcuts, |this| {
-                this.child(
+            );
+            let volume = div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap(u(12.0))
+                .child(div().flex_1().child(volume))
+                .child(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(u(8.0))
-                        .line_height(u(20.0))
-                        .text_color(quiet)
-                        .child("The shortcuts of sounds are switched off.")
-                        .child(
-                            Button::new("shortcut-setting")
-                                .outline()
-                                .small()
-                                .named("Open the setting")
-                                .on_click(|_, _, cx| {
-                                    let setting = Some("soundpad.shortcuts".to_owned());
-                                    Services::global(cx).request(Request::OpenSetting(setting));
-                                }),
-                        ),
-                )
-            })
-            .child(line())
-            .child(
+                        .w(u(44.0))
+                        .flex_none()
+                        .text_right()
+                        .child(format!("{:.0} %", self.sound.volume * 100.0)),
+                );
+            let volume = row("Volume", volume, cx).id("sound-volume").test_support();
+            add(Some(Part::Volume), volume.into_any_element());
+            let repeat = Switch::new("loop")
+                .checked(self.sound.looped)
+                .accessibility_label("Repeat until stopped")
+                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.sound.looped = on;
+                    this.save(move |sound| sound.looped = on);
+                    cx.notify();
+                }));
+            add(
+                Some(Part::Repeat),
+                row("Repeat until stopped", repeat, cx).into_any_element(),
+            );
+            add(None, line().into_any_element());
+            let mode_note = mode.map_or("", |index| MODES[index].2);
+            add(
+                Some(Part::Mode),
+                choice("When pressed", modes, mode_note, cx).into_any_element(),
+            );
+            add(
+                Some(Part::Targets),
+                choice("Who hears it", outputs, targets_note, cx).into_any_element(),
+            );
+            add(None, line().into_any_element());
+            add(
+                Some(Part::Shortcut),
+                (row("Shortcut", self.shortcut.clone(), cx).items_start()).into_any_element(),
+            );
+            if !settings.shortcuts {
+                let off = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(u(8.0))
+                    .line_height(u(20.0))
+                    .text_color(quiet)
+                    .child("The shortcuts of sounds are switched off.")
+                    .child(
+                        Button::new("shortcut-setting")
+                            .outline()
+                            .small()
+                            .named("Open the setting")
+                            .on_click(|_, _, cx| {
+                                let setting = Some("soundpad.shortcuts".to_owned());
+                                Services::global(cx).request(Request::OpenSetting(setting));
+                            }),
+                    );
+                add(Some(Part::ShortcutsOff), off.into_any_element());
+            }
+            add(None, line().into_any_element());
+            let titled = |title: &'static str| {
                 div()
                     .flex()
                     .flex_col()
                     .gap(u(8.0))
-                    .child(div().text_color(quiet).child("Color"))
-                    .child(self.render_colors(window, cx)),
-            )
+                    .child(div().text_color(quiet).child(title))
+            };
+            let colors = titled("Color").child(self.render_colors(window, cx));
+            add(Some(Part::Color), colors.into_any_element());
+            let tags = titled("Tags").child(self.render_tags(cx));
+            add(Some(Part::Tags), tags.into_any_element());
+        }
+        self.places = *places;
+
+        div()
+            .size_full()
+            .relative()
             .child(
                 div()
+                    .id("sound-details")
+                    .role(Role::Group)
+                    .aria_label(format!("Edit {}", self.sound.name))
+                    .test_support()
+                    .key_context("SoundDetails")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" && !this.shortcut.read(cx).is_recording()
+                        {
+                            cx.stop_propagation();
+                            let _ =
+                                (this.page).update(cx, |page, cx| page.close_details(window, cx));
+                        }
+                    }))
+                    .p(u(16.0))
                     .flex()
                     .flex_col()
-                    .gap(u(8.0))
-                    .child(div().text_color(quiet).child("Tags"))
-                    .child(self.render_tags(cx)),
+                    .gap(u(12.0))
+                    .children(children),
             )
+            .vertical_scrollbar(&self.scroll)
     }
 }
 
 /// The id of the sound that a panel shows.
 pub(super) fn shown(details: Option<&Entity<SoundDetails>>, cx: &App) -> Option<SoundId> {
     details.map(|details| details.read(cx).sound.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::headless::{Headless, settle};
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn arrow_keys_move_through_the_emoji() {
+        assert_eq!(emoji_step("right", 0), Some(1));
+        assert_eq!(emoji_step("down", 3), Some(11));
+        assert_eq!(emoji_step("up", 3), Some(3));
+        assert_eq!(emoji_step("down", 35), Some(35));
+        assert_eq!(emoji_step("end", 3), Some(39));
+        assert_eq!(emoji_step("tab", 3), None);
+    }
+
+    /// The panel of a sound of one second, in the page.
+    fn open(
+        cx: &mut gpui_kit::TestAppContext,
+        folder: &std::path::Path,
+    ) -> (Headless, Entity<SoundpadPage>, AnyWindowHandle) {
+        let app = Headless::start(folder).unwrap();
+        app.install(cx);
+        let (page, window) = app.open_page::<SoundpadPage>(cx);
+        let pad = app.services.soundpad.pad().unwrap();
+        let file = folder.join("Horn.wav");
+        // One second of silence in 8 bits.
+        let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0");
+        wav.extend([128; 8000]);
+        std::fs::write(&file, wav).unwrap();
+        let board = pad.library(|library| library.current_board().id.clone());
+        let id = pad.import_files(&board, [file]).remove(0).unwrap();
+        settle(cx, "the sound", |cx| {
+            page.read_with(cx, |page, _| !page.sound_names().is_empty())
+        });
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.open_details(&id, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (app, page, window)
+    }
+
+    #[gpui_kit::test]
+    fn dragging_through_colors_is_one_change(cx: &mut gpui_kit::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let (app, page, window) = open(cx, folder.path());
+        let pad = app.services.soundpad.pad().unwrap();
+        let details = page.read_with(cx, |page, _| page.details().unwrap().clone());
+        let events = pad.subscribe();
+        let pick = |cx: &mut gpui_kit::TestAppContext, hue: f32| {
+            details.update(cx, |details, cx| {
+                details.color.update(cx, |_, cx| {
+                    cx.emit(ColorPickerEvent::Change(Some(hsla(hue, 1.0, 0.5, 1.0))));
+                });
+            });
+            cx.run_until_parked();
+        };
+        let stored = || pad.library(|library| library.current_board().sounds[0].color);
+        for step in 1..=60_u8 {
+            pick(cx, f32::from(step) / 120.0);
+        }
+        assert_eq!(stored(), None);
+        cx.executor().advance_clock(PAUSE * 2);
+        cx.run_until_parked();
+        let cyan = Some(theme::to_rgb(hsla(0.5, 1.0, 0.5, 1.0)));
+        assert_eq!(stored(), cyan);
+        assert_eq!(events.try_iter().count(), 1);
+
+        // Closing the window at once loses nothing.
+        pick(cx, 0.0);
+        drop((details, page));
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        settle(cx, "the last color", |_| {
+            stored() == Some(theme::to_rgb(hsla(0.0, 1.0, 0.5, 1.0)))
+        });
+    }
 }
