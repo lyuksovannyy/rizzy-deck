@@ -6,10 +6,6 @@
 //! process passes on a command. Other systems have no such rule here, so nothing is done there. Not
 //! run on this OS yet.
 
-/// Set to keep the deck from sending input of any kind.
-#[cfg(windows)]
-const NO_INPUT: &str = "RIZZY_DECK_NO_INPUT_DEVICES";
-
 /// Whether the keyboard goes to a window of this process. True where it needs no attention.
 pub fn is_ours() -> bool {
     #[cfg(windows)]
@@ -36,8 +32,7 @@ pub fn claim() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, SendInput,
         };
-        let forbidden = std::env::var_os(NO_INPUT).is_some_and(|set| !set.is_empty() && set != "0");
-        if is_ours() || forbidden {
+        if is_ours() || !deck_core::platform::input_devices_allowed() {
             return;
         }
         let nothing = INPUT {

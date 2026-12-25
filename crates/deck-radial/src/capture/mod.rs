@@ -49,9 +49,9 @@ pub mod windows;
 pub mod fake;
 
 /// Marks input that rizzy-deck itself simulates on Windows and macOS. It passes a capture, so that
-/// macros go on. The value is `deck_hotkeys::INJECTED_MARKER`.
+/// macros go on.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
-pub(crate) const INJECTED_MARKER: usize = 0x727a_646b;
+pub(crate) const INJECTED_MARKER: usize = deck_core::injected::MARKER;
 
 /// Why the pointer cannot be captured. The text is meant for the user.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
