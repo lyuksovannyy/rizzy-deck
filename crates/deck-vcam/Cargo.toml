@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The code of the Windows camera component, for the example of that name and nothing else: it imports
+# Media Foundation, which the N editions of Windows do not have.
+camera-source = []
+
 [dependencies]
 deck-core = { path = "../deck-core" }
 log = "0.4"
@@ -40,3 +45,4 @@ tempfile = "3.27"
 [[example]]
 name = "rizzy_deck_camera_source"
 crate-type = ["cdylib"]
+required-features = ["camera-source"]

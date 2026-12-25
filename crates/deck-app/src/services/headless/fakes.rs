@@ -17,7 +17,7 @@ use deck_routing::{
     NodeId, NodeState, PortId, RoutingBackend, RoutingError, VirtualDevice, Volume,
 };
 use deck_vcam::{
-    Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, VcamConfig,
+    Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, Setup, VcamConfig,
     VcamError, VcamEvent, VcamStatus,
 };
 use std::collections::BTreeSet;
@@ -207,6 +207,8 @@ struct Camera {
     refused: Option<String>,
     /// Listed as available all the same.
     is_unnoticed: bool,
+    /// It needs a component of the program, as the one of Windows 11.
+    is_component: bool,
     /// While it is on.
     config: Option<VcamConfig>,
     watchers: u32,
@@ -257,6 +259,14 @@ impl FakeCamera {
         state.is_unnoticed = true;
     }
 
+    /// Makes it one that needs its component registered first.
+    pub fn need_registration(&self) {
+        let mut state = lock(&self.state);
+        state.refused = Some("the camera component is not registered".into());
+        state.is_unnoticed = false;
+        state.is_component = true;
+    }
+
     /// Makes this many programs watch it.
     pub fn watch(&self, programs: u32) {
         lock(&self.state).watchers = programs;
@@ -292,14 +302,31 @@ impl CameraBackend for FakeCamera {
             None => Availability::Available,
             Some(reason) => Availability::Unavailable {
                 reason: reason.clone(),
-                setup: None,
+                setup: state.is_component.then(|| Setup {
+                    summary: "Register it as administrator.".into(),
+                    commands: vec!["regsvr32 camera.dll".into()],
+                    files: Vec::new(),
+                }),
             },
         };
         vec![BackendInfo {
-            kind: BackendKind::PipeWire,
+            kind: if state.is_component {
+                BackendKind::MediaFoundation
+            } else {
+                BackendKind::PipeWire
+            },
             availability,
             devices: Vec::new(),
         }]
+    }
+
+    fn register(&self) -> Result<(), String> {
+        let mut state = lock(&self.state);
+        if !state.is_component {
+            return Err("there is nothing to register".into());
+        }
+        state.refused = None;
+        Ok(())
     }
 }
 

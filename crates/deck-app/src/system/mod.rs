@@ -2,6 +2,9 @@
 //! does not cover.
 
 pub mod autostart;
+pub mod console;
+pub mod elevated;
+pub mod foreground;
 pub mod icon;
 pub mod native_window;
 pub mod signals;

@@ -1,8 +1,11 @@
 //! The app's side of the Windows 11 virtual camera: registers it with the system for as long as it
-//! is open, and passes frames to the [media source](super::media_source) in the camera service.
+//! is open, and passes frames to the media source (`media_source`) in the camera service.
+//!
+//! Every function of Media Foundation is looked up at run time. A program that imports one does not
+//! start on the N editions of Windows, which come without the libraries.
 
 use super::mapping::Mapping;
-use super::{TimerPrecision, media_source, registry};
+use super::{TimerPrecision, component, registry};
 use crate::backend::{Negotiated, Output};
 use crate::shared_memory::{FrameChannel, ReadWatch};
 use crate::{BackendKind, CameraDevice, OutputFormat, Setup, VcamConfig, VcamError};
@@ -12,21 +15,20 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Media::MediaFoundation::{
-    IMFAsyncCallback, IMFVirtualCamera, MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFVirtualCameraAccess, MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime,
-    MFVirtualCameraLifetime_Session, MFVirtualCameraType, MFVirtualCameraType_SoftwareCameraSource,
+    IMFAsyncCallback, IMFVirtualCamera, MF_VERSION, MFSTARTUP_FULL, MFVirtualCameraAccess,
+    MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime, MFVirtualCameraLifetime_Session,
+    MFVirtualCameraType, MFVirtualCameraType_SoftwareCameraSource,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, s, w};
+use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, s, w};
 
 /// How often to look whether the camera service wants frames.
 const ATTACH_INTERVAL: Duration = Duration::from_millis(100);
 
-/// `MFCreateVirtualCamera`. Looked up at run time: a program that imports it does not start on
-/// Windows 10.
+/// `MFCreateVirtualCamera`, only in Windows 11.
 type Create = unsafe extern "system" fn(
     MFVirtualCameraType,
     MFVirtualCameraLifetime,
@@ -37,23 +39,48 @@ type Create = unsafe extern "system" fn(
     u32,
     *mut *mut c_void,
 ) -> HRESULT;
+type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
+type Shutdown = unsafe extern "system" fn() -> HRESULT;
+
+/// A function of a system library, if this Windows has it.
+fn function(library: PCWSTR, name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
+    // SAFETY: both are strings that end with a zero, and the libraries asked for here are system
+    // libraries, which are safe to load. They stay loaded.
+    unsafe {
+        let library = LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        GetProcAddress(library, name)
+    }
+}
 
 fn create_function() -> Option<Create> {
-    // SAFETY: a system library that is safe to load and stays loaded; the function has this type
-    // since it exists.
-    unsafe {
-        let library =
-            LoadLibraryExW(w!("mfsensorgroup.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let function = GetProcAddress(library, s!("MFCreateVirtualCamera"))?;
-        Some(std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            Create,
-        >(function))
-    }
+    let create = function(w!("mfsensorgroup.dll"), s!("MFCreateVirtualCamera"))?;
+    // SAFETY: the function has this type since it exists.
+    Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(create) })
+}
+
+/// `MFStartup` and `MFShutdown`.
+fn runtime_functions() -> Option<(Startup, Shutdown)> {
+    let startup = function(w!("mfplat.dll"), s!("MFStartup"))?;
+    let shutdown = function(w!("mfplat.dll"), s!("MFShutdown"))?;
+    // SAFETY: the types are those of the documentation.
+    Some(unsafe {
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Startup>(startup),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Shutdown>(shutdown),
+        )
+    })
 }
 
 /// Whether Windows can do it, and the media source is registered.
 pub(super) fn check() -> Result<(), VcamError> {
+    if runtime_functions().is_none() {
+        return Err(PlatformError::unsupported(
+            "the Media Foundation virtual camera",
+            "this edition of Windows has no Media Foundation; install the Media Feature Pack under \
+             Settings > System > Optional features and restart, or use the camera of OBS Studio",
+        )
+        .into());
+    }
     if create_function().is_none() {
         return Err(PlatformError::unsupported(
             "the Media Foundation virtual camera",
@@ -61,7 +88,7 @@ pub(super) fn check() -> Result<(), VcamError> {
         )
         .into());
     }
-    match registry::registered_dll(media_source::CLSID_TEXT) {
+    match registry::registered_dll(component::CLSID_TEXT) {
         Some(dll) if dll.exists() => Ok(()),
         Some(dll) => Err(unavailable(format!(
             "the camera component is registered, but {} is missing",
@@ -70,15 +97,22 @@ pub(super) fn check() -> Result<(), VcamError> {
         None if component().is_some() => Err(unavailable("the camera component is not registered")),
         None => Err(unavailable(format!(
             "this build does not include the camera component, {} next to the program",
-            media_source::DLL_NAME
+            component::DLL_NAME
         ))),
     }
+}
+
+/// The DLL to register, if there is one and what is registered does not work.
+pub(crate) fn unregistered_component() -> Option<PathBuf> {
+    let is_registered = registry::registered_dll(component::CLSID_TEXT)
+        .is_some_and(|registered| registered.exists());
+    (!is_registered).then(component).flatten()
 }
 
 /// The DLL that came with this program, if it did.
 fn component() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let dll = exe.parent()?.join(media_source::DLL_NAME);
+    let dll = exe.parent()?.join(component::DLL_NAME);
     dll.is_file().then_some(dll)
 }
 
@@ -103,19 +137,22 @@ fn unavailable(reason: impl Into<String>) -> VcamError {
 }
 
 /// COM and Media Foundation, started for this thread.
-struct Runtime;
+struct Runtime(Shutdown);
 
 impl Runtime {
     fn start() -> windows::core::Result<Self> {
+        let (startup, shutdown) = runtime_functions().ok_or(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_NOTIMPL,
+        ))?;
         // SAFETY: balanced in `drop`, on the same thread, because the value never leaves it.
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            if let Err(error) = startup(MF_VERSION, MFSTARTUP_FULL).ok() {
                 CoUninitialize();
                 return Err(error);
             }
         }
-        Ok(Self)
+        Ok(Self(shutdown))
     }
 }
 
@@ -123,7 +160,7 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         // SAFETY: see `start`.
         unsafe {
-            let _ = MFShutdown();
+            let _ = (self.0)();
             CoUninitialize();
         }
     }
@@ -195,7 +232,7 @@ impl MediaFoundation {
             windows::Win32::Foundation::E_NOTIMPL,
         ))?;
         let name = HSTRING::from(&config.name);
-        let clsid = HSTRING::from(media_source::CLSID_TEXT);
+        let clsid = HSTRING::from(component::CLSID_TEXT);
         // SAFETY: the strings are valid for the calls, and on success the pointer is an owned
         // interface. Without categories the camera gets all that programs look into.
         unsafe {
@@ -215,8 +252,8 @@ impl MediaFoundation {
             let camera = IMFVirtualCamera::from_raw(camera);
             // Attributes of the camera arrive at the media source.
             let size = u64::from(config.width) << 32 | u64::from(config.height);
-            camera.SetUINT64(&media_source::ATTRIBUTE_SIZE, size)?;
-            camera.SetUINT32(&media_source::ATTRIBUTE_FPS, config.fps)?;
+            camera.SetUINT64(&component::ATTRIBUTE_SIZE, size)?;
+            camera.SetUINT32(&component::ATTRIBUTE_FPS, config.fps)?;
             if let Err(error) = camera.Start(None::<&IMFAsyncCallback>) {
                 let _ = camera.Shutdown();
                 return Err(error);
@@ -243,7 +280,7 @@ impl MediaFoundation {
         }
         self.looked = Some(now);
         // An error means that there is no source now.
-        if let Ok(memory) = Mapping::open(media_source::CHANNEL_NAME, FrameChannel::SIZE) {
+        if let Ok(memory) = Mapping::open(component::CHANNEL_NAME, FrameChannel::SIZE) {
             // SAFETY: the mapping has the size asked for, is aligned to 64 KiB, and lives in the
             // same value as the channel.
             let channel = unsafe { FrameChannel::new(memory.base()) };

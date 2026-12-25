@@ -2,7 +2,8 @@
 //!
 //! - **Linux**: ALSA, only used while no sound server answers; see `pulse`. It has only been
 //!   compiled.
-//! - **Windows**: WASAPI in shared mode. Compiled for this OS, not run on it yet.
+//! - **Windows**: WASAPI in shared mode. What the computer plays is recorded by the module `loopback`
+//!   and not through cpal. Compiled for this OS, not run on it yet.
 //! - **macOS**: Core Audio. The microphone needs the user's consent, and until it is given the system
 //!   may deliver silence rather than an error. Not run on this OS yet.
 //!
@@ -17,6 +18,8 @@ use crate::device::{
     StreamFault, StreamHealth, StreamRequest,
 };
 use crate::error::AudioError;
+#[cfg(target_os = "windows")]
+use crate::loopback::{Source, windows as loopback};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig,
@@ -47,6 +50,8 @@ pub struct CpalBackend {
     formats: HashMap<(DeviceId, Direction), Option<AudioFormat>>,
     lookups: u32,
     attempts: Attempts,
+    #[cfg(target_os = "windows")]
+    programs: crate::loopback::windows::Programs,
 }
 
 impl CpalBackend {
@@ -70,6 +75,8 @@ impl Backend for CpalBackend {
             (host, formats, devices)
         })?;
         self.formats = formats;
+        #[cfg(target_os = "windows")]
+        let devices = devices.and_then(|devices| self.with_loopbacks(devices));
         // After an error the connection may be dead, so the next look makes a new one.
         if let Ok(devices) = &devices {
             self.host = Some(host);
@@ -81,6 +88,12 @@ impl Backend for CpalBackend {
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError> {
         let id = id.clone();
         bounded(LIST_TIMEOUT, "asking for a device's format", move || {
+            #[cfg(target_os = "windows")]
+            if direction == Direction::Input
+                && let Some(source) = Source::of(id.as_str())
+            {
+                return loopback::format(&source);
+            }
             let config = stream_config(&find(&id, direction)?, direction)?;
             Ok(AudioFormat::new(config.sample_rate(), config.channels()))
         })?
@@ -92,6 +105,13 @@ impl Backend for CpalBackend {
         request: StreamRequest,
         sink: CaptureSink,
     ) -> Result<OpenStream, AudioError> {
+        #[cfg(target_os = "windows")]
+        if let Some(source) = Source::of(id.as_str()) {
+            let attempt = (id.clone(), Direction::Input, request.buffer_frames);
+            return self.attempts.run(attempt, OPEN_TIMEOUT, move || {
+                loopback::open(source, request, sink)
+            })?;
+        }
         open(
             &mut self.attempts,
             id,
@@ -114,6 +134,22 @@ impl Backend for CpalBackend {
             request,
             move |device, config, format| build_output(device, config, format, feed),
         )
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl CpalBackend {
+    /// Adds the inputs that record what the computer plays.
+    fn with_loopbacks(&mut self, mut devices: DeviceList) -> Result<DeviceList, AudioError> {
+        let outputs: Vec<DeviceInfo> = devices.of(Direction::Output).cloned().collect();
+        let mut programs = std::mem::take(&mut self.programs);
+        let (programs, inputs) = bounded(LIST_TIMEOUT, "listing applications", move || {
+            let inputs = loopback::devices(&outputs, &mut programs);
+            (programs, inputs)
+        })?;
+        self.programs = programs;
+        devices.0.extend(inputs);
+        Ok(devices)
     }
 }
 

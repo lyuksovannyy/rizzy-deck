@@ -7,8 +7,8 @@ use crate::services::{ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{confirm, icon};
 use deck_audio::{
-    AudioError, ChannelConfig, ChannelId, DeviceSelection, Direction, Endpoint, MixId, MixerHandle,
-    SoloScope, SourceConfig, StreamState,
+    AudioError, ChannelConfig, ChannelId, DeviceInfo, DeviceSelection, Direction, Endpoint, MixId,
+    MixerHandle, SoloScope, SourceConfig, StreamState,
 };
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
@@ -1009,8 +1009,63 @@ const fn axis_of(narrow: bool) -> Axis {
     }
 }
 
-/// What a channel can record: every input that is neither the echo of an output nor the deck's own,
-/// and what is chosen now.
+/// Whether an input is offered as the source of a channel. The monitors of outputs are not, except on
+/// Windows, where they, the desktop and applications are the only way to what the computer plays.
+fn is_offered(device: &DeviceInfo, windows: bool) -> bool {
+    windows || !device.is_loopback
+}
+
+/// The icon of what an input records: a microphone, or something the computer plays.
+pub fn input_icon(source: &SourceConfig) -> &'static str {
+    match Played::of(source) {
+        Some(Played::Program) => "app-window",
+        Some(Played::Everything) => "monitor",
+        None => "mic",
+    }
+}
+
+/// What an input on Windows records of the computer itself.
+enum Played {
+    /// One program.
+    Program,
+    /// The desktop, or all that plays on an output.
+    Everything,
+}
+
+impl Played {
+    fn of(source: &SourceConfig) -> Option<Self> {
+        let SourceConfig::Device {
+            device: DeviceSelection::Id(id),
+        } = source
+        else {
+            return None;
+        };
+        let id = id.as_str();
+        if id.starts_with("wasapi-process:") {
+            return Some(Self::Program);
+        }
+        let is_everything = id == deck_audio::DESKTOP_SOUND || id.starts_with("wasapi:{0.0.0.");
+        is_everything.then_some(Self::Everything)
+    }
+}
+
+/// A new channel that records this input. `has_desktop` tells whether the stream mix has everything
+/// that the computer plays already.
+///
+/// What the computer plays is not in the monitor mix, because the user hears it already, nor in the
+/// microphone, because the people of a call would hear themselves. It is in the stream mix once.
+pub fn input_channel(name: &str, source: SourceConfig, has_desktop: bool) -> ChannelConfig {
+    let mut channel = ChannelConfig::new(name, source);
+    channel.icon = Some(input_icon(&channel.source).into());
+    let is_played = Played::of(&channel.source).is_some();
+    channel.monitor.muted = is_played;
+    channel.stream.muted = is_played && has_desktop;
+    channel.to_microphone = !is_played;
+    channel
+}
+
+/// What a channel can record: every input that is offered and not the deck's own, and what is chosen
+/// now.
 pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString, SourceConfig)> {
     let devices = services.audio.foreign_devices();
     let default = match devices.default_device(Direction::Input) {
@@ -1024,7 +1079,7 @@ pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString
     list.extend(
         devices
             .of(Direction::Input)
-            .filter(|device| !device.is_loopback)
+            .filter(|device| is_offered(device, cfg!(windows)))
             .map(|device| {
                 let device_id = DeviceSelection::Id(device.id.clone());
                 let source = SourceConfig::Device { device: device_id };
@@ -1126,6 +1181,52 @@ impl Render for Strip {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn what_the_computer_plays_is_offered_where_it_is_the_only_way() {
+        let device = |is_loopback| DeviceInfo {
+            id: deck_audio::DeviceId::new("a"),
+            name: "a".into(),
+            direction: Direction::Input,
+            is_default: false,
+            is_loopback,
+            format: None,
+        };
+        assert!(is_offered(&device(false), false) && !is_offered(&device(true), false));
+        assert!(is_offered(&device(true), true));
+        let icon = |id: &str| {
+            input_icon(&SourceConfig::Device {
+                device: DeviceSelection::Id(deck_audio::DeviceId::new(id)),
+            })
+        };
+        assert_eq!(icon(deck_audio::DESKTOP_SOUND), "monitor");
+        assert_eq!(icon("wasapi-process:game.exe"), "app-window");
+        assert_eq!(icon("wasapi:{0.0.1.00000000}.{a}"), "mic");
+        assert_eq!(input_icon(&SourceConfig::default_input()), "mic");
+    }
+
+    #[test]
+    fn a_call_does_not_hear_itself_in_a_new_channel() {
+        let made = |id: &str, has_desktop| {
+            let device = DeviceSelection::Id(deck_audio::DeviceId::new(id));
+            let channel = input_channel("a", SourceConfig::Device { device }, has_desktop);
+            let (monitor, stream) = (!channel.monitor.muted, !channel.stream.muted);
+            [monitor, stream, channel.to_microphone]
+        };
+        for played in [
+            deck_audio::DESKTOP_SOUND,
+            "wasapi:{0.0.0.00000000}.{speakers}",
+            "wasapi-process:discord.exe",
+            "wasapi-process:game.exe",
+        ] {
+            assert_eq!(made(played, false), [false, true, false], "{played}");
+            // Not twice in the stream.
+            assert_eq!(made(played, true), [false, false, false], "{played}");
+        }
+        for microphone in ["wasapi:{0.0.1.00000000}.{mic}", "pulseaudio:mic"] {
+            assert_eq!(made(microphone, true), [true; 3], "{microphone}");
+        }
+    }
 
     #[test]
     fn stored_colors_are_accents_again() {

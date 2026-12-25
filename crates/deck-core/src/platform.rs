@@ -86,9 +86,40 @@ impl PlatformError {
     }
 }
 
+/// What to call a display on Windows: its model, and its number, which tells two of the same model
+/// apart. `device` is the name that GDI has for it, `\\.\DISPLAY1`.
+pub fn windows_display_name(device: &str, model: Option<&str>) -> String {
+    let short = device.trim_start_matches(r"\\.\");
+    let number = short
+        .get(..7)
+        .filter(|start| start.eq_ignore_ascii_case("DISPLAY"))
+        .map(|_| &short[7..])
+        .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+    let display = match number {
+        Some(number) => format!("Display {number}"),
+        None => short.to_owned(),
+    };
+    match model.map(str::trim).filter(|model| !model.is_empty()) {
+        Some(model) => format!("{model} ({display})"),
+        None => display,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_of_one_model_have_different_names() {
+        let name = windows_display_name;
+        assert_eq!(
+            name(r"\\.\DISPLAY2", Some("DELL U2720Q")),
+            "DELL U2720Q (Display 2)"
+        );
+        assert_eq!(name(r"\\.\DISPLAY1", None), "Display 1");
+        assert_eq!(name(r"\\.\DISPLAY10", Some(" ")), "Display 10");
+        assert_eq!(name("WinDisc", None), "WinDisc");
+    }
 
     #[test]
     fn current_matches_the_build_target() {

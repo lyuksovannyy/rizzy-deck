@@ -1,7 +1,9 @@
 //! The services together, over back ends that touch no device.
 
+use deck_audio::{ChannelConfig, ChannelId, DeviceId, DeviceSelection, MixerConfig, SourceConfig};
 use deck_core::command::{Command, CommandError, Invocation};
 use deck_core::flume::unbounded;
+use deck_core::paths::Paths;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -306,6 +308,30 @@ fn effects_of_the_mixer_come_back_after_a_restart() {
     assert_eq!(count.unwrap(), 1);
 }
 
+/// The mixer of a new user on Windows has the desktop in the stream mix.
+#[test]
+fn a_new_recording_has_the_desktop_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let device = DeviceSelection::Id(DeviceId::new(deck_audio::DESKTOP_SOUND));
+    let mut desktop = ChannelConfig::new("Desktop", SourceConfig::Device { device });
+    desktop.id = ChannelId(7);
+    desktop.monitor.muted = true;
+    let mixer = MixerConfig {
+        channels: vec![desktop],
+        ..MixerConfig::default()
+    };
+    let paths = Paths::with_root(folder.path());
+    paths.create_all().unwrap();
+    mixer.save(MixerConfig::file(&paths)).unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let tracks = app.services.recorder.handle().unwrap().setup().audio;
+    let ids: Vec<_> = tracks
+        .iter()
+        .map(|track| track.source_id.as_str())
+        .collect();
+    assert_eq!(ids, ["mixer:stream"]);
+}
+
 #[test]
 fn effects_can_be_edited_while_the_mixer_is_off() {
     let folder = tempfile::tempdir().unwrap();
@@ -455,6 +481,8 @@ fn install(cx: &mut TestAppContext, app: &Headless) {
     // The other end of an empty channel: the test reads the requests itself.
     let (_, unused) = unbounded();
     let services = app.services.clone();
+    // Threads of the services wake tasks, such as when the list of media changes.
+    cx.executor().allow_parking();
     cx.update(|cx| app::install(services, unused, cx));
 }
 
@@ -720,6 +748,7 @@ fn a_notice_reaches_a_window_or_the_system(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let app = Headless::prepare(folder.path()).unwrap();
     let (services, requests) = (app.services.clone(), app.requests.clone());
+    cx.executor().allow_parking();
     cx.update(|cx| app::install(services.clone(), requests, cx));
     services.notify.error("Nothing works", "at all");
     // Goes to the system, because there is no window.

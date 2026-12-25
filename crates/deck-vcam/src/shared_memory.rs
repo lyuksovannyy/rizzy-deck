@@ -187,6 +187,7 @@ impl FrameChannel {
     }
 
     /// Reader: asks for frames of this size, which must [fit](Self::fits).
+    #[cfg(any(feature = "camera-source", test))]
     pub fn request(&self, width: u32, height: u32, fps: u32) {
         self.header(Self::MAGIC_AT).store(0, Ordering::Release);
         self.header(Self::VERSION_AT)
@@ -218,6 +219,7 @@ impl FrameChannel {
     }
 
     /// Reader: the number of the newest frame, zero if there is none.
+    #[cfg(any(feature = "camera-source", test))]
     pub fn latest(&self) -> u32 {
         self.header(Self::LATEST_AT).load(Ordering::Acquire)
     }
@@ -244,6 +246,7 @@ impl FrameChannel {
 
     /// Reader: copies the newest frame, if there is one of this size. `out` keeps what it had
     /// otherwise, or has parts of a frame if the writer was too fast three times in a row.
+    #[cfg(any(feature = "camera-source", test))]
     pub fn read(&self, width: u32, height: u32, out: &mut Vec<u8>) -> bool {
         self.header(Self::READS_AT).fetch_add(1, Ordering::Relaxed);
         if !Self::fits(width, height) {

@@ -373,9 +373,7 @@ impl RecorderPage {
                     Some("Discord has to be restarted before its pictures can be shown.")
                 }
                 TapState::AudioOnly => Some("Only voices can be had from this version of Discord."),
-                TapState::Unsupported => {
-                    Some("This version of Discord is not supported by the plugin.")
-                }
+                // Those that are unsupported are explained above.
                 _ => None,
             };
             if let Some(text) = text {
@@ -503,11 +501,25 @@ impl RecorderPage {
         lines
     }
 
+    /// Whether the plugin runs where it can tell who is in a call, and nothing more.
+    pub(super) fn is_tap_unsupported(&self) -> bool {
+        let tap = self.media().discord().tap();
+        tap.is_ok_and(|tap| tap.state == TapState::Unsupported)
+    }
+
     /// What keeps the sources of Discord away, if something does.
-    fn render_discord_problem(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_discord_problem(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = "discord-problem";
         let explanation = match self.media().discord().status() {
-            Ok(Status::Connected { .. }) => return None,
+            Ok(Status::Connected { .. }) => {
+                let tap = self.media().discord().tap().ok()?;
+                if tap.state != TapState::Unsupported {
+                    return None;
+                }
+                let text = "The plugin cannot get voices, cameras and streams here.";
+                let more = Some(SharedString::from(tap.message)).filter(|more| !more.is_empty());
+                note(id, Tone::Problem, text, more, None, cx)
+            }
             Ok(Status::Incompatible { message }) => note(
                 id,
                 Tone::Problem,

@@ -86,6 +86,9 @@
 //! | Windows | WASAPI, shared mode | "Pro Audio" class | not run on this OS yet |
 //! | macOS | Core Audio | time-constraint policy | not run on this OS yet |
 //!
+//! On Windows the list of inputs also has what the computer plays: the desktop without this program
+//! ([`DESKTOP_SOUND`]), every output, and every application with sound.
+//!
 //! On any other system cpal has no devices, and the mixer still runs.
 //!
 //! Each channel opens its own stream, so two channels may use the same microphone, except on plain
@@ -103,6 +106,7 @@ mod error;
 pub mod gain;
 mod graph;
 mod handle;
+mod loopback;
 mod meter;
 mod priority;
 mod processor;
@@ -129,6 +133,7 @@ pub use error::AudioError;
 pub use handle::{
     AudioEvent, Endpoint, MeterPoint, Meters, MixerHandle, StreamState, StreamStatus,
 };
+pub use loopback::DESKTOP_SOUND;
 pub use meter::{METER_RATE, Meter};
 pub use processor::Processor;
 pub use source::{PushSource, PushSpec};

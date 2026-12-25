@@ -21,7 +21,7 @@ use deck_recorder::{
     SourceSpec, VideoCodec,
 };
 use deck_sunbird::protocol::parse_source_id;
-use deck_vcam::{Availability, BackendInfo, Setup};
+use deck_vcam::{Availability, BackendInfo, BackendKind, Setup};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
@@ -44,6 +44,8 @@ pub struct OutputPanel {
     cameras: Vec<BackendInfo>,
     /// The virtual camera is being turned on or off.
     is_switching: bool,
+    /// The camera component is being registered.
+    is_registering: bool,
     replay_seconds: Entity<InputState>,
     /// The list of separate files is open in place of the panel.
     pub is_choosing: bool,
@@ -129,6 +131,7 @@ impl OutputPanel {
             encoders: HashMap::new(),
             is_trying: None,
             cameras: Vec::new(),
+            is_registering: false,
             is_switching: false,
             replay_seconds,
             is_choosing: false,
@@ -280,6 +283,52 @@ impl RecorderPage {
         cx.notify();
     }
 
+    /// Has the camera component registered, which Windows asks the user about.
+    fn register_camera(&mut self, cx: &mut Context<Self>) {
+        let camera = self.services.camera.clone();
+        self.output.is_registering = true;
+        let done = cx.background_spawn(async move { camera.register() });
+        cx.spawn(async move |this, cx| {
+            let result = done.await;
+            // Fails when the window was closed in the meantime.
+            let _ = this.update(cx, |this, cx| {
+                this.output.is_registering = false;
+                if let Err(error) = result {
+                    let notify = &this.services.notify;
+                    notify.error("The camera was not registered", error);
+                }
+                this.look_for_cameras(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What a way to a virtual camera needs.
+    fn render_way(&self, way: &BackendInfo, tone: Tone, cx: &mut Context<Self>) -> AnyElement {
+        let Availability::Unavailable { reason, setup } = &way.availability else {
+            return div().into_any_element();
+        };
+        let name = way.kind.title();
+        let fix = setup.as_ref().map(|setup| setup.summary.clone().into());
+        let steps = setup.as_ref().map(|setup| {
+            // The others are set up outside of the program.
+            let register = (way.kind == BackendKind::MediaFoundation).then(|| {
+                Button::new("register-camera")
+                    .outline()
+                    .small()
+                    .title("Register camera")
+                    .loading(self.output.is_registering)
+                    .disabled(self.output.is_registering)
+                    .on_click(cx.listener(|this, _, _, cx| this.register_camera(cx)))
+            });
+            render_setup(setup, register, cx)
+        });
+        let id = SharedString::from(format!("camera-{name}"));
+        note(id, tone, format!("{name}: {reason}"), fix, steps, cx)
+    }
+
     pub(super) fn render_output(
         &mut self,
         window: &mut Window,
@@ -327,7 +376,7 @@ impl RecorderPage {
             ),
         ];
         if settings.record_sources || settings.replay_sources {
-            let everyone = everyone_title(self.setup.call);
+            let everyone = everyone_title(self.setup.call).filter(|_| !self.is_tap_unsupported());
             let chosen = everyone.into_iter();
             let chosen: Vec<String> = chosen
                 .chain(self.setup.sources.iter().map(iso_title))
@@ -402,12 +451,16 @@ impl RecorderPage {
             |candidate: &Candidate| matches!(candidate.source.media, IsoMedia::Video { .. });
         let (discord, own): (Vec<_>, Vec<_>) = rest.into_iter().partition(is_discord);
         let (video, sound): (Vec<_>, Vec<_>) = own.into_iter().partition(is_video);
-        let mut rows = vec![SectionHeader::new("Everyone in a call").into_any_element()];
-        rows.extend(CALL_PARTS.map(|part| self.render_call_part(part, cx)));
-        rows.push(hint(
-            "Also those who join later. Everybody gets a folder.",
-            cx,
-        ));
+        let mut rows = Vec::new();
+        let has_calls = !self.is_tap_unsupported();
+        if has_calls {
+            rows.push(SectionHeader::new("Everyone in a call").into_any_element());
+            rows.extend(CALL_PARTS.map(|part| self.render_call_part(part, cx)));
+            rows.push(hint(
+                "Also those who join later. Everybody gets a folder.",
+                cx,
+            ));
+        }
         for (title, group) in [
             ("Chosen", first),
             ("Video", video),
@@ -415,7 +468,11 @@ impl RecorderPage {
             ("Sound", sound),
         ] {
             let picks = title == "Video" && self.listed.iter().any(is_pick);
-            if group.is_empty() && !picks {
+            // Why nobody of the call is there.
+            let problem = (title == "Discord" && !has_calls)
+                .then(|| self.render_discord_problem(cx))
+                .flatten();
+            if group.is_empty() && !picks && problem.is_none() {
                 continue;
             }
             rows.push(SectionHeader::new(title).into_any_element());
@@ -423,6 +480,7 @@ impl RecorderPage {
                 let picks = self.listed.iter().filter(|source| is_pick(source));
                 rows.extend(picks.map(|source| self.render_pick(source.info.kind, cx)));
             }
+            rows.extend(problem);
             rows.extend(
                 group
                     .into_iter()
@@ -617,7 +675,9 @@ impl RecorderPage {
             };
             add(IsoSource::video(&info.name, spec), kind_icon(info.kind));
         }
-        for person in self.people.iter().filter(|person| !person.is_self) {
+        let has_calls = !self.is_tap_unsupported();
+        let people = self.people.iter().filter(|person| !person.is_self);
+        for person in people.filter(|_| has_calls) {
             for candidate in sources_of(person) {
                 let icon = match &candidate.media {
                     IsoMedia::Video { source, .. } => source_icon(source),
@@ -634,7 +694,8 @@ impl RecorderPage {
             let mut iso = IsoSource::audio(&info.name, info.id.clone(), info.kind);
             if let Some((user, _)) = parse_source_id(info.id.as_str()) {
                 // The user's own microphone; the others are there already.
-                let Some(own) = own.clone().filter(|own| own.user_id == user) else {
+                let own = own.clone().filter(|own| has_calls && own.user_id == user);
+                let Some(own) = own else {
                     continue;
                 };
                 if !is_voice(info.id.as_str()) {
@@ -1069,7 +1130,7 @@ impl RecorderPage {
         let hidden = if has_one {
             &missing[..]
         } else if let Some((best, others)) = missing.split_first() {
-            rows.push(render_way(best, Tone::Problem, cx));
+            rows.push(self.render_way(best, Tone::Problem, cx));
             others
         } else {
             &[]
@@ -1126,7 +1187,7 @@ impl RecorderPage {
             );
             if shows_ways {
                 rows.extend(hidden.iter().map(|way| {
-                    let way = render_way(way, Tone::Info, cx);
+                    let way = self.render_way(way, Tone::Info, cx);
                     div().pt(u(4.0)).child(way).into_any_element()
                 }));
             }
@@ -1135,19 +1196,8 @@ impl RecorderPage {
     }
 }
 
-/// What a way to a virtual camera needs.
-fn render_way(backend: &BackendInfo, tone: Tone, cx: &App) -> AnyElement {
-    let Availability::Unavailable { reason, setup } = &backend.availability else {
-        return div().into_any_element();
-    };
-    let name = backend.kind.title();
-    let fix = setup.as_ref().map(|setup| setup.summary.clone().into());
-    let steps = setup.as_ref().map(|setup| render_setup(setup, cx));
-    let id = SharedString::from(format!("camera-{name}"));
-    note(id, tone, format!("{name}: {reason}"), fix, steps, cx)
-}
-
-fn render_setup(setup: &Setup, cx: &App) -> AnyElement {
+/// The steps, and `button`, which does them.
+fn render_setup(setup: &Setup, button: Option<Button>, cx: &App) -> AnyElement {
     let lines = setup.commands.iter().map(|line| line.clone().into());
     div()
         .w_full()
@@ -1155,6 +1205,7 @@ fn render_setup(setup: &Setup, cx: &App) -> AnyElement {
         .flex_col()
         .items_start()
         .gap(u(8.0))
+        .children(button)
         .when(!setup.commands.is_empty(), |this| {
             this.child(commands(lines, cx))
         })

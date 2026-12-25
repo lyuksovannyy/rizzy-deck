@@ -544,6 +544,11 @@ impl Audio {
             return Vec::new();
         };
         let config = mixer.config();
+        let devices = mixer.devices();
+        let is_loopback = |id: &DeviceId| {
+            let device = devices.find(deck_audio::Direction::Input, id);
+            id.as_str() == deck_audio::DESKTOP_SOUND || device.is_some_and(|d| d.is_loopback)
+        };
         let mix = |id: &str, name: &str, detail: &str| {
             SourceInfo::new(format!("{TAP_PREFIX}{id}"), SourceKind::Mix, name).with_detail(detail)
         };
@@ -564,6 +569,9 @@ impl Audio {
                 SourceConfig::Device { .. } if self.app_channel(channel.id).is_some() => {
                     SourceKind::AppAudio
                 }
+                SourceConfig::Device {
+                    device: deck_audio::DeviceSelection::Id(id),
+                } if is_loopback(id) => SourceKind::AppAudio,
                 SourceConfig::Device { .. } => SourceKind::Microphone,
                 _ => SourceKind::AppAudio,
             };
@@ -601,6 +609,7 @@ impl Audio {
             Some(copy) => {
                 DeviceSelection::Id(DeviceId::new(format!("pulseaudio:{}", copy.monitor)))
             }
+            None if cfg!(windows) => DeviceSelection::Id(DeviceId::new(deck_audio::DESKTOP_SOUND)),
             None => DeviceSelection::DefaultLoopback,
         };
         Ok(TapStream {
@@ -613,26 +622,42 @@ impl Audio {
     /// [`DESKTOP`], or nothing if a channel of the stream mix records an output or the desktop
     /// already, which would then be heard twice.
     pub fn desktop_source(&self) -> Option<SourceId> {
-        let mixer = self.mixer().ok()?;
+        self.mixer().ok()?;
+        (!self.has_desktop_channel()).then(|| SourceId::new(DESKTOP))
+    }
+
+    /// Whether the stream mix has everything that the computer plays, through a channel that records
+    /// an output or the desktop.
+    pub fn has_desktop_channel(&self) -> bool {
+        let Ok(mixer) = self.mixer() else {
+            return false;
+        };
         let config = mixer.config();
         let devices = mixer.devices();
-        let has_it = config.channels.iter().any(|channel| {
+        config.channels.iter().any(|channel| {
             let SourceConfig::Device { device } = &channel.source else {
                 return false;
             };
+            // It may not be in the list yet.
+            let is_desktop = matches!(device, DeviceSelection::Id(id)
+                if id.as_str() == deck_audio::DESKTOP_SOUND);
             let device = devices.resolve(deck_audio::Direction::Input, device);
+            let is_output = |device: &deck_audio::DeviceInfo| {
+                // One program is not everything.
+                device.is_loopback && !device.id.as_str().starts_with("wasapi-process:")
+            };
             !channel.muted
                 && !channel.stream.muted
-                && device.is_some_and(|device| device.is_loopback)
+                && (is_desktop || device.is_some_and(is_output))
                 && self.app_channel(channel.id).is_none()
-        });
-        (!has_it).then(|| SourceId::new(DESKTOP))
+        })
     }
 
     /// Whether [`DESKTOP`] has what the mixer plays in it, too, because this system cannot tell them
     /// apart. Recorded besides a mix, the soundpad would then be heard twice.
     pub fn desktop_has_mixer(&self) -> bool {
-        !self.0.routing.can_copy_desktop()
+        // Windows leaves the deck out of the sound of the desktop.
+        !cfg!(windows) && !self.0.routing.can_copy_desktop()
     }
 
     /// The names under which the deck's own devices may appear in a list of devices.
@@ -918,6 +943,9 @@ impl Keeper {
                 let mixer = engine.handle();
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
+                if cfg!(windows) && self.is_new {
+                    layout::furnish_desktop(&mixer)?;
+                }
                 Ok(engine)
             });
             ready.map_err(|error| ServiceError::unavailable(ServiceId::Audio, error))
@@ -1027,7 +1055,11 @@ impl Keeper {
         config.desktop_device = true;
         let own = self.service.own_names(&config);
         lock(&inner.own).clone_from(&own);
-        let ours = |device: &deck_audio::DeviceInfo| is_named(device, &own);
+        // Existing devices that channels record are the user's, but the monitor mix would play into
+        // itself there.
+        let recorded = config.channels.iter().filter_map(|c| c.device.clone());
+        let avoided: Vec<String> = own.into_iter().chain(recorded).collect();
+        let ours = |device: &deck_audio::DeviceInfo| is_named(device, &avoided);
 
         let result = {
             let mut extras = lock(&inner.extras);

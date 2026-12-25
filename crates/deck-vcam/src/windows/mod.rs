@@ -2,11 +2,15 @@
 //!
 //! Not run on this OS yet.
 
+mod component;
 mod mapping;
 mod media_foundation;
+#[cfg(feature = "camera-source")]
 pub mod media_source;
 mod obs;
 mod registry;
+
+pub(crate) use media_foundation::unregistered_component;
 
 use crate::backend::Output;
 use crate::{Availability, BackendInfo, BackendKind, VcamConfig, VcamError};

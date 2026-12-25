@@ -12,6 +12,9 @@
 //! - `RegisterHotKey` does not tell the two Enter keys apart: a shortcut with the main one also
 //!   fires for the one on the numpad and keeps it from other programs. One with the numpad's own
 //!   Enter is therefore left to the hook. If both are bound, each key runs its own.
+//! - Input that the deck simulates is no input of the user: the hooks skip what has its mark, and for
+//!   `RegisterHotKey`, which does not show the mark, the simulator notes the keys
+//!   ([`deck_core::injected`]). Nor is text that programs insert as characters (`VK_PACKET`).
 //! - Neither sees keys typed into a program that runs as administrator, unless this one does too.
 
 use crate::hub::{Backend, Hub, Observe};
@@ -19,6 +22,7 @@ use crate::matcher::Matcher;
 use crate::router::{BackendState, Binding};
 use crate::types::{BackendStatus, is_observed_only};
 use crate::{BackendKind, HotkeyConfig, HotkeyError, INJECTED_MARKER};
+use deck_core::injected;
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::platform::PlatformError;
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -35,7 +39,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    MapVirtualKeyW, RegisterHotKey, UnregisterHotKey,
+    MapVirtualKeyW, RegisterHotKey, UnregisterHotKey, VK_PACKET,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, KillTimer,
@@ -345,7 +349,7 @@ fn run(state: State, ready: &Sender<u32>) {
         let go_on = with_state(|state| match message.message {
             WM_ORDERS => state.obey(),
             WM_HOTKEY => {
-                state.hotkey(message.wParam);
+                state.hotkey(message.wParam, message.time);
                 true
             }
             WM_TIMER => {
@@ -383,6 +387,12 @@ unsafe extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> 
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
+}
+
+/// Whether an event is no key of the user: the deck sent it, or it is a character that a program
+/// inserts, whose code is then in place of the scan code.
+fn is_foreign(event: &KBDLLHOOKSTRUCT) -> bool {
+    event.dwExtraInfo == INJECTED_MARKER || event.vkCode == u32::from(VK_PACKET)
 }
 
 /// The key of a hook event.
@@ -583,8 +593,8 @@ impl State {
         result
     }
 
-    /// `WM_HOTKEY`.
-    fn hotkey(&mut self, id: WPARAM) {
+    /// `WM_HOTKEY`, sent at `tick`.
+    fn hotkey(&mut self, id: WPARAM, tick: u32) {
         let hotkey = self
             .hotkeys
             .iter()
@@ -599,7 +609,7 @@ impl State {
         let is_other_enter = key == Key::Enter
             && self.matcher.is_held(numpad)
             && (self.watched.iter()).any(|it| it.shortcut.trigger == numpad);
-        if is_repeat || is_other_enter {
+        if is_repeat || is_other_enter || injected::is_echo(key, tick) {
             return;
         }
         self.held.push((token, key, vk));
@@ -654,11 +664,11 @@ impl State {
 
     /// True to keep the key from the other programs.
     fn key(&mut self, event: &KBDLLHOOKSTRUCT) -> bool {
-        if event.scanCode == ALTGR_CTRL {
-            self.altgr_ctrl = event.flags & LLKHF_UP == 0;
+        if is_foreign(event) {
             return false;
         }
-        if event.dwExtraInfo == INJECTED_MARKER {
+        if event.scanCode == ALTGR_CTRL {
+            self.altgr_ctrl = event.flags & LLKHF_UP == 0;
             return false;
         }
         let Some(key) = key_of(event) else {
@@ -782,6 +792,14 @@ mod tests {
             Some(Key::NumpadEnter)
         );
         assert_eq!(key_of(&event(0x78, 0, 0)), Some(Key::F9));
+        // The characters "A", which has the scan code of F7, and "*", that of the left Shift.
+        assert!(is_foreign(&event(VK_PACKET.into(), 0x41, 0)));
+        assert!(is_foreign(&event(VK_PACKET.into(), 0x2a, LLKHF_UP)));
+        let marked = KBDLLHOOKSTRUCT {
+            dwExtraInfo: INJECTED_MARKER,
+            ..event(0x41, 0x1e, 0)
+        };
+        assert!(is_foreign(&marked) && !is_foreign(&event(0x41, 0x1e, 0)));
         let back = Some((MouseButton::Back, true));
         assert_eq!(button_of(WM_XBUTTONDOWN, 1 << 16), back);
         assert_eq!(button_of(WM_XBUTTONUP, 3 << 16), None);

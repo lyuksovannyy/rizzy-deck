@@ -5,6 +5,7 @@
 mod desktop;
 mod graphics_capture;
 mod media_foundation;
+mod mf_api;
 
 use crate::error::CaptureError;
 use crate::ffmpeg::FfmpegInput;
