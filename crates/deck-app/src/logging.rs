@@ -51,6 +51,11 @@ impl Logger {
     /// The chosen level for this project's crates, and only warnings of everything else unless the
     /// user asked for more than usual.
     fn level_for(&self, target: &str) -> LevelFilter {
+        // Calls the end of every connection an error, also when we end it.
+        let noisy = target == "pulseaudio::client::reactor";
+        if noisy && self.level <= LevelFilter::Debug {
+            return LevelFilter::Off;
+        }
         let ours = target.starts_with("rizzy_deck") || target.starts_with("deck_");
         if ours || self.level > LevelFilter::Debug {
             self.level
