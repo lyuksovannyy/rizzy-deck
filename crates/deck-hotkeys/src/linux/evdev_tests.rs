@@ -239,7 +239,7 @@ fn heard(events: &flume::Receiver<HotkeyEvent>) -> String {
 }
 
 #[test]
-#[ignore = "types on a virtual keyboard through /dev/uinput"]
+#[ignore = "creates input devices: run only when asked by the user"]
 fn real_keys_and_buttons() {
     let device = VirtualDevice::new();
     let hub = start(device.only());
@@ -274,7 +274,7 @@ fn real_keys_and_buttons() {
 }
 
 #[test]
-#[ignore = "types on a virtual keyboard through /dev/uinput"]
+#[ignore = "creates input devices: run only when asked by the user"]
 fn the_kernel_keeps_other_keys_to_itself() {
     let device = VirtualDevice::new();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -296,7 +296,7 @@ fn the_kernel_keeps_other_keys_to_itself() {
 }
 
 #[test]
-#[ignore = "types on a virtual keyboard through /dev/uinput"]
+#[ignore = "creates input devices: run only when asked by the user"]
 fn devices_come_and_go() {
     let name = format!("hotkey plug {}", std::process::id());
     let hub = start(Filter {
@@ -319,7 +319,7 @@ fn devices_come_and_go() {
 }
 
 #[test]
-#[ignore = "types on a virtual keyboard through /dev/uinput"]
+#[ignore = "creates input devices: run only when asked by the user"]
 fn one_press_on_two_devices_counts_once() {
     let name = format!("hotkey twin {}", std::process::id());
     let (a, b) = (VirtualDevice::named(&name), VirtualDevice::named(&name));
@@ -337,7 +337,7 @@ fn one_press_on_two_devices_counts_once() {
 }
 
 #[test]
-#[ignore = "types on a virtual keyboard through /dev/uinput"]
+#[ignore = "creates input devices: run only when asked by the user"]
 fn records_and_streams_real_keys() {
     let device = VirtualDevice::new();
     let hub = start(device.only());

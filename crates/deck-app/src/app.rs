@@ -4,8 +4,8 @@ use crate::assets::Assets;
 use crate::cli::{Cli, HELP, RemoteCommand};
 use crate::ipc::{self, IpcError};
 use crate::services::{Backends, Request, Services};
-use crate::system::{autostart, signals};
-use crate::{bridge, commands, logging, pages, palette, shell, theme};
+use crate::system::{autostart, console, signals};
+use crate::{bridge, commands, logging, pages, palette, shell, startup, theme};
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
 use deck_core::settings::{General, SettingsStore};
@@ -18,6 +18,10 @@ const USAGE: u8 = 2;
 
 /// Runs the program with these arguments, without the program's name.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if !args.is_empty() {
+        console::attach();
+    }
     let cli = match Cli::parse(args) {
         Ok(cli) => cli,
         Err(error) => {
@@ -43,7 +47,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
     let paths = match Paths::resolve().and_then(|paths| paths.create_all().map(|()| paths)) {
         Ok(paths) => paths,
-        Err(error) => return fail(&error),
+        Err(error) => return cannot_start(&command, startup::Problem::folders(&error)),
     };
     let instance = match ipc::claim(&paths) {
         Ok(Some(instance)) => instance,
@@ -54,13 +58,10 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             return match ipc::send(&paths, &command) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error @ IpcError::Refused(_)) => fail(&error),
-                Err(error) => {
-                    eprintln!("rizzy-deck is running but does not answer.");
-                    fail(&error)
-                }
+                Err(error) => cannot_start(&Some(command), startup::Problem::no_answer(&error)),
             };
         }
-        Err(error) => return fail(&error),
+        Err(error) => return cannot_start(&command, startup::Problem::folders(&error)),
     };
     if command
         .as_ref()
@@ -70,13 +71,14 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    console::detach();
     logging::init(&paths);
     log::info!("rizzy-deck {} starts", env!("CARGO_PKG_VERSION"));
     let settings = match SettingsStore::open(&paths) {
         Ok(settings) => settings,
         Err(error) => {
             // Going on with the defaults would overwrite the file with them.
-            log::error!("{error}");
+            startup::show(startup::Problem::settings(&error), Some(instance));
             return ExitCode::FAILURE;
         }
     };
@@ -93,7 +95,10 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             .unwrap_or_else(|_| Err("rizzy-deck is quitting".to_owned()))
     });
     if let Err(error) = served {
-        log::error!("other processes cannot control this one: {error}");
+        services.notify.error(
+            "Commands from outside do not work",
+            format!("{error}. Starting rizzy-deck again and \"rizzy-deck toggle-palette\" cannot reach this one; restart it to try again."),
+        );
     }
 
     if let Err(error) = signals::quit_on_signals(services.requests()) {
@@ -258,6 +263,17 @@ fn follow_autostart(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Tells the user why there is no application. A command that would not have started one only says
+/// so where it was typed.
+fn cannot_start(command: &Option<RemoteCommand>, problem: startup::Problem) -> ExitCode {
+    if command.as_ref().is_none_or(RemoteCommand::starts_app) {
+        startup::show(problem, None);
+    } else {
+        eprintln!("rizzy-deck: {}: {}", problem.title, problem.text);
+    }
+    ExitCode::FAILURE
 }
 
 fn fail(error: &dyn std::error::Error) -> ExitCode {

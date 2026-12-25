@@ -2,9 +2,11 @@
 
 use super::{APP_ID, Shell, Slot};
 use crate::mod_key;
-use crate::pages::shortcuts::{self, Indicator, Welcome, WelcomeDone};
-use crate::pages::{self, FOOTER_PAGES, OpenedPage, PageEntry};
+use crate::pages::diagnostics::{DiagnosticsPage, Indicator};
+use crate::pages::shortcuts::{self, Welcome, WelcomeDone};
+use crate::pages::{self, FOOTER_PAGES, OpenedPage, Page as _, PageEntry};
 use crate::services::{Request, Services};
+use crate::system::foreground;
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, icon};
 use gpui_kit::base::Root;
@@ -76,7 +78,7 @@ pub struct MainWindow {
     /// The pages that were opened. They stay, so that going back finds them as they were.
     views: HashMap<&'static str, OpenedPage>,
     focus: FocusHandle,
-    /// Leads to the diagnostics when something is wrong.
+    /// Counts what is wrong, for the row of the Diagnostics page.
     problems: Entity<Indicator>,
     /// Scrolls the pages of the sidebar.
     sidebar: ScrollHandle,
@@ -197,7 +199,7 @@ impl MainWindow {
                     .text_size(u(text::BODY))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.text_secondary)
-                    .child("rizzy-deck"),
+                    .child(deck_core::APP_NAME),
             )
     }
 
@@ -232,10 +234,30 @@ impl MainWindow {
                         }
                     }),
             );
-        let shortcuts_page = <shortcuts::ShortcutsPage as pages::Page>::ID;
-        let in_diagnostics = self.page == shortcuts_page
-            && self.welcome.is_none()
-            && self.problems.read(cx).is_open(cx);
+        let problems = self.problems.read(cx);
+        let (problems, has_error) = (problems.problems(), problems.has_error());
+        let badge = |row: ListRow| {
+            let count = if problems == 1 {
+                "1 problem".to_owned()
+            } else {
+                format!("{problems} problems")
+            };
+            let color = if has_error {
+                tokens.danger
+            } else {
+                tokens.warning
+            };
+            row.label(format!("{}, {count}", DiagnosticsPage::TITLE))
+                // A compact sidebar has no room for the count.
+                .icon_color(compact.then_some(color))
+                .trailing(
+                    div()
+                        .text_size(u(text::SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color)
+                        .child(problems.to_string()),
+                )
+        };
         let row = |page: &'static PageEntry| {
             ListRow::new(SharedString::from(format!("page-{}", page.id)), page.title)
                 .icon(page.icon)
@@ -243,8 +265,15 @@ impl MainWindow {
                 .compact(compact)
                 .role(Role::Tab)
                 .tab_stop()
-                .selected(page.id == self.page && self.welcome.is_none() && !in_diagnostics)
+                .selected(page.id == self.page && self.welcome.is_none())
                 .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx)))
+                .map(|row| {
+                    if page.id == DiagnosticsPage::ID && problems > 0 {
+                        badge(row)
+                    } else {
+                        row
+                    }
+                })
         };
         let (top, bottom) = pages::all().split_at(pages::all().len() - FOOTER_PAGES);
         div()
@@ -284,10 +313,6 @@ impl MainWindow {
                     .flex_col()
                     .gap(u(2.0))
                     .p(u(8.0))
-                    .children(
-                        (self.problems.read(cx).row(compact, cx))
-                            .map(|row| row.selected(in_diagnostics)),
-                    )
                     .children(bottom.iter().map(row)),
             )
     }
@@ -359,6 +384,7 @@ pub(super) fn options(cx: &App) -> WindowOptions {
 
 /// Opens the main window, or brings it to the front.
 pub(super) fn show(cx: &mut App) {
+    foreground::claim();
     match &cx.global::<Shell>().main {
         Slot::Closed => {}
         Slot::Opening => return,
@@ -374,7 +400,7 @@ pub(super) fn show(cx: &mut App) {
     cx.global_mut::<Shell>().main = Slot::Opening;
     let options = options(cx);
     let opened = cx.open_window(options, |window, cx| {
-        window.set_window_title("rizzy-deck");
+        window.set_window_title(deck_core::APP_NAME);
         theme::follow_system(window);
         window.on_window_should_close(cx, |window, cx| {
             close(window, cx);

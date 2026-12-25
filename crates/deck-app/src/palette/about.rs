@@ -2,7 +2,7 @@
 
 use super::details::Details;
 use super::model::SubView;
-use crate::services::Services;
+use crate::services::{ServiceId, Services};
 use deck_core::command::Command;
 use deck_core::platform::Platform;
 use deck_core::settings::{SettingDescriptor, SettingKind};
@@ -10,8 +10,22 @@ use deck_core::shortcut::Shortcut;
 use deck_core::toml::Value;
 use gpui_kit::{App, AppContext as _, Focusable as _, SharedString};
 
-/// The title of a settings section: "text_to_speech" is "Text to speech".
+/// The title of a settings section, by its name in the settings file. A section of a service has the
+/// name of the service, as everywhere else; "text_to_speech" of an extension is "Text to speech".
 pub(crate) fn section_title(section: &str) -> String {
+    let service = match section {
+        "audio" => Some(ServiceId::Audio),
+        "routing" => Some(ServiceId::Routing),
+        "capture" => Some(ServiceId::Capture),
+        "sunbird" => Some(ServiceId::Discord),
+        "virtual_camera" => Some(ServiceId::VirtualCamera),
+        "input" => Some(ServiceId::Input),
+        "ai" => Some(ServiceId::Ai),
+        _ => None,
+    };
+    if let Some(service) = service {
+        return service.title().to_owned();
+    }
     let text = section.replace(['_', '-'], " ");
     let mut chars = text.chars();
     match chars.next() {
@@ -56,6 +70,11 @@ fn describe(kind: &SettingKind, value: Option<&Value>) -> String {
             0 => "Empty".into(),
             1 => "1 item".into(),
             count => format!("{count} items"),
+        },
+        (SettingKind::Entries, Value::Array(entries)) => match entries.len() {
+            0 => "None".into(),
+            1 => "1 entry".into(),
+            count => format!("{count} entries"),
         },
         (_, Value::String(text)) => text.clone(),
         (_, value) => value.to_string(),
@@ -135,6 +154,10 @@ mod tests {
     #[test]
     fn titles_and_values_read_well() {
         assert_eq!(section_title("text_to_speech"), "Text to speech");
+        assert_eq!(section_title("ai"), "AI");
+        assert_eq!(section_title("sunbird"), "Discord sources");
+        let entries = Value::Array(vec![deck_core::toml::Table::new().into()]);
+        assert_eq!(describe(&SettingKind::Entries, Some(&entries)), "1 entry");
         assert_eq!(describe(&SettingKind::Toggle, Some(&true.into())), "On");
         assert_eq!(
             describe(

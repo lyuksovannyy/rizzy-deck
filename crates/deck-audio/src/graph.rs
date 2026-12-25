@@ -24,7 +24,7 @@ use std::time::Duration;
 /// The most taps at a time.
 pub(crate) const MAX_TAPS: usize = 64;
 /// Commands that can wait for the next block.
-pub(crate) const COMMANDS: usize = 1_024;
+pub(crate) const COMMANDS: usize = 2_048;
 
 pub(crate) enum ChannelParam {
     InputGain(f32),
@@ -78,34 +78,48 @@ impl ProcessorSlot {
         Some(Garbage::Processor(old))
     }
 
-    /// Runs the processor and returns its delay in frames.
-    fn run(slot: &mut Option<Self>, samples: &mut [f32]) -> usize {
-        let Some(slot) = slot else { return 0 };
+    /// Runs the processor.
+    fn run(slot: &mut Option<Self>, samples: &mut [f32]) -> Ran {
+        let Some(slot) = slot else {
+            return Ran::default();
+        };
         if slot.panic.is_some() {
-            return 0;
+            return Ran::default();
         }
         let processor = &mut slot.processor;
         // Nothing uses the processor again after a panic, so its state may be broken.
         let result = catch_unwind(AssertUnwindSafe(|| {
             processor.process(samples);
-            processor.latency_samples()
+            Ran {
+                delay: processor.latency_samples(),
+                is_active: processor.is_active(),
+            }
         }));
-        let latency = match result {
-            Ok(latency) => latency,
+        let ran = match result {
+            Ok(ran) => ran,
             Err(payload) => {
                 slot.panic = Some(payload);
                 slot.latency.store(0, Ordering::Relaxed);
                 samples.fill(0.0);
-                return 0;
+                return Ran::default();
             }
         };
         if !samples.iter().all(|sample| sample.is_finite()) {
             samples.fill(0.0);
         }
         slot.latency
-            .store(latency.min(u32::MAX as usize) as u32, Ordering::Relaxed);
-        latency
+            .store(ran.delay.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+        ran
     }
+}
+
+/// What a processor said about the block it has just processed.
+#[derive(Default)]
+struct Ran {
+    /// In frames.
+    delay: usize,
+    /// See [`Processor::is_active`].
+    is_active: bool,
 }
 
 /// A channel's way into one mix.
@@ -123,7 +137,7 @@ pub(crate) struct ChannelInit {
     pub muted: bool,
     pub solo: bool,
     /// Fader and mute per mix.
-    pub sends: [(f32, bool); 2],
+    pub sends: [(f32, bool); MixId::COUNT],
     pub meter: MeterInput,
     pub ramp_frames: u32,
     pub block_samples: usize,
@@ -137,7 +151,7 @@ pub(crate) struct Channel {
     gate: Ramp,
     solo: bool,
     processor: Option<ProcessorSlot>,
-    sends: [MixSend; 2],
+    sends: [MixSend; MixId::COUNT],
     /// Removed by the user and fading out.
     leaving: bool,
     meter: MeterInput,
@@ -146,6 +160,8 @@ pub(crate) struct Channel {
     latency: Option<Duration>,
     /// Whether anything of the source gets as far as the faders.
     audible: bool,
+    /// Whether the source had audio for `block`, or the processor makes some.
+    is_active: bool,
 }
 
 impl Channel {
@@ -169,19 +185,21 @@ impl Channel {
             block: vec![0.0; init.block_samples],
             latency: None,
             audible: false,
+            is_active: false,
         }
     }
 
     fn render(&mut self, channels: usize, sample_rate: u32, now: Duration) {
         // Asked before the gains move, because the block in which one reaches zero is still heard.
         self.audible = !self.leaving && !self.input_gain.is_silent() && !self.gate.is_silent();
-        self.source.read(&mut self.block, channels, now);
+        let is_fed = self.source.read(&mut self.block, channels, now);
         self.input_gain.apply(&mut self.block, channels);
-        let delay = ProcessorSlot::run(&mut self.processor, &mut self.block);
+        let ran = ProcessorSlot::run(&mut self.processor, &mut self.block);
+        self.is_active = is_fed || ran.is_active;
         self.gate.apply(&mut self.block, channels);
         self.meter.add(&self.block, channels);
         let source = self.source.latency();
-        self.latency = source.map(|source| source + frames_to_time(delay, sample_rate));
+        self.latency = source.map(|source| source + frames_to_time(ran.delay, sample_rate));
     }
 }
 
@@ -193,6 +211,8 @@ struct Mix {
     output: Option<Box<RingWriter>>,
     meter: MeterInput,
     block: Vec<f32>,
+    /// Whether the processor makes sound on its own.
+    is_active: bool,
     /// The largest delay of the live channels that can be heard in this block.
     latency: Option<Duration>,
 }
@@ -234,7 +254,7 @@ pub(crate) struct Graph {
     queues: Queues,
     #[allow(clippy::vec_box, reason = "boxes move in and out without allocating")]
     channels: Vec<Box<Channel>>,
-    mixes: [Mix; 2],
+    mixes: [Mix; MixId::COUNT],
     #[allow(clippy::vec_box, reason = "boxes move in and out without allocating")]
     taps: Vec<Box<TapWriter>>,
     solo_scope: SoloScope,
@@ -247,7 +267,7 @@ pub(crate) struct Graph {
 impl Graph {
     pub fn new(
         queues: Queues,
-        meters: [MeterInput; 2],
+        meters: [MeterInput; MixId::COUNT],
         sample_rate: u32,
         channels: u16,
         block_frames: usize,
@@ -266,6 +286,7 @@ impl Graph {
                 output: None,
                 meter,
                 block: vec![0.0; samples],
+                is_active: false,
                 latency: None,
             }),
             taps: Vec::with_capacity(MAX_TAPS),
@@ -326,7 +347,8 @@ impl Graph {
 
         for id in MixId::ALL {
             let mix = &mut self.mixes[id.index()];
-            let delay = ProcessorSlot::run(&mut mix.processor, &mut mix.block);
+            let ran = ProcessorSlot::run(&mut mix.processor, &mut mix.block);
+            mix.is_active = ran.is_active;
             mix.gain.apply(&mut mix.block, self.width);
             mix.meter.add(&mix.block, self.width);
             // The meter has seen how far beyond full scale it was; devices must not.
@@ -337,14 +359,26 @@ impl Graph {
                     sample.clamp(-1.0, 1.0)
                 };
             }
-            let delay = frames_to_time(delay, self.sample_rate);
+            let delay = frames_to_time(ran.delay, self.sample_rate);
             let point = TapPoint::Mix(id);
             write_taps(&mut self.taps, point, &mix.block, time, mix.latency, delay);
             if let Some(output) = &mut mix.output {
-                output.write_or_drop(&mix.block, now, |sample| sample);
+                output.write_or_wake(&mix.block, now);
             }
         }
         self.sweep();
+    }
+
+    /// Whether the last block made no difference to anyone: no source had audio, no processor makes
+    /// any, nobody records, and every output is absent or asleep.
+    pub fn is_at_rest(&self) -> bool {
+        let has_reader = |mix: &Mix| {
+            let output = mix.output.as_ref();
+            output.is_some_and(|output| !output.stats().is_asleep())
+        };
+        self.taps.is_empty()
+            && !self.channels.iter().any(|channel| channel.is_active)
+            && !(self.mixes.iter()).any(|mix| mix.is_active || has_reader(mix))
     }
 
     /// Lets go of removed channels that have faded out, and of processors that panicked.

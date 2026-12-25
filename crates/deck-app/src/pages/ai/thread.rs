@@ -580,16 +580,16 @@ impl ThreadView {
 
     fn fix(&self, fix: &Fix, cx: &mut Context<Self>) -> Button {
         match fix {
-            Fix::Retry => labeled("fix-retry", "Ask Again")
+            Fix::Retry => labeled("fix-retry", "Ask again")
                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
             Fix::Copy(command) => {
                 let command = command.clone();
-                labeled("fix-copy", "Copy Command").on_click(move |_, _, cx| {
+                labeled("fix-copy", "Copy command").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
                 })
             }
             Fix::Reload => {
-                labeled("fix-reload", "Try Again").on_click(cx.listener(|this, _, _, cx| {
+                labeled("fix-reload", "Try again").on_click(cx.listener(|this, _, _, cx| {
                     this.session.update(cx, |session, cx| session.reload(cx));
                 }))
             }
@@ -599,12 +599,12 @@ impl ThreadView {
                         let hub = super::hub::hub(cx);
                         let name = hub.read(cx).provider(id).map(|known| known.title());
                         match name {
-                            Some(name) => format!("Open {name} Settings").into(),
-                            None => SharedString::from("Open Providers"),
+                            Some(name) => format!("Open {name} settings").into(),
+                            None => SharedString::from("Open providers"),
                         }
                     }
-                    Fix::NewChat => "New Chat".into(),
-                    _ => "Open Providers".into(),
+                    Fix::NewChat => "New chat".into(),
+                    _ => "Open providers".into(),
                 };
                 let fix = fix.clone();
                 labeled("fix-provider", label).on_click(cx.listener(move |_, _, _, cx| {
@@ -626,7 +626,7 @@ impl ThreadView {
             .text_color(tokens.text_secondary)
             .child("Stopped before there was an answer.")
             .child(
-                labeled("ask-again", "Ask Again")
+                labeled("ask-again", "Ask again")
                     .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
             )
     }

@@ -57,7 +57,7 @@
 
 use crate::accent::Accent;
 use crate::bus::Bus;
-use crate::fs::{self, FsError};
+use crate::fs::{self, FsError, SetAside};
 use crate::paths::Paths;
 use crate::shortcut::Shortcut;
 use parking_lot::{Mutex, RwLock};
@@ -161,8 +161,11 @@ pub enum SettingKind {
         /// Pick a directory instead of a file.
         directory: bool,
     },
-    /// An editable list: an array.
+    /// An editable list of texts: an array of strings.
     List,
+    /// A list of things with several properties each: an array of tables. It has an editor of its
+    /// own somewhere, so a generated UI only says how many there are and leads to it.
+    Entries,
 }
 
 impl SettingKind {
@@ -229,6 +232,14 @@ impl SettingKind {
             Self::Color => (text()?.parse::<Accent>().map(drop)).map_err(|e| e.to_string()),
             Self::List if value.is_array() => Ok(()),
             Self::List => Err(format!("expected a list, got {}", article(value))),
+            // The type of the section may be lenient about a text where a table should be.
+            Self::Entries => match value.as_array() {
+                Some(items) => match items.iter().find(|item| !item.is_table()) {
+                    Some(item) => Err(format!("expected a table, got {}", article(item))),
+                    None => Ok(()),
+                },
+                None => Err(format!("expected a list, got {}", article(value))),
+            },
         }
     }
 }
@@ -258,6 +269,15 @@ pub enum SettingsError {
     /// The settings file could not be read or written.
     #[error(transparent)]
     File(#[from] FsError),
+    /// The settings file can be read but is not TOML, and it could not be set aside to start with
+    /// the defaults. It is where it was, unchanged.
+    #[error("{damage}. It cannot be set aside: {source}")]
+    Damaged {
+        /// What is wrong with the file, and which file it is.
+        damage: Box<FsError>,
+        /// Why it cannot be renamed.
+        source: std::io::Error,
+    },
     /// No registered section describes this id.
     #[error("there is no setting {0:?}")]
     UnknownSetting(String),
@@ -287,6 +307,7 @@ pub struct SettingsStore {
 
 struct Inner {
     path: Option<PathBuf>,
+    set_aside: Option<SetAside>,
     state: RwLock<State>,
     /// Held while writing the file, so that saves happen in order.
     saving: Mutex<()>,
@@ -320,52 +341,29 @@ impl SettingsStore {
 
     /// Opens the settings file of `paths`, with [`General`] and [`Appearance`] registered.
     ///
-    /// A missing file means defaults. A file that is not TOML is set aside under another name with
-    /// a warning, so that nothing in it is lost, and the defaults apply. Only a file that cannot be
-    /// read (or set aside) is an error.
+    /// A missing file means defaults. A file that is not TOML is set aside under another name, so
+    /// that nothing in it is lost, and the defaults apply; [`Self::set_aside`] then says so. Only a
+    /// file that cannot be read (or set aside) is an error.
     pub fn open(paths: &Paths) -> Result<Self, SettingsError> {
         let path = paths.settings_file();
-        let root = match fs::load_toml(&path) {
-            Ok(root) => root,
-            Err(error) if error.is_not_found() => Table::new(),
-            Err(error) => {
-                let not_toml = match &error {
-                    FsError::ParseToml { .. } => true,
-                    FsError::Read { source, .. } => {
-                        source.kind() == std::io::ErrorKind::InvalidData
-                    }
-                    _ => false,
-                };
-                if !not_toml {
-                    return Err(error.into());
-                }
-                let seconds = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |time| time.as_secs());
-                let aside = path.with_file_name(format!("settings.broken-{seconds}.toml"));
-                std::fs::rename(&path, &aside).map_err(|source| FsError::Write {
-                    path: aside.clone(),
-                    source,
-                })?;
-                log::warn!(
-                    "{error}; using defaults, the old file is now {}",
-                    aside.display()
-                );
-                Table::new()
-            }
-        };
-        Ok(Self::with(Some(path), root))
+        let loaded = fs::load_toml_or_set_aside(&path).map_err(|error| match error {
+            FsError::SetAside { damage, source } => SettingsError::Damaged { damage, source },
+            error => error.into(),
+        })?;
+        let (root, set_aside) = loaded.or_default();
+        Ok(Self::with(Some(path), root, set_aside))
     }
 
     /// A store that is never written anywhere, for tests and as a fallback.
     pub fn in_memory() -> Self {
-        Self::with(None, Table::new())
+        Self::with(None, Table::new(), None)
     }
 
-    fn with(path: Option<PathBuf>, root: Table) -> Self {
+    fn with(path: Option<PathBuf>, root: Table, set_aside: Option<SetAside>) -> Self {
         let store = Self {
             inner: Arc::new(Inner {
                 path,
+                set_aside,
                 state: RwLock::new(State {
                     root,
                     ..State::default()
@@ -572,6 +570,12 @@ impl SettingsStore {
     /// The settings file; `None` for [`Self::in_memory`].
     pub fn path(&self) -> Option<&std::path::Path> {
         self.inner.path.as_deref()
+    }
+
+    /// The settings file that was there when the store was opened, if it was damaged. Its settings
+    /// do not apply, which the user should be told.
+    pub fn set_aside(&self) -> Option<&SetAside> {
+        self.inner.set_aside.as_ref()
     }
 }
 
@@ -852,8 +856,6 @@ pub struct General {
     pub start_minimized: bool,
     /// Closing the window keeps the application running in the tray.
     pub close_to_tray: bool,
-    /// Look for new versions.
-    pub check_updates: bool,
 }
 
 impl Default for General {
@@ -862,7 +864,6 @@ impl Default for General {
             launch_at_login: false,
             start_minimized: false,
             close_to_tray: true,
-            check_updates: true,
         }
     }
 }
@@ -875,7 +876,7 @@ impl Section for General {
             |key, title| SettingDescriptor::new(Self::NAME, key, title, SettingKind::Toggle);
         vec![
             toggle("launch_at_login", "Launch at login")
-                .with_description("Start rizzy-deck when you sign in.")
+                .with_description("Start Rizzy Deck when you sign in.")
                 .with_keywords(["autostart", "startup", "boot"]),
             toggle("start_minimized", "Start minimized")
                 .with_description("Start in the tray without opening the window.")
@@ -883,9 +884,6 @@ impl Section for General {
             toggle("close_to_tray", "Close to tray")
                 .with_description("Keep running in the tray when the window is closed.")
                 .with_keywords(["quit", "exit", "background"]),
-            toggle("check_updates", "Check for updates")
-                .with_description("Look for new versions automatically.")
-                .with_keywords(["upgrade", "version"]),
         ]
     }
 }
@@ -1150,7 +1148,7 @@ mod tests {
         store
             .update::<General>(|g| g.launch_at_login = true)
             .unwrap();
-        store.set_value("general.check_updates", false).unwrap();
+        store.set_value("general.start_minimized", true).unwrap();
         store.save().unwrap();
         let table = files.read();
         assert_eq!(table["version"].as_integer(), Some(7));
@@ -1161,8 +1159,7 @@ mod tests {
             General {
                 launch_at_login: true,
                 close_to_tray: false,
-                check_updates: false,
-                ..General::default()
+                start_minimized: true,
             }
         );
     }
@@ -1238,6 +1235,40 @@ mod tests {
         assert_eq!(store.get::<Demo>(), expected);
         let extra = store.inner.state.read().root["demo"]["extra"].clone();
         assert_eq!(extra, Value::Integer(1));
+    }
+
+    /// Reads anything, as the AI providers do.
+    #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Lenient {
+        items: Vec<Value>,
+    }
+
+    impl Section for Lenient {
+        const NAME: &'static str = "lenient";
+
+        fn descriptors() -> Vec<SettingDescriptor> {
+            let new = SettingDescriptor::new;
+            vec![new(Self::NAME, "items", "Items", SettingKind::Entries)]
+        }
+    }
+
+    #[test]
+    fn a_text_does_not_become_an_entry() {
+        let store = SettingsStore::in_memory();
+        store.register::<Lenient>();
+        let entry = Value::Table(Table::from_iter([("id".to_owned(), "x".into())]));
+        store
+            .set_value("lenient.items", vec![entry.clone()])
+            .unwrap();
+        for wrong in [Value::from(vec![entry.clone(), "typed".into()]), "x".into()] {
+            let error = store.set_value("lenient.items", wrong).unwrap_err();
+            assert!(matches!(error, SettingsError::InvalidValue { .. }));
+        }
+        assert_eq!(store.get::<Lenient>().items, [entry]);
+        store
+            .set_value("lenient.items", Vec::<Value>::new())
+            .unwrap();
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -1421,6 +1452,36 @@ mod tests {
         assert_eq!(store.get::<Ai>().fps, 60);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_file_that_cannot_be_set_aside_is_named_with_both_reasons() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let files = Files::new("x = [");
+        let file = files.paths.settings_file();
+        let folder = file.parent().unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        // Root may write anywhere.
+        let is_root = std::fs::write(folder.join("probe"), "").is_ok();
+        let opened = SettingsStore::open(&files.paths);
+        allow(0o755);
+        if is_root {
+            return;
+        }
+        let error = opened.expect_err("the file is still there");
+        let text = error.to_string();
+        assert!(
+            matches!(&error, SettingsError::Damaged { damage, .. } if damage.path() == file),
+            "{error:?}"
+        );
+        assert!(text.contains("is not valid (line 1)"), "{text}");
+        assert!(text.contains("It cannot be set aside"), "{text}");
+        assert!(!text.contains("broken-"), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = [");
+    }
+
     #[test]
     fn a_file_that_is_not_toml_is_set_aside() {
         for content in [&b"general = {"[..], b"\xff\xfe\0"] {
@@ -1432,6 +1493,12 @@ mod tests {
             let aside = entries.next().unwrap().unwrap().path();
             assert_eq!(std::fs::read(&aside).unwrap(), content);
             assert_ne!(aside, files.paths.settings_file());
+            let known = store.set_aside().unwrap();
+            assert_eq!(
+                (&known.file, &known.kept),
+                (&files.paths.settings_file(), &aside)
+            );
+            assert!(files.open().set_aside().is_none(), "that was the last time");
         }
     }
 

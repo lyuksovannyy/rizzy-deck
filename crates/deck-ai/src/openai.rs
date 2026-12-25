@@ -15,7 +15,9 @@
 //! other servers were not run.
 
 use crate::chat::{CancelToken, EventSink};
-use crate::http::{Auth, Client, Flow, check_base_url, count, event_json, key_env, str_field};
+use crate::http::{
+    Auth, Client, Flow, check_base_url, check_key_is_safe, count, event_json, key_env, str_field,
+};
 use crate::settings::{AiSettings, OpenAiConfig, ProviderConfig};
 use crate::sse::SseEvent;
 use crate::types::one_line;
@@ -60,7 +62,11 @@ impl OpenAi {
         let env = key_env(&self.config.api_key_env, &self.config.base_url);
         let found = self.secrets.find(&self.id, &env);
         match found.map_err(|error| AiError::Local(error.to_string()))? {
-            Some((key, source)) => Ok(Some((Auth::Bearer(key), source))),
+            Some((key, source)) => {
+                let allowed = self.config.allow_unencrypted_key;
+                check_key_is_safe(&self.name, &self.config.base_url, allowed)?;
+                Ok(Some((Auth::Bearer(key), source)))
+            }
             None if self.config.requires_key => Err(AiError::MissingKey {
                 provider: self.name.clone(),
                 env,
@@ -370,10 +376,11 @@ mod tests {
 
     #[test]
     fn the_token_limit_has_two_names() {
-        let request = ChatRequest::ask("hi")
-            .with_system("s")
-            .with_max_tokens(9)
-            .with_temperature(0.7);
+        let request = ChatRequest {
+            max_tokens: Some(9),
+            temperature: Some(0.7),
+            ..ChatRequest::ask("hi").with_system("s")
+        };
         let openai = body(&request, "m", "https://api.openai.com/v1");
         assert_eq!(openai["max_completion_tokens"], 9);
         assert!(openai.get("max_tokens").is_none());

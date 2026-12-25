@@ -4,7 +4,7 @@ use super::list_field::{ListChanged, ListField, ListKind};
 use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use crate::keys;
-use crate::services::{Input as InputService, Services};
+use crate::services::{Input as InputService, Services, sentence};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{Keycaps, Segmented, Switch, icon, number};
 use deck_core::keys::{Key, Modifiers, MouseButton as Button_};
@@ -1280,10 +1280,6 @@ fn parse(info: &FieldInfo, text: &str) -> Result<Value, String> {
         _ if is_empty && info.optional => Ok(Value::Null),
         _ => Ok(json!(text)),
     }
-}
-
-fn sentence(text: &str) -> String {
-    format!("{}.", text.trim())
 }
 
 /// Every key, by where it is.

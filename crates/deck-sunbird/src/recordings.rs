@@ -178,7 +178,7 @@ pub struct Track {
     /// Its owner.
     #[serde(default)]
     pub user_id: Option<String>,
-    /// File name below the recording's folder. See [`Recording::track_file`].
+    /// File name below the recording's folder. It may be missing, or lead out of the folder.
     pub file: String,
     /// When it begins, from the start of the recording.
     #[serde(default)]
@@ -404,17 +404,6 @@ impl Recording {
         Duration::from_millis(self.manifest.duration_ms)
     }
 
-    /// The file of a track. `None` if it is missing, or if the manifest points outside the
-    /// recording's folder.
-    pub fn track_file(&self, track: &Track) -> Option<PathBuf> {
-        self.file(&track.file)
-    }
-
-    /// The file with all sound mixed, if there is one.
-    pub fn full_audio_file(&self) -> Option<PathBuf> {
-        self.file(self.manifest.full_audio.as_deref()?)
-    }
-
     /// Ids of everybody who was there or has a track.
     pub fn people(&self) -> BTreeSet<&str> {
         let tracks = self.manifest.tracks.iter();
@@ -423,11 +412,5 @@ impl Recording {
         tracks
             .chain(participants.map(|p| p.user_id.as_str()))
             .collect()
-    }
-
-    fn file(&self, name: &str) -> Option<PathBuf> {
-        let dir = self.dir.canonicalize().ok()?;
-        let file = dir.join(name).canonicalize().ok()?;
-        (file.starts_with(&dir) && file.is_file()).then_some(file)
     }
 }

@@ -14,12 +14,17 @@ and a scene recorder with per-source recording, a virtual camera and Discord sou
 
 ## Layout
 
+`packaging/` has the icon, the Linux launcher entry with its install script, and the macOS bundle. `README.md`
+has the status of each feature per OS: update it when something is run on an OS for the first time.
+
 `crates/*` are the workspace members. Only `deck-app` (the `rizzy-deck` binary) and `deck-ext` depend on
 GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 
 | Crate | Owns |
 |---|---|
 | `deck-core` | Paths, settings store, shortcut and key types, accent colors, fuzzy matching, commands, media frame types |
+| `deck-process` | Child processes that are stopped together with everything they start |
+| `deck-macos` | What several crates need from macOS: permissions, Core Audio process taps, versions |
 | `deck-math` | Calculator: expressions, functions, number bases, unit conversion |
 | `deck-palette` | Palette engine: providers, ranking, web search engines, browsers, app launcher entries |
 | `deck-ai` | AI: HTTP APIs and local CLI harnesses (claude, codex, omp, pi, custom), streaming |
@@ -28,13 +33,14 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-macros` | Macro model and engine (pushie-compatible) |
 | `deck-radial` | Radial menus: model, geometry, sessions, pointer capture per OS |
 | `deck-dsp` | Effects, voice changers, meters, spectrum (pure DSP, no I/O) |
-| `deck-audio` | Devices, streams, resampling, the mixer graph (channels, monitor and stream mixes), meters |
+| `deck-audio` | Devices, streams, resampling, the mixer graph (channels; monitor, stream and microphone mixes), meters |
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
 | `deck-soundpad` | Sound library, decoding, playback voices |
 | `deck-capture` | Screen, window, camera and audio capture per OS |
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay |
 | `deck-vcam` | Virtual camera output |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
+| `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. Release builds of `deck-app` build and include it (`crates/deck-app/build.rs`; `RIZZY_DECK_BUNDLE_PLUGIN=0` turns that off, `=1` turns it on for debug builds), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
 | `deck-ext` | Native Shell extension host |
 | `deck-app` | The GPUI Kit application |
 
@@ -58,6 +64,11 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
   an `#[ignore]` test or an example binary, never in the default test run.
 - Dependencies go in the crate's own `Cargo.toml`. Do not edit the root `Cargo.toml` or commit `Cargo.lock`
   from a feature branch; the lock file is regenerated on `main` after merges.
+- Two versions of `zbus` are linked, and that is accepted: `accesskit_unix`, `atspi` and `nsh-platform-gpui`
+  need 5, and `ashpd`, `notify-rust`, `oo7` and `ksni` need 6. The workspace's own crates that use it directly
+  stay on 5. Neither can go before those crates move.
+- A damaged data file is never overwritten: use `deck_core::fs::load_json_or_set_aside` (or `set_aside`) and
+  report it with `Diagnostic::set_aside`, or leave the file in place and return an error.
 - Real-time audio callbacks never allocate, lock a mutex that a non-real-time thread holds for long, or log.
 
 ## Design
@@ -78,13 +89,22 @@ never a literal in a view.
 - Feature work happens in its own git worktree on a `feat/<name>` branch, is committed in small commits and
   pushed to `origin`. `main` only receives merges.
 - Check before you commit: `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`,
-  `cargo test -p <crate>`, and `cargo check -p <crate> --target x86_64-pc-windows-gnu`. The macOS target
-  (`aarch64-apple-darwin`) is installed too; check it when the crate has no C dependency that needs the SDK.
+  `cargo test -p <crate>`, `cargo check -p <crate> --target x86_64-pc-windows-gnu`, and
+  `scripts/check-macos.sh clippy -p <crate>`. The script type-checks for macOS without Apple's SDK, with
+  stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
+  (`scripts/check-macos.sh`) before a merge.
+- The workflows in `.github/workflows` run only when started by hand (`workflow_dispatch`): whether to use CI
+  is not decided, so do not add other triggers.
+- macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
+  to be tried on a Mac. Keep it up to date when a feature changes there.
 - Reference code on this machine (read-only): the Sunbird call recorder at
   `~/.t3/scratch/2026-12-22-can-you-make-sunbird-discord-35c0f079`, and clones of pushie and beamie at
   `~/.cache/rizzy-deck/ref/`. `~/.cache/rizzy-deck/ref/core-api.md` summarizes `deck-core`'s public API.
 
 ## Building on this machine
+
+Never link a macOS build from a target directory that was used with stand-ins for the C compiler; the
+shared one was, so run `cargo clean --target aarch64-apple-darwin` before a real one there.
 
 The repo is on a slow USB disk and memory is tight. Always build with the shared target directory on the
 NVMe drive, and a job cap, in every shell that runs cargo (worktrees included):
@@ -96,6 +116,15 @@ export CARGO_TARGET_DIR="$HOME/.cache/rizzy-deck/target" CARGO_BUILD_JOBS=8
 Cargo serializes builds that share a target directory, so a command may wait on "Blocking waiting for file
 lock"; that is expected, let it wait. Build one crate at a time (`-p <crate>`); do not build the whole
 workspace from a feature branch. Never create a `target/` inside the repo or a worktree.
+
+The shared directory is for checks of single crates. Builds from other worktrees can replace files in it while
+yours runs; doctests in particular have failed with "can't find crate" or "extern location ... does not exist"
+and passed when repeated alone. A full `cargo test --workspace` that has to give a trustworthy answer, such as
+on `main` after merges, gets a directory of its own, which is large and is deleted after:
+
+```sh
+CARGO_TARGET_DIR="$HOME/.cache/rizzy-deck/target-full" cargo test --workspace
+```
 
 `libclang` is not installed system-wide. Crates that run bindgen (PipeWire for `deck-capture` and `deck-vcam`,
 QuickJS for `deck-ext/tsx`) need these two variables as well, pointing at an unpacked copy of Arch's clang:

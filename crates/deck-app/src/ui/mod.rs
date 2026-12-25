@@ -3,25 +3,35 @@
 //! These cover what GPUI Kit has no component for. Buttons, inputs, switches, sliders and the like
 //! come from the Kit, whose theme follows the same settings.
 
+mod confirm;
 mod empty_state;
 mod keycap;
 mod list_row;
+mod page_action;
 mod scaffold;
+mod search_field;
 mod section_header;
 mod segmented;
 mod shortcut_field;
 mod swatches;
 mod switch;
+mod unavailable;
+mod undo_bar;
 
+pub use confirm::confirm;
 pub use empty_state::EmptyState;
 pub use keycap::Keycaps;
-pub use list_row::ListRow;
+pub use list_row::{ListRow, row_frame};
+pub use page_action::{Weight, page_action};
 pub use scaffold::PageScaffold;
+pub use search_field::SearchField;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};
 pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
 pub use swatches::{Swatches, color_button};
 pub use switch::Switch;
+pub use unavailable::Unavailable;
+pub use undo_bar::{Removed, UndoBar};
 
 use crate::assets::icon_path;
 use crate::theme::{text, u};
@@ -69,6 +79,12 @@ pub fn number(value: f64) -> String {
     if text == "-0" { "0" } else { text }.to_owned()
 }
 
+/// A share of one in percent, written the same way everywhere.
+pub fn percent(share: f64) -> String {
+    // Without it, a value just below zero is "-0".
+    format!("{:.0} %", (share * 100.0).round() + 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +97,13 @@ mod tests {
         assert_eq!(size.width, Some(u(11.0).into()));
         // The Kit draws nothing else, unless it is given one of its own sizes on top.
         assert_eq!(size.height, Some(u(11.0).into()));
+    }
+
+    #[test]
+    fn percent_is_written_one_way() {
+        assert_eq!(percent(1.0), "100 %");
+        assert_eq!(percent(0.256), "26 %");
+        assert_eq!(percent(-0.001), "0 %");
     }
 
     #[test]

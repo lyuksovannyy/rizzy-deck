@@ -1,5 +1,6 @@
 //! The icons of the search engine's rows, as the palette draws them.
 
+use super::file_icon;
 use super::model::RowIcon;
 use crate::assets::{Assets, icon_path};
 use deck_palette::Icon;
@@ -17,9 +18,11 @@ pub(super) fn row_icon(icon: Option<&Icon>, fallback: &'static str) -> RowIcon {
             Some(path) => RowIcon::File(path),
             None => RowIcon::Named(fallback.into()),
         },
-        // Windows and macOS hand out the icons of files as bitmaps only, through calls that are not
-        // made here yet.
-        Some(Icon::Image(_) | Icon::FileIcon(_)) | None => RowIcon::Named(fallback.into()),
+        Some(Icon::FileIcon(file)) => match file_icon::find(file) {
+            Some(path) => RowIcon::File(path),
+            None => RowIcon::Named(fallback.into()),
+        },
+        Some(Icon::Image(_)) | None => RowIcon::Named(fallback.into()),
     }
 }
 

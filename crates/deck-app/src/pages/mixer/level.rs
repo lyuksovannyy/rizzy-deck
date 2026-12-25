@@ -494,7 +494,8 @@ impl RenderOnce for Fader {
                         };
                         let color = match self.dimmed {
                             true => tokens.text_tertiary.opacity(DIMMED),
-                            false => tokens.accent,
+                            // Quiet, for the accent to say what is on or selected.
+                            false => tokens.text_secondary,
                         };
                         this.child(bar(from, position, color))
                     })

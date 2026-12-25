@@ -19,7 +19,7 @@ use gpui_kit::*;
 
 /// The page where the shortcuts of an owner are set. Owners are named after their page, except for
 /// the voices, which belong to the mixer, and radial menus.
-pub(super) fn home(owner: &str) -> Option<&'static PageEntry> {
+pub(crate) fn home(owner: &str) -> Option<&'static PageEntry> {
     pages::find(owner).or_else(|| match owner {
         "voices" | "voice" | "effects" | "audio" | "routing" => pages::find("mixer"),
         "radial" => pages::find("radial_menus"),

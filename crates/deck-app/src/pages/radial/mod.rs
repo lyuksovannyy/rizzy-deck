@@ -15,8 +15,8 @@ mod view;
 use super::Page;
 use crate::bridge;
 use crate::services::radial::OWNER;
-use crate::services::{BindingId, ServiceId, Services};
-use crate::ui::{ShortcutField, ShortcutFieldEvent};
+use crate::services::{BindingId, ServiceError, ServiceId, Services};
+use crate::ui::{Removed, SearchField, ShortcutField, ShortcutFieldEvent};
 use choices::Action;
 use deck_core::color::Rgb;
 use deck_core::command::Invocation;
@@ -36,8 +36,6 @@ use std::time::Duration;
 
 /// How long typing must pause before a text is saved. Enter and leaving the field do it at once.
 const TYPING_PAUSE: Duration = Duration::from_millis(400);
-/// How long a removed item can be brought back.
-const UNDO: Duration = Duration::from_secs(10);
 /// How many icons are in a row of the list.
 const COLUMNS: usize = 7;
 /// How many rows of a list the page keys pass.
@@ -88,18 +86,17 @@ struct Fields {
 }
 
 /// An item that was removed a moment ago, and where it was.
-struct Removed {
+struct RemovedItem {
     item: RadialItem,
     page: PageId,
     slot: usize,
-    _end: Task<()>,
 }
 
 /// The page's view.
 pub struct RadialPage {
     library: Arc<RadialLibrary>,
     /// Why there are no menus to edit, if the service does not run.
-    problem: Option<SharedString>,
+    problem: Option<ServiceError>,
     /// Of the library.
     changes: Option<Task<()>>,
     menu: Option<MenuId>,
@@ -118,7 +115,7 @@ pub struct RadialPage {
     is_sheet: bool,
     /// The chip of the page is a field.
     is_renaming: bool,
-    removed: Option<Removed>,
+    removed: Option<Removed<RemovedItem>>,
     fields: Fields,
     /// The shortcut of [`Self::menu`]. Made anew for each menu, as it belongs to one.
     shortcut: Option<(MenuId, Entity<ShortcutField>)>,
@@ -173,7 +170,7 @@ impl Page for RadialPage {
             page_name: field("Name of the page", window, cx),
             label: field("Label", window, cx),
             arguments: field("None", window, cx),
-            search: field("Search", window, cx),
+            search: SearchField::state("actions", window, cx),
             size: cx.new(|_| {
                 SliderState::new()
                     .min(0.6)
@@ -386,7 +383,7 @@ impl RadialPage {
                     ));
                 }
             }
-            Err(error) => self.problem = Some(error.to_string().into()),
+            Err(error) => self.problem = Some(error),
         }
         self.refresh(cx);
     }
@@ -474,7 +471,12 @@ impl RadialPage {
         self.panel = panel;
         self.is_sheet = panel != Panel::Menu;
         if matches!(panel, Panel::Actions | Panel::Icons) {
+            let placeholder = match panel {
+                Panel::Icons => "Search icons\u{2026}",
+                _ => "Search actions\u{2026}",
+            };
             self.fields.search.update(cx, |search, cx| {
+                search.set_placeholder(placeholder, window, cx);
                 search.set_value("", window, cx);
                 search.focus(window, cx);
             });
@@ -936,30 +938,19 @@ impl RadialPage {
             return;
         };
         self.deselect(cx);
-        let end = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(UNDO).await;
-            // Fails when the page is gone.
-            let _ = this.update(cx, |this, cx| {
-                this.removed = None;
-                cx.notify();
-            });
-        });
-        self.removed = Some(Removed {
-            item,
-            page,
-            slot,
-            _end: end,
-        });
+        let gone = RemovedItem { item, page, slot };
+        self.removed = Some(Removed::new(gone, cx, |this, cx| {
+            this.removed = None;
+            cx.notify();
+        }));
     }
 
     /// Brings back the item that was removed last, to its slot if that is still empty.
     fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(Removed {
-            item, page, slot, ..
-        }) = self.removed.take()
-        else {
+        let Some(removed) = self.removed.take() else {
             return;
         };
+        let RemovedItem { item, page, slot } = removed.what;
         let id = item.id.clone();
         let added = self.edit(
             |library| match library.add_item(&page, Some(slot), item.clone()) {

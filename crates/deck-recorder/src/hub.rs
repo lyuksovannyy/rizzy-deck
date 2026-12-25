@@ -1,15 +1,16 @@
 //! Keeps sources open while somebody uses them, and remembers their most recent media.
 //!
 //! Each source has a thread that opens it, empties its channel, and opens it again when it ends or
-//! fails, unless it was refused. Users ask for the picture or the sound at a time, never for the newest: everything the
-//! recorder makes lags a little behind the clock, so that what belongs to a moment has arrived when
-//! that moment is drawn, however long each source takes to deliver.
+//! fails, unless it was refused or the permission for it was taken back. Users ask for the picture or
+//! the sound at a time, never for the newest: everything the recorder makes lags a little behind the
+//! clock, so that what belongs to a moment has arrived when that moment is drawn, however long each
+//! source takes to deliver.
 
 use crate::audio::{SampleGrid, Stereo};
 use crate::error::SourceError;
 use crate::events::{Events, RecorderEvent};
 use crate::scene::SourceSpec;
-use crate::source::SourceProvider;
+use crate::source::{SourceEnd, SourceProvider};
 use deck_core::media::{AudioChunk, MediaClock, SourceId, VideoFrame};
 use flume::{Receiver, RecvTimeoutError, Selector, Sender};
 use parking_lot::Mutex;
@@ -203,9 +204,8 @@ impl SourceHub {
                     if stream.size.is_some() {
                         state.lock().size = stream.size;
                     }
-                    Ok(drain(&stream.frames, wake, |frame| {
-                        state.lock().push(frame)
-                    }))
+                    let any = drain(&stream.frames, wake, |frame| state.lock().push(frame));
+                    Ok(End::of(any, wake, stream.end))
                 },
                 move |failure| ending.lock().end(MediaClock::now(), failure),
             );
@@ -231,11 +231,12 @@ impl SourceHub {
                 wake,
                 move |wake| {
                     let stream = hub.inner.provider.open_audio(&id)?;
-                    Ok(drain(&stream.chunks, wake, |chunk: AudioChunk| {
+                    let any = drain(&stream.chunks, wake, |chunk: AudioChunk| {
                         let mut state = state.lock();
                         state.heard |= chunk.frames() > 0;
                         state.grid.push(&chunk);
-                    }))
+                    });
+                    Ok(End::of(any, wake, stream.end))
                 },
                 move |_| ending.lock().grid.end_input(),
             );
@@ -289,7 +290,7 @@ impl SourceHub {
         }
     }
 
-    /// Runs `open` again and again until `wake` is closed, which says whether anything came.
+    /// Runs `open` again and again until `wake` is closed, which says how the source ended.
     /// `ended` hears of every end and of the failure if it was one. Before anything else it waits for
     /// `before`, as many cameras can only be opened once at a time. The result is closed when the
     /// thread has ended.
@@ -298,7 +299,7 @@ impl SourceHub {
         name: String,
         before: Option<Receiver<()>>,
         wake: Receiver<Retry>,
-        mut open: impl FnMut(&Receiver<Retry>) -> Result<bool, SourceError> + Send + 'static,
+        mut open: impl FnMut(&Receiver<Retry>) -> Result<End, SourceError> + Send + 'static,
         mut ended: impl FnMut(Option<SourceError>) + Send + 'static,
     ) -> Receiver<()> {
         let events = self.inner.events.clone();
@@ -310,18 +311,41 @@ impl SourceHub {
                 let _ = before.recv();
             }
             let mut last_error = None;
+            let mut was_on = false;
             let mut pause = RETRY;
             while !wake.is_disconnected() {
                 let result = open(&wake);
                 if wake.is_disconnected() {
                     return;
                 }
-                ended(result.as_ref().err().cloned());
-                if matches!(result, Ok(true)) {
-                    pause = RETRY;
-                }
-                let error = result.err();
+                let error = match result {
+                    Err(error) => {
+                        ended(Some(error.clone()));
+                        Some(error)
+                    }
+                    Ok(End { any, why }) => {
+                        if any {
+                            pause = RETRY;
+                        }
+                        // One that will not come back by itself counts as one that failed.
+                        let (reason, refused) = match why {
+                            Some(error) if error.may_pass() => (Some(error.to_string()), None),
+                            refused => (None, refused),
+                        };
+                        ended(refused.clone());
+                        if any && refused.is_none() {
+                            log::info!("source {name} ended: {reason:?}");
+                            let source = name.clone();
+                            events.publish(RecorderEvent::SourceEnded { source, reason });
+                        }
+                        refused
+                    }
+                };
+                // That one is gone needs no second message after the one that it ended.
+                let is_known = was_on && matches!(error, Some(SourceError::NotFound(_)));
+                was_on = error.is_none();
                 if error != last_error
+                    && !is_known
                     && let Some(error) = &error
                 {
                     log::warn!("source {name}: {error}");
@@ -354,6 +378,22 @@ impl SourceHub {
             log::error!("cannot start a thread for a source: {error}");
         }
         end
+    }
+}
+
+/// How a source that could be opened ended.
+struct End {
+    /// Whether anything came from it.
+    any: bool,
+    why: Option<SourceError>,
+}
+
+impl End {
+    fn of(any: bool, wake: &Receiver<Retry>, why: Option<SourceEnd>) -> Self {
+        // Nobody is interested any more when `wake` is closed, and then it did not end by itself.
+        let why = why.filter(|_| !wake.is_disconnected());
+        let why = why.and_then(|why| why());
+        Self { any, why }
     }
 }
 
@@ -607,9 +647,87 @@ mod tests {
         });
         wait_for(|| window.is_settled());
         let event = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ended = RecorderEvent::SourceEnded {
+            source: "camera a".into(),
+            reason: None,
+        };
+        assert_eq!(event, ended);
+        let mut events = heard.iter().skip_while(|event| *event == ended);
+        let event = events.next().unwrap();
         assert!(
             matches!(event, RecorderEvent::SourceFailed { source, .. } if source == "window w")
         );
+    }
+
+    /// Shows one picture and is then ended by the desktop.
+    struct Withdrawn {
+        opened: Arc<AtomicUsize>,
+        why: Option<SourceError>,
+    }
+
+    impl SourceProvider for Withdrawn {
+        fn open_video(&self, _: &SourceSpec) -> Result<VideoStream, SourceError> {
+            if self.opened.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Err(SourceError::NotFound("window".into()));
+            }
+            let (tx, rx) = video_channel();
+            tx.send(frame(1, MediaClock::now())).unwrap();
+            let why = self.why.clone();
+            Ok(VideoStream::new(rx).with_end(|| why))
+        }
+
+        fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
+            Err(SourceError::NotFound(id.to_string()))
+        }
+    }
+
+    #[test]
+    fn a_source_the_user_stopped_sharing_stays_closed() {
+        let stopped = SourceError::Denied("sharing was stopped".into());
+        let provider = Withdrawn {
+            opened: Arc::default(),
+            why: Some(stopped.clone()),
+        };
+        let opened = provider.opened.clone();
+        let events = Events::new();
+        let heard = events.subscribe();
+        let hub = SourceHub::new(Arc::new(provider), events);
+        let spec = SourceSpec::Display { id: "a".into() };
+        let source = hub.video(&spec);
+        wait_for(|| source.status().error.is_some());
+        assert_eq!(source.status().error, Some(stopped.clone()));
+        assert!(source.frame_at(MediaClock::now()).is_none());
+        let event = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, RecorderEvent::SourceFailed { error, .. } if error == stopped));
+        thread::sleep(RETRY + Duration::from_millis(500));
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            1,
+            "opened without being asked"
+        );
+        hub.retry_video(&spec);
+        wait_for(|| opened.load(Ordering::SeqCst) == 2);
+    }
+
+    #[test]
+    fn the_end_of_a_source_is_told_once() {
+        let events = Events::new();
+        let heard = events.subscribe();
+        let provider = Withdrawn {
+            opened: Arc::default(),
+            why: Some(SourceError::Failed("it was unplugged".into())),
+        };
+        let opened = provider.opened.clone();
+        let hub = SourceHub::new(Arc::new(provider), events);
+        let source = hub.video(&SourceSpec::Camera { id: "a".into() });
+        wait_for(|| opened.load(Ordering::SeqCst) == 2 && source.status().error.is_some());
+        thread::sleep(Duration::from_millis(50));
+        let ended = RecorderEvent::SourceEnded {
+            source: "camera a".into(),
+            reason: Some("it was unplugged".into()),
+        };
+        // That it is not found afterwards says nothing new.
+        assert_eq!(heard.drain().collect::<Vec<_>>(), [ended]);
     }
 
     #[test]

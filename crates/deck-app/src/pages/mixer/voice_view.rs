@@ -4,9 +4,9 @@ use super::meter::MeterView;
 use super::voice::VoiceChanger;
 use super::widgets::{picker, report};
 use crate::bridge;
-use crate::services::{AudioNews, BindingId, OnConflict, Services};
+use crate::services::{AudioNews, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ShortcutField, ShortcutFieldEvent};
+use crate::ui::{EmptyState, ShortcutField};
 use deck_audio::ChannelId;
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -69,7 +69,7 @@ impl VoiceView {
             }),
         ];
         let mut this = Self {
-            field: Self::shortcut_field(&services, &voice, 0, window, cx),
+            field: Self::shortcut_field(&voice, 0, window, cx),
             services,
             voice,
             current: None,
@@ -163,34 +163,14 @@ impl VoiceView {
     }
 
     fn shortcut_field(
-        services: &Services,
         voice: &VoiceChanger,
         index: usize,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) -> Entity<ShortcutField> {
-        let name = voice.presets()[index].name.clone();
-        let command = VoiceChanger::command(&name);
-        let shortcut = services.shortcuts.of(&command);
-        let field = cx.new(|cx| {
-            ShortcutField::new(format!("Shortcut for {name}"), shortcut, window, cx)
-                .belonging_to(BindingId::Command(command.clone()))
-        });
-        cx.subscribe(&field, move |this, field, event, cx| {
-            if let ShortcutFieldEvent::Changed(shortcut) = event {
-                let shortcuts = &this.services.shortcuts;
-                if let Err(error) = shortcuts.bind(&command, *shortcut, OnConflict::Refuse) {
-                    let old = shortcuts.of(&command);
-                    field.update(cx, |field, cx| {
-                        field.set_value(old, cx);
-                        field.set_error(Some(error.to_string().into()), cx);
-                    });
-                }
-                this.refresh(cx);
-            }
-        })
-        .detach();
-        field
+        let name = &voice.presets()[index].name;
+        let label = format!("Shortcut for {name}");
+        ShortcutField::for_command(label, VoiceChanger::command(name), window, cx)
     }
 
     /// Puts a voice on.
@@ -471,8 +451,8 @@ impl Render for VoiceView {
         }
         if self.field_of != self.cursor {
             self.field_of = self.cursor;
-            let (services, voice) = (self.services.clone(), self.voice.clone());
-            self.field = Self::shortcut_field(&services, &voice, self.cursor, window, cx);
+            let voice = self.voice.clone();
+            self.field = Self::shortcut_field(&voice, self.cursor, window, cx);
         }
         let columns = self.columns();
         let count = self.voice.presets().len();

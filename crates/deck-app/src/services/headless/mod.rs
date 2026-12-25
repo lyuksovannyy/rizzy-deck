@@ -67,7 +67,7 @@ pub use radial::FakeRadial;
 pub use window::settle;
 
 use super::state::lock;
-use super::{Backends, GlobalKeys, Request, Services};
+use super::{Backends, GlobalKeys, PluginKit, Request, Services};
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
@@ -80,9 +80,9 @@ use deck_hotkeys::{
     HotkeyStatus, RawEvent,
 };
 use deck_input::Simulator;
-use deck_palette::PaletteDeps;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
+use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -183,6 +183,11 @@ impl Headless {
             soundpad: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::NullBackend)))),
             capture: Some(Arc::new(move || Ok(Arc::new(screens.clone())))),
+            // Never the Sunbird of the user.
+            plugin: Some(PluginKit {
+                home: self.services.paths.data_dir.join("sunbird"),
+                library: None,
+            }),
             recorder: true,
             camera: Some(Arc::new(self.camera.clone())),
             input: Some(Arc::new(move || {
@@ -244,6 +249,7 @@ pub(super) fn palette(
         apps: Catalog::fixed(Vec::new()),
         browsers: Catalog::fixed(Vec::new()),
         usage_file: None,
+        start: Start::default(),
     }
 }
 

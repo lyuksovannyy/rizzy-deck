@@ -89,23 +89,17 @@ impl Section for AiSettings {
 
     fn descriptors() -> Vec<SettingDescriptor> {
         let new = |key, title, kind| SettingDescriptor::new(Self::NAME, key, title, kind);
-        let presets = ProviderConfig::presets();
-        let ids: Vec<_> = presets.iter().map(|preset| preset.id.as_str()).collect();
         vec![
             // Text rather than a choice, because the user can add providers.
-            new("default_provider", "AI provider", SettingKind::Text)
-                .with_description(format!(
-                    "Which provider answers. Leave empty to use the first one that is ready. \
-                     Built in: {}.",
-                    ids.join(", ")
-                ))
+            new("default_provider", "Default provider", SettingKind::Text)
+                .with_description("Answers new chats and questions from the palette.")
                 .with_keywords(["ask ai", "claude", "chatgpt", "ollama", "backend"]),
-            new("default_model", "AI model", SettingKind::Text)
-                .with_description("Leave empty to use the provider's model.")
+            new("default_model", "Default model", SettingKind::Text)
+                .with_description("For the default provider only.")
                 .with_keywords(["llm"]),
-            new("system_prompt", "System prompt", SettingKind::Text)
-                .with_description("Instructions sent with every question.")
-                .with_keywords(["instructions", "persona"]),
+            new("system_prompt", "Instructions", SettingKind::Text)
+                .with_description("Sent with every question, before the chat.")
+                .with_keywords(["system prompt", "persona"]),
             new(
                 "max_tokens",
                 "Longest answer",
@@ -132,9 +126,9 @@ impl Section for AiSettings {
                 SettingKind::number_in(0.0, 86_400.0, 1.0, "s"),
             )
             .with_description("Give up when an answer takes this long. 0 means never."),
-            new("providers", "AI providers", SettingKind::List)
+            new("providers", "Providers", SettingKind::Entries)
                 .with_description("HTTP APIs, local servers and command line tools.")
-                .with_keywords(["api", "endpoint", "harness", "cli"]),
+                .with_keywords(["ai", "api", "endpoint", "harness", "cli"]),
         ]
     }
 }
@@ -253,6 +247,9 @@ pub struct AnthropicConfig {
     /// The environment variable with the key. Empty means `ANTHROPIC_API_KEY` or
     /// `ANTHROPIC_AUTH_TOKEN` for Anthropic's own server and none for any other.
     pub api_key_env: String,
+    /// Send the key although the address starts with `http://` and is not on this computer, see
+    /// [`sends_in_clear`](crate::sends_in_clear).
+    pub allow_unencrypted_key: bool,
     /// Let another Claude model answer when the chosen one's safety filter declines (the API's
     /// `fallbacks: "default"`, a beta feature). Only used with Anthropic's own server and with
     /// models that support it.
@@ -264,6 +261,7 @@ impl Default for AnthropicConfig {
         Self {
             base_url: "https://api.anthropic.com".to_owned(),
             api_key_env: String::new(),
+            allow_unencrypted_key: false,
             refusal_fallback: true,
         }
     }
@@ -281,6 +279,9 @@ pub struct OpenAiConfig {
     /// Whether requests without a key are pointless. A key is sent whenever there is one. Without
     /// this, a request without a model gets the server's first one that can chat.
     pub requires_key: bool,
+    /// Send the key although the address starts with `http://` and is not on this computer, see
+    /// [`sends_in_clear`](crate::sends_in_clear).
+    pub allow_unencrypted_key: bool,
 }
 
 impl Default for OpenAiConfig {
@@ -289,6 +290,7 @@ impl Default for OpenAiConfig {
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key_env: String::new(),
             requires_key: true,
+            allow_unencrypted_key: false,
         }
     }
 }
@@ -320,7 +322,8 @@ pub struct CommandConfig {
     /// The program and its arguments, with quotes where needed. No shell is involved.
     ///
     /// `{prompt}`, `{system}` and `{model}` are replaced inside arguments. Without `{prompt}` the
-    /// prompt is written to the standard input.
+    /// prompt is written to the standard input, which is better: other users of the computer can see
+    /// arguments. See [`check_command_line`](crate::check_command_line) for what is refused.
     pub command: String,
     /// What the command prints.
     pub format: OutputFormat,
@@ -366,8 +369,8 @@ impl ProviderConfig {
         let open_ai = |id: &str, name: &str, url: &str, requires_key: bool| {
             let config = OpenAiConfig {
                 base_url: url.to_owned(),
-                api_key_env: String::new(),
                 requires_key,
+                ..OpenAiConfig::default()
             };
             Self::new(id, name, BackendConfig::OpenAi(config))
         };

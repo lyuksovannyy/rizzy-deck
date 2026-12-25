@@ -62,6 +62,24 @@ pub enum AiError {
         /// What is wrong.
         reason: String,
     },
+    /// The key would go over the network unencrypted, which the settings do not allow.
+    #[error(
+        "the key of {provider} was not sent: its address starts with http://, so others on the \
+         network could read it"
+    )]
+    UnencryptedKey {
+        /// The provider's name.
+        provider: String,
+    },
+    /// The tool cannot be held to the access the settings give it, so it is not started.
+    #[error("{provider} was not started. {note}")]
+    NotRestrictable {
+        /// The provider's name.
+        provider: String,
+        /// Why, and what to choose instead, see
+        /// [`HarnessKind::access_note`](crate::HarnessKind::access_note).
+        note: String,
+    },
     /// The server answered with an error status, or reported one inside an answer.
     #[error("the server answered {status}: {message}")]
     Http {
@@ -116,41 +134,6 @@ pub enum AiError {
 }
 
 impl AiError {
-    /// Whether entering another API key could help.
-    pub fn is_auth(&self) -> bool {
-        matches!(
-            self,
-            Self::MissingKey { .. }
-                | Self::Http {
-                    status: 401 | 403,
-                    ..
-                }
-        )
-    }
-
-    /// Whether sending the same request again later could work.
-    pub fn is_transient(&self) -> bool {
-        match self {
-            Self::RateLimited { .. } | Self::Network(_) | Self::Timeout(_) => true,
-            Self::Http { status, .. } => *status == 408 || *status >= 500,
-            Self::Stream { kind, .. } => matches!(
-                kind.as_deref(),
-                Some(
-                    "overloaded_error"
-                        | "api_error"
-                        | "timeout_error"
-                        | "server_error"
-                        // OpenRouter's names.
-                        | "provider_overloaded"
-                        | "provider_unavailable"
-                        | "server"
-                        | "timeout"
-                )
-            ),
-            _ => false,
-        }
-    }
-
     pub(crate) fn no_model(provider: &str) -> Self {
         Self::InvalidConfig {
             provider: provider.to_owned(),

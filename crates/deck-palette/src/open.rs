@@ -3,7 +3,7 @@
 //! | OS | Addresses and files | Showing a file | Status |
 //! |---|---|---|---|
 //! | Linux | `xdg-open`, or else `gio open` | `org.freedesktop.FileManager1` through `dbus-send`, or else the directory | runs here |
-//! | Windows | `ShellExecuteW` | `explorer /select` | not run on this OS yet |
+//! | Windows | Explorer, or else `ShellExecuteW` | `explorer /select` | not run on this OS yet |
 //! | macOS | `/usr/bin/open` | `open -R` | not run on this OS yet |
 
 use crate::browsers::BrowserId;
@@ -178,10 +178,19 @@ fn start_and_watch(command: &mut Command) -> Result<Option<ExitStatus>, OpenErro
 }
 
 fn launch(line: &CommandLine) -> Result<(), OpenError> {
+    let home = std::env::home_dir();
+    let dir = line.cwd.as_ref().or(home.as_ref()).filter(|d| d.is_dir());
+    // Without a file of this name, starting it here tells what is wrong.
+    #[cfg(windows)]
+    if Path::new(&line.program).is_file() {
+        let dir = dir.map(PathBuf::as_path);
+        if crate::windows_shell::start(Path::new(&line.program), &line.args, dir) {
+            return Ok(());
+        }
+    }
     let mut command = Command::new(&line.program);
     command.args(&line.args);
-    let home = std::env::home_dir();
-    if let Some(dir) = line.cwd.as_ref().or(home.as_ref()).filter(|d| d.is_dir()) {
+    if let Some(dir) = dir {
         command.current_dir(dir);
     }
     leave(start(&mut command)?);
@@ -302,8 +311,7 @@ mod platform {
     ];
 
     pub fn in_terminal(line: &CommandLine) -> Result<CommandLine, OpenError> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let dirs = deck_core::executables::directories();
         let favorite = std::env::var("TERMINAL").ok();
         wrap(line, favorite.as_deref(), |program| {
             crate::apps::xdg::find_program(program, &dirs).is_some()

@@ -161,14 +161,18 @@ pub(crate) enum RtSource {
 }
 
 impl RtSource {
-    /// Overwrites `out` with the next block.
-    pub fn read(&mut self, out: &mut [f32], channels: usize, now: Duration) {
+    /// Overwrites `out` with the next block, and returns whether there was any audio for it.
+    pub fn read(&mut self, out: &mut [f32], channels: usize, now: Duration) -> bool {
         match self {
-            Self::Silence => out.fill(0.0),
-            Self::Tone(tone) => tone.fill(out, channels),
-            Self::Ring(reader) => {
-                reader.read(out, now);
+            Self::Silence => {
+                out.fill(0.0);
+                false
             }
+            Self::Tone(tone) => {
+                tone.fill(out, channels);
+                true
+            }
+            Self::Ring(reader) => reader.read(out, now),
         }
     }
 

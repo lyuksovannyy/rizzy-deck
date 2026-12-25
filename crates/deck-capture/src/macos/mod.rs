@@ -2,7 +2,8 @@
 //!
 //! Not run on this OS yet; it is checked by the compiler only.
 //!
-//! Needs macOS 12.3, the first version with ScreenCaptureKit. The frameworks call back on dispatch
+//! Needs macOS 14.2, like the whole application: `deck-audio` links to functions that are new there.
+//! ScreenCaptureKit itself is older. The frameworks call back on dispatch
 //! queues of their own. The callbacks only pass the newest pixel buffer on; the capture thread
 //! does the rest, so that a slow conversion never holds a queue of the OS.
 //!

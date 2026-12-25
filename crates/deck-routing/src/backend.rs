@@ -14,6 +14,9 @@ pub enum GraphEvent {
     Disconnected,
     /// The audio server is back.
     Connected,
+    /// What stood in the way of devices or moves is different now: the user has given or refused a
+    /// permission, for example. What failed before may work.
+    ProblemsChanged,
 }
 
 /// What became of a request to move a stream.
@@ -82,6 +85,15 @@ pub trait RoutingBackend: Send + Sync {
     /// [`RoutingError::NotApplied`] if it did not. A stream that is connected to nothing is only
     /// told where to go; that is [`MoveOutcome::Pending`].
     fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome>;
+
+    /// Why no stream gets to a device, although [`move_stream`](Self::move_stream) or
+    /// [`set_default`](Self::set_default) agreed to it: the user was asked for a permission and has
+    /// refused, for example. `None` if all is well or not known yet. Cheap.
+    /// [`GraphEvent::ProblemsChanged`] tells when to ask again.
+    fn device_problem(&self, device: NodeId) -> Option<RoutingError> {
+        let _ = device;
+        None
+    }
 
     /// Sets the level of a device or stream; 1.0 is 100 percent. More than the highest level in
     /// [`Capabilities`] is an error.

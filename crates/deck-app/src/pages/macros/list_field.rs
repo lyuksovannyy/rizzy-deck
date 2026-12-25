@@ -203,7 +203,7 @@ impl ListField {
             let _ = list.update(cx, |list, cx| {
                 list.set_choices(first.into_iter().chain(found.choices).collect(), cx);
                 if let Some(problem) = found.problem {
-                    let problem = super::editor::sentence(&problem);
+                    let problem = crate::services::sentence(&problem);
                     list.set_note(format!("Open windows are not listed. {problem} {note}"), cx);
                 }
             });

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Names a device across restarts: the audio host, a colon, and the host's own stable name.
@@ -50,6 +50,9 @@ pub enum DeviceSelection {
     None,
     /// Whatever the system's default is, now and after it changes.
     Default,
+    /// What the system's default output plays, now and after it changes. Only for recording, and only
+    /// where the system offers it as a [loopback](DeviceInfo::is_loopback) input.
+    DefaultLoopback,
     /// This one. While it is unplugged the stream waits for it; no other device takes its place.
     Id(DeviceId),
 }
@@ -75,10 +78,24 @@ pub struct DeviceInfo {
     pub direction: Direction,
     /// Whether it is the system's default for its direction.
     pub is_default: bool,
-    /// Whether it records what another device plays, as PulseAudio's monitor sources do.
+    /// Whether it records what applications play, as PulseAudio's monitor sources do. On Windows
+    /// every output has such an input with the same id, on macOS every one that does not record, and
+    /// both have one for all of them, [`DESKTOP_SOUND`](crate::DESKTOP_SOUND).
     pub is_loopback: bool,
     /// The format it runs in, if it told.
     pub format: Option<AudioFormat>,
+}
+
+impl DeviceInfo {
+    /// Whether this is the sound of other applications in a form to offer to the user, as on Windows
+    /// and macOS. The monitors of PulseAudio are not, one for each output of the system and of the
+    /// deck, nor are the taps behind the mixer channels on macOS.
+    pub fn is_system_sound(&self) -> bool {
+        let id = self.id.as_str();
+        self.is_loopback
+            && (id.starts_with("coreaudio") || id.starts_with("wasapi"))
+            && !id.starts_with("coreaudio:rizzy-deck-tap/")
+    }
 }
 
 /// The devices present at one moment.
@@ -106,8 +123,21 @@ impl DeviceList {
         match wanted {
             DeviceSelection::None => None,
             DeviceSelection::Default => self.default_device(direction),
+            DeviceSelection::DefaultLoopback if direction == Direction::Input => {
+                self.loopback_of(&self.default_device(Direction::Output)?.id)
+            }
+            DeviceSelection::DefaultLoopback => None,
             DeviceSelection::Id(id) => self.find(direction, id),
         }
+    }
+
+    /// The input that records what an output plays: PulseAudio calls it like the output with
+    /// `.monitor` behind it, and elsewhere it has the same id.
+    pub fn loopback_of(&self, output: &DeviceId) -> Option<&DeviceInfo> {
+        self.of(Direction::Input).find(|device| {
+            let id = device.id.as_str();
+            device.is_loopback && id.strip_suffix(".monitor").unwrap_or(id) == output.as_str()
+        })
     }
 }
 
@@ -133,11 +163,17 @@ impl OpenStream {
 /// An audio system. All methods are called from one normal thread and may block for a few seconds
 /// at most.
 ///
-/// [`CpalBackend`](crate::CpalBackend) is the real one; [`NullBackend`] has no devices, and tests
+/// [`SystemBackend`](crate::SystemBackend) is the real one; [`NullBackend`] has no devices, and tests
 /// bring their own.
 pub trait Backend: Send {
     /// The devices present now. Called about once a second, so it should be cheap.
     fn devices(&mut self) -> Result<DeviceList, AudioError>;
+
+    /// Whether a stream on this device may stop calling back while there is nothing to hear, so that
+    /// a pause is no sign of trouble.
+    fn may_pause(&self, _: &DeviceInfo) -> bool {
+        false
+    }
 
     /// The format a stream on this device should use.
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError>;
@@ -210,6 +246,8 @@ pub struct StreamHealth {
     xruns: AtomicU64,
     fault: AtomicU8,
     thread: AtomicI64,
+    /// Whether it is normal that no audio comes for a while.
+    pausing: AtomicBool,
 }
 
 impl StreamHealth {
@@ -221,6 +259,16 @@ impl StreamHealth {
     /// The stream is broken; the engine closes it and opens it again.
     pub fn report_fault(&self, fault: StreamFault) {
         self.fault.store(fault as u8, Ordering::Release);
+    }
+
+    /// The device delivers nothing while there is nothing to record, so silence is no sign of a
+    /// stream that has died.
+    pub fn set_pausing(&self) {
+        self.pausing.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn may_pause(&self) -> bool {
+        self.pausing.load(Ordering::Relaxed)
     }
 
     pub(crate) fn fault(&self) -> Option<StreamFault> {
@@ -313,6 +361,23 @@ impl PlaybackFeed {
         self.reader.read(samples, now);
     }
 
+    /// Lets the device pause until there is sound, after which [`Self::wake`] must be called; false if
+    /// there is sound already.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sleep(&mut self) -> bool {
+        self.reader.sleep()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake(&mut self) {
+        self.reader.wake();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stats(&self) -> &Arc<RingStats> {
+        self.reader.stats()
+    }
+
     /// Where the stream reports trouble.
     pub fn health(&self) -> &Arc<StreamHealth> {
         &self.health
@@ -374,12 +439,60 @@ mod tests {
     }
 
     #[test]
+    fn the_loopback_of_the_default_output_is_followed() {
+        let loopback = |id: &str| DeviceInfo {
+            is_loopback: true,
+            ..device(id, Direction::Input, false)
+        };
+        let list = |default: &str| {
+            DeviceList(vec![
+                device("pulseaudio:a", Direction::Output, default == "a"),
+                device("wasapi:b", Direction::Output, default == "b"),
+                device("wasapi:b", Direction::Input, true),
+                loopback("wasapi:b"),
+                loopback("pulseaudio:a.monitor"),
+            ])
+        };
+        let find = |default: &str, direction| {
+            let list = list(default);
+            let found = list.resolve(direction, &DeviceSelection::DefaultLoopback);
+            found.map(|device| (device.id.to_string(), device.is_loopback))
+        };
+        let input = Direction::Input;
+        assert_eq!(
+            find("a", input),
+            Some(("pulseaudio:a.monitor".into(), true))
+        );
+        assert_eq!(find("b", input), Some(("wasapi:b".into(), true)));
+        assert_eq!(find("none", input), None);
+        assert_eq!(find("a", Direction::Output), None);
+    }
+
+    #[test]
     fn ids_keep_colons_of_the_host_part() {
         assert_eq!(
             DeviceId::new("alsa:hw:CARD=0,DEV=0").name(),
             "hw:CARD=0,DEV=0"
         );
         assert_eq!(DeviceId::new("plain").name(), "plain");
+    }
+
+    #[test]
+    fn the_sound_of_applications_is_offered_where_it_makes_sense() {
+        let offered = |id| {
+            let mut device = device(id, Direction::Input, false);
+            device.is_loopback = true;
+            device.is_system_sound()
+        };
+        assert!(offered(crate::DESKTOP_SOUND));
+        assert!(offered("coreaudio-tap:system"));
+        assert!(offered("coreaudio:BuiltInSpeakerDevice"));
+        assert!(!offered(
+            "coreaudio:rizzy-deck-tap/7/rizzy_deck.channel.music"
+        ));
+        assert!(offered("wasapi:{0.0.0.00000000}.{speakers}"));
+        assert!(!offered("pulseaudio:speakers.monitor"));
+        assert!(!device("coreaudio:mic", Direction::Input, true).is_system_sound());
     }
 
     #[test]

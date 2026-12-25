@@ -6,6 +6,7 @@
 //! The source reader works asynchronously: it calls back with every sample, from a thread of its
 //! own. Waiting for one can therefore be interrupted, even if the camera has stalled.
 
+use super::mf_api::{self, Api};
 use super::{Com, explain, from_ticks, performance_now};
 use crate::convert::{Layout, RawImage, YuvColor};
 use crate::error::CaptureError;
@@ -27,9 +28,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
-    MFNominalRange_0_255, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_I420,
+    MF_SOURCE_READERF_ERROR, MFMediaType_Video, MFNominalRange_0_255, MFVideoFormat_I420,
     MFVideoFormat_L8, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_RGB24,
     MFVideoFormat_RGB32, MFVideoFormat_UYVY, MFVideoFormat_YUY2, MFVideoTransferMatrix_BT709,
 };
@@ -65,28 +64,24 @@ fn failed(context: &'static str) -> impl Fn(windows::core::Error) -> CaptureErro
 
 /// Media Foundation, started for as long as this lives.
 struct MediaFoundation {
+    api: &'static Api,
     _com: Com,
 }
 
 impl MediaFoundation {
     fn new() -> Result<Self, CaptureError> {
+        let api = mf_api::api()?;
         let com = Com::new();
-        // SAFETY: balanced by `drop`.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(|error| {
-            // The N editions of Windows come without it.
-            CaptureError::backend(
-                "Media Foundation is missing; install the Media Feature Pack",
-                error,
-            )
-        })?;
-        Ok(Self { _com: com })
+        api.start()
+            .map_err(|error| CaptureError::backend("cannot start Media Foundation", error))?;
+        Ok(Self { api, _com: com })
     }
 }
 
 impl Drop for MediaFoundation {
     fn drop(&mut self) {
-        // SAFETY: matches the successful start. All objects were made after and dropped before.
-        let _ = unsafe { MFShutdown() };
+        // Matches the successful start. All objects were made after and dropped before.
+        self.api.shut_down();
     }
 }
 
@@ -95,13 +90,6 @@ struct Camera {
     /// The symbolic link of the device, which survives a restart.
     id: String,
     name: String,
-}
-
-fn attributes(size: u32) -> windows::core::Result<IMFAttributes> {
-    let mut attributes = None;
-    // SAFETY: writes one pointer to a local variable.
-    unsafe { MFCreateAttributes(&mut attributes, size) }?;
-    attributes.ok_or_else(windows::core::Error::empty)
 }
 
 fn string(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
@@ -119,20 +107,18 @@ fn string(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
     }
 }
 
-fn list(_running: &MediaFoundation) -> Result<Vec<Camera>, CaptureError> {
+fn list(running: &MediaFoundation) -> Result<Vec<Camera>, CaptureError> {
     let fail = failed("listing cameras");
-    let filter = attributes(1).map_err(&fail)?;
-    let mut array: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count = 0;
+    let filter = running.api.attributes(1).map_err(&fail)?;
     // SAFETY: the OS allocates an array of `count` interface pointers, each with a reference that
     // is moved out here, and the array itself is freed afterwards.
     let devices: Vec<IMFActivate> = unsafe {
-        filter
+        let (array, count) = filter
             .SetGUID(
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
             )
-            .and_then(|()| MFEnumDeviceSources(&filter, &mut array, &mut count))
+            .and_then(|()| running.api.device_sources(&filter))
             .map_err(&fail)?;
         if array.is_null() {
             return Ok(Vec::new());
@@ -225,18 +211,18 @@ struct OpenCamera {
 }
 
 impl OpenCamera {
-    fn new(camera: &Camera) -> Result<Self, CaptureError> {
+    fn new(api: &Api, camera: &Camera) -> Result<Self, CaptureError> {
         let (tx, events) = flume::unbounded();
         let callback: IMFSourceReaderCallback = Callback { events: tx }.into();
         let fail = failed("opening the camera");
         // SAFETY: calls on valid objects.
         unsafe {
             let source: IMFMediaSource = camera.activate.ActivateObject().map_err(&fail)?;
-            let options = attributes(2).map_err(&fail)?;
+            let options = api.attributes(2).map_err(&fail)?;
             let reader = options
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
                 .and_then(|()| options.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback))
-                .and_then(|()| MFCreateSourceReaderFromMediaSource(&source, &options));
+                .and_then(|()| api.source_reader(&source, &options));
             match reader {
                 Ok(reader) => Ok(Self {
                     source,
@@ -330,7 +316,7 @@ pub(super) fn cameras() -> Result<Vec<CaptureSource>, CaptureError> {
         .map(|camera| {
             // A camera that is in use is listed without its modes.
             let mut formats = Vec::new();
-            if let Ok(open) = OpenCamera::new(camera) {
+            if let Ok(open) = OpenCamera::new(running.api, camera) {
                 for (_, format) in open.modes() {
                     if !formats.contains(&format) {
                         formats.push(format);
@@ -353,7 +339,7 @@ pub(super) fn ffmpeg_input(
     let running = MediaFoundation::new()?;
     let camera = find(&running, id)?;
     // A camera that is in use does not tell its modes, but then ffmpeg cannot open it either.
-    let formats: Vec<CameraFormat> = OpenCamera::new(&camera)
+    let formats: Vec<CameraFormat> = OpenCamera::new(running.api, &camera)
         .map(|open| open.modes().into_iter().map(|(_, format)| format).collect())
         .unwrap_or_default();
     let format = options.ffmpeg_camera_mode(&formats).map(|mut format| {
@@ -374,8 +360,8 @@ pub(super) fn open(id: &str, options: &CaptureOptions) -> Result<CaptureStream, 
     let (id, chosen) = (id.to_owned(), options.clone());
     spawn(Backend::MediaFoundation, options, move |sink, stop| {
         let running = MediaFoundation::new()?;
-        let camera = OpenCamera::new(&find(&running, &id)?)?;
-        select_mode(&camera, &chosen)?;
+        let camera = OpenCamera::new(running.api, &find(&running, &id)?)?;
+        select_mode(running.api, &camera, &chosen)?;
         sink.ready();
         let result = stream(&camera, sink, stop);
         camera.flush();
@@ -384,7 +370,11 @@ pub(super) fn open(id: &str, options: &CaptureOptions) -> Result<CaptureStream, 
 }
 
 /// Switches the camera to the best mode, and the reader to deliver it unchanged if we can read it.
-fn select_mode(camera: &OpenCamera, options: &CaptureOptions) -> Result<(), CaptureError> {
+fn select_mode(
+    api: &Api,
+    camera: &OpenCamera,
+    options: &CaptureOptions,
+) -> Result<(), CaptureError> {
     let modes = camera.modes();
     let formats: Vec<CameraFormat> = modes.iter().map(|(_, format)| format.clone()).collect();
     let chosen = options
@@ -405,7 +395,7 @@ fn select_mode(camera: &OpenCamera, options: &CaptureOptions) -> Result<(), Capt
                 .SetCurrentMediaType(STREAM, None, native)
                 .map_err(fail);
         }
-        let output = MFCreateMediaType().map_err(&fail)?;
+        let output = api.media_type().map_err(&fail)?;
         output
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
             .and_then(|()| output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32))

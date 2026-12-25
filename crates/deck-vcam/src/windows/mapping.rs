@@ -1,18 +1,14 @@
 //! Named shared memory.
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    LocalFree,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result};
 
 /// Shared memory, mapped for reading and writing until it is dropped.
 pub(super) struct Mapping {
@@ -31,7 +27,15 @@ impl Mapping {
     ///
     /// The access list: everything for the system, its camera service (local service) and
     /// administrators, reading and writing for whoever sits at the computer.
+    #[cfg(feature = "camera-source")]
     pub fn create_for_users(name: PCWSTR, size: usize) -> Result<Self> {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+        use windows::core::w;
+
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: the string is valid, and the result is freed below.
         unsafe {

@@ -5,7 +5,8 @@
 
 use deck_ai::{
     AiError, AiSettings, AnthropicConfig, BackendConfig, ChatEvent, ChatHandle, ChatRequest,
-    Detector, Message, OpenAiConfig, ProviderConfig, Registry, Secrets, StopReason, TimeoutKind,
+    Detector, KeySource, Message, OpenAiConfig, ProviderConfig, Readiness, Registry, Secrets,
+    StopReason, TimeoutKind,
 };
 use deck_core::{flume, paths::Paths, serde_json::Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -73,7 +74,8 @@ impl Server {
             for chunk in transcript.as_bytes().chunks(37) {
                 send_chunk(stream, chunk);
             }
-            stream.write_all(b"0\r\n\r\n").unwrap();
+            // The client may be gone, because it had the whole answer before this.
+            let _ = stream.write_all(b"0\r\n\r\n");
         })
     }
 
@@ -164,6 +166,7 @@ fn registry(url: &str, change: impl FnOnce(&mut AiSettings)) -> (tempfile::TempD
         base_url: format!("{url}/v1"),
         api_key_env: "OPENAI_API_KEY".into(),
         requires_key: false,
+        ..OpenAiConfig::default()
     });
     let mut settings = AiSettings {
         system_prompt: "Be brief.".into(),
@@ -191,12 +194,14 @@ fn ask(server: &Server, provider: &str) -> ChatHandle {
 fn anthropic_answer() {
     let server = Server::sse(include_str!("fixtures/anthropic.sse"));
     let (_dir, registry) = registry(&server.url, |_| {});
-    let request = ChatRequest::new(vec![
-        Message::user("one"),
-        Message::assistant("two"),
-        Message::user("three"),
-    ])
-    .with_temperature(0.5);
+    let request = ChatRequest {
+        temperature: Some(0.5),
+        ..ChatRequest::new(vec![
+            Message::user("one"),
+            Message::assistant("two"),
+            Message::user("three"),
+        ])
+    };
     let reply = registry.chat(Some("a"), request).unwrap().wait().unwrap();
     assert_eq!(reply.text, "17 × 23 = 391.");
     assert_eq!(reply.completion.stop, StopReason::EndTurn);
@@ -255,7 +260,6 @@ fn anthropic_error_in_the_stream() {
         kind: Some("overloaded_error".into()),
         message: "Overloaded".into(),
     };
-    assert!(error.is_transient());
     assert_eq!(
         events,
         [ChatEvent::TextDelta("Hal".into()), ChatEvent::Error(error)]
@@ -342,7 +346,6 @@ fn status_errors() {
         ),
         "o",
     );
-    assert!(unauthorized.is_auth());
     assert!(!format!("{unauthorized} {unauthorized:?}").contains(KEY));
     assert_eq!(
         unauthorized,
@@ -366,7 +369,7 @@ fn status_errors() {
     );
     let quota = r#"{"error":{"message":"no credit","type":"insufficient_quota","code":"insufficient_quota"}}"#;
     let quota = error("429 Too Many Requests", "", quota, "o");
-    assert!(matches!(quota, AiError::Http { status: 429, .. }) && !quota.is_transient());
+    assert!(matches!(quota, AiError::Http { status: 429, .. }));
     assert_eq!(
         error("502 Bad Gateway", "", "<html>nginx</html>", "a"),
         AiError::Http {
@@ -673,4 +676,65 @@ fn model_lists() {
     assert_eq!(list, [("m".to_owned(), "m".to_owned())]);
     assert_eq!(line, "GET /v1/models HTTP/1.1");
     assert!(models(r#"{"object":"list","data":null}"#, "o").0.is_empty());
+}
+
+/// The address is not on this computer, so nothing is sent: the test fails if it tries to.
+#[test]
+fn a_key_is_not_sent_in_clear() {
+    let set = |url: &str, allowed: bool, key: bool| {
+        let (dir, registry) = registry("http://192.0.2.1:9", |settings| {
+            for provider in &mut settings.providers {
+                match &mut provider.backend {
+                    BackendConfig::Anthropic(own) => {
+                        own.base_url = url.into();
+                        own.api_key_env = String::new();
+                        own.allow_unencrypted_key = allowed;
+                    }
+                    BackendConfig::OpenAi(own) => {
+                        own.base_url = url.into();
+                        own.api_key_env = String::new();
+                        own.allow_unencrypted_key = allowed;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if key {
+            registry.secrets().set("a", "k").unwrap();
+            registry.secrets().set("o", "k").unwrap();
+        }
+        (dir, registry)
+    };
+    for id in ["a", "o"] {
+        let readiness = |url: &str, allowed: bool| {
+            let (_dir, registry) = set(url, allowed, true);
+            registry.get(id).unwrap().readiness()
+        };
+        for url in [
+            "http://192.0.2.1:9",
+            "http://box.local/v1",
+            "http://192.168.1.5:80",
+        ] {
+            let refused = AiError::UnencryptedKey {
+                provider: id.to_uppercase(),
+            };
+            assert_eq!(readiness(url, false), Readiness::NotReady(refused.clone()));
+            let (_dir, registry) = set(url, false, true);
+            let asked = registry.chat(Some(id), ChatRequest::ask("hi").with_model("m"));
+            let error = asked.and_then(|chat| chat.wait().map(drop)).unwrap_err();
+            assert_eq!(error, refused);
+            assert_eq!(readiness(url, true), Readiness::Key(KeySource::File));
+        }
+        for url in [
+            "https://example.com",
+            "http://127.0.0.1:9",
+            "http://localhost:9",
+        ] {
+            assert_eq!(readiness(url, false), Readiness::Key(KeySource::File));
+        }
+    }
+    // Without a key, there is nothing to protect.
+    let (_dir, registry) = set("http://192.0.2.1:9", false, false);
+    let open = registry.get("o").unwrap().readiness();
+    assert!(matches!(open, Readiness::Server(_)), "{open:?}");
 }

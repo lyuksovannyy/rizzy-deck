@@ -1,17 +1,34 @@
-//! The Windows shell API: opening things and listing `shell:AppsFolder`. Not run on this OS yet.
+//! The Windows shell API: opening things, listing `shell:AppsFolder`, and icons of files. Not run on
+//! this OS yet.
+//!
+//! What is opened is started by Explorer and not by this process where possible, as if the user had
+//! started it. The deck records the sound of the desktop without itself and all that it started, so
+//! a player started here would be missing otherwise; and it would have administrator rights if the
+//! deck has.
 #![allow(unsafe_code)]
 
 use crate::open::OpenError;
 use std::ffi::OsStr;
+use std::path::Path;
+use windows::Win32::Foundation::{E_FAIL, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP,
+};
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
-    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    BHID_EnumItems, CSIDL_DESKTOP, FOLDERID_AppsFolder, IEnumShellItems, IShellBrowser,
+    IShellDispatch2, IShellFolderViewDual, IShellItem, IShellItemImageFactory, IShellWindows,
+    KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHGetKnownFolderItem, SID_STopLevelBrowser,
+    SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteW, ShellWindows,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
+use windows::core::{BSTR, HSTRING, Interface, PCWSTR, Result, w};
 
 /// Runs `job` on a thread of its own in a single-threaded COM apartment, as shell extensions need,
 /// whatever the calling thread uses.
@@ -32,6 +49,72 @@ fn in_apartment<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> 
     thread.ok()?.join().ok()
 }
 
+/// The automation object of the Explorer that has the desktop. An error if there is none, as with
+/// another shell.
+fn explorer() -> Result<IShellDispatch2> {
+    let location = VARIANT::from(CSIDL_DESKTOP as i32);
+    let mut window = 0;
+    // SAFETY: COM is initialized on this thread by `in_apartment`; the arguments live through the
+    // calls, and the interfaces are released when dropped.
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let desktop: IServiceProvider = windows
+            .FindWindowSW(
+                &location,
+                &VARIANT::default(),
+                SWC_DESKTOP,
+                &mut window,
+                SWFO_NEEDDISPATCH,
+            )?
+            .cast()?;
+        let browser: IShellBrowser = desktop.QueryService(&SID_STopLevelBrowser)?;
+        let view = browser.QueryActiveShellView()?;
+        let background: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+        let folder: IShellFolderViewDual = background.cast()?;
+        folder.Application()?.cast()
+    }
+}
+
+/// Has Explorer open `file`. It takes the request without telling how it went, and shows what goes
+/// wrong itself.
+fn open_through_explorer(file: &HSTRING, arguments: &str, directory: &str) -> Result<()> {
+    let explorer = explorer()?;
+    let text = |text: &str| match text {
+        "" => VARIANT::default(),
+        text => VARIANT::from(text),
+    };
+    // SAFETY: the arguments live through the calls.
+    unsafe {
+        // Explorer has no window in front, so that of the program would open behind the others.
+        if let Err(error) = AllowSetForegroundWindow(ASFW_ANY) {
+            log::debug!("a program may open behind other windows: {error}");
+        }
+        explorer.ShellExecute(
+            &BSTR::from_wide(file),
+            &text(arguments),
+            &text(directory),
+            &VARIANT::default(),
+            &VARIANT::from(SW_SHOWNORMAL.0),
+        )
+    }
+}
+
+/// Starts the program in this file as Explorer would. `false` if there is no Explorer to do it.
+pub fn start(program: &Path, args: &[String], directory: Option<&Path>) -> bool {
+    let file = HSTRING::from(program);
+    let arguments = deck_core::executables::join_arguments(args);
+    let directory = directory.map_or(String::new(), |dir| dir.to_string_lossy().into_owned());
+    let started = in_apartment(move || open_through_explorer(&file, &arguments, &directory));
+    match started {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            log::debug!("Explorer did not start {}: {error}", program.display());
+            false
+        }
+        None => false,
+    }
+}
+
 /// Opens a file, an address or a `shell:` path as Explorer would.
 pub fn execute(target: &OsStr) -> std::result::Result<(), OpenError> {
     let refused = |reason: String| OpenError::Refused {
@@ -40,6 +123,11 @@ pub fn execute(target: &OsStr) -> std::result::Result<(), OpenError> {
     };
     let file = HSTRING::from(target);
     let code = in_apartment(move || {
+        match open_through_explorer(&file, "", "") {
+            // More than any error.
+            Ok(()) => return 33,
+            Err(error) => log::debug!("Explorer did not open something: {error}"),
+        }
         // SAFETY: the strings are null-terminated and live through the call; the others may be null.
         let instance = unsafe {
             ShellExecuteW(
@@ -115,5 +203,94 @@ fn display_name(item: &IShellItem, form: SIGDN) -> Result<String> {
         let text = String::from_utf16_lossy(name.as_wide());
         CoTaskMemFree(Some(name.0 as *const _));
         Ok(text)
+    }
+}
+
+/// A picture with 4 bytes per pixel, blue first, colors multiplied with the opacity.
+pub struct Bitmap {
+    /// Pixels in a row.
+    pub width: u32,
+    /// Rows, the top one first.
+    pub height: u32,
+    /// The pixels without gaps.
+    pub pixels: Vec<u8>,
+}
+
+/// The icon Explorer shows for a file or an entry of `shell:AppsFolder`, `side` pixels or larger.
+/// Takes a while for a program that was not seen before.
+pub fn icon(target: &Path, side: u16) -> std::result::Result<Bitmap, OpenError> {
+    let refused = |reason: String| OpenError::Refused {
+        target: target.to_string_lossy().into_owned(),
+        reason,
+    };
+    let file = HSTRING::from(target);
+    in_apartment(move || load_icon(&file, i32::from(side)))
+        .ok_or_else(|| refused("the shell thread could not run".into()))?
+        .map_err(|error| refused(error.to_string()))
+}
+
+fn load_icon(file: &HSTRING, side: i32) -> Result<Bitmap> {
+    // SAFETY: COM is initialized on this thread by `in_apartment`; the name lives through the call,
+    // and the bitmap is ours to delete.
+    unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(file, None)?;
+        let size = SIZE { cx: side, cy: side };
+        let bitmap = item.GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)?;
+        let pixels = read_bitmap(bitmap);
+        let _ = DeleteObject(bitmap.into());
+        pixels
+    }
+}
+
+/// # Safety
+///
+/// `bitmap` is valid.
+unsafe fn read_bitmap(bitmap: HBITMAP) -> Result<Bitmap> {
+    let mut about = BITMAP::default();
+    // SAFETY: the bitmap is valid as the caller promised, `about` has the size given, `pixels` has
+    // room for all rows of 32 bits each, and the device context is deleted.
+    unsafe {
+        let size = size_of::<BITMAP>() as i32;
+        let about_place = (&raw mut about).cast();
+        if GetObjectW(bitmap.into(), size, Some(about_place)) == 0
+            || !(1..=1024).contains(&about.bmWidth)
+            || !(1..=1024).contains(&about.bmHeight)
+        {
+            return Err(E_FAIL.into());
+        }
+        let (width, height) = (about.bmWidth as u32, about.bmHeight as u32);
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: about.bmWidth,
+                // Negative is the top row first.
+                biHeight: -about.bmHeight,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let context = CreateCompatibleDC(None);
+        let rows = GetDIBits(
+            context,
+            bitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(context);
+        if rows != about.bmHeight {
+            return Err(E_FAIL.into());
+        }
+        Ok(Bitmap {
+            width,
+            height,
+            pixels,
+        })
     }
 }

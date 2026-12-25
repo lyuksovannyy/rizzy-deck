@@ -31,6 +31,7 @@ windows-core = "0.62.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
+deck-macos = { path = "../deck-macos" }
 libc = "0.2"
 
 [dev-dependencies]

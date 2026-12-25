@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The code of the Windows camera component, for the example of that name and nothing else: it imports
+# Media Foundation, which the N editions of Windows do not have.
+camera-source = []
+
 [dependencies]
 deck-core = { path = "../deck-core" }
 log = "0.4"
@@ -31,6 +36,16 @@ windows = { version = "0.62", features = [
 # `windows::core::implement` expands to paths in this crate.
 windows-core = "0.62"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-media-io = "0.3"
+objc2-foundation = "0.3"
+objc2-system-extensions = "0.3"
+
 [dev-dependencies]
 tempfile = "3.27"
 
@@ -40,3 +55,9 @@ tempfile = "3.27"
 [[example]]
 name = "rizzy_deck_camera_source"
 crate-type = ["cdylib"]
+required-features = ["camera-source"]
+
+# The camera of macOS: the program inside of the system extension. See the `extension` module (macOS
+# only).
+[[example]]
+name = "rizzy_deck_camera_extension"

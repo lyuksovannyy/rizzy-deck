@@ -2,6 +2,10 @@
 //!
 //! Writes are atomic: a crash or a full disk leaves either the old file or the new one, never half
 //! of it. Every error names the file it is about.
+//!
+//! A program that starts with defaults because its file is damaged would write them over the file
+//! with its next change. So load such a file with [`load_json_or_set_aside`] or
+//! [`load_toml_or_set_aside`], which keep the damaged one under another name, and tell the user.
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Write as _};
@@ -63,6 +67,15 @@ pub enum FsError {
         /// What went wrong.
         source: toml::ser::Error,
     },
+    /// The content is damaged, and the file could not be renamed to keep it. It is where it was,
+    /// unchanged.
+    #[error("{damage}. It cannot be set aside: {source}")]
+    SetAside {
+        /// What is wrong with the file, and which file it is.
+        damage: Box<FsError>,
+        /// Why it cannot be renamed.
+        source: io::Error,
+    },
 }
 
 fn at_line(line: Option<usize>) -> String {
@@ -80,6 +93,7 @@ impl FsError {
             | Self::ParseToml { path, .. }
             | Self::EncodeJson { path, .. }
             | Self::EncodeToml { path, .. } => path,
+            Self::SetAside { damage, .. } => damage.path(),
         }
     }
 
@@ -202,6 +216,124 @@ pub fn load_toml<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T, FsErr
     })
 }
 
+/// A file whose content could not be used, and where it is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAside {
+    /// Where the file was, and where the next save makes a new one.
+    pub file: PathBuf,
+    /// Where the old content is now.
+    pub kept: PathBuf,
+    /// What is wrong with the content, naming the file. It never quotes a TOML file, which may hold
+    /// a password.
+    pub reason: String,
+}
+
+/// What became of loading a file that may be missing or damaged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loaded<T> {
+    /// Its content.
+    Read(T),
+    /// There is no such file yet.
+    Missing,
+    /// The content is no use, and is kept under another name.
+    SetAside(SetAside),
+}
+
+impl<T: Default> Loaded<T> {
+    /// The content, or else the default, and what was set aside.
+    pub fn or_default(self) -> (T, Option<SetAside>) {
+        match self {
+            Self::Read(value) => (value, None),
+            Self::Missing => (T::default(), None),
+            Self::SetAside(aside) => (T::default(), Some(aside)),
+        }
+    }
+}
+
+/// Reads a JSON file, or moves it to a name of its own if its content is damaged.
+///
+/// An error means that the file is still in its place: it could not be read at all, which may be
+/// over in a moment, or it could not be moved. Then do not save over it.
+pub fn load_json_or_set_aside<T: DeserializeOwned>(
+    path: impl AsRef<Path>,
+) -> Result<Loaded<T>, FsError> {
+    let path = path.as_ref();
+    or_set_aside(path, load_json(path))
+}
+
+/// [`load_json_or_set_aside`] for TOML.
+pub fn load_toml_or_set_aside<T: DeserializeOwned>(
+    path: impl AsRef<Path>,
+) -> Result<Loaded<T>, FsError> {
+    let path = path.as_ref();
+    or_set_aside(path, load_toml(path))
+}
+
+fn or_set_aside<T>(path: &Path, read: Result<T, FsError>) -> Result<Loaded<T>, FsError> {
+    let error = match read {
+        Ok(value) => return Ok(Loaded::Read(value)),
+        Err(error) if error.is_not_found() => return Ok(Loaded::Missing),
+        Err(error) => error,
+    };
+    let is_damaged = match &error {
+        FsError::ParseJson { .. } | FsError::ParseToml { .. } => true,
+        // Not text.
+        FsError::Read { source, .. } => source.kind() == io::ErrorKind::InvalidData,
+        _ => false,
+    };
+    if !is_damaged {
+        return Err(error);
+    }
+    match set_aside(path, &error) {
+        Ok(aside) => Ok(Loaded::SetAside(aside)),
+        Err(source) => {
+            let damage = Box::new(error);
+            Err(FsError::SetAside { damage, source })
+        }
+    }
+}
+
+/// Keeps a file under another name because its content is no use, for a reason that only its owner
+/// can see, such as a newer version. If the file itself is damaged, [`load_json_or_set_aside`] does
+/// this.
+///
+/// After an error the file is still in its place. Then do not save over it.
+pub fn set_aside(path: impl AsRef<Path>, reason: impl std::fmt::Display) -> io::Result<SetAside> {
+    let path = path.as_ref();
+    let kept = keep(path)?;
+    log::warn!("{reason}; the file is now {}", kept.display());
+    Ok(SetAside {
+        file: path.to_owned(),
+        kept,
+        reason: reason.to_string(),
+    })
+}
+
+/// Renames a file to "name.broken-<seconds>.ext", or with a number after it if that is taken.
+fn keep(path: &Path) -> io::Result<PathBuf> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()));
+    let extension = extension.unwrap_or_default();
+    for number in 1..1000 {
+        let number = match number {
+            1 => String::new(),
+            number => format!("-{number}"),
+        };
+        let kept = path.with_file_name(format!("{stem}.broken-{seconds}{number}{extension}"));
+        if std::fs::symlink_metadata(&kept).is_ok() {
+            continue;
+        }
+        std::fs::rename(path, &kept)?;
+        return Ok(kept);
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
 /// Writes `value` as TOML, atomically.
 pub fn save_toml<T: Serialize + ?Sized>(path: impl AsRef<Path>, value: &T) -> Result<(), FsError> {
     let path = path.as_ref();
@@ -277,6 +409,43 @@ mod tests {
         let error = save_toml(&path, &5).unwrap_err();
         assert!(matches!(error, FsError::EncodeToml { .. }));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_each_time_under_another_name() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.json");
+        let load = || load_json_or_set_aside::<Map>(&path);
+        assert_eq!(load().unwrap(), Loaded::Missing);
+
+        let mut kept = Vec::new();
+        for content in [&b"{"[..], b"[1]", b"\xff\xfe"] {
+            std::fs::write(&path, content).unwrap();
+            let Loaded::SetAside(aside) = load().unwrap() else {
+                panic!("{content:?} is not a map");
+            };
+            assert_eq!(aside.file, path);
+            assert!(aside.reason.contains("state.json"), "{aside:?}");
+            assert_eq!(std::fs::read(&aside.kept).unwrap(), content);
+            let name = aside.kept.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("state.broken-") && name.ends_with(".json"));
+            assert!(!path.exists() && !kept.contains(&aside.kept));
+            kept.push(aside.kept);
+        }
+
+        save_json(&path, &sample()).unwrap();
+        assert_eq!(load().unwrap(), Loaded::Read(sample()));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_now_stays_in_its_place() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.toml");
+        // Reading a directory fails, but not because of its content.
+        std::fs::create_dir(&path).unwrap();
+        let error = load_toml_or_set_aside::<Map>(&path).unwrap_err();
+        assert!(matches!(error, FsError::Read { .. }), "{error}");
+        assert!(path.exists());
     }
 
     #[test]

@@ -1,0 +1,44 @@
+# The only place where the application is linked for macOS and its tests run there. Everything else is
+# checked with scripts/check-macos.sh on Linux.
+#
+# It runs only when somebody starts it, under Actions > macOS > Run workflow.
+name: macOS
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Nothing may touch the input devices of a machine that runs tests.
+  RIZZY_DECK_NO_INPUT_DEVICES: "1"
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "14.2"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup show
+      - name: Tests of the crates without a user interface
+        run: cargo test --workspace --exclude rizzy-deck --exclude deck-ext
+      - name: Tests of the application
+        run: cargo test -p rizzy-deck -p deck-ext
+      - name: Bundle, signed ad hoc
+        run: scripts/bundle-macos.sh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/../target-bundle
+      - name: Pack
+        run: ditto -c -k --keepParent "../target-bundle/bundle/Rizzy Deck.app" rizzy-deck-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rizzy-deck-macos
+          path: rizzy-deck-macos.zip

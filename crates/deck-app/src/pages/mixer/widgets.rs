@@ -4,7 +4,7 @@ use crate::services::{Diagnostic, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, icon};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable as _, WindowExt as _};
@@ -385,33 +385,6 @@ pub fn value_button(
         .active(|style| style.bg(tokens.pressed))
         .focus_visible(|style| style.border_color(tokens.accent))
         .child(shown)
-}
-
-/// Asks before something is lost.
-pub fn confirm(
-    title: impl Into<SharedString>,
-    text: impl Into<SharedString>,
-    ok: impl Into<SharedString>,
-    window: &mut Window,
-    cx: &mut App,
-    done: impl Fn(&mut Window, &mut App) + 'static,
-) {
-    let (title, text, ok) = (title.into(), text.into(), ok.into());
-    let done = Rc::new(done);
-    window.open_alert_dialog(cx, move |dialog, _, _| {
-        let done = done.clone();
-        dialog
-            .confirm()
-            .title(title.clone())
-            .description(text.clone())
-            .ok_text(ok.clone())
-            .ok_variant(ButtonVariant::Danger)
-            .cancel_text("Cancel")
-            .on_ok(move |_, window, cx| {
-                done(window, cx);
-                true
-            })
-    });
 }
 
 /// A button that shows what is chosen and opens a menu; `width` in design pixels, or as wide as

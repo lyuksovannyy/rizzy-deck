@@ -5,7 +5,7 @@ use crate::services::state::lock;
 use crate::services::{CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem};
 use deck_capture::{
     Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, Size, SourceListing,
-    SourceSpec,
+    SourceSpec, StreamEnder,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
@@ -17,7 +17,7 @@ use deck_routing::{
     NodeId, NodeState, PortId, RoutingBackend, RoutingError, VirtualDevice, Volume,
 };
 use deck_vcam::{
-    Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, VcamConfig,
+    Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, Setup, VcamConfig,
     VcamError, VcamEvent, VcamStatus,
 };
 use std::collections::BTreeSet;
@@ -62,9 +62,12 @@ struct Screens {
     problems: Vec<CaptureError>,
     refused: Option<CaptureError>,
     opened: Vec<SourceSpec>,
+    /// The ends of what was opened.
+    enders: Vec<(SourceSpec, StreamEnder)>,
     forgotten: Vec<String>,
     /// The keys of pickers in which something was chosen.
     chosen: BTreeSet<String>,
+    requests: usize,
 }
 
 /// Screens, windows and cameras that show a test pattern. A picker chooses at once. Clones share
@@ -83,8 +86,10 @@ impl FakeScreens {
                 problems: Vec::new(),
                 refused: None,
                 opened: Vec::new(),
+                enders: Vec::new(),
                 forgotten: Vec::new(),
                 chosen: BTreeSet::new(),
+                requests: 0,
             })),
             real: Capture::new(paths),
         }
@@ -107,6 +112,36 @@ impl FakeScreens {
     /// What was opened so far, in order.
     pub fn opened(&self) -> Vec<SourceSpec> {
         lock(&self.state).opened.clone()
+    }
+
+    /// Ends every open stream of a source, as when its window is closed or its camera unplugged.
+    pub fn end(&self, spec: &SourceSpec, reason: CaptureError) {
+        let mut state = lock(&self.state);
+        for (_, ender) in state.enders.extract_if(.., |(own, _)| own == spec) {
+            ender.end(reason.clone());
+        }
+    }
+
+    /// Does what the desktop does when the user stops sharing: ends everything a picker chose, and
+    /// forgets the choice.
+    pub fn stop_sharing(&self) {
+        let pickers: Vec<SourceSpec> = {
+            let mut state = lock(&self.state);
+            state.chosen.clear();
+            let opened = state.enders.iter().map(|(spec, _)| spec);
+            opened
+                .filter(|spec| matches!(spec, SourceSpec::Picker { .. }))
+                .cloned()
+                .collect()
+        };
+        for spec in &pickers {
+            self.end(spec, CaptureError::Stopped);
+        }
+    }
+
+    /// How often the user was asked to let the application see the screen.
+    pub fn requests(&self) -> usize {
+        lock(&self.state).requests
     }
 
     /// The choices of pickers that were forgotten, by their key.
@@ -142,7 +177,7 @@ impl CaptureBackend for FakeScreens {
             }
             size
         };
-        let spec = match (spec, size) {
+        let shown = match (spec, size) {
             (_, Some(size)) => SourceSpec::TestPattern { size },
             (SourceSpec::Picker { .. }, None) => SourceSpec::TestPattern {
                 size: Size::new(640, 360),
@@ -156,7 +191,10 @@ impl CaptureBackend for FakeScreens {
             ) => spec.clone(),
             (other, None) => return Err(CaptureError::NotFound(format!("{other:?}"))),
         };
-        self.real.open(&spec, options)
+        let stream = self.real.open(&shown, options)?;
+        let ender = (spec.clone(), stream.ender());
+        lock(&self.state).enders.push(ender);
+        Ok(stream)
     }
 
     fn forget(&self, key: &str) -> Result<(), CaptureError> {
@@ -169,6 +207,11 @@ impl CaptureBackend for FakeScreens {
     fn remembers(&self, key: &str) -> bool {
         lock(&self.state).chosen.contains(key)
     }
+
+    fn request_screens(&self) -> Result<(), String> {
+        lock(&self.state).requests += 1;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -176,6 +219,8 @@ struct Camera {
     refused: Option<String>,
     /// Listed as available all the same.
     is_unnoticed: bool,
+    /// It needs a component of the program, as the one of Windows 11.
+    is_component: bool,
     /// While it is on.
     config: Option<VcamConfig>,
     watchers: u32,
@@ -194,6 +239,11 @@ impl FakeCamera {
     /// Whether it is on.
     pub fn is_open(&self) -> bool {
         lock(&self.state).config.is_some()
+    }
+
+    /// What it was turned on with last.
+    pub fn config(&self) -> Option<VcamConfig> {
+        lock(&self.state).config.clone()
     }
 
     /// How many pictures it got since it was turned on last.
@@ -219,6 +269,14 @@ impl FakeCamera {
         let mut state = lock(&self.state);
         state.refused = Some(reason.to_owned());
         state.is_unnoticed = true;
+    }
+
+    /// Makes it one that needs its component registered first.
+    pub fn need_registration(&self) {
+        let mut state = lock(&self.state);
+        state.refused = Some("the camera component is not registered".into());
+        state.is_unnoticed = false;
+        state.is_component = true;
     }
 
     /// Makes this many programs watch it.
@@ -256,14 +314,31 @@ impl CameraBackend for FakeCamera {
             None => Availability::Available,
             Some(reason) => Availability::Unavailable {
                 reason: reason.clone(),
-                setup: None,
+                setup: state.is_component.then(|| Setup {
+                    summary: "Register it as administrator.".into(),
+                    commands: vec!["regsvr32 camera.dll".into()],
+                    files: Vec::new(),
+                }),
             },
         };
         vec![BackendInfo {
-            kind: BackendKind::PipeWire,
+            kind: if state.is_component {
+                BackendKind::MediaFoundation
+            } else {
+                BackendKind::PipeWire
+            },
             availability,
             devices: Vec::new(),
         }]
+    }
+
+    fn register(&self) -> Result<(), String> {
+        let mut state = lock(&self.state);
+        if !state.is_component {
+            return Err("there is nothing to register".into());
+        }
+        state.refused = None;
+        Ok(())
     }
 }
 

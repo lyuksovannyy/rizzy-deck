@@ -469,7 +469,7 @@ static CATALOG: &[ActionInfo] = &[
         kind: ActionKind::InvokeCommand,
         id: "invoke_command",
         title: "Run Command",
-        description: "Runs a command of the deck, such as playing a sound or switching the scene.",
+        description: "Runs a command of Rizzy Deck, such as playing a sound or switching the scene.",
         category: ActionCategory::Deck,
         fields: &[
             field("command", "Command", "", FieldKind::Command),

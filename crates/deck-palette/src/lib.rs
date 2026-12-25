@@ -96,11 +96,12 @@ pub mod ranking;
 pub mod settings;
 pub mod usage;
 #[cfg(windows)]
-mod windows_shell;
+pub mod windows_shell;
 
 pub use browsers::BrowserId;
 pub use item::{Accessory, Action, Icon, Item, ItemAction, View};
 pub use palette::{Palette, PaletteDeps, PerformError, Performed, Results};
 pub use provider::{Provider, Sink, StreamProvider, StreamSink};
 pub use query::Query;
+pub use ranking::Start;
 pub use settings::PaletteSettings;

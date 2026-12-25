@@ -1,0 +1,268 @@
+# Rizzy Deck
+
+A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
+radial menus, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
+
+It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
+it on those systems yet.** [Status](#status) has the details.
+
+![The recorder page with a scene, its sources and the preview](docs/screenshots/recorder-studio.png)
+
+## Features
+
+- **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
+  bases, units, dates), finds settings, searches the web and asks a language model.
+- **Global shortcuts** for every command, sound, voice and macro, including mouse buttons.
+- **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
+  and any command of the deck. They can be recorded, and macros of
+  [pushie](https://github.com/lyuksovannyy/pushie) can be imported.
+- **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
+  turns to more pages. While a menu is open, the app underneath does not get the mouse.
+- **Soundpad**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
+  FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
+- **Mixer**: channels from devices, applications, the soundpad and Discord, with separate volumes for what
+  you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
+  delay and voice changers.
+- **Recorder**: scenes of displays, windows, cameras, images and Discord streams. It records the scene, each
+  source in a file of its own, or both, and can keep the last seconds as an instant replay.
+- **Virtual camera**: other programs see the scene as a webcam.
+- **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
+  and command line tools such as `claude` and `codex`.
+- **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
+
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned.
+
+## Status
+
+- **Works**: run on Linux with the real system service or device, mostly through the tests and examples of
+  each part. Long everyday use is still missing.
+- **Partly**: runs on Linux, but not everything was tried; the notes say what.
+- **Not run**: the code is there and compiles for this system. It has never been run there, so expect faults.
+- **No**: this system does not offer it, or it is not written.
+
+| Feature | Linux | Windows | macOS |
+|---|---|---|---|
+| Palette, calculator, application search | Works | Not run | Not run |
+| Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
+| Mouse buttons as shortcuts | Works, needs the `input` group | Not run | Not run, needs Input Monitoring |
+| Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
+| Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
+| Mixer and soundpad | Works on PipeWire | Not run | Not run |
+| Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
+| Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
+| Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
+| Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |
+| Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
+| Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
+| Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in Discord or a browser | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
+| Discord: who is in the call and who speaks | Partly: tested without a live call | Not run; without who speaks | Not run; without who speaks |
+| Discord: voices, streams and cameras | Partly: 64-bit PCs only, tested without a live call | No | No |
+| AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
+| AI: Anthropic, OpenAI and OpenRouter servers | Partly: tested against a local stand-in, no real answer yet | Not run | Not run |
+| Extensions | Works | Not run | Not run |
+
+1. Through the desktop's shortcut portal, which asks once per shortcut. X11 was tried under Xwayland. GNOME
+   and Hyprland were not tried.
+2. GNOME needs an extension. GNOME, Sway and i3 were not tried.
+3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
+   locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
+   middle of the screen on other Wayland desktops.
+
+The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
+[docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
+has to be tried first.
+
+The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
+command that adds it.
+
+## What it needs at run time
+
+Everything here is optional except where it says so. A feature whose requirement is missing says so and the
+rest keeps working.
+
+### Linux
+
+| For | Needed |
+|---|---|
+| Starting at all | the libraries of PipeWire, ALSA, xkbcommon (with its X11 part) and xcb, and a graphics driver with Vulkan or OpenGL |
+| Virtual devices, moving applications | a running PipeWire with WirePlumber |
+| Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
+| Recording | `ffmpeg` 5.1 or later in the `PATH` |
+| Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
+| Simulated keys and mouse | write access to `/dev/uinput` |
+| Mouse buttons as shortcuts, recording macros, keeping the mouse from games in radial menus | the group `input` |
+
+Access to `/dev/uinput` for whoever sits at the computer:
+
+```sh
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"' |
+  sudo tee /etc/udev/rules.d/60-rizzy-deck-uinput.rules
+sudo udevadm control --reload
+sudo udevadm trigger --action=add /dev/uinput
+```
+
+The group `input`, after which you log out and in again. Every program you run can then read your
+keyboard:
+
+```sh
+sudo usermod -aG input $USER
+```
+
+### Windows
+
+| For | Needed |
+|---|---|
+| Recording | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
+| Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
+| Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
+
+Windows of programs that run as administrator ignore simulated input, unless Rizzy Deck runs as administrator
+too.
+
+### macOS
+
+| For | Needed |
+|---|---|
+| Recording | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
+| Virtual microphone | a virtual audio driver such as BlackHole |
+| Applications on mixer channels, recording what the computer plays | macOS 14.6 or later |
+| Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
+
+macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
+the sound of applications, Camera, Microphone, Accessibility for macros and radial menus, and Input Monitoring
+for mouse buttons as shortcuts.
+
+## Build
+
+You need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
+
+A release build compiles several hundred crates and takes several minutes. The program is about 140 MB. The
+build also makes the native library of the Discord plugin and includes it; `RIZZY_DECK_BUNDLE_PLUGIN=0` leaves
+it out.
+
+### Build on Linux
+
+You need a C compiler, `pkg-config`, libclang, and the development files of PipeWire, ALSA, xkbcommon with its
+X11 part, and xcb.
+
+```sh
+# Arch
+sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb
+```
+
+```sh
+# Debian, Ubuntu (package names not tried)
+sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libasound2-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
+```
+
+```sh
+cargo run --release -p rizzy-deck
+```
+
+libclang generates the bindings of PipeWire and of QuickJS, which runs extensions in TypeScript. If it is not
+in a standard place, set `LIBCLANG_PATH` to the folder that has `libclang.so`.
+
+To install the program for your user, with an entry in the application menu and an icon:
+
+```sh
+cargo build --release -p rizzy-deck
+packaging/linux/install.sh
+```
+
+It installs into `~/.local`; `PREFIX` changes that, and `--uninstall` removes it again. For a package, set
+`DESTDIR` too.
+
+### Build on Windows
+
+Not tried on Windows; the code was only type-checked from Linux. The expected steps:
+
+1. Install the Visual Studio Build Tools with the C++ workload, and LLVM for libclang
+   (`winget install LLVM.LLVM`). Set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin`.
+2. For the installer, install Inno Setup 6.3 or later (`winget install JRSoftware.InnoSetup`).
+3. Run `packaging\windows\build.ps1` in PowerShell. It builds the program, the camera component for
+   Windows 11 and an installer. `-SkipInstaller` leaves the last one out.
+
+The installer is not signed, so Windows warns before it starts. The program alone comes from
+`cargo build --release -p rizzy-deck`.
+
+### Build on macOS
+
+Not tried on macOS; the code was only type-checked from Linux. With Xcode installed:
+
+```sh
+scripts/bundle-macos.sh
+```
+
+The script builds `Rizzy Deck.app`, by default in `~/.cache/rizzy-deck/target/bundle`, and signs it for this Mac
+only. [docs/macos.md](docs/macos.md#signing) describes signing with a certificate, which keeps the permissions
+from one build to the next, and what a camera of its own needs. The bare program from `cargo run` works for
+trying things, but has no notifications and no login item under its name.
+
+### Build without libclang
+
+`cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript. On Windows
+and macOS that removes the need for libclang. On Linux, PipeWire still needs it.
+
+## Use
+
+The first start shows a short welcome. After that the program stays in the tray. The palette opens with
+Ctrl+Alt+Space on Linux, Alt+Space on Windows and Option+Space on macOS; the shortcut can be changed under
+Shortcuts.
+
+A second start talks to the running one:
+
+```sh
+rizzy-deck toggle-palette
+rizzy-deck settings appearance.accent
+rizzy-deck --help
+```
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Settings | `~/.config/rizzy-deck` | `%APPDATA%\rizzy-deck` | `~/Library/Application Support/rizzy-deck` |
+| Macros, radial menus, sounds, scenes | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
+| Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
+
+`RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
+`RIZZY_DECK_NO_INPUT_DEVICES=1` the program creates no virtual keyboard or mouse, reads no input device and
+installs no input hook.
+
+## Discord
+
+Discord calls come from a plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), which runs in Discord
+Phoenix. It passes on who is in the call and, on 64-bit Linux PCs, every voice, stream and camera.
+[sunbird-plugin/README.md](sunbird-plugin/README.md) describes how to install it, what it does inside Discord
+and its limits.
+
+## Extensions
+
+An extension is a folder with a `manifest.json` and a component in TSX or JavaScript. It can add commands, rows
+in the palette, pages and panels. It runs in a sandbox and reaches only what its manifest declares and you
+approve. Install one from its folder on the Extensions page.
+
+[extensions/examples/color-tools-tsx](extensions/examples/color-tools-tsx) is a complete example, and
+[extensions/types/deck-ui.d.ts](extensions/types/deck-ui.d.ts) has the types of the components.
+
+## Development
+
+The workspace is described in [CLAUDE.md](CLAUDE.md): what each crate does, and the rules for code. Each
+crate's own documentation (`cargo doc -p <crate> --open`) has its design and what was tested on which system.
+
+```sh
+cargo test -p <crate>
+cargo clippy -p <crate> --all-targets -- -D warnings
+```
+
+On Linux, `scripts/check-macos.sh` type-checks the code for macOS, and `cargo check --target
+x86_64-pc-windows-gnu` that for Windows.
+
+There is no continuous integration. `.github/workflows` has a workflow for Windows and one for macOS, which
+build and test there, but pushing starts neither: run them by hand on the Actions page. Neither has been run
+yet.
+
+Tests that need a device, a display or the network are marked `#[ignore]`. **Some of them create a virtual
+keyboard and mouse and use them**, which types and clicks in whatever has the focus. Read the reason in the
+`#[ignore]` before you run one.

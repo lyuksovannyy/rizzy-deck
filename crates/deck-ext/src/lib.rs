@@ -69,8 +69,8 @@ pub use error::{ExtError, ManifestError};
 #[doc(hidden)]
 pub use extension::Connection;
 pub use host::{
-    ExtensionHost, ExtensionInfo, ExtensionRow, ExtensionState, Health, HostEvent, PaletteResults,
-    SurfaceKind, Target,
+    DamagedFile, ExtensionHost, ExtensionInfo, ExtensionRow, ExtensionState, Health, HostEvent,
+    PaletteResults, SurfaceKind, Target,
 };
 pub use manifest::Manifest;
 pub use surface::ExtensionSurface;

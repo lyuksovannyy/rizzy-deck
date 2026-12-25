@@ -38,7 +38,9 @@ impl Session {
         let program: HashMap<String, u64> = program.filter_map(size).collect();
         let others = manifest.full_audio.iter();
         let others = others.chain(manifest.tracks.iter().map(|track| &track.file));
-        let tracks: u64 = manifest.tracks.iter().map(|track| track.bytes).sum();
+        // Without single sources, the program is listed as a track, too.
+        let tracks = (manifest.tracks.iter()).filter(|track| !program.contains_key(&track.file));
+        let tracks: u64 = tracks.map(|track| track.bytes).sum();
         let mut files: HashMap<String, u64> = others.filter_map(size).collect();
         let bytes = tracks + program.values().sum::<u64>();
         files.extend(program);
@@ -186,7 +188,7 @@ pub fn delete(folder: &Path, root: &Path) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use deck_recorder::ProgramFile;
+    use deck_recorder::{ManifestTrack, ProgramFile, TrackKind};
 
     /// A recording in `folder` that was made at `created` with a program file.
     pub(crate) fn write(folder: &Path, created: u64, guild: &str) {
@@ -254,6 +256,36 @@ pub(crate) mod tests {
         let found = Sessions::scan(&own, &calls(&own));
         assert_eq!(found.list.len(), 2);
         assert!(found.list.iter().all(|session| !session.is_foreign));
+    }
+
+    #[test]
+    fn a_program_that_is_a_track_too_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), 1000, "");
+        std::fs::write(dir.path().join("program_2.mkv"), [0; 30]).unwrap();
+        let mut manifest = Manifest::load(dir.path()).unwrap();
+        manifest.program.as_mut().unwrap().more_files = vec!["program_2.mkv".into()];
+        let track = |file: &str, bytes: u64| ManifestTrack {
+            id: file.into(),
+            kind: TrackKind::StreamVideo,
+            label: "Program".into(),
+            user_id: None,
+            file: file.into(),
+            start_offset_ms: 0,
+            duration_ms: 1,
+            bytes,
+            marks: Vec::new(),
+            source: None,
+        };
+        manifest.tracks = vec![
+            track("program.mkv", 100),
+            track("program_2.mkv", 30),
+            track("camera.mkv", 5),
+        ];
+        manifest.save(dir.path()).unwrap();
+        let session = Session::load(dir.path().to_owned(), false).unwrap();
+        assert_eq!(session.bytes, 135);
+        assert_eq!(session.size("program_2.mkv"), Some(30));
     }
 
     #[test]

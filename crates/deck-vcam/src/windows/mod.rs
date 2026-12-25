@@ -2,11 +2,15 @@
 //!
 //! Not run on this OS yet.
 
+mod component;
 mod mapping;
 mod media_foundation;
+#[cfg(feature = "camera-source")]
 pub mod media_source;
 mod obs;
 mod registry;
+
+pub(crate) use media_foundation::unregistered_component;
 
 use crate::backend::Output;
 use crate::{Availability, BackendInfo, BackendKind, VcamConfig, VcamError};
@@ -44,7 +48,9 @@ pub(crate) fn open(kind: BackendKind, config: &VcamConfig) -> Result<Box<dyn Out
             Ok(Box::new(media_foundation::MediaFoundation::open(config)?))
         }
         BackendKind::ObsCamera => Ok(Box::new(obs::ObsCamera::open(config)?)),
-        BackendKind::V4l2Loopback | BackendKind::PipeWire => Err(crate::backend::wrong_os(kind)),
+        BackendKind::V4l2Loopback | BackendKind::PipeWire | BackendKind::MacCamera => {
+            Err(crate::backend::wrong_os(kind))
+        }
     }
 }
 

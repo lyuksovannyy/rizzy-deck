@@ -4,6 +4,7 @@
 //! application of a process. So whatever waits for a page to run is in one test,
 //! [`pages_of_extensions_run_inside_the_page`]; the others look only at the application's part.
 
+use deck_core::paths::Paths;
 use deck_core::serde_json::{Value, json};
 use deck_ext::{ExtensionHost, ExtensionState};
 use gpui_kit::base::Root;
@@ -813,4 +814,30 @@ fn without_extensions_the_page_helps_to_write_one(cx: &mut TestAppContext) {
             window.find("install-example").disabled() != Some(true)
         })
     });
+}
+
+/// A state file that cannot be read says so on the page, and is kept.
+#[gpui_kit::test]
+fn a_damaged_state_file_is_reported_on_the_page(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let state = Paths::with_root(folder.path())
+        .config_dir
+        .join("extensions.json");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, "{\"extensions\": {").unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let fixture = Fixture::with(app, folder, cx);
+    look(cx, fixture.window, |window, _| {
+        let label = window.find("damaged-0").label().unwrap().to_string();
+        assert!(label.contains("Your old file is still there"), "{label}");
+    });
+    fixture.click(cx, "open-damaged-0");
+    settle(cx, "the file to open", |_| {
+        let opened = fixture.app.opened.list();
+        opened
+            .iter()
+            .any(|path| path.contains("extensions.broken-"))
+    });
+    fixture.click(cx, "dismiss-damaged-0");
+    assert!(!fixture.has(cx, "damaged-0"));
 }

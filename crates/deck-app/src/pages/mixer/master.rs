@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// The width of a master strip, in design pixels.
-pub const WIDTH: f32 = 128.0;
+pub const WIDTH: f32 = 112.0;
 /// The width of a level with its unit, in design pixels.
 const LEVEL: f32 = 56.0;
 
@@ -181,6 +181,8 @@ impl Master {
             (MixId::Monitor, true) => "Hear the mix again",
             (MixId::Stream, false) => "Mute the whole stream mix",
             (MixId::Stream, true) => "Send the stream mix again",
+            (MixId::Microphone, false) => "Mute the virtual microphone",
+            (MixId::Microphone, true) => "Let others hear the virtual microphone again",
         };
         IconToggle::new("mute", mute_icon(muted), label)
             .on(muted)
@@ -274,6 +276,9 @@ impl Master {
                     let detail = match self.mix {
                         MixId::Monitor => "You hear nothing. Choose where the mix is played.",
                         MixId::Stream => "The mix goes nowhere. Choose where it is played.",
+                        MixId::Microphone => {
+                            "The virtual microphone is silent. Choose the output that feeds it."
+                        }
                     };
                     ("No output".into(), detail.into(), tokens.text_tertiary)
                 }
@@ -324,7 +329,10 @@ impl Master {
     fn title(&self, cx: &App) -> Stateful<Div> {
         let what = match self.mix {
             MixId::Monitor => "What you hear",
-            MixId::Stream => "What your stream, calls and recordings get",
+            MixId::Stream => "What your stream and recordings get",
+            MixId::Microphone => {
+                "What others hear through the virtual microphone, in Discord or a game"
+            }
         };
         div()
             .id("title")
@@ -398,7 +406,7 @@ impl Master {
                     .flex()
                     .items_center()
                     .gap(u(8.0))
-                    .child(self.title(cx).w(u(56.0)).flex_none())
+                    .child(self.title(cx).w(u(80.0)).flex_none())
                     .child(div().flex_1().min_w_0().child(self.output(cx)))
                     .child(self.effects_button(cx))
                     .children(self.menu_button(cx)),
@@ -492,6 +500,7 @@ impl Render for Master {
             .id(match self.mix {
                 MixId::Monitor => "master-monitor",
                 MixId::Stream => "master-stream",
+                MixId::Microphone => "master-microphone",
             })
             .role(Role::Group)
             .aria_label(format!("{} mix", mix_name(self.mix)))

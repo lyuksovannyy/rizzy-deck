@@ -135,6 +135,27 @@ impl RecorderSettings {
         (self.min_free_gb.clamp(0.1, 10_000.0) * f64::from(1 << 30)) as u64
     }
 
+    /// About how many bytes a replay buffer of this length takes, for a picture of so many pixels
+    /// at so many frames per second. The encoders keep the quality and not the size, so it is only
+    /// a guess for a game or a film; a desktop takes less.
+    pub fn replay_estimate(&self, pixels: u64, fps: f64) -> u64 {
+        // Measured with 1080p60 in H.264.
+        let megabits = match self.quality {
+            Quality::Small => 6.0,
+            Quality::Balanced => 10.0,
+            Quality::High => 16.0,
+            Quality::Best => 40.0,
+        };
+        let codec = match self.codec {
+            VideoCodec::H264 => 1.0,
+            VideoCodec::Hevc => 0.7,
+            VideoCodec::Av1 => 0.6,
+        };
+        let part = pixels as f64 / f64::from(1920 * 1080) * (fps / 60.0);
+        let seconds = self.replay_length().as_secs_f64();
+        (megabits * codec * part * 125_000.0 * seconds) as u64
+    }
+
     pub(crate) fn source_rate(&self, scene: FrameRate) -> FrameRate {
         match self.source_fps {
             0 => scene,
@@ -156,7 +177,7 @@ impl Section for RecorderSettings {
                 "Recordings folder",
                 SettingKind::Path { directory: true },
             )
-            .with_description("Empty for rizzy-deck in your folder for videos.")
+            .with_description("Empty for the folder \"rizzy-deck\" in your folder for videos.")
             .with_keywords(["output", "location", "directory"]),
             new("name_template", "Name of a recording", SettingKind::Text)
                 .with_description(
@@ -260,12 +281,18 @@ impl Section for RecorderSettings {
                 "replay_seconds",
                 "Length of a replay",
                 SettingKind::number_in(5.0, 3600.0, 5.0, "s"),
-            ),
+            )
+            .with_description("A minute of 1080p60 takes about 120 MB."),
             new(
                 "replay_storage",
                 "Keep the replay buffer",
                 choice(&[("memory", "In memory"), ("disk", "On disk")]),
-            ),
+            )
+            .with_description(
+                "Use the disk for more than a few minutes. In memory it takes at most a quarter of \
+                 what this computer has, and gets shorter when that is reached.",
+            )
+            .with_keywords(["ram", "memory limit"]),
             new(
                 "replay_sources",
                 "Replay sources separately",

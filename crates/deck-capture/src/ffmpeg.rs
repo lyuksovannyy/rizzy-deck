@@ -206,29 +206,17 @@ impl Args {
     }
 }
 
-/// Finds ffmpeg in `PATH`, or where macOS package managers put it, which is not in the `PATH` of
-/// programs started from the Dock.
+/// Finds the ffmpeg of the system.
 pub(crate) fn locate() -> Result<PathBuf, CaptureError> {
-    let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let extra: &[&str] = if cfg!(target_os = "macos") {
-        &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
-    } else {
-        &[]
-    };
-    std::env::split_paths(&path)
-        .chain(extra.iter().map(PathBuf::from))
-        .map(|directory| directory.join(&name))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| CaptureError::MissingProgram {
-            program: "ffmpeg".into(),
-            hint: match std::env::consts::OS {
-                "windows" => "install it with `winget install ffmpeg`",
-                "macos" => "install it with `brew install ffmpeg`",
-                _ => "install the ffmpeg package of your distribution",
-            }
-            .into(),
-        })
+    deck_core::executables::find("ffmpeg").ok_or_else(|| CaptureError::MissingProgram {
+        program: "ffmpeg".into(),
+        hint: match std::env::consts::OS {
+            "windows" => "install it with `winget install ffmpeg`",
+            "macos" => "install it with `brew install ffmpeg`",
+            _ => "install the ffmpeg package of your distribution",
+        }
+        .into(),
+    })
 }
 
 /// Starts ffmpeg and returns once the first picture has arrived.

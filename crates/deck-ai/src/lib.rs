@@ -21,8 +21,7 @@
 //! with everything the child started. [`ChatHandle::wait_stopped`] waits for that, which matters when
 //! the application is about to exit.
 //!
-//! Requests are not repeated automatically. [`AiError::is_transient`] and the wait in
-//! [`AiError::RateLimited`] tell the caller whether and when to try again.
+//! Requests are not repeated automatically. [`AiError::RateLimited`] says when to try again.
 //!
 //! ```no_run
 //! use deck_ai::{AiSettings, ChatEvent, ChatRequest, Registry};
@@ -52,7 +51,7 @@
 //!   groups and file modes with Linux. Programs are also searched where Homebrew and npm install
 //!   them, because applications started from the Finder have a short `PATH`.
 //! - **Windows**: type-checked, but not linked or run on this OS yet. Children live in a job object.
-//!   npm's `.cmd` launchers are found through `PATHEXT` and started by the standard library, which
+//!   npm's `.cmd` launchers are found by their ending and started by the standard library, which
 //!   refuses arguments it cannot quote safely for `cmd.exe`, such as line breaks; the built-in tools
 //!   get none, but a user's command with `{prompt}` can. The secrets file is protected by the access
 //!   list it inherits.
@@ -92,7 +91,11 @@ pub use conversation::{
     Conversation, ConversationError, ConversationId, ConversationStore, ConversationSummary, Turn,
 };
 pub use error::{AiError, TimeoutKind};
-pub use harness::{Detector, HarnessKind, Install, OutputFormat, ToolAccess};
+pub use harness::{
+    Detector, HarnessKind, Install, OutputFormat, ToolAccess, check_command_line,
+    join_command_line, split_command_line,
+};
+pub use http::sends_in_clear;
 pub use registry::{Provider, Readiness, Registry};
 pub use secrets::{ApiKey, KeySource, Secrets, SecretsError};
 pub use settings::{

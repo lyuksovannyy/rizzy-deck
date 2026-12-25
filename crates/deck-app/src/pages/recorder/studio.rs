@@ -9,10 +9,10 @@ use super::{RecorderPage, SetMark, Tab, TogglePause, ToggleRecording, View};
 use crate::services::{Media, ServiceId, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_width, radius, text, u};
-use crate::ui::{Keycaps, Segmented, icon};
-use deck_recorder::{Phase, SceneId, SourceError};
+use crate::ui::{Keycaps, Segmented, Weight, icon, page_action, percent};
+use deck_recorder::{CallRule, Phase, SceneId, SourceError};
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -167,13 +167,16 @@ impl RecorderPage {
         }
         let is_idle = phase == Phase::Idle;
         let has_target = self.settings.record_program || self.settings.record_sources;
-        let button = Button::new("record")
-            .title(match (is_idle, is_tight) {
-                (true, false) => "Start recording",
-                (true, true) => "Record",
-                (false, false) => "Stop recording",
-                (false, true) => "Stop",
-            })
+        // One button is the main one: this one, or the one on the canvas.
+        let is_main = is_idle && self.stage_message().is_none() && self.view == View::Studio;
+        let title = match (is_idle, is_tight) {
+            (true, false) => "Start recording",
+            (true, true) => "Record",
+            (false, false) => "Stop recording",
+            (false, true) => "Stop",
+        };
+        let weight = Weight::beside_empty(!is_main);
+        let button = page_action("record", title, None, weight, false, cx)
             .accessibility_label(if is_idle {
                 "Start recording"
             } else {
@@ -187,17 +190,8 @@ impl RecorderPage {
         } else {
             None
         };
-        // One button is the main one: this one, or the one on the canvas.
-        let is_main = self.stage_message().is_none() && self.view == View::Studio;
         controls.push(if is_idle {
             button
-                .map(|this| {
-                    if is_main {
-                        this.primary()
-                    } else {
-                        this.outline()
-                    }
-                })
                 .disabled(problem.is_some())
                 .map(|this| match problem {
                     Some(problem) => this.tooltip(problem),
@@ -210,7 +204,6 @@ impl RecorderPage {
                 .into_any_element()
         } else {
             button
-                .outline()
                 .icon(icon("square", 12.0, tokens.danger))
                 .tooltip_with_action(
                     self.with_shortcut("Stop recording", "recorder.toggle"),
@@ -222,41 +215,30 @@ impl RecorderPage {
         controls
     }
 
-    /// The row under the header: what is shown, and how the recording is doing.
-    pub(super) fn render_toolbar(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    /// The choice between the studio and what was recorded.
+    pub(super) fn render_views(&self, cx: &Context<Self>) -> Segmented {
         let page = cx.entity();
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(u(12.0))
-            .gap_y(u(8.0))
-            .child(
-                Segmented::new(
-                    "recorder-view",
-                    "Show",
-                    vec!["Studio".into(), "Recordings".into()],
-                    Some(usize::from(self.view == View::Recordings)),
-                )
-                .on_change(move |index, _, cx| {
-                    let view = if index == 0 {
-                        View::Studio
-                    } else {
-                        View::Recordings
-                    };
-                    page.update(cx, |page, cx| page.show(view, cx));
-                }),
-            )
-            .children(
-                self.recorder
-                    .is_ok()
-                    .then(|| self.render_status(page_width(window) < TIGHT_BELOW, cx)),
-            )
+        Segmented::new(
+            "recorder-view",
+            "Show",
+            vec!["Studio".into(), "Recordings".into()],
+            Some(usize::from(self.view == View::Recordings)),
+        )
+        .on_change(move |index, _, cx| {
+            let view = if index == 0 {
+                View::Studio
+            } else {
+                View::Recordings
+            };
+            page.update(cx, |page, cx| page.show(view, cx));
+        })
+    }
+
+    /// How the recording is doing, beside the views.
+    pub(super) fn render_toolbar(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        let is_tight = page_width(window) < TIGHT_BELOW;
+        let status = (self.recorder.is_ok()).then(|| self.render_status(is_tight, cx));
+        div().children(status)
     }
 
     fn render_status(&self, is_tight: bool, cx: &App) -> impl IntoElement + use<> {
@@ -274,23 +256,13 @@ impl RecorderPage {
         };
         let quiet = tokens.text_secondary;
         if state.phase == Phase::Idle {
-            let files = self.setup.sources.len();
-            let apart = self.settings.record_sources;
-            let what = match (self.settings.record_program, apart) {
-                (true, false) => "Records the scene as one video".to_owned(),
-                (true, true) if files > 0 => {
-                    format!("Records the scene and {}", count(files, "separate file"))
-                }
-                (true, true) => {
-                    "Records the scene. No separate files are chosen under Output".to_owned()
-                }
-                (false, true) if files > 0 => {
-                    format!("Records {}", count(files, "separate file"))
-                }
-                (false, true) => "No separate files are chosen under Output".to_owned(),
-                (false, false) => "Nothing is set to be recorded".to_owned(),
-            };
-            let is_problem = !self.settings.record_program && (!apart || files == 0);
+            let apart = (self.settings.record_sources).then(|| {
+                (
+                    self.setup.sources.len(),
+                    self.setup.call != CallRule::NOBODY,
+                )
+            });
+            let (what, is_problem) = plan(self.settings.record_program, apart);
             add(what, quiet, is_problem);
         } else {
             let phase = match state.phase {
@@ -299,13 +271,16 @@ impl RecorderPage {
                 Phase::Recording | Phase::Idle => clock(state.elapsed),
             };
             add(phase, tokens.text, true);
+            if state.waits_for_call {
+                add("Waiting for a call".into(), quiet, true);
+            }
             let dropped = state.dropped_frames;
             if dropped > 0 {
                 let frames = count(dropped.try_into().unwrap_or(usize::MAX), "frame");
                 add(format!("{frames} dropped"), tokens.danger, true);
             }
             if let Some(speed) = state.encoder_speed.filter(|speed| *speed < 0.97) {
-                let speed = format!("Encoder at {:.0}%", speed * 100.0);
+                let speed = format!("Encoder at {}", percent(speed.into()));
                 add(speed, tokens.danger, true);
             }
             add(bytes(state.bytes_written), quiet, false);
@@ -1095,4 +1070,50 @@ fn scene_menu(
         .danger()
         .disabled(count < 2),
     )
+}
+
+/// What the next recording will have, and whether that is nothing. `apart` is how many separate files
+/// are chosen and whether everyone in a call gets some, if there are to be any.
+fn plan(has_program: bool, apart: Option<(usize, bool)>) -> (String, bool) {
+    let files = apart.map(|(files, has_call)| {
+        let chosen = (files > 0).then(|| count(files, "separate file"));
+        let call = has_call.then(|| "everyone in a call".to_owned());
+        chosen.into_iter().chain(call).collect::<Vec<_>>()
+    });
+    let what = match (has_program, files.as_deref()) {
+        (true, None) => "Records the scene as one video".to_owned(),
+        (true, Some([])) => {
+            "Records the scene. No separate files are chosen under Output".to_owned()
+        }
+        (true, Some([one])) => format!("Records the scene and {one}"),
+        (true, Some(files)) => format!("Records the scene, {}", files.join(" and ")),
+        (false, None) => "Nothing is set to be recorded".to_owned(),
+        (false, Some([])) => "No separate files are chosen under Output".to_owned(),
+        (false, Some(files)) => format!("Records {}", files.join(" and ")),
+    };
+    (
+        what,
+        !has_program && files.is_none_or(|files| files.is_empty()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_plan_names_what_is_recorded() {
+        let text = |program, apart| super::plan(program, apart).0;
+        assert_eq!(text(true, None), "Records the scene as one video");
+        assert_eq!(
+            text(true, Some((0, true))),
+            "Records the scene and everyone in a call"
+        );
+        assert_eq!(
+            text(true, Some((1, true))),
+            "Records the scene, 1 separate file and everyone in a call"
+        );
+        assert_eq!(text(false, Some((2, false))), "Records 2 separate files");
+        assert!(!super::plan(false, Some((0, true))).1);
+        assert!(super::plan(false, Some((0, false))).1);
+        assert!(super::plan(false, None).1);
+    }
 }

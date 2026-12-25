@@ -1,13 +1,20 @@
 //! COM registrations.
 
 use std::path::PathBuf;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+#[cfg(feature = "camera-source")]
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::ERROR_SUCCESS;
+#[cfg(feature = "camera-source")]
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-    RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
-    RegGetValueW, RegSetValueExW,
+    HKEY, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegSetValueExW,
 };
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+};
+use windows::core::{HSTRING, PCWSTR};
+#[cfg(feature = "camera-source")]
+use windows::core::{Result, w};
 
 fn class_key(clsid: &str) -> String {
     format!("SOFTWARE\\Classes\\CLSID\\{clsid}")
@@ -42,6 +49,7 @@ pub(super) fn registered_dll(clsid: &str) -> Option<PathBuf> {
         })
 }
 
+#[cfg(feature = "camera-source")]
 /// Registers an in-process class for all users. Needs administrator rights.
 pub(super) fn register(clsid: &str, name: &str, dll: &HSTRING) -> Result<()> {
     set(&class_key(clsid), PCWSTR::null(), &name.into())?;
@@ -50,6 +58,7 @@ pub(super) fn register(clsid: &str, name: &str, dll: &HSTRING) -> Result<()> {
     set(&server, w!("ThreadingModel"), &"Both".into())
 }
 
+#[cfg(feature = "camera-source")]
 fn set(key: &str, name: PCWSTR, value: &HSTRING) -> Result<()> {
     let bytes: Vec<u8> = value
         .iter()
@@ -77,6 +86,7 @@ fn set(key: &str, name: PCWSTR, value: &HSTRING) -> Result<()> {
     }
 }
 
+#[cfg(feature = "camera-source")]
 /// Removes the registration of a class. It is fine if there is none.
 pub(super) fn unregister(clsid: &str) -> Result<()> {
     // SAFETY: the string is valid for the call.

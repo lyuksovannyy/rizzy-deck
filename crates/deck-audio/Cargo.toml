@@ -1,6 +1,6 @@
 [package]
 name = "deck-audio"
-description = "Audio devices, streams, resampling and the two-mix mixer of rizzy-deck"
+description = "Audio devices, streams, resampling and the mixer of rizzy-deck"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,18 +15,37 @@ serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# The PulseAudio host is pure Rust and reaches every PipeWire node by name, virtual ones included.
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
+# Only for ALSA, when there is no sound server.
+cpal = "0.18.2"
 libc = "0.2"
+# Only its protocol module, which writes and reads the messages.
+pulseaudio = "0.3.2"
 zbus = "5"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 cpal = "0.18.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+# `windows::core::implement` expands to paths in this crate.
+windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+deck-macos = { path = "../deck-macos" }
 mach2 = "0.6"
 
 [dev-dependencies]

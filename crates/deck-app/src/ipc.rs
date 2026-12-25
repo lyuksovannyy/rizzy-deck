@@ -5,6 +5,10 @@
 //! pipe on Windows). A later process finds the lock taken, sends its [`RemoteCommand`] as one line
 //! of JSON and gets one line back.
 //!
+//! Everybody on a Windows computer can take the name of a pipe before the deck does, and would then
+//! get the commands. So the name there is a new random one each time, and stands in a file that only
+//! this user can read; without that file a later process waits.
+//!
 //! The lock, not the socket, decides who is first, so a socket left behind by a crash is harmless.
 //! Instances with different directories (see `RIZZY_DECK_HOME`) do not see each other. Not run on
 //! Windows or macOS yet.
@@ -79,10 +83,15 @@ pub fn claim(paths: &Paths) -> Result<Option<Instance>, IpcError> {
         .open(&path)
         .map_err(fail)?;
     match lock.try_lock() {
-        Ok(()) => Ok(Some(Instance {
-            _lock: lock,
-            paths: paths.clone(),
-        })),
+        Ok(()) => {
+            // The name that a crash left behind is free for anybody to take.
+            #[cfg(not(unix))]
+            pipe::forget(paths);
+            Ok(Some(Instance {
+                _lock: lock,
+                paths: paths.clone(),
+            }))
+        }
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(source)) => Err(fail(source)),
     }
@@ -126,7 +135,7 @@ fn answer(stream: Stream, handler: &(dyn Fn(RemoteCommand) -> Result<(), String>
         reader.by_ref().take(MAX_MESSAGE).read_line(&mut line)?;
         let error = match serde_json::from_str(&line) {
             Ok(command) => {
-                log::debug!("ipc: {command:?}");
+                log::debug!("ipc: {}", describe(&command));
                 handler(command).err()
             }
             Err(error) => Some(format!("not understood: {error}")),
@@ -135,6 +144,23 @@ fn answer(stream: Stream, handler: &(dyn Fn(RemoteCommand) -> Result<(), String>
     })();
     if let Err(error) = result {
         log::warn!("ipc: {error}");
+    }
+}
+
+/// The command for the log. Its arguments may hold what the user wrote, such as a prompt for a
+/// language model, so only their size is told.
+fn describe(command: &RemoteCommand) -> String {
+    match command {
+        RemoteCommand::Invoke { id, args } if !args.is_null() => {
+            format!("invoke {id} with {} bytes", args.to_string().len())
+        }
+        RemoteCommand::Invoke { id, .. } => format!("invoke {id}"),
+        RemoteCommand::Settings { id: Some(id) } => format!("settings {id}"),
+        RemoteCommand::Settings { id: None } => "settings".to_owned(),
+        RemoteCommand::TogglePalette => "toggle-palette".to_owned(),
+        RemoteCommand::Show => "show".to_owned(),
+        RemoteCommand::Hide => "hide".to_owned(),
+        RemoteCommand::Quit => "quit".to_owned(),
     }
 }
 
@@ -148,6 +174,16 @@ pub fn send(paths: &Paths, command: &RemoteCommand) -> Result<(), IpcError> {
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
     };
+    // The command may open a window there, and only this process was started by the user.
+    #[cfg(windows)]
+    match stream.peer_creds() {
+        Ok(peer) => {
+            if let Some(pid) = peer.pid() {
+                crate::system::foreground::pass_to(pid);
+            }
+        }
+        Err(error) => log::debug!("the running deck cannot be let to the front: {error}"),
+    }
     let mut line = String::new();
     write_line(&mut stream, command)
         .and_then(|()| {
@@ -186,8 +222,13 @@ fn listen(paths: &Paths) -> io::Result<Listener> {
 
 #[cfg(not(unix))]
 fn listen(paths: &Paths) -> io::Result<Listener> {
+    use interprocess::local_socket::GenericNamespaced;
+    let name = pipe::new_name();
+    let ns_name = name.clone().to_ns_name::<GenericNamespaced>()?;
     // The default access of a named pipe lets only this user (and administrators) write to it.
-    ListenerOptions::new().name(name(paths)?).create_sync()
+    let listener = ListenerOptions::new().name(ns_name).create_sync()?;
+    pipe::publish(paths, &name)?;
+    Ok(listener)
 }
 
 #[cfg(unix)]
@@ -199,8 +240,52 @@ fn name(paths: &Paths) -> io::Result<Name<'static>> {
 #[cfg(not(unix))]
 fn name(paths: &Paths) -> io::Result<Name<'static>> {
     use interprocess::local_socket::GenericNamespaced;
-    // The state directory is below the user's profile, so its hash tells users apart.
-    format!("rizzy-deck-{:016x}", hash(paths)).to_ns_name::<GenericNamespaced>()
+    pipe::read(paths)?.to_ns_name::<GenericNamespaced>()
+}
+
+/// The name of the pipe on Windows, in a file of the state directory.
+#[cfg(any(not(unix), test))]
+mod pipe {
+    use super::*;
+    use std::hash::{BuildHasher as _, RandomState};
+
+    const PREFIX: &str = "rizzy-deck-";
+
+    fn file(paths: &Paths) -> PathBuf {
+        paths.state_dir.join("ipc.name")
+    }
+
+    /// A name that nobody can guess.
+    pub fn new_name() -> String {
+        // The keys of the hasher come from the random numbers of the system.
+        let random = || RandomState::new().hash_one(std::process::id());
+        format!("{PREFIX}{:016x}{:016x}", random(), random())
+    }
+
+    pub fn publish(paths: &Paths, name: &str) -> io::Result<()> {
+        deck_core::fs::write_atomic(file(paths), name.as_bytes()).map_err(io::Error::other)
+    }
+
+    pub fn read(paths: &Paths) -> io::Result<String> {
+        let name = std::fs::read_to_string(file(paths))?;
+        let is_ours = name
+            .strip_prefix(PREFIX)
+            .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()));
+        if is_ours {
+            Ok(name)
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+
+    pub fn forget(paths: &Paths) {
+        let file = file(paths);
+        if let Err(error) = std::fs::remove_file(&file)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("cannot remove {}: {error}", file.display());
+        }
+    }
 }
 
 /// The socket is in the user's private directory for such files. Its path must be short (about 100
@@ -220,6 +305,7 @@ fn socket_path(paths: &Paths) -> PathBuf {
 }
 
 /// FNV-1a: unlike the hasher of the standard library, the same in every build.
+#[cfg(unix)]
 fn hash(paths: &Paths) -> u64 {
     paths
         .state_dir
@@ -255,6 +341,26 @@ mod tests {
     }
 
     #[test]
+    fn the_name_of_a_pipe_cannot_be_guessed() {
+        let (_dir, paths) = temporary();
+        assert_eq!(
+            pipe::read(&paths).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let name = pipe::new_name();
+        assert_ne!(name, pipe::new_name());
+        pipe::publish(&paths, &name).unwrap();
+        assert_eq!(pipe::read(&paths).unwrap(), name);
+        for other in ["", "rizzy-deck-1", "other-0123456789abcdef0123456789abcdef"] {
+            pipe::publish(&paths, other).unwrap();
+            assert!(pipe::read(&paths).is_err(), "{other}");
+        }
+        pipe::forget(&paths);
+        assert!(pipe::read(&paths).is_err());
+        pipe::forget(&paths);
+    }
+
+    #[test]
     fn a_second_process_controls_the_first() {
         let (_dir, paths) = temporary();
         let instance = claim(&paths).unwrap().unwrap();
@@ -274,6 +380,21 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), RemoteCommand::TogglePalette);
         let refused = send(&paths, &RemoteCommand::Hide).unwrap_err();
         assert_eq!(refused.to_string(), "no window");
+    }
+
+    #[test]
+    fn the_log_does_not_get_what_the_user_wrote() {
+        let ask = RemoteCommand::Invoke {
+            id: "ai.ask".into(),
+            args: serde_json::json!({"text": "my secret question"}),
+        };
+        let line = describe(&ask);
+        assert_eq!(line, "invoke ai.ask with 29 bytes");
+        let quiet = RemoteCommand::Invoke {
+            id: "mixer.open".into(),
+            args: serde_json::Value::Null,
+        };
+        assert_eq!(describe(&quiet), "invoke mixer.open");
     }
 
     #[test]

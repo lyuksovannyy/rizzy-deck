@@ -40,19 +40,6 @@ pub enum SoundpadEvent {
     SettingsChanged,
 }
 
-/// What a global shortcut does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShortcutAction {
-    /// Presses the button of a sound.
-    Sound(SoundId),
-    /// Stops everything.
-    StopAll,
-    /// Opens the next board.
-    NextBoard,
-    /// Opens the previous board.
-    PreviousBoard,
-}
-
 /// What is held down.
 #[derive(Default)]
 struct Input {
@@ -412,31 +399,22 @@ impl Soundpad {
         self.inner.player.stop_all()
     }
 
-    /// The global shortcuts to register now, without duplicates. Those of the settings come before
-    /// those of sounds. Ask again after every [`SoundpadEvent`].
-    pub fn shortcuts(&self) -> Vec<(Shortcut, ShortcutAction)> {
+    /// The global shortcuts of sounds to register now, without duplicates. Ask again after every
+    /// [`SoundpadEvent`]. Everything else is a [command](crate::commands), which can have a shortcut
+    /// as well.
+    pub fn shortcuts(&self) -> Vec<(Shortcut, SoundId)> {
         let settings = self.settings();
-        let mut shortcuts: Vec<_> = [
-            (settings.stop_all_shortcut, ShortcutAction::StopAll),
-            (settings.next_board_shortcut, ShortcutAction::NextBoard),
-            (
-                settings.previous_board_shortcut,
-                ShortcutAction::PreviousBoard,
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(shortcut, action)| Some((shortcut?, action)))
-        .collect();
-        if settings.shortcuts {
-            self.library(|library| {
-                let current = &library.current_board().id;
-                let sounds = library
-                    .sounds()
-                    .filter(|(board, _)| !settings.current_board_only || board.id == *current)
-                    .filter_map(|(_, s)| Some((s.shortcut?, ShortcutAction::Sound(s.id.clone()))));
-                shortcuts.extend(sounds);
-            });
+        if !settings.shortcuts {
+            return Vec::new();
         }
+        let mut shortcuts: Vec<_> = self.library(|library| {
+            let current = &library.current_board().id;
+            library
+                .sounds()
+                .filter(|(board, _)| !settings.current_board_only || board.id == *current)
+                .filter_map(|(_, sound)| Some((sound.shortcut?, sound.id.clone())))
+                .collect()
+        });
         let mut seen = HashSet::new();
         shortcuts.retain(|(shortcut, _)| seen.insert(*shortcut));
         shortcuts
@@ -458,30 +436,17 @@ impl Soundpad {
                 None => self.shortcuts().iter().any(|(known, _)| *known == shortcut),
             });
         }
-        let action = self
+        let sound = self
             .shortcuts()
             .into_iter()
-            .find_map(|(known, action)| (known == shortcut).then_some(action));
-        match action {
-            None => return Ok(false),
-            Some(ShortcutAction::Sound(sound)) => {
-                self.inner
-                    .input
-                    .lock()
-                    .shortcuts
-                    .insert(shortcut, sound.clone());
-                self.press(&sound)?;
-            }
-            Some(ShortcutAction::StopAll) => {
-                self.stop_all();
-            }
-            Some(ShortcutAction::NextBoard) => {
-                self.step_board(1)?;
-            }
-            Some(ShortcutAction::PreviousBoard) => {
-                self.step_board(-1)?;
-            }
-        }
+            .find_map(|(known, sound)| (known == shortcut).then_some(sound));
+        let Some(sound) = sound else {
+            return Ok(false);
+        };
+        let mut input = self.inner.input.lock();
+        input.shortcuts.insert(shortcut, sound.clone());
+        drop(input);
+        self.press(&sound)?;
         Ok(true)
     }
 }
@@ -625,21 +590,14 @@ mod tests {
     fn shortcuts_follow_sounds_boards_and_settings() {
         let f = Fixture::new(PlayMode::Hold);
         let shortcut = Shortcut::new(Modifiers::CTRL, Key::F1);
-        let stop = Shortcut::new(Modifiers::CTRL, Key::F2);
-        let next = Shortcut::new(Modifiers::CTRL, Key::F3);
-        let mut settings = SoundpadSettings {
-            stop_all_shortcut: Some(stop),
-            next_board_shortcut: Some(next),
-            ..Default::default()
-        };
-        f.soundpad.apply_settings(&settings);
+        let mut settings = SoundpadSettings::default();
         f.soundpad
             .edit_library(|l| {
                 l.add_board("Second")?;
                 l.update_sound(&f.sound, |s| s.shortcut = Some(shortcut))
             })
             .unwrap();
-        assert_eq!(f.soundpad.shortcuts().len(), 3);
+        assert_eq!(f.soundpad.shortcuts(), [(shortcut, f.sound.clone())]);
         assert!(f.soundpad.handle_shortcut(shortcut, true).unwrap());
         assert_eq!(f.playing(), 1);
         // The release still finds the sound after its shortcut was taken away.
@@ -653,12 +611,9 @@ mod tests {
         f.soundpad
             .edit_library(|l| l.update_sound(&f.sound, |s| s.shortcut = Some(shortcut)))
             .unwrap();
-        f.soundpad.trigger(&f.sound).unwrap();
-        assert!(f.soundpad.handle_shortcut(stop, true).unwrap());
-        assert_eq!(f.playing(), 0);
         settings.current_board_only = true;
         f.soundpad.apply_settings(&settings);
-        assert!(f.soundpad.handle_shortcut(next, true).unwrap());
+        f.soundpad.step_board(1).unwrap();
         assert_ne!(
             f.soundpad.library(|l| l.current_board().id.clone()),
             f.board
@@ -667,7 +622,7 @@ mod tests {
         settings.current_board_only = false;
         settings.shortcuts = false;
         f.soundpad.apply_settings(&settings);
-        assert_eq!(f.soundpad.shortcuts().len(), 2);
+        assert_eq!(f.soundpad.shortcuts(), []);
     }
 
     #[test]

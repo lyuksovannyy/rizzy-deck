@@ -1,62 +1,65 @@
 //! What every service has in common: its name, its errors, and a place for its back end.
 
 use deck_core::bus::Bus;
+use deck_core::text::sentence;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The services, as diagnostics and errors name them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ServiceId {
-    /// Global shortcuts.
-    Shortcuts,
-    /// The mixer engine.
-    Audio,
-    /// Virtual audio devices and the routing of applications.
-    Routing,
-    /// The sound library and its player.
-    Soundpad,
-    /// Screens, windows and cameras.
-    Capture,
-    /// Calls, voices and streams from Discord.
-    Discord,
-    /// The virtual camera.
-    VirtualCamera,
-    /// Scenes and recordings.
-    Recorder,
-    /// Simulated keys and mouse.
-    Input,
-    /// The focused window.
-    Windows,
-    /// The macro engine and its library.
-    Macros,
-    /// Radial menus.
-    Radial,
-    /// Language models and conversations.
-    Ai,
-    /// Native Shell extensions.
-    Extensions,
+/// Makes [`ServiceId`] and its list from one table, so that no service can be missing in the list,
+/// and with it on the Diagnostics page.
+macro_rules! services {
+    ($($(#[$doc:meta])+ $name:ident = $title:literal,)+) => {
+        /// The services, as diagnostics and errors name them.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum ServiceId {
+            $($(#[$doc])+ $name,)+
+        }
+
+        impl ServiceId {
+            /// All of them, in the order of the Diagnostics page.
+            pub const ALL: &'static [Self] = &[$(Self::$name),+];
+
+            /// What it is called in front of the user.
+            pub const fn title(self) -> &'static str {
+                match self {
+                    $(Self::$name => $title,)+
+                }
+            }
+        }
+    };
 }
 
-impl ServiceId {
-    /// What it is called in front of the user.
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::Shortcuts => "Global shortcuts",
-            Self::Audio => "Audio mixer",
-            Self::Routing => "Virtual audio devices",
-            Self::Soundpad => "Soundpad",
-            Self::Capture => "Screen capture",
-            Self::Discord => "Discord sources",
-            Self::VirtualCamera => "Virtual camera",
-            Self::Recorder => "Recorder",
-            Self::Input => "Simulated input",
-            Self::Windows => "Focused window",
-            Self::Macros => "Macros",
-            Self::Radial => "Radial menus",
-            Self::Ai => "AI",
-            Self::Extensions => "Extensions",
-        }
-    }
+services! {
+    /// Scenes and recordings.
+    Recorder = "Recorder",
+    /// Screens, windows and cameras.
+    Capture = "Screen capture",
+    /// The virtual camera.
+    VirtualCamera = "Virtual camera",
+    /// The mixer engine.
+    Audio = "Audio mixer",
+    /// Virtual audio devices and the routing of applications.
+    Routing = "Virtual audio devices",
+    /// The sound library and its player.
+    Soundpad = "Soundpad",
+    /// The macro engine and its library.
+    Macros = "Macros",
+    /// Radial menus.
+    Radial = "Radial menus",
+    /// Simulated keys and mouse.
+    Input = "Simulated input",
+    /// The focused window.
+    Windows = "Focused window",
+    /// Global shortcuts.
+    Shortcuts = "Global shortcuts",
+    /// Language models and conversations.
+    Ai = "AI",
+    /// Calls, voices and streams from Discord.
+    Discord = "Discord sources",
+    /// Native Shell extensions.
+    Extensions = "Extensions",
+    /// The file with the settings.
+    Settings = "Settings",
 }
 
 impl fmt::Display for ServiceId {
@@ -114,28 +117,6 @@ impl ServiceError {
             Self::Unavailable { service, .. } => *service,
         }
     }
-}
-
-/// `text` with a capital and a full stop.
-pub(crate) fn sentence(text: &str) -> String {
-    let text = text.trim();
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    // Names that are written small stay so.
-    let mut result: String = if ["ffmpeg", "rizzy-deck"]
-        .iter()
-        .any(|name| text.starts_with(name))
-    {
-        text.to_owned()
-    } else {
-        first.to_uppercase().chain(chars).collect()
-    };
-    if !result.ends_with(['.', '!', '?', '\u{2026}']) {
-        result.push('.');
-    }
-    result
 }
 
 /// Locks even when another thread panicked while it held the lock: the state behind the locks of

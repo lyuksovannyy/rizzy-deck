@@ -5,7 +5,7 @@ use super::level;
 use super::look::Named as _;
 use crate::services::{Request, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::icon;
+use crate::ui::{icon, percent};
 use deck_audio::{DeviceSelection, Endpoint, MixId, StreamState};
 use deck_routing::{DeckDevice, RoutingConfig};
 use deck_soundpad::{SoundpadSettings, Target};
@@ -153,26 +153,26 @@ impl Outputs {
             let config = mixer.config();
             let channel = (services.audio.soundpad_channel(Target::Microphone))
                 .and_then(|id| config.channel(id).cloned());
-            if config.stream.device == DeviceSelection::None {
-                let text = "The stream mix does not go to the virtual microphone.";
+            if config.microphone.device == DeviceSelection::None {
+                let text = "The microphone mix does not go to the virtual microphone.";
                 return Some(
                     Problem::new(text, Way::MIXER)
-                        .fix("Choose the microphone as the output of the stream mix."),
+                        .fix("Choose the microphone as the output of the microphone mix."),
                 );
             }
-            if config.stream.muted {
-                let text = "The stream mix is muted.";
+            if config.microphone.muted {
+                let text = "The virtual microphone is muted.";
                 return Some(Problem::new(text, Way::MIXER));
             }
-            if channel.is_none_or(|channel| channel.muted || channel.stream.muted) {
-                let text = "The soundpad is muted in the stream mix.";
+            if channel.is_none_or(|channel| channel.muted || !channel.to_microphone) {
+                let text = "The soundpad is not in the virtual microphone.";
                 return Some(Problem::new(text, Way::MIXER));
             }
-            match mixer.stream_status(Endpoint::Mix(MixId::Stream)).state {
+            match mixer.stream_status(Endpoint::Mix(MixId::Microphone)).state {
                 StreamState::Waiting(reason) => {
                     let text = "The mixer is not connected to the virtual microphone yet.";
                     let fix = "It keeps trying. If this stays, choose the microphone again as the \
-                               output of the stream mix.";
+                               output of the microphone mix.";
                     Some(Problem {
                         reason: Some(reason.to_string()),
                         ..Problem::new(text, Way::MIXER).fix(fix)
@@ -397,10 +397,6 @@ impl Volumes {
                     .child(percent(volume.read(cx))),
             )
     }
-}
-
-fn percent(level: f64) -> String {
-    format!("{:.0} %", level * 100.0)
 }
 
 /// Says what is wrong, and what helps.

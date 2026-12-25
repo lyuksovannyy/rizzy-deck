@@ -9,14 +9,16 @@ use deck_capture::PickTarget;
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Selector};
+use deck_core::fs::SetAside;
 use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
-    AudioTrackSpec, BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent,
-    RecorderHandle, RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider,
-    SourceSpec,
+    BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent, RecorderHandle,
+    RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider, SourceSpec,
+    UnreadableFile,
 };
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -55,7 +57,10 @@ impl Recorder {
     ) {
         self.slot.starting();
         let changes = self.settings.subscribe();
-        let is_new = !paths.data_dir.join("recorder").join("scenes.json").exists();
+        let folder = paths.data_dir.join("recorder");
+        let is_missing = |name: &str| !folder.join(name).exists();
+        let mut has_new_scenes = is_missing("scenes.json");
+        let mut has_new_setup = is_missing("setup.json");
         let sources: Arc<dyn SourceProvider> = Arc::new(BuiltinSources::new(media.provider()));
         let recorder = match Engine::start(paths, self.settings.get(), sources) {
             Ok(recorder) => recorder,
@@ -67,9 +72,18 @@ impl Recorder {
             }
         };
         let handle = recorder.handle();
-        if is_new {
-            furnish(&handle);
+        // One that could not be read starts over like a new one.
+        for file in handle.unreadable_files().iter().map(unreadable_name) {
+            has_new_scenes |= file == "scenes.json";
+            has_new_setup |= file == "setup.json";
         }
+        if has_new_setup {
+            furnish_setup(&handle, media);
+        }
+        if has_new_scenes {
+            furnish_scenes(&handle);
+        }
+        self.report_unreadable(&handle, notifier);
         self.check_ffmpeg();
         let events = handle.subscribe();
         handle.register_commands(commands);
@@ -125,6 +139,34 @@ impl Recorder {
             }
         });
         let _ = self.slot.ready(handle);
+    }
+
+    /// Tells of files that could not be read. Without that, scenes would seem to be gone.
+    fn report_unreadable(&self, handle: &RecorderHandle, notifier: &Notifier) {
+        for found in handle.unreadable_files() {
+            let name = unreadable_name(found);
+            let (title, lost) = match &*name {
+                "scenes.json" => (
+                    "The scenes could not be read",
+                    "The recorder started with a new scene",
+                ),
+                _ => (
+                    "The choice of what is recorded could not be read",
+                    "The recorder has its usual sound again, and no separate files",
+                ),
+            };
+            let problem = match found {
+                UnreadableFile::SetAside(aside) => {
+                    Diagnostic::set_aside(ServiceId::Recorder, aside, lost)
+                }
+                UnreadableFile::InPlace { file, reason } => {
+                    Diagnostic::stuck_file(ServiceId::Recorder, file, reason, lost)
+                }
+            };
+            let text = problem.fix.clone().unwrap_or_default();
+            notifier.show(Notice::new(Level::Warning, title, text).with_tag(&*name));
+            self.diagnostics.report(problem);
+        }
     }
 
     /// Looks for ffmpeg again and reports whether it is missing. Runs it, so not on the main
@@ -205,15 +247,22 @@ fn linux_command(os_release: &str) -> Option<&'static str> {
     })
 }
 
-/// What a new user records: the screen, with what the audience of the mixer hears.
-fn furnish(recorder: &RecorderHandle) {
+/// The name of a file that could not be read.
+fn unreadable_name(found: &UnreadableFile) -> Cow<'_, str> {
+    let (UnreadableFile::SetAside(SetAside { file, .. }) | UnreadableFile::InPlace { file, .. }) =
+        found;
+    file.file_name().unwrap_or_default().to_string_lossy()
+}
+
+/// What a new user hears in a recording: everything that is heard, and the microphone.
+fn furnish_setup(recorder: &RecorderHandle, media: &Media) {
     let mut setup = recorder.setup();
-    if setup.audio.is_empty() {
-        setup
-            .audio
-            .push(AudioTrackSpec::new("mixer:stream", "Stream Mix"));
-        recorder.set_setup(setup);
-    }
+    setup.audio = media.default_tracks();
+    recorder.set_setup(setup);
+}
+
+/// What a new user records: the screen.
+fn furnish_scenes(recorder: &RecorderHandle) {
     let mut scene = Scene::new("Screen");
     let size = (scene.canvas.width as f32, scene.canvas.height as f32);
     let screen = SourceSpec::Display {
@@ -230,6 +279,26 @@ fn furnish(recorder: &RecorderHandle) {
     }
 }
 
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|first| first.to_uppercase().to_string());
+    first.unwrap_or_default() + letters.as_str()
+}
+
+/// A source for a title. What was picked in the dialog of the desktop has only a number.
+fn source_name(described: &str) -> String {
+    if let Some((_, id)) = described.split_once(' ')
+        && Media::is_picker(&id.into())
+    {
+        return if id.starts_with("portal:display") {
+            "The chosen screen".to_owned()
+        } else {
+            "The chosen window".to_owned()
+        };
+    }
+    capitalized(described)
+}
+
 /// What the user hears of without looking at the page.
 fn news(event: &RecorderEvent) -> Option<Notice> {
     let folder = |folder: &std::path::Path| folder.display().to_string();
@@ -237,19 +306,75 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         RecorderEvent::Started { .. } => {
             Notice::new(Level::Info, "Recording", "").with_tag("recorder")
         }
-        RecorderEvent::Finished { folder: path, .. } => {
-            Notice::new(Level::Success, "Recording saved", folder(path)).with_tag("recorder")
+        RecorderEvent::Finished {
+            folder: path,
+            more_files,
+            ..
+        } => {
+            let mut text = folder(path);
+            if !more_files.is_empty() {
+                let parts = more_files.len() + 1;
+                text = format!("{text}. An encoder stopped, so the video is in {parts} files.");
+            }
+            Notice::new(Level::Success, "Recording saved", text).with_tag("recorder")
+        }
+        RecorderEvent::EncoderReplaced {
+            track,
+            reason,
+            file,
+            encoder,
+        } => {
+            let what = match track.as_str() {
+                "program" => "the whole scene".to_owned(),
+                other => format!("\u{201c}{other}\u{201d}"),
+            };
+            let lost = "The last moments before that may be missing.";
+            let with = encoder.as_ref().map(|name| format!(" with {name}"));
+            let on = match file {
+                Some(file) => format!("The recording goes on in {file}"),
+                None => "The replay goes on".to_owned(),
+            };
+            let on = format!("{on}{}. {lost}", with.unwrap_or_default());
+            let reason = capitalized(reason.trim_end_matches('.'));
+            let title = format!("The encoder of {what} stopped");
+            Notice::new(Level::Warning, title, format!("{on} {reason}."))
+        }
+        RecorderEvent::ReplayShortened { length, bytes } => {
+            let text = format!(
+                "It took {} MB of memory, so it keeps only the last {} s now. Keep it on the disk \
+                 or choose a lower quality for a longer one.",
+                bytes >> 20,
+                length.as_secs()
+            );
+            Notice::new(Level::Warning, "The instant replay is shorter", text).with_tag("replay")
         }
         RecorderEvent::ReplaySaved { folder: path, .. } => {
             Notice::new(Level::Success, "Replay saved", folder(path)).with_tag("replay")
         }
         // The page asks for it in the place of the picture.
         RecorderEvent::SourceFailed { error, .. } if Media::is_not_chosen(error) => return None,
-        RecorderEvent::SourceFailed { source, error } => Notice::new(
-            Level::Warning,
-            format!("{source} cannot be recorded"),
-            error.to_string(),
-        ),
+        RecorderEvent::SourceFailed { source, error } => {
+            let source = source_name(source);
+            Notice::new(
+                Level::Warning,
+                format!("{source} cannot be recorded"),
+                error.to_string(),
+            )
+            .with_tag(source)
+        }
+        RecorderEvent::SourceEnded { source, reason } => {
+            let source = source_name(source);
+            let what = "It is black or silent until it is back.";
+            Notice::new(
+                Level::Warning,
+                format!("{source} is gone"),
+                match reason {
+                    Some(reason) => format!("{}. {what}", capitalized(reason)),
+                    None => what.to_owned(),
+                },
+            )
+            .with_tag(source)
+        }
         RecorderEvent::LowDiskSpace { free } => Notice::new(
             Level::Warning,
             "The disk is almost full",
@@ -261,8 +386,7 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         RecorderEvent::State(_)
         | RecorderEvent::Marked { .. }
         | RecorderEvent::SceneChanged(_)
-        | RecorderEvent::FormatDeferred { .. }
-        | RecorderEvent::EncoderReplaced { .. } => return None,
+        | RecorderEvent::FormatDeferred { .. } => return None,
     };
     Some(notice)
 }
@@ -278,6 +402,16 @@ mod tests {
         let mint = linux_command("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n");
         assert_eq!(mint, Some("sudo apt install ffmpeg"));
         assert_eq!(linux_command("ID=other"), None);
+    }
+
+    #[test]
+    fn sources_have_a_name_in_a_notice() {
+        assert_eq!(
+            source_name("display portal:display:1f"),
+            "The chosen screen"
+        );
+        assert_eq!(source_name("window portal:window:1f"), "The chosen window");
+        assert_eq!(source_name("camera Webcam"), "Camera Webcam");
     }
 
     #[test]

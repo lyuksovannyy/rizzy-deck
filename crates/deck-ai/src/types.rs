@@ -84,18 +84,6 @@ impl ChatRequest {
         self
     }
 
-    /// Limit the length of the answer.
-    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
-        self.max_tokens = Some(max_tokens);
-        self
-    }
-
-    /// Set the sampling temperature.
-    pub fn with_temperature(mut self, temperature: f32) -> Self {
-        self.temperature = Some(temperature);
-        self
-    }
-
     /// Reject what no backend accepts.
     pub(crate) fn validate(&self) -> Result<(), AiError> {
         let bad = |reason: &str| Err(AiError::InvalidRequest(reason.to_owned()));
@@ -300,18 +288,16 @@ mod tests {
         assert!(ChatRequest::ask("hi").validate().is_ok());
         assert!(ChatRequest::ask("  ").validate().is_err());
         assert!(ChatRequest::default().validate().is_err());
-        assert!(
-            ChatRequest::ask("hi")
-                .with_max_tokens(0)
-                .validate()
-                .is_err()
-        );
-        assert!(
-            ChatRequest::ask("hi")
-                .with_temperature(f32::NAN)
-                .validate()
-                .is_err()
-        );
+        let no_room = ChatRequest {
+            max_tokens: Some(0),
+            ..ChatRequest::ask("hi")
+        };
+        assert!(no_room.validate().is_err());
+        let nonsense = ChatRequest {
+            temperature: Some(f32::NAN),
+            ..ChatRequest::ask("hi")
+        };
+        assert!(nonsense.validate().is_err());
         let prefill = vec![Message::user("hi"), Message::assistant("I")];
         assert!(ChatRequest::new(prefill).validate().is_err());
     }

@@ -12,7 +12,7 @@ use crate::device::{
 use crate::engine::EngineConfig;
 use crate::error::AudioError;
 use crate::handle::{AudioEvent, Endpoint, MeterPoint, Shared, StreamEnd, StreamState, Wanted};
-use crate::priority::Promoter;
+use crate::priority::{Promoter, Promotion};
 use crate::ring::{Pace, RingSpec, RingStats, ring};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,26 +22,36 @@ use std::time::{Duration, Instant};
 /// First wait after a failure; doubles up to [`MAX_RETRY`].
 const RETRY: Duration = Duration::from_millis(500);
 const MAX_RETRY: Duration = Duration::from_secs(15);
+/// When to ask again for a higher priority of a thread. The service that grants it counts requests.
+pub(crate) const PROMOTE_AGAIN: Duration = Duration::from_secs(30);
 /// A stream without a callback for this long is dead, whatever the system says.
 const STALL: Duration = Duration::from_secs(3);
 /// How long a stream must run before its failures are forgotten.
 const STABLE: Duration = Duration::from_secs(5);
 const CLIP_INTERVAL: Duration = Duration::from_millis(500);
+/// How long an input stays open after nobody needs it any more. Longer than a pause between two uses
+/// of a push-to-talk program.
+const LINGER: Duration = Duration::from_secs(10);
+/// For how long a device that was just asked for is looked for more often, and how often. It may have
+/// been made a moment ago.
+const EAGER: Duration = Duration::from_secs(5);
+const EAGER_POLL: Duration = Duration::from_millis(200);
 
-/// Buffer sizes tried one after the other, as multiples of the configured one. cpal 0.18.2 limits
-/// PulseAudio's record buffer to one period, so a source that delivers larger blocks stays silent
-/// until the period is large enough.
+/// Buffer sizes tried one after the other, as multiples of the configured one, should a device
+/// deliver nothing with the first.
 const BUFFER_STEPS: [Option<u32>; 4] = [Some(1), Some(4), Some(16), None];
 
 struct Running {
     device: DeviceId,
+    may_pause: bool,
     _stream: OpenStream,
     health: Arc<StreamHealth>,
     stats: Arc<RingStats>,
     since: Instant,
     callbacks: u64,
     progress: Instant,
-    promoted: bool,
+    /// When the thread is raised in priority; `None` once that is settled.
+    promote_at: Option<Instant>,
     seen_xruns: u64,
 }
 
@@ -52,6 +62,10 @@ struct Slot {
     backoff: Duration,
     /// Index into [`BUFFER_STEPS`].
     buffer: usize,
+    /// Since when it is asked for.
+    since: Instant,
+    /// Since when nobody needs it.
+    unneeded: Option<Instant>,
     /// The last failure told to the user, to not repeat it with every attempt.
     reported: Option<String>,
 }
@@ -89,8 +103,9 @@ impl Supervisor {
     }
 
     /// Raises the priority of another thread of the engine.
-    pub fn promote(&mut self, thread: i64) {
-        self.promoter.promote(thread);
+    /// Returns whether to try again later.
+    pub fn promote(&mut self, thread: i64) -> bool {
+        self.promoter.promote(thread) == Promotion::Later
     }
 
     /// One round. Called whenever something changed, and a few times a second anyway.
@@ -100,7 +115,10 @@ impl Supervisor {
             self.poll_devices();
             self.next_poll = Some(now + self.config.device_poll);
         }
-        self.reconcile(now);
+        if self.reconcile(now) {
+            let soon = now + EAGER_POLL;
+            self.next_poll = Some(self.next_poll.map_or(soon, |at| at.min(soon)));
+        }
         self.report(now);
     }
 
@@ -141,12 +159,13 @@ impl Supervisor {
         }
     }
 
-    fn reconcile(&mut self, now: Instant) {
+    /// Opens and closes streams. Returns whether a device that was asked for just now is missing.
+    fn reconcile(&mut self, now: Instant) -> bool {
         let wanted = self.shared.wanted();
         let gone: Vec<Endpoint> = self
             .slots
             .iter()
-            .filter(|(_, slot)| !wanted.contains(&slot.wanted))
+            .filter(|(_, slot)| !wanted.iter().any(|(wanted, _)| *wanted == slot.wanted))
             .map(|(endpoint, _)| *endpoint)
             .collect();
         for endpoint in gone {
@@ -158,7 +177,8 @@ impl Supervisor {
             }
         }
         let devices = self.shared.devices.lock().clone();
-        for wanted in wanted {
+        let mut missing = false;
+        for (wanted, needed) in wanted {
             let endpoint = wanted.endpoint;
             let mut slot = self.slots.remove(&endpoint).unwrap_or_else(|| Slot {
                 wanted,
@@ -166,11 +186,20 @@ impl Supervisor {
                 retry_at: now,
                 backoff: RETRY,
                 buffer: 0,
+                since: now,
+                unneeded: None,
                 reported: None,
             });
+            slot.unneeded = match needed {
+                true => None,
+                false => slot.unneeded.or(Some(now)),
+            };
             self.maintain(&mut slot, &devices, now);
+            let target = devices.resolve(endpoint.direction(), &slot.wanted.selection);
+            missing |= target.is_none() && now.duration_since(slot.since) < EAGER;
             self.slots.insert(endpoint, slot);
         }
+        missing
     }
 
     fn maintain(&mut self, slot: &mut Slot, devices: &DeviceList, now: Instant) {
@@ -180,22 +209,32 @@ impl Supervisor {
 
         if let Some(running) = &mut slot.running {
             let callbacks = running.health.callbacks();
-            if callbacks != running.callbacks {
+            let rests = running.health.may_pause() || running.stats.is_asleep();
+            if callbacks != running.callbacks || rests {
                 running.callbacks = callbacks;
                 running.progress = now;
             }
-            if !running.promoted && running.health.thread() != 0 {
-                running.promoted = true;
-                self.promoter.promote(running.health.thread());
+            if running.promote_at.is_some_and(|at| now >= at) && running.health.thread() != 0 {
+                running.promote_at = match self.promoter.promote(running.health.thread()) {
+                    Promotion::Settled => None,
+                    Promotion::Later => Some(now + PROMOTE_AGAIN),
+                };
             }
             if now.duration_since(running.since) > STABLE {
                 slot.backoff = RETRY;
                 slot.reported = None;
             }
 
+            if (slot.unneeded).is_some_and(|since| now.duration_since(since) > LINGER) {
+                log::info!("audio device {} is closed, nobody needs it", running.device);
+                slot.running = None;
+                self.shared.disconnect(&slot.wanted);
+                self.shared.set_state(endpoint, StreamState::Idle);
+                return;
+            }
             let present = devices.find(direction, &running.device).is_some();
             let fault = running.health.fault();
-            let stalled = now.duration_since(running.progress) > STALL;
+            let stalled = !running.may_pause && now.duration_since(running.progress) > STALL;
             let moved = target.is_some_and(|target| target.id != running.device);
             if present && fault.is_none() && !stalled && !moved {
                 return;
@@ -235,6 +274,9 @@ impl Supervisor {
         let Some(target) = target else {
             let reason = match &slot.wanted.selection {
                 DeviceSelection::Id(id) => format!("{} is not connected", id.name()),
+                DeviceSelection::DefaultLoopback => {
+                    "the system does not offer to record what the default output plays".into()
+                }
                 _ => match direction {
                     Direction::Input => "there is no input device".into(),
                     Direction::Output => "there is no output device".into(),
@@ -246,6 +288,11 @@ impl Supervisor {
             slot.retry_at = now;
             return;
         };
+        if slot.unneeded.is_some() {
+            // It is there, and is opened when somebody needs it.
+            self.shared.set_state(endpoint, StreamState::Idle);
+            return;
+        }
         if now < slot.retry_at {
             return;
         }
@@ -263,6 +310,12 @@ impl Supervisor {
                 });
                 self.shared.set_state(endpoint, state);
                 slot.running = Some(running);
+            }
+            // An answer may come at any moment, and the user is looking at the question already.
+            Err(error @ AudioError::PermissionPending { .. }) => {
+                slot.retry_at = now.max(Instant::now()) + RETRY;
+                self.shared
+                    .set_state(endpoint, StreamState::Waiting(error.to_string()));
             }
             Err(error) => {
                 if matches!(
@@ -342,13 +395,14 @@ impl Supervisor {
         let started = now.max(Instant::now());
         let running = Running {
             device: device.id.clone(),
+            may_pause: self.backend.may_pause(device),
             _stream: stream,
             callbacks: health.callbacks(),
             health,
             stats,
             since: started,
             progress: started,
-            promoted: false,
+            promote_at: Some(started),
             seen_xruns: 0,
         };
         let state = StreamState::Running {
@@ -421,6 +475,7 @@ mod tests {
         feeds: HashMap<DeviceId, PlaybackFeed>,
         requests: Vec<(DeviceId, Option<u32>)>,
         failure: Option<fn() -> AudioError>,
+        may_pause: bool,
         /// How many of the next listings fail.
         bad_listings: u32,
     }
@@ -489,6 +544,10 @@ mod tests {
             Ok(world.devices.clone())
         }
 
+        fn may_pause(&self, _: &DeviceInfo) -> bool {
+            self.0.lock().may_pause
+        }
+
         fn format(&mut self, _: &DeviceId, _: Direction) -> Result<AudioFormat, AudioError> {
             Ok(AudioFormat::new(44_100, 1))
         }
@@ -549,6 +608,7 @@ mod tests {
         }
 
         /// Lets time pass and does a round.
+        #[track_caller]
         fn after(&mut self, seconds: f64) {
             self.now += Duration::from_secs_f64(seconds);
             self.supervisor.tick(self.now);
@@ -640,6 +700,104 @@ mod tests {
     }
 
     #[test]
+    fn the_microphone_is_open_only_while_somebody_needs_it() {
+        let mut rig = Rig::new();
+        rig.world.plug("mic", Direction::Input, true);
+        rig.world.plug("cable", Direction::Output, false);
+        let mic = rig.mic(DeviceSelection::Default);
+        let cable = DeviceSelection::Id(id("cable"));
+        rig.handle.select_output(MixId::Microphone, cable).unwrap();
+        rig.handle.set_metering(false);
+        let callers = Endpoint::Mix(MixId::Microphone);
+        rig.handle.set_in_use(callers, false);
+        rig.after(0.0);
+        assert!(!rig.world.is_open("mic"), "nobody listens");
+        assert!(rig.world.is_open("cable"));
+
+        // A program opens the virtual microphone.
+        rig.handle.set_in_use(callers, true);
+        rig.after(0.1);
+        assert!(rig.world.is_open("mic"));
+        // This test captures nothing, which must not look like a dead stream.
+        let rest = |rig: &Rig| rig.world.0.lock().sinks[&id("mic")].health().set_pausing();
+        rest(&rig);
+        rig.handle.set_muted(mic, true).unwrap();
+        rig.after(20.0);
+        assert!(rig.world.is_open("mic"), "push to talk must not lose words");
+        rig.handle.set_in_use(callers, false);
+        rig.after(0.1);
+        rig.after(5.0);
+        assert!(rig.world.is_open("mic"), "not at once");
+        rig.after(6.0);
+        assert!(!rig.world.is_open("mic"));
+        let status = rig.handle.stream_status(Endpoint::Channel(mic));
+        assert_eq!(status.state, StreamState::Idle);
+
+        // A recording of the stream, a look at the meters, hearing oneself.
+        let tap = rig.handle.tap(TapPoint::Mix(MixId::Stream)).unwrap();
+        rig.after(0.1);
+        assert!(rig.world.is_open("mic"));
+        rest(&rig);
+        drop(tap);
+        for _ in 0..3 {
+            rig.mixer.housekeeping();
+            rig.after(6.0);
+        }
+        assert!(!rig.world.is_open("mic"));
+        rig.handle.set_metering(true);
+        rig.after(0.1);
+        assert!(rig.world.is_open("mic"));
+    }
+
+    #[test]
+    fn a_device_is_recorded_past_the_mixer() {
+        let mut rig = Rig::new();
+        rig.world.plug("speakers", Direction::Output, true);
+        rig.world.plug("speakers.monitor", Direction::Input, false);
+        rig.world.0.lock().devices.0[1].is_loopback = true;
+        let before = rig.handle.config();
+        let tap = rig
+            .handle
+            .capture_device(DeviceSelection::DefaultLoopback)
+            .unwrap();
+        rig.after(0.0);
+        assert!(rig.world.is_open("speakers.monitor"));
+        for step in 0..40u32 {
+            let now = Duration::from_secs(1) + Duration::from_millis(5) * step;
+            if step % 2 == 0 {
+                rig.world.capture("speakers.monitor", 0.25, now);
+            }
+            rig.mixer.process(now);
+            rig.mixer.housekeeping();
+        }
+        let last = tap.receiver().drain().last().unwrap();
+        assert!((last.samples()[0] - 0.25).abs() < 0.001);
+        assert_eq!(rig.handle.config(), before);
+        for mix in MixId::ALL {
+            assert!(rig.mixer.output(mix).iter().all(|sample| *sample == 0.0));
+        }
+        assert!(rig.handle.meters().channels.is_empty());
+
+        drop(tap);
+        rig.mixer.process(Duration::from_secs(2));
+        rig.mixer.housekeeping();
+        rig.after(0.1);
+        assert!(!rig.world.is_open("speakers.monitor"));
+    }
+
+    #[test]
+    fn a_device_made_just_now_is_found_soon() {
+        let mut rig = Rig::new();
+        rig.after(0.0);
+        rig.mic(DeviceSelection::Id(id("new")));
+        rig.after(0.1);
+        rig.world.plug("new", Direction::Input, false);
+        rig.after(0.2);
+        rig.after(0.1);
+        assert!(rig.world.is_open("new"));
+    }
+
+    #[test]
     fn a_failing_device_is_retried_with_patience_and_reported_once() {
         let mut rig = Rig::new();
         rig.world.plug("usb", Direction::Input, true);
@@ -657,6 +815,44 @@ mod tests {
         rig.world.0.lock().failure = None;
         rig.after(16.0);
         assert!(rig.world.is_open("usb"));
+    }
+
+    #[test]
+    fn a_question_to_the_user_is_no_failure() {
+        let mut rig = Rig::new();
+        rig.world.plug("usb", Direction::Input, true);
+        rig.world.0.lock().failure = Some(|| AudioError::PermissionPending {
+            what: "use the microphone",
+        });
+        let mic = rig.mic(DeviceSelection::Default);
+        rig.after(0.0);
+        for _ in 0..100 {
+            rig.after(0.6);
+        }
+        let status = rig.handle.stream_status(Endpoint::Channel(mic));
+        let StreamState::Waiting(reason) = status.state else {
+            panic!("{status:?}");
+        };
+        assert!(reason.contains("allow Rizzy Deck"), "{reason}");
+        let failed = |e: &AudioEvent| matches!(e, AudioEvent::StreamFailed { .. });
+        assert!(!rig.events().iter().any(failed));
+        // However long the user took, the answer counts at once.
+        rig.world.0.lock().failure = None;
+        rig.after(0.6);
+        assert!(rig.world.is_open("usb"));
+    }
+
+    #[test]
+    fn a_stream_that_may_pause_is_left_alone() {
+        let mut rig = Rig::new();
+        rig.world.plug("system", Direction::Input, true);
+        rig.world.0.lock().may_pause = true;
+        rig.mic(DeviceSelection::Default);
+        rig.after(0.0);
+        for _ in 0..10 {
+            rig.after(2.0);
+        }
+        assert_eq!(rig.world.0.lock().requests.len(), 1);
     }
 
     #[test]

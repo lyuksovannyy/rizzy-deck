@@ -89,6 +89,29 @@ impl From<CommandId> for String {
     }
 }
 
+/// The categories of the built-in commands: the page they belong to, or the application itself. They
+/// are what the palette and the Shortcuts page group by. An extension's commands have its name.
+pub mod category {
+    /// The windows and pages, and the application as a whole.
+    pub const APP: &str = crate::APP_NAME;
+    /// How the application looks.
+    pub const APPEARANCE: &str = "Appearance";
+    /// Channels, mixes, the microphone and the voice changer.
+    pub const MIXER: &str = "Mixer";
+    /// Scenes, recording, replay and the virtual camera.
+    pub const RECORDER: &str = "Recorder";
+    /// Sounds and boards.
+    pub const SOUNDPAD: &str = "Soundpad";
+    /// The user's macros.
+    pub const MACROS: &str = "Macros";
+    /// Conversations and questions.
+    pub const AI: &str = "AI";
+    /// Installing and reloading extensions.
+    pub const EXTENSIONS: &str = "Extensions";
+    /// The menus around the pointer.
+    pub const RADIAL: &str = "Radial Menus";
+}
+
 /// What a command is called and how it is presented.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
@@ -111,6 +134,11 @@ pub struct Command {
     /// The global shortcut it has until the user changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_shortcut: Option<Shortcut>,
+    /// Whether it does nothing without [arguments](Invocation::args), such as which sound to play.
+    /// Such a command is for macros, extensions and the command line: the palette and the list of
+    /// shortcuts, which have none to give, leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_args: bool,
 }
 
 impl Command {
@@ -124,6 +152,7 @@ impl Command {
             keywords: Vec::new(),
             icon: None,
             default_shortcut: None,
+            needs_args: false,
         }
     }
 
@@ -152,6 +181,13 @@ impl Command {
     #[must_use]
     pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    /// Marks it as one that needs arguments, see [`Self::needs_args`].
+    #[must_use]
+    pub fn with_needed_args(mut self) -> Self {
+        self.needs_args = true;
         self
     }
 
@@ -564,8 +600,13 @@ mod tests {
             .with_shortcut("Ctrl+K".parse().unwrap());
         let json = serde_json::to_value(&command).unwrap();
         assert_eq!(json["default_shortcut"], "Ctrl+K");
+        assert_eq!(json.get("needs_args"), None);
         assert_eq!(serde_json::from_value::<Command>(json).unwrap(), command);
         let short: Command = serde_json::from_str(r#"{"id":"x","title":"X"}"#).unwrap();
         assert_eq!(short, Command::new("x", "X"));
+        let needy = short.with_needed_args();
+        let json = serde_json::to_value(&needy).unwrap();
+        assert_eq!(json["needs_args"], true);
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), needy);
     }
 }

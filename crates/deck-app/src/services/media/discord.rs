@@ -9,10 +9,13 @@ use crate::services::state::{ServiceError, ServiceId, Slot, lock};
 use crate::services::{Factory, Lifecycle, STOP_LIMIT};
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector};
+use deck_core::media::SourceKind;
 use deck_core::media::{AudioRx, SourceId, VideoRx};
 use deck_core::settings::{Section as _, SettingsStore};
-use deck_recorder::{CallInfo, CallType, ParticipantState, Person, RecorderHandle};
-use deck_sunbird::protocol::{Call, CallKind, Participant, TapStatus};
+use deck_recorder::{
+    CallInfo, CallType, IsoSource, ParticipantState, Person, RecorderHandle, SourceSpec,
+};
+use deck_sunbird::protocol::{Call, CallKind, Participant, SourceType, TapStatus, source_id};
 use deck_sunbird::{DiscordSource, Event, Receiver as Link, Status, SunbirdSettings};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -28,7 +31,7 @@ struct Inner {
     settings: SettingsStore,
     diagnostics: Diagnostics,
     events: Bus<Event>,
-    /// Hears who is in the call, for the manifests of its recordings.
+    /// Hears who is in the call and what can be recorded of them.
     recorder: Mutex<Option<RecorderHandle>>,
 }
 
@@ -148,7 +151,7 @@ impl Discord {
             let problem = Diagnostic::warning(ServiceId::Discord, "link", message.clone());
             self.0
                 .diagnostics
-                .report(problem.with_fix("Update rizzy-deck and its Sunbird plugin together."));
+                .report(problem.with_fix("Update Rizzy Deck and its Sunbird plugin together."));
         } else {
             self.0.diagnostics.clear(ServiceId::Discord, "link");
         }
@@ -163,7 +166,7 @@ impl Discord {
         if let Some(recorder) = &*lock(&self.0.recorder) {
             let people = self.participants();
             recorder.set_call(self.call().map(|call| call_info(&call, &people)));
-            recorder.set_participants(people.into_iter().map(person).collect());
+            recorder.set_participants(people.iter().map(participant_state).collect());
         }
     }
 
@@ -241,22 +244,58 @@ fn call_info(call: &Call, people: &[Participant]) -> CallInfo {
     }
 }
 
-fn person(participant: Participant) -> ParticipantState {
+fn participant_state(participant: &Participant) -> ParticipantState {
     ParticipantState {
         muted: participant.muted,
         deafened: participant.deafened,
-        person: Person {
-            avatar: avatar_hash(&participant.avatar_url),
-            user_id: participant.user_id,
-            name: participant.name,
-            is_self: participant.is_self,
-        },
+        person: person(participant),
+        sources: sources_of(participant),
     }
+}
+
+/// Somebody in the call, as the recorder knows them.
+pub fn person(participant: &Participant) -> Person {
+    Person {
+        user_id: participant.user_id.clone(),
+        name: participant.name.clone(),
+        avatar: avatar_hash(&participant.avatar_url),
+        is_self: participant.is_self,
+    }
+}
+
+/// What can be recorded of somebody in the call now. Discord does not receive the user's own camera
+/// and stream, so of them it is only the microphone.
+pub fn sources_of(participant: &Participant) -> Vec<IsoSource> {
+    let id = &participant.user_id;
+    let owner = person(participant);
+    let sound = |kind| SourceId::from(source_id(id, kind));
+    let (kind, media) = if participant.is_self {
+        (SourceKind::Microphone, SourceType::Microphone)
+    } else {
+        (SourceKind::DiscordUserAudio, SourceType::Voice)
+    };
+    let mut sources = vec![IsoSource::audio(&participant.name, sound(media), kind)];
+    if participant.camera && !participant.is_self {
+        let user_id = id.clone();
+        let spec = SourceSpec::DiscordCamera { user_id };
+        sources.push(IsoSource::video(&participant.name, spec));
+    }
+    if participant.streaming && !participant.is_self {
+        let user_id = id.clone();
+        let spec = SourceSpec::DiscordStream { user_id };
+        let video = IsoSource::video(&participant.name, spec);
+        sources.push(video.with_audio(sound(SourceType::Stream)));
+    }
+    sources
+        .into_iter()
+        .map(|source| source.owned_by(owner.clone()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_recorder::IsoMedia;
 
     fn participant(name: &str, is_self: bool) -> Participant {
         Participant {
@@ -265,6 +304,34 @@ mod tests {
             is_self,
             ..Participant::default()
         }
+    }
+
+    #[test]
+    fn a_person_has_a_source_for_everything_they_share() {
+        let mut ann = Participant {
+            avatar_url: "https://cdn.discordapp.com/avatars/42/abc.png?size=128".into(),
+            streaming: true,
+            ..participant("Ann", false)
+        };
+        ann.user_id = "42".into();
+        let sources = sources_of(&ann);
+        let [voice, stream] = &sources[..] else {
+            panic!("{sources:?}");
+        };
+        assert!(matches!(&voice.media, IsoMedia::Audio { source, .. }
+            if source.as_str() == "discord:42:voice"));
+        let IsoMedia::Video { audio, .. } = &stream.media else {
+            panic!("a stream is a video");
+        };
+        assert_eq!(audio, &[SourceId::from("discord:42:stream")]);
+        let owner = voice.owner.as_ref().unwrap();
+        assert_eq!(owner.avatar.as_deref(), Some("abc"));
+
+        ann.is_self = true;
+        let own = sources_of(&ann);
+        assert_eq!(own.len(), 1);
+        assert!(matches!(&own[0].media, IsoMedia::Audio { source, .. }
+            if source.as_str() == source_id("42", SourceType::Microphone)));
     }
 
     #[test]

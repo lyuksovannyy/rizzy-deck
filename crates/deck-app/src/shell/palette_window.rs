@@ -12,7 +12,7 @@
 use super::{APP_ID, Shell, Slot};
 use crate::palette::{After, PaletteEvent, PaletteView, SubView};
 use crate::services::Services;
-use crate::system::native_window;
+use crate::system::{foreground, native_window};
 use crate::theme::{self, radius};
 use deck_ext::{ExtensionSurface, Target};
 use gpui_kit::base::Root;
@@ -31,8 +31,14 @@ const LOOK: Duration = Duration::from_millis(20);
 /// How often to look at most, so that a macro runs even if no other window ever gets the focus.
 const LOOKS: usize = 25;
 
+/// How long Windows gets to bring the palette to the front, before it is asked again.
+const FRONT: Duration = Duration::from_millis(80);
+/// How often it is asked.
+const FRONT_TRIES: usize = 4;
+
 /// Opens the palette unless it is open.
 pub(super) fn show(cx: &mut App) {
+    foreground::claim();
     match &cx.global::<Shell>().palette {
         Slot::Closed => {}
         Slot::Opening => return,
@@ -55,6 +61,7 @@ pub(super) fn show(cx: &mut App) {
                         let slot = &mut cx.global_mut::<Shell>().palette;
                         if matches!(slot, Slot::Opening) {
                             *slot = Slot::Open(window);
+                            bring_to_front(window, cx);
                         } else {
                             // Asked to hide while it was opening, or even to show again, and then
                             // another window was faster.
@@ -67,6 +74,47 @@ pub(super) fn show(cx: &mut App) {
             }
         }
         cx.update(|cx| cx.global_mut::<Shell>().palette = Slot::Closed);
+    })
+    .detach();
+}
+
+/// Sees to it that the palette gets the keyboard, which Windows may refuse. One that does not would
+/// stay on top of everything, as it closes when it loses the focus.
+fn bring_to_front(window: WindowHandle<Root>, cx: &mut App) {
+    if !cfg!(windows) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        for _ in 0..FRONT_TRIES {
+            cx.background_executor().timer(FRONT).await;
+            // The user may have closed it, and opened another one.
+            let done = cx.update(|cx| {
+                let is_open =
+                    matches!(&cx.global::<Shell>().palette, Slot::Open(open) if *open == window);
+                if !is_open || foreground::is_ours() {
+                    return true;
+                }
+                foreground::claim();
+                window
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_err()
+            });
+            if done {
+                return;
+            }
+        }
+        cx.background_executor().timer(FRONT).await;
+        cx.update(|cx| {
+            let is_open =
+                matches!(&cx.global::<Shell>().palette, Slot::Open(open) if *open == window);
+            if is_open && !foreground::is_ours() {
+                log::warn!(
+                    "Windows did not let the palette have the keyboard; a program that runs as \
+                     administrator may be in front"
+                );
+                hide(cx);
+            }
+        });
     })
     .detach();
 }
@@ -196,7 +244,7 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        window.set_window_title("rizzy-deck palette");
+        window.set_window_title("Rizzy Deck palette");
         native_window::round_corners(window, radius::PANEL);
         theme::follow_system(window);
         let view = cx.new(|cx| PaletteView::new(window, cx));

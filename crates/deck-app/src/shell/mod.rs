@@ -4,6 +4,8 @@
 //! that (the page last shown, the size of the window) is kept here.
 
 mod main_window;
+#[cfg(any(target_os = "macos", test))]
+mod menu;
 mod notices;
 mod palette_window;
 
@@ -60,7 +62,9 @@ impl Global for Shell {}
 /// Sets up the windows and carries out the requests from now on. Opens nothing yet.
 pub fn install(requests: Receiver<Request>, cx: &mut App) {
     main_window::bind_keys(cx);
-    cx.set_app_identity(APP_ID, "rizzy-deck");
+    #[cfg(target_os = "macos")]
+    menu::install(cx);
+    cx.set_app_identity(APP_ID, deck_core::APP_NAME);
     cx.set_global(Shell {
         main: Slot::Closed,
         palette: Slot::Closed,
@@ -249,6 +253,8 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
 
     fn start(cx: &mut TestAppContext) -> Services {
+        // The main window has threads of the services look for media, which wake its tasks.
+        cx.executor().allow_parking();
         let (services, requests) =
             Services::new(Paths::with_root("/nowhere"), SettingsStore::in_memory());
         cx.update(|cx| app::install(services.clone(), requests, cx));

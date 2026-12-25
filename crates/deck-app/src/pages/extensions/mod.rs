@@ -16,8 +16,9 @@ use crate::mod_key;
 use crate::services::{Request, ServiceError, ServiceId, Services, sentence, spawn};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, PageScaffold, icon, step};
-use deck_core::command::{Command, CommandError, Invocation};
+use crate::ui::{EmptyState, PageScaffold, Unavailable, Weight, icon, page_action, step};
+use deck_core::APP_NAME;
+use deck_core::command::{Command, CommandError, Invocation, category};
 use deck_core::flume;
 use deck_ext::{
     ExtError, ExtensionHost, ExtensionInfo, ExtensionState, ExtensionSurface, Health, Target,
@@ -193,6 +194,9 @@ impl Page for ExtensionsPage {
             }
         })
         .detach();
+        // It shows files that were damaged.
+        let problems = services.diagnostics.subscribe();
+        bridge::deliver(problems, cx, |_: &mut Self, _, cx| cx.notify()).detach();
         // These need the window, which the bridge does not have.
         let pages = services.extensions.pages();
         cx.spawn_in(window, async move |this, cx| {
@@ -246,7 +250,7 @@ fn register_commands(cx: &App) {
     let requests = services.requests();
     services.commands.register(
         Command::new(INSTALL, "Install Extension from Folder")
-            .with_category(ExtensionsPage::TITLE)
+            .with_category(category::EXTENSIONS)
             .with_icon("folder-plus")
             .with_keywords(["add", "plugin", "load"]),
         Arc::new(move |invocation: &Invocation| {
@@ -272,7 +276,7 @@ fn register_commands(cx: &App) {
     let (extensions, notify) = (services.extensions.clone(), services.notify.clone());
     services.commands.register(
         Command::new(RELOAD, "Reload Extensions")
-            .with_category(ExtensionsPage::TITLE)
+            .with_category(category::EXTENSIONS)
             .with_icon("refresh-cw")
             .with_keywords(["refresh", "plugins"]),
         Arc::new(move |_: &Invocation| {
@@ -807,31 +811,43 @@ impl ExtensionsPage {
 }
 
 /// What the page shows while there are no extensions to list.
-fn unavailable(error: &ServiceError) -> EmptyState {
+fn unavailable(error: &ServiceError, cx: &Context<ExtensionsPage>) -> AnyElement {
     match error {
         ServiceError::Starting(_) => EmptyState::new(
             "puzzle",
             "Starting extensions\u{2026}",
             "They are listed here in a moment.",
-        ),
-        ServiceError::Off(_) => EmptyState::new(
-            "puzzle",
+        )
+        .into_any_element(),
+        ServiceError::Off(_) => Unavailable::new(
             "Extensions are switched off",
-            "This rizzy-deck was started without them.",
-        ),
-        ServiceError::Stopped(_) => EmptyState::new(
-            "puzzle",
+            format!("This run of {APP_NAME} was started without them."),
+        )
+        .into_any_element(),
+        ServiceError::Stopped(_) => Unavailable::new(
             "Extensions have stopped",
-            "rizzy-deck is quitting. Start it again to use them.",
-        ),
-        ServiceError::Unavailable { problem, fix, .. } => EmptyState::new(
-            "triangle-alert",
-            "Extensions do not work",
-            match fix {
-                Some(fix) => format!("{problem}\n{fix}"),
-                None => problem.clone(),
-            },
-        ),
+            format!("{APP_NAME} is quitting."),
+        )
+        .into_any_element(),
+        ServiceError::Unavailable { problem, fix, .. } => {
+            let data = Services::global(cx).paths.data_dir.clone();
+            Unavailable::new("Extensions do not work", problem.clone())
+                .fix(fix.clone())
+                .action(
+                    page_action(
+                        "open-data",
+                        "Open data folder",
+                        None,
+                        Weight::Side,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_path(data.clone(), false, cx);
+                    })),
+                )
+                .into_any_element()
+        }
     }
 }
 
@@ -867,36 +883,34 @@ impl Render for ExtensionsPage {
         } else {
             let content = match &self.listed {
                 Ok(_) => self.render_list_and_detail(window, cx),
-                Err(error @ ServiceError::Unavailable { .. }) => {
-                    let data = Services::global(cx).paths.data_dir.clone();
-                    unavailable(error)
-                        .action(
-                            button("open-data", "Open data folder").on_click(cx.listener(
-                                move |this, _, _, cx| this.open_path(data.clone(), false, cx),
-                            )),
-                        )
-                        .into_any_element()
-                }
-                Err(error) => unavailable(error).into_any_element(),
+                Err(error) => unavailable(error, cx),
             };
             let content = div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .children(self.render_not_installed(cx))
+                .children(Self::render_damaged(cx))
                 .child(div().flex_1().min_h_0().child(content));
             PageScaffold::new(Self::TITLE)
                 .when(self.listed.is_ok(), |this| {
                     this.action(
-                        button("install", "Install from folder\u{2026}")
-                            .tooltip_with_action(
-                                "Choose a folder with a manifest.json",
-                                &InstallFolder,
-                                Some(CONTEXT),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.ask_folder(window, cx);
-                            })),
+                        page_action(
+                            "install",
+                            "Install from folder\u{2026}",
+                            None,
+                            Weight::Main,
+                            false,
+                            cx,
+                        )
+                        .tooltip_with_action(
+                            "Choose a folder with a manifest.json",
+                            &InstallFolder,
+                            Some(CONTEXT),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.ask_folder(window, cx);
+                        })),
                     )
                 })
                 .content(content)

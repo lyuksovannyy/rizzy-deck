@@ -5,7 +5,7 @@
 //! output comes back as another ([`Demuxer`]), which [`ClusterWriter`] turns into files.
 
 use crate::pacing::FrameRate;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::time::Duration;
 
 const EBML: u32 = 0x1A45_DFA3;
@@ -296,6 +296,43 @@ fn child(body: &[u8], want: u32) -> Option<&[u8]> {
     None
 }
 
+/// How many frames of a track are in a file, which may stop anywhere. Reads only their headers.
+pub(crate) fn count_frames(file: impl Read + Seek, track: u8) -> io::Result<u64> {
+    let mut demuxer = Demuxer::new(file);
+    let mut count = 0;
+    let end = demuxer.input.seek(io::SeekFrom::End(0))?;
+    demuxer.input.rewind()?;
+    loop {
+        // An unfinished element at the end is no frame.
+        let Ok(Some(id)) = demuxer.id() else {
+            return Ok(count);
+        };
+        let Ok(size) = demuxer.size() else {
+            return Ok(count);
+        };
+        if matches!(id, SEGMENT | CLUSTER) {
+            continue;
+        }
+        if demuxer.input.stream_position()?.saturating_add(size) > end {
+            return Ok(count);
+        }
+        match id {
+            SIMPLE_BLOCK if size > 4 => {
+                let mut number = [0u8];
+                demuxer.input.read_exact(&mut number)?;
+                count += u64::from(number[0] & 0x7F == track);
+                demuxer.input.seek_relative(size as i64 - 1)?;
+            }
+            BLOCK_GROUP => {
+                let body = demuxer.body(size)?;
+                let number = child(&body, BLOCK).and_then(|block| block.first());
+                count += u64::from(number.is_some_and(|number| number & 0x7F == track));
+            }
+            _ => demuxer.input.seek_relative(size as i64)?,
+        }
+    }
+}
+
 /// Writes packets into a file, which can be played however much of it was written.
 pub(crate) struct ClusterWriter<W> {
     out: W,
@@ -390,6 +427,27 @@ mod tests {
             })
             .collect();
         assert_eq!(got, packets);
+    }
+
+    #[test]
+    fn frames_of_a_file_that_stops_anywhere_are_counted() {
+        let mut tracks = Vec::new();
+        put(&mut tracks, TRACKS, b"\xAE\x81\x00");
+        let mut writer = ClusterWriter::new(Vec::new(), &tracks).unwrap();
+        for n in 0..5 {
+            writer.write(1, n * 33, n == 0, &[7; 100]).unwrap();
+            writer.write(2, n * 33, true, &[7; 10]).unwrap();
+        }
+        let file = writer.finish().unwrap();
+        let count = |file: &[u8], track| count_frames(io::Cursor::new(file), track).unwrap();
+        assert_eq!(
+            (count(&file, 1), count(&file, 2), count(&file, 3)),
+            (5, 5, 0)
+        );
+        // The last picture is not all there.
+        assert_eq!(count(&file[..file.len() - 40], 1), 4);
+        assert_eq!(count(&file[..5], 1), 0);
+        assert_eq!(count(&[], 1), 0);
     }
 
     #[test]

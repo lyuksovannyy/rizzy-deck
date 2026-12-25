@@ -1,8 +1,19 @@
 //! Starting programs.
+//!
+//! On Windows a program is looked for like in a terminal, so `npm` finds `npm.cmd`, and starts
+//! without a console window. What is not a program, such as a document or a shortcut, is opened as
+//! Explorer would. Not run on this OS yet.
+
+#[cfg(windows)]
+mod shell;
 
 use crate::host::ActionError;
+#[cfg(windows)]
+use deck_core::executables;
 use std::io;
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// A program a macro started. Dropping it lets the program run on.
 pub trait RunningProgram: Send {
@@ -28,7 +39,20 @@ impl Exit {
 ///
 /// On Unix it gets a process group of its own, so that Ctrl+C in the terminal the deck was started
 /// from does not reach it.
+///
+/// On Windows `program` may also be a document, a shortcut or a program that only the shell knows,
+/// such as `chrome`. If Windows hands it to a program that is open already, there is nothing to wait
+/// for, and it counts as done.
 pub fn spawn(program: &str, args: &[String]) -> Result<Box<dyn RunningProgram>, ActionError> {
+    #[cfg(windows)]
+    let found = match executables::find_for_shell(program) {
+        Some(found) if executables::is_program(&found) => found,
+        Some(found) => return shell::open(&found.to_string_lossy(), args),
+        None => return shell::open(program, args),
+    };
+    #[cfg(windows)]
+    let mut command = Command::new(found);
+    #[cfg(not(windows))]
     let mut command = Command::new(program);
     command
         .args(args)
@@ -37,6 +61,8 @@ pub fn spawn(program: &str, args: &[String]) -> Result<Box<dyn RunningProgram>, 
         .stderr(Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
     match command.spawn() {
         Ok(child) => Ok(Box::new(ChildProgram(Some(child)))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ActionError::Failed(format!(

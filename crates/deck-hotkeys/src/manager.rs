@@ -4,7 +4,7 @@ use crate::hub::Hub;
 use crate::types::{BindingStatus, HotkeyEvent, HotkeyStatus, RawEvent};
 use crate::{BackendKind, CaptureOptions, HotkeyConfig, HotkeyError, HotkeySpec};
 use deck_core::keys::Modifiers;
-use deck_core::platform::PlatformError;
+use deck_core::platform::{NO_INPUT_DEVICES_ENV, PlatformError, input_devices_allowed};
 use deck_core::shortcut::Shortcut;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -27,7 +27,12 @@ impl HotkeyManager {
     /// permission granted later, a keyboard plugged in).
     pub fn new(config: HotkeyConfig) -> Self {
         let hub = Arc::new(Hub::new());
-        hub.set_backends(crate::platform::backends(&hub, &config));
+        let mut backends = crate::platform::backends(&hub, &config);
+        if !input_devices_allowed() {
+            log::info!("shortcuts only come from the desktop: {NO_INPUT_DEVICES_ENV} is set");
+            backends = crate::blocked::block(backends);
+        }
+        hub.set_backends(backends);
         Self { hub, config }
     }
 

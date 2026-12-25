@@ -315,17 +315,7 @@ pub fn parse_exec(exec: &str, fields: ExecFields<'_>) -> Option<Vec<String>> {
 
 /// Finds a program by path or name in `dirs`.
 pub fn find_program(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let runs = |path: &Path| {
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    };
-    if program.contains('/') {
-        return Some(PathBuf::from(program)).filter(|path| runs(path));
-    }
-    dirs.iter()
-        .map(|dir| dir.join(program))
-        .find(|path| runs(path))
+    deck_core::executables::find_in(program, dirs)
 }
 
 /// A desktop file that was found, not yet judged.

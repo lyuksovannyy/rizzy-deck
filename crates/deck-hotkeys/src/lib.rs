@@ -65,6 +65,10 @@
 //! - **macOS**: nothing for keys, as long as the app runs an event loop on its main thread. The
 //!   rest needs the Input Monitoring permission; an exclusive recording needs Accessibility.
 //!
+//! With the environment variable `RIZZY_DECK_NO_INPUT_DEVICES=1`, only the portal is used: no input
+//! device is read or grabbed, no key is taken from another program and no hook is installed. The
+//! status of the other backends says so. Use it to run the app next to somebody's work.
+//!
 //! # Status
 //!
 //! - Linux ran on KDE Plasma 6.8: evdev with `/dev/uinput` devices, the portal with KDE's own
@@ -80,6 +84,7 @@
 
 #![warn(missing_docs)]
 
+mod blocked;
 mod error;
 mod hub;
 mod manager;
@@ -109,8 +114,9 @@ pub use types::{
 
 /// Marks simulated input that must not trigger shortcuts, or macros could trigger each other.
 ///
-/// Set it as `dwExtraInfo` with `SendInput` on Windows, and as the event's
+/// `deck-input` sets it as `dwExtraInfo` with `SendInput` on Windows, and as the event's
 /// `kCGEventSourceUserData` on macOS. The hook and the event tap then skip it. `RegisterHotKey`
-/// and `RegisterEventHotKey` do not know such marks. On Linux, devices are left out by name, see
+/// and `RegisterEventHotKey` do not know such marks; for them the simulator notes its keys, see
+/// [`deck_core::injected`]. On Linux, devices are left out by name, see
 /// [`HotkeyConfig::ignored_devices`].
-pub const INJECTED_MARKER: usize = 0x727a_646b;
+pub const INJECTED_MARKER: usize = deck_core::injected::MARKER;

@@ -41,7 +41,7 @@
 //! | Linux, Wayland | ScreenCast portal and PipeWire | V4L2, or the Camera portal | runs here |
 //! | Linux, X11 | X server (MIT-SHM, Composite) | V4L2 | runs here under Xwayland |
 //! | Windows 10 1903+ | Windows.Graphics.Capture | Media Foundation | not run on this OS yet |
-//! | macOS 12.3+ | ScreenCaptureKit | AVFoundation | not run on this OS yet |
+//! | macOS 14.2+ | ScreenCaptureKit | AVFoundation | not run on this OS yet |
 //! | all | ffmpeg child process | ffmpeg child process | Linux grabbers run here |
 //!
 //! On Wayland an application cannot list displays and windows. The listing then has one entry each
@@ -94,11 +94,12 @@ pub use source::{
     BackendChoice, CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate,
     PickTarget, Size, SourceListing, SourceSpec, choose_camera_format,
 };
-pub use stream::{Backend, CaptureStream, Stage, StreamInfo};
+pub use stream::{Backend, CaptureStream, Stage, StreamEnder, StreamInfo};
 
 use deck_core::paths::Paths;
 use ffmpeg::FfmpegInput;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokens::TokenStore;
 
 #[cfg(target_os = "linux")]
@@ -162,7 +163,17 @@ fn unsupported(feature: &str) -> CaptureError {
 #[derive(Debug, Clone)]
 pub struct Capture {
     tokens: TokenStore,
-    ffmpeg: Option<PathBuf>,
+    ffmpeg: Locator,
+}
+
+/// Says where ffmpeg is.
+#[derive(Clone)]
+struct Locator(Arc<dyn Fn() -> Result<PathBuf, CaptureError> + Send + Sync>);
+
+impl std::fmt::Debug for Locator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Locator")
+    }
 }
 
 impl Capture {
@@ -170,14 +181,18 @@ impl Capture {
     pub fn new(paths: &Paths) -> Self {
         Self {
             tokens: TokenStore::new(paths),
-            ffmpeg: None,
+            ffmpeg: Locator(Arc::new(ffmpeg::locate)),
         }
     }
 
-    /// Uses this ffmpeg instead of the one in `PATH`.
+    /// Asks this for the ffmpeg to run, instead of looking in the `PATH`: every time a source is
+    /// opened that needs it, so that it can follow a setting.
     #[must_use]
-    pub fn with_ffmpeg(mut self, program: impl Into<PathBuf>) -> Self {
-        self.ffmpeg = Some(program.into());
+    pub fn with_ffmpeg(
+        mut self,
+        locate: impl Fn() -> Result<PathBuf, CaptureError> + Send + Sync + 'static,
+    ) -> Self {
+        self.ffmpeg = Locator(Arc::new(locate));
         self
     }
 
@@ -241,10 +256,7 @@ impl Capture {
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
         let input = self.platform().ffmpeg_input(spec, options)?;
-        let program = match &self.ffmpeg {
-            Some(program) => program.clone(),
-            None => ffmpeg::locate()?,
-        };
+        let program = self.ffmpeg.0()?;
         ffmpeg::open(&program, &input, options)
     }
 

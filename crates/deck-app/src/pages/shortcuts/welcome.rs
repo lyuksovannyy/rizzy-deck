@@ -1,16 +1,19 @@
 //! What the main window shows the first time: the shortcut of the palette, the accent color, and
-//! what could not start. Closing it is remembered, and it does not come back.
+//! which features work on this computer. Closing it is remembered, and it does not come back.
 
 use super::editor::Editor;
 use super::guide::labeled;
 use super::health::note;
-use super::problems::{self, header, header_link};
 use crate::bridge;
 use crate::commands::TOGGLE_PALETTE;
+use crate::pages::diagnostics::{
+    failures, header, header_link, open, open_diagnostics, place, row,
+};
 use crate::pages::settings::SettingControl;
-use crate::services::{BindingHealth, BindingId, Services};
+use crate::services::{BindingHealth, BindingId, Condition, ServiceId, ServiceReport, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::ROW_INSET;
+use crate::ui::{ICON_GAP, ROW_INSET, icon};
+use deck_core::APP_NAME;
 use deck_core::settings::{Section, SettingDescriptor};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -18,6 +21,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// How many problems are shown in full. There may be more, and this is not the place for all.
 const MOST_PROBLEMS: usize = 2;
@@ -67,6 +71,151 @@ pub(crate) fn close(cx: &App) {
     }
 }
 
+/// Something the application can do, and the services behind it.
+struct Feature {
+    id: &'static str,
+    title: &'static str,
+    text: &'static str,
+    services: &'static [ServiceId],
+}
+
+/// What the list shows, in its order.
+const FEATURES: [Feature; 8] = [
+    Feature {
+        id: "recording",
+        title: "Recording",
+        text: "Record screens, windows, cameras and sound.",
+        services: &[ServiceId::Recorder, ServiceId::Capture],
+    },
+    Feature {
+        id: "camera",
+        title: "Virtual camera",
+        text: "Show a scene as a webcam in other apps.",
+        services: &[ServiceId::VirtualCamera],
+    },
+    Feature {
+        id: "mixer",
+        title: "Mixer and soundpad",
+        text: "Mix sound, change your voice and play sounds.",
+        services: &[ServiceId::Audio, ServiceId::Soundpad],
+    },
+    Feature {
+        id: "microphone",
+        title: "Virtual microphone",
+        text: "Send that mix to calls and games as a microphone.",
+        services: &[ServiceId::Routing],
+    },
+    Feature {
+        id: "macros",
+        title: "Macros",
+        text: "Press keys, click and open things with one shortcut.",
+        services: &[ServiceId::Macros, ServiceId::Input],
+    },
+    Feature {
+        id: "radial",
+        title: "Radial menus",
+        text: "Pick an action from a ring around the pointer.",
+        services: &[ServiceId::Radial],
+    },
+    Feature {
+        id: "ai",
+        title: "AI",
+        text: "Ask a language model from the palette.",
+        services: &[ServiceId::Ai],
+    },
+    Feature {
+        id: "discord",
+        title: "Discord",
+        text: "Record each person of a call on their own.",
+        services: &[ServiceId::Discord],
+    },
+];
+
+/// How a [`Feature`] is doing: as well as the worst of its services.
+fn state(feature: &Feature, reports: &[ServiceReport]) -> Option<ServiceReport> {
+    (reports.iter())
+        .filter(|report| feature.services.contains(&report.service))
+        .max_by_key(|report| report.condition)
+        .cloned()
+}
+
+/// Leads to where a feature is set up. A problem has its fix on the Diagnostics page.
+fn set_up(service: ServiceId, cx: &mut App) {
+    let has_problem = !Services::global(cx).diagnostics.of(service).is_empty();
+    match place(service) {
+        Some(place) if !has_problem => open(place, cx),
+        _ => open_diagnostics(cx),
+    }
+}
+
+/// A feature with its state, or without while the services have not answered.
+fn feature_row(feature: &Feature, report: Option<ServiceReport>, cx: &App) -> AnyElement {
+    let tokens = cx.tokens();
+    let condition = report.as_ref().map(|report| report.condition);
+    let is_ready = condition == Some(Condition::Working);
+    let state = match condition {
+        None => "Checking\u{2026}",
+        Some(Condition::Working) => "Ready",
+        Some(condition) => condition.title(),
+    };
+    // What is missing is told only where something is.
+    let missing = (report.as_ref())
+        .filter(|report| matches!(report.condition, Condition::NeedsSetup | Condition::Limited))
+        .map(|report| {
+            // The way to fix it is one click away, with a button to copy the command.
+            let first = report.detail.split_once(". ");
+            first.map_or_else(|| report.detail.clone(), |(first, _)| format!("{first}."))
+        });
+    let label = match &missing {
+        Some(missing) => format!("{}: {state}. {missing}", feature.title),
+        None => format!("{}: {state}", feature.title),
+    };
+    let link = report.filter(|_| !is_ready && condition != Some(Condition::Starting));
+    div()
+        .id(SharedString::from(format!("feature-{}", feature.id)))
+        .role(Role::ListItem)
+        .aria_label(label)
+        .test_support()
+        .flex()
+        .items_start()
+        .gap(u(ICON_GAP))
+        .pl(u(ROW_INSET))
+        .pr(u(4.0))
+        .py(u(6.0))
+        .child(div().flex_none().pt(u(2.0)).child(if is_ready {
+            icon("circle-check", 16.0, tokens.accent_text)
+        } else {
+            icon("circle-dashed", 16.0, tokens.text_tertiary)
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(feature.title)
+                .child(div().text_color(tokens.text_secondary).child(feature.text))
+                .children(
+                    missing.map(|missing| div().text_color(tokens.text_secondary).child(missing)),
+                ),
+        )
+        .child(match link {
+            Some(report) => {
+                let id = format!("set-up-{}", feature.id);
+                let link = header_link(id, "Set up", move |cx| set_up(report.service, cx));
+                div().flex_none().child(link)
+            }
+            None => div()
+                .flex_none()
+                .pr(u(ROW_INSET))
+                .text_color(if is_ready {
+                    tokens.accent_text
+                } else {
+                    tokens.text_tertiary
+                })
+                .child(state),
+        })
+        .into_any_element()
+}
+
 /// The user is done with the [`Welcome`].
 pub(crate) struct Done;
 
@@ -79,6 +228,9 @@ pub struct Welcome {
     scroll: ScrollHandle,
     focus: FocusHandle,
     checking: Option<Task<()>>,
+    /// How the services are doing; empty until they were asked.
+    reports: Vec<ServiceReport>,
+    asking: Option<Task<()>>,
     _follow: Vec<Task<()>>,
 }
 
@@ -117,8 +269,11 @@ impl Welcome {
             bridge::deliver(
                 services.diagnostics.subscribe(),
                 cx,
-                |_: &mut Self, _, cx| cx.notify(),
+                |this: &mut Self, _, cx| this.ask(cx),
             ),
+            bridge::deliver(services.changes(), cx, |this: &mut Self, _, cx| {
+                this.ask(cx);
+            }),
         ];
         let mut this = Self {
             next: SharedString::from(next.to_owned()),
@@ -127,10 +282,32 @@ impl Welcome {
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             checking: None,
+            reports: Vec::new(),
+            asking: None,
             _follow: follow,
         };
         this.check(cx);
+        this.ask(cx);
         this
+    }
+
+    /// Asks the services how they are doing. Many changes come at once while they start.
+    fn ask(&mut self, cx: &mut Context<Self>) {
+        let services = Services::global(cx).clone();
+        let timer = (cx.background_executor()).timer(Duration::from_millis(100));
+        let reports = cx.background_spawn(async move {
+            timer.await;
+            services.overview()
+        });
+        self.asking = Some(cx.spawn(async move |this, cx| {
+            let reports = reports.await;
+            // Fails when the welcome was closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                this.reports = reports;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// What gets the keyboard: the button that closes the welcome.
@@ -171,14 +348,18 @@ impl Render for Welcome {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens().clone();
         let line = || div().h(px(1.0)).mx(u(ROW_INSET)).bg(tokens.separator);
-        let failures = problems::failures(cx);
-        let problems: Vec<AnyElement> = (failures.iter().take(MOST_PROBLEMS))
-            .map(|problem| problems::row(problem, true, Vec::new(), window, cx).into_any_element())
+        let features = (FEATURES.iter())
+            .map(|feature| feature_row(feature, state(feature, &self.reports), cx));
+        let features: Vec<_> = features.collect();
+        // What the list above does not tell, such as that no shortcut works.
+        let is_told = |service| (FEATURES.iter()).any(|it| it.services.contains(&service));
+        let mut others = failures(cx);
+        others.retain(|problem| !is_told(problem.service));
+        let more = (others.len() > MOST_PROBLEMS)
+            .then(|| header_link("all-problems", "Show all problems", open_diagnostics));
+        let problems: Vec<AnyElement> = (others.iter().take(MOST_PROBLEMS))
+            .map(|problem| row(problem, true, Vec::new(), window, cx).into_any_element())
             .collect();
-        let more = (failures.len() > MOST_PROBLEMS).then(|| {
-            let label = format!("Show all {} problems", failures.len());
-            header_link("all-problems", label, super::open_diagnostics)
-        });
         let done = Button::new("done").primary();
         let done = labeled(done, format!("Continue to {}", self.next))
             .track_focus(&self.focus)
@@ -219,11 +400,11 @@ impl Render for Welcome {
                                             .text_size(u(text::TITLE))
                                             .line_height(u(24.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Welcome to rizzy-deck"),
+                                            .child(format!("Welcome to {}", APP_NAME)),
                                     )
                                     .child(div().text_color(tokens.text_secondary).child(
-                                        "Press the palette shortcut in any app, type what you \
-                                         want to do and press Enter.",
+                                        "Record, mix sound, run macros and more. The palette \
+ reaches all of it from any app.",
                                     )),
                             )
                             .child(div().py(u(8.0)).child(self.palette.clone()))
@@ -247,6 +428,15 @@ impl Render for Welcome {
                                     )
                                     .child(accent)
                             }))
+                            .child(line())
+                            .child(header("What works on this computer", None::<Button>, true))
+                            .child(
+                                div()
+                                    .id("features")
+                                    .role(Role::List)
+                                    .aria_label("What works on this computer")
+                                    .children(features),
+                            )
                             .when(!problems.is_empty(), |this| {
                                 this.child(line())
                                     .child(header("Could not start", more, true))
@@ -275,12 +465,9 @@ impl Render for Welcome {
                     .gap_x(u(12.0))
                     .gap_y(u(4.0))
                     .child(done)
-                    .child(
-                        div()
-                            .max_w_full()
-                            .text_color(tokens.text_tertiary)
-                            .child("You can change these later in Settings and Shortcuts."),
-                    ),
+                    .child(div().max_w_full().text_color(tokens.text_tertiary).child(
+                        "You find all of this later in Settings, Shortcuts and Diagnostics.",
+                    )),
             );
         div()
             .size_full()

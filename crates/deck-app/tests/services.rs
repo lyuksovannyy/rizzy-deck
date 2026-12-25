@@ -1,21 +1,25 @@
 //! The services together, over back ends that touch no device.
 
+use deck_audio::{ChannelConfig, ChannelId, DeviceId, DeviceSelection, MixerConfig, SourceConfig};
 use deck_core::command::{Command, CommandError, Invocation};
 use deck_core::flume::unbounded;
+use deck_core::paths::Paths;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{App, AppContext as _, TestAppContext};
+use gpui_kit::{App, AppContext as _, AssetSource as _, TestAppContext};
 use rizzy_deck::app;
+use rizzy_deck::assets::{Assets, icon_path};
 use rizzy_deck::palette::{
     EngineModel, Finish, Outcome, PaletteModel, PaletteView, Results, RowKind,
 };
 use rizzy_deck::services::headless::{FakeKeys, Headless, settle};
 use rizzy_deck::services::{
-    AudioNews, AudioSettings, Backends, BindingHealth, ChainTarget, GlobalKeys, OnConflict,
-    Request, ServiceError, ServiceId, Services, Severity,
+    AudioNews, AudioSettings, Backends, BindingHealth, ChainTarget, Factory, GlobalKeys,
+    OnConflict, Request, ServiceError, ServiceId, Services, Severity,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn keys(text: &str) -> Shortcut {
@@ -116,6 +120,33 @@ fn a_service_that_fails_or_panics_does_not_stop_the_others() {
     assert!(!all.diagnostics.of(ServiceId::Routing).is_empty());
     assert!(!all.diagnostics.of(ServiceId::Audio).is_empty());
     assert!(all.audio.mixer().is_err());
+}
+
+#[test]
+fn keys_work_as_soon_as_macos_lets_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let backends = app.backends();
+    let open = backends.input.clone().unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let seen = tries.clone();
+    let input: Factory<_> = Arc::new(move || {
+        if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+            let fix = deck_macos::Permission::Accessibility.advice();
+            let error = ServiceError::unavailable(ServiceId::Input, "no permission for keys");
+            return Err(error.with_fix(fix));
+        }
+        open()
+    });
+    app.run(Backends {
+        input: Some(input),
+        ..backends
+    })
+    .unwrap();
+    assert!(app.services.input.status().is_err());
+    // Nobody starts the program again, or changes a setting.
+    soon("the second try", || app.services.input.status().is_ok());
+    assert_eq!(tries.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -305,6 +336,30 @@ fn effects_of_the_mixer_come_back_after_a_restart() {
     assert_eq!(count.unwrap(), 1);
 }
 
+/// The mixer of a new user on Windows has the desktop in the stream mix.
+#[test]
+fn a_new_recording_has_the_desktop_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let device = DeviceSelection::Id(DeviceId::new(deck_audio::DESKTOP_SOUND));
+    let mut desktop = ChannelConfig::new("Desktop", SourceConfig::Device { device });
+    desktop.id = ChannelId(7);
+    desktop.monitor.muted = true;
+    let mixer = MixerConfig {
+        channels: vec![desktop],
+        ..MixerConfig::default()
+    };
+    let paths = Paths::with_root(folder.path());
+    paths.create_all().unwrap();
+    mixer.save(MixerConfig::file(&paths)).unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let tracks = app.services.recorder.handle().unwrap().setup().audio;
+    let ids: Vec<_> = tracks
+        .iter()
+        .map(|track| track.source_id.as_str())
+        .collect();
+    assert_eq!(ids, ["mixer:stream"]);
+}
+
 #[test]
 fn effects_can_be_edited_while_the_mixer_is_off() {
     let folder = tempfile::tempdir().unwrap();
@@ -454,6 +509,8 @@ fn install(cx: &mut TestAppContext, app: &Headless) {
     // The other end of an empty channel: the test reads the requests itself.
     let (_, unused) = unbounded();
     let services = app.services.clone();
+    // Threads of the services wake tasks, such as when the list of media changes.
+    cx.executor().allow_parking();
     cx.update(|cx| app::install(services, unused, cx));
 }
 
@@ -719,6 +776,7 @@ fn a_notice_reaches_a_window_or_the_system(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let app = Headless::prepare(folder.path()).unwrap();
     let (services, requests) = (app.services.clone(), app.requests.clone());
+    cx.executor().allow_parking();
     cx.update(|cx| app::install(services.clone(), requests, cx));
     services.notify.error("Nothing works", "at all");
     // Goes to the system, because there is no window.
@@ -738,4 +796,129 @@ fn a_notice_reaches_a_window_or_the_system(cx: &mut TestAppContext) {
     services.notify.success("Replay saved", "/videos/2");
     cx.run_until_parked();
     assert_eq!(toasts(cx), 1, "the second takes the place of the first");
+}
+
+#[test]
+fn quitting_does_not_wait_for_sounds_that_end_later() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    // As the channels of a Discord call do, until Discord stops, after the capture has.
+    let sound = app.services.media.open_audio(&"mixer:stream".into());
+    let sound = sound.unwrap();
+    let start = std::time::Instant::now();
+    let stopped = app.services.shutdown();
+    let took = start.elapsed();
+    assert!(stopped.iter().all(|service| service.in_time), "{stopped:?}");
+    assert!(took < Duration::from_secs(3), "it took {took:?}");
+    drop(sound);
+}
+
+/// Every command of a running application, those of the pages and services included.
+#[gpui_kit::test]
+fn commands_have_icons_and_titles_in_one_style(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    install(cx, &app);
+    let commands = app.services.commands.list();
+    for id in ["recorder.start", "soundpad.stop_all", "vcam.toggle"] {
+        assert!(
+            commands.iter().any(|command| command.id.as_str() == id),
+            "no {id}"
+        );
+    }
+    for command in commands {
+        let (id, title) = (&command.id, &command.title);
+        let small = [
+            "a", "an", "and", "by", "from", "in", "of", "on", "or", "the", "to",
+        ];
+        for (index, word) in title.split(' ').enumerate() {
+            let is_small = index > 0 && small.contains(&word);
+            let starts = word
+                .chars()
+                .next()
+                .is_some_and(|first| !first.is_lowercase());
+            assert!(is_small || starts, "{id}: {title}");
+        }
+        let icon = command.icon.unwrap_or_else(|| panic!("{id} has no icon"));
+        let path = icon_path(&icon);
+        assert!(Assets.load(&path).unwrap().is_some(), "{id}: no {icon}");
+    }
+}
+
+#[test]
+fn damaged_settings_are_kept_and_reported() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = {
+        let app = Headless::start(folder.path()).unwrap();
+        app.services.settings.save().unwrap();
+        app.services.settings.path().unwrap().to_owned()
+    };
+    std::fs::write(&file, "[general\nbroken").unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let problems = app.services.diagnostics.of(ServiceId::Settings);
+    let [problem] = problems.as_slice() else {
+        panic!("{problems:?}");
+    };
+    assert!(problem.problem.contains("default settings"), "{problem:?}");
+    let kept = std::fs::read_to_string(problem.kept_file().unwrap()).unwrap();
+    assert_eq!(kept, "[general\nbroken");
+}
+
+#[gpui_kit::test]
+fn the_empty_palette_starts_with_what_the_deck_is_for(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let mut model = EngineModel::new(&app.services);
+    let results = cx.update(|cx| search(&mut model, "", cx));
+    let shown = ids(&results);
+    assert_eq!(
+        shown[..7],
+        [
+            "command:recorder.start",
+            "command:soundpad.open",
+            "command:macros.open",
+            "command:ai.ask",
+            "command:microphone.toggle_mute",
+            "command:settings.open",
+            "calculator:example",
+        ],
+        "{shown:#?}"
+    );
+    assert_eq!(shown[7], "command:recorder.open", "{shown:#?}");
+    for unwanted in [
+        "command:voice.set",
+        "command:soundpad.play",
+        "command:macros.run",
+    ] {
+        assert!(!shown.iter().any(|id| id == unwanted), "{unwanted}");
+    }
+    assert!(!shown.iter().any(|id| id.starts_with("command:voice.set.")));
+    // They are a search away.
+    let found = cx.update(|cx| ids(&search(&mut model, "voice robot", cx)));
+    assert!(
+        found.iter().any(|id| id.starts_with("command:voice.set.")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn commands_that_need_arguments_take_no_shortcut() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let services = &app.services;
+    let all = services.commands.list();
+    let needy: Vec<_> = all.iter().filter(|command| command.needs_args).collect();
+    assert!(!needy.is_empty());
+    let offered: Vec<_> = services.shortcuts.commands();
+    for command in needy {
+        assert!(
+            offered.iter().all(|(other, ..)| other.id != command.id),
+            "{}",
+            command.id
+        );
+        // The palette and the command line still can.
+        assert!(services.commands.get(command.id.as_str()).is_some());
+    }
 }

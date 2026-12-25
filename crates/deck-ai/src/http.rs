@@ -69,6 +69,35 @@ pub(crate) fn check_base_url(provider: &str, url: &str) -> Result<String, AiErro
     Ok(url.to_owned())
 }
 
+/// Whether what is sent to this address can be read on the way: it is `http://`, and not on this
+/// computer. The user's own network counts as "on the way".
+pub fn sends_in_clear(base_url: &str) -> bool {
+    let Ok(url) = base_url.trim().parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let host = url.host().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_here = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.to_canonical().is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    };
+    url.scheme_str() == Some("http") && !is_here
+}
+
+/// Refuse to send a key where others can read it, unless the user allowed that.
+pub(crate) fn check_key_is_safe(
+    provider: &str,
+    base_url: &str,
+    allowed: bool,
+) -> Result<(), AiError> {
+    if allowed || !sends_in_clear(base_url) {
+        return Ok(());
+    }
+    Err(AiError::UnencryptedKey {
+        provider: provider.to_owned(),
+    })
+}
+
 /// The environment variable that usually holds the key for a vendor's own server, or an empty string.
 /// A vendor's key must not go anywhere else unless the user says so.
 pub(crate) fn official_key_env(base_url: &str) -> &'static str {
@@ -497,22 +526,27 @@ mod tests {
             };
             assert_eq!(error(limited), expected, "{limited}");
         }
-        for (failure, transient) in [
-            (r#"{"error":{"code":502,"message":"m"}}"#, true),
-            (r#"{"error":{"code":408,"message":"m"}}"#, true),
+        for (failure, status) in [
+            (r#"{"error":{"code":502,"message":"m"}}"#, Some(502)),
+            (r#"{"error":{"code":408,"message":"m"}}"#, Some(408)),
             (
                 r#"{"error":{"message":"m","metadata":{"error_type":"provider_overloaded"}}}"#,
-                true,
+                None,
             ),
-            (r#"{"error":{"code":400,"message":"m"}}"#, false),
+            (r#"{"error":{"code":400,"message":"m"}}"#, Some(400)),
             (
                 r#"{"error":{"code":429,"type":"insufficient_quota","message":"m"}}"#,
-                false,
+                Some(429),
             ),
             // Not a status.
-            (r#"{"error":{"code":7,"message":"m"}}"#, false),
+            (r#"{"error":{"code":7,"message":"m"}}"#, None),
         ] {
-            assert_eq!(error(failure).is_transient(), transient, "{failure}");
+            let found = match error(failure) {
+                AiError::Http { status, .. } => Some(status),
+                AiError::Stream { .. } => None,
+                other => panic!("{other:?} for {failure}"),
+            };
+            assert_eq!(found, status, "{failure}");
         }
     }
 

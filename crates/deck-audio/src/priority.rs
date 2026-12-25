@@ -9,7 +9,8 @@
 //! - **macOS**: the mix thread gets the time-constraint policy Core Audio's own threads have. Not
 //!   run on this OS yet.
 //!
-//! A refusal is logged once and audio goes on, with a higher risk of dropouts under load.
+//! A refusal is logged once and audio goes on, with a higher risk of dropouts under load. When rtkit
+//! cannot be reached, it is asked again later.
 
 use std::time::Duration;
 
@@ -42,34 +43,62 @@ pub(crate) fn promote_current(period: Duration) {
     }
 }
 
+/// Whether anything is left to do for a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Promotion {
+    /// It was raised, has ended, or never will be raised.
+    Settled,
+    /// Nobody could be asked; worth another attempt after a while.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux asks"))]
+    Later,
+}
+
 /// Raises other threads of this process.
 #[derive(Debug, Default)]
 pub(crate) struct Promoter {
+    /// The system said no, which holds for every thread.
     #[cfg(target_os = "linux")]
     refused: bool,
+    /// The user was told that nobody can be asked.
+    #[cfg(target_os = "linux")]
+    told: bool,
 }
 
 impl Promoter {
     /// Raises the thread with this [`thread_id`]. May block; not for audio threads.
     #[cfg(target_os = "linux")]
-    pub fn promote(&mut self, thread: i64) {
-        // What was refused once is refused for all threads alike.
+    pub fn promote(&mut self, thread: i64) -> Promotion {
         if thread == 0 || self.refused {
-            return;
+            return Promotion::Settled;
         }
-        match linux::promote(thread) {
+        self.settle(thread, linux::promote(thread))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settle(&mut self, thread: i64, result: Result<&'static str, linux::Refusal>) -> Promotion {
+        match result {
             Ok(how) => log::debug!("audio thread {thread} runs with {how}"),
-            Err(error) => {
+            Err(linux::Refusal::Gone) => {}
+            Err(linux::Refusal::Final(error)) => {
                 self.refused = true;
                 log::warn!("audio threads run without raised priority: {error}");
             }
+            Err(linux::Refusal::NotNow(error)) => {
+                if !std::mem::replace(&mut self.told, true) {
+                    log::warn!("audio threads run without raised priority for now: {error}");
+                }
+                return Promotion::Later;
+            }
         }
+        Promotion::Settled
     }
 
     /// Raises the thread with this [`thread_id`], which only Linux can.
     #[cfg(not(target_os = "linux"))]
     #[allow(clippy::unused_self, reason = "the same signature everywhere")]
-    pub fn promote(&mut self, _thread: i64) {}
+    pub fn promote(&mut self, _thread: i64) -> Promotion {
+        Promotion::Settled
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -81,14 +110,27 @@ mod linux {
     /// What PipeWire and PulseAudio ask for as well.
     const NICE: i32 = -11;
 
+    /// Why a thread was not raised.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Refusal {
+        /// It has ended in the meantime.
+        Gone,
+        /// The answer is the same for every thread and at any time.
+        Final(String),
+        /// Whoever decides could not be asked, or had enough requests for the moment.
+        NotNow(String),
+    }
+
     pub fn thread_id() -> i64 {
         // SAFETY: gettid takes no arguments and cannot fail.
         i64::from(unsafe { libc::gettid() })
     }
 
     /// Returns what was granted.
-    pub fn promote(thread: i64) -> Result<&'static str, String> {
-        let id = libc::pid_t::try_from(thread).map_err(|error| error.to_string())?;
+    pub fn promote(thread: i64) -> Result<&'static str, Refusal> {
+        let Ok(id) = libc::pid_t::try_from(thread) else {
+            return Err(Refusal::Gone);
+        };
         // SAFETY: all-zero is a valid sched_param, a struct of integers.
         let mut parameters: libc::sched_param = unsafe { std::mem::zeroed() };
         parameters.sched_priority = REALTIME_PRIORITY;
@@ -102,13 +144,41 @@ mod linux {
         if unsafe { libc::setpriority(libc::PRIO_PROCESS, id as libc::id_t, NICE) } == 0 {
             return Ok("a raised nice value");
         }
+        if direct.raw_os_error() == Some(libc::ESRCH) {
+            return Err(Refusal::Gone);
+        }
         match rtkit(thread) {
             Ok(()) => Ok("a nice value raised by rtkit"),
-            Err(error) => Err(format!(
-                "the system refused ({direct}) and rtkit did not help ({error}); installing rtkit, \
-                 or an rtprio limit for the user, allows it"
-            )),
+            Err(error) => {
+                let text = format!(
+                    "the system refused ({direct}) and rtkit did not help ({error}); installing \
+                     rtkit, or an rtprio limit for the user, allows it"
+                );
+                Err(match error_name(&error) {
+                    Some(name) if is_final(name) => Refusal::Final(text),
+                    _ => Refusal::NotNow(text),
+                })
+            }
         }
+    }
+
+    fn error_name(error: &zbus::Error) -> Option<&str> {
+        match error {
+            zbus::Error::MethodError(name, _, _) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether an answer from the bus will not change while the application runs: rtkit does not allow
+    /// it, or is not installed. Anything else, such as a bus that is not up yet at login or a request
+    /// too many, may be different later.
+    pub fn is_final(error: &str) -> bool {
+        matches!(
+            error,
+            "org.freedesktop.DBus.Error.AccessDenied"
+                | "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.UnknownMethod"
+        )
     }
 
     /// Asks for a nice value rather than real-time scheduling, because the latter obliges the whole
@@ -123,6 +193,32 @@ mod linux {
             &(thread as u64, NICE),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::linux::{Refusal, is_final};
+    use super::*;
+
+    #[test]
+    fn only_a_definite_no_ends_the_attempts() {
+        let mut promoter = Promoter::default();
+        assert_eq!(promoter.settle(1, Err(Refusal::Gone)), Promotion::Settled);
+        let later = promoter.settle(2, Err(Refusal::NotNow("no bus".into())));
+        assert_eq!(later, Promotion::Later);
+        assert!(!promoter.refused, "other threads are tried");
+        promoter.settle(3, Err(Refusal::Final("no".into())));
+        assert!(promoter.refused);
+        assert!(is_final("org.freedesktop.DBus.Error.AccessDenied"));
+        assert!(!is_final("org.freedesktop.DBus.Error.NoReply"));
+    }
+
+    #[test]
+    fn a_thread_that_has_ended_is_no_refusal() {
+        // Beyond the highest id the kernel gives.
+        let gone = i64::from(i32::MAX);
+        assert_eq!(linux::promote(gone), Err(Refusal::Gone));
     }
 }
 

@@ -7,13 +7,12 @@ use super::text::{ago, bytes, clock, count, track_kind};
 use super::widgets::{PANEL_INSET, Titled as _, Tone, line, note, person_picture};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ROW_INSET, icon};
+use crate::ui::{EmptyState, ROW_INSET, confirm, icon};
 use deck_palette::open::Opener;
 use deck_recorder::RecorderState;
 use deck_sunbird::{SunbirdSettings, avatar_url};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -137,19 +136,10 @@ impl RecorderPage {
             bytes(session.bytes)
         );
         let (page, folder) = (cx.weak_entity(), session.folder.clone());
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (page, folder) = (page.clone(), folder.clone());
-            alert
-                .title(title.clone())
-                .description(text.clone())
-                .confirm()
-                .ok_text("Delete recording")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    // Fails when the window is closing.
-                    let _ = page.update(cx, |page, cx| page.delete_recording(folder.clone(), cx));
-                    true
-                })
+        confirm(title, text, "Delete recording", window, cx, move |_, cx| {
+            let folder = folder.clone();
+            // Fails when the window is closing.
+            let _ = page.update(cx, |page, cx| page.delete_recording(folder, cx));
         });
     }
 
@@ -467,31 +457,43 @@ impl RecorderPage {
             })
             .collect();
         let length = clock(Duration::from_millis(session.manifest.duration_ms));
-        let program = session.manifest.program.iter().map(|program| {
-            let size = session.size(&program.file).unwrap_or_default();
-            let about = format!(
-                "{} \u{d7} {}, {length}, {}",
-                program.width,
-                program.height,
-                bytes(size)
-            );
-            (
-                "clapperboard",
-                "Whole scene".to_owned(),
-                about,
-                program.file.clone(),
-            )
+        // More than one if an encoder had to be replaced.
+        let program = session.manifest.program.iter().flat_map(|program| {
+            let files = std::iter::once(&program.file).chain(&program.more_files);
+            files.enumerate().map(|(index, file)| {
+                let size = bytes(session.size(file).unwrap_or_default());
+                let shape = format!("{} \u{d7} {}", program.width, program.height);
+                let (title, about) = match index {
+                    0 if program.more_files.is_empty() => (
+                        "Whole scene".to_owned(),
+                        format!("{shape}, {length}, {size}"),
+                    ),
+                    n => (
+                        format!("Whole scene, part {}", n + 1),
+                        format!("{shape}, {size}"),
+                    ),
+                };
+                ("clapperboard", title, about, file.clone())
+            })
         });
-        let tracks = session.manifest.tracks.iter().map(|track| {
-            let (icon, kind) = track_kind(track.kind);
-            let length = clock(Duration::from_millis(track.duration_ms));
-            (
-                icon,
-                track.label.clone(),
-                format!("{kind}, {length}, {}", bytes(track.bytes)),
-                track.file.clone(),
-            )
-        });
+        let is_program = |file: &String| {
+            let mut programs = session.manifest.program.iter();
+            programs.any(|program| program.file == *file || program.more_files.contains(file))
+        };
+        // The program is a track, too, for programs that know nothing else.
+        let tracks = session.manifest.tracks.iter();
+        let tracks = tracks
+            .filter(|track| !is_program(&track.file))
+            .map(|track| {
+                let (icon, kind) = track_kind(track.kind);
+                let length = clock(Duration::from_millis(track.duration_ms));
+                (
+                    icon,
+                    track.label.clone(),
+                    format!("{kind}, {length}, {}", bytes(track.bytes)),
+                    track.file.clone(),
+                )
+            });
         let files: Vec<AnyElement> = program
             .chain(tracks)
             .enumerate()

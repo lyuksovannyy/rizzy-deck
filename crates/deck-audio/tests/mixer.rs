@@ -124,6 +124,36 @@ fn mute_hear_and_solo_follow_the_two_fader_model() {
 }
 
 #[test]
+fn a_caller_is_in_the_stream_and_not_in_the_microphone() {
+    let mut rig = Rig::new();
+    let voice = rig.constant(0.1, 0.1);
+    let _caller = rig.constant(0.2, 0.2);
+    let microphone = MixId::Microphone;
+    rig.settle();
+    assert_eq!(
+        rig.level(microphone),
+        [0.0; 2],
+        "pushed audio starts outside"
+    );
+    rig.handle.set_send_muted(voice, microphone, false).unwrap();
+    rig.expect([0.3; 2], [0.3; 2]);
+    assert!((rig.level(microphone)[0] - 0.1).abs() < 1e-4);
+
+    // It is as loud as in the stream, whichever of the two is moved.
+    for mix in [STREAM, microphone] {
+        rig.handle.set_fader(voice, mix, 0.0).unwrap();
+        rig.handle.set_fader(voice, mix, -6.0206).unwrap();
+        rig.expect([0.3; 2], [0.25; 2]);
+        assert!((rig.level(microphone)[0] - 0.05).abs() < 1e-4);
+    }
+    // Muted for the stream, it can still be heard in the call.
+    rig.handle.set_send_muted(voice, STREAM, true).unwrap();
+    rig.expect([0.3; 2], [0.2; 2]);
+    assert!((rig.level(microphone)[0] - 0.05).abs() < 1e-4);
+    assert!(rig.handle.channel(voice).unwrap().to_microphone);
+}
+
+#[test]
 fn linked_faders_move_together() {
     let rig = Rig::new();
     let id = rig
@@ -347,7 +377,7 @@ fn commands_take_effect_in_order_and_together() {
 #[test]
 fn a_queue_nobody_empties_is_an_error_and_not_a_hang() {
     let rig = Rig::new();
-    let result = (0..2_000).try_for_each(|_| rig.handle.set_mix_fader(STREAM, 0.0));
+    let result = (0..3_000).try_for_each(|_| rig.handle.set_mix_fader(STREAM, 0.0));
     assert!(matches!(result, Err(AudioError::EngineBusy)));
     let handle = rig.handle.clone();
     drop(rig);

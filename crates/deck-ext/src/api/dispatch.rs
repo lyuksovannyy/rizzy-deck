@@ -113,6 +113,7 @@ impl From<SettingError> for ApiError {
         let code = match &error {
             SettingError::Unknown(_) => ErrorCode::NotFound,
             SettingError::Invalid { .. } => ErrorCode::Invalid,
+            SettingError::Locked(_) => ErrorCode::Failed,
         };
         Self::new(code, error.to_string())
     }

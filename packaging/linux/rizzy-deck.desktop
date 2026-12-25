@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Rizzy Deck
+GenericName=Desktop Deck
+Comment=Command palette, macros, soundpad, mixer and recorder
+Exec=rizzy-deck
+Icon=rizzy-deck
+Terminal=false
+Categories=Utility;
+Keywords=palette;launcher;macro;soundboard;mixer;recorder;shortcut;
+StartupNotify=true
+StartupWMClass=rizzy-deck
+Actions=palette;settings;quit;
+
+[Desktop Action palette]
+Name=Open the Palette
+Exec=rizzy-deck toggle-palette
+
+[Desktop Action settings]
+Name=Open Settings
+Exec=rizzy-deck settings
+
+[Desktop Action quit]
+Name=Quit
+Exec=rizzy-deck quit

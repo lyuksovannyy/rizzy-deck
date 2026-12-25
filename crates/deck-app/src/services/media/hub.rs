@@ -119,6 +119,13 @@ where
         // From here on dropping the stream takes the subscription back.
         let stream = Stream {
             items,
+            ended: Box::new({
+                let feed = feed.clone();
+                move || match &lock(&feed.state).phase {
+                    Phase::Ended(error) => error.clone(),
+                    Phase::Opening | Phase::Open => None,
+                }
+            }),
             subscription: Subscription {
                 leave: Some(Box::new({
                     let feed = feed.clone();
@@ -264,8 +271,12 @@ impl<K: Eq + Hash, T> Drop for Pump<K, T> {
 /// Frames or sound of an open source. The source is closed when the last stream of it is dropped.
 pub struct Stream<T> {
     items: Receiver<T>,
+    ended: Ending,
     subscription: Subscription,
 }
+
+/// Says why a source ended, once it has. `None` before, and if the back end does not know.
+pub type Ending = Box<dyn Fn() -> Option<MediaError> + Send>;
 
 /// Keeps a source open; the other half of a [`Stream`].
 pub struct Subscription {
@@ -278,9 +289,10 @@ impl<T> Stream<T> {
         &self.items
     }
 
-    /// The items and what keeps the source open, for code that wants them apart.
-    pub fn into_parts(self) -> (Receiver<T>, Subscription) {
-        (self.items, self.subscription)
+    /// The items, why they ended when they have, and what keeps the source open, for code that wants
+    /// them apart.
+    pub fn into_parts(self) -> (Receiver<T>, Ending, Subscription) {
+        (self.items, self.ended, self.subscription)
     }
 }
 
@@ -387,6 +399,8 @@ mod tests {
             stream.items().recv_timeout(PATIENCE),
             Err(flume::RecvTimeoutError::Disconnected)
         );
+        let (_, why, _) = stream.into_parts();
+        assert_eq!(why(), Some(MediaError::Failed("unplugged".into())));
         settle(&hub);
         let panicked = hub.subscribe("cam", || panic!("on purpose"));
         assert!(panicked.is_err());

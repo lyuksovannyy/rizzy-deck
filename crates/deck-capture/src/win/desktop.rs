@@ -4,15 +4,23 @@ use super::text;
 use crate::error::CaptureError;
 use crate::ffmpeg::{Area, FfmpegInput};
 use crate::source::{CaptureSource, Size, SourceSpec, match_window};
+use deck_core::platform::windows_display_name;
 use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, RECT,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
-    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
-    MONITORINFO, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -21,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, PWSTR};
 
 pub(super) struct Monitor {
     pub handle: HMONITOR,
@@ -35,20 +43,69 @@ impl Monitor {
     fn id(&self) -> String {
         text(&self.device)
     }
+}
 
-    /// The model, as the driver calls it.
-    fn model(&self) -> Option<String> {
-        let mut device = DISPLAY_DEVICEW {
-            cb: size_of::<DISPLAY_DEVICEW>() as u32,
-            ..DISPLAY_DEVICEW::default()
+/// The models of the active displays, as the displays themselves say (EDID), by [`Monitor::id`].
+/// The driver's description is "Generic PnP Monitor" for most of them.
+fn models() -> Vec<(String, String)> {
+    let (mut paths, mut modes) = (Vec::new(), Vec::new());
+    // A display may be plugged in between the two calls.
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0, 0);
+        // SAFETY: both counts are valid for writes.
+        let sizes = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
-        // SAFETY: the name is zero-terminated by the OS, and the struct has its size filled in.
-        let found = unsafe { EnumDisplayDevicesW(PCWSTR(self.device.as_ptr()), 0, &mut device, 0) };
-        found
-            .as_bool()
-            .then(|| text(&device.DeviceString))
-            .filter(|name| !name.is_empty())
+        if sizes != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+        modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
+        // SAFETY: the arrays are as long as the counts say, and no topology is asked for.
+        let result = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        match result {
+            ERROR_SUCCESS => {
+                paths.truncate(path_count as usize);
+                return paths.iter().filter_map(model_of).collect();
+            }
+            ERROR_INSUFFICIENT_BUFFER => {}
+            _ => return Vec::new(),
+        }
     }
+    Vec::new()
+}
+
+fn model_of(path: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String)> {
+    let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        size: size_of_val(&source) as u32,
+        adapterId: path.sourceInfo.adapterId,
+        id: path.sourceInfo.id,
+    };
+    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        size: size_of_val(&target) as u32,
+        adapterId: path.targetInfo.adapterId,
+        id: path.targetInfo.id,
+    };
+    // SAFETY: each header is the start of a structure of the type and size that it names.
+    let named = unsafe {
+        DisplayConfigGetDeviceInfo((&raw mut source).cast()) == 0
+            && DisplayConfigGetDeviceInfo((&raw mut target).cast()) == 0
+    };
+    let model = text(&target.monitorFriendlyDeviceName);
+    (named && !model.is_empty()).then(|| (text(&source.viewGdiDeviceName), model))
 }
 
 fn area_of(rect: RECT) -> Area {
@@ -100,6 +157,7 @@ fn monitors() -> Vec<Monitor> {
 }
 
 pub(super) fn displays() -> Result<Vec<CaptureSource>, CaptureError> {
+    let models = models();
     Ok(monitors()
         .iter()
         .map(|monitor| {
@@ -108,9 +166,8 @@ pub(super) fn displays() -> Result<Vec<CaptureSource>, CaptureError> {
             if monitor.primary {
                 detail.push_str(", primary");
             }
-            let name = monitor
-                .model()
-                .unwrap_or_else(|| id.trim_start_matches(r"\\.\").to_owned());
+            let model = models.iter().find(|(device, _)| *device == id);
+            let name = windows_display_name(&id, model.map(|(_, model)| model.as_str()));
             CaptureSource::new(SourceSpec::Display { id: id.clone() }, &id, name)
                 .detail(detail)
                 .sized(monitor.area.size)

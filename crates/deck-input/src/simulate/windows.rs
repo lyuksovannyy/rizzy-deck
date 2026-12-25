@@ -6,6 +6,9 @@
 //! [`InputError::UnmappedKey`]. Text goes out as `KEYEVENTF_UNICODE`
 //! events, which carry the characters themselves, so the layout does not matter.
 //!
+//! Every event has the deck's mark, so that its own shortcuts and recordings skip it. See
+//! [`deck_core::injected`].
+//!
 //! Windows drops input for programs that run as administrator, unless this program does too, and it
 //! does not say so. Mouse buttons are the physical ones: with swapped buttons in the settings, the
 //! left one is a right click.
@@ -13,7 +16,9 @@
 use super::{Backend, abs_value};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
+use deck_core::injected::{self, MARKER};
 use deck_core::keys::{Key, MouseButton};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
@@ -64,6 +69,12 @@ fn send(events: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
+/// Tells the deck's own shortcuts that the next press of this key is not the user's.
+fn announce(key: Key) {
+    // SAFETY: no arguments.
+    injected::press(key, unsafe { GetTickCount() });
+}
+
 fn keyboard(vk: u16, scan: u16, flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -73,7 +84,7 @@ fn keyboard(vk: u16, scan: u16, flags: u32) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: MARKER,
             },
         },
     }
@@ -90,7 +101,7 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
                 mouseData: data as u32,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: MARKER,
             },
         },
     }
@@ -152,7 +163,11 @@ impl Backend for SendInputBackend {
     }
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
-        send(&[key_event(key, down)?])
+        let event = key_event(key, down)?;
+        if down {
+            announce(key);
+        }
+        send(&[event])
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
@@ -199,6 +214,11 @@ impl Backend for SendInputBackend {
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
+        for (character, key) in [('\n', Key::Enter), ('\t', Key::Tab)] {
+            if text.contains(character) {
+                announce(key);
+            }
+        }
         send(&text_events(text))
     }
 }
@@ -212,6 +232,7 @@ mod tests {
         assert_eq!(input.r#type, INPUT_KEYBOARD);
         // SAFETY: the type says that this is the member in use.
         let key = unsafe { input.Anonymous.ki };
+        assert_eq!(key.dwExtraInfo, MARKER);
         (key.wVk, key.wScan, key.dwFlags)
     }
 
@@ -228,6 +249,14 @@ mod tests {
                 KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
             )
         );
+    }
+
+    #[test]
+    fn clicks_are_marked() {
+        let input = mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN);
+        assert_eq!(input.r#type, INPUT_MOUSE);
+        // SAFETY: the type says that this is the member in use.
+        assert_eq!(unsafe { input.Anonymous.mi }.dwExtraInfo, MARKER);
     }
 
     #[test]

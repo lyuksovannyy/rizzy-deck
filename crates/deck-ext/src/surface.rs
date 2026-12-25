@@ -53,16 +53,7 @@ struct Failure {
 fn sentence(text: &str) -> String {
     let text = text.trim();
     let text = text.strip_prefix("Error:").unwrap_or(text);
-    let text = text.trim().trim_end_matches(':');
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    let mut result: String = first.to_uppercase().chain(chars).collect();
-    if !result.ends_with(['.', '!', '?', '\u{2026}']) {
-        result.push('.');
-    }
-    result
+    deck_core::text::sentence(text.trim().trim_end_matches(':'))
 }
 
 /// How a view of an extension ended.

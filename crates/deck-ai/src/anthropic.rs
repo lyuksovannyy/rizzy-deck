@@ -15,7 +15,8 @@
 
 use crate::chat::{CancelToken, EventSink};
 use crate::http::{
-    Auth, Client, Flow, check_base_url, count, event_json, key_env, official_key_env, str_field,
+    Auth, Client, Flow, check_base_url, check_key_is_safe, count, event_json, key_env,
+    official_key_env, str_field,
 };
 use crate::settings::{AiSettings, AnthropicConfig, ProviderConfig};
 use crate::sse::SseEvent;
@@ -69,6 +70,13 @@ impl Anthropic {
     }
 
     fn auth(&self) -> Result<(Auth, KeySource), AiError> {
+        let found = self.find_key()?;
+        let allowed = self.config.allow_unencrypted_key;
+        check_key_is_safe(&self.name, &self.config.base_url, allowed)?;
+        Ok(found)
+    }
+
+    fn find_key(&self) -> Result<(Auth, KeySource), AiError> {
         let url = &self.config.base_url;
         let env = key_env(&self.config.api_key_env, url);
         if let Some(key) = self.secrets.env_key(&env) {

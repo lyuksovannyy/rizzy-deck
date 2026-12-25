@@ -1,21 +1,23 @@
-//! All channels next to each other, and the two mixes at the end.
+//! All channels next to each other, and the mixes at the end.
 
 use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
 use super::meter::MeterView;
-use super::strip::{self, Strip, StripEvent, StripState, active_effects, source_name, sources};
-use super::widgets::{ask_name, report, text_button};
+use super::strip::{
+    self, Strip, StripEvent, StripState, active_effects, input_icon, source_name, sources,
+};
+use super::widgets::{ask_name, report};
 use crate::bridge;
-use crate::services::{ChainTarget, Services};
+use crate::pages::recorder::heard_twice;
+use crate::services::{ChainTarget, Request, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, icon};
+use crate::ui::{EmptyState, Weight, icon, page_action};
 use deck_audio::{
-    ChannelConfig, ChannelId, Endpoint, Meters, MixId, MixerConfig, MixerHandle, SoloScope,
-    SourceConfig,
+    ChannelConfig, ChannelId, DeviceSelection, Endpoint, Meters, MixId, MixerConfig, MixerHandle,
+    SoloScope, SourceConfig,
 };
 use deck_sunbird::DiscordSource;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
+use deck_sunbird::protocol::TapState;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,7 +33,7 @@ pub struct ShowEffects(pub ChainTarget);
 pub struct Channels {
     services: Services,
     strips: Vec<Entity<Strip>>,
-    masters: [Entity<Master>; 2],
+    masters: [Entity<Master>; MixId::COUNT],
     /// Which channel gets the keyboard once it exists.
     wanted_focus: Option<ChannelId>,
     /// The strip that had the keyboard when this was drawn last.
@@ -130,6 +132,7 @@ impl Channels {
         for (mix, level) in [
             (MixId::Monitor, levels.monitor),
             (MixId::Stream, levels.stream),
+            (MixId::Microphone, levels.microphone),
         ] {
             let view = self.mix_meter(mix, cx);
             view.update(cx, |view, cx| view.follow(level, now, cx));
@@ -169,7 +172,9 @@ impl Channels {
                 .map(|mixer| mixer.stream_status(Endpoint::Channel(channel.id)).state);
             let silenced = soloed && !channel.solo;
             let state = StripState {
-                silenced: [silenced, silenced && config.solo_scope == SoloScope::Both],
+                silenced: MixId::ALL.map(|mix| {
+                    silenced && (mix == MixId::Monitor || config.solo_scope == SoloScope::Both)
+                }),
                 solo_scope: config.solo_scope,
                 source: self.source_of(channel, route.as_deref(), mixer.as_ref()),
                 effects: active_effects(&self.services, ChainTarget::Channel(channel.id)),
@@ -265,9 +270,31 @@ impl Channels {
     }
 
     fn add_input(&mut self, name: &str, source: SourceConfig, cx: &mut Context<Self>) {
-        let mut channel = ChannelConfig::new(name, source);
-        channel.icon = Some("mic".into());
-        self.add_channel(channel, cx);
+        self.add_input_channel(name, source, None, cx);
+    }
+
+    /// Adds a channel, and says why it is not in the stream mix if it is not.
+    fn add_input_channel(
+        &mut self,
+        name: &str,
+        source: SourceConfig,
+        icon: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let has_desktop = self.services.audio.has_desktop_channel();
+        let is_loopback = strip::is_loopback(&self.services, &source);
+        let mut channel = strip::input_channel(name, source, is_loopback, has_desktop);
+        if let Some(icon) = icon {
+            channel.icon = Some(icon.into());
+        }
+        let is_silent = channel.monitor.muted && channel.stream.muted;
+        if self.add_channel(channel, cx) && is_silent {
+            self.services.notify.info(
+                format!("{name} is in the mixer, muted"),
+                "You hear it already, and the stream mix has it from the channel with the desktop. \
+                 The recorder can record the channel as it is.",
+            );
+        }
     }
 
     /// Adds somebody of the Discord call.
@@ -278,10 +305,25 @@ impl Channels {
         // Discord itself plays it already.
         channel.monitor.muted = true;
         if self.add_channel(channel, cx) {
+            let recorder = self.services.recorder.handle();
+            let is_twice = recorder.is_ok_and(|recorder| {
+                heard_twice::Program::of(&recorder.setup().audio, &self.services.audio)
+                    .has_call_beside_stream()
+            });
+            let twice = match is_twice {
+                true => {
+                    " Recordings have the call from Discord as well, so there it is heard twice \
+                     unless you mute the channel for the stream."
+                }
+                false => "",
+            };
             self.services.notify.info(
                 format!("{} is in the mixer", source.info.name),
-                "You hear them from Discord already, so the channel is muted for you. The stream \
-                 gets it.",
+                format!(
+                    "You hear them from Discord already, so the channel is muted for you. The \
+                     stream gets it, and the virtual microphone does not, or they would hear \
+                     themselves.{twice}"
+                ),
             );
         }
     }
@@ -307,21 +349,31 @@ impl Channels {
     }
 
     /// The button that adds a channel.
-    pub fn add_button(this: &Entity<Self>, compact: bool, cx: &App) -> impl IntoElement + use<> {
+    pub fn add_button(
+        this: &Entity<Self>,
+        weight: Weight,
+        compact: bool,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let weak = this.downgrade();
-        let button = match compact {
-            true => Button::new("add-channel")
-                .outline()
-                .small()
-                .icon(icon("plus", 14.0, cx.tokens().text_secondary))
-                .tooltip("Add channel")
-                .accessibility_label("Add channel"),
-            false => text_button("add-channel", Some("plus"), "Add channel", cx),
-        };
+        let button = page_action(
+            "add-channel",
+            "Add channel",
+            Some("plus"),
+            weight,
+            compact,
+            cx,
+        );
         button.dropdown_menu(move |menu, _, cx| match weak.upgrade() {
             Some(this) => Self::add_menu(&this, menu, cx),
             None => menu,
         })
+    }
+
+    /// The same for the header of the page, where it steps back while the empty page has it.
+    pub fn header_button(this: &Entity<Self>, compact: bool, cx: &App) -> impl IntoElement + use<> {
+        let weight = Weight::beside_empty(this.read(cx).is_bare(cx));
+        Self::add_button(this, weight, compact, cx)
     }
 
     fn add_menu(this: &Entity<Self>, menu: PopupMenu, cx: &mut Context<PopupMenu>) -> PopupMenu {
@@ -354,19 +406,23 @@ impl Channels {
                     }),
             )
             .separator()
-            .label("Microphones and inputs");
+            .label(match cfg!(any(windows, target_os = "macos")) {
+                true => "Microphones and what the computer plays",
+                false => "Microphones and inputs",
+            });
         for (name, source) in sources(&services, &SourceConfig::None) {
             if source == SourceConfig::None {
                 continue;
             }
             let weak = this.downgrade();
+            let is_loopback = strip::is_loopback(&services, &source);
             let title = match &source {
                 source if *source == SourceConfig::default_input() => "Microphone".into(),
                 _ => name.to_string(),
             };
             menu = menu.item(
                 PopupMenuItem::new(name)
-                    .icon(icon("mic", 14.0, quiet))
+                    .icon(icon(input_icon(&source, is_loopback), 14.0, quiet))
                     .on_click(move |_, _, cx| {
                         // Fails only while the window is being closed.
                         let _ = weak.update(cx, |this, cx| {
@@ -387,10 +443,27 @@ impl Channels {
         let services = &this.read(cx).services;
         let link = services.media.discord().clone();
         let config = services.audio.config().unwrap_or_default();
+        if link
+            .tap()
+            .is_ok_and(|tap| tap.state == TapState::Unsupported)
+        {
+            return Self::whole_call_entry(this, menu, cx);
+        }
         let sources = discord::offered(link.sources());
         if sources.is_empty() {
             let why = discord::why_nobody(link.status().ok().as_ref(), link.call().is_some());
-            return menu.item(PopupMenuItem::new(why).disabled(true));
+            menu = menu.item(PopupMenuItem::new(why).disabled(true));
+            if matches!(link.status(), Ok(deck_sunbird::Status::Searching { .. })) {
+                // The steps are there, with the other ways to use a call.
+                menu = menu.item(
+                    PopupMenuItem::new("Set up under Recorder, Add source\u{2026}").on_click(
+                        |_, _, cx| {
+                            Services::global(cx).request(Request::OpenPage("recorder".into()))
+                        },
+                    ),
+                );
+            }
+            return menu;
         }
         let quiet = cx.tokens().text_secondary;
         for source in sources {
@@ -412,6 +485,43 @@ impl Channels {
         menu
     }
 
+    /// All of Discord as one channel, where the plugin cannot read single voices.
+    fn whole_call_entry(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let menu =
+            menu.item(PopupMenuItem::new("Single voices cannot be read here").disabled(true));
+        let mixer = this.read(cx).services.audio.mixer();
+        let devices = mixer.map(|mixer| mixer.devices()).unwrap_or_default();
+        let Some(device) = discord::whole_call(&devices) else {
+            return match cfg!(windows) {
+                true => menu.item(
+                    PopupMenuItem::new("The whole call can be added once Discord plays a sound")
+                        .disabled(true),
+                ),
+                false => menu,
+            };
+        };
+        let source = SourceConfig::Device {
+            device: DeviceSelection::Id(device.id.clone()),
+        };
+        let quiet = cx.tokens().text_secondary;
+        let weak = this.downgrade();
+        menu.item(
+            PopupMenuItem::new("The whole call")
+                .icon(icon("messages-square", 14.0, quiet))
+                .on_click(move |_, _, cx| {
+                    // Fails only while the window is being closed.
+                    let _ = weak.update(cx, |this, cx| {
+                        let icon = Some("messages-square");
+                        this.add_input_channel("Discord", source.clone(), icon, cx);
+                    });
+                }),
+        )
+    }
+
     /// Whether there is nothing but what the application makes by itself.
     fn is_bare(&self, cx: &App) -> bool {
         self.strips
@@ -427,7 +537,7 @@ impl Channels {
                 "Add a channel for your microphone, or one that applications play into, to set \
                      what you hear and what your stream gets.",
             )
-            .action(Self::add_button(&cx.entity(), false, cx)),
+            .action(Self::add_button(&cx.entity(), Weight::Main, false, cx)),
         )
     }
 
@@ -460,7 +570,7 @@ impl Channels {
         let bare = self
             .is_bare(cx)
             .then(|| self.render_bare(cx).into_any_element());
-        let room = self.width - 2.0 * master::WIDTH;
+        let room = self.width - MixId::COUNT as f32 * master::WIDTH;
         let cut = cut_width(self.strips.len(), room);
         div()
             .size_full()

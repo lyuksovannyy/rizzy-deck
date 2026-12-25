@@ -8,6 +8,7 @@ use crate::error::{InputError, Result};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, TRUE};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -170,6 +171,23 @@ fn top_windows() -> Result<Vec<HWND>> {
     Ok(found)
 }
 
+/// Whether the window manager hides a window that counts as visible: that of a suspended store app, a
+/// surface of the shell, or a window on another virtual desktop.
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: the attribute is one number, which has a valid place of that size. On an error, such as
+    // for a window that is gone, it stays 0.
+    unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of_val(&cloaked) as u32,
+        )
+    };
+    cloaked != 0
+}
+
 /// Whether the taskbar has a button for a window: a visible one that belongs to no other, unless
 /// its style says otherwise.
 fn is_on_taskbar(window: HWND) -> bool {
@@ -181,7 +199,9 @@ fn is_on_taskbar(window: HWND) -> bool {
             GetWindow(window, GW_OWNER),
         )
     };
-    visible && (style & WS_EX_APPWINDOW != 0 || (style & WS_EX_TOOLWINDOW == 0 && owner.is_null()))
+    visible
+        && (style & WS_EX_APPWINDOW != 0 || (style & WS_EX_TOOLWINDOW == 0 && owner.is_null()))
+        && !is_cloaked(window)
 }
 
 fn describe(window: HWND) -> Option<FocusedWindow> {

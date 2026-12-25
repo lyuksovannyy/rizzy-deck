@@ -55,7 +55,7 @@
 //! * **Media Foundation** (Windows 11): Windows makes a real camera from a COM component, which it
 //!   loads into its camera service. Only a DLL can be one, so it is a separate file,
 //!   `rizzy_deck_camera_source.dll`, built with
-//!   `cargo build --release -p deck-vcam --example rizzy_deck_camera_source`. The installer has to
+//!   `cargo build --release -p deck-vcam --features camera-source --example rizzy_deck_camera_source`. The installer has to
 //!   copy it from `target\release\examples` next to the program below `C:\Program Files` (the service
 //!   cannot read a user's folders) and register it once with `regsvr32` as administrator. Without
 //!   the file, the backend says that the build does not include it. The code is in the module
@@ -66,11 +66,18 @@
 //!
 //! # macOS
 //!
-//! Not run on this OS yet. The only backend is the camera extension of an installed **OBS Studio**
-//! 30 or later on macOS 13 or later. A camera of our own would have to be a system extension signed
-//! with an entitlement from Apple, which a library cannot bring. Without OBS, opening fails and says
-//! so. The program that uses this crate should have `NSCameraUsageDescription` in its `Info.plist`,
-//! as macOS may ask the user whether it can use cameras.
+//! Not run on this OS yet. Two backends:
+//!
+//! * **Our camera extension**: programs see "Rizzy Deck Camera". macOS only takes cameras from system
+//!   extensions inside of an app in Applications, signed with a paid developer account and Apple's
+//!   entitlement for them. The program is the example `rizzy_deck_camera_extension`, the code is in
+//!   the module `extension`, and `scripts/bundle-macos.sh` packs and signs it. Opening the camera the
+//!   first time asks macOS to install it, which asks the user. A build without it says so.
+//! * The camera extension of an installed **OBS Studio** 30 or later, which takes frames from any
+//!   program.
+//!
+//! `NSCameraUsageDescription` has to be in the `Info.plist`, as macOS may ask the user whether the
+//! program can use cameras.
 //!
 //! # Pixels
 //!
@@ -85,12 +92,18 @@
 
 mod backend;
 mod camera;
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos/identity.rs"]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // for its tests, which run everywhere
+mod camera_identity;
 mod convert;
 mod error;
-#[cfg(any(windows, test))]
+#[cfg(any(all(windows, feature = "camera-source"), test))]
 mod modes;
 mod pacer;
 mod pattern;
+#[cfg(any(target_os = "macos", test))]
+mod reopen;
 mod scale;
 #[cfg(any(windows, test))]
 mod shared_memory;
@@ -110,12 +123,14 @@ mod platform;
 
 pub use backend::{
     Availability, BackendInfo, BackendKind, BackendPreference, CameraDevice, Setup, SetupFile,
-    list_backends,
+    list_backends, unregistered_component,
 };
 pub use camera::{Picture, VcamConfig, VcamEvent, VcamSink, VcamStatus, VirtualCamera};
 pub use convert::{Converter, Fit, OutputFormat};
 pub use error::VcamError;
 pub use pacer::Pacer;
 pub use pattern::{TestPattern, placeholder};
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub use platform::extension;
+#[cfg(all(windows, feature = "camera-source"))]
 pub use platform::media_source;

@@ -2,7 +2,13 @@
 //! does not cover.
 
 pub mod autostart;
+#[cfg(test)]
+mod bundle;
+pub mod console;
+pub mod elevated;
+pub mod foreground;
 pub mod icon;
 pub mod native_window;
+pub mod permissions;
 pub mod signals;
 pub mod tray;

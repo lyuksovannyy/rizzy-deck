@@ -5,10 +5,12 @@
 //! `voice.json`, so that the voice is still known, and can be taken off, after a restart.
 
 use crate::bridge;
-use crate::services::{Audio, AudioNews, ChainTarget, Services};
+use crate::services::{
+    Audio, AudioNews, ChainTarget, Diagnostic, Diagnostics, ServiceId, Services,
+};
 use deck_audio::{ChannelId, SourceConfig};
 use deck_core::bus::Bus;
-use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation};
+use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::fs::{load_json, save_json};
 use deck_dsp::{
@@ -157,25 +159,38 @@ fn adopt(state: &mut State, chain: &ChainHandle) -> Vec<NodeId> {
 }
 
 /// Writes the file on a thread of its own, which ends with the voice changer.
-fn spawn_writer(file: PathBuf) -> Sender<Write> {
+fn spawn_writer(file: PathBuf, can_save: bool, diagnostics: Diagnostics) -> Sender<Write> {
+    const KEY: &str = "voice";
+    let report = {
+        let diagnostics = diagnostics.clone();
+        let file = file.clone();
+        move |error: &dyn std::fmt::Display| {
+            let problem = format!("the voice will be forgotten when the application ends: {error}");
+            let fix = format!("Make sure that {} can be written.", file.display());
+            let found = Diagnostic::warning(ServiceId::Audio, KEY, problem);
+            diagnostics.report(found.with_fix(fix));
+        }
+    };
+    let failed = report.clone();
     let (writer, orders) = flume::unbounded::<Write>();
     let spawned = std::thread::Builder::new()
         .name("voice file".into())
         .spawn(move || {
             for order in orders {
                 match order {
-                    Write::Save(saved) => {
-                        if let Err(error) = save_json(&file, &saved) {
-                            log::error!("the voice was not saved: {error}");
-                        }
-                    }
+                    // A damaged file is there that must not be lost.
+                    Write::Save(_) if !can_save => {}
+                    Write::Save(saved) => match save_json(&file, &saved) {
+                        Ok(()) => diagnostics.clear(ServiceId::Audio, KEY),
+                        Err(error) => failed(&error),
+                    },
                     // Whoever asked may have given up.
                     Write::Flush(done) => drop(done.send(())),
                 }
             }
         });
     if let Err(error) = spawned {
-        log::error!("the voice will not be saved: {error}");
+        report(&error);
     }
     writer
 }
@@ -184,11 +199,14 @@ impl VoiceChanger {
     /// The voice changer of the application.
     pub fn new(services: &Services) -> Self {
         let file = services.paths.config_dir.join("voice.json");
+        let mut can_save = true;
         let saved = match load_json::<Saved>(&file) {
             Ok(saved) => saved,
             Err(error) => {
                 if !error.is_not_found() {
-                    log::warn!("the voice is forgotten: {error}");
+                    let lost = "The voice changer started without your voice";
+                    let diagnostics = &services.diagnostics;
+                    can_save = diagnostics.keep_damaged(ServiceId::Audio, &file, &error, lost);
                 }
                 Saved::default()
             }
@@ -196,7 +214,7 @@ impl VoiceChanger {
         Self(Arc::new(Inner {
             audio: services.audio.clone(),
             presets: voice_presets(),
-            writer: spawn_writer(file),
+            writer: spawn_writer(file, can_save, services.diagnostics.clone()),
             state: Mutex::new(State {
                 saved,
                 ..State::default()
@@ -347,6 +365,43 @@ impl VoiceChanger {
         })??;
         self.settle(&mut state);
         Ok(())
+    }
+
+    /// Puts an effect back in its place that was removed by hand. One of the voice is one again,
+    /// unless the voice is off by now; then it is an effect as every other.
+    pub fn put_back(
+        &self,
+        target: ChainTarget,
+        at: usize,
+        slot: ChainSlot,
+        of_voice: bool,
+    ) -> Result<NodeId, VoiceError> {
+        let mut state = self.lock();
+        let is_changed = state.saved.applied_to.map(ChainTarget::Channel) == Some(target);
+        let id = self.0.audio.with_chain(target, |chain| {
+            let mut voice = match is_changed {
+                true => adopt(&mut state, chain),
+                false => Vec::new(),
+            };
+            let count = chain.nodes().len();
+            // Every other effect stays in front of those of the voice.
+            let first = (chain.nodes().iter()).position(|node| voice.contains(&node.id));
+            let of_voice = of_voice && is_changed;
+            let at = match first {
+                Some(first) if of_voice => at.clamp(first, count),
+                Some(first) => at.min(first),
+                None => at.min(count),
+            };
+            let id = chain.insert(at, slot).map_err(|_| VoiceError::Full)?;
+            if of_voice {
+                voice.insert(first.map_or(0, |first| at - first), id);
+                state.nodes = Some(voice);
+                adopt(&mut state, chain);
+            }
+            Ok::<_, VoiceError>(id)
+        })??;
+        self.settle(&mut state);
+        Ok(id)
     }
 
     /// Takes the effects of the voice out of the chain they are in.
@@ -574,16 +629,16 @@ pub fn install(cx: &mut App) {
 type Action = Box<dyn Fn(&VoiceChanger, &Invocation) -> Result<(), CommandError> + Send + Sync>;
 
 fn register(commands: &CommandRegistry, voice: &VoiceChanger) {
-    const CATEGORY: &str = "Voice";
     let add = |command: Command, action: Action| {
         let voice = voice.clone();
         let handler = move |invocation: &Invocation| action(&voice, invocation);
-        commands.register(command.with_category(CATEGORY), Arc::new(handler));
+        commands.register(command.with_category(category::MIXER), Arc::new(handler));
     };
     add(
         Command::new("voice.set", "Set Voice")
-            .with_subtitle("For macros, with the name of a voice")
-            .with_icon("drama"),
+            .with_subtitle("Needs the name of a voice")
+            .with_icon("drama")
+            .with_needed_args(),
         Box::new(|voice, invocation| {
             let args: SetArgs = invocation.parse_args().map_err(|_| {
                 let names: Vec<String> = voice.presets().iter().map(|p| slug(&p.name)).collect();

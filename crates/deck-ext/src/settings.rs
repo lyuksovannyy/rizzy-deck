@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use deck_core::color::Rgb;
-use deck_core::fs::load_json;
+use deck_core::fs::{SetAside, load_json_or_set_aside};
 use deck_core::settings::{SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -211,6 +211,9 @@ pub enum SettingError {
         /// What was expected.
         reason: String,
     },
+    /// The file with the values could not be read, and changing one would replace it.
+    #[error("the settings cannot be changed: {0}")]
+    Locked(String),
 }
 
 /// The values of one extension's settings.
@@ -220,22 +223,30 @@ pub(crate) struct Values {
     values: BTreeMap<String, Value>,
     /// Whether the file does not have `values` yet.
     unsaved: bool,
+    /// Why nothing can be changed.
+    locked: Option<String>,
 }
 
 impl Values {
-    /// Reads the file; one that cannot be read counts as empty and is replaced by the next write.
-    pub(crate) fn open(path: PathBuf) -> Self {
-        let values = load_json(&path).unwrap_or_else(|error| {
-            if !error.is_not_found() {
+    /// Reads the file. One that is damaged is kept under another name and counts as empty. One that
+    /// cannot be read at all counts as empty too, but then no value can be changed, because that
+    /// would replace it.
+    pub(crate) fn open(path: PathBuf) -> (Self, Option<SetAside>) {
+        let (loaded, locked) = match load_json_or_set_aside(&path) {
+            Ok(loaded) => (loaded.or_default(), None),
+            Err(error) => {
                 log::warn!("extension settings: {error}; using the defaults");
+                (Default::default(), Some(error.to_string()))
             }
-            BTreeMap::new()
-        });
-        Self {
+        };
+        let (values, set_aside) = loaded;
+        let values = Self {
             path: Some(path),
             values,
             unsaved: false,
-        }
+            locked,
+        };
+        (values, set_aside)
     }
 
     /// From now on changes stay in memory.
@@ -249,6 +260,7 @@ impl Values {
             path: None,
             values: BTreeMap::new(),
             unsaved: false,
+            locked: None,
         }
     }
 
@@ -301,6 +313,9 @@ impl Values {
         value: Option<Value>,
     ) -> Result<bool, SettingError> {
         let spec = find(specs, key)?;
+        if let Some(reason) = &self.locked {
+            return Err(SettingError::Locked(reason.clone()));
+        }
         let before = self.value_of(spec);
         let old = match value {
             Some(value) => {
@@ -378,7 +393,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut specs = specs();
-        let mut values = Values::open(path.clone());
+        let (mut values, _) = Values::open(path.clone());
         values.set(&specs, "names", Some(json!(["a"]))).unwrap();
         values.set(&specs, "size", Some(json!(9))).unwrap();
         assert!(!path.exists(), "writing is up to the caller");
@@ -390,10 +405,34 @@ mod tests {
             panic!()
         };
         *max = 5.0;
-        let values = Values::open(path);
+        let (values, set_aside) = Values::open(path);
+        assert!(set_aside.is_none());
         assert_eq!(values.get(&specs, "names").unwrap(), json!(["a"]));
         assert_eq!(values.get(&specs, "size").unwrap(), json!(3.0));
         assert_eq!(values.all(&specs).len(), 6);
+    }
+
+    #[test]
+    fn damaged_values_are_kept_and_unreadable_ones_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"size\": 4").unwrap();
+        let (mut values, set_aside) = Values::open(path.clone());
+        let kept = set_aside.unwrap().kept;
+        let specs = specs();
+        values.set(&specs, "size", Some(json!(9))).unwrap();
+        let (to, unsaved) = values.take_unsaved().unwrap();
+        deck_core::fs::save_json(to, &unsaved).unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{\"size\": 4");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (mut values, set_aside) = Values::open(path);
+        assert!(set_aside.is_none());
+        assert_eq!(values.get(&specs, "size").unwrap(), json!(3.0));
+        let error = values.set(&specs, "size", Some(json!(9))).unwrap_err();
+        assert!(matches!(error, SettingError::Locked(_)), "{error}");
+        assert!(values.take_unsaved().is_none());
     }
 
     #[test]

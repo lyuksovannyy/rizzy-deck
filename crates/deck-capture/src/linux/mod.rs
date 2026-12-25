@@ -74,9 +74,8 @@ impl LinuxPlatform {
 #[cfg(not(feature = "pipewire"))]
 fn built_without_pipewire() -> CaptureError {
     CaptureError::PortalMissing {
-        reason:
-            "this build has no PipeWire support; build deck-capture with its `pipewire` feature"
-                .into(),
+        reason: "this build has no PipeWire support; build Rizzy Deck with its `pipewire` feature"
+            .into(),
     }
 }
 

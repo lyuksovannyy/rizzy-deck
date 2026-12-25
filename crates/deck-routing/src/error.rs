@@ -7,6 +7,14 @@ pub enum RoutingError {
     /// This system cannot do it; the hint says what to install or change.
     #[error(transparent)]
     Unsupported(#[from] PlatformError),
+    /// The user has not allowed it. It may work as soon as they do.
+    #[error("Rizzy Deck may not {what}: {hint}")]
+    Permission {
+        /// What is not allowed, such as "record what other applications play".
+        what: String,
+        /// Where to allow it, as a sentence without its period.
+        hint: String,
+    },
     /// The audio server cannot be reached.
     #[error("the audio server is not reachable: {0}")]
     Unavailable(String),

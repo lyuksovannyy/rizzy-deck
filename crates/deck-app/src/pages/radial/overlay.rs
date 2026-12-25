@@ -340,7 +340,7 @@ fn open_window(
             let (size, delay) = (window.viewport_size(), asked.elapsed());
             log::debug!("the overlay was drawn after {delay:?}, {size:?} large");
         });
-        window.set_window_title("rizzy-deck radial menu");
+        window.set_window_title("Rizzy Deck radial menu");
         if is_click_through {
             window.set_input_region(Some(&[]));
         }

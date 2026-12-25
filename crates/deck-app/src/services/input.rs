@@ -7,8 +7,14 @@ use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_input::{DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher};
+use deck_macos::{Access, Permission};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How often to look whether the user has given the permission that is missing.
+const CHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// The section "input" of the settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +78,16 @@ pub struct Input {
     settings: SettingsStore,
     diagnostics: Diagnostics,
     requests: Sender<Request>,
+    /// Whether the user was asked for the permission in this run.
+    asked: Arc<AtomicBool>,
+}
+
+/// The permission without which a service does not run, if that is why.
+fn missing_permission(error: &ServiceError) -> Option<Permission> {
+    match error {
+        ServiceError::Unavailable { fix: Some(fix), .. } => Permission::mentioned_in(fix),
+        _ => None,
+    }
 }
 
 impl Input {
@@ -90,6 +106,7 @@ impl Input {
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             requests,
+            asked: Arc::default(),
         }
     }
 
@@ -116,6 +133,7 @@ impl Input {
                 enum Next {
                     Job(Job),
                     Settings(String),
+                    Check,
                     End,
                 }
                 let (sender, mut jobs) = flume::unbounded::<Job>();
@@ -129,7 +147,22 @@ impl Input {
                     if simulator.is_some() {
                         selector = selector.recv(&jobs, |job| job.map_or(Next::End, Next::Job));
                     }
-                    match selector.wait() {
+                    let missing = (this.simulator.get().err())
+                        .as_ref()
+                        .and_then(missing_permission);
+                    let next = match missing {
+                        Some(_) => selector.wait_timeout(CHECK_EVERY).unwrap_or(Next::Check),
+                        None => selector.wait(),
+                    };
+                    match next {
+                        // The user has given it meanwhile, so nobody has to start the program again.
+                        Next::Check => {
+                            if missing.is_some_and(|it| it.access() == Access::Granted) {
+                                let (sender, receiver) = flume::unbounded::<Job>();
+                                jobs = receiver;
+                                simulator = this.open_simulator(&open, sender);
+                            }
+                        }
                         Next::Job(job) => {
                             if let Some(simulator) = &mut simulator {
                                 job(&mut **simulator);
@@ -268,7 +301,15 @@ impl Input {
     }
 
     fn queue(&self, job: Job) -> Result<(), ServiceError> {
-        let jobs = self.simulator.get()?;
+        let jobs = self.simulator.get().inspect_err(|error| {
+            // Now the user can see what it is for. Whoever wanted the key tells them how it went.
+            if let Some(permission) = missing_permission(error)
+                && !self.asked.swap(true, Ordering::Relaxed)
+                && let Err(why) = permission.request()
+            {
+                log::warn!("macOS was not asked for the permission: {why}");
+            }
+        })?;
         jobs.send(job)
             .map_err(|_| ServiceError::Stopped(ServiceId::Input))
     }

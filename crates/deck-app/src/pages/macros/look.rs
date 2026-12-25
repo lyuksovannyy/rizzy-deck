@@ -2,7 +2,7 @@
 
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{Keycaps, icon};
+use crate::ui::{Keycaps, icon, percent};
 use deck_macros::{Action, ActionKind, IssueKind, MicRules, MicTarget};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::PopupMenuItem;
@@ -72,7 +72,7 @@ pub fn detail_of(kind: ActionKind) -> &'static str {
         ActionKind::Repeat => "A few times, or until stopped",
         ActionKind::IfFocused => "Other steps in other apps",
         ActionKind::Stop => "Ends it here",
-        ActionKind::InvokeCommand => "Anything rizzy-deck can do",
+        ActionKind::InvokeCommand => "Anything Rizzy Deck can do",
         ActionKind::MicMute => "Or unmute it",
         ActionKind::MicRules => "App by app",
         ActionKind::RunProgram => "With arguments",
@@ -103,7 +103,7 @@ pub fn issue_text(kind: &IssueKind) -> String {
                 .into()
         }
         IssueKind::UnknownCommand(_) => "This command no longer exists. Choose another one.".into(),
-        kind => super::editor::sentence(&kind.to_string()),
+        kind => crate::services::sentence(&kind.to_string()),
     }
 }
 
@@ -137,7 +137,7 @@ fn hears(rules: &MicRules) -> String {
     if volume == 100.0 || who.starts_with("Nobody") {
         format!("{who} the microphone")
     } else {
-        format!("{who} the microphone, at {volume}%")
+        format!("{who} the microphone, at {}", percent(rules.volume))
     }
 }
 
@@ -219,7 +219,7 @@ mod tests {
         );
         assert_eq!(
             said(&["a", "b", "c", "!all"], 0.8),
-            "Only a, b and c hear the microphone, at 80%"
+            "Only a, b and c hear the microphone, at 80 %"
         );
         assert_eq!(
             said(&["all", "!obs"], 1.0),

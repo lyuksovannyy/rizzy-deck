@@ -44,8 +44,11 @@ pub(super) fn resolve(
             Some(name) => named(name),
             None => own(DeckDevice::Stream).or_else(|| Cables::find(graph, config).stream?.sink),
         },
+        (DeviceRef::Desktop, Direction::Playback) => own(DeckDevice::Desktop),
         // Applications record from sources; a sink is not one.
-        (DeviceRef::Channel(_) | DeviceRef::Stream, Direction::Recording) => None,
+        (DeviceRef::Channel(_) | DeviceRef::Stream | DeviceRef::Desktop, Direction::Recording) => {
+            None
+        }
         (DeviceRef::Microphone, _) => {
             let (endpoint, ours) = match direction {
                 Direction::Playback => (&config.microphone_sink, DeckDevice::MicrophoneFeed),
@@ -140,7 +143,9 @@ pub(super) fn unresolved(
         DeviceRef::Default => return None,
         DeviceRef::Device(name) => return absent(name),
         _ if !config.enabled => return off(&format!("the device {device}")),
-        DeviceRef::Channel(_) | DeviceRef::Stream if direction == Direction::Recording => {
+        DeviceRef::Channel(_) | DeviceRef::Stream | DeviceRef::Desktop
+            if direction == Direction::Recording =>
+        {
             return Some(RoutingError::Invalid(format!(
                 "applications cannot record from {device}: choose the microphone or a device"
             )));
@@ -163,6 +168,8 @@ pub(super) fn unresolved(
             None if !config.stream_device => off("the stream output"),
             None => own(&[DeckDevice::Stream]),
         },
+        DeviceRef::Desktop if !config.desktop_device => off("the copy of the desktop's sound"),
+        DeviceRef::Desktop => own(&[DeckDevice::Desktop]),
         _ => {
             let (this, other) = match direction {
                 Direction::Playback => (&config.microphone_sink, &config.microphone_source),
@@ -196,10 +203,14 @@ pub(super) fn with_setting(error: RoutingError, device: &DeckDevice) -> RoutingE
         DeckDevice::MicrophoneFeed | DeckDevice::Microphone => {
             "an installed cable is used by itself, or set its two sides as the microphone cable"
         }
+        // Whoever wants it records the default output instead.
+        DeckDevice::Desktop => {
+            return RoutingError::Unsupported(PlatformError::Unsupported { feature, os, hint });
+        }
     };
     RoutingError::Unsupported(PlatformError::Unsupported {
         feature,
         os,
-        hint: format!("{hint}. In the routing settings: {setting}"),
+        hint: format!("{hint}. In the routing settings: {setting}, or switch it off"),
     })
 }

@@ -166,6 +166,14 @@ impl CaptureStream {
         self.shared.error.lock().clone()
     }
 
+    /// Something to end this stream with from elsewhere, for a stand-in of a source that goes away.
+    pub fn ender(&self) -> StreamEnder {
+        StreamEnder {
+            shared: self.shared.clone(),
+            stop: self.stop.clone(),
+        }
+    }
+
     /// Whether frames can still come.
     pub fn is_running(&self) -> bool {
         !self.done.is_disconnected()
@@ -186,6 +194,22 @@ impl CaptureStream {
                     .unwrap_or(CaptureError::Ended("stopped".into())),
             }
         })
+    }
+}
+
+/// Ends a [`CaptureStream`] as if its source had ended by itself.
+#[derive(Clone)]
+pub struct StreamEnder {
+    shared: Arc<Shared>,
+    stop: flume::Sender<()>,
+}
+
+impl StreamEnder {
+    /// Ends it. [`CaptureStream::error`] then gives this reason.
+    pub fn end(&self, reason: CaptureError) {
+        self.shared.error.lock().get_or_insert(reason);
+        let _ = self.stop.try_send(());
+        self.shared.stop();
     }
 }
 
@@ -706,6 +730,20 @@ mod tests {
             error
         );
         assert_eq!(stream.error(), Some(error));
+    }
+
+    #[test]
+    fn a_stream_can_be_ended_from_elsewhere() {
+        let stream = spawn(Backend::Generator, &options(), |sink, stop| {
+            sink.ready();
+            stop.wait_forever();
+            Ok(())
+        })
+        .unwrap();
+        assert!(stream.is_running());
+        stream.ender().end(CaptureError::Stopped);
+        let ended = stream.next_frame(Duration::from_secs(5));
+        assert_eq!(ended.unwrap_err(), CaptureError::Stopped);
     }
 
     #[test]

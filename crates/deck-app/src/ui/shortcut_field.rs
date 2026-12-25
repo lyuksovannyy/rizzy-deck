@@ -1,11 +1,16 @@
 //! A field that records a shortcut from the keyboard.
 
 use super::{Keycaps, icon};
+use crate::bridge;
 use crate::keys;
-use crate::services::{BindingId, BindingInfo, CaptureError, CaptureUpdate, Services};
+use crate::services::{
+    BindingId, BindingInfo, CaptureError, CaptureUpdate, Keybindings, OnConflict, Services,
+};
 use crate::theme::{ActiveTokens as _, radius, text, u};
+use deck_core::command::CommandId;
 use deck_core::keys::Key;
 use deck_core::platform::Platform;
+use deck_core::settings::{Section as _, SettingsChange};
 use deck_core::shortcut::{Shortcut, Trigger};
 use deck_hotkeys::HotkeyError;
 use gpui_kit::base::TestSupportExt as _;
@@ -107,6 +112,48 @@ impl ShortcutField {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             recording: None,
         }
+    }
+
+    /// The field for the shortcut of a command. It stores what the user records, and follows what is
+    /// changed elsewhere.
+    pub fn for_command(
+        label: impl Into<SharedString>,
+        command: CommandId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let services = Services::global(cx).clone();
+        let value = services.shortcuts.of(&command);
+        let field = cx.new(|cx| {
+            let (shortcuts, of) = (services.shortcuts.clone(), command.clone());
+            let settings = services.settings.subscribe();
+            bridge::deliver(settings, cx, move |field: &mut Self, changes, cx| {
+                let is_ours = |change: &SettingsChange| change.section == Keybindings::NAME;
+                if changes.iter().any(is_ours) && !field.is_recording() {
+                    let value = shortcuts.of(&of);
+                    if field.value != value {
+                        field.set_value(value, cx);
+                    }
+                }
+            })
+            .detach();
+            Self::new(label, value, window, cx).belonging_to(BindingId::Command(command.clone()))
+        });
+        cx.subscribe(&field, move |field, event, cx| {
+            let ShortcutFieldEvent::Changed(shortcut) = event else {
+                return;
+            };
+            let shortcuts = &services.shortcuts;
+            if let Err(error) = shortcuts.bind(&command, *shortcut, OnConflict::Refuse) {
+                let old = shortcuts.of(&command);
+                field.update(cx, |field, cx| {
+                    field.set_value(old, cx);
+                    field.set_error(Some(error.to_string().into()), cx);
+                });
+            }
+        })
+        .detach();
+        field
     }
 
     /// Says which binding is edited, so that its own keys do not count as taken.

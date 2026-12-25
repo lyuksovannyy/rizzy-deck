@@ -7,7 +7,6 @@
 //! - [`answer`]: the view inside the palette.
 
 pub mod answer;
-mod args;
 mod choose;
 mod composer;
 mod failure;
@@ -25,11 +24,10 @@ use crate::mod_key;
 use crate::services::{Prompt, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, PageScaffold, icon};
+use crate::ui::{EmptyState, Named as _, PageScaffold, Unavailable, Weight, icon, page_action};
 use composer::Composer;
-use deck_core::command::{Command, Invocation};
+use deck_core::command::{Command, Invocation, category};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -106,7 +104,7 @@ fn register_commands(services: &Services, wishes: &deck_core::flume::Sender<Wish
     let ask = services.ai.clone();
     services.commands.register(
         Command::new("ai.ask", "Ask AI")
-            .with_category("AI")
+            .with_category(category::AI)
             .with_icon("sparkles")
             .with_keywords(["question", "prompt", "chat"]),
         Arc::new(move |invocation: &Invocation| {
@@ -145,7 +143,7 @@ fn register_commands(services: &Services, wishes: &deck_core::flume::Sender<Wish
         let (wishes, requests) = (wishes.clone(), services.requests());
         services.commands.register(
             Command::new(id, title)
-                .with_category("AI")
+                .with_category(category::AI)
                 .with_icon(symbol)
                 .with_keywords(keywords),
             Arc::new(move |_: &Invocation| {
@@ -346,7 +344,7 @@ impl AiPage {
         let hub = self.hub.read(cx);
         let session = self.session.read(cx);
         let content = if let Some((problem, fix)) = hub.problem().filter(|_| session.is_blank()) {
-            EmptyState::new("circle-alert", problem, fix).into_any_element()
+            unavailable(problem, fix)
         } else if session.is_blank() {
             let none_ready = !hub.providers().is_empty() && hub.default_provider().is_none();
             if none_ready {
@@ -357,16 +355,16 @@ impl AiPage {
                      detected automatically.",
                 )
                 .action(
-                    parts::primary("ai-setup", "Open Providers")
+                    parts::primary("ai-setup", "Open providers")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_providers(cx))),
                 )
                 .into_any_element()
             } else {
-                let mut text = "Conversations are saved on this computer.".to_owned();
+                let mut text = "Chats are saved on this computer.".to_owned();
                 if let Some(name) = choose::provider_name(hub, session) {
                     text.push_str(&format!(" Questions are sent to {name}."));
                 }
-                EmptyState::new("sparkles", "New conversation", text)
+                EmptyState::new("sparkles", "New chat", text)
                     .action(
                         div()
                             .flex()
@@ -432,27 +430,26 @@ impl Render for AiPage {
             let title = &session.conversation().title;
             match title.split_whitespace().collect::<Vec<_>>().join(" ") {
                 title if !title.is_empty() => title.into(),
-                _ if session.is_blank() => "New conversation".into(),
+                _ if session.is_blank() => "New chat".into(),
                 _ => "Untitled".into(),
             }
         };
         let mut page = PageScaffold::new(title).long_title();
         if in_providers {
             page = page.action(
-                parts::labeled("ai-done", "Done")
+                page_action("ai-done", "Done", None, Weight::Side, false, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.show_chat(cx))),
             );
         } else {
             if single {
                 let label = if self.list_open {
-                    "Hide conversations"
+                    "Hide chats"
                 } else {
-                    "Show conversations"
+                    "Show chats"
                 };
                 page = page.action(
                     Button::new("ai-show-list")
                         .ghost()
-                        .small()
                         .icon(icon("panel-left", 16.0, color))
                         .toggled(self.list_open)
                         .tooltip(label)
@@ -473,23 +470,15 @@ impl Render for AiPage {
                 .action(
                     Button::new("ai-providers-button")
                         .ghost()
-                        .small()
                         .icon(icon("settings-2", 16.0, color))
                         .tooltip("Providers")
                         .accessibility_label("Providers")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_providers(cx))),
                 )
                 .action({
-                    let button = if single {
-                        Button::new("ai-new")
-                            .ghost()
-                            .small()
-                            .icon(icon("square-pen", 16.0, color))
-                            .accessibility_label("New chat")
-                    } else {
-                        parts::labeled("ai-new", "New Chat").icon(icon("square-pen", 14.0, color))
-                    };
-                    button
+                    // A new chat is there already while nothing was said in it.
+                    let weight = Weight::beside_empty(self.session.read(cx).is_blank());
+                    page_action("ai-new", "New chat", Some("square-pen"), weight, single, cx)
                         .tooltip_with_action("New chat", &NewChat, Some(CONTEXT))
                         .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx)))
                 });
@@ -583,6 +572,22 @@ impl Render for AiPage {
             .text_color(cx.tokens().text)
             .child(page.content(content))
     }
+}
+
+/// What the page says while the service does not run, with the way to the file its settings are in.
+pub(super) fn unavailable(problem: SharedString, fix: SharedString) -> AnyElement {
+    Unavailable::new("AI is not available", problem)
+        .fix(Some(fix).filter(|fix| !fix.is_empty()))
+        .action(
+            Button::new("open-settings-file")
+                .outline()
+                .named("Open settings.toml")
+                .on_click(|_, _, cx| {
+                    let file = Services::global(cx).paths.settings_file();
+                    cx.open_with_system(&file);
+                }),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use super::{Audio, Lifecycle, Media, STOP_LIMIT, Stream};
 use deck_audio::{ChannelId, PushSource, PushSpec, SourceConfig};
 use deck_core::flume::{self, Receiver, RecvTimeoutError, Selector, Sender};
 use deck_core::media::{AudioChunk, SourceId};
-use deck_sunbird::protocol::parse_source_id;
+use deck_sunbird::protocol::{SourceType, parse_source_id};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -26,6 +26,13 @@ impl DiscordChannels {
     pub fn source_of(key: &str) -> Option<SourceId> {
         let (_, kind) = parse_source_id(key)?;
         kind.has_audio().then(|| SourceId::new(key))
+    }
+
+    /// Whether this is the sound of somebody in a call that Discord plays on this computer as well:
+    /// a voice or a stream, but not the user's own microphone.
+    pub fn is_played(key: &str) -> bool {
+        parse_source_id(key)
+            .is_some_and(|(_, kind)| kind.has_audio() && kind != SourceType::Microphone)
     }
 
     pub(super) fn start(audio: &Audio, media: &Media, lifecycle: &Lifecycle) {

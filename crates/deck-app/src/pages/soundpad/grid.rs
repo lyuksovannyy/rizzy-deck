@@ -1,10 +1,10 @@
 //! The pads: one for each sound of the open board, or for each sound that was found.
 
-use super::boards::{DragLabel, confirm};
+use super::boards::DragLabel;
 use super::look::{length, pad_paint, picture, stop_mark};
 use super::{Playing, SoundpadPage};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, Keycaps, icon};
+use crate::ui::{DISABLED, Keycaps, confirm, icon};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use deck_soundpad::{BoardId, PlayMode, Sound, SoundId, Soundpad, SoundpadError};
@@ -279,7 +279,9 @@ impl SoundpadPage {
             let id = id.clone();
             edits.run(move |library| library.remove_sound(&id).map(|_| ()));
         };
-        confirm(title, text, "Delete sound", delete, window, cx);
+        confirm(title, text, "Delete sound", window, cx, move |_, _| {
+            delete()
+        });
     }
 
     /// Selects the pad at an index and brings it into view.

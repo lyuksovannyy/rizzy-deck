@@ -7,8 +7,9 @@
 
 use crate::pages;
 use crate::services::{Request, Services};
+use deck_core::APP_NAME;
 use deck_core::accent::Accent;
-use deck_core::command::{Command, CommandError, Invocation};
+use deck_core::command::{Command, CommandError, Invocation, category};
 use deck_core::flume::Sender;
 use deck_core::platform::Platform;
 use deck_core::settings::{Appearance, SettingsStore, Theme};
@@ -25,9 +26,6 @@ pub const HIDE_WINDOWS: &str = "window.hide";
 pub const OPEN_SETTINGS: &str = "settings.open";
 /// Ends the process.
 pub const QUIT: &str = "app.quit";
-
-/// The category of the commands that open a page.
-pub const PAGE_CATEGORY: &str = "Page";
 
 /// The arguments of [`OPEN_SETTINGS`].
 #[derive(Deserialize, Default)]
@@ -50,28 +48,28 @@ pub fn register(services: &Services) {
     };
     request(
         Command::new(TOGGLE_PALETTE, "Toggle Palette")
-            .with_category("Window")
+            .with_category(category::APP)
             .with_icon("command")
             .with_shortcut(palette_shortcut()),
         || Request::TogglePalette,
     );
     request(
         Command::new(SHOW_WINDOW, "Open Main Window")
-            .with_category("Window")
+            .with_category(category::APP)
             .with_icon("app-window")
-            .with_keywords(["show", "rizzy-deck"]),
+            .with_keywords(["show", "rizzy-deck", APP_NAME]),
         || Request::ShowWindow,
     );
     request(
         Command::new(HIDE_WINDOWS, "Hide All Windows")
-            .with_category("Window")
+            .with_category(category::APP)
             .with_icon("eye-off")
             .with_keywords(["close", "tray", "minimize"]),
         || Request::HideAll,
     );
     request(
-        Command::new(QUIT, "Quit rizzy-deck")
-            .with_category("Application")
+        Command::new(QUIT, format!("Quit {APP_NAME}"))
+            .with_category(category::APP)
             .with_icon("power")
             .with_keywords(["exit", "close"]),
         || Request::Quit,
@@ -80,7 +78,7 @@ pub fn register(services: &Services) {
     let requests = services.requests();
     services.commands.register(
         Command::new(OPEN_SETTINGS, "Open Settings")
-            .with_category(PAGE_CATEGORY)
+            .with_category(category::APP)
             .with_icon("settings")
             .with_keywords(["preferences", "options"]),
         Arc::new(move |invocation: &Invocation| {
@@ -101,8 +99,9 @@ pub fn register(services: &Services) {
         let requests = services.requests();
         services.commands.register(
             Command::new(id, format!("Open {}", page.title))
-                .with_category(PAGE_CATEGORY)
-                .with_icon(page.icon),
+                .with_category(category::APP)
+                .with_icon(page.icon)
+                .with_keywords(words(page.id).iter().copied()),
             Arc::new(move |_| {
                 send(&requests, Request::OpenPage(page.id.to_owned()));
                 Ok(())
@@ -113,7 +112,7 @@ pub fn register(services: &Services) {
     let appearance = |command: Command, change: fn(&mut Appearance)| {
         let settings = services.settings.clone();
         services.commands.register(
-            command.with_category("Appearance"),
+            command.with_category(category::APPEARANCE),
             Arc::new(move |_| update(&settings, change)),
         );
     };
@@ -165,6 +164,14 @@ fn palette_shortcut() -> deck_core::shortcut::Shortcut {
         Platform::Windows | Platform::MacOs => Modifiers::ALT,
     };
     deck_core::shortcut::Shortcut::new(modifiers, Key::Space)
+}
+
+/// More words to find the command of a page by.
+fn words(page: &str) -> &'static [&'static str] {
+    match page {
+        "diagnostics" => &["problems", "errors", "help", "health", "troubleshoot"],
+        _ => &[],
+    }
 }
 
 fn send(requests: &Sender<Request>, request: Request) {

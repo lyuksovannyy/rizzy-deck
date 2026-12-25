@@ -31,9 +31,12 @@ mod lifecycle;
 mod macros;
 mod media;
 mod notify;
+mod overview;
 pub mod radial;
+mod rates;
 mod recorder;
 mod routing;
+mod saving;
 mod shortcuts;
 mod soundpad;
 mod state;
@@ -41,16 +44,18 @@ mod system;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
-    Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, Spectrum, tap_id,
+    Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, DESKTOP, DiscordPlace,
+    Spectrum, TapStream, tap_id,
 };
 pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
 };
+pub(crate) use deck_core::text::sentence;
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
-pub use finder::{Calculator, Finder};
+pub use finder::{Calculator, CalculatorSettings, Finder};
 pub use input::{Copier, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
 pub use lifecycle::Stopped;
@@ -58,9 +63,11 @@ pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
 pub use media::{
     CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
-    MediaSource, Stream, Subscription, VideoSource,
+    MediaSource, PluginError, PluginKit, PluginLibrary, PluginState, Stream, Subscription,
+    VideoSource, person, sources_of,
 };
 pub use notify::{Level, Notice, Notifier};
+pub use overview::{Condition, ServiceReport};
 pub use radial::Radial;
 pub use recorder::{Recorder, ffmpeg_command};
 pub use routing::{Routing, RoutingServiceError};
@@ -69,25 +76,21 @@ pub use shortcuts::{
     CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
 };
 pub use soundpad::Soundpad;
-pub(crate) use state::sentence;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
-use crate::bridge;
 use crate::cli::RemoteCommand;
 use deck_core::bus::Bus;
-use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
+use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingsStore};
 use deck_palette::PaletteDeps;
-use gpui_kit::{App, AppContext as _, Global, Task};
+use gpui_kit::{App, Global};
 use state::lock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How long the settings must rest before they are written, so that dragging a slider writes once.
-const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How long the start waits for one service before it goes on with the next.
 const START_LIMIT: Duration = Duration::from_secs(20);
 
@@ -204,8 +207,14 @@ impl Services {
         let commands = CommandRegistry::new();
         let states = Bus::with_capacity(256);
         let diagnostics = Diagnostics::default();
+        if let Some(file) = settings.set_aside() {
+            let lost = "Rizzy Deck started with the default settings, because the file with yours \
+                        is damaged";
+            diagnostics.report(Diagnostic::set_aside(ServiceId::Settings, file, lost));
+        }
         let defaults = SettingsStore::in_memory();
         register_sections(&settings, &defaults);
+        keybindings::adopt_soundpad_shortcuts(&settings);
 
         let shortcuts = Shortcuts::new(
             &settings,
@@ -222,12 +231,14 @@ impl Services {
         let finder = Finder::new(
             palette(settings.clone(), commands.clone(), &paths),
             &extensions,
+            &paths,
         );
+        let media = Media::new(&settings, &diagnostics, &audio, &states);
         let services = Self {
             notify: Notifier::new(requests.clone()),
             soundpad: Soundpad::new(&settings, &diagnostics, &states),
-            media: Media::new(&settings, &diagnostics, &audio, &states),
-            camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &states),
+            camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
+            media,
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
@@ -262,7 +273,7 @@ impl Services {
 
     /// Makes these the services of the application and starts saving the settings.
     pub fn install(self, cx: &mut App) {
-        save_when_settled(&self.settings, cx);
+        saving::follow(&self, cx);
         cx.set_global(self);
     }
 
@@ -297,6 +308,7 @@ impl Services {
             audio,
             capture,
             discord,
+            plugin,
             recorder,
             camera,
             input,
@@ -330,8 +342,11 @@ impl Services {
         }
         if let Some(open) = audio {
             self.step(ServiceId::Audio, move |all| {
-                all.audio.start(&open, &all.lifecycle);
+                (all.audio).start(&open, &all.commands, &all.notify, &all.lifecycle);
             });
+        }
+        if let Some(kit) = plugin {
+            self.media.set_plugin(kit);
         }
         if let Some(open) = discord {
             self.step(ServiceId::Discord, move |all| {
@@ -452,7 +467,7 @@ impl Services {
         log::error!("{service}: {problem}");
         let problem = format!("{service} did not start: {problem}");
         self.diagnostics.report(
-            Diagnostic::warning(service, "slow", problem).with_fix("Start rizzy-deck again."),
+            Diagnostic::warning(service, "slow", problem).with_fix("Start Rizzy Deck again."),
         );
     }
 
@@ -481,7 +496,7 @@ impl Services {
 
     /// Writes changed settings now instead of shortly after.
     pub fn save_settings(&self) {
-        save(&self.settings);
+        saving::save(self);
     }
 
     /// The service whose state changed, that is, whether its handle works. Read the handle again
@@ -525,6 +540,7 @@ impl Services {
 fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
     for store in [settings, defaults] {
         store.register::<Keybindings>();
+        store.register::<CalculatorSettings>();
         store.register::<AudioSettings>();
         store.register::<deck_routing::RoutingConfig>();
         store.register::<deck_soundpad::SoundpadSettings>();
@@ -549,23 +565,27 @@ pub(crate) fn spawn(name: &str, job: impl FnOnce() + Send + 'static) -> Result<(
         .map_err(CommandError::failed)
 }
 
-/// The commands that switch the microphone, in the system and so for every program.
+/// How far one press of a volume shortcut moves the microphone's level.
+const MICROPHONE_STEP: f32 = 0.05;
+
+/// The commands for the microphone, which act in the system and so for every program.
 fn register_microphone(services: &Services) {
-    let register = |id: &str, title: &str, icon: &str, muted: Option<bool>| {
+    type Act = fn(&Routing) -> Result<String, RoutingServiceError>;
+    let register = |id: &str, title: &str, icon: &str, act: Act| {
         let command = Command::new(id, title)
-            .with_category("Audio")
+            .with_category(category::MIXER)
+            .with_subtitle("For every application")
             .with_icon(icon)
-            .with_keywords(["mic", "microphone", "mute", "silence"]);
+            .with_keywords(["mic", "microphone", "mute", "silence", "volume", "level"]);
         let (routing, notifier) = (services.routing.clone(), services.notify.clone());
         let handler = move |_: &_| {
             let (routing, notifier) = (routing.clone(), notifier.clone());
             spawn("microphone switch", move || {
-                let notice = match routing.mute_microphone(muted) {
-                    Ok(true) => Notice::new(Level::Info, "Microphone muted", ""),
-                    Ok(false) => Notice::new(Level::Info, "Microphone on", ""),
+                let notice = match act(&routing) {
+                    Ok(news) => Notice::new(Level::Info, news, ""),
                     Err(error) => Notice::new(
                         Level::Error,
-                        "The microphone could not be switched",
+                        "The microphone could not be changed",
                         error.to_string(),
                     ),
                 };
@@ -574,81 +594,45 @@ fn register_microphone(services: &Services) {
         };
         services.commands.register(command, Arc::new(handler));
     };
-    register("microphone.toggle_mute", "Toggle Microphone", "mic", None);
-    register("microphone.mute", "Mute Microphone", "mic-off", Some(true));
-    register("microphone.unmute", "Unmute Microphone", "mic", Some(false));
-}
-
-/// The pending write, restarted by every change.
-struct Saver {
-    _pending: Option<Task<()>>,
-}
-
-fn save_when_settled(settings: &SettingsStore, cx: &mut App) {
-    let changes = settings.subscribe();
-    let store = settings.clone();
-    let saver = cx.new(|cx| {
-        bridge::deliver(changes, cx, move |saver: &mut Saver, _, cx| {
-            let store = store.clone();
-            let timer = cx.background_executor().timer(SAVE_DELAY);
-            saver._pending = Some(cx.background_spawn(async move {
-                timer.await;
-                save(&store);
-            }));
-        })
-        .detach();
-        Saver { _pending: None }
-    });
-    let store = settings.clone();
-    cx.on_app_quit(move |_| {
-        // Also keeps the entity alive for as long as the application.
-        let _ = &saver;
-        save(&store);
-        async {}
-    })
-    .detach();
-}
-
-fn save(store: &SettingsStore) {
-    if store.is_dirty()
-        && let Err(error) = store.save()
-    {
-        log::error!("the settings could not be saved: {error}");
+    fn mute(routing: &Routing, muted: Option<bool>) -> Result<String, RoutingServiceError> {
+        let is_muted = routing.mute_microphone(muted)?;
+        Ok(if is_muted {
+            "Microphone muted"
+        } else {
+            "Microphone on"
+        }
+        .to_owned())
     }
+    fn adjust(routing: &Routing, delta: f32) -> Result<String, RoutingServiceError> {
+        let level = routing.adjust_microphone(delta)?;
+        Ok(format!("Microphone at {:.0} %", level * 100.0))
+    }
+    register(
+        "microphone.toggle_mute",
+        "Toggle Microphone",
+        "mic",
+        |all| mute(all, None),
+    );
+    register("microphone.mute", "Mute Microphone", "mic-off", |all| {
+        mute(all, Some(true))
+    });
+    register("microphone.unmute", "Unmute Microphone", "mic", |all| {
+        mute(all, Some(false))
+    });
+    register("microphone.volume_up", "Turn Microphone Up", "mic", |all| {
+        adjust(all, MICROPHONE_STEP)
+    });
+    register(
+        "microphone.volume_down",
+        "Turn Microphone Down",
+        "mic",
+        |all| adjust(all, -MICROPHONE_STEP),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_core::settings::General;
-    use gpui_kit::TestAppContext;
-
-    #[gpui_kit::test]
-    fn settings_are_saved_once_they_settle(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_root(dir.path());
-        paths.create_all().unwrap();
-        let store = SettingsStore::open(&paths).unwrap();
-        let (services, _requests) = Services::new(paths, store.clone());
-        cx.update(|cx| services.install(cx));
-
-        store
-            .update::<General>(|general| general.close_to_tray = !general.close_to_tray)
-            .unwrap();
-        cx.run_until_parked();
-        assert!(store.is_dirty());
-        cx.executor().advance_clock(SAVE_DELAY / 2);
-        store
-            .update::<General>(|general| general.start_minimized = !general.start_minimized)
-            .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(SAVE_DELAY * 3 / 4);
-        cx.run_until_parked();
-        assert!(store.is_dirty(), "a change restarts the delay");
-        cx.executor().advance_clock(SAVE_DELAY);
-        cx.run_until_parked();
-        assert!(!store.is_dirty());
-    }
 
     #[test]
     fn knows_the_defaults() {

@@ -19,6 +19,7 @@ use flume::Receiver;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -81,7 +82,10 @@ pub(crate) struct Track {
     video_from: Duration,
     starts: usize,
     files: Vec<PathBuf>,
-    dropped: u64,
+    /// For every file the time from which on it has what came in.
+    begins: Vec<Duration>,
+    /// Frames that are in no file. What failed encoders had taken is added when that is known.
+    dropped: Arc<AtomicU64>,
     /// Pipelines that failed and are completing what they have.
     closing: Vec<JoinHandle<()>>,
     problem: Option<String>,
@@ -123,7 +127,8 @@ impl Track {
             video_from: Duration::ZERO,
             starts: 0,
             files: Vec::new(),
-            dropped: 0,
+            begins: Vec::new(),
+            dropped: Arc::default(),
             closing: Vec::new(),
             problem: None,
             unsorted: false,
@@ -183,6 +188,7 @@ impl Track {
             }
             self.unsorted |= !self.audio.titles.is_empty() && at > from + SOUND_DELAY;
         }
+        self.begins.extend(file.is_some().then_some(at));
         self.files.extend(file);
         self.pipeline = Some(pipeline);
         Ok(())
@@ -190,10 +196,14 @@ impl Track {
 
     /// Adds an NV12 picture; one there is no room for is counted as dropped.
     pub fn push_video(&self, at: Duration, picture: Bytes) {
-        if let Some(pipeline) = &self.pipeline
-            && at >= self.video_from
-        {
-            pipeline.push_video(at, picture);
+        match &self.pipeline {
+            Some(pipeline) if at >= self.video_from => {
+                pipeline.push_video(at, picture);
+            }
+            // The padding has this moment already, or no encoder works any more.
+            _ => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -204,6 +214,11 @@ impl Track {
         }
     }
 
+    /// Whether an encoder has ended, so that [`Self::check`] has something to do.
+    pub fn is_ending(&self) -> bool {
+        self.pipeline.as_ref().is_some_and(Pipeline::is_ending)
+    }
+
     /// Replaces an encoder that failed. `at` is the current time in the session.
     pub fn check(&mut self, at: Duration) {
         let Some(reason) = self.pipeline.as_mut().and_then(Pipeline::failure) else {
@@ -211,9 +226,15 @@ impl Track {
         };
         log::warn!("{}: {reason}", self.name);
         if let Some(pipeline) = self.pipeline.take() {
-            self.dropped += pipeline.dropped();
+            let dropped = self.dropped.clone();
+            dropped.fetch_add(pipeline.dropped(), Ordering::Relaxed);
+            let losses = pipeline.losses(self.files.last().cloned());
+            let has_video = self.video.is_some();
             let finish = move || {
                 let _ = pipeline.finish();
+                if has_video {
+                    dropped.fetch_add(losses(), Ordering::Relaxed);
+                }
             };
             let thread = std::thread::Builder::new().name("deck-ffmpeg-end".into());
             self.closing.extend(thread.spawn(finish));
@@ -231,9 +252,12 @@ impl Track {
         };
         match restarted {
             Ok(()) => {
+                let file = self.files.last().and_then(|file| file.file_name());
                 self.events.publish(RecorderEvent::EncoderReplaced {
                     track: self.name.clone(),
                     reason,
+                    file: file.map(|name| name.to_string_lossy().into_owned()),
+                    encoder: self.encoder().map(ToString::to_string),
                 });
             }
             Err(error) => {
@@ -252,9 +276,10 @@ impl Track {
         self.video.as_ref()?.encoders.front()
     }
 
-    /// Frames there was no room for.
+    /// Frames there was no room for, and frames that were lost with an encoder.
     pub fn dropped(&self) -> u64 {
-        self.dropped + self.pipeline.as_ref().map_or(0, Pipeline::dropped)
+        let gone = self.dropped.load(Ordering::Relaxed);
+        gone + self.pipeline.as_ref().map_or(0, Pipeline::dropped)
     }
 
     /// Whether sound of a file is so far behind its pictures that the file should be sorted.
@@ -270,6 +295,11 @@ impl Track {
     /// The files so far.
     pub fn files(&self) -> &[PathBuf] {
         &self.files
+    }
+
+    /// The times from which on the files have pictures and sound. Before, they are black and silent.
+    pub fn begins(&self) -> &[Duration] {
+        &self.begins
     }
 
     /// The size of its files.
@@ -339,6 +369,12 @@ mod tests {
         let line = status.lines().find(|line| line.starts_with("VmHWM"))?;
         let kilobytes: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kilobytes >> 10)
+    }
+
+    /// Not measured on other systems.
+    #[cfg(not(target_os = "linux"))]
+    fn peak_memory(_: u32) -> Option<u64> {
+        None
     }
 
     /// Records three seconds of 1080p60 and a beep, from an hour after the start of the session on.
@@ -411,7 +447,6 @@ mod tests {
                     track.push_video(at, white.clone());
                 }
                 track.push_audio(0, sample_at(start) + n * 800, &[[0.5; 2]; 800]);
-                #[cfg(target_os = "linux")]
                 if let Some(pipeline) = &track.pipeline {
                     peak = peak_memory(pipeline.process_id()).unwrap_or(peak).max(peak);
                 }

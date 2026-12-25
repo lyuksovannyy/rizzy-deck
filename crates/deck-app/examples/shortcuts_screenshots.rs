@@ -1,4 +1,5 @@
-//! Renders the Shortcuts page, the Diagnostics view and the welcome to PNG files, without a window.
+//! Renders the Shortcuts and Diagnostics pages, the welcome, and the window that says why the
+//! application cannot start, to PNG files, without a window.
 //!
 //! ```sh
 //! cargo run -p rizzy-deck --example shortcuts_screenshots -- docs/screenshots
@@ -9,7 +10,9 @@
 
 use deck_core::accent::Accent;
 use deck_core::command::Command;
-use deck_core::settings::{Appearance, Theme};
+use deck_core::fs::FsError;
+use deck_core::settings::{Appearance, SettingsError, Theme};
+use deck_core::toml;
 use deck_hotkeys::{
     BackendAttempt, BackendKind, BackendStatus, BindingState, HotkeyError, HotkeyStatus,
 };
@@ -17,10 +20,11 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, Window, px, size};
 use rizzy_deck::assets::Assets;
-use rizzy_deck::pages::shortcuts::{ShortcutsPage, View, greet};
+use rizzy_deck::pages::shortcuts::{ShortcutsPage, greet};
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::services::{Backends, Diagnostic, ServiceError, ServiceId};
 use rizzy_deck::shell::MainWindow;
+use rizzy_deck::startup::{Problem, ProblemView};
 use rizzy_deck::{app, pages};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -66,7 +70,7 @@ fn main() -> Result<()> {
                     "the connection to the desktop failed: no session bus",
                 );
                 Err(error.with_fix(
-                    "Start rizzy-deck from your desktop, or run \"systemctl --user start dbus\" \
+                    "Start Rizzy Deck from your desktop, or run \"systemctl --user start dbus\" \
                      and start it again",
                 ))
             })),
@@ -130,7 +134,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
         window.press(rizzy_deck::mod_key!("f"), cx);
         window.input("coffee", cx);
     })?;
-    studio.page("shortcuts-diagnostics-none", WINDOW, show_diagnostics)?;
+    studio.diagnostics("diagnostics-none", WINDOW)?;
     studio.recording(
         "shortcuts-conflict",
         WINDOW,
@@ -159,7 +163,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
                         BackendKind::Portal,
                         "The desktop gave it no keys: you did not allow it, or something else has \
                          them. You can still set them in the desktop's shortcut settings, under \
-                         rizzy-deck.",
+                         Rizzy Deck.",
                     );
                 }
                 _ => {}
@@ -170,11 +174,12 @@ fn usual(studio: &mut Studio) -> Result<()> {
     studio.page("shortcuts-health", WINDOW, |page, _, cx| {
         page.update(cx, |page, cx| page.show_only_bound(true, cx));
     })?;
-    studio.page("shortcuts-diagnostics", WINDOW, show_diagnostics)?;
+    studio.diagnostics("diagnostics", WINDOW)?;
     studio.wear(Theme::Dark, Accent::Purple, 1.0)?;
     studio.page("shortcuts-purple", WINDOW, unfold)?;
     studio.wear(Theme::Light, Accent::Blue, 1.0)?;
-    studio.page("shortcuts-light", WINDOW, show_diagnostics)?;
+    studio.page("shortcuts-light", WINDOW, unfold)?;
+    studio.diagnostics("diagnostics-light", WINDOW)?;
 
     studio.wear(Theme::Dark, Accent::Green, 2.0)?;
     studio.page("shortcuts-narrow", SMALLEST, plain)?;
@@ -184,7 +189,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
             page.unfold(false, cx);
         });
     })?;
-    studio.page("shortcuts-narrow-diagnostics", SMALLEST, show_diagnostics)?;
+    studio.diagnostics("diagnostics-narrow", SMALLEST)?;
     let mark = "recorder.mark";
     let replace = rizzy_deck::services::OnConflict::Refuse;
     let long = "Meta+Ctrl+Alt+Shift+Backspace".parse().ok();
@@ -231,11 +236,24 @@ fn usual(studio: &mut Studio) -> Result<()> {
 }
 
 fn unavailable(studio: &mut Studio) -> Result<()> {
-    studio.page("shortcuts-unavailable", WINDOW, |_, _, _| {})
-}
-
-fn show_diagnostics(page: &Entity<ShortcutsPage>, _: &mut Window, cx: &mut App) {
-    page.update(cx, |page, cx| page.show(View::Diagnostics, cx));
+    studio.page("shortcuts-unavailable", WINDOW, |_, _, _| {})?;
+    let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let file = "/home/you/.config/rizzy-deck/settings.toml";
+    let unreadable = FsError::Read {
+        path: file.into(),
+        source: refused(),
+    };
+    studio.problem("startup-problem", &unreadable.into())?;
+    let damage = toml::from_str::<toml::Table>("x = [").unwrap_err();
+    let damaged = SettingsError::Damaged {
+        damage: Box::new(FsError::ParseToml {
+            path: file.into(),
+            line: Some(1),
+            source: Box::new(damage),
+        }),
+        source: refused(),
+    };
+    studio.problem("startup-damaged", &damaged)
 }
 
 /// What a Wayland desktop reports, with or without access to the input devices.
@@ -284,7 +302,7 @@ fn report_problems(diagnostics: &rizzy_deck::services::Diagnostics) {
             "Allow it for the person at this computer with: echo 'KERNEL==\"uinput\", \
              TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/60-rizzy-deck-uinput.rules && sudo \
              udevadm control --reload && sudo udevadm trigger --action=add /dev/uinput . Then \
-             start rizzy-deck again",
+             start Rizzy Deck again",
         ),
     );
     diagnostics.report(Diagnostic::warning(
@@ -302,6 +320,16 @@ struct Studio {
 }
 
 impl Studio {
+    /// The window of an application that cannot start.
+    fn problem(&mut self, name: &str, error: &SettingsError) -> Result<()> {
+        let bounds = size(px(520.0), px(360.0));
+        let window = self.cx.open_window(bounds, |window, cx| {
+            let view = cx.new(|cx| ProblemView::new(Problem::settings(error), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })?;
+        self.shoot(name, window.into())
+    }
+
     fn wear(&mut self, theme: Theme, accent: Accent, ui_scale: f64) -> Result<()> {
         self.headless.services.settings.set(&Appearance {
             theme,
@@ -326,7 +354,15 @@ impl Studio {
         &mut self,
         size: Size<Pixels>,
     ) -> Result<(Entity<MainWindow>, gpui_kit::AnyWindowHandle)> {
-        let entry = pages::find("shortcuts").ok_or("no such page")?;
+        self.open_at("shortcuts", size)
+    }
+
+    fn open_at(
+        &mut self,
+        page: &str,
+        size: Size<Pixels>,
+    ) -> Result<(Entity<MainWindow>, gpui_kit::AnyWindowHandle)> {
+        let entry = pages::find(page).ok_or("no such page")?;
         let mut main = None;
         let window = self.cx.open_window(size, |window, cx| {
             let view = cx.new(|cx| MainWindow::new(entry, window, cx));
@@ -352,6 +388,11 @@ impl Studio {
             }
             window.render_frame(cx);
         })?;
+        self.shoot(name, window)
+    }
+
+    fn diagnostics(&mut self, name: &str, size: Size<Pixels>) -> Result<()> {
+        let (_, window) = self.open_at("diagnostics", size)?;
         self.shoot(name, window)
     }
 

@@ -15,6 +15,8 @@ pub enum BackendKind {
     PipeWire,
     /// Windows 11: a camera of the Media Foundation virtual camera API.
     MediaFoundation,
+    /// macOS: the camera extension of the application itself.
+    MacCamera,
     /// Windows and macOS: the virtual camera that OBS Studio installed.
     ObsCamera,
 }
@@ -26,6 +28,7 @@ impl BackendKind {
             Self::V4l2Loopback => "v4l2loopback",
             Self::PipeWire => "PipeWire",
             Self::MediaFoundation => "Media Foundation virtual camera",
+            Self::MacCamera => "Rizzy Deck camera extension",
             Self::ObsCamera => "OBS Virtual Camera",
         }
     }
@@ -51,7 +54,7 @@ impl BackendKind {
                 "programs that support DirectShow cameras: Discord, browsers, Zoom, Teams. The \
                  Windows Camera app does not see it."
             }
-            Self::ObsCamera => "every program that uses the macOS camera stack.",
+            Self::MacCamera | Self::ObsCamera => "every program that uses the macOS camera stack.",
         }
     }
 }
@@ -211,6 +214,16 @@ pub fn list_backends() -> Vec<BackendInfo> {
     crate::platform::list()
 }
 
+/// The camera component of this program that an administrator has yet to register, which is what the
+/// [`Setup`] of [`BackendKind::MediaFoundation`] asks for. `None` on other systems, and if there is
+/// nothing to register.
+pub fn unregistered_component() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return crate::platform::unregistered_component();
+    #[cfg(not(windows))]
+    None
+}
+
 pub(crate) fn open(config: &VcamConfig) -> Result<Box<dyn Output>, VcamError> {
     let kinds = match (config.backend, &config.device) {
         (BackendPreference::Only(kind), _) => return crate::platform::open(kind, config),
@@ -247,7 +260,7 @@ fn first_that_opens<T>(
 pub(crate) fn no_backend() -> deck_core::platform::PlatformError {
     deck_core::platform::PlatformError::unsupported(
         "a virtual camera",
-        "rizzy-deck can provide one on Linux, Windows and macOS",
+        "Rizzy Deck can provide one on Linux, Windows and macOS",
     )
 }
 
@@ -256,6 +269,7 @@ pub(crate) fn wrong_os(kind: BackendKind) -> VcamError {
     let hint = match kind {
         BackendKind::V4l2Loopback | BackendKind::PipeWire => "it exists on Linux only",
         BackendKind::MediaFoundation => "it exists on Windows 11 only",
+        BackendKind::MacCamera => "it exists on macOS only",
         BackendKind::ObsCamera => "on Linux, OBS uses v4l2loopback, which is supported directly",
     };
     deck_core::platform::PlatformError::unsupported(kind.title(), hint).into()

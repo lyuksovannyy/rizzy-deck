@@ -1,3 +1,4 @@
+use super::Segmented;
 use crate::theme::{ActiveTokens as _, text, u};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -11,6 +12,7 @@ pub struct PageScaffold {
     title: SharedString,
     long_title: bool,
     actions: Vec<AnyElement>,
+    views: Option<Segmented>,
     toolbar: Option<AnyElement>,
     content: Option<AnyElement>,
 }
@@ -22,6 +24,7 @@ impl PageScaffold {
             title: title.into(),
             long_title: false,
             actions: Vec::new(),
+            views: None,
             toolbar: None,
             content: None,
         }
@@ -37,6 +40,13 @@ impl PageScaffold {
     /// button.
     pub fn action(mut self, action: impl IntoElement) -> Self {
         self.actions.push(action.into_any_element());
+        self
+    }
+
+    /// The choice between the views of the page. It is always at the left of the row under the
+    /// header, so that the right end of the header is for actions on every page.
+    pub fn views(mut self, views: Segmented) -> Self {
+        self.views = Some(views);
         self
     }
 
@@ -85,16 +95,26 @@ impl RenderOnce for PageScaffold {
                     )
                     .children(self.actions),
             )
-            .when_some(self.toolbar, |this, toolbar| {
+            .when(self.views.is_some() || self.toolbar.is_some(), |this| {
                 this.child(
                     div()
                         .flex_none()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap(u(8.0))
+                        .gap_x(u(12.0))
+                        .gap_y(u(8.0))
                         .px(u(20.0))
                         .pb(u(12.0))
-                        .child(toolbar),
+                        .children(self.views)
+                        .children(self.toolbar.map(|toolbar| {
+                            div()
+                                .flex_grow_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .child(toolbar)
+                        })),
                 )
             })
             .child(div().h(px(1.0)).flex_none().bg(tokens.separator))

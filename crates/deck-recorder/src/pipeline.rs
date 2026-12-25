@@ -16,12 +16,13 @@ use crate::audio::Stereo;
 use crate::encoder::{AudioFileFormat, Encoder, INPUT_ARGS, Quality};
 use crate::error::RecorderError;
 use crate::ffmpeg::{Ffmpeg, last_words, wait};
-use crate::mkv::{Demuxer, Item, RawVideo, feed_block, feed_header};
+use crate::mkv::{Demuxer, Item, RawVideo, count_frames, feed_block, feed_header};
 use crate::timeline::{SAMPLE_RATE, time_of_sample};
 use bytes::Bytes;
 use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
@@ -95,12 +96,18 @@ struct Shared {
     queued_video: AtomicU64,
     queued_audio: AtomicU64,
     dropped: AtomicU64,
+    /// Pictures that were given to it and should be in the output, with fillers.
+    accepted: AtomicU64,
+    /// Pictures that came out as packets.
+    encoded: AtomicU64,
     /// Whether old sound is being written, for which live sound has to wait.
     filling: AtomicBool,
     meter: Mutex<Meter>,
     /// Everything was written, so that the end of ffmpeg is no failure.
     complete: AtomicBool,
     broken: AtomicBool,
+    /// ffmpeg says nothing more, so it has ended or is about to.
+    silent: AtomicBool,
     progress: Mutex<Option<Instant>>,
     messages: Mutex<VecDeque<String>>,
 }
@@ -284,10 +291,23 @@ impl Pipeline {
                 let shared = shared.clone();
                 readers.push(spawn(
                     "deck-ffmpeg-log",
-                    Box::new(move || read_messages(stderr, &shared)),
+                    Box::new(move || {
+                        read_messages(stderr, &shared);
+                        shared.silent.store(true, Ordering::Relaxed);
+                    }),
                 )?);
             }
-            if let (Some(stdout), Some(sink)) = (child.stdout.take(), packets) {
+            if let (Some(stdout), Some(mut sink)) = (child.stdout.take(), packets) {
+                let (shared, has_video) = (shared.clone(), video.is_some());
+                let sink: PacketSink = Box::new(move |item| {
+                    if let Item::Packet(packet) = &item
+                        && has_video
+                        && packet.track == 1
+                    {
+                        shared.encoded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    sink(item);
+                });
                 readers.push(spawn(
                     "deck-ffmpeg-out",
                     Box::new(move || read_packets(stdout, sink)),
@@ -346,6 +366,7 @@ impl Pipeline {
         let accepted = queued == 0 || queued + size <= MAX_QUEUED_VIDEO;
         self.shared.meter.lock().offer(at);
         if accepted {
+            self.shared.accepted.fetch_add(1, Ordering::Relaxed);
             self.send(Input::Video(at, picture, true));
         } else {
             self.shared.queued_video.fetch_sub(size, Ordering::Relaxed);
@@ -356,6 +377,7 @@ impl Pipeline {
 
     /// Adds a picture that stands for the time before the live ones, however many are waiting.
     pub fn push_filler(&self, at: Duration, picture: Bytes) {
+        self.shared.accepted.fetch_add(1, Ordering::Relaxed);
         self.send(Input::Video(at, picture, false));
     }
 
@@ -385,6 +407,27 @@ impl Pipeline {
     /// Frames there was no room for.
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Something to ask, after [`Self::finish`], how many of the pictures it had room for are not in
+    /// the output. `file` is where that went, unless it was packets.
+    pub fn losses(&self, file: Option<PathBuf>) -> impl FnOnce() -> u64 + Send + use<> {
+        let shared = self.shared.clone();
+        move || {
+            let kept = match file {
+                Some(file) => File::open(&file)
+                    .and_then(|file| count_frames(BufReader::new(file), 1))
+                    .inspect_err(|error| log::warn!("cannot read {}: {error}", file.display()))
+                    .unwrap_or(0),
+                None => shared.encoded.load(Ordering::Relaxed),
+            };
+            shared.accepted.load(Ordering::Relaxed).saturating_sub(kept)
+        }
+    }
+
+    /// Whether [`Self::failure`] is worth asking at once. Cheap.
+    pub fn is_ending(&self) -> bool {
+        self.shared.broken.load(Ordering::Relaxed) || self.shared.silent.load(Ordering::Relaxed)
     }
 
     /// The part of the last seconds that was encoded in time, once that is known.
