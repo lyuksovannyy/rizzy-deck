@@ -126,7 +126,7 @@ fn answer(stream: Stream, handler: &(dyn Fn(RemoteCommand) -> Result<(), String>
         reader.by_ref().take(MAX_MESSAGE).read_line(&mut line)?;
         let error = match serde_json::from_str(&line) {
             Ok(command) => {
-                log::debug!("ipc: {command:?}");
+                log::debug!("ipc: {}", describe(&command));
                 handler(command).err()
             }
             Err(error) => Some(format!("not understood: {error}")),
@@ -135,6 +135,23 @@ fn answer(stream: Stream, handler: &(dyn Fn(RemoteCommand) -> Result<(), String>
     })();
     if let Err(error) = result {
         log::warn!("ipc: {error}");
+    }
+}
+
+/// The command for the log. Its arguments may hold what the user wrote, such as a prompt for a
+/// language model, so only their size is told.
+fn describe(command: &RemoteCommand) -> String {
+    match command {
+        RemoteCommand::Invoke { id, args } if !args.is_null() => {
+            format!("invoke {id} with {} bytes", args.to_string().len())
+        }
+        RemoteCommand::Invoke { id, .. } => format!("invoke {id}"),
+        RemoteCommand::Settings { id: Some(id) } => format!("settings {id}"),
+        RemoteCommand::Settings { id: None } => "settings".to_owned(),
+        RemoteCommand::TogglePalette => "toggle-palette".to_owned(),
+        RemoteCommand::Show => "show".to_owned(),
+        RemoteCommand::Hide => "hide".to_owned(),
+        RemoteCommand::Quit => "quit".to_owned(),
     }
 }
 
@@ -274,6 +291,21 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), RemoteCommand::TogglePalette);
         let refused = send(&paths, &RemoteCommand::Hide).unwrap_err();
         assert_eq!(refused.to_string(), "no window");
+    }
+
+    #[test]
+    fn the_log_does_not_get_what_the_user_wrote() {
+        let ask = RemoteCommand::Invoke {
+            id: "ai.ask".into(),
+            args: serde_json::json!({"text": "my secret question"}),
+        };
+        let line = describe(&ask);
+        assert_eq!(line, "invoke ai.ask with 29 bytes");
+        let quiet = RemoteCommand::Invoke {
+            id: "mixer.open".into(),
+            args: serde_json::Value::Null,
+        };
+        assert_eq!(describe(&quiet), "invoke mixer.open");
     }
 
     #[test]
