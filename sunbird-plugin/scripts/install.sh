@@ -36,6 +36,14 @@ if [[ ! -d "$SUNBIRD_HOME" ]]; then
   exit 1
 fi
 
+# As in crates/deck-sunbird-native/src/tap.rs.
+if [[ "$PLATFORM" != linux-x86_64 ]]; then
+  echo "warning: on $PLATFORM the plugin only tells who is in the call." >&2
+  echo "  It can pass on voices, cameras and streams on 64-bit Linux PCs so far. To record a call" >&2
+  echo "  here, add the window of Discord as a source in the recorder, and its sound through a" >&2
+  echo "  channel of the mixer." >&2
+fi
+
 echo "==> Building the native library..."
 cd "$ROOT_DIR"
 TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rizzy-deck/target}"
