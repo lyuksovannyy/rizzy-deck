@@ -1,7 +1,7 @@
 //! Every live picture and sound of the application, by [`SourceId`].
 //!
 //! Displays, windows and cameras come from `deck-capture`, voices, streams and cameras of a call
-//! from Discord, mixes and channels from the mixer. A source is opened for the first who wants it
+//! from Discord, mixes and channels from the mixer, and the sound of the desktop from the sound system. A source is opened for the first who wants it
 //! and shared; it is closed when the last [`Stream`] of it is dropped.
 //!
 //! [`DeckSources`] gives the recorder the same sources, so that a preview, a recording and the
@@ -14,10 +14,11 @@
 //! with [`Media::new_picker_id`], and forget it with [`Media::forget_choice`] when it is deleted.
 //! The choices are kept between runs.
 
+mod desktop;
 mod discord;
 mod hub;
 
-pub use discord::Discord;
+pub use discord::{Discord, person, sources_of};
 pub use hub::{Stream, Subscription};
 
 use super::diagnostics::{Diagnostic, Diagnostics};
@@ -31,7 +32,9 @@ use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
 use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
-use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoStream};
+use deck_recorder::{
+    AudioStream, AudioTrackSpec, SourceError, SourceProvider, SourceSpec, VideoStream,
+};
 use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
@@ -225,6 +228,8 @@ struct Inner {
     sounds: Hub<SourceId, AudioChunk>,
     discord: Discord,
     audio: Audio,
+    /// Opens the audio devices, for the sound of the desktop.
+    sound_system: Mutex<Option<Factory<Box<dyn deck_audio::Backend>>>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     changes: Bus<()>,
@@ -251,6 +256,7 @@ impl Media {
             sounds: Hub::new(AUDIO_QUEUE, false),
             discord: Discord::new(settings, diagnostics, states),
             audio: audio.clone(),
+            sound_system: Mutex::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             changes: Bus::new(),
@@ -290,6 +296,33 @@ impl Media {
         });
     }
 
+    /// Where the sound of the desktop comes from. Without it there is none.
+    pub(super) fn set_sound_system(&self, open: Factory<Box<dyn deck_audio::Backend>>) {
+        *lock(&self.0.sound_system) = Some(open);
+    }
+
+    fn has_desktop_sound(&self) -> bool {
+        desktop::is_offered() && lock(&self.0.sound_system).is_some()
+    }
+
+    /// What a new recording sounds like: everything the user hears, and the microphone. Where the
+    /// desktop cannot be recorded by itself, it is what the audience of the mixer hears.
+    pub(super) fn default_tracks(&self) -> Vec<AudioTrackSpec> {
+        if !self.has_desktop_sound() {
+            return vec![AudioTrackSpec::new("mixer:stream", "Stream Mix")];
+        }
+        // Not the stream mix: the soundpad and the applications in it are heard on the desktop, too.
+        let taps = self.0.audio.tap_sources().into_iter();
+        let microphone = taps
+            .filter(|tap| tap.kind == SourceKind::Microphone)
+            .take(1)
+            .map(|tap| AudioTrackSpec::new(tap.id, tap.name));
+        let desktop = desktop::info();
+        std::iter::once(AudioTrackSpec::new(desktop.id, desktop.name))
+            .chain(microphone)
+            .collect()
+    }
+
     /// The Discord call, its people and their sources.
     pub fn discord(&self) -> &Discord {
         &self.0.discord
@@ -323,11 +356,11 @@ impl Media {
                     info: source.info,
                 }),
         );
+        let desktop = self.has_desktop_sound().then(desktop::info);
         sources.extend(
-            self.0
-                .audio
-                .tap_sources()
+            desktop
                 .into_iter()
+                .chain(self.0.audio.tap_sources())
                 .map(|info| MediaSource {
                     info,
                     video: false,
@@ -518,11 +551,25 @@ impl Media {
         })
     }
 
-    /// Opens the sound of a voice, a Discord stream, a mix or a mixer channel. Blocks for a moment.
+    /// Whether this is everything the user hears.
+    pub fn is_desktop_sound(id: &SourceId) -> bool {
+        desktop::is_desktop(id)
+    }
+
+    /// Opens the sound of a voice, a Discord stream, a mix, a mixer channel or the desktop. Blocks
+    /// for a moment.
     pub fn open_audio(&self, id: &SourceId) -> Result<Stream<AudioChunk>, MediaError> {
         let this = self.clone();
         let wanted = id.clone();
         self.0.sounds.subscribe(id.clone(), move || {
+            if desktop::is_desktop(&wanted) {
+                let desktop = desktop::open(&this.0)?;
+                return Ok(Opened {
+                    items: desktop.chunks,
+                    error: Box::new(|| None),
+                    _guard: Box::new(desktop.guard),
+                });
+            }
             let items = if Audio::is_tap(&wanted) {
                 let tap = this.0.audio.open_tap(&wanted);
                 tap.map_err(|error| MediaError::Audio(Arc::new(error)))?

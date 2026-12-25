@@ -419,6 +419,7 @@ impl RecorderPage {
             | RecorderEvent::FormatDeferred { .. }
             | RecorderEvent::Marked { .. }
             | RecorderEvent::EncoderReplaced { .. }
+            | RecorderEvent::ReplayShortened { .. }
             | RecorderEvent::LowDiskSpace { .. }
             | RecorderEvent::Failed { .. } => {}
         }

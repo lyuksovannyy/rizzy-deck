@@ -421,9 +421,24 @@ impl RecorderPage {
             .filter(|source| source.audio && !has(&source.info.id))
             .cloned()
             .collect();
-        let mut lines = vec![Line::Title("Mixer")];
+        let mut lines = Vec::new();
         for source in &free {
             let info = &source.info;
+            if Media::is_desktop_sound(&info.id) {
+                let add = Add::Track(info.id.clone(), info.name.clone());
+                let lead = Lead::Icon(kind_icon(info.kind));
+                let entry = Entry::new(format!("add-{}", info.id), lead, info.name.clone(), add);
+                lines.push(Line::Title("This computer"));
+                lines.push(entry.about(info.detail.clone()).into());
+            }
+        }
+        lines.push(Line::Title("Mixer"));
+        let before = lines.len();
+        for source in &free {
+            let info = &source.info;
+            if Media::is_desktop_sound(&info.id) {
+                continue;
+            }
             if parse_source_id(info.id.as_str()).is_none() {
                 let add = Add::Track(info.id.clone(), info.name.clone());
                 let lead = Lead::Icon(kind_icon(info.kind));
@@ -431,7 +446,7 @@ impl RecorderPage {
                 lines.push(entry.about(info.detail.clone()).into());
             }
         }
-        if lines.len() == 1 {
+        if lines.len() == before {
             let text = "Every mix and channel of the mixer is in the recording.";
             lines.push(Line::Note(hint(text, cx)));
         }

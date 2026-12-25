@@ -57,7 +57,7 @@ pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
 pub use media::{
     CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
-    MediaSource, Stream, Subscription, VideoSource,
+    MediaSource, Stream, Subscription, VideoSource, person, sources_of,
 };
 pub use notify::{Level, Notice, Notifier};
 pub use recorder::{Recorder, ffmpeg_command};
@@ -323,6 +323,7 @@ impl Services {
             });
         }
         if let Some(open) = audio {
+            self.media.set_sound_system(open.clone());
             self.step(ServiceId::Audio, move |all| {
                 all.audio.start(&open, &all.lifecycle);
             });

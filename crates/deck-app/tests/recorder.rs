@@ -5,11 +5,11 @@
 #[path = "support/recorder.rs"]
 mod support;
 
-use deck_capture::CaptureError;
+use deck_capture::{CaptureError, CaptureSource, PickTarget};
 use deck_core::command::Invocation;
-use deck_core::media::SourceId;
+use deck_core::media::{SourceId, SourceInfo, SourceKind};
 use deck_recorder::{
-    FrameRate, IsoMedia, IsoSource, RecorderHandle, RecorderSettings, Rotation, Scene,
+    CallRule, FrameRate, IsoMedia, IsoSource, RecorderHandle, RecorderSettings, Rotation, Scene,
     SceneCollection, SceneItem, SourceSpec, TestPattern,
 };
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -20,8 +20,8 @@ use gpui_kit::{
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
-use rizzy_deck::services::Backends;
 use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::{Backends, ServiceId};
 use std::time::Duration;
 use support::{discord, recording, start, with_discord};
 use tempfile::TempDir;
@@ -580,7 +580,20 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
     test.click(cx, "record-sources");
     assert!(test.settings().record_sources);
     test.act(cx, |window, cx| window.render_frame(cx));
+    // Whoever is in a call is recorded without being chosen.
+    let title = test.label(cx, "separate-files");
+    assert_eq!(title, "Files: Everyone in a call");
     test.click(cx, "choose-files");
+    let ann = "Record Ann\u{2019}s stream into its own file";
+    test.click_label(cx, ann);
+    assert!(
+        test.recorder().setup().sources.is_empty(),
+        "it has a file anyway"
+    );
+    for part in ["voices", "streams", "cameras"] {
+        test.click(cx, &format!("iso-everyone-{part}"));
+    }
+    assert_eq!(test.recorder().setup().call, CallRule::NOBODY);
     let mut chosen = Vec::new();
     for name in [
         "Ann\u{2019}s stream",
@@ -633,11 +646,113 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_screen_has_a_file_without_being_in_a_scene(cx: &mut TestAppContext) {
+    let picker = |id: &str, name: &str, target| CaptureSource {
+        info: SourceInfo::new(id, SourceKind::Display, name),
+        spec: deck_capture::SourceSpec::Picker {
+            target,
+            key: id.into(),
+        },
+        size: None,
+        formats: Vec::new(),
+    };
+    let test = open_with(cx, |_| {}, |backends| backends);
+    let settings = RecorderSettings {
+        record_sources: true,
+        ..test.settings()
+    };
+    test.app.services.settings.set(&settings).unwrap();
+    test.tab(cx, Tab::Output);
+    test.click(cx, "choose-files");
+    settle(cx, "the list", |cx| {
+        test.has(cx, "iso-Camera { id: SourceId(\"camera:test\") }")
+    });
+    for name in ["Test Screen", "Test Window", "Test Camera"] {
+        test.click_label(cx, &format!("Record {name} into its own file"));
+    }
+    let names = || {
+        let sources = test.recorder().setup().sources.into_iter();
+        sources.map(|source| source.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["Test Screen", "Test Window", "Test Camera"]);
+    assert!(test.app.screens.opened().is_empty());
+
+    // Where the desktop does the choosing, it asks at once and not when the recording starts.
+    let portal = picker("portal:display", "Display", PickTarget::Display);
+    test.app.screens.list(vec![portal], Vec::new());
+    test.app.services.media.refresh();
+    settle(cx, "the other list", |cx| test.has(cx, "iso-pick-screen"));
+    test.app.screens.refuse(Some(CaptureError::Cancelled));
+    test.click(cx, "iso-pick-screen");
+    settle(cx, "the closed dialog", |cx| {
+        test.label(cx, "iso-pick-screen") == "Choose a screen\u{2026}"
+    });
+    assert_eq!(names().len(), 3);
+    test.app.screens.refuse(None);
+    test.click(cx, "iso-pick-screen");
+    settle(cx, "the chosen screen", |_| names().len() == 4);
+    assert_eq!(names()[3], "Screen 2", "the scene has a Screen");
+    let IsoMedia::Video { source, .. } = &test.recorder().setup().sources[3].media else {
+        panic!("a screen is a video");
+    };
+    let SourceSpec::Display { id } = source else {
+        panic!("{source:?}");
+    };
+    assert!(test.app.services.media.remembers_choice(id));
+    // Its choice is forgotten with it.
+    test.click_label(cx, "Record Screen 2 into its own file");
+    assert_eq!(names().len(), 3);
+    assert_eq!(test.app.screens.forgotten(), [id.to_string()]);
+}
+
+#[gpui_kit::test]
+fn a_new_recording_has_the_sound_of_the_desktop(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let tracks = || {
+        let tracks = test.recorder().setup().audio.into_iter();
+        tracks.map(|track| track.name).collect::<Vec<_>>()
+    };
+    if !cfg!(target_os = "linux") {
+        assert_eq!(tracks(), ["Stream Mix"]);
+        return;
+    }
+    assert_eq!(tracks(), ["Desktop Sound", "Microphone"]);
+    // It can be taken out and added again.
+    test.tab(cx, Tab::Audio);
+    test.click_in(cx, "track-desktop:sound", "remove-track");
+    assert_eq!(tracks(), ["Microphone"]);
+    test.click(cx, "add-audio");
+    test.click(cx, "add-desktop:sound");
+    assert_eq!(tracks(), ["Microphone", "Desktop Sound"]);
+}
+
+#[gpui_kit::test]
+fn scenes_that_cannot_be_read_are_not_just_gone(cx: &mut TestAppContext) {
+    let write = |folder: &TempDir| {
+        let paths = deck_core::paths::Paths::with_root(folder.path());
+        let recorder = paths.data_dir.join("recorder");
+        std::fs::create_dir_all(&recorder).unwrap();
+        std::fs::write(recorder.join("scenes.json"), "{").unwrap();
+    };
+    let test = open_with(cx, write, |backends| backends);
+    let found = test.app.services.diagnostics.of(ServiceId::Recorder);
+    let problem = found
+        .iter()
+        .find(|problem| problem.key == "unreadable:scenes.json")
+        .unwrap_or_else(|| panic!("{found:?}"));
+    assert!(problem.problem.starts_with("The scenes could not be read"));
+    assert!(
+        problem.fix.as_ref().unwrap().contains("broken-"),
+        "{problem:?}"
+    );
+}
+
+#[gpui_kit::test]
 fn sound_goes_into_the_program_or_into_its_own_track(cx: &mut TestAppContext) {
     let test = open(cx);
     test.tab(cx, Tab::Audio);
     let tracks = test.recorder().setup().audio;
-    assert!(!tracks.is_empty(), "the stream mix is in the program");
+    assert!(!tracks.is_empty(), "a new recording has sound");
     let first = tracks[0].clone();
     let row = format!("track-{}", first.source_id);
     test.click_in(cx, &row, "in-program");

@@ -276,7 +276,7 @@ pub struct Stream<T> {
 }
 
 /// Says why a source ended, once it has. `None` before, and if the back end does not know.
-pub(super) type Ending = Box<dyn Fn() -> Option<MediaError> + Send>;
+pub type Ending = Box<dyn Fn() -> Option<MediaError> + Send>;
 
 /// Keeps a source open; the other half of a [`Stream`].
 pub struct Subscription {
@@ -291,13 +291,7 @@ impl<T> Stream<T> {
 
     /// The items, why they ended when they have, and what keeps the source open, for code that wants
     /// them apart.
-    pub fn into_parts(
-        self,
-    ) -> (
-        Receiver<T>,
-        Box<dyn Fn() -> Option<MediaError> + Send>,
-        Subscription,
-    ) {
+    pub fn into_parts(self) -> (Receiver<T>, Ending, Subscription) {
         (self.items, self.ended, self.subscription)
     }
 }

@@ -13,9 +13,8 @@ use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
-    AudioTrackSpec, BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent,
-    RecorderHandle, RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider,
-    SourceSpec,
+    BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent, RecorderHandle,
+    RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider, SourceSpec,
 };
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -68,8 +67,9 @@ impl Recorder {
         };
         let handle = recorder.handle();
         if is_new {
-            furnish(&handle);
+            furnish(&handle, media);
         }
+        self.report_unreadable(&handle, notifier);
         self.check_ffmpeg();
         let events = handle.subscribe();
         handle.register_commands(commands);
@@ -125,6 +125,42 @@ impl Recorder {
             }
         });
         let _ = self.slot.ready(handle);
+    }
+
+    /// Tells of files that could not be read. Without that, scenes would seem to be gone.
+    fn report_unreadable(&self, handle: &RecorderHandle, notifier: &Notifier) {
+        for file in handle.unreadable_files() {
+            let name = file.file.file_name().unwrap_or_default().to_string_lossy();
+            let what = match &*name {
+                "scenes.json" => "The scenes",
+                _ => "The choice of what is recorded",
+            };
+            let (outcome, fix) = match &file.kept_as {
+                Some(kept) => (
+                    "The recorder started with new ones, and the old file is kept.",
+                    format!(
+                        "To go back, quit rizzy-deck, repair {} and rename it to {name}.",
+                        kept.display()
+                    ),
+                ),
+                None => (
+                    "The file could not be renamed either, so changes are not saved.",
+                    format!(
+                        "Repair or move {}, then restart rizzy-deck.",
+                        file.file.display()
+                    ),
+                ),
+            };
+            let title = format!("{what} could not be read");
+            let problem = format!("{title}: {}. {outcome}", file.reason.trim_end_matches('.'));
+            let key = format!("unreadable:{name}");
+            self.diagnostics.report(
+                Diagnostic::warning(ServiceId::Recorder, key, problem).with_fix(fix.clone()),
+            );
+            notifier.show(
+                Notice::new(Level::Warning, title, format!("{outcome} {fix}")).with_tag(&*name),
+            );
+        }
     }
 
     /// Looks for ffmpeg again and reports whether it is missing. Runs it, so not on the main
@@ -205,13 +241,11 @@ fn linux_command(os_release: &str) -> Option<&'static str> {
     })
 }
 
-/// What a new user records: the screen, with what the audience of the mixer hears.
-fn furnish(recorder: &RecorderHandle) {
+/// What a new user records: the screen, everything that is heard, and the microphone.
+fn furnish(recorder: &RecorderHandle, media: &Media) {
     let mut setup = recorder.setup();
     if setup.audio.is_empty() {
-        setup
-            .audio
-            .push(AudioTrackSpec::new("mixer:stream", "Stream Mix"));
+        setup.audio = media.default_tracks();
         recorder.set_setup(setup);
     }
     let mut scene = Scene::new("Screen");
@@ -257,8 +291,47 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         RecorderEvent::Started { .. } => {
             Notice::new(Level::Info, "Recording", "").with_tag("recorder")
         }
-        RecorderEvent::Finished { folder: path, .. } => {
-            Notice::new(Level::Success, "Recording saved", folder(path)).with_tag("recorder")
+        RecorderEvent::Finished {
+            folder: path,
+            more_files,
+            ..
+        } => {
+            let mut text = folder(path);
+            if !more_files.is_empty() {
+                let parts = more_files.len() + 1;
+                text = format!("{text}. An encoder stopped, so the video is in {parts} files.");
+            }
+            Notice::new(Level::Success, "Recording saved", text).with_tag("recorder")
+        }
+        RecorderEvent::EncoderReplaced {
+            track,
+            reason,
+            file,
+            encoder,
+        } => {
+            let what = match track.as_str() {
+                "program" => "the whole scene".to_owned(),
+                other => format!("\u{201c}{other}\u{201d}"),
+            };
+            let lost = "The last moments before that may be missing.";
+            let with = encoder.as_ref().map(|name| format!(" with {name}"));
+            let on = match file {
+                Some(file) => format!("The recording goes on in {file}"),
+                None => "The replay goes on".to_owned(),
+            };
+            let on = format!("{on}{}. {lost}", with.unwrap_or_default());
+            let reason = capitalized(reason.trim_end_matches('.'));
+            let title = format!("The encoder of {what} stopped");
+            Notice::new(Level::Warning, title, format!("{on} {reason}."))
+        }
+        RecorderEvent::ReplayShortened { length, bytes } => {
+            let text = format!(
+                "It took {} MB of memory, so it keeps only the last {} s now. Keep it on the disk \
+                 or choose a lower quality for a longer one.",
+                bytes >> 20,
+                length.as_secs()
+            );
+            Notice::new(Level::Warning, "The instant replay is shorter", text).with_tag("replay")
         }
         RecorderEvent::ReplaySaved { folder: path, .. } => {
             Notice::new(Level::Success, "Replay saved", folder(path)).with_tag("replay")
@@ -298,8 +371,7 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         RecorderEvent::State(_)
         | RecorderEvent::Marked { .. }
         | RecorderEvent::SceneChanged(_)
-        | RecorderEvent::FormatDeferred { .. }
-        | RecorderEvent::EncoderReplaced { .. } => return None,
+        | RecorderEvent::FormatDeferred { .. } => return None,
     };
     Some(notice)
 }

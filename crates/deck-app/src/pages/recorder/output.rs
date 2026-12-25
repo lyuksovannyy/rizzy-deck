@@ -3,23 +3,24 @@
 
 use super::RecorderPage;
 use super::sources::is_voice;
-use super::text::{
-    avatar_hash, bytes, item_name, kind_icon, preference, preference_name, source_icon,
-};
+use super::text::{bytes, item_name, kind_icon, preference, preference_name, source_icon};
 use super::widgets::{
     Titled as _, Tone, choice, commands, control_size, copy_button, field, hint, icon_button, line,
     note, section_line,
 };
-use crate::services::{Request, ServiceId, Services};
+use crate::services::{
+    Media, MediaError, MediaSource, Request, ServiceId, Services, person, sources_of,
+};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, SectionHeader, icon};
-use deck_core::media::SourceId;
+use deck_capture::{CaptureError, PickTarget};
+use deck_core::media::SourceKind;
 use deck_palette::open::Opener;
 use deck_recorder::{
-    Container, Encoder, EncoderPreference, IsoMedia, IsoSource, Person, Quality, SourceSpec,
-    VideoCodec,
+    CallRule, Container, Encoder, EncoderPreference, IsoMedia, IsoSource, Quality, ReplayStorage,
+    SourceSpec, VideoCodec,
 };
-use deck_sunbird::protocol::{Participant, SourceType, parse_source_id, source_id};
+use deck_sunbird::protocol::parse_source_id;
 use deck_vcam::{Availability, BackendInfo, Setup};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
@@ -55,6 +56,8 @@ pub struct OutputPanel {
     shows_ways: bool,
     /// Somebody looks for ffmpeg right now.
     pub is_checking: bool,
+    /// What the desktop is asking for in its own dialog.
+    picking: Option<PickTarget>,
 }
 
 /// Something that can be recorded into a file of its own.
@@ -65,6 +68,29 @@ struct Candidate {
     /// It is not there now, but was chosen before.
     is_missing: bool,
 }
+
+/// What the rule for everybody in a call can include, in the words of its rows.
+const CALL_PARTS: [(CallPart, &str, &str, &str); 3] = [
+    (
+        |rule| &mut rule.voices,
+        "voices",
+        "Everyone\u{2019}s voice",
+        "mic",
+    ),
+    (
+        |rule| &mut rule.streams,
+        "streams",
+        "Everyone\u{2019}s stream",
+        "screen-share",
+    ),
+    (
+        |rule| &mut rule.cameras,
+        "cameras",
+        "Everyone\u{2019}s camera",
+        "webcam",
+    ),
+];
+type CallPart = fn(&mut CallRule) -> &mut bool;
 
 impl OutputPanel {
     /// Whether the list of separate files is open.
@@ -112,6 +138,7 @@ impl OutputPanel {
             files_list: cx.focus_handle(),
             shows_ways: false,
             is_checking: false,
+            picking: None,
         }
     }
 }
@@ -294,10 +321,17 @@ impl RecorderPage {
                         this.change_settings(|settings| settings.record_sources = *on, cx);
                     })),
             ),
-            hint("A file for every source you choose, in its own size.", cx),
+            hint(
+                "A file for everyone in a call and for every source you choose, in its own size.",
+                cx,
+            ),
         ];
         if settings.record_sources || settings.replay_sources {
-            let chosen: Vec<String> = self.setup.sources.iter().map(iso_title).collect();
+            let everyone = everyone_title(self.setup.call);
+            let chosen = everyone.into_iter();
+            let chosen: Vec<String> = chosen
+                .chain(self.setup.sources.iter().map(iso_title))
+                .collect();
             let (text, color) = if chosen.is_empty() {
                 ("None chosen yet".to_owned(), cx.tokens().text_secondary)
             } else {
@@ -333,6 +367,8 @@ impl RecorderPage {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.output.is_choosing = true;
                             this.output.chosen = this.setup.sources.clone();
+                            // Windows that were opened since.
+                            this.media().refresh();
                             this.side_scroll.set_offset(Point::default());
                             let list = this.output.files_list.clone();
                             this.focus_on(&list, cx);
@@ -366,17 +402,27 @@ impl RecorderPage {
             |candidate: &Candidate| matches!(candidate.source.media, IsoMedia::Video { .. });
         let (discord, own): (Vec<_>, Vec<_>) = rest.into_iter().partition(is_discord);
         let (video, sound): (Vec<_>, Vec<_>) = own.into_iter().partition(is_video);
-        let mut rows = Vec::new();
+        let mut rows = vec![SectionHeader::new("Everyone in a call").into_any_element()];
+        rows.extend(CALL_PARTS.map(|part| self.render_call_part(part, cx)));
+        rows.push(hint(
+            "Also those who join later. Everybody gets a folder.",
+            cx,
+        ));
         for (title, group) in [
             ("Chosen", first),
             ("Video", video),
             ("Discord", discord),
-            ("Mixer", sound),
+            ("Sound", sound),
         ] {
-            if group.is_empty() {
+            let picks = title == "Video" && self.listed.iter().any(is_pick);
+            if group.is_empty() && !picks {
                 continue;
             }
             rows.push(SectionHeader::new(title).into_any_element());
+            if picks {
+                let picks = self.listed.iter().filter(|source| is_pick(source));
+                rows.extend(picks.map(|source| self.render_pick(source.info.kind, cx)));
+            }
             rows.extend(
                 group
                     .into_iter()
@@ -418,7 +464,116 @@ impl RecorderPage {
         (Some(head.into_any_element()), vec![list.into_any_element()])
     }
 
-    /// What the scenes show, who is in the call, and what the mixer has.
+    /// Something of everybody in a call.
+    fn render_call_part(
+        &self,
+        (part, id, title, sign): (CallPart, &'static str, &'static str, &'static str),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rule = self.setup.call;
+        let is_on = *part(&mut rule);
+        check_row(
+            format!("iso-everyone-{id}"),
+            sign,
+            title.into(),
+            is_on,
+            false,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.edit_setup(|setup| *part(&mut setup.call) = !is_on, cx);
+        }))
+        .into_any_element()
+    }
+
+    /// Asks the desktop for a screen or window, which then has a file of its own.
+    fn render_pick(&self, kind: SourceKind, cx: &mut Context<Self>) -> AnyElement {
+        let (id, title, target) = match kind {
+            SourceKind::Window => (
+                "iso-pick-window",
+                "Choose a window\u{2026}",
+                PickTarget::Window,
+            ),
+            _ => (
+                "iso-pick-screen",
+                "Choose a screen\u{2026}",
+                PickTarget::Display,
+            ),
+        };
+        let title = match self.output.picking {
+            Some(picking) if picking == target => "Waiting for the desktop\u{2019}s dialog\u{2026}",
+            _ => title,
+        };
+        let tokens = cx.tokens();
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(title)
+            .test_support()
+            .tab_index(0)
+            .h(u(32.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(u(12.0))
+            .px(u(ROW_INSET - 1.0))
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .hover(|style| style.bg(tokens.hovered))
+            .active(|style| style.bg(tokens.pressed))
+            .child(icon(kind_icon(kind), 16.0, tokens.text_secondary))
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .on_click(cx.listener(move |this, _, _, cx| this.pick_file(target, cx)))
+            .into_any_element()
+    }
+
+    fn pick_file(&mut self, target: PickTarget, cx: &mut Context<Self>) {
+        // One dialog at a time.
+        if self.output.picking.is_some() {
+            return;
+        }
+        self.output.picking = Some(target);
+        cx.notify();
+        let id = Media::new_picker_id(target);
+        let media = self.media().clone();
+        let wanted = id.clone();
+        // Opened once, so that the dialog comes now and not when the recording starts.
+        let opened = cx.background_spawn(async move { media.open_video(&wanted).map(drop) });
+        cx.spawn(async move |this, cx| {
+            let opened = opened.await;
+            // Fails when the page is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.output.picking = None;
+                cx.notify();
+                match opened {
+                    Ok(()) => {
+                        let (name, source) = match target {
+                            PickTarget::Window => {
+                                let title = String::new();
+                                ("Window", SourceSpec::Window { id, title })
+                            }
+                            _ => ("Screen", SourceSpec::Display { id }),
+                        };
+                        // Two rows of the list with the same name could not be told apart.
+                        let listed = this.candidates().into_iter();
+                        let listed: Vec<_> = listed.map(|other| other.source).collect();
+                        let source = IsoSource::video(free_name(name, &listed), source);
+                        this.edit_setup(|setup| setup.sources.push(source), cx);
+                    }
+                    Err(MediaError::Capture(CaptureError::Cancelled)) => {}
+                    Err(error) => {
+                        let notify = &this.services.notify;
+                        notify.error("The desktop gave no picture", error);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What the computer and the scenes show, who is in the call, and what can be heard.
     fn candidates(&self) -> Vec<Candidate> {
         let mut found: Vec<Candidate> = Vec::new();
         let mut add = |source: IsoSource, icon| {
@@ -446,8 +601,24 @@ impl RecorderPage {
                 );
             }
         }
+        for source in self.listed.iter().filter(|source| source.video) {
+            let info = &source.info;
+            let id = info.id.clone();
+            let spec = match info.kind {
+                // Those are asked for, see `render_pick`.
+                _ if Media::is_picker(&id) => continue,
+                SourceKind::Display => SourceSpec::Display { id },
+                SourceKind::Window => {
+                    let title = info.name.clone();
+                    SourceSpec::Window { id, title }
+                }
+                SourceKind::Camera => SourceSpec::Camera { id },
+                _ => continue,
+            };
+            add(IsoSource::video(&info.name, spec), kind_icon(info.kind));
+        }
         for person in self.people.iter().filter(|person| !person.is_self) {
-            for candidate in of_person(person) {
+            for candidate in sources_of(person) {
                 let icon = match &candidate.media {
                     IsoMedia::Video { source, .. } => source_icon(source),
                     IsoMedia::Audio { kind, .. } => kind_icon(*kind),
@@ -479,10 +650,14 @@ impl RecorderPage {
                     IsoMedia::Video { source, .. } => source_icon(source),
                     IsoMedia::Audio { kind, .. } => kind_icon(*kind),
                 };
+                // What was picked in the dialog of the desktop is in no list.
+                let is_missing = !matches!(&source.media, IsoMedia::Video {
+                        source: SourceSpec::Display { id } | SourceSpec::Window { id, .. }, ..
+                    } if Media::is_picker(id));
                 found.push(Candidate {
                     source: source.clone(),
                     icon,
-                    is_missing: true,
+                    is_missing,
                 });
             }
         }
@@ -491,7 +666,6 @@ impl RecorderPage {
 
     /// The whole row is the check box.
     fn render_candidate(&self, candidate: Candidate, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = cx.tokens();
         let Candidate {
             source,
             icon: name,
@@ -504,51 +678,16 @@ impl RecorderPage {
             IsoMedia::Video { source, .. } => format!("iso-{source:?}"),
             IsoMedia::Audio { source, .. } => format!("iso-{source}"),
         };
-        div()
-            .id(SharedString::from(id))
-            .role(Role::CheckBox)
-            .aria_label(format!("Record {title} into its own file"))
-            .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
-            .test_support()
-            .tab_index(0)
-            .h(u(32.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(u(12.0))
-            .px(u(ROW_INSET - 1.0))
-            .rounded(px(radius::CONTROL))
-            .border_1()
-            .border_color(tokens.accent.opacity(0.0))
-            .focus_visible(|style| style.border_color(tokens.accent))
-            .hover(|style| style.bg(tokens.hovered))
-            .active(|style| style.bg(tokens.pressed))
-            .child(icon(name, 16.0, tokens.text_secondary))
-            .child(div().flex_1().min_w_0().truncate().child(if is_missing {
-                format!("{title} (not here now)")
-            } else {
-                title
-            }))
-            .child(
-                div()
-                    .size(u(16.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .map(|this| {
-                        if is_on {
-                            this.border_color(tokens.accent)
-                                .bg(tokens.accent)
-                                .child(icon("check", 12.0, tokens.on_accent))
-                        } else {
-                            this.border_color(tokens.text_tertiary)
-                        }
-                    }),
-            )
+        // It has a file with or without being chosen.
+        let is_covered = !is_on && source.owner.is_some() && self.setup.call.covers(&source);
+        check_row(id, name, title, is_on || is_covered, is_missing, cx)
+            .when(is_covered, |this| {
+                this.aria_disabled(true).opacity(crate::ui::DISABLED)
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
+                if is_covered {
+                    return;
+                }
                 let source = source.clone();
                 let spec = match &source.media {
                     IsoMedia::Video { source, .. } if is_on => Some(source.clone()),
@@ -569,6 +708,22 @@ impl RecorderPage {
                 }
             }))
             .into_any_element()
+    }
+
+    /// What a replay of the length that is set takes.
+    fn replay_size(&self) -> String {
+        let estimate = self.scene().map_or(0, |scene| {
+            let pixels = u64::from(scene.canvas.width) * u64::from(scene.canvas.height);
+            self.settings.replay_estimate(pixels, scene.fps.as_f64())
+        });
+        let estimate = bytes(estimate);
+        match self.settings.replay_storage {
+            ReplayStorage::Memory => format!(
+                "About {estimate} of memory. Longer ones can be kept on the disk, under More \
+                 settings."
+            ),
+            ReplayStorage::Disk => format!("About {estimate} on the disk."),
+        }
     }
 
     fn render_replay(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -620,6 +775,7 @@ impl RecorderPage {
                         .suffix(div().text_color(tokens.text_tertiary).child("s")),
                 ),
             ),
+            hint(self.replay_size(), cx),
             field(
                 "Also separate files",
                 Switch::new("replay-sources")
@@ -1066,40 +1222,84 @@ fn iso_title(source: &IsoSource) -> String {
     format!("{}\u{2019}s {what}", owner.name)
 }
 
-fn person(participant: &Participant) -> Person {
-    Person {
-        user_id: participant.user_id.clone(),
-        name: participant.name.clone(),
-        avatar: avatar_hash(&participant.avatar_url),
-        is_self: participant.is_self,
+/// "Everyone in the call", or what of everyone.
+fn everyone_title(mut rule: CallRule) -> Option<String> {
+    let parts = CALL_PARTS.into_iter().filter(|part| *part.0(&mut rule));
+    let parts: Vec<_> = parts.map(|part| part.1).collect();
+    match parts.len() {
+        0 => None,
+        3 => Some("Everyone in a call".to_owned()),
+        _ => Some(format!("Everyone\u{2019}s {}", parts.join(" and "))),
     }
 }
 
-/// What can be recorded of somebody in the call.
-fn of_person(participant: &Participant) -> Vec<IsoSource> {
-    let id = &participant.user_id;
-    let owner = person(participant);
-    let sound = |kind| SourceId::from(source_id(id, kind));
-    let mut sources = vec![IsoSource::audio(
-        &participant.name,
-        sound(SourceType::Voice),
-        deck_core::media::SourceKind::DiscordUserAudio,
-    )];
-    if participant.camera {
-        let user_id = id.clone();
-        let spec = SourceSpec::DiscordCamera { user_id };
-        sources.push(IsoSource::video(&participant.name, spec));
-    }
-    if participant.streaming {
-        let user_id = id.clone();
-        let spec = SourceSpec::DiscordStream { user_id };
-        let video = IsoSource::video(&participant.name, spec);
-        sources.push(video.with_audio(sound(SourceType::Stream)));
-    }
-    sources
-        .into_iter()
-        .map(|source| source.owned_by(owner.clone()))
-        .collect()
+/// Whether the desktop is asked for this entry of the list.
+fn is_pick(source: &MediaSource) -> bool {
+    source.video && Media::is_picker(&source.info.id)
+}
+
+/// The name, with a number if another has it already.
+fn free_name(name: &str, sources: &[IsoSource]) -> String {
+    let is_free = |name: &String| !sources.iter().any(|source| source.name == *name);
+    let numbered = (2..).map(|n| format!("{name} {n}"));
+    let mut names = std::iter::once(name.to_owned()).chain(numbered);
+    names.find(is_free).unwrap_or_default()
+}
+
+/// A row that is a check box as a whole.
+fn check_row(
+    id: String,
+    sign: &'static str,
+    title: String,
+    is_on: bool,
+    is_missing: bool,
+    cx: &App,
+) -> impl StatefulInteractiveElement + Styled + IntoElement + use<> {
+    let tokens = cx.tokens();
+    div()
+        .id(SharedString::from(id))
+        .role(Role::CheckBox)
+        .aria_label(format!("Record {title} into its own file"))
+        .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
+        .test_support()
+        .tab_index(0)
+        .h(u(32.0))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(u(12.0))
+        .px(u(ROW_INSET - 1.0))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(tokens.accent.opacity(0.0))
+        .focus_visible(|style| style.border_color(tokens.accent))
+        .hover(|style| style.bg(tokens.hovered))
+        .active(|style| style.bg(tokens.pressed))
+        .child(icon(sign, 16.0, tokens.text_secondary))
+        .child(div().flex_1().min_w_0().truncate().child(if is_missing {
+            format!("{title} (not here now)")
+        } else {
+            title
+        }))
+        .child(
+            div()
+                .size(u(16.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border_1()
+                .map(|this| {
+                    if is_on {
+                        this.border_color(tokens.accent)
+                            .bg(tokens.accent)
+                            .child(icon("check", 12.0, tokens.on_accent))
+                    } else {
+                        this.border_color(tokens.text_tertiary)
+                    }
+                }),
+        )
 }
 
 #[cfg(test)]
@@ -1136,22 +1336,25 @@ mod tests {
     }
 
     #[test]
-    fn a_person_has_a_file_for_everything_they_share() {
-        let person = Participant {
-            user_id: "42".into(),
-            name: "Ann".into(),
-            avatar_url: "https://cdn.discordapp.com/avatars/42/abc.png?size=128".into(),
-            streaming: true,
-            ..Participant::default()
+    fn the_rule_is_told_in_words() {
+        let rule = CallRule::default();
+        assert_eq!(everyone_title(rule).unwrap(), "Everyone in a call");
+        let rule = CallRule {
+            cameras: false,
+            ..rule
         };
-        let sources = of_person(&person);
-        let titles: Vec<_> = sources.iter().map(iso_title).collect();
-        assert_eq!(titles, ["Ann\u{2019}s voice", "Ann\u{2019}s stream"]);
-        let IsoMedia::Video { audio, .. } = &sources[1].media else {
-            panic!("a stream is a video");
-        };
-        assert_eq!(audio, &[SourceId::from("discord:42:stream")]);
-        let owner = sources[0].owner.as_ref().unwrap();
-        assert_eq!(owner.avatar.as_deref(), Some("abc"));
+        assert_eq!(
+            everyone_title(rule).unwrap(),
+            "Everyone\u{2019}s voices and streams"
+        );
+        assert_eq!(everyone_title(CallRule::NOBODY), None);
+    }
+
+    #[test]
+    fn a_picked_screen_has_a_name_of_its_own() {
+        let spec = |id: &str| SourceSpec::Display { id: id.into() };
+        let sources = ["Screen", "Screen 2"].map(|name| IsoSource::video(name, spec(name)));
+        assert_eq!(free_name("Screen", &sources), "Screen 3");
+        assert_eq!(free_name("Window", &sources), "Window");
     }
 }
