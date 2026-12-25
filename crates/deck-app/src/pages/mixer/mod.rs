@@ -13,6 +13,9 @@ pub mod master;
 pub mod meter;
 mod panel;
 mod reduction;
+pub mod route_choices;
+pub mod route_editor;
+pub mod routes;
 pub mod strip;
 mod values;
 pub mod voice;
@@ -35,6 +38,7 @@ use deck_sunbird::Event;
 use effects::EffectsView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use routes::RoutesView;
 use voice_view::VoiceView;
 use widgets::{IconToggle, problem_row, report, why};
 
@@ -48,17 +52,25 @@ pub enum Tab {
     Channels,
     /// Which application plays where.
     Applications,
+    /// Which sound is sent to whom, next to the channels.
+    Routes,
     /// The voice changer.
     Voice,
 }
 
 impl Tab {
-    const ALL: [Self; 3] = [Self::Channels, Self::Applications, Self::Voice];
+    const ALL: [Self; 4] = [
+        Self::Channels,
+        Self::Applications,
+        Self::Routes,
+        Self::Voice,
+    ];
 
     const fn title(self) -> &'static str {
         match self {
             Self::Channels => "Channels",
             Self::Applications => "Apps",
+            Self::Routes => "Routes",
             Self::Voice => "Voice",
         }
     }
@@ -70,6 +82,7 @@ pub struct MixerPage {
     tab: Tab,
     channels: Entity<Channels>,
     apps: Entity<Apps>,
+    routes: Entity<RoutesView>,
     voice: Entity<VoiceView>,
     /// Shown instead of the channels.
     effects: Option<Entity<EffectsView>>,
@@ -95,6 +108,11 @@ impl MixerPage {
     /// The applications.
     pub fn apps(&self) -> &Entity<Apps> {
         &self.apps
+    }
+
+    /// The routes.
+    pub fn routes(&self) -> &Entity<RoutesView> {
+        &self.routes
     }
 
     /// The voice changer.
@@ -165,6 +183,9 @@ impl MixerPage {
         self.voice.update(cx, |voice, cx| voice.set_live(live, cx));
         let live = self.visible && self.tab == Tab::Applications;
         self.apps.update(cx, |apps, cx| apps.set_live(live, cx));
+        let live = self.visible && self.tab == Tab::Routes;
+        self.routes
+            .update(cx, |routes, cx| routes.set_live(live, cx));
     }
 
     /// Looks again at whether the mixer runs.
@@ -317,6 +338,7 @@ impl Page for MixerPage {
             tab: Tab::Channels,
             channels,
             apps: cx.new(Apps::new),
+            routes: cx.new(RoutesView::new),
             voice: cx.new(|cx| VoiceView::new(window, cx)),
             effects: None,
             undo: effects::Undo::default(),
@@ -350,6 +372,8 @@ impl Render for MixerPage {
         self.channels
             .update(cx, |channels, cx| channels.set_layout(narrow, width, cx));
         self.apps.update(cx, |apps, cx| apps.set_narrow(narrow, cx));
+        self.routes
+            .update(cx, |routes, cx| routes.set_narrow(narrow, cx));
         if let Some(effects) = &self.effects {
             effects.update(cx, |effects, _| effects.set_width(width));
         }
@@ -363,6 +387,11 @@ impl Render for MixerPage {
             },
             (None, Tab::Voice) => self.voice.clone().into_any_element(),
             (_, Tab::Applications) => self.apps.clone().into_any_element(),
+            (_, Tab::Routes) => self.routes.clone().into_any_element(),
+        };
+        let add_route = match self.tab {
+            Tab::Routes => RoutesView::header_button(&self.routes, narrow, cx),
+            _ => None,
         };
         let problems = self.problems.len();
         let shows_problems = self.shows_problems && problems > 0;
@@ -381,6 +410,7 @@ impl Render for MixerPage {
             .when(shows_channels, |this| {
                 this.action(Channels::header_button(&self.channels, narrow, cx))
             })
+            .when_some(add_route, |this, button| this.action(button))
             .views(self.tabs(cx))
             .content(
                 div()
@@ -442,6 +472,9 @@ mod tests {
             include_str!("master.rs"),
             include_str!("mod.rs"),
             include_str!("panel.rs"),
+            include_str!("route_choices.rs"),
+            include_str!("route_editor.rs"),
+            include_str!("routes.rs"),
             include_str!("strip.rs"),
             include_str!("voice.rs"),
             include_str!("voice_view.rs"),
@@ -466,6 +499,13 @@ mod tests {
             "speaker",
             "arrow-left",
             "power",
+            "audio-lines",
+            "app-window",
+            "music",
+            "radio",
+            "sliders-vertical",
+            "info",
+            "triangle-alert",
         ]);
         for name in names {
             let found = Assets.load(&icon_path(name));

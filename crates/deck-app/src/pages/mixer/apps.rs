@@ -83,7 +83,7 @@ impl Known {
                     .collect(),
                 nodes: nodes
                     .filter_map(|(device, direction)| {
-                        let node = router.resolve(&device.reference(), direction)?;
+                        let node = router.resolve(&device.reference()?, direction)?;
                         Some((device, node))
                     })
                     .collect(),
@@ -106,10 +106,8 @@ impl Known {
 
     /// The device that a node is, as a rule says it.
     fn reference_of(&self, node: &Node) -> DeviceRef {
-        match self.ours.get(&node.id) {
-            Some(ours) => ours.reference(),
-            None => DeviceRef::Device(node.name.clone()),
-        }
+        let ours = self.ours.get(&node.id).and_then(DeckDevice::reference);
+        ours.unwrap_or_else(|| DeviceRef::Device(node.name.clone()))
     }
 
     /// Where a stream that is connected to nothing will go when it plays.
@@ -346,7 +344,9 @@ impl Apps {
         }
         let config = self.services.settings.get::<RoutingConfig>();
         let down = self.services.routing.status().err();
-        let problems = self.services.diagnostics.of(ServiceId::Routing);
+        let mut problems = self.services.diagnostics.of(ServiceId::Routing);
+        // The view of the routes says those.
+        problems.retain(|problem| !is_of_route(problem, &config));
         if self.config != config || self.down != down || self.problems != problems {
             self.config = config;
             self.down = down;
@@ -896,7 +896,9 @@ impl Apps {
             DeckDevice::Channel(id) => format!("device-{id}"),
             DeckDevice::Stream => "device-stream".into(),
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "device-microphone".into(),
-            DeckDevice::Desktop => "device-desktop".into(),
+            DeckDevice::Desktop | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => {
+                "device-other".into()
+            }
         };
         let trailing =
             match device {
@@ -936,6 +938,7 @@ impl Apps {
             DeckDevice::Stream => "radio",
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "mic",
             DeckDevice::Desktop => "monitor",
+            DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => "route",
         };
         let device_picker = (wanted && !can_create).then(|| self.device_picker(device, cx));
         let row = ListRow::new(SharedString::from(name), title)
@@ -979,11 +982,13 @@ impl Apps {
             return true;
         };
         match device {
-            DeckDevice::Microphone | DeckDevice::MicrophoneFeed => capabilities.virtual_sources,
+            DeckDevice::Microphone
+            | DeckDevice::MicrophoneFeed
+            | DeckDevice::RouteMicrophone(_) => capabilities.virtual_sources,
             DeckDevice::Stream | DeckDevice::Desktop => {
                 capabilities.virtual_sinks && !capabilities.private_sinks
             }
-            DeckDevice::Channel(_) => capabilities.virtual_sinks,
+            DeckDevice::Channel(_) | DeckDevice::Route(_) => capabilities.virtual_sinks,
         }
     }
 
@@ -1129,6 +1134,8 @@ impl Apps {
             DeckDevice::Microphone | DeckDevice::MicrophoneFeed => self.config.microphone_device,
             // It comes and goes by itself.
             DeckDevice::Desktop => false,
+            // The view of the routes has those.
+            DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => false,
         }
     }
 
@@ -1284,6 +1291,17 @@ fn name_in(config: &RoutingConfig, graph: &Graph, device: &DeviceRef) -> SharedS
     }
 }
 
+/// Whether a problem belongs to a route and not to an application or a device in this view.
+fn is_of_route(problem: &Diagnostic, config: &RoutingConfig) -> bool {
+    let action = problem.key.strip_prefix("failed:").unwrap_or_default();
+    let device = about(problem, config);
+    action.contains("audio route")
+        || matches!(
+            device,
+            Some(DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_))
+        )
+}
+
 /// The device of the deck that a problem is about, if it is one.
 fn about(problem: &Diagnostic, config: &RoutingConfig) -> Option<DeckDevice> {
     let action = problem.key.strip_prefix("failed:")?;
@@ -1299,7 +1317,10 @@ fn about(problem: &Diagnostic, config: &RoutingConfig) -> Option<DeckDevice> {
             .map(|(device, _)| device);
         let by_reference = channels
             .chain([DeckDevice::Stream, DeckDevice::Microphone])
-            .filter(|device| action.starts_with(&format!("use {} (", device.reference())));
+            .filter(|device| {
+                let reference = device.reference();
+                reference.is_some_and(|name| action.starts_with(&format!("use {name} (")))
+            });
         by_name.chain(by_reference).next()
     })
     .map(|device| match device {
@@ -1318,7 +1339,10 @@ fn explain(problem: &Diagnostic, config: &RoutingConfig) -> (String, String) {
     let text = match (action, about(problem, config)) {
         ("connect the virtual microphone", _) => "The virtual microphone is not connected.".into(),
         (action, Some(device)) if action.starts_with("use ") => {
-            let name = name_in(config, &Graph::default(), &device.reference());
+            let name = device.reference();
+            let name = name.map_or_else(SharedString::default, |device| {
+                name_in(config, &Graph::default(), &device)
+            });
             return (
                 format!("The device chosen for {name} is not there."),
                 fix.unwrap_or_else(|| "Connect it, or choose another one.".into()),
@@ -1371,7 +1395,7 @@ fn use_device(
             config.microphone_sink = choice;
             config.microphone_source = source;
         }
-        DeckDevice::Desktop => {}
+        DeckDevice::Desktop | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => {}
     }
 }
 
@@ -1455,6 +1479,7 @@ mod tests {
             captures_monitor: false,
             attached_to: None,
             target: None,
+            link_group: None,
             owner: None,
         }
     }
