@@ -13,8 +13,8 @@ pub(crate) fn unix_ms() -> u64 {
         .map_or(0, |time| time.as_millis() as u64)
 }
 
-/// Formats a time in the local time zone.
-fn local(unix_ms: u64, format: &str) -> String {
+/// Formats a time in the local time zone, as `strftime` does.
+pub fn local_time(unix_ms: u64, format: &str) -> String {
     let time = i64::try_from(unix_ms)
         .ok()
         .and_then(|ms| Timestamp::from_millisecond(ms).ok())
@@ -26,12 +26,12 @@ fn local(unix_ms: u64, format: &str) -> String {
 
 /// `yyyy-mm-dd`.
 pub(crate) fn date(unix_ms: u64) -> String {
-    local(unix_ms, "%Y-%m-%d")
+    local_time(unix_ms, "%Y-%m-%d")
 }
 
 /// `hh-mm-ss`.
 pub(crate) fn time_of_day(unix_ms: u64) -> String {
-    local(unix_ms, "%H-%M-%S")
+    local_time(unix_ms, "%H-%M-%S")
 }
 
 /// The longest name [`sanitize`] gives, in characters and in bytes. File systems allow 255 bytes,
@@ -113,12 +113,12 @@ pub fn expand_template(template: &str, context: &NameContext) -> PathBuf {
         Some(match name {
             "date" => date(context.unix_ms),
             "time" => time_of_day(context.unix_ms),
-            "year" => local(context.unix_ms, "%Y"),
-            "month" => local(context.unix_ms, "%m"),
-            "day" => local(context.unix_ms, "%d"),
-            "hour" => local(context.unix_ms, "%H"),
-            "minute" => local(context.unix_ms, "%M"),
-            "second" => local(context.unix_ms, "%S"),
+            "year" => local_time(context.unix_ms, "%Y"),
+            "month" => local_time(context.unix_ms, "%m"),
+            "day" => local_time(context.unix_ms, "%d"),
+            "hour" => local_time(context.unix_ms, "%H"),
+            "minute" => local_time(context.unix_ms, "%M"),
+            "second" => local_time(context.unix_ms, "%S"),
             "kind" => context.kind.clone(),
             "scene" => context.scene.clone(),
             "title" => context.title.clone(),

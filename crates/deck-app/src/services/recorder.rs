@@ -10,12 +10,15 @@ use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Selector};
 use deck_core::paths::Paths;
+use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
-    AudioTrackSpec, BuiltinSources, Ffmpeg, Recorder as Engine, RecorderEvent, RecorderHandle,
-    RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider, SourceSpec,
+    AudioTrackSpec, BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent,
+    RecorderHandle, RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider,
+    SourceSpec,
 };
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// How long a recording gets to complete its files when the application quits.
@@ -124,15 +127,22 @@ impl Recorder {
         let _ = self.slot.ready(handle);
     }
 
-    fn check_ffmpeg(&self) {
+    /// Looks for ffmpeg again and reports whether it is missing. Runs it, so not on the main
+    /// thread.
+    pub fn check_ffmpeg(&self) {
         let settings: RecorderSettings = self.settings.get();
         match Ffmpeg::locate(settings.ffmpeg()) {
             Ok(_) => self.diagnostics.clear(ServiceId::Recorder, "ffmpeg"),
-            Err(error) => self.diagnostics.report(Diagnostic::warning(
-                ServiceId::Recorder,
-                "ffmpeg",
-                error.to_string(),
-            )),
+            Err(error) => {
+                let problem = ffmpeg_problem(&error, settings.ffmpeg());
+                let fix = match ffmpeg_command() {
+                    Some(command) => format!("Install it with `{command}`, then try again."),
+                    None => "Install it, then try again.".to_owned(),
+                };
+                self.diagnostics.report(
+                    Diagnostic::warning(ServiceId::Recorder, "ffmpeg", problem).with_fix(fix),
+                );
+            }
         }
     }
 
@@ -143,6 +153,56 @@ impl Recorder {
     pub fn handle(&self) -> Result<RecorderHandle, ServiceError> {
         self.slot.get()
     }
+}
+
+fn ffmpeg_problem(error: &RecorderError, set: Option<&Path>) -> String {
+    match (error, set) {
+        (RecorderError::FfmpegMissing { .. }, None) => {
+            "Recording needs ffmpeg, which was not found.".to_owned()
+        }
+        (RecorderError::FfmpegMissing { .. }, Some(path)) => format!(
+            "Recording needs ffmpeg, and {} from the settings does not work.",
+            path.display()
+        ),
+        (RecorderError::FfmpegTooOld { version, path, .. }, _) => format!(
+            "Recording needs ffmpeg 5.1 or newer, and {} is {version}.",
+            path.display()
+        ),
+        (other, _) => other.to_string(),
+    }
+}
+
+/// The command that installs ffmpeg on this system, if there is a usual one.
+pub fn ffmpeg_command() -> Option<&'static str> {
+    static COMMAND: OnceLock<Option<&'static str>> = OnceLock::new();
+    *COMMAND.get_or_init(|| match Platform::current() {
+        Platform::Windows => Some("winget install Gyan.FFmpeg"),
+        Platform::MacOs => Some("brew install ffmpeg"),
+        Platform::Linux => {
+            let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            linux_command(&release)
+        }
+    })
+}
+
+/// Goes by the distribution, or by the one it is made from.
+fn linux_command(os_release: &str) -> Option<&'static str> {
+    let value = |key: &str| {
+        let mut lines = os_release.lines();
+        let value = lines.find_map(|line| line.strip_prefix(key)?.strip_prefix('='));
+        value
+            .unwrap_or_default()
+            .trim_matches(['"', '\''])
+            .to_owned()
+    };
+    let names = format!("{} {}", value("ID"), value("ID_LIKE"));
+    names.split_whitespace().find_map(|name| match name {
+        "arch" | "cachyos" | "manjaro" => Some("sudo pacman -S ffmpeg"),
+        "debian" | "ubuntu" => Some("sudo apt install ffmpeg"),
+        "fedora" => Some("sudo dnf install ffmpeg"),
+        "suse" | "opensuse" => Some("sudo zypper install ffmpeg"),
+        _ => None,
+    })
 }
 
 /// What a new user records: the screen, with what the audience of the mixer hears.
@@ -183,6 +243,8 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         RecorderEvent::ReplaySaved { folder: path, .. } => {
             Notice::new(Level::Success, "Replay saved", folder(path)).with_tag("replay")
         }
+        // The page asks for it in the place of the picture.
+        RecorderEvent::SourceFailed { error, .. } if Media::is_not_chosen(error) => return None,
         RecorderEvent::SourceFailed { source, error } => Notice::new(
             Level::Warning,
             format!("{source} cannot be recorded"),
@@ -203,4 +265,27 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         | RecorderEvent::EncoderReplaced { .. } => return None,
     };
     Some(notice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_one_command_for_the_distribution() {
+        let arch = linux_command("NAME=\"Arch Linux\"\nID=arch\n");
+        assert_eq!(arch, Some("sudo pacman -S ffmpeg"));
+        let mint = linux_command("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n");
+        assert_eq!(mint, Some("sudo apt install ffmpeg"));
+        assert_eq!(linux_command("ID=other"), None);
+    }
+
+    #[test]
+    fn a_missing_ffmpeg_is_told_without_the_way_to_get_it() {
+        let missing = RecorderError::ffmpeg_missing();
+        let text = "Recording needs ffmpeg, which was not found.";
+        assert_eq!(ffmpeg_problem(&missing, None), text);
+        let set = ffmpeg_problem(&missing, Some(Path::new("/a/ffmpeg")));
+        assert!(set.contains("/a/ffmpeg from the settings"), "{set}");
+    }
 }

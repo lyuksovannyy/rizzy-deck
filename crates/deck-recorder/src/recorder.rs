@@ -5,7 +5,7 @@ use crate::encoder::{Encoder, EncoderCatalog, VideoCodec};
 use crate::error::RecorderError;
 use crate::events::{Events, Phase, RecorderEvent, RecorderState, ReplayState};
 use crate::ffmpeg::Ffmpeg;
-use crate::hub::SourceHub;
+use crate::hub::{SourceHub, SourceStatus};
 use crate::manifest::{CallInfo, CallType, ParticipantState, Roster};
 use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template, unix_ms};
 use crate::pacing::FrameRate;
@@ -123,8 +123,10 @@ enum Request {
     People(Vec<ParticipantState>),
     SaveScenes,
     Encoders(VideoCodec, ReplyTo<Vec<Encoder>>),
-    /// A recording is complete.
-    Finished,
+    /// The thread with this number has done its work.
+    Finished(u64),
+    #[cfg(test)]
+    Try(Box<dyn FnOnce(&mut Control) + Send>),
     Shutdown,
 }
 
@@ -226,6 +228,7 @@ impl Recorder {
             recording: None,
             replay: None,
             finishing: Vec::new(),
+            next_finishing: 0,
             replay_cache,
             scenes_file,
             setup_file,
@@ -397,6 +400,11 @@ impl RecorderHandle {
     /// source works or is not in use.
     pub fn retry_source(&self, source: &SourceSpec) {
         self.shared.hub.retry_video(source);
+    }
+
+    /// How a picture source is doing: its size, and why it failed. `None` if nothing uses it now.
+    pub fn source_status(&self, source: &SourceSpec) -> Option<SourceStatus> {
+        self.shared.hub.video_status(source)
     }
 
     /// Like [`Self::retry_source`] for sound.
@@ -679,6 +687,14 @@ struct Running {
     drafted: Instant,
 }
 
+/// A thread that completes a recording or saves a replay.
+struct Finishing {
+    number: u64,
+    thread: JoinHandle<()>,
+    /// Where it writes to.
+    folder: Option<PathBuf>,
+}
+
 /// The state of the recorder's thread.
 struct Control {
     shared: Arc<Shared>,
@@ -692,7 +708,9 @@ struct Control {
     recording: Option<Running>,
     replay: Option<Running>,
     /// Threads that complete recordings and save replays.
-    finishing: Vec<JoinHandle<()>>,
+    finishing: Vec<Finishing>,
+    /// The number of the next one.
+    next_finishing: u64,
     replay_cache: PathBuf,
     scenes_file: PathBuf,
     setup_file: PathBuf,
@@ -816,11 +834,13 @@ impl Control {
                     .name("deck-encoders".into())
                     .spawn(find);
             }
-            Request::Finished => {
-                let (done, running) = self.finishing.drain(..).partition(JoinHandle::is_finished);
-                self.finishing = running;
-                for thread in done {
-                    let _ = thread.join();
+            #[cfg(test)]
+            Request::Try(run) => run(self),
+            Request::Finished(number) => {
+                let mut threads = self.finishing.iter();
+                if let Some(at) = threads.position(|finishing| finishing.number == number) {
+                    // The message was the last thing it did, but it may not have ended yet.
+                    let _ = self.finishing.remove(at).thread.join();
                 }
                 self.follow_format();
             }
@@ -975,14 +995,25 @@ impl Control {
     }
 
     /// Runs something that takes long on a thread of its own.
-    fn finish(&mut self, name: &str, work: impl FnOnce() + Send + 'static) {
+    fn finish(
+        &mut self,
+        name: &str,
+        folder: Option<PathBuf>,
+        work: impl FnOnce() + Send + 'static,
+    ) {
+        let number = self.next_finishing;
+        self.next_finishing += 1;
         let shared = self.shared.clone();
         let run = move || {
             work();
-            let _ = shared.requests.send(Request::Finished);
+            let _ = shared.requests.send(Request::Finished(number));
         };
         match thread::Builder::new().name(name.to_owned()).spawn(run) {
-            Ok(thread) => self.finishing.push(thread),
+            Ok(thread) => self.finishing.push(Finishing {
+                number,
+                thread,
+                folder,
+            }),
             Err(error) => self.report(name, Err(RecorderError::io("cannot start a thread")(error))),
         }
     }
@@ -998,7 +1029,8 @@ impl Control {
         *self.shared.recording.lock() = None;
         self.deferred = None;
         let roster = self.roster.clone();
-        self.finish("deck-finish", move || {
+        let folder = running.session.folder().map(Path::to_owned);
+        self.finish("deck-finish", folder, move || {
             let result = running.session.finish(&roster).map(SavedRecording::from);
             if let Ok(saved) = &result {
                 events.publish(RecorderEvent::Finished {
@@ -1022,7 +1054,7 @@ impl Control {
             }
         };
         let destination = Destination::Rings {
-            length: self.settings.replay_length(),
+            length: self.settings.replay_length().into(),
             folder,
         };
         let sources = self.settings.replay_sources;
@@ -1085,7 +1117,7 @@ impl Control {
             running.session.stop();
             running.session.unlock_format();
             // Its threads take a moment to end.
-            self.finish("deck-replay-end", move || drop(running));
+            self.finish("deck-replay-end", None, move || drop(running));
         }
     }
 
@@ -1112,7 +1144,7 @@ impl Control {
         let roster = self.roster.clone();
         // When it was asked for, however long that took to get here.
         let end = session.out_at(end);
-        self.finish("deck-replay-save", move || {
+        self.finish("deck-replay-save", Some(folder.clone()), move || {
             let result = session
                 .save_replay(end, length, &folder, &roster)
                 .map(SavedRecording::from);
@@ -1134,10 +1166,11 @@ impl Control {
 
     fn set_settings(&mut self, settings: RecorderSettings) {
         let old = std::mem::replace(&mut self.settings, settings);
-        if self.replay.is_none() || !concerns_replay(&old, &self.settings) {
-            return;
+        if concerns_replay(&old, &self.settings) && self.replay.is_some() {
+            self.restart_replay();
+        } else if let Some(running) = &self.replay {
+            running.session.set_length(self.settings.replay_length());
         }
-        self.restart_replay();
     }
 
     fn set_setup(&mut self, setup: RecordingSetup) {
@@ -1217,6 +1250,9 @@ impl Control {
         let scene = self.shared.scenes.lock().active.clone();
         let mut state = RecorderState {
             finishing: self.finishing.len(),
+            finishing_folders: (self.finishing.iter())
+                .filter_map(|finishing| finishing.folder.clone())
+                .collect(),
             disk_free: self.disk_free,
             scene: Some(scene),
             render_time: self.shared.program.render_time(),
@@ -1234,6 +1270,8 @@ impl Control {
             state.encoder_speed = stats.speed;
             state.encoder = stats.encoder;
             state.marks = stats.marks;
+            state.format = (session.format().filter(|_| session.has_program()))
+                .map(|format| (format.size, format.rate));
             state.folder = session.folder().map(Path::to_owned);
         }
         if let Some(Running { session, .. }) = &self.replay {
@@ -1256,8 +1294,8 @@ impl Control {
         if self.recording.is_some() {
             self.stop(None);
         }
-        for thread in self.finishing.drain(..) {
-            let _ = thread.join();
+        for finishing in self.finishing.drain(..) {
+            let _ = finishing.thread.join();
         }
         self.publish_state(None);
     }
@@ -1286,12 +1324,7 @@ fn concerns_replay(old: &RecorderSettings, new: &RecorderSettings) -> bool {
                 s.audio_codec,
                 s.audio_bitrate,
             ),
-            (
-                s.replay_seconds,
-                s.replay_storage,
-                s.replay_sources,
-                s.record_program,
-            ),
+            (s.replay_storage, s.replay_sources, s.record_program),
             (s.audio_files, s.container, s.source_fps),
             s.ffmpeg_path.clone(),
         )
@@ -1333,6 +1366,54 @@ mod tests {
         let paths = Paths::with_root(dir.path());
         let recorder = Recorder::start(&paths, settings, Arc::new(NoSources)).unwrap();
         (dir, recorder)
+    }
+
+    #[test]
+    fn what_is_finished_does_not_stay_in_the_state() {
+        let (dir, recorder) = recorder(|_| {});
+        let handle = recorder.handle();
+        let folder = dir.path().join("one");
+        let run = move |control: &mut Control| {
+            let shared = control.shared.clone();
+            let thread = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                let _ = shared.requests.send(Request::Finished(7));
+                // The message is there before the thread has ended.
+                thread::sleep(Duration::from_millis(200));
+            });
+            control.finishing.push(Finishing {
+                number: 7,
+                thread,
+                folder: Some(folder),
+            });
+            control.publish_state(None);
+        };
+        let _ = handle.shared.requests.send(Request::Try(Box::new(run)));
+        let wait = |is_there: bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while handle.state().finishing_folders.is_empty() == is_there {
+                assert!(Instant::now() < until, "finishing: {is_there}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(true);
+        wait(false);
+        assert_eq!(handle.state().finishing, 0);
+    }
+
+    #[test]
+    fn another_length_keeps_the_replay_buffer() {
+        let old = RecorderSettings::default();
+        let longer = RecorderSettings {
+            replay_seconds: old.replay_seconds + 30,
+            ..old.clone()
+        };
+        assert!(!concerns_replay(&old, &longer));
+        let smaller = RecorderSettings {
+            quality: crate::Quality::Small,
+            ..old.clone()
+        };
+        assert!(concerns_replay(&old, &smaller));
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::naming::{date, ensure_id_folder, sanitize, unix_ms};
 use crate::pacing::FrameRate;
 use crate::pipeline::{AudioPart, SOUND_DELAY, file_argument};
 use crate::program::{Format, FormatLock, Program, ProgramFrame};
-use crate::ring::{Ring, Storage};
+use crate::ring::{Keep, Ring, Storage};
 use crate::scene::CanvasSize;
 use crate::settings::{Container, RecorderSettings};
 use crate::setup::{AudioTrackSpec, IsoMedia, IsoSource};
@@ -63,7 +63,7 @@ pub(crate) enum Destination {
     Folder(PathBuf),
     /// Buffers of this length, in memory or below this folder.
     Rings {
-        length: Duration,
+        length: Keep,
         folder: Option<PathBuf>,
     },
 }
@@ -333,7 +333,7 @@ impl Core {
                     }
                     None => Storage::Memory,
                 };
-                let ring = Ring::new(*length, is_video, storage)
+                let ring = Ring::new(length.clone(), is_video, storage)
                     .map_err(RecorderError::io("cannot create the replay buffer"))?;
                 let ring = Arc::new(ring);
                 new_ring = Some(ring.clone());
@@ -360,7 +360,7 @@ impl Core {
                 .as_ref()
                 .and_then(|ring| ring.start_ms())
                 .map(|start| {
-                    Ring::cutoff_ms(at.as_millis() as u64, *length).max(Ring::key_ms(start))
+                    Ring::cutoff_ms(at.as_millis() as u64, length.length()).max(Ring::key_ms(start))
                 }),
             Destination::Folder(_) => None,
         };
@@ -453,7 +453,7 @@ impl Core {
         let is_old = |entry: &Entry| {
             let removed = *entry.removed.lock();
             // Replays begin at the key frame before.
-            removed.is_some_and(|at| at + *length + Duration::from_secs(4) < now)
+            removed.is_some_and(|at| at + length.length() + Duration::from_secs(4) < now)
         };
         self.entries.lock().retain(|entry| {
             let old = is_old(entry);
@@ -872,6 +872,13 @@ impl Session {
     /// The size and pace of the program while it is locked.
     pub fn format(&self) -> Option<Format> {
         self.lock.lock().as_ref().map(|lock| lock.format)
+    }
+
+    /// Lets a buffer reach further back from now on, or less far. What it holds stays.
+    pub fn set_length(&self, length: Duration) {
+        if let Destination::Rings { length: keep, .. } = &self.core.plan.destination {
+            keep.set(length);
+        }
     }
 
     /// Pauses or continues, or does whichever changes something.

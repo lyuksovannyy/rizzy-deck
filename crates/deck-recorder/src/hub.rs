@@ -72,7 +72,20 @@ struct VideoState {
     /// When it last ended. What comes later cannot be shown before.
     ended: Duration,
     size: Option<(u32, u32)>,
-    failed: bool,
+    /// Why it could not be opened, until it delivers again.
+    failure: Option<SourceError>,
+}
+
+/// How a source of pictures is doing; see
+/// [`RecorderHandle::source_status`](crate::RecorderHandle::source_status).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SourceStatus {
+    /// The size of its pictures as far as known.
+    pub size: Option<(u32, u32)>,
+    /// Whether it delivers pictures now.
+    pub live: bool,
+    /// Why it could not be opened, until it works again.
+    pub error: Option<SourceError>,
 }
 
 /// An open source of sound. It is closed when the last user drops it.
@@ -93,15 +106,15 @@ impl VideoState {
             // The source has started over with an earlier time.
             self.shown.clear();
         }
-        self.failed = false;
+        self.failure = None;
         self.size = Some((frame.width(), frame.height()));
         self.shown.push_back((from, Some(frame)));
         self.forget(MediaClock::now());
     }
 
     /// Nothing is shown from `now` on.
-    fn end(&mut self, now: Duration, failed: bool) {
-        self.failed = failed;
+    fn end(&mut self, now: Duration, failure: Option<SourceError>) {
+        self.failure = failure;
         if let Some((last, Some(_))) = self.shown.back() {
             self.ended = now.max(*last);
             self.shown.push_back((self.ended, None));
@@ -131,10 +144,20 @@ impl VideoSource {
         self.state.lock().size
     }
 
+    /// How it is doing.
+    pub fn status(&self) -> SourceStatus {
+        let state = self.state.lock();
+        SourceStatus {
+            size: state.size,
+            live: matches!(state.shown.back(), Some((_, Some(_)))),
+            error: state.failure.clone(),
+        }
+    }
+
     /// Whether there is something to show, or no hope for it.
     pub fn is_settled(&self) -> bool {
         let state = self.state.lock();
-        state.failed || !state.shown.is_empty()
+        state.failure.is_some() || !state.shown.is_empty()
     }
 }
 
@@ -184,7 +207,7 @@ impl SourceHub {
                         state.lock().push(frame)
                     }))
                 },
-                move |failed| ending.lock().end(MediaClock::now(), failed),
+                move |failure| ending.lock().end(MediaClock::now(), failure),
             );
             (source, ended)
         })
@@ -243,6 +266,12 @@ impl SourceHub {
         source
     }
 
+    /// How a source that somebody uses is doing.
+    pub fn video_status(&self, spec: &SourceSpec) -> Option<SourceStatus> {
+        let source = self.inner.video.lock().get(spec)?.source.upgrade()?;
+        Some(source.status())
+    }
+
     /// Opens a source at once that failed or was refused, if somebody uses it.
     pub fn retry_video(&self, spec: &SourceSpec) {
         let slots = self.inner.video.lock();
@@ -261,7 +290,7 @@ impl SourceHub {
     }
 
     /// Runs `open` again and again until `wake` is closed, which says whether anything came.
-    /// `ended` hears of every end and whether it was a failure. Before anything else it waits for
+    /// `ended` hears of every end and of the failure if it was one. Before anything else it waits for
     /// `before`, as many cameras can only be opened once at a time. The result is closed when the
     /// thread has ended.
     fn spawn(
@@ -270,7 +299,7 @@ impl SourceHub {
         before: Option<Receiver<()>>,
         wake: Receiver<Retry>,
         mut open: impl FnMut(&Receiver<Retry>) -> Result<bool, SourceError> + Send + 'static,
-        mut ended: impl FnMut(bool) + Send + 'static,
+        mut ended: impl FnMut(Option<SourceError>) + Send + 'static,
     ) -> Receiver<()> {
         let events = self.inner.events.clone();
         let (alive, end) = flume::bounded::<()>(0);
@@ -287,7 +316,7 @@ impl SourceHub {
                 if wake.is_disconnected() {
                     return;
                 }
-                ended(result.is_err());
+                ended(result.as_ref().err().cloned());
                 if matches!(result, Ok(true)) {
                     pause = RETRY;
                 }
@@ -429,7 +458,7 @@ mod tests {
         let at = |ms| source.frame_at(ago(ms)).map(|f| f.data()[0]);
         assert_eq!([at(0), at(50), at(100)], [Some(4), Some(3), Some(2)]);
         assert_eq!(at(600), None, "forgotten");
-        source.state.lock().end(ago(10), false);
+        source.state.lock().end(ago(10), None);
         assert_eq!([at(15), at(5)], [Some(4), None]);
     }
 
@@ -443,15 +472,18 @@ mod tests {
         };
         let at = |ms| source.frame_at(time(ms)).map(|f| f.data()[0]);
         source.state.lock().push(frame(1, time(0)));
-        source.state.lock().end(time(20), false);
-        source.state.lock().end(time(30), true);
+        source.state.lock().end(time(20), None);
+        source
+            .state
+            .lock()
+            .end(time(30), Some(SourceError::Failed("gone".into())));
         source.state.lock().push(frame(2, time(60)));
         assert_eq!(
             [at(10), at(20), at(35), at(59), at(60)],
             [Some(1), None, None, None, Some(2)]
         );
         // A still picture can have a time from before the gap.
-        source.state.lock().end(time(80), false);
+        source.state.lock().end(time(80), None);
         source.state.lock().push(frame(3, time(0)));
         assert_eq!([at(70), at(80), at(90)], [Some(2), Some(3), Some(3)]);
     }
@@ -578,5 +610,25 @@ mod tests {
         assert!(
             matches!(event, RecorderEvent::SourceFailed { source, .. } if source == "window w")
         );
+    }
+
+    #[test]
+    fn the_status_tells_the_size_and_the_failure() {
+        let hub = SourceHub::new(Arc::new(Flaky::default()), Events::new());
+        let spec = SourceSpec::Camera { id: "a".into() };
+        assert_eq!(hub.video_status(&spec), None);
+        let camera = hub.video(&spec);
+        wait_for(|| hub.video_status(&spec).unwrap().size == Some((1, 1)));
+        let gone = SourceSpec::Window {
+            id: "w".into(),
+            title: String::new(),
+        };
+        let _window = hub.video(&gone);
+        wait_for(|| hub.video_status(&gone).unwrap().error.is_some());
+        let status = hub.video_status(&gone).unwrap();
+        assert_eq!(status.error, Some(SourceError::NotFound("window".into())));
+        assert!(!status.live);
+        drop(camera);
+        assert_eq!(hub.video_status(&spec), None);
     }
 }

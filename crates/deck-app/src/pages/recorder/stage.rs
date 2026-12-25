@@ -1,0 +1,763 @@
+//! The canvas of the active scene: a live picture on which items are selected, moved, resized and
+//! cropped.
+
+use super::geometry::{Guides, Handle, Rect, SnapLines, cropped, moved, resized};
+use super::text::{item_name, pick, source_icon};
+use super::widgets::{Titled as _, list_focus};
+use crate::bridge;
+use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::icon;
+use deck_core::flume::Receiver;
+use deck_core::media::{PixelFormat, VideoFrame};
+use deck_recorder::{
+    CanvasSize, FrameRate, ItemId, PreviewOptions, RecorderHandle, Scene, SceneItem,
+};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The room around the canvas in which the handles of an item at its edge can still be reached.
+pub const MARGIN: f32 = 8.0;
+/// How near the pointer has to be to a handle, or an edge to a line, in design pixels.
+const REACH: f32 = 8.0;
+/// While something is dragged, the recorder hears of it this often. It saves the scene every time.
+const PACE: Duration = Duration::from_millis(40);
+const PREVIEW_FPS: u32 = 30;
+
+/// What the user did on the canvas.
+pub enum StageEvent {
+    Select(Option<ItemId>),
+    /// The item is now like this. Sent while it is dragged, too.
+    Edit(Box<SceneItem>),
+    Remove(ItemId),
+    /// Wants to pick what this item shows.
+    Choose(ItemId),
+    /// Pressed the button of a [`Message`].
+    Act,
+}
+
+/// What stands on the canvas while there is no picture, or while the picture is empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub icon: &'static str,
+    pub title: SharedString,
+    pub text: SharedString,
+    pub action: Option<SharedString>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Move,
+    Resize(Handle),
+    Crop(Handle),
+}
+
+struct Gesture {
+    drag: Drag,
+    /// The item as it was when the button went down.
+    start: SceneItem,
+    /// Where that was, on the canvas.
+    from: (f32, f32),
+    lines: SnapLines,
+    guides: Guides,
+    sent: Instant,
+    has_moved: bool,
+}
+
+struct Preview {
+    width: u32,
+    _frames: Task<()>,
+}
+
+/// The view of the canvas.
+pub struct Stage {
+    scene: Option<Scene>,
+    selected: Option<ItemId>,
+    /// The size of the selected item's source, if it is known.
+    source_size: Option<(u32, u32)>,
+    message: Option<Message>,
+    /// The items that show nothing until the user has picked a screen or window.
+    unchosen: Vec<ItemId>,
+    /// Handles crop instead of resizing.
+    pub cropping: bool,
+    /// In design pixels, without the margin.
+    size: (f32, f32),
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    gesture: Option<Gesture>,
+    preview: Option<Preview>,
+    recorder: Option<RecorderHandle>,
+    picture: Option<Arc<RenderImage>>,
+    /// Pictures that were shown. The window keeps them in memory until it is told.
+    old: Vec<Arc<RenderImage>>,
+    frames: u64,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<StageEvent> for Stage {}
+
+impl Stage {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            scene: None,
+            selected: None,
+            source_size: None,
+            message: None,
+            unchosen: Vec::new(),
+            cropping: false,
+            size: (320.0, 180.0),
+            bounds: Rc::default(),
+            gesture: None,
+            preview: None,
+            recorder: None,
+            picture: None,
+            old: Vec::new(),
+            frames: 0,
+            focus: list_focus(cx),
+        }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// How many pictures were shown.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn has_preview(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// Shows this scene. While an item is dragged, its place on the canvas stays as it is.
+    pub fn set_scene(&mut self, scene: Option<Scene>, selected: Option<ItemId>) {
+        let same = match (&self.scene, &scene) {
+            (Some(old), Some(new)) => old.id == new.id,
+            _ => false,
+        };
+        if !same || self.selected != selected {
+            self.gesture = None;
+        }
+        let dragged = self.gesture.as_ref().and(self.selected_item()).cloned();
+        self.scene = scene;
+        self.selected = selected;
+        if let Some(dragged) = dragged {
+            self.put(dragged);
+        }
+    }
+
+    pub fn set_source_size(&mut self, size: Option<(u32, u32)>) {
+        self.source_size = size;
+    }
+
+    pub fn set_message(&mut self, message: Option<Message>) {
+        self.message = message;
+    }
+
+    pub fn set_unchosen(&mut self, items: Vec<ItemId>) {
+        self.unchosen = items;
+    }
+
+    /// The size on the screen, in design pixels.
+    pub fn set_size(&mut self, size: (f32, f32)) {
+        self.size = size;
+    }
+
+    /// Starts the live picture, or ends it with `None`.
+    pub fn set_recorder(&mut self, recorder: Option<RecorderHandle>, cx: &mut Context<Self>) {
+        if recorder.is_none() {
+            self.preview = None;
+            self.old.extend(self.picture.take());
+        }
+        self.recorder = recorder;
+        cx.notify();
+    }
+
+    /// Asks for pictures as large as they are shown, in a few steps.
+    fn follow_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let shown = f32::from(crate::theme::to_px(u(self.size.0), window)) * window.scale_factor();
+        let width = [640, 960, 1280]
+            .into_iter()
+            .find(|width| *width as f32 >= shown * 0.95)
+            .unwrap_or(1920);
+        if self.preview.as_ref().is_some_and(|now| now.width == width) {
+            return;
+        }
+        let frames: Receiver<VideoFrame> = recorder.frames(PreviewOptions {
+            max_size: Some(CanvasSize::new(width, width)),
+            max_fps: Some(FrameRate::whole(PREVIEW_FPS)),
+        });
+        self.preview = Some(Preview {
+            width,
+            _frames: bridge::deliver(frames, cx, |this: &mut Self, frames, cx| {
+                if let Some(picture) = frames.last().and_then(to_picture) {
+                    this.old.extend(this.picture.replace(picture));
+                    this.frames += 1;
+                    cx.notify();
+                }
+            }),
+        });
+    }
+
+    fn selected_item(&self) -> Option<&SceneItem> {
+        let id = self.selected.as_ref()?;
+        let mut items = self.scene.as_ref()?.items.iter();
+        items.find(|item| item.id == *id)
+    }
+
+    fn put(&mut self, item: SceneItem) {
+        if let Some(scene) = &mut self.scene
+            && let Some(old) = scene.items.iter_mut().find(|old| old.id == item.id)
+        {
+            *old = item;
+        }
+    }
+
+    fn canvas(&self) -> (f32, f32) {
+        self.scene.as_ref().map_or((1920.0, 1080.0), |scene| {
+            (scene.canvas.width as f32, scene.canvas.height as f32)
+        })
+    }
+
+    /// Canvas pixels in one pixel of the window.
+    fn scale(&self) -> f32 {
+        let width = f32::from(self.bounds.get().size.width);
+        if width > 0.0 {
+            self.canvas().0 / width
+        } else {
+            1.0
+        }
+    }
+
+    fn to_canvas(&self, at: Point<Pixels>) -> (f32, f32) {
+        let from = at - self.bounds.get().origin;
+        let scale = self.scale();
+        (f32::from(from.x) * scale, f32::from(from.y) * scale)
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.to_canvas(event.position);
+        let reach = f32::from(crate::theme::to_px(u(REACH), window)) * self.scale();
+        self.focus.focus(window, cx);
+        let on_handle = self
+            .selected_item()
+            .filter(|item| !item.locked)
+            .and_then(|item| {
+                let rect = Rect::of(item);
+                Handle::ALL.into_iter().find(|handle| {
+                    let (x, y) = handle.on(rect);
+                    (x - at.0).abs() <= reach && (y - at.1).abs() <= reach
+                })
+            });
+        if let Some(handle) = on_handle {
+            let crop = self.cropping || event.modifiers.alt;
+            let drag = if crop {
+                Drag::Crop(handle)
+            } else {
+                Drag::Resize(handle)
+            };
+            self.begin(drag, at);
+            cx.notify();
+            return;
+        }
+        let hit = self.scene.as_ref().and_then(|scene| {
+            let mut from_top = scene.items.iter().rev();
+            // The selected item keeps the pointer if it is under it, also below others.
+            let selected = self.selected_item();
+            selected
+                .filter(|item| can_be_hit(item, at))
+                .or_else(|| from_top.find(|item| can_be_hit(item, at)))
+                .map(|item| item.id.clone())
+        });
+        // A click without a drag goes to what is on top.
+        if hit != self.selected {
+            self.selected.clone_from(&hit);
+            self.source_size = None;
+            cx.emit(StageEvent::Select(hit.clone()));
+        }
+        if hit.is_some() {
+            self.begin(Drag::Move, at);
+        }
+        cx.notify();
+    }
+
+    fn begin(&mut self, drag: Drag, from: (f32, f32)) {
+        let (Some(start), Some(scene)) = (self.selected_item().cloned(), &self.scene) else {
+            return;
+        };
+        let others = scene
+            .items
+            .iter()
+            .filter(|item| item.visible && item.id != start.id)
+            .map(Rect::of);
+        self.gesture = Some(Gesture {
+            drag,
+            lines: SnapLines::new(self.canvas(), others),
+            start,
+            from,
+            guides: Guides::default(),
+            sent: Instant::now(),
+            has_moved: false,
+        });
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if self.gesture.is_none() {
+            return;
+        }
+        // The button went up where nobody saw it, such as outside of the window.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.mouse_up(cx);
+            return;
+        }
+        let at = self.to_canvas(event.position);
+        let reach = f32::from(crate::theme::to_px(u(REACH), window)) * self.scale();
+        let source = self
+            .source_size
+            .map(|(width, height)| (width as f32, height as f32));
+        let Some(gesture) = &mut self.gesture else {
+            return;
+        };
+        let by = (at.0 - gesture.from.0, at.1 - gesture.from.1);
+        // A hand that shakes while clicking moves nothing.
+        if !gesture.has_moved && by.0.abs().max(by.1.abs()) < reach * 0.4 {
+            return;
+        }
+        gesture.has_moved = true;
+        let reach = if event.modifiers.secondary(cx) {
+            0.0
+        } else {
+            reach
+        };
+        let start = Rect::of(&gesture.start);
+        let mut item = gesture.start.clone();
+        let (rect, guides) = match gesture.drag {
+            Drag::Move => moved(start, by, &gesture.lines, reach),
+            Drag::Resize(handle) => {
+                let keep_shape = !event.modifiers.shift;
+                resized(start, handle, by, keep_shape, &gesture.lines, reach)
+            }
+            Drag::Crop(handle) => {
+                item = cropped(&gesture.start, handle, by, source);
+                (Rect::of(&item), Guides::default())
+            }
+        };
+        rect.write_to(&mut item);
+        gesture.guides = guides;
+        let is_due = gesture.sent.elapsed() >= PACE;
+        if is_due {
+            gesture.sent = Instant::now();
+        }
+        self.put(item.clone());
+        if is_due {
+            cx.emit(StageEvent::Edit(Box::new(item)));
+        }
+        cx.notify();
+    }
+
+    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        let Some(gesture) = self.gesture.take() else {
+            return;
+        };
+        if gesture.has_moved {
+            if let Some(item) = self.selected_item().cloned() {
+                cx.emit(StageEvent::Edit(Box::new(item)));
+            }
+        } else if let Some(scene) = &self.scene
+            && gesture.drag == Drag::Move
+        {
+            let mut from_top = scene.items.iter().rev();
+            let top = from_top.find(|item| can_be_hit(item, gesture.from));
+            let top = top.map(|item| item.id.clone());
+            if top != self.selected {
+                self.selected.clone_from(&top);
+                self.source_size = None;
+                cx.emit(StageEvent::Select(top));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Gives up what is being dragged.
+    fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(gesture) = self.gesture.take() else {
+            return false;
+        };
+        self.put(gesture.start.clone());
+        cx.emit(StageEvent::Edit(Box::new(gesture.start)));
+        cx.notify();
+        true
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keys = &event.keystroke;
+        let modifiers = keys.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return;
+        }
+        let step = if modifiers.shift { 10.0 } else { 1.0 };
+        let by = match keys.key.as_str() {
+            "left" => (-step, 0.0),
+            "right" => (step, 0.0),
+            "up" => (0.0, -step),
+            "down" => (0.0, step),
+            "escape" => {
+                if !self.cancel(cx) {
+                    if self.selected.is_none() {
+                        return;
+                    }
+                    self.selected = None;
+                    cx.emit(StageEvent::Select(None));
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "delete" | "backspace" => {
+                if let Some(item) = self.selected_item().filter(|item| !item.locked) {
+                    let id = item.id.clone();
+                    cx.emit(StageEvent::Remove(id));
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            _ => return,
+        };
+        let Some(item) = self.selected_item().filter(|item| !item.locked) else {
+            return;
+        };
+        let mut item = item.clone();
+        item.position.x += by.0;
+        item.position.y += by.1;
+        self.put(item.clone());
+        cx.emit(StageEvent::Edit(Box::new(item)));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The outline of the selected item with its handles, and the lines it has snapped to.
+    fn render_selection(&self, cx: &App) -> Vec<AnyElement> {
+        let tokens = cx.tokens();
+        let canvas = self.canvas();
+        let guides = self.gesture.as_ref().map(|gesture| gesture.guides);
+        let guides = guides.unwrap_or_default();
+        let mut parts: Vec<AnyElement> = Vec::new();
+        // Two lines side by side, one of which can be seen on any picture.
+        let pair = [(0.0, tokens.accent), (1.0, tokens.on_accent)];
+        if let Some(x) = guides.x {
+            parts.extend(pair.map(|(beside, color)| {
+                let line = div().absolute().top_0().h_full().w(px(1.0)).bg(color);
+                let line = line.left(relative(x / canvas.0)).ml(px(beside));
+                line.into_any_element()
+            }));
+        }
+        if let Some(y) = guides.y {
+            parts.extend(pair.map(|(beside, color)| {
+                let line = div().absolute().left_0().w_full().h(px(1.0)).bg(color);
+                let line = line.top(relative(y / canvas.1)).mt(px(beside));
+                line.into_any_element()
+            }));
+        }
+        let Some(item) = self.selected_item() else {
+            return parts;
+        };
+        let rect = Rect::of(item);
+        let color = if item.locked {
+            tokens.text_secondary
+        } else {
+            tokens.accent
+        };
+        parts.push(
+            div()
+                .id("stage-selection")
+                .aria_label(item_name(item))
+                .test_support()
+                .absolute()
+                .left(relative(rect.x / canvas.0))
+                .top(relative(rect.y / canvas.1))
+                .w(relative(rect.width / canvas.0))
+                .h(relative(rect.height / canvas.1))
+                .border_1()
+                .border_color(color)
+                .when(self.cropping, |this| this.border_dashed())
+                // Whatever is behind the line, one of the two can be seen.
+                .child(
+                    div()
+                        .absolute()
+                        .inset(px(-2.0))
+                        .border_1()
+                        .border_color(tokens.on_accent),
+                )
+                .into_any_element(),
+        );
+        if item.locked {
+            return parts;
+        }
+        for handle in Handle::ALL {
+            let (x, y) = handle.on(rect);
+            let cursor = match (handle.x, handle.y) {
+                (0, _) => CursorStyle::ResizeUpDown,
+                (_, 0) => CursorStyle::ResizeLeftRight,
+                (x, y) if x == y => CursorStyle::ResizeUpLeftDownRight,
+                _ => CursorStyle::ResizeUpRightDownLeft,
+            };
+            parts.push(
+                div()
+                    .id(SharedString::from(format!("handle-{}", handle.name())))
+                    .test_support()
+                    .absolute()
+                    .left(relative(x / canvas.0))
+                    .top(relative(y / canvas.1))
+                    .ml(px(-4.0))
+                    .mt(px(-4.0))
+                    .size(px(8.0))
+                    .rounded(px(if self.cropping { 0.0 } else { 2.0 }))
+                    .bg(color)
+                    .border_1()
+                    .border_color(tokens.on_accent)
+                    .cursor(cursor)
+                    .into_any_element(),
+            );
+        }
+        parts
+    }
+}
+
+/// The least width for a button that says what is chosen with it.
+const WHOLE_LABEL: f32 = 176.0;
+
+/// The places of items that have nothing to show yet, with a button to choose it.
+fn render_unchosen(stage: &Stage, window: &Window, cx: &Context<Stage>) -> Vec<AnyElement> {
+    let tokens = cx.tokens();
+    let canvas = stage.canvas();
+    // As of the frame before; nothing but the first frame is without one.
+    let width = stage.bounds.get().size.width / crate::theme::to_px(u(1.0), window);
+    let items = stage.scene.iter().flat_map(|scene| &scene.items);
+    items
+        .filter(|item| item.visible && stage.unchosen.contains(&item.id))
+        .map(|item| {
+            let rect = Rect::of(item);
+            let id = item.id.clone();
+            let name = SharedString::from(item_name(item));
+            let what = pick(&item.source).1;
+            let has_room = rect.width / canvas.0 * width >= WHOLE_LABEL;
+            div()
+                .absolute()
+                .left(relative(rect.x / canvas.0))
+                .top(relative(rect.y / canvas.1))
+                .w(relative(rect.width / canvas.0))
+                .h(relative(rect.height / canvas.1))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_dashed()
+                .border_color(tokens.text_secondary)
+                .bg(tokens.window.opacity(0.4))
+                .child(
+                    Button::new(SharedString::from(format!("choose-{id}")))
+                        .outline()
+                        .small()
+                        .icon(icon(source_icon(&item.source), 14.0, tokens.text_secondary))
+                        .title(if has_room { what } else { "Choose\u{2026}" })
+                        .bg(tokens.panel)
+                        .tooltip(format!("{what} \u{201c}{name}\u{201d} shows nothing yet"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(StageEvent::Choose(id.clone()));
+                        })),
+                )
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn can_be_hit(item: &SceneItem, at: (f32, f32)) -> bool {
+    item.visible && !item.locked && Rect::of(item).contains(at.0, at.1)
+}
+
+/// A frame as GPUI draws it.
+fn to_picture(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
+    let converted;
+    let frame = if frame.format() == PixelFormat::Bgra8 {
+        frame
+    } else {
+        converted = frame.convert_to(PixelFormat::Bgra8).ok()?;
+        &converted
+    };
+    let (width, height) = (frame.width(), frame.height());
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in frame.rows(0) {
+        pixels.extend_from_slice(row);
+    }
+    let picture = image::RgbaImage::from_raw(width, height, pixels)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(picture)])))
+}
+
+impl Render for Stage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for old in self.old.drain(..) {
+            if let Err(error) = window.drop_image(old) {
+                log::warn!("a preview picture stays in memory: {error}");
+            }
+        }
+        self.follow_size(window, cx);
+        let tokens = cx.tokens();
+        let bounds = self.bounds.clone();
+        let stage = cx.entity();
+        let (width, height) = self.size;
+        let name = self.scene.as_ref().map(|scene| scene.name.clone());
+        let wants_picture = self.recorder.is_some() && self.picture.is_none();
+        let message = self.message.clone().or_else(|| {
+            wants_picture.then(|| Message {
+                icon: "video",
+                title: "Starting the preview\u{2026}".into(),
+                text: SharedString::default(),
+                action: None,
+            })
+        });
+        div()
+            .id("stage")
+            .role(Role::Group)
+            .aria_label(format!("Canvas of {}", name.unwrap_or_default()))
+            .test_support()
+            .track_focus(&self.focus)
+            .flex_none()
+            .p(u(MARGIN))
+            .rounded(px(radius::PANEL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .overflow_hidden()
+            .on_key_down(cx.listener(|this, event, _, cx| this.key_down(event, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| this.mouse_down(event, window, cx)),
+            )
+            .child(
+                div()
+                    .id("canvas")
+                    .test_support()
+                    .relative()
+                    .w(u(width))
+                    .h(u(height))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(radius::CONTROL))
+                            .overflow_hidden()
+                            .bg(tokens.raised)
+                            .when_some(self.picture.clone(), |this, picture| {
+                                this.child(img(picture).size_full().object_fit(ObjectFit::Fill))
+                            }),
+                    )
+                    .when_some(message, |this, message| {
+                        this.child(render_message(message, self.picture.is_some(), cx))
+                    })
+                    .children(render_unchosen(self, window, cx))
+                    .children(self.render_selection(cx))
+                    // A drag goes on when the pointer leaves the canvas.
+                    .child(
+                        canvas(
+                            move |area, _, _| bounds.set(area),
+                            move |_, (), window, _| {
+                                // Also without a drag: one may begin and end before the next
+                                // picture is drawn.
+                                let on_move = stage.clone();
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Capture
+                                            && on_move.read(cx).gesture.is_some()
+                                        {
+                                            on_move.update(cx, |stage, cx| {
+                                                stage.mouse_move(event, window, cx);
+                                            });
+                                        }
+                                    },
+                                );
+                                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && event.button == MouseButton::Left
+                                    {
+                                        stage.update(cx, |stage, cx| stage.mouse_up(cx));
+                                    }
+                                });
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
+            )
+    }
+}
+
+fn render_message(message: Message, has_picture: bool, cx: &Context<Stage>) -> impl IntoElement {
+    let tokens = cx.tokens();
+    let stage = cx.weak_entity();
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("stage-message")
+                .role(Role::Status)
+                .aria_label(message.title.clone())
+                .test_support()
+                .max_w(relative(0.9))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(u(4.0))
+                .p(u(12.0))
+                .rounded(px(radius::CONTROL))
+                // On a picture of any color it needs a ground of its own.
+                .when(has_picture, |this| this.bg(tokens.panel))
+                .text_center()
+                .text_size(u(text::BODY))
+                .line_height(u(20.0))
+                .child(icon(message.icon, 20.0, tokens.text_tertiary))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .child(message.title),
+                )
+                .when(!message.text.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .max_w(u(320.0))
+                            .text_size(u(text::SMALL))
+                            .line_height(u(16.0))
+                            .text_color(tokens.text_secondary)
+                            .child(message.text),
+                    )
+                })
+                .when_some(message.action, |this, action| {
+                    this.child(
+                        div().pt(u(8.0)).child(
+                            Button::new("stage-action")
+                                .primary()
+                                .small()
+                                .title(action)
+                                .on_click(move |_, _, cx| {
+                                    // Fails when the window is closing.
+                                    let _ = stage.update(cx, |_, cx| cx.emit(StageEvent::Act));
+                                }),
+                        ),
+                    )
+                }),
+        )
+}

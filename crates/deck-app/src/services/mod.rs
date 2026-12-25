@@ -54,11 +54,11 @@ pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, raw_input};
 pub use media::{
-    CaptureBackend, CaptureSettings, DeckSources, Discord, Media, MediaError, MediaSource, Stream,
-    Subscription, VideoSource,
+    CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
+    MediaSource, Stream, Subscription, VideoSource,
 };
 pub use notify::{Level, Notice, Notifier};
-pub use recorder::Recorder;
+pub use recorder::{Recorder, ffmpeg_command};
 pub use routing::{Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,

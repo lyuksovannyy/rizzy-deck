@@ -20,6 +20,7 @@ use deck_vcam::{
     Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, VcamConfig,
     VcamError, VcamEvent, VcamStatus,
 };
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// The sources that a [`FakeScreens`] has at first: a screen, a window and a camera.
@@ -62,6 +63,8 @@ struct Screens {
     refused: Option<CaptureError>,
     opened: Vec<SourceSpec>,
     forgotten: Vec<String>,
+    /// The keys of pickers in which something was chosen.
+    chosen: BTreeSet<String>,
 }
 
 /// Screens, windows and cameras that show a test pattern. A picker chooses at once. Clones share
@@ -81,6 +84,7 @@ impl FakeScreens {
                 refused: None,
                 opened: Vec::new(),
                 forgotten: Vec::new(),
+                chosen: BTreeSet::new(),
             })),
             real: Capture::new(paths),
         }
@@ -133,6 +137,9 @@ impl CaptureBackend for FakeScreens {
             let listed = state.sources.iter().find(|source| source.spec == *spec);
             let size = listed.map(|source| source.size.unwrap_or(Size::new(320, 180)));
             state.opened.push(spec.clone());
+            if let SourceSpec::Picker { key, .. } = spec {
+                state.chosen.insert(key.clone());
+            }
             size
         };
         let spec = match (spec, size) {
@@ -153,14 +160,22 @@ impl CaptureBackend for FakeScreens {
     }
 
     fn forget(&self, key: &str) -> Result<(), CaptureError> {
-        lock(&self.state).forgotten.push(key.to_owned());
+        let mut state = lock(&self.state);
+        state.chosen.remove(key);
+        state.forgotten.push(key.to_owned());
         Ok(())
+    }
+
+    fn remembers(&self, key: &str) -> bool {
+        lock(&self.state).chosen.contains(key)
     }
 }
 
 #[derive(Default)]
 struct Camera {
     refused: Option<String>,
+    /// Listed as available all the same.
+    is_unnoticed: bool,
     /// While it is on.
     config: Option<VcamConfig>,
     watchers: u32,
@@ -193,7 +208,17 @@ impl FakeCamera {
 
     /// Makes turning it on fail for this reason from now on, or work again with `None`.
     pub fn refuse(&self, reason: Option<&str>) {
-        lock(&self.state).refused = reason.map(str::to_owned);
+        let mut state = lock(&self.state);
+        state.refused = reason.map(str::to_owned);
+        state.is_unnoticed = false;
+    }
+
+    /// Makes turning it on fail for this reason although it is listed as available, as when
+    /// another program is faster.
+    pub fn refuse_unnoticed(&self, reason: &str) {
+        let mut state = lock(&self.state);
+        state.refused = Some(reason.to_owned());
+        state.is_unnoticed = true;
     }
 
     /// Makes this many programs watch it.
@@ -225,7 +250,9 @@ impl CameraBackend for FakeCamera {
     }
 
     fn list(&self) -> Vec<BackendInfo> {
-        let availability = match &lock(&self.state).refused {
+        let state = lock(&self.state);
+        let availability = match &state.refused {
+            _ if state.is_unnoticed => Availability::Available,
             None => Availability::Available,
             Some(reason) => Availability::Unavailable {
                 reason: reason.clone(),
