@@ -14,14 +14,15 @@ use deck_recorder::{
 };
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point,
-    ScrollDelta, TestAppContext, Window, point, px,
+    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, TestAppContext, Window, point, px,
 };
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
 use rizzy_deck::services::Backends;
 use rizzy_deck::services::headless::{Headless, settle};
+use std::time::Duration;
 use support::{discord, recording, start, with_discord};
 use tempfile::TempDir;
 
@@ -73,6 +74,24 @@ impl Test {
     fn scene_names(&self) -> Vec<String> {
         let scenes = self.recorder().scenes().scenes;
         scenes.into_iter().map(|scene| scene.name).collect()
+    }
+
+    /// The tab of a scene.
+    fn tab_of(&self, name: &str) -> String {
+        let scenes = self.recorder().scenes().scenes;
+        let scene = scenes.iter().find(|scene| scene.name == name).unwrap();
+        format!("scene-{}", scene.id)
+    }
+
+    /// The row of a source.
+    fn row_of(&self, name: &str) -> String {
+        format!("item-{}", self.item(name).id)
+    }
+
+    /// The names of the sources, the lowest first.
+    fn item_names(&self) -> Vec<String> {
+        let items = self.scene().items;
+        items.into_iter().map(|item| item.name).collect()
     }
 
     fn active(&self) -> String {
@@ -247,7 +266,7 @@ fn scenes_are_added_renamed_copied_moved_and_deleted(cx: &mut TestAppContext) {
     assert_eq!(test.scene_names(), ["Screen", "Break", "Break copy"]);
     assert_eq!(test.active(), "Break copy");
 
-    test.click(cx, "scene-Break copy");
+    test.click(cx, &test.tab_of("Break copy"));
     test.press(cx, &["alt-left"]);
     assert_eq!(test.scene_names(), ["Screen", "Break copy", "Break"]);
     test.press(cx, &["left"]);
@@ -259,11 +278,10 @@ fn scenes_are_added_renamed_copied_moved_and_deleted(cx: &mut TestAppContext) {
     test.press(cx, &["escape"]);
     assert_eq!(test.scene_names(), ["Screen", "Break copy", "Break"]);
 
-    test.click(cx, "scene-Break");
+    test.click(cx, &test.tab_of("Break"));
     assert_eq!(test.active(), "Break");
     test.click(cx, "scene-menu");
-    test.click_label(cx, "Delete\u{2026}");
-    test.press(cx, &["enter"]);
+    test.click_label(cx, "Delete");
     assert_eq!(test.scene_names(), ["Screen", "Break copy"]);
 
     // They are there after a restart.
@@ -337,7 +355,7 @@ fn the_canvas_is_edited_with_the_mouse_and_the_keyboard(cx: &mut TestAppContext)
 
     // Nothing moves what is locked.
     test.select(cx, "Back");
-    test.click_in(cx, "item-Back", "lock");
+    test.click_in(cx, &test.row_of("Back"), "lock");
     test.drag(cx, (400.0, 200.0), (700.0, 300.0), free);
     assert_eq!(test.item("Back").position.x, 100.0);
 }
@@ -368,8 +386,7 @@ fn sources_are_added_ordered_hidden_and_removed(cx: &mut TestAppContext) {
     // The camera's box takes the shape of its picture.
     let camera = test.scene().items[1].clone();
     settle(cx, "the shape of the camera", |cx| {
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(500));
+        cx.executor().advance_clock(Duration::from_millis(500));
         let item = &test.scene().items[1];
         let status = test.recorder().source_status(&item.source);
         status
@@ -380,10 +397,10 @@ fn sources_are_added_ordered_hidden_and_removed(cx: &mut TestAppContext) {
             })
     });
 
-    let camera = format!("item-{}", camera.name);
+    let camera = format!("item-{}", camera.id);
     test.click_in(cx, &camera, "eye");
     assert!(!test.scene().items[1].visible);
-    test.click_in(cx, &camera, "row");
+    test.click(cx, &camera);
     test.press(cx, &["alt-up"]);
     assert!(matches!(
         test.scene().items[2].source,
@@ -449,9 +466,9 @@ fn the_desktop_asks_only_when_told_to(cx: &mut TestAppContext) {
     };
     assert_eq!(
         test.label(cx, "stage-message"),
-        "Nothing chosen to capture yet"
+        "\u{201c}Screen\u{201d} shows nothing yet"
     );
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(100));
     assert!(test.app.screens.opened().is_empty());
 
     test.app.screens.refuse(None);
@@ -462,9 +479,16 @@ fn the_desktop_asks_only_when_told_to(cx: &mut TestAppContext) {
         stage.read_with(cx, |stage, _| stage.frames() > 0)
     });
     assert!(!test.has(cx, "stage-message"));
-    // Removing the source forgets the choice.
-    test.click_in(cx, "item-Screen", "row");
+    // Removing the source forgets the choice, as soon as that cannot be undone any more.
+    test.click(cx, &test.row_of("Screen"));
+    test.press(cx, &["delete", mod_key!("z")]);
+    assert_eq!(test.item_names(), ["Screen"]);
     test.press(cx, &["delete"]);
+    assert!(test.item_names().is_empty());
+    assert!(test.app.screens.forgotten().is_empty());
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert!(!test.has(cx, "undo-bar"));
     assert_eq!(test.app.screens.forgotten().len(), 1);
 }
 
@@ -523,6 +547,7 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
     test.click(cx, "record-sources");
     assert!(test.settings().record_sources);
     test.act(cx, |window, cx| window.render_frame(cx));
+    test.click(cx, "choose-files");
     let mut chosen = Vec::new();
     for name in [
         "Ann\u{2019}s stream",
@@ -542,16 +567,28 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
     assert_eq!(audio, &[SourceId::from("discord:1001:stream")]);
     assert!(matches!(&sources[2].media, IsoMedia::Audio { .. }));
 
-    // They stay chosen when the call is over.
+    // They stay chosen when the call is over. The row of Ann's voice goes with it, and the
+    // keyboard does not.
+    test.click_label(cx, "Record Ann\u{2019}s voice into its own file");
+    test.press(cx, &["space"]);
+    assert_eq!(test.recorder().setup().sources.len(), 3);
     server.set_state(Default::default());
-    settle(cx, "the end of the call", |_| {
-        discord.participants().is_empty()
+    settle(cx, "the end of the call", |cx| {
+        let mut is_gone = false;
+        test.act(cx, |window, _| {
+            let ann = "Record Ann\u{2019}s voice into its own file";
+            is_gone = window.try_find_by_label(ann).is_none();
+        });
+        is_gone && discord.participants().is_empty()
     });
     assert_eq!(test.recorder().setup().sources.len(), 3);
+    test.press(cx, &["escape"]);
+    test.click(cx, "choose-files");
     test.click_label(cx, "Record Clara\u{2019}s voice into its own file");
     assert_eq!(test.recorder().setup().sources.len(), 2);
 
     // With neither, there is nothing to start.
+    test.press(cx, &["escape"]);
     test.click(cx, "record-sources");
     test.click(cx, "record-program");
     assert_eq!(
@@ -679,7 +716,7 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
 fn an_empty_list_offers_to_record(cx: &mut TestAppContext) {
     let test = open(cx);
     test.show(cx, View::Recordings);
-    settle(cx, "an empty list", |cx| test.has(cx, "record-first"));
+    settle(cx, "an empty list", |cx| test.has(cx, "go-to-studio"));
 }
 
 #[gpui_kit::test]
@@ -692,10 +729,300 @@ fn without_a_recorder_the_page_says_why(cx: &mut TestAppContext) {
             ..backends
         },
     );
-    for id in ["record", "stage", "recorder-view"] {
+    for id in ["record", "stage"] {
         assert!(!test.has(cx, id), "{id} is there without a recorder");
     }
+    assert!(test.has(cx, "recorder-settings"));
     test.press(cx, &[mod_key!("r")]);
+    // What was recorded before is still there.
+    test.show(cx, View::Recordings);
+    settle(cx, "the list", |cx| test.has(cx, "go-to-studio"));
+}
+
+/// Three sources in one scene, with nothing selected.
+fn three(cx: &mut TestAppContext) -> Test {
+    let test = open(cx);
+    let place = [100.0, 100.0, 400.0, 300.0];
+    test.put_colors(cx, &[("Low", place), ("Mid", place), ("Top", place)]);
+    test
+}
+
+#[gpui_kit::test]
+fn the_keyboard_follows_the_selected_source(cx: &mut TestAppContext) {
+    let test = three(cx);
+    test.click(cx, &test.row_of("Top"));
+    test.press(cx, &["down"]);
+    assert_eq!(test.selected(cx).as_deref(), Some("Mid"));
+    test.press(cx, &["delete"]);
+    assert_eq!(test.item_names(), ["Low", "Top"]);
+    // The next one is selected, and the keys still work.
+    assert_eq!(test.selected(cx).as_deref(), Some("Low"));
+    test.press(cx, &["h", "l"]);
+    let low = test.item("Low");
+    assert_eq!((low.visible, low.locked), (false, true));
+    test.press(cx, &["home"]);
+    assert_eq!(test.selected(cx).as_deref(), Some("Top"));
+    test.press(cx, &["delete", "delete"]);
+    assert!(test.item_names().is_empty());
+    // The page has the keyboard when the list is empty.
+    test.press(cx, &[mod_key!("z")]);
+    assert_eq!(test.item_names(), ["Low"]);
+    assert_eq!(test.item("Low").source, low.source);
+}
+
+#[gpui_kit::test]
+fn a_list_is_one_stop_for_tab(cx: &mut TestAppContext) {
+    let test = three(cx);
+    test.click(cx, &test.row_of("Top"));
+    test.press(cx, &["shift-tab", "tab", "up"]);
+    test.press(cx, &["down"]);
+    // Neither the rows nor their buttons were in the way.
+    assert_eq!(test.selected(cx).as_deref(), Some("Mid"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_follows_the_active_scene(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let mut scenes = SceneCollection::of(Scene::new("One"));
+    scenes.scenes.push(Scene::new("Two"));
+    scenes.scenes.push(Scene::new("Three"));
+    test.recorder().set_scenes(scenes).unwrap();
+    settle(cx, "the scenes", |cx| test.has(cx, &test.tab_of("Three")));
+    test.click(cx, &test.tab_of("One"));
+    test.press(cx, &["right", "f2"]);
+    test.type_text(cx, "Second");
+    test.press(cx, &["enter"]);
+    assert_eq!(test.scene_names(), ["One", "Second", "Three"]);
+    test.press(cx, &["delete"]);
+    assert_eq!(test.scene_names(), ["One", "Three"]);
+    test.press(cx, &[mod_key!("z")]);
+    assert_eq!(test.scene_names(), ["One", "Second", "Three"]);
+    assert_eq!(test.active(), "Second");
+    test.press(cx, &["right"]);
+    assert_eq!(test.active(), "Three");
+}
+
+#[gpui_kit::test]
+fn equal_names_do_not_mix_up_sources_or_scenes(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let place = [100.0, 100.0, 400.0, 300.0];
+    test.put_colors(cx, &[("Box", place), ("Box", place)]);
+    let items = test.scene().items;
+    test.click_in(cx, &format!("item-{}", items[0].id), "eye");
+    let visible: Vec<_> = test.scene().items.iter().map(|item| item.visible).collect();
+    assert_eq!(visible, [false, true]);
+
+    let (one, two) = (Scene::new("Same"), Scene::new("Same"));
+    let tab = format!("scene-{}", two.id);
+    let mut scenes = SceneCollection::of(one);
+    scenes.scenes.push(two.clone());
+    test.recorder().set_scenes(scenes).unwrap();
+    settle(cx, "the scenes", |cx| test.has(cx, &tab));
+    test.click(cx, &tab);
+    assert_eq!(test.scene().id, two.id);
+}
+
+#[gpui_kit::test]
+fn sources_are_added_with_the_keyboard(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.put_colors(cx, &[]);
+    test.click(cx, "add-source");
+    assert!(test.has(cx, "add-source-list"));
+    test.press(cx, &["escape"]);
+    assert!(!test.has(cx, "add-source-list"));
+    // The button has the keyboard again.
+    test.press(cx, &["enter"]);
+    assert!(test.has(cx, "add-source-list"));
+    test.press(cx, &["enter"]);
+    let source = test.scene().items[0].source.clone();
+    let id = SourceId::from("display:test");
+    assert_eq!(source, SourceSpec::Display { id });
+    // And the new source has it now.
+    test.press(cx, &["delete"]);
+    assert!(test.scene().items.is_empty());
+}
+
+/// The window is not drawn between the two when the button is let go at once.
+#[gpui_kit::test]
+fn a_fast_click_does_not_stick_to_the_pointer(cx: &mut TestAppContext) {
+    let test = three(cx);
+    let at = test.on_canvas(cx, 300.0, 250.0);
+    let away = test.on_canvas(cx, 900.0, 700.0);
+    test.act(cx, |window, cx| {
+        window.pointer_move(at, None, cx);
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            click_count: 1,
+            ..MouseDownEvent::default()
+        };
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            click_count: 1,
+            ..MouseUpEvent::default()
+        };
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+        window.render_frame(cx);
+        window.pointer_move(away, None, cx);
+    });
+    let top = test.item("Top").position;
+    assert_eq!((top.x, top.y), (100.0, 100.0));
+}
+
+fn picker(target: deck_capture::PickTarget) -> SourceId {
+    rizzy_deck::services::Media::new_picker_id(target)
+}
+
+/// A camera that fills the scene, and a window in front of it that is yet to be chosen.
+fn half_chosen(cx: &mut TestAppContext) -> Test {
+    let test = open(cx);
+    let camera = SourceSpec::Camera {
+        id: "camera:test".into(),
+    };
+    let window = SourceSpec::Window {
+        id: picker(deck_capture::PickTarget::Window),
+        title: String::new(),
+    };
+    let mut camera = SceneItem::new(camera, 0.0, 0.0, 1920.0, 1080.0);
+    camera.name = "Camera".into();
+    let mut window = SceneItem::new(window, 900.0, 100.0, 900.0, 500.0);
+    window.name = "Window".into();
+    test.put(cx, Scene::new("Test").with_item(camera).with_item(window));
+    test
+}
+
+#[gpui_kit::test]
+fn one_source_without_a_choice_does_not_cover_the_others(cx: &mut TestAppContext) {
+    let test = half_chosen(cx);
+    let stage = test.page.read_with(cx, |page, _| page.stage().clone());
+    settle(cx, "a picture", |cx| {
+        stage.read_with(cx, |stage, _| stage.frames() > 0)
+    });
+    assert!(!test.has(cx, "stage-message"));
+    // Nothing has failed.
+    assert!(!test.has(cx, "failed-source"));
+    assert!(!test.has(cx, "item-warning"));
+    let choose = format!("choose-{}", test.item("Window").id);
+    test.click(cx, &choose);
+    settle(cx, "the picker", |_| {
+        let opened = test.app.screens.opened();
+        opened
+            .iter()
+            .any(|source| matches!(source, deck_capture::SourceSpec::Picker { .. }))
+    });
+    settle(cx, "the window", |cx| !test.has(cx, &choose));
+}
+
+#[gpui_kit::test]
+fn separate_files_follow_another_choice(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let old = SourceSpec::Display {
+        id: picker(deck_capture::PickTarget::Display),
+    };
+    let mut item = SceneItem::new(old.clone(), 0.0, 0.0, 1920.0, 1080.0);
+    item.name = "Screen".into();
+    test.put(cx, Scene::new("Test").with_item(item));
+    let mut setup = test.recorder().setup();
+    setup.sources = vec![IsoSource::video("Screen", old.clone())];
+    test.recorder().set_setup(setup);
+    test.click(cx, "stage-action");
+    settle(cx, "the picker", |_| test.app.screens.opened().len() == 1);
+    settle(cx, "the picture", |cx| !test.has(cx, "stage-message"));
+    let recorded = |test: &Test| match &test.recorder().setup().sources[0].media {
+        IsoMedia::Video { source, .. } => source.clone(),
+        IsoMedia::Audio { .. } => panic!("a screen is a video"),
+    };
+
+    test.select(cx, "Screen");
+    test.click(cx, "choose-again");
+    let new = test.item("Screen").source;
+    assert_ne!(new, old);
+    assert_eq!(recorded(&test), new);
+    assert_eq!(test.app.screens.forgotten().len(), 1);
+
+    // It is still recorded into its own file, so the choice stays.
+    test.click(cx, &test.row_of("Screen"));
+    test.press(cx, &["delete"]);
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert_eq!(test.app.screens.forgotten().len(), 1);
+    assert_eq!(recorded(&test), new);
+}
+
+#[gpui_kit::test]
+fn the_length_of_the_replay_waits_for_the_end_of_the_typing(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.tab(cx, Tab::Output);
+    let was = test.settings().replay_seconds;
+    test.act(cx, |window, cx| {
+        let at = window
+            .find_by_label("Length of a replay in seconds")
+            .bounds()
+            .center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+        window.press(mod_key!("a"), cx);
+        window.input("9", cx);
+    });
+    test.type_text(cx, "0");
+    assert_eq!(test.settings().replay_seconds, was);
+    test.press(cx, &["enter"]);
+    assert_eq!(test.settings().replay_seconds, 90);
+}
+
+#[gpui_kit::test]
+fn a_virtual_camera_that_does_not_start_says_why(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.app.camera.refuse_unnoticed("Another program has it.");
+    test.tab(cx, Tab::Output);
+    settle(cx, "finding the camera", |cx| {
+        test.label(cx, "camera-status").starts_with("Uses ")
+    });
+    let to_end = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
+    test.act(cx, |window, cx| window.scroll("recorder-side", to_end, cx));
+    test.click(cx, "virtual-camera");
+    settle(cx, "the reason", |cx| {
+        let mut texts = Vec::new();
+        test.act(cx, |window, _| {
+            let alerts = window.find_all_by_role(gpui_kit::Role::Alert);
+            texts = alerts
+                .iter()
+                .filter_map(|alert| alert.label().map(str::to_owned))
+                .collect();
+        });
+        texts
+            .iter()
+            .any(|text| text.contains("Another program has it."))
+    });
+    assert!(!test.app.camera.is_open());
+}
+
+/// Every picture of the preview would draw all of the page otherwise.
+#[gpui_kit::test]
+fn a_picture_of_the_preview_draws_only_the_canvas(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.put_display(cx);
+    let stage = test.page.read_with(cx, |page, _| page.stage().clone());
+    let frames = |cx: &TestAppContext| stage.read_with(cx, |stage, _| stage.frames());
+    settle(cx, "a picture", |cx| {
+        test.act(cx, |_, _| {});
+        frames(cx) > 5
+    });
+    let before = test.page.read_with(cx, |page, cx| page.section_renders(cx));
+    assert!(before > 0);
+    let from = frames(cx);
+    // Draws only what has changed, unlike the other steps of a test.
+    let mut drawn = 0;
+    settle(cx, "more pictures", |cx| {
+        cx.update_window(test.window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        drawn += 1;
+        frames(cx) > from + 10 && drawn > 10
+    });
+    let after = test.page.read_with(cx, |page, cx| page.section_renders(cx));
+    assert!(after - before <= 3, "{} more", after - before);
 }
 
 /// The commands belong to the service: they need no page.
@@ -764,6 +1091,13 @@ fn a_recording_is_made_with_every_mode(cx: &mut TestAppContext) {
     settle(cx, "recording", |_| {
         test.recorder().state().elapsed.as_millis() > 1200
     });
+    // More of the past from now on, without losing what is there.
+    let buffered = test.recorder().state().replay.buffered;
+    let mut longer = test.settings();
+    longer.replay_seconds += 30;
+    test.app.services.settings.set(&longer).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(test.recorder().state().replay.buffered >= buffered);
     test.press(cx, &[mod_key!("b")]);
     test.click(cx, "pause");
     settle(cx, "the pause", |cx| {

@@ -4,10 +4,10 @@ use super::RecorderPage;
 use super::geometry::Rect;
 use super::sources::describe;
 use super::studio::TIGHT_BELOW;
-use super::text::item_name;
-use super::widgets::{Titled as _, choice, control_size, icon_button};
+use super::text::{item_name, pick};
+use super::widgets::{Titled as _, choice, control_size, toggle_button};
 use crate::services::Media;
-use crate::theme::{self, ActiveTokens as _, text, u};
+use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, ROW_INSET, Segmented, number};
 use deck_core::color::Rgb;
 use deck_recorder::{CanvasSize, FitMode, FrameRate, ItemId, Rotation, SceneItem, SourceSpec};
@@ -25,6 +25,14 @@ use std::rc::Rc;
 
 /// The width of the names in front of the fields, in design pixels.
 const LABEL: f32 = 72.0;
+/// The same in the second column.
+const SECOND_LABEL: f32 = 56.0;
+/// The first of two columns.
+const COLUMN: f32 = 256.0;
+/// From here on the fields are in two columns.
+const TWO_COLUMNS: f32 = 580.0;
+/// The height of a line: that of a switch with several choices, the highest there is.
+const LINE: f32 = 28.0;
 
 type Get = fn(&SceneItem) -> f32;
 type Set = fn(&mut SceneItem, f32);
@@ -374,13 +382,13 @@ impl RecorderPage {
         );
     }
 
-    /// The fields below the canvas.
+    /// The fields of the selected source or of the scene, row by row.
     pub(super) fn render_inspector(
         &mut self,
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<AnyElement> {
         let Some(item) = self.selected_item().cloned() else {
             self.inspector.item = None;
             return self.render_scene_fields(width, window, cx);
@@ -389,114 +397,81 @@ impl RecorderPage {
         let tokens = cx.tokens().clone();
         let is_locked = item.locked;
         let size = self.statuses.get(&item.id).and_then(|status| status.size);
+        let is_wide = width >= TWO_COLUMNS;
         let fields = &self.inspector;
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(
-            row(
-                "Name",
-                cx,
-                [
-                    div()
-                        .w(u(176.0))
-                        .child(
-                            Input::new(&fields.name)
-                                .id("item-name")
-                                .aria_label("Name of the source")
-                                .small()
-                                .text_size(u(text::BODY)),
-                        )
-                        .into_any_element(),
-                    div()
-                        .text_size(u(text::SMALL))
-                        .text_color(tokens.text_tertiary)
-                        .child(describe(&item, size))
-                        .into_any_element(),
-                ],
-            )
-            .into_any_element(),
-        );
-        rows.extend(self.render_source_fields(&item, window, cx));
-        let fields = &self.inspector;
-        rows.push(
-            row(
-                "Position",
-                cx,
-                fields
-                    .place
-                    .iter()
-                    .map(|field| field.render(is_locked, window, cx).into_any_element())
-                    .chain([Button::new("center")
-                        .outline()
+        let number = |field: &NumberField| field.render(is_locked, window, cx).into_any_element();
+        let mut name = vec![
+            div()
+                .w(u(176.0))
+                .child(
+                    Input::new(&fields.name)
+                        .id("item-name")
+                        .aria_label("Name of the source")
                         .small()
-                        .title("Center")
-                        .disabled(is_locked)
-                        .on_click(cx.listener(|this, _, _, cx| this.center_item(cx)))
-                        .into_any_element()]),
-            )
-            .into_any_element(),
-        );
-        rows.push(
-            row(
-                "Size",
-                cx,
-                fields
-                    .size
-                    .iter()
-                    .map(|field| field.render(is_locked, window, cx).into_any_element())
-                    .chain([Button::new("fill")
-                        .outline()
-                        .small()
-                        .title("Fill canvas")
-                        .disabled(is_locked)
-                        .on_click(cx.listener(|this, _, _, cx| this.fill_canvas(cx)))
-                        .into_any_element()]),
-            )
-            .into_any_element(),
-        );
+                        .text_size(u(text::BODY)),
+                )
+                .into_any_element(),
+            div()
+                .text_size(u(text::SMALL))
+                .text_color(tokens.text_secondary)
+                .child(describe(&item, size))
+                .into_any_element(),
+        ];
+        let center = Button::new("center")
+            .outline()
+            .small()
+            .title("Center")
+            .disabled(is_locked)
+            .on_click(cx.listener(|this, _, _, cx| this.center_item(cx)))
+            .into_any_element();
+        let fill = Button::new("fill")
+            .outline()
+            .small()
+            .title("Fill canvas")
+            .disabled(is_locked)
+            .on_click(cx.listener(|this, _, _, cx| this.fill_canvas(cx)))
+            .into_any_element();
+        let mut place: Vec<AnyElement> = fields.place.iter().map(number).collect();
+        let mut size: Vec<AnyElement> = fields.size.iter().map(number).collect();
+        if is_wide {
+            name.extend([center, fill]);
+        } else {
+            place.push(center);
+            size.push(fill);
+        }
         let is_cropping = self.stage.read(cx).cropping;
         let is_cropped = item.crop != deck_recorder::Crop::default();
-        rows.push(
-            row(
-                "Crop %",
-                cx,
-                fields
-                    .crop
-                    .iter()
-                    .map(|field| field.render(is_locked, window, cx).into_any_element())
-                    .chain([icon_button(
-                        "crop-mode",
-                        "crop",
-                        if is_cropping {
-                            "Handles crop. Click to resize with them"
-                        } else {
-                            "Crop with the handles on the canvas (or hold Alt)"
-                        },
-                        cx,
-                    )
-                    .toggled(is_cropping)
-                    .disabled(is_locked)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.stage.update(cx, |stage, cx| {
-                            stage.cropping = !stage.cropping;
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }))
-                    .into_any_element()])
-                    .chain(is_cropped.then(|| {
-                        Button::new("reset-crop")
-                            .ghost()
-                            .small()
-                            .title("Reset")
-                            .disabled(is_locked)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.edit_selected(|item| item.crop = Default::default(), cx);
-                            }))
-                            .into_any_element()
-                    })),
-            )
-            .into_any_element(),
-        );
+        let mut crop: Vec<AnyElement> = fields.crop.iter().map(number).collect();
+        let crop_mode = toggle_button(
+            "crop-mode",
+            "crop",
+            if is_cropping {
+                "Handles crop. Click to resize with them"
+            } else {
+                "Crop with the handles on the canvas (or hold Alt)"
+            },
+            (is_cropping, !is_locked),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.stage.update(cx, |stage, cx| {
+                stage.cropping = !stage.cropping;
+                cx.notify();
+            });
+            cx.notify();
+        }));
+        crop.push(crop_mode.into_any_element());
+        if is_cropped {
+            let reset = Button::new("reset-crop")
+                .ghost()
+                .small()
+                .title("Reset")
+                .disabled(is_locked)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.edit_selected(|item| item.crop = Default::default(), cx);
+                }));
+            crop.push(reset.into_any_element());
+        }
         const FITS: [FitMode; 3] = [FitMode::Contain, FitMode::Cover, FitMode::Stretch];
         const TURNS: [Rotation; 4] = [
             Rotation::None,
@@ -505,128 +480,109 @@ impl RecorderPage {
             Rotation::ThreeQuarters,
         ];
         let page = cx.entity();
-        if !matches!(item.source, SourceSpec::Color { .. }) {
-            let fit = page.clone();
-            rows.push(
-                row(
-                    "Picture",
-                    cx,
-                    [Segmented::new(
-                        "fit",
-                        "How the picture fills its box",
-                        vec!["Fit".into(), "Fill".into(), "Stretch".into()],
-                        FITS.iter().position(|fit| *fit == item.fit),
-                    )
-                    .disabled(is_locked)
-                    .on_change(move |index, _, cx| {
-                        fit.update(cx, |page, cx| {
-                            page.edit_selected(|item| item.fit = FITS[index], cx);
-                        });
-                    })
-                    .into_any_element()],
+        let fit = Segmented::new(
+            "fit",
+            "How the picture fills its box",
+            vec!["Fit".into(), "Fill".into(), "Stretch".into()],
+            FITS.iter().position(|fit| *fit == item.fit),
+        )
+        .disabled(is_locked)
+        .on_change({
+            let page = page.clone();
+            move |index, _, cx| {
+                page.update(cx, |page, cx| {
+                    page.edit_selected(|item| item.fit = FITS[index], cx);
+                });
+            }
+        });
+        let rotation = Segmented::new(
+            "rotation",
+            "Rotation in degrees",
+            ["0\u{b0}", "90\u{b0}", "180\u{b0}", "270\u{b0}"]
+                .map(Into::into)
+                .into(),
+            TURNS.iter().position(|turn| *turn == item.rotation),
+        )
+        .disabled(is_locked)
+        .on_change(move |index, _, cx| {
+            page.update(cx, |page, cx| {
+                page.edit_selected(|item| item.rotation = TURNS[index], cx);
+            });
+        });
+        let across = toggle_button(
+            "flip-across",
+            "flip-horizontal-2",
+            "Mirror left to right",
+            (item.flip.horizontal, !is_locked),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.edit_selected(|item| item.flip.horizontal = !item.flip.horizontal, cx);
+        }));
+        let down = toggle_button(
+            "flip-down",
+            "flip-vertical-2",
+            "Mirror top to bottom",
+            (item.flip.vertical, !is_locked),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.edit_selected(|item| item.flip.vertical = !item.flip.vertical, cx);
+        }));
+        let mirror = [across.into_any_element(), down.into_any_element()];
+        let opacity = [
+            div()
+                .w(u(if is_wide { 124.0 } else { 160.0 }))
+                .when(is_locked, |this| this.opacity(DISABLED))
+                .child(
+                    Slider::new(&fields.opacity)
+                        .disabled(is_locked)
+                        .accessibility_label("Opacity"),
                 )
                 .into_any_element(),
-            );
-            rows.push(
-                row(
-                    "Rotation",
-                    cx,
-                    [
-                        Segmented::new(
-                            "rotation",
-                            "Rotation in degrees",
-                            ["0\u{b0}", "90\u{b0}", "180\u{b0}", "270\u{b0}"]
-                                .map(Into::into)
-                                .into(),
-                            TURNS.iter().position(|turn| *turn == item.rotation),
-                        )
-                        .disabled(is_locked)
-                        .on_change(move |index, _, cx| {
-                            page.update(cx, |page, cx| {
-                                page.edit_selected(|item| item.rotation = TURNS[index], cx);
-                            });
-                        })
-                        .into_any_element(),
-                        icon_button(
-                            "flip-across",
-                            "flip-horizontal-2",
-                            "Mirror left to right",
-                            cx,
-                        )
-                        .toggled(item.flip.horizontal)
-                        .disabled(is_locked)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.edit_selected(
-                                |item| item.flip.horizontal = !item.flip.horizontal,
-                                cx,
-                            );
-                        }))
-                        .into_any_element(),
-                        icon_button("flip-down", "flip-vertical-2", "Mirror top to bottom", cx)
-                            .toggled(item.flip.vertical)
-                            .disabled(is_locked)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.edit_selected(
-                                    |item| item.flip.vertical = !item.flip.vertical,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element(),
-                    ],
-                )
+            // As wide as "100%", so that nothing moves with the number.
+            div()
+                .ml(u(8.0))
+                .w(u(36.0))
+                .text_right()
+                .text_color(tokens.text_secondary)
+                .child(format!("{:.0}%", item.opacity * 100.0))
                 .into_any_element(),
-            );
+        ];
+        let corners = [number(&fields.radius)];
+
+        let mut rows = vec![row("Name", cx, name)];
+        rows.extend(self.render_source_fields(&item, window, cx));
+        // An area of one color looks the same however it is turned.
+        let has_picture = !matches!(item.source, SourceSpec::Color { .. });
+        if is_wide {
+            rows.push(pair(("Position", place), ("Size", size), None, cx));
+            rows.push(row("Crop %", cx, crop));
+            if has_picture {
+                let (fit, rotation) = (fit.into_any_element(), rotation.into_any_element());
+                rows.push(pair(
+                    ("Picture", vec![fit]),
+                    ("Rotation", vec![rotation]),
+                    None,
+                    cx,
+                ));
+            }
+            let mirror = has_picture.then(|| ("Mirror", mirror.into()));
+            let (opacity, corners) = (opacity.into(), corners.into());
+            rows.push(pair(("Opacity", opacity), ("Corners", corners), mirror, cx));
+        } else {
+            rows.push(row("Position", cx, place));
+            rows.push(row("Size", cx, size));
+            rows.push(row("Crop %", cx, crop));
+            if has_picture {
+                rows.push(row("Picture", cx, [fit.into_any_element()]));
+                rows.push(row("Rotation", cx, [rotation.into_any_element()]));
+                rows.push(row("Mirror", cx, mirror));
+            }
+            rows.push(row("Opacity", cx, opacity));
+            rows.push(row("Corners", cx, corners));
         }
-        let fields = &self.inspector;
-        rows.push(
-            row(
-                "Opacity",
-                cx,
-                [
-                    div()
-                        .w(u(176.0))
-                        .when(is_locked, |this| this.opacity(DISABLED))
-                        .child(
-                            Slider::new(&fields.opacity)
-                                .disabled(is_locked)
-                                .accessibility_label("Opacity"),
-                        )
-                        .into_any_element(),
-                    div()
-                        .text_color(tokens.text_secondary)
-                        .child(format!("{:.0}%", item.opacity * 100.0))
-                        .into_any_element(),
-                ],
-            )
-            .into_any_element(),
-        );
-        rows.push(
-            row(
-                "Corners",
-                cx,
-                [
-                    fields
-                        .radius
-                        .render(is_locked, window, cx)
-                        .into_any_element(),
-                    div()
-                        .text_color(tokens.text_tertiary)
-                        .child("px radius")
-                        .into_any_element(),
-                ],
-            )
-            .into_any_element(),
-        );
-        div()
-            .id("inspector")
-            .role(Role::Group)
-            .aria_label("Selected source")
-            .w_full()
-            .flex()
-            .flex_col()
-            .py(u(8.0))
-            .children(rows)
-            .into_any_element()
+        rows
     }
 
     /// The fields that only some kinds of sources have.
@@ -640,95 +596,93 @@ impl RecorderPage {
         let mut rows = Vec::new();
         match &item.source {
             SourceSpec::Text(source) => {
-                rows.push(
-                    row(
-                        "Text",
-                        cx,
-                        [div()
-                            .flex_1()
-                            .min_w(u(176.0))
-                            .child(
-                                Textarea::new(&fields.words)
-                                    .aria_label("Text to show")
-                                    .h(u(60.0))
-                                    .text_size(u(text::BODY)),
-                            )
-                            .into_any_element()],
-                    )
-                    .into_any_element(),
-                );
+                rows.push(row(
+                    "Text",
+                    cx,
+                    [div()
+                        .flex_1()
+                        .min_w(u(176.0))
+                        .child(
+                            Textarea::new(&fields.words)
+                                .aria_label("Text to show")
+                                .h(u(60.0))
+                                .text_size(u(text::BODY)),
+                        )
+                        .into_any_element()],
+                ));
                 let (bold, italic) = (source.bold, source.italic);
-                rows.push(
-                    row(
-                        "Font",
-                        cx,
-                        [
-                            fields
-                                .text_size
-                                .render(false, window, cx)
-                                .into_any_element(),
-                            icon_button("bold", "bold", "Bold", cx)
-                                .toggled(bold)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.edit_text(|text| text.bold = !text.bold, cx);
-                                }))
-                                .into_any_element(),
-                            icon_button("italic", "italic", "Italic", cx)
-                                .toggled(italic)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.edit_text(|text| text.italic = !text.italic, cx);
-                                }))
-                                .into_any_element(),
-                            swatch(&fields.color, "Color of the text"),
-                        ],
-                    )
-                    .into_any_element(),
-                );
+                rows.push(row(
+                    "Font",
+                    cx,
+                    [
+                        fields
+                            .text_size
+                            .render(false, window, cx)
+                            .into_any_element(),
+                        toggle_button("bold", "bold", "Bold", (bold, true), cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.edit_text(|text| text.bold = !text.bold, cx);
+                            }))
+                            .into_any_element(),
+                        toggle_button("italic", "italic", "Italic", (italic, true), cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.edit_text(|text| text.italic = !text.italic, cx);
+                            }))
+                            .into_any_element(),
+                        swatch(&fields.color, Some(source.color), "Color of the text", cx),
+                    ],
+                ));
             }
             SourceSpec::Color { .. } => {
-                rows.push(row("Color", cx, [swatch(&fields.color, "Color")]).into_any_element());
+                rows.push(row(
+                    "Color",
+                    cx,
+                    [swatch(&fields.color, color_of(&item.source), "Color", cx)],
+                ));
             }
             SourceSpec::Image { path } => {
-                rows.push(
-                    row(
-                        "File",
-                        cx,
-                        [
-                            div()
-                                .max_w(u(260.0))
-                                .truncate()
-                                .text_color(cx.tokens().text_secondary)
-                                .child(path.display().to_string())
-                                .into_any_element(),
-                            Button::new("replace-image")
-                                .outline()
-                                .small()
-                                .title("Replace\u{2026}")
-                                .on_click(cx.listener(|this, _, _, cx| this.replace_image(cx)))
-                                .into_any_element(),
-                        ],
-                    )
-                    .into_any_element(),
-                );
-            }
-            SourceSpec::Display { id } | SourceSpec::Window { id, .. } if Media::is_picker(id) => {
-                rows.push(
-                    row(
-                        "Shows",
-                        cx,
-                        [Button::new("choose-again")
+                rows.push(row(
+                    "File",
+                    cx,
+                    [
+                        div()
+                            .max_w(u(260.0))
+                            .truncate()
+                            .text_color(cx.tokens().text_secondary)
+                            .child(path.display().to_string())
+                            .into_any_element(),
+                        Button::new("replace-image")
                             .outline()
                             .small()
-                            .title(if matches!(item.source, SourceSpec::Window { .. }) {
-                                "Choose another window\u{2026}"
+                            .title("Replace\u{2026}")
+                            .on_click(cx.listener(|this, _, _, cx| this.replace_image(cx)))
+                            .into_any_element(),
+                    ],
+                ));
+            }
+            SourceSpec::Display { id } | SourceSpec::Window { id, .. } if Media::is_picker(id) => {
+                let is_unchosen = self.is_unchosen(item);
+                let item_id = item.id.clone();
+                rows.push(row(
+                    "Shows",
+                    cx,
+                    [Button::new("choose-again")
+                        .outline()
+                        .small()
+                        .title(match (is_unchosen, &item.source) {
+                            (true, source) => pick(source).1,
+                            (_, SourceSpec::Window { .. }) => "Choose another window\u{2026}",
+                            _ => "Choose another screen\u{2026}",
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_unchosen {
+                                this.choose(&item_id, cx);
                             } else {
-                                "Choose another screen\u{2026}"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.choose_again(cx)))
-                            .into_any_element()],
-                    )
-                    .into_any_element(),
-                );
+                                this.choose_again(cx);
+                            }
+                        }))
+                        .into_any_element()],
+                ));
             }
             _ => {}
         }
@@ -741,9 +695,9 @@ impl RecorderPage {
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<AnyElement> {
         let Some(scene) = self.scene() else {
-            return div().into_any_element();
+            return Vec::new();
         };
         let (canvas, fps, background) = (scene.canvas, scene.fps, scene.background);
         show_color(&self.inspector.background, background, window, cx);
@@ -786,32 +740,21 @@ impl RecorderPage {
             |page, rate, cx| page.edit_scene(|scene| scene.fps = rate, cx),
             cx,
         );
-        div()
-            .id("scene-fields")
-            .role(Role::Group)
-            .aria_label("Scene")
-            .w_full()
-            .flex()
-            .flex_col()
-            .py(u(8.0))
-            .child(row(
-                "Canvas",
-                cx,
-                [canvas.into_any_element(), fps.into_any_element()],
-            ))
-            .child(row(
-                "Backdrop",
-                cx,
-                [swatch(
-                    &self.inspector.background,
-                    "Color behind the sources",
-                )],
-            ))
-            // There is no room for it beside the scenes then.
-            .when(width < TIGHT_BELOW, |this| {
-                this.child(row("Transition", cx, [self.render_transition(cx)]))
-            })
-            .into_any_element()
+        let swatch = swatch(
+            &self.inspector.background,
+            Some(background),
+            "Color behind the sources",
+            cx,
+        );
+        let mut rows = vec![
+            row("Canvas", cx, [canvas, fps]),
+            row("Backdrop", cx, [swatch]),
+        ];
+        // There is no room for it beside the scenes then.
+        if width < TIGHT_BELOW {
+            rows.push(row("Transition", cx, [self.render_transition(cx)]));
+        }
+        rows
     }
 
     /// Changes the size of the canvas and everything on it with it.
@@ -892,19 +835,23 @@ impl RecorderPage {
 }
 
 /// A name and what belongs to it, which goes on in the next line where there is no room.
-fn row(label: &'static str, cx: &App, controls: impl IntoIterator<Item = AnyElement>) -> Div {
+fn group(
+    label: &'static str,
+    width: f32,
+    controls: impl IntoIterator<Item = AnyElement>,
+    cx: &App,
+) -> Div {
     div()
-        .w_full()
         .flex()
         .items_start()
         .gap(u(8.0))
-        .px(u(ROW_INSET))
-        .py(u(4.0))
         .child(
             div()
-                .w(u(LABEL))
+                .w(u(width))
+                .h(u(LINE))
                 .flex_none()
-                .line_height(u(24.0))
+                .flex()
+                .items_center()
                 .text_color(cx.tokens().text_secondary)
                 .child(label),
         )
@@ -914,16 +861,72 @@ fn row(label: &'static str, cx: &App, controls: impl IntoIterator<Item = AnyElem
                 .min_w_0()
                 .flex()
                 .flex_wrap()
-                .items_center()
-                .gap(u(8.0))
-                .min_h(u(24.0))
-                .children(controls),
+                .gap(u(4.0))
+                .children(controls.into_iter().map(|control| {
+                    // Also in the first of several lines the name is beside its middle.
+                    div()
+                        .min_h(u(LINE))
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .child(control)
+                })),
         )
 }
 
-fn swatch(picker: &Entity<ColorPickerState>, label: &'static str) -> AnyElement {
-    ColorPicker::new(picker)
-        .small()
-        .accessibility_label(label)
+fn row(
+    label: &'static str,
+    cx: &App,
+    controls: impl IntoIterator<Item = AnyElement>,
+) -> AnyElement {
+    group(label, LABEL, controls, cx)
+        .w_full()
+        .px(u(ROW_INSET))
+        .py(u(2.0))
+        .into_any_element()
+}
+
+type Part = (&'static str, Vec<AnyElement>);
+
+/// Two or three names in one row.
+fn pair(first: Part, second: Part, third: Option<Part>, cx: &App) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .gap(u(20.0))
+        .px(u(ROW_INSET))
+        .py(u(2.0))
+        .child(group(first.0, LABEL, first.1, cx).w(u(COLUMN)).flex_none())
+        .child(group(second.0, SECOND_LABEL, second.1, cx).flex_none())
+        .children(third.map(|(name, controls)| group(name, 40.0, controls, cx).flex_none()))
+        .into_any_element()
+}
+
+/// A color with its value, as nobody can tell a dark one from the window behind it.
+fn swatch(
+    picker: &Entity<ColorPickerState>,
+    color: Option<Rgb>,
+    label: &'static str,
+    cx: &App,
+) -> AnyElement {
+    let tokens = cx.tokens();
+    let value = color.map(|color| color.to_string()).unwrap_or_default();
+    div()
+        .flex()
+        .items_center()
+        .gap(u(8.0))
+        .child(
+            div()
+                .rounded(px(radius::SMALL + 1.0))
+                .border_1()
+                .border_color(tokens.outline)
+                .hover(|style| style.border_color(tokens.text_secondary))
+                .child(
+                    ColorPicker::new(picker)
+                        .small()
+                        .accessibility_label(format!("{label}: {value}")),
+                ),
+        )
+        .child(div().text_color(tokens.text_secondary).child(value))
         .into_any_element()
 }

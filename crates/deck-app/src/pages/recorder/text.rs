@@ -1,7 +1,9 @@
 //! Names, numbers and times as the page shows them.
 
 use deck_core::media::SourceKind;
-use deck_recorder::{Backend, EncoderPreference, Scene, SceneItem, SourceSpec, TrackKind};
+use deck_recorder::{
+    Backend, EncoderPreference, Scene, SceneItem, SourceSpec, TrackKind, local_time,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// "0:42", "1:02:03".
@@ -34,6 +36,17 @@ pub fn count(count: usize, one: &str) -> String {
         format!("1 {one}")
     } else {
         format!("{count} {one}s")
+    }
+}
+
+/// "24 Dec, 21:14" in the local time zone, with the year if it is not this one.
+pub fn moment(unix_ms: u64, now: SystemTime) -> String {
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let year = |ms| local_time(ms, "%Y");
+    if year(unix_ms) == year(now.as_millis() as u64) {
+        local_time(unix_ms, "%-d %b, %H:%M")
+    } else {
+        local_time(unix_ms, "%-d %b %Y, %H:%M")
     }
 }
 
@@ -121,6 +134,14 @@ pub const fn source_kind(source: &SourceSpec) -> &'static str {
         SourceSpec::TestPattern { .. } => "Test pattern",
         SourceSpec::DiscordCamera { .. } => "Discord camera",
         SourceSpec::DiscordStream { .. } => "Discord stream",
+    }
+}
+
+/// What the desktop asks for, and the button for it.
+pub const fn pick(source: &SourceSpec) -> (&'static str, &'static str) {
+    match source {
+        SourceSpec::Window { .. } => ("window", "Choose a window\u{2026}"),
+        _ => ("screen", "Choose a screen\u{2026}"),
     }
 }
 
@@ -237,6 +258,14 @@ mod tests {
     }
 
     #[test]
+    fn moments_have_a_year_only_if_it_is_another_one() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_798_100_000);
+        let near = moment(1_798_000_000_000, now);
+        assert!(near.contains(" Dec, ") && !near.contains("2026"), "{near}");
+        assert!(moment(1_700_000_000_000, now).contains(" Nov 2023, "));
+    }
+
+    #[test]
     fn volumes_survive_the_way_to_decibels_and_back() {
         for gain in [0.1, 0.5, 1.0, 2.0] {
             assert!((from_db(to_db(gain)) - gain).abs() < 1e-4);
@@ -296,6 +325,8 @@ mod tests {
             include_str!("output.rs"),
             include_str!("recordings.rs"),
             include_str!("widgets.rs"),
+            include_str!("add.rs"),
+            include_str!("undo.rs"),
         ];
         let mut names: Vec<&str> = [
             SourceKind::Display,
@@ -314,8 +345,10 @@ mod tests {
         .into();
         names.extend(["tv-minimal", "mic", "volume-2", "screen-share", "webcam"]);
         for source in sources {
-            for part in source.split("icon(\"").skip(1) {
-                names.extend(part.split('"').next());
+            for start in ["icon(\"", "EmptyState::new(\"", "Lead::Icon(\"", "icon: \""] {
+                for part in source.split(start).skip(1) {
+                    names.extend(part.split('"').next());
+                }
             }
         }
         for name in names {

@@ -1,10 +1,13 @@
 //! What has been recorded: the folders of the recorder, and those of the Discord call recorder.
 
+use super::text::moment;
 use deck_recorder::{MANIFEST_FILE, Manifest};
 use deck_sunbird::SunbirdSettings;
 use deck_sunbird::recordings::Library;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 /// A recording in the list.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,32 +19,40 @@ pub struct Session {
     pub bytes: u64,
     /// Whether the Discord call recorder made it, which it belongs to.
     pub is_foreign: bool,
+    /// The files that are there, by the name in the manifest, and their sizes.
+    files: HashMap<String, u64>,
 }
 
 impl Session {
     fn load(folder: PathBuf, is_foreign: bool) -> Result<Self, String> {
         let manifest = Manifest::load(&folder)
             .map_err(|error| format!("{} cannot be read: {error}", folder.display()))?;
-        let tracks: u64 = manifest.tracks.iter().map(|track| track.bytes).sum();
         let program = manifest.program.iter().flat_map(|program| {
             let more = program.more_files.iter();
             std::iter::once(&program.file).chain(more)
         });
-        let program: u64 = program
-            .filter_map(|file| inside(&folder, file))
-            .filter_map(|file| file.metadata().ok())
-            .map(|file| file.len())
-            .sum();
+        let size = |name: &String| {
+            let data = inside(&folder, name)?.metadata().ok()?;
+            data.is_file().then(|| (name.clone(), data.len()))
+        };
+        let program: HashMap<String, u64> = program.filter_map(size).collect();
+        let others = manifest.full_audio.iter();
+        let others = others.chain(manifest.tracks.iter().map(|track| &track.file));
+        let tracks: u64 = manifest.tracks.iter().map(|track| track.bytes).sum();
+        let mut files: HashMap<String, u64> = others.filter_map(size).collect();
+        let bytes = tracks + program.values().sum::<u64>();
+        files.extend(program);
         Ok(Self {
-            bytes: tracks + program,
+            bytes,
+            files,
             folder,
             manifest,
             is_foreign,
         })
     }
 
-    /// What it is called: the call it recorded, or its folder.
-    pub fn title(&self) -> String {
+    /// The call it recorded, if it was one with a name.
+    pub fn place(&self) -> Option<String> {
         let call = &self.manifest.call;
         let place = [&call.guild_name, &call.channel_name, &call.peer_username];
         let place: Vec<&str> = place
@@ -49,12 +60,25 @@ impl Session {
             .map(|name| name.trim())
             .filter(|name| !name.is_empty())
             .collect();
-        if place.is_empty() {
-            let name = self.folder.file_name().unwrap_or_default();
-            name.to_string_lossy().into_owned()
-        } else {
-            place.join(" / ")
-        }
+        (!place.is_empty()).then(|| place.join(" / "))
+    }
+
+    /// What it is called: the call it recorded, or what it is and when it was made.
+    pub fn title(&self, now: SystemTime) -> String {
+        self.place().unwrap_or_else(|| {
+            let kind = if self.is_replay() {
+                "Replay"
+            } else {
+                "Recording"
+            };
+            format!("{kind}, {}", moment(self.manifest.created_unix_ms, now))
+        })
+    }
+
+    /// The name of its folder.
+    pub fn folder_name(&self) -> String {
+        let name = self.folder.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     }
 
     pub fn is_replay(&self) -> bool {
@@ -70,13 +94,18 @@ impl Session {
             .into_iter()
             .chain(audio)
             .chain(tracks)
-            .filter_map(|file| inside(&self.folder, file))
-            .find(|file| file.is_file())
+            .find_map(|file| self.file(file))
     }
 
-    /// The file of a track.
+    /// The file of a track, if it was there when the list was made.
     pub fn file(&self, name: &str) -> Option<PathBuf> {
-        inside(&self.folder, name).filter(|file| file.is_file())
+        self.size(name)?;
+        inside(&self.folder, name)
+    }
+
+    /// The size of a file.
+    pub fn size(&self, name: &str) -> Option<u64> {
+        self.files.get(name).copied()
     }
 }
 
@@ -198,8 +227,15 @@ pub(crate) mod tests {
         std::fs::write(own.join("broken").join(MANIFEST_FILE), "{").unwrap();
 
         let found = Sessions::scan(&own, &calls(&other));
-        let titles: Vec<_> = found.list.iter().map(Session::title).collect();
-        assert_eq!(titles, ["Guild", "Friends", "first"]);
+        let titles: Vec<_> = found
+            .list
+            .iter()
+            .map(|session| session.title(SystemTime::now()))
+            .collect();
+        assert_eq!(titles[..2], ["Guild", "Friends"]);
+        // Without a call: what it is, and when it was made.
+        assert!(titles[2].starts_with("Recording, "), "{titles:?}");
+        assert_eq!(found.list[2].folder_name(), "first");
         let foreign: Vec<_> = found
             .list
             .iter()
@@ -209,6 +245,11 @@ pub(crate) mod tests {
         assert_eq!(found.list[0].bytes, 100);
         assert!(found.list[0].main_file().unwrap().ends_with("program.mkv"));
         assert_eq!(found.problems.len(), 1);
+        // What is there was looked up while the list was made, not while it is drawn.
+        std::fs::remove_file(own.join("Guild/nested/program.mkv")).unwrap();
+        assert_eq!(found.list[0].size("program.mkv"), Some(100));
+        assert!(found.list[0].main_file().is_some());
+        assert_eq!(found.list[0].size("other.mkv"), None);
         // The same folder for both is listed once, as our own.
         let found = Sessions::scan(&own, &calls(&own));
         assert_eq!(found.list.len(), 2);

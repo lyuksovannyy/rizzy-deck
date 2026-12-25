@@ -5,6 +5,7 @@
 //! the sound, the output and the recordings. Recording itself needs none of it: the commands and
 //! their shortcuts belong to the service.
 
+mod add;
 mod audio;
 mod avatars;
 mod geometry;
@@ -17,31 +18,45 @@ mod sources;
 mod stage;
 mod studio;
 mod text;
+mod undo;
 mod widgets;
 
 pub(crate) use text::avatar_hash;
 
+use self::add::Adder;
 use self::audio::AudioPanel;
 use self::avatars::Avatars;
 use self::inspector::Inspector;
 use self::output::OutputPanel;
 use self::recordings::Recordings;
 use self::stage::{Message, Stage, StageEvent};
+use self::studio::Section;
+use self::undo::{Gone, Undo};
+use self::widgets::{FocusRows, Titled as _};
 use super::Page;
 use crate::bridge;
 use crate::mod_key;
-use crate::services::{Media, MediaSource, ServiceError, ServiceId, Services};
+use crate::services::{
+    Diagnostic, DialogHold, Media, MediaSource, Request, ServiceError, ServiceId, Services,
+};
 use crate::theme::{ActiveTokens as _, text as size, u};
 use crate::ui::{EmptyState, PageScaffold};
+use deck_core::command::CommandId;
 use deck_core::media::SourceId;
+use deck_core::platform::Platform;
 use deck_recorder::{
-    ItemId, Phase, RecorderEvent, RecorderHandle, RecorderSettings, RecorderState, RecordingSetup,
-    Scene, SceneCollection, SceneId, SceneItem, SourceSpec, SourceStatus, StartOptions,
+    IsoMedia, ItemId, Phase, RecorderEvent, RecorderHandle, RecorderSettings, RecorderState,
+    RecordingSetup, Scene, SceneCollection, SceneId, SceneItem, SourceError, SourceSpec,
+    SourceStatus, StartOptions,
 };
 use deck_sunbird::protocol::{Call, Participant};
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 /// How often the page looks how the sources of the scene are doing.
@@ -52,10 +67,14 @@ actions!(
     [
         /// Starts or stops the recording.
         ToggleRecording,
+        /// Pauses the recording, or goes on.
+        TogglePause,
         /// Sets a mark in the recording.
         SetMark,
         /// Copies the selected source.
         DuplicateItem,
+        /// Brings back what was removed last.
+        UndoRemoval,
     ]
 );
 
@@ -74,6 +93,9 @@ pub enum Tab {
     Sources,
     Audio,
     Output,
+    /// The inspector, where there is no room for it below the canvas. The same as
+    /// [`Tab::Sources`] elsewhere.
+    Properties,
 }
 
 /// The page's view.
@@ -97,10 +119,15 @@ pub struct RecorderPage {
     unshaped: HashSet<ItemId>,
     /// Choices the user has asked for, so that the dialog of the desktop is no surprise.
     asked: HashSet<SourceId>,
+    /// Keeps other dialogs closed while the page is on the screen.
+    hold: Option<DialogHold>,
+    /// What is wrong with the recorder, the screens and the virtual camera.
+    problems: Vec<Diagnostic>,
+    /// The global shortcuts of the recorder's commands, as the user reads them.
+    shortcuts: HashMap<&'static str, String>,
+    undo: Option<Undo>,
     renaming: Option<SceneId>,
     scene_name: Entity<InputState>,
-    /// A size or frame rate that waits for the end of the recording.
-    is_format_deferred: bool,
     listed: Vec<MediaSource>,
     people: Vec<Participant>,
     call: Option<Call>,
@@ -111,8 +138,30 @@ pub struct RecorderPage {
     recordings: Recordings,
     is_shown: bool,
     focus: FocusHandle,
+    /// Gets the keyboard as soon as the page is drawn.
+    next_focus: Option<FocusHandle>,
+    scenes_focus: FocusHandle,
+    items_focus: FocusHandle,
+    adder: Adder,
+    /// The selected row, the active scene or the entry to add has to come into view.
+    reveal_item: bool,
+    reveal_scene: bool,
+    /// The list of sources had the keyboard when it was drawn last.
+    had_keys: bool,
+    side_rows: FocusRows,
+    inspector_rows: FocusRows,
+    scenes_scroll: ScrollHandle,
     side_scroll: ScrollHandle,
+    inspector_scroll: ScrollHandle,
     main_scroll: ScrollHandle,
+    /// Whether scenes are out of sight at the left and at the right.
+    scenes_hidden: Rc<Cell<(bool, bool)>>,
+    /// The height below the toolbar in design pixels, as it was drawn last.
+    room: Rc<Cell<f32>>,
+    /// The window is so low that everything is in one column that scrolls.
+    is_one_scroll: bool,
+    /// The parts that are not drawn again for every picture of the preview.
+    sections: [Entity<Section>; 3],
     /// Follows the recorder's events. Replaced when it starts again.
     _events: Option<Task<()>>,
     /// Runs while the page is on the screen.
@@ -127,8 +176,10 @@ impl Page for RecorderPage {
     fn install(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new(mod_key!("r"), ToggleRecording, Some("Recorder")),
+            KeyBinding::new(mod_key!("p"), TogglePause, Some("Recorder")),
             KeyBinding::new(mod_key!("b"), SetMark, Some("Recorder")),
             KeyBinding::new(mod_key!("d"), DuplicateItem, Some("Recorder")),
+            KeyBinding::new(mod_key!("z"), UndoRemoval, Some("Recorder")),
         ]);
     }
 
@@ -140,9 +191,24 @@ impl Page for RecorderPage {
         let scene_name = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe(&scene_name, |this, field, event, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.next_focus = Some(this.scenes_focus.clone());
+                }
                 let name = field.read(cx).value().trim().to_owned();
                 this.finish_renaming(Some(name), cx);
             }
+        })
+        .detach();
+
+        // What has the keyboard may go away by itself, as the row of somebody who leaves the call.
+        cx.on_focus_lost(window, |_, window, cx| {
+            let lost = window.focused(cx);
+            // Whoever gets it as planned gets it before this.
+            cx.defer_in(window, move |this, window, cx| {
+                if this.is_shown && this.next_focus.is_none() && window.focused(cx) == lost {
+                    this.fallback_focus().focus(window, cx);
+                }
+            });
         })
         .detach();
 
@@ -183,14 +249,21 @@ impl Page for RecorderPage {
             |this: &mut Self, _, cx| this.follow_call(cx),
         )
         .detach();
-        bridge::deliver(services.camera.subscribe(), cx, |_: &mut Self, _, cx| {
+        bridge::deliver(services.camera.subscribe(), cx, |this: &mut Self, _, cx| {
+            this.ask_if_used(cx);
             cx.notify();
         })
         .detach();
         bridge::deliver(
             services.diagnostics.subscribe(),
             cx,
-            |_: &mut Self, _, cx| cx.notify(),
+            |this: &mut Self, _, cx| this.follow_problems(cx),
+        )
+        .detach();
+        bridge::deliver(
+            services.shortcuts.subscribe(),
+            cx,
+            |this: &mut Self, _, cx| this.follow_shortcuts(cx),
         )
         .detach();
         let (avatars, arrivals) = Avatars::new(!cfg!(any(test, feature = "test-support")));
@@ -216,9 +289,12 @@ impl Page for RecorderPage {
             statuses: HashMap::new(),
             unshaped: HashSet::new(),
             asked: HashSet::new(),
+            hold: None,
+            problems: Vec::new(),
+            shortcuts: HashMap::new(),
+            undo: None,
             renaming: None,
             scene_name,
-            is_format_deferred: false,
             listed: Vec::new(),
             people: Vec::new(),
             call: None,
@@ -229,19 +305,45 @@ impl Page for RecorderPage {
             recordings: Recordings::default(),
             is_shown: false,
             focus: cx.focus_handle(),
+            next_focus: None,
+            scenes_focus: widgets::list_focus(cx),
+            items_focus: widgets::list_focus(cx),
+            adder: Adder::new(cx),
+            reveal_item: false,
+            reveal_scene: true,
+            had_keys: false,
+            side_rows: FocusRows::default(),
+            inspector_rows: FocusRows::default(),
+            scenes_scroll: ScrollHandle::new(),
             side_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
             main_scroll: ScrollHandle::new(),
+            scenes_hidden: Rc::default(),
+            room: Rc::default(),
+            is_one_scroll: false,
+            sections: [
+                Self::render_scenes,
+                Self::render_side,
+                Self::render_inspector_section,
+            ]
+            .map(|render: studio::RenderSection| {
+                let page = cx.entity();
+                cx.new(|cx| Section::new(&page, render, cx))
+            }),
             _events: None,
             _poll: None,
             services,
         };
         this.connect(cx);
+        this.follow_problems(cx);
+        this.follow_shortcuts(cx);
         this
     }
 
     fn shown(&mut self, visible: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.is_shown = visible;
         if visible {
+            self.hold = Some(self.media().hold_dialogs());
             self.media().refresh();
             self.list_sources(cx);
             self.follow_call(cx);
@@ -256,8 +358,15 @@ impl Page for RecorderPage {
             }));
         } else {
             self._poll = None;
+            self.next_focus = None;
+            self.let_go();
         }
         self.follow_view(cx);
+        if !visible {
+            // The preview has let go of its sources, so nothing opens now.
+            self.hold = None;
+            self.asked.clear();
+        }
     }
 
     fn initial_focus(&self) -> Option<FocusHandle> {
@@ -294,20 +403,75 @@ impl RecorderPage {
 
     fn on_recorder(&mut self, event: RecorderEvent, cx: &mut Context<Self>) {
         match event {
-            RecorderEvent::State(state) => self.state = *state,
-            RecorderEvent::SceneChanged(_) => self.scenes_changed(cx),
+            RecorderEvent::State(state) => {
+                self.state = *state;
+                self.ask_if_used(cx);
+            }
+            RecorderEvent::SceneChanged(_) => {
+                self.reveal_scene = true;
+                self.scenes_changed(cx);
+            }
             RecorderEvent::SourceFailed { .. } => self.poll(cx),
-            RecorderEvent::FormatDeferred { .. } => self.is_format_deferred = true,
-            RecorderEvent::Finished { .. } => {
-                self.is_format_deferred = false;
+            RecorderEvent::Finished { .. } | RecorderEvent::ReplaySaved { .. } => {
                 self.scan_recordings(cx);
             }
-            RecorderEvent::ReplaySaved { .. } => self.scan_recordings(cx),
             RecorderEvent::Started { .. }
+            | RecorderEvent::FormatDeferred { .. }
             | RecorderEvent::Marked { .. }
             | RecorderEvent::EncoderReplaced { .. }
             | RecorderEvent::LowDiskSpace { .. }
             | RecorderEvent::Failed { .. } => {}
+        }
+    }
+
+    fn follow_problems(&mut self, cx: &mut Context<Self>) {
+        let all = self.services.diagnostics.list().into_iter();
+        self.problems = all
+            .filter(|problem| {
+                matches!(
+                    problem.service,
+                    ServiceId::Recorder | ServiceId::Capture | ServiceId::VirtualCamera
+                )
+            })
+            .collect();
+        cx.notify();
+    }
+
+    fn follow_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let commands = [
+            "recorder.toggle",
+            "recorder.pause",
+            "recorder.mark",
+            "recorder.save_replay",
+            "vcam.toggle",
+        ];
+        let known = commands.into_iter().filter_map(|command| {
+            let shortcut = self.services.shortcuts.of(&CommandId::new(command))?;
+            Some((command, shortcut.display_for(Platform::current())))
+        });
+        self.shortcuts = known.collect();
+        cx.notify();
+    }
+
+    /// Whether recordings are impossible for want of ffmpeg.
+    fn lacks_ffmpeg(&self) -> bool {
+        let mut problems = self.problems.iter();
+        problems.any(|problem| problem.service == ServiceId::Recorder && problem.key == "ffmpeg")
+    }
+
+    /// Gives this the keyboard with the next picture.
+    fn focus_on(&mut self, focus: &FocusHandle, cx: &mut Context<Self>) {
+        self.next_focus = Some(focus.clone());
+        cx.notify();
+    }
+
+    /// Who gets the keyboard when what had it is gone.
+    fn fallback_focus(&self) -> FocusHandle {
+        let is_open = self.view == View::Studio;
+        if is_open && self.tab == Tab::Output && self.output.is_choosing() {
+            self.output.files_focus()
+        } else {
+            self.focus.clone()
         }
     }
 
@@ -381,6 +545,7 @@ impl RecorderPage {
         self.tab = tab;
         self.adding = false;
         self.audio.adding = false;
+        self.output.is_choosing = false;
         self.side_scroll.set_offset(point(px(0.0), px(0.0)));
         self.follow_view(cx);
     }
@@ -408,72 +573,150 @@ impl RecorderPage {
         if self.selected_item().is_none() {
             self.selected = None;
         }
+        self.ask_if_used(cx);
         self.sync_stage(cx);
         self.poll(cx);
         cx.notify();
     }
 
     /// The items that would open a dialog of the desktop nobody asked for.
-    fn unchosen(&self) -> Vec<SourceId> {
+    fn unchosen_items(&self) -> Vec<&SceneItem> {
         let items = self.scene().into_iter().flat_map(|scene| &scene.items);
-        items
-            .filter(|item| item.visible)
-            .filter_map(|item| match &item.source {
-                SourceSpec::Display { id } | SourceSpec::Window { id, .. } => Some(id),
-                _ => None,
-            })
-            .filter(|id| !self.asked.contains(id) && !self.media().remembers_choice(id))
-            .cloned()
-            .collect()
+        items.filter(|item| self.is_unchosen(item)).collect()
+    }
+
+    /// Whether the user has yet to pick a screen or window for this item.
+    fn is_unchosen(&self, item: &SceneItem) -> bool {
+        let (SourceSpec::Display { id } | SourceSpec::Window { id, .. }) = &item.source else {
+            return false;
+        };
+        let status = self.statuses.get(&item.id);
+        if self.media().remembers_choice(id) || status.is_some_and(|status| status.live) {
+            return false;
+        }
+        // The dialog was closed without an answer.
+        let is_refused = status
+            .and_then(|status| status.error.as_ref())
+            .is_some_and(|error| {
+                matches!(error, SourceError::Denied(_)) && !Media::is_not_chosen(error)
+            });
+        is_refused || !self.asked.contains(id)
     }
 
     /// Whether the scene waits for the user to pick a screen or window.
     pub fn needs_choice(&self) -> bool {
-        // A source that is open already, for a recording, has been picked.
-        self.unchosen().iter().any(|id| {
-            let mut items = self.scene().into_iter().flat_map(|scene| &scene.items);
-            !items.any(|item| {
-                matches!(&item.source, SourceSpec::Display { id: other } | SourceSpec::Window { id: other, .. } if other == id)
-                    && self.statuses.get(&item.id).is_some_and(|status| status.live)
+        self.unchosen_items().iter().any(|item| item.visible)
+    }
+
+    /// Lets the desktop ask what a source shows.
+    fn ask_for(&mut self, source: &SourceSpec) {
+        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = source {
+            self.asked.insert(id.clone());
+            if let Some(hold) = &self.hold {
+                hold.allow(id.clone());
+            }
+            if let Ok(recorder) = &self.recorder {
+                recorder.retry_source(source);
+            }
+        }
+    }
+
+    /// Asks for one item, which the user has pressed the button of.
+    fn choose(&mut self, item: &ItemId, cx: &mut Context<Self>) {
+        let mut items = self.scene().into_iter().flat_map(|scene| &scene.items);
+        if let Some(source) = items.find(|other| other.id == *item) {
+            let source = source.source.clone();
+            self.ask_for(&source);
+        }
+        self.statuses.remove(item);
+        self.sync_stage(cx);
+        cx.notify();
+    }
+
+    /// Asks for everything that is recorded or shown to others and has nothing chosen, once.
+    fn ask_if_used(&mut self, cx: &mut Context<Self>) {
+        let is_used = self.is_recording() || self.state.replay.active;
+        if self.hold.is_some() && (is_used || self.services.camera.is_on()) {
+            self.ask_for_all(cx);
+        }
+    }
+
+    fn ask_for_all(&mut self, cx: &mut Context<Self>) {
+        let is_open = |id: &SourceId| self.asked.contains(id) || self.media().remembers_choice(id);
+        let shown = self.scene().into_iter().flat_map(|scene| &scene.items);
+        let shown = shown.filter(|item| item.visible).map(|item| &item.source);
+        let has_files = self.settings.record_sources || self.settings.replay_sources;
+        let apart = self.setup.sources.iter().filter(|_| has_files);
+        let apart = apart.filter_map(|source| match &source.media {
+            IsoMedia::Video { source, .. } => Some(source),
+            IsoMedia::Audio { .. } => None,
+        });
+        let wanted: Vec<SourceSpec> = shown
+            .chain(apart)
+            .filter(|source| match source {
+                SourceSpec::Display { id } | SourceSpec::Window { id, .. } => !is_open(id),
+                _ => false,
             })
-        })
+            .cloned()
+            .collect();
+        for source in &wanted {
+            self.ask_for(source);
+        }
+        if !wanted.is_empty() {
+            self.sync_stage(cx);
+            cx.notify();
+        }
     }
 
     fn stage_message(&self) -> Option<Message> {
-        if self.needs_choice() {
-            return Some(Message {
-                icon: "monitor",
-                title: "Nothing chosen to capture yet".into(),
-                text: "Your desktop asks which screen or window this scene may show. It \
-                       remembers the answer."
-                    .into(),
-                action: Some("Choose\u{2026}".into()),
-            });
-        }
         let scene = self.scene()?;
         if scene.items.is_empty() {
             return Some(Message {
                 icon: "layers",
                 title: "This scene is empty".into(),
-                text: "Add a screen, a window, a camera, or something else to show.".into(),
+                text: "Add a screen, a window, a camera or a picture.".into(),
                 action: (!self.adding || self.tab != Tab::Sources).then(|| "Add source".into()),
             });
         }
-        if scene.items.iter().all(|item| !item.visible) {
+        let mut visible = scene.items.iter().filter(|item| item.visible);
+        let Some(first) = visible.next() else {
             return Some(Message {
                 icon: "eye-off",
                 title: "Everything in this scene is hidden".into(),
                 text: SharedString::default(),
                 action: None,
             });
-        }
-        None
+        };
+        // With others beside it, it is asked for in its own place.
+        (visible.next().is_none() && self.is_unchosen(first)).then(|| {
+            let what = text::pick(&first.source);
+            Message {
+                icon: text::source_icon(&first.source),
+                title: format!(
+                    "\u{201c}{}\u{201d} shows nothing yet",
+                    text::item_name(first)
+                )
+                .into(),
+                text: format!(
+                    "Your desktop asks which {} it may show, and remembers the answer.",
+                    what.0
+                )
+                .into(),
+                action: Some(what.1.into()),
+            }
+        })
     }
 
     fn sync_stage(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.is_shown && self.view == View::Studio && !self.needs_choice();
+        let wanted = self.is_shown && self.view == View::Studio;
         let recorder = self.recorder.as_ref().ok().filter(|_| wanted).cloned();
         let message = self.stage_message();
+        let unchosen: Vec<ItemId> = if message.is_some() {
+            Vec::new()
+        } else {
+            let items = self.unchosen_items().into_iter();
+            items.map(|item| item.id.clone()).collect()
+        };
         let scene = self.scene().cloned();
         let selected = self.selected.clone();
         let source_size = (selected.as_ref())
@@ -483,6 +726,7 @@ impl RecorderPage {
             stage.set_scene(scene, selected);
             stage.set_source_size(source_size);
             stage.set_message(message);
+            stage.set_unchosen(unchosen);
             if stage.has_preview() != recorder.is_some() || recorder.is_none() {
                 stage.set_recorder(recorder, cx);
             }
@@ -497,19 +741,17 @@ impl RecorderPage {
                 let new = item.clone();
                 self.edit_item(&item.id, move |item| *item = *new, cx);
             }
-            StageEvent::Remove(item) => self.remove_item(&item.clone(), cx),
+            StageEvent::Remove(item) => {
+                self.remove_item(item, cx);
+            }
+            StageEvent::Choose(item) => self.choose(item, cx),
             StageEvent::Act => {
-                if self.needs_choice() {
-                    let ids = self.unchosen();
-                    self.asked.extend(ids);
-                    self.sync_stage(cx);
-                    self.retry_failed();
-                } else {
-                    self.open_tab(Tab::Sources, cx);
-                    self.adding = true;
-                    self.sync_stage(cx);
+                let mut items = self.unchosen_items().into_iter();
+                let unchosen = items.find(|item| item.visible).map(|item| item.id.clone());
+                match unchosen {
+                    Some(item) => self.choose(&item, cx),
+                    None => self.open_add_source(cx),
                 }
-                cx.notify();
             }
         }
     }
@@ -544,22 +786,11 @@ impl RecorderPage {
         cx.notify();
     }
 
-    /// Tries the sources that failed or were refused again.
-    fn retry_failed(&self) {
-        let (Ok(recorder), Some(scene)) = (&self.recorder, self.scene()) else {
-            return;
-        };
-        for item in &scene.items {
-            let status = self.statuses.get(&item.id);
-            if status.is_some_and(|status| status.error.is_some()) {
-                recorder.retry_source(&item.source);
-            }
-        }
-    }
-
     /// Selects an item of the scene.
     pub fn select(&mut self, item: Option<ItemId>, cx: &mut Context<Self>) {
         self.selected = item;
+        // The canvas scrolls with the list there, and would leave from under the pointer.
+        self.reveal_item = !self.is_one_scroll;
         self.sync_stage(cx);
         cx.notify();
     }
@@ -661,6 +892,7 @@ impl RecorderPage {
         let id = scene.id.clone();
         self.edit_scenes(|scenes| scenes.scenes.push(scene), cx);
         self.switch_scene(&id, cx);
+        self.reveal_scene = true;
         self.rename_scene(&id, window, cx);
     }
 
@@ -702,22 +934,31 @@ impl RecorderPage {
         if self.scenes.scenes.len() < 2 {
             return;
         }
-        let mut gone = Vec::new();
+        let was_active = self.scenes.active == *id;
+        let mut gone = None;
         self.edit_scenes(
             |scenes| {
                 let Some(at) = scenes.scenes.iter().position(|scene| scene.id == *id) else {
                     return;
                 };
-                gone = scenes.scenes.remove(at).items;
-                if scenes.active == *id {
+                let scene = Box::new(scenes.scenes.remove(at));
+                if was_active {
                     let next = at.min(scenes.scenes.len() - 1);
                     scenes.active = scenes.scenes[next].id.clone();
                 }
+                gone = Some(Gone::Scene {
+                    at,
+                    scene,
+                    was_active,
+                });
             },
             cx,
         );
-        for item in &gone {
-            self.forget_choice(&item.source);
+        if let Some(gone) = gone {
+            self.reveal_scene = true;
+            self.offer_undo(gone, cx);
+            let focus = self.scenes_focus.clone();
+            self.focus_on(&focus, cx);
         }
     }
 
@@ -762,9 +1003,11 @@ impl RecorderPage {
     pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         if let Ok(recorder) = &self.recorder {
             // A failure is told by the service.
+            let recorder = recorder.clone();
             if recorder.is_recording() {
                 drop(recorder.stop());
             } else {
+                self.ask_for_all(cx);
                 drop(recorder.start(StartOptions::default()));
             }
             self.state = recorder.state();
@@ -776,18 +1019,69 @@ impl RecorderPage {
         self.state.phase != Phase::Idle
     }
 
-    /// Forgets what the user picked for a source that no scene has any more.
+    /// Forgets what the user picked for a source that no scene and no separate file has any more.
     fn forget_choice(&mut self, source: &SourceSpec) {
         let (SourceSpec::Display { id } | SourceSpec::Window { id, .. }) = source else {
             return;
         };
         let mut items = self.scenes.scenes.iter().flat_map(|scene| &scene.items);
-        if !Media::is_picker(id) || items.any(|item| item.source == *source) {
+        let mut apart = self.setup.sources.iter();
+        if !Media::is_picker(id)
+            || items.any(|item| item.source == *source)
+            || apart.any(|other| output::shows(other, source))
+        {
             return;
         }
         self.asked.remove(id);
         if let Err(error) = self.media().forget_choice(id) {
             log::warn!("the choice for {id} is still known: {error}");
+        }
+    }
+
+    /// How often the scenes, the panel and the inspector were drawn, for tests.
+    pub fn section_renders(&self, cx: &App) -> usize {
+        let sections = self.sections.iter();
+        sections.map(|section| section.read(cx).renders()).sum()
+    }
+
+    /// Why there is no studio.
+    fn render_unavailable(&self, error: &ServiceError) -> EmptyState {
+        let settings = || {
+            Button::new("recorder-settings")
+                .outline()
+                .title("Open recorder settings")
+                .on_click(|_, _, cx| {
+                    let request = Request::OpenSetting(Some("recorder.ffmpeg_path".into()));
+                    Services::global(cx).request(request);
+                })
+        };
+        match error {
+            ServiceError::Starting(_) => {
+                EmptyState::new(Self::ICON, "The recorder is starting\u{2026}", "")
+            }
+            ServiceError::Unavailable { problem, fix, .. } => {
+                let mut problems = self.problems.iter();
+                let known = problems.find(|problem| problem.service == ServiceId::Recorder);
+                let (problem, fix) =
+                    known.map_or((problem, fix), |known| (&known.problem, &known.fix));
+                let text = match fix {
+                    Some(fix) => format!("{problem}\n{fix}"),
+                    None => format!("{problem}\nRestart rizzy-deck to try again."),
+                };
+                EmptyState::new("triangle-alert", "The recorder did not start", text)
+                    .action(settings())
+            }
+            ServiceError::Off(_) => EmptyState::new(
+                "video-off",
+                "The recorder is switched off",
+                "Nothing can be recorded until you restart the app.",
+            )
+            .action(settings()),
+            ServiceError::Stopped(_) => EmptyState::new(
+                "video-off",
+                "The recorder has stopped",
+                "What was being recorded is saved. Restart rizzy-deck to record again.",
+            ),
         }
     }
 }
@@ -802,37 +1096,56 @@ impl Render for RecorderPage {
             .text_size(u(size::BODY))
             .text_color(color)
             .on_action(cx.listener(|this, _: &ToggleRecording, _, cx| this.toggle_recording(cx)))
+            .on_action(cx.listener(|this, _: &TogglePause, _, _| this.toggle_pause()))
+            .on_action(cx.listener(|this, _: &UndoRemoval, _, cx| this.undo(cx)))
             .on_action(cx.listener(|this, _: &SetMark, _, _| this.mark()))
             .on_action(cx.listener(|this, _: &DuplicateItem, _, cx| this.duplicate_item(cx)));
-        if let Err(error) = &self.recorder {
-            let content = match error {
-                ServiceError::Starting(_) => {
-                    EmptyState::new(Self::ICON, "The recorder is starting\u{2026}", "")
-                }
-                ServiceError::Unavailable { problem, fix, .. } => EmptyState::new(
-                    "triangle-alert",
-                    "The recorder is not available",
-                    match fix {
-                        Some(fix) => format!("{problem} {fix}"),
-                        None => problem.clone(),
-                    },
-                ),
-                ServiceError::Off(_) | ServiceError::Stopped(_) => EmptyState::new(
-                    "video-off",
-                    "The recorder is off",
-                    "It does not run in this session. Restart rizzy-deck to use it.",
-                ),
-            };
-            return page.child(PageScaffold::new(Self::TITLE).content(content));
+        if let Some(focus) = self.next_focus.take() {
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
-        let content = match self.view {
-            View::Studio => self.render_studio(window, cx),
-            View::Recordings => self.render_recordings(window, cx),
+        let content = match (&self.recorder, self.view) {
+            (_, View::Recordings) => self.render_recordings(window, cx),
+            (Ok(_), View::Studio) => self.render_studio(window, cx),
+            (Err(error), View::Studio) => self.render_unavailable(error).into_any_element(),
         };
         let mut scaffold = PageScaffold::new(Self::TITLE);
-        for control in self.render_controls(window, cx) {
-            scaffold = scaffold.action(control);
+        if self.recorder.is_ok() {
+            for control in self.render_controls(window, cx) {
+                scaffold = scaffold.action(control);
+            }
         }
-        page.child(scaffold.toolbar(self.render_toolbar(cx)).content(content))
+        let room = self.room.clone();
+        let page_entity = cx.weak_entity();
+        let content = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .children(self.render_banners(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .on_prepaint(move |bounds, window, _| {
+                        let height = f32::from(bounds.size.height)
+                            / f32::from(crate::theme::to_px(u(1.0), window));
+                        if (room.replace(height) - height).abs() > 0.5 {
+                            let page = page_entity.clone();
+                            window.on_next_frame(move |_, cx| {
+                                // Fails when the page is gone.
+                                let _ = page.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    })
+                    .child(content),
+            )
+            .children(self.render_undo(cx));
+        page.child(
+            scaffold
+                .toolbar(self.render_toolbar(window, cx))
+                .content(content),
+        )
     }
 }

@@ -2,19 +2,22 @@
 
 use super::stage::MARGIN;
 use super::text::{bytes, clock, count, item_name};
-use super::widgets::{Titled as _, choice, icon_button, line, problem};
-use super::{RecorderPage, Tab, View};
-use crate::services::{Request, ServiceId, Services};
+use super::widgets::{
+    PANEL_INSET, Titled as _, Tone, choice, commands, copy_button, icon_button, line, note, reveal,
+};
+use super::{RecorderPage, SetMark, Tab, TogglePause, ToggleRecording, View};
+use crate::services::{Media, ServiceId, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_width, radius, text, u};
-use crate::ui::{Segmented, icon};
+use crate::ui::{Keycaps, Segmented, icon};
 use deck_recorder::{Phase, SceneId, SourceError};
-use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -26,6 +29,51 @@ pub const TIGHT_BELOW: f32 = 480.0;
 const PANEL_WIDTH: f32 = 288.0;
 /// Space around the canvas and between it and what follows.
 const GAP: f32 = 12.0;
+/// The height of the scenes, and of the tabs of the panel, with the line below.
+const BAR: f32 = 45.0;
+/// What the inspector gets below the canvas at least.
+const INSPECTOR: f32 = 196.0;
+/// With less than this for the panel, everything scrolls together.
+const LEAST_PANEL: f32 = 112.0;
+/// The header and the title bar, until the real room is known.
+const ABOVE: f32 = 126.0;
+
+pub type RenderSection =
+    fn(&mut RecorderPage, &mut Window, &mut Context<RecorderPage>) -> AnyElement;
+
+/// A part of the page that is drawn when the page changes, but not for every picture of the
+/// preview.
+pub struct Section {
+    page: WeakEntity<RecorderPage>,
+    render: RenderSection,
+    renders: usize,
+}
+
+impl Section {
+    pub fn new(page: &Entity<RecorderPage>, render: RenderSection, cx: &mut Context<Self>) -> Self {
+        cx.observe(page, |_, _, cx| cx.notify()).detach();
+        Self {
+            page: page.downgrade(),
+            render,
+            renders: 0,
+        }
+    }
+
+    pub fn renders(&self) -> usize {
+        self.renders
+    }
+}
+
+impl Render for Section {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        let render = self.render;
+        self.page
+            .update(cx, |page, cx| render(page, window, cx))
+            // The page is gone, and this with the next picture.
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
 
 /// A scene that is dragged to another place.
 #[derive(Clone)]
@@ -53,6 +101,14 @@ impl Render for DragLabel {
 }
 
 impl RecorderPage {
+    /// What a button does, and the key for it that works in every window.
+    fn with_shortcut(&self, title: &str, command: &str) -> String {
+        match self.shortcuts.get(command) {
+            Some(keys) => format!("{title} (anywhere: {keys})"),
+            None => title.to_owned(),
+        }
+    }
+
     /// The buttons at the right end of the header.
     pub(super) fn render_controls(
         &self,
@@ -68,7 +124,9 @@ impl RecorderPage {
             let save = Button::new("save-replay")
                 .outline()
                 .icon(icon("rotate-ccw", 14.0, tokens.text_secondary))
-                .tooltip(format!("Save the last {length}"))
+                .tooltip(
+                    self.with_shortcut(&format!("Save the last {length}"), "recorder.save_replay"),
+                )
                 .accessibility_label("Save replay")
                 .disabled(self.state.replay.buffered.is_zero())
                 .when(!is_tight, |this| this.title("Save replay"))
@@ -80,7 +138,11 @@ impl RecorderPage {
             let mark = Button::new("mark")
                 .outline()
                 .icon(icon("bookmark", 14.0, tokens.text_secondary))
-                .tooltip("Set a mark")
+                .tooltip_with_action(
+                    self.with_shortcut("Set a mark", "recorder.mark"),
+                    &SetMark,
+                    Some("Recorder"),
+                )
                 .accessibility_label("Set a mark")
                 .disabled(phase == Phase::Starting)
                 .on_click(cx.listener(|this, _, _, _| this.mark()));
@@ -92,7 +154,11 @@ impl RecorderPage {
                 } else {
                     icon("pause", 14.0, tokens.text_secondary)
                 })
-                .tooltip(title)
+                .tooltip_with_action(
+                    self.with_shortcut(title, "recorder.pause"),
+                    &TogglePause,
+                    Some("Recorder"),
+                )
                 .accessibility_label(title)
                 .disabled(phase == Phase::Starting)
                 .on_click(cx.listener(|this, _, _, _| this.toggle_pause()));
@@ -114,25 +180,54 @@ impl RecorderPage {
                 "Stop recording"
             })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)));
+        let problem = if self.lacks_ffmpeg() {
+            Some("Install ffmpeg first")
+        } else if !has_target {
+            Some("Choose what to record under Output first")
+        } else {
+            None
+        };
+        // One button is the main one: this one, or the one on the canvas.
+        let is_main = self.stage_message().is_none() && self.view == View::Studio;
         controls.push(if is_idle {
             button
-                .primary()
-                .disabled(!has_target)
-                .when(!has_target, |this| {
-                    this.tooltip("Turn on the program or separate files under Output first")
+                .map(|this| {
+                    if is_main {
+                        this.primary()
+                    } else {
+                        this.outline()
+                    }
+                })
+                .disabled(problem.is_some())
+                .map(|this| match problem {
+                    Some(problem) => this.tooltip(problem),
+                    None => this.tooltip_with_action(
+                        self.with_shortcut("Start recording", "recorder.toggle"),
+                        &ToggleRecording,
+                        Some("Recorder"),
+                    ),
                 })
                 .into_any_element()
         } else {
             button
                 .outline()
                 .icon(icon("square", 12.0, tokens.danger))
+                .tooltip_with_action(
+                    self.with_shortcut("Stop recording", "recorder.toggle"),
+                    &ToggleRecording,
+                    Some("Recorder"),
+                )
                 .into_any_element()
         });
         controls
     }
 
     /// The row under the header: what is shown, and how the recording is doing.
-    pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_toolbar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let page = cx.entity();
         div()
             .w_full()
@@ -157,76 +252,87 @@ impl RecorderPage {
                     page.update(cx, |page, cx| page.show(view, cx));
                 }),
             )
-            .child(self.render_status(cx))
+            .children(
+                self.recorder
+                    .is_ok()
+                    .then(|| self.render_status(page_width(window) < TIGHT_BELOW, cx)),
+            )
     }
 
-    fn render_status(&self, cx: &App) -> impl IntoElement + use<> {
+    fn render_status(&self, is_tight: bool, cx: &App) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let state = &self.state;
-        let part = |text: String| div().flex_none().child(text);
         let mut spoken = Vec::new();
         let mut parts: Vec<AnyElement> = Vec::new();
-        let mut add = |text: String, color: Hsla| {
-            spoken.push(text.clone());
-            parts.push(part(text).text_color(color).into_any_element());
+        // Where there is little room, only the time and what is wrong.
+        let mut add = |text: String, color: Hsla, is_vital: bool| {
+            if is_vital || !is_tight {
+                let part = div().flex_none().text_color(color).child(text.clone());
+                parts.push(part.into_any_element());
+            }
+            spoken.push(text);
         };
         let quiet = tokens.text_secondary;
         if state.phase == Phase::Idle {
-            let mut what = Vec::new();
-            if self.settings.record_program {
-                what.push("the program".to_owned());
-            }
-            if self.settings.record_sources {
-                what.push(match self.setup.sources.len() {
-                    0 => "separate files, but none is chosen under Output".to_owned(),
-                    chosen => count(chosen, "separate file"),
-                });
-            }
-            add(
-                match what.as_slice() {
-                    [] => "Nothing is set to be recorded".to_owned(),
-                    what => format!("Records {}", what.join(" and ")),
-                },
-                quiet,
-            );
+            let files = self.setup.sources.len();
+            let apart = self.settings.record_sources;
+            let what = match (self.settings.record_program, apart) {
+                (true, false) => "Records the scene as one video".to_owned(),
+                (true, true) if files > 0 => {
+                    format!("Records the scene and {}", count(files, "separate file"))
+                }
+                (true, true) => {
+                    "Records the scene. No separate files are chosen under Output".to_owned()
+                }
+                (false, true) if files > 0 => {
+                    format!("Records {}", count(files, "separate file"))
+                }
+                (false, true) => "No separate files are chosen under Output".to_owned(),
+                (false, false) => "Nothing is set to be recorded".to_owned(),
+            };
+            let is_problem = !self.settings.record_program && (!apart || files == 0);
+            add(what, quiet, is_problem);
         } else {
             let phase = match state.phase {
                 Phase::Starting => "Starting\u{2026}".to_owned(),
                 Phase::Paused => format!("Paused at {}", clock(state.elapsed)),
                 Phase::Recording | Phase::Idle => clock(state.elapsed),
             };
-            add(phase, tokens.text);
-            add(bytes(state.bytes_written), quiet);
+            add(phase, tokens.text, true);
             let dropped = state.dropped_frames;
-            add(
-                format!("{dropped} dropped"),
-                if dropped > 0 { tokens.danger } else { quiet },
-            );
-            if let Some(encoder) = &state.encoder {
-                add(encoder.clone(), quiet);
-            }
-            if state.marks > 0 {
-                add(count(state.marks, "mark"), quiet);
+            if dropped > 0 {
+                let frames = count(dropped.try_into().unwrap_or(usize::MAX), "frame");
+                add(format!("{frames} dropped"), tokens.danger, true);
             }
             if let Some(speed) = state.encoder_speed.filter(|speed| *speed < 0.97) {
-                add(format!("Encoder at {:.0}%", speed * 100.0), tokens.danger);
+                let speed = format!("Encoder at {:.0}%", speed * 100.0);
+                add(speed, tokens.danger, true);
+            }
+            add(bytes(state.bytes_written), quiet, false);
+            if let Some(encoder) = &state.encoder {
+                add(encoder.clone(), quiet, false);
+            }
+            if state.marks > 0 {
+                add(count(state.marks, "mark"), quiet, false);
             }
         }
-        if state.finishing > 0 {
-            add("Finishing files\u{2026}".into(), quiet);
+        if !state.finishing_folders.is_empty() {
+            add("Finishing files\u{2026}".into(), quiet, false);
         }
         if state.replay.active {
-            add(format!("Replay {}", clock(state.replay.buffered)), quiet);
+            let held = clock(state.replay.buffered);
+            add(format!("Replay {held}"), quiet, false);
         }
         let dot = match state.phase {
             Phase::Idle => None,
             Phase::Recording => Some(tokens.danger),
             Phase::Starting | Phase::Paused => Some(tokens.text_tertiary),
         };
+        let all = SharedString::from(spoken.join(", "));
         div()
             .id("recorder-status")
             .role(Role::Status)
-            .aria_label(spoken.join(", "))
+            .aria_label(all.clone())
             .test_support()
             .flex()
             .flex_wrap()
@@ -234,6 +340,9 @@ impl RecorderPage {
             .gap_x(u(12.0))
             .text_size(u(text::SMALL))
             .line_height(u(20.0))
+            .when(is_tight && state.phase != Phase::Idle, |this| {
+                this.tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
+            })
             .children(dot.map(|color| div().size(u(8.0)).flex_none().rounded_full().bg(color)))
             .children(parts)
     }
@@ -244,35 +353,25 @@ impl RecorderPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let width = page_width(window);
-        let is_stacked = width < STACKED_BELOW;
-        let main_width = if is_stacked {
-            width
-        } else {
-            width - PANEL_WIDTH - 1.0
-        };
-        self.size_stage(main_width, is_stacked, window, cx);
-        let banners = self.render_banners(cx);
-        let inspector = self.render_inspector(main_width, window, cx);
-        let side = self.render_side(window, cx);
-        let scenes = self.render_scenes(window, cx);
-        let main = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(scenes)
-            .child(line(cx))
-            .children(banners)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .py(u(GAP - MARGIN))
-                    .child(self.stage.clone()),
-            );
-        if is_stacked {
-            // One long column, with the panel right under the canvas.
+        let is_stacked = is_stacked(window);
+        self.size_stage(window, cx);
+        let [scenes, side, inspector] = self.sections.clone();
+        let across = StyleRefinement::default().w_full().flex_none();
+        let top = [
+            scenes.cached(across.h(u(BAR - 1.0))).into_any_element(),
+            line(cx).into_any_element(),
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .justify_center()
+                .py(u(GAP - MARGIN))
+                .child(self.stage.clone())
+                .into_any_element(),
+            line(cx).into_any_element(),
+        ];
+        let rest = StyleRefinement::default().w_full().flex_1().min_h_0();
+        if self.is_one_scroll {
             return div()
                 .size_full()
                 .relative()
@@ -283,13 +382,19 @@ impl RecorderPage {
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.main_scroll)
-                        .child(main)
-                        .child(line(cx))
-                        .child(side)
-                        .child(line(cx))
-                        .child(inspector),
+                        .children(top)
+                        .child(side),
                 )
                 .vertical_scrollbar(&self.main_scroll)
+                .into_any_element();
+        }
+        if is_stacked {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(top)
+                .child(side.cached(rest))
                 .into_any_element();
         }
         div()
@@ -300,19 +405,10 @@ impl RecorderPage {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .relative()
-                    .child(
-                        div()
-                            .id("studio")
-                            .test_support()
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.main_scroll)
-                            .child(main)
-                            .child(line(cx))
-                            .child(inspector),
-                    )
-                    .vertical_scrollbar(&self.main_scroll),
+                    .flex()
+                    .flex_col()
+                    .children(top)
+                    .child(inspector.cached(rest)),
             )
             .child(
                 div()
@@ -322,129 +418,223 @@ impl RecorderPage {
                     .bg(cx.tokens().separator),
             )
             .child(
-                div()
-                    .w(u(PANEL_WIDTH))
-                    .h_full()
-                    .flex_none()
-                    .relative()
-                    .child(
-                        div()
-                            .id("recorder-side")
-                            .test_support()
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.side_scroll)
-                            .child(side),
-                    )
-                    .vertical_scrollbar(&self.side_scroll),
+                side.cached(
+                    StyleRefinement::default()
+                        .w(u(PANEL_WIDTH))
+                        .h_full()
+                        .flex_none(),
+                ),
             )
             .into_any_element()
     }
 
-    /// Fits the canvas into the width, and leaves room for the inspector below it.
-    fn size_stage(&self, width: f32, is_stacked: bool, window: &Window, cx: &mut Context<Self>) {
+    /// Fits the canvas into the width, and leaves room for what is below it.
+    fn size_stage(&mut self, window: &Window, cx: &mut Context<Self>) {
         let shape = self.scene().map_or(16.0 / 9.0, |scene| {
             scene.canvas.width as f32 / scene.canvas.height as f32
         });
-        let height = f32::from(window.viewport_size().height)
-            / f32::from(window.viewport_size().width).max(1.0)
-            * design_width(window);
-        let most = height * if is_stacked { 0.7 } else { 0.52 };
-        let across = (width - 2.0 * GAP).max(120.0);
-        let size = if across / shape > most {
-            (most * shape, most)
-        } else {
-            (across, across / shape)
+        let room = match self.room.get() {
+            room if room > 0.0 => room,
+            _ => {
+                let window_size = window.viewport_size();
+                f32::from(window_size.height) / f32::from(window_size.width).max(1.0)
+                    * design_width(window)
+                    - ABOVE
+            }
         };
+        let is_stacked = is_stacked(window);
+        let most = if is_stacked {
+            room * 0.4
+        } else {
+            room - BAR - 2.0 * GAP - 1.0 - INSPECTOR
+        };
+        let across = (main_width(window) - 2.0 * GAP).max(120.0);
+        let fit = |most: f32| {
+            if across / shape > most {
+                (most * shape, most)
+            } else {
+                (across, across / shape)
+            }
+        };
+        let mut size = fit(most.max(96.0));
+        let panel = room - 2.0 * BAR - 2.0 * GAP - size.1;
+        self.is_one_scroll = is_stacked && panel < LEAST_PANEL;
+        if self.is_one_scroll {
+            // Nothing has to fit below it then.
+            size = fit((room * 0.75).max(96.0));
+        }
         self.stage.update(cx, |stage, _| stage.set_size(size));
     }
 
+    /// What scrolls the panel with the sources, the sound and the output.
+    pub(super) fn panel_scroll(&self) -> ScrollHandle {
+        if self.is_one_scroll {
+            self.main_scroll.clone()
+        } else {
+            self.side_scroll.clone()
+        }
+    }
+
     /// What does not work right now.
-    fn render_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_banners(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Without a recorder the page is about that.
+        let Ok(recorder) = &self.recorder else {
+            return None;
+        };
         let mut banners = Vec::new();
-        let mut problems = self.services.diagnostics.of(ServiceId::Recorder);
-        problems.extend(self.services.diagnostics.of(ServiceId::Capture));
-        for diagnostic in problems {
-            let id = SharedString::from(format!("problem-{}", diagnostic.key));
-            let settings = (diagnostic.key == "ffmpeg").then(|| {
-                Button::new("ffmpeg-settings")
+        let concerns = |service| matches!(service, ServiceId::Recorder | ServiceId::Capture);
+        for problem in self.problems.iter().filter(|p| concerns(p.service)) {
+            let id = SharedString::from(format!("problem-{}", problem.key));
+            let text = problem.problem.clone();
+            if problem.key == "ffmpeg" && problem.service == ServiceId::Recorder {
+                banners.push(self.render_ffmpeg(id, text, cx));
+            } else {
+                let fix = problem.fix.clone().map(SharedString::from);
+                banners.push(note(id, Tone::Problem, text, fix, None, cx));
+            }
+        }
+        if self.view == View::Studio {
+            let is_other = self.scene().is_some_and(|scene| {
+                let wanted = (scene.canvas.even(), scene.fps);
+                (self.state.format).is_some_and(|running| running != wanted)
+            });
+            if is_other {
+                let text = "This scene has another size or frame rate than the running recording.";
+                let fix = "It is fitted into the old one until the recording ends.";
+                let fix = Some(fix.into());
+                banners.push(note("deferred", Tone::Info, text, fix, None, cx));
+            }
+            let mut items = self.scene().into_iter().flat_map(|scene| &scene.items);
+            let failed = items.find_map(|item| {
+                let error = self.statuses.get(&item.id)?.error.clone()?;
+                let is_told = !item.visible || self.is_unchosen(item);
+                (!is_told && !Media::is_not_chosen(&error)).then(|| (item.clone(), error))
+            });
+            if let Some((item, error)) = failed {
+                let fix = match error {
+                    SourceError::Denied(_) => "It stays empty until you try again.",
+                    SourceError::Unsupported(_) => {
+                        "Remove it, or use the scene on another computer."
+                    }
+                    SourceError::NotFound(_) | SourceError::Failed(_) => {
+                        "It is tried again every few seconds."
+                    }
+                };
+                let text = format!(
+                    "\u{201c}{}\u{201d} does not work: {error}",
+                    item_name(&item)
+                );
+                let recorder = recorder.clone();
+                let retry = Button::new("retry-source")
                     .outline()
                     .small()
-                    .title("Open recorder settings")
-                    .on_click(|_, _, cx| {
-                        Services::global(cx)
-                            .request(Request::OpenSetting(Some("recorder.ffmpeg_path".into())));
-                    })
-                    .into_any_element()
-            });
-            let fix = diagnostic.fix.map(SharedString::from);
-            banners.push(problem(id, diagnostic.problem, fix, settings, cx).into_any_element());
+                    .title("Try again")
+                    .on_click(move |_, _, _| recorder.retry_source(&item.source));
+                let retry = div().flex().child(retry).into_any_element();
+                let fix = Some(fix.into());
+                let banner = note("failed-source", Tone::Problem, text, fix, Some(retry), cx);
+                banners.push(banner);
+            }
         }
-        if self.is_format_deferred && self.is_recording() {
-            let text = "This scene has another size or frame rate than the running recording.";
-            let fix = "It is fitted into the old one until the recording ends.";
-            banners.push(problem("deferred", text, Some(fix.into()), None, cx).into_any_element());
-        }
-        let failed = self.scene().and_then(|scene| {
-            scene
-                .items
-                .iter()
-                .filter(|item| item.visible)
-                .find_map(|item| {
-                    let error = self.statuses.get(&item.id)?.error.clone()?;
-                    Some((item.clone(), error))
-                })
-        });
-        if let Some((item, error)) = failed {
-            let source = item.source.clone();
-            let fix = match error {
-                SourceError::Denied(_) => "It stays empty until you try again.",
-                SourceError::Unsupported(_) => "Remove it, or use the scene on another computer.",
-                SourceError::NotFound(_) | SourceError::Failed(_) => {
-                    "It is tried again every few seconds."
-                }
-            };
-            let retry = Button::new("retry-source")
-                .outline()
-                .small()
-                .title("Try again")
-                .on_click(cx.listener(move |this, _, _, _| {
-                    if let Ok(recorder) = &this.recorder {
-                        recorder.retry_source(&source);
-                    }
-                }))
-                .into_any_element();
-            let text = format!(
-                "\u{201c}{}\u{201d} does not work: {error}",
-                item_name(&item)
+        (!banners.is_empty()).then(|| {
+            div()
+                .id("banners")
+                .flex_none()
+                .max_h(relative(0.5))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(u(8.0))
+                .px(u(GAP))
+                .py(u(8.0))
+                .border_b_1()
+                .border_color(cx.tokens().separator)
+                .children(banners)
+                .into_any_element()
+        })
+    }
+
+    /// Recording needs ffmpeg: how to get it.
+    fn render_ffmpeg(
+        &self,
+        id: SharedString,
+        problem: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let command = ffmpeg_command();
+        let fix = if command.is_some() {
+            "Install it with this command in a terminal, or choose the program if you have it."
+        } else {
+            "Install it with your package manager, or choose the program if you have it."
+        };
+        let is_checking = self.output.is_checking;
+        let actions = div()
+            .flex()
+            .flex_col()
+            .gap(u(8.0))
+            .children(command.map(|command| commands([command.into()], cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(u(8.0))
+                    .children(command.map(|command| {
+                        copy_button("copy-ffmpeg", "Copy command", command.to_owned(), cx)
+                    }))
+                    .child(
+                        Button::new("choose-ffmpeg")
+                            .outline()
+                            .small()
+                            .title("Choose ffmpeg\u{2026}")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_ffmpeg(cx))),
+                    )
+                    .child(
+                        Button::new("check-ffmpeg")
+                            .outline()
+                            .small()
+                            .title(if is_checking {
+                                "Checking\u{2026}"
+                            } else {
+                                "Check again"
+                            })
+                            .disabled(is_checking)
+                            .on_click(cx.listener(|this, _, _, cx| this.check_ffmpeg(cx))),
+                    ),
             );
-            banners.push(
-                problem("failed-source", text, Some(fix.into()), Some(retry), cx)
-                    .into_any_element(),
-            );
-        }
-        banners
-            .into_iter()
-            .map(|banner| div().px(u(GAP)).pt(u(8.0)).child(banner).into_any_element())
-            .collect()
+        let actions = Some(actions.into_any_element());
+        note(id, Tone::Problem, problem, Some(fix.into()), actions, cx)
     }
 
     /// The scenes side by side, the active one marked.
-    fn render_scenes(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_scenes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = cx.tokens();
         let accent = tokens.accent;
         let count = self.scenes.scenes.len();
         let is_tight = page_width(window) < TIGHT_BELOW;
+        let has_keys = self.scenes_focus.is_focused(window) && window.last_input_was_keyboard();
+        let must_show = std::mem::take(&mut self.reveal_scene);
+        let in_view = |tab: AnyElement| {
+            let holder = div().flex_none().child(tab);
+            if must_show {
+                reveal(holder, &self.scenes_scroll).into_any_element()
+            } else {
+                holder.into_any_element()
+            }
+        };
         let scenes = self.scenes.scenes.iter().enumerate().map(|(index, scene)| {
             if self.renaming.as_ref() == Some(&scene.id) {
-                return div()
+                let field = div()
                     .w(u(140.0))
-                    .flex_none()
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
                             cx.stop_propagation();
                             this.finish_renaming(None, cx);
-                            this.focus.focus(window, cx);
+                            let focus = this.scenes_focus.clone();
+                            this.focus_on(&focus, cx);
                         }
                     }))
                     .child(
@@ -453,11 +643,11 @@ impl RecorderPage {
                             .aria_label("Name of the scene")
                             .small()
                             .text_size(u(text::BODY)),
-                    )
-                    .into_any_element();
+                    );
+                return in_view(field.into_any_element());
             }
             let is_active = scene.id == self.scenes.active;
-            let (id, on_click, on_drop) = (scene.id.clone(), scene.id.clone(), index);
+            let (id, on_click) = (scene.id.clone(), scene.id.clone());
             let name = SharedString::from(scene.name.clone());
             let dragged = DraggedScene(scene.id.clone(), name.clone());
             let page = cx.weak_entity();
@@ -470,16 +660,14 @@ impl RecorderPage {
             } else {
                 (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed)
             };
-            div()
-                .id(SharedString::from(format!("scene-{}", scene.name)))
+            let tab = div()
+                .id(SharedString::from(format!("scene-{}", scene.id)))
                 .role(Role::Tab)
                 .aria_label(name.clone())
                 .aria_selected(is_active)
                 .aria_position_in_set(index + 1)
                 .aria_size_of_set(count)
                 .test_support()
-                .tab_index(0)
-                .flex_none()
                 .max_w(u(180.0))
                 .h(u(28.0))
                 .px(u(12.0))
@@ -487,8 +675,11 @@ impl RecorderPage {
                 .items_center()
                 .rounded(px(radius::CONTROL))
                 .border_1()
-                .border_color(tokens.accent.opacity(0.0))
-                .focus_visible(|style| style.border_color(tokens.accent))
+                .border_color(if is_active && has_keys {
+                    accent
+                } else {
+                    accent.opacity(0.0)
+                })
                 .bg(rest)
                 .hover(|style| style.bg(hovered))
                 .active(|style| style.bg(pressed))
@@ -502,7 +693,7 @@ impl RecorderPage {
                 })
                 .drag_over::<DraggedScene>(move |style, _, _, _| style.border_color(accent))
                 .on_drop(cx.listener(move |this, dragged: &DraggedScene, _, cx| {
-                    this.move_scene(&dragged.0, on_drop, cx);
+                    this.move_scene(&dragged.0, index, cx);
                 }))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() == 2 {
@@ -511,27 +702,15 @@ impl RecorderPage {
                         this.switch_scene(&on_click, cx);
                     }
                 }))
-                .on_key_down(cx.listener({
-                    let id = id.clone();
-                    move |this, event: &KeyDownEvent, window, cx| {
-                        let keys = &event.keystroke;
-                        let alt = keys.modifiers.alt;
-                        match keys.key.as_str() {
-                            "left" if alt => this.move_scene(&id, index.saturating_sub(1), cx),
-                            "right" if alt => this.move_scene(&id, index + 1, cx),
-                            "left" => this.step_scene(-1, cx),
-                            "right" => this.step_scene(1, cx),
-                            "f2" => this.rename_scene(&id, window, cx),
-                            "delete" => this.ask_to_delete_scene(&id, window, cx),
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                    }
-                }))
                 .child(div().truncate().child(name))
-                .context_menu(move |menu, _, _| scene_menu(menu, &page, &id, index, count))
-                .into_any_element()
+                .context_menu(move |menu, _, _| scene_menu(menu, &page, &id, index, count));
+            if is_active {
+                in_view(tab.into_any_element())
+            } else {
+                div().flex_none().child(tab).into_any_element()
+            }
         });
+        let scenes: Vec<AnyElement> = scenes.collect();
         let page = cx.weak_entity();
         let active = self.scenes.active.clone();
         let at = self
@@ -539,40 +718,117 @@ impl RecorderPage {
             .scenes
             .iter()
             .position(|scene| scene.id == active);
+        let all: Vec<(SceneId, SharedString)> = (self.scenes.scenes.iter())
+            .map(|scene| (scene.id.clone(), scene.name.clone().into()))
+            .collect();
+        let (hides_left, hides_right) = self.scenes_hidden.get();
+        let (hidden, on_menu) = (self.scenes_hidden.clone(), self.scenes_hidden.clone());
+        let handle = self.scenes_scroll.clone();
+        let edge = |is_shown: bool| {
+            is_shown.then(|| div().w(px(1.0)).h(u(24.0)).flex_none().bg(tokens.separator))
+        };
+        let edges = (edge(hides_left), edge(hides_right));
         div()
-            .w_full()
-            .h(u(44.0))
-            .flex_none()
+            .size_full()
             .flex()
             .items_center()
             .gap(u(4.0))
-            .px(u(8.0))
+            .px(u(PANEL_INSET))
+            .children(edges.0)
             .child(
                 div()
-                    .id("scenes")
-                    .role(Role::TabList)
-                    .aria_label("Scenes")
                     .min_w_0()
+                    .h_full()
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap(u(2.0))
-                    .overflow_x_scroll()
-                    .children(scenes),
+                    .on_prepaint(move |_, window, _| {
+                        let (at, most) = (handle.offset().x, handle.max_offset().x);
+                        let now = (at < px(-1.0), at > px(1.0) - most);
+                        if hidden.replace(now) != now {
+                            window.on_next_frame(|window, _| window.refresh());
+                        }
+                    })
+                    .child(
+                        div()
+                            .id("scenes")
+                            .role(Role::TabList)
+                            .aria_label("Scenes")
+                            .test_support()
+                            .track_focus(&self.scenes_focus)
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(u(2.0))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.scenes_scroll)
+                            .on_key_down(cx.listener(|this, event, window, cx| {
+                                this.scene_key(event, window, cx);
+                            }))
+                            .children(scenes),
+                    ),
             )
+            .children(edges.1)
             .child(
                 icon_button("add-scene", "plus", "Add a scene", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.add_scene(window, cx))),
             )
             .child(
                 icon_button("scene-menu", "ellipsis", "More for this scene", cx).dropdown_menu(
-                    move |menu, _, _| match at {
-                        Some(at) => scene_menu(menu, &page, &active, at, count),
-                        None => menu,
+                    move |mut menu, _, _| {
+                        if on_menu.get() != (false, false) {
+                            for (id, name) in &all {
+                                let (page, id) = (page.clone(), id.clone());
+                                let item = PopupMenuItem::new(name.clone())
+                                    .checked(id == active)
+                                    .on_click(move |_, _, cx| {
+                                        // Fails when the window is closing.
+                                        let _ = page.update(cx, |page, cx| {
+                                            page.reveal_scene = true;
+                                            page.switch_scene(&id, cx);
+                                        });
+                                    });
+                                menu = menu.item(item);
+                            }
+                            menu = menu.separator();
+                        }
+                        match at {
+                            Some(at) => scene_menu(menu, &page, &active, at, count),
+                            None => menu,
+                        }
                     },
                 ),
             )
             .child(div().flex_1())
             .when(!is_tight, |this| this.child(self.render_transition(cx)))
+            .into_any_element()
+    }
+
+    /// The keys of the scenes, which are about the active one.
+    fn scene_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The name takes them while it is edited.
+        if self.renaming.is_some() {
+            return;
+        }
+        let id = self.scenes.active.clone();
+        let mut all = self.scenes.scenes.iter();
+        let Some(at) = all.position(|scene| scene.id == id) else {
+            return;
+        };
+        let keys = &event.keystroke;
+        let alt = keys.modifiers.alt;
+        match keys.key.as_str() {
+            "left" if alt => self.move_scene(&id, at.saturating_sub(1), cx),
+            "right" if alt => self.move_scene(&id, at + 1, cx),
+            "left" => self.step_scene(-1, cx),
+            "right" => self.step_scene(1, cx),
+            "f2" => self.rename_scene(&id, window, cx),
+            "delete" | "backspace" => self.delete_scene(&id, cx),
+            _ => return,
+        }
+        self.reveal_scene = true;
+        cx.stop_propagation();
     }
 
     /// How one scene gives way to the next.
@@ -605,38 +861,131 @@ impl RecorderPage {
         )
     }
 
-    /// The panel with the sources, the sound or the output.
-    fn render_side(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        const TABS: [(Tab, &str); 3] = [
+    /// The panel with the sources, the sound or the output, and the properties where the canvas is
+    /// above it.
+    pub(super) fn render_side(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const TABS: [(Tab, &str); 4] = [
             (Tab::Sources, "Sources"),
             (Tab::Audio, "Audio"),
             (Tab::Output, "Output"),
+            (Tab::Properties, "Properties"),
         ];
-        let content = match self.tab {
-            Tab::Sources => self.render_sources(cx),
+        let is_stacked = is_stacked(window);
+        let tabs = if is_stacked { &TABS[..] } else { &TABS[..3] };
+        let tab = match self.tab {
+            Tab::Properties if !is_stacked => Tab::Sources,
+            tab => tab,
+        };
+        let (head, content) = match tab {
+            Tab::Sources => self.render_sources(window, cx),
             Tab::Audio => self.render_audio(window, cx),
             Tab::Output => self.render_output(window, cx),
+            Tab::Properties => (None, self.render_inspector(main_width(window), window, cx)),
+        };
+        let scroll = self.panel_scroll();
+        // Lists scroll to the row they are at.
+        let content = if tab == Tab::Sources || self.is_adding() {
+            content
+        } else {
+            self.side_rows.wrap(content, &scroll, window, cx)
         };
         let page = cx.entity();
-        div()
+        // The inspector lines up with the canvas above it.
+        let inset = if tab == Tab::Properties {
+            0.0
+        } else {
+            PANEL_INSET
+        };
+        let content = div()
+            .flex()
+            .flex_col()
+            .px(u(inset))
+            .pt(u(4.0))
+            .pb(u(8.0))
+            .children(content);
+        let head = head.map(|head| div().px(u(inset)).flex_none().child(head));
+        let bar = div()
+            .h(u(BAR - 1.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(u(PANEL_INSET))
+            .child(
+                Segmented::new(
+                    "recorder-tab",
+                    "Panel",
+                    tabs.iter().map(|(_, title)| (*title).into()).collect(),
+                    tabs.iter().position(|(other, _)| *other == tab),
+                )
+                .on_change(move |index, _, cx| {
+                    page.update(cx, |page, cx| page.open_tab(TABS[index].0, cx));
+                }),
+            );
+        let column = div()
             .w_full()
             .flex()
             .flex_col()
-            .child(
-                div().h(u(44.0)).flex().items_center().px(u(8.0)).child(
-                    Segmented::new(
-                        "recorder-tab",
-                        "Panel",
-                        TABS.map(|(_, title)| title.into()).into(),
-                        TABS.iter().position(|(tab, _)| *tab == self.tab),
-                    )
-                    .on_change(move |index, _, cx| {
-                        page.update(cx, |page, cx| page.open_tab(TABS[index].0, cx));
-                    }),
-                ),
-            )
+            .child(bar)
             .child(line(cx))
-            .child(content)
+            .children(head);
+        if self.is_one_scroll {
+            return column.child(content).into_any_element();
+        }
+        column
+            .h_full()
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        div()
+                            .id("recorder-side")
+                            .test_support()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.side_scroll)
+                            .child(content),
+                    )
+                    .vertical_scrollbar(&self.side_scroll),
+            )
+            .into_any_element()
+    }
+
+    /// The inspector below the canvas.
+    pub(super) fn render_inspector_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = self.render_inspector(main_width(window), window, cx);
+        let scroll = self.inspector_scroll.clone();
+        let rows = self.inspector_rows.wrap(rows, &scroll, window, cx);
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("inspector")
+                    .role(Role::Group)
+                    .aria_label(if self.selected.is_some() {
+                        "Selected source"
+                    } else {
+                        "Scene"
+                    })
+                    .test_support()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .py(u(8.0))
+                    .children(rows),
+            )
+            .vertical_scrollbar(&scroll)
             .into_any_element()
     }
 
@@ -648,8 +997,10 @@ impl RecorderPage {
         }
     }
 
-    fn toggle_pause(&self) {
-        if let Ok(recorder) = &self.recorder {
+    pub(super) fn toggle_pause(&self) {
+        if let Ok(recorder) = &self.recorder
+            && self.is_recording()
+        {
             drop(recorder.toggle_pause());
         }
     }
@@ -659,39 +1010,35 @@ impl RecorderPage {
             drop(recorder.save_replay(None));
         }
     }
+}
 
-    /// Deletes a scene, after a question if there is something in it.
-    fn ask_to_delete_scene(&mut self, id: &SceneId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scene) = self.scenes.scene(id) else {
-            return;
-        };
-        if self.scenes.scenes.len() < 2 {
-            return;
-        }
-        if scene.items.is_empty() {
-            self.delete_scene(id, cx);
-            return;
-        }
-        let title = format!("Delete \u{201c}{}\u{201d}?", scene.name);
-        let what = count(scene.items.len(), "source");
-        let (page, id) = (cx.weak_entity(), id.clone());
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (page, id) = (page.clone(), id.clone());
-            alert
-                .title(title.clone())
-                .description(format!(
-                    "The scene and its {what} are removed. Recordings stay."
-                ))
-                .confirm()
-                .ok_text("Delete scene")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    // Fails when the window is closing.
-                    let _ = page.update(cx, |page, cx| page.delete_scene(&id, cx));
-                    true
-                })
-        });
+fn is_stacked(window: &Window) -> bool {
+    page_width(window) < STACKED_BELOW
+}
+
+/// The width of the column with the canvas.
+fn main_width(window: &Window) -> f32 {
+    let width = page_width(window);
+    if is_stacked(window) {
+        width
+    } else {
+        width - PANEL_WIDTH - 1.0
     }
+}
+
+/// An item of a menu with the key that does the same in the list it belongs to.
+pub fn keyed_item(title: &'static str, key: &'static str) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(u(24.0))
+            .child(title)
+            .child(Keycaps::parse(key))
+    })
+    .accessibility_label(title)
 }
 
 fn scene_menu(
@@ -702,6 +1049,7 @@ fn scene_menu(
     count: usize,
 ) -> PopupMenu {
     let item = |title: &'static str,
+                key: &'static str,
                 run: fn(
         &mut RecorderPage,
         &SceneId,
@@ -710,34 +1058,39 @@ fn scene_menu(
         &mut Context<RecorderPage>,
     )| {
         let (page, id) = (page.clone(), id.clone());
-        PopupMenuItem::new(title).on_click(move |_, window, cx| {
+        let item = if key.is_empty() {
+            PopupMenuItem::new(title)
+        } else {
+            keyed_item(title, key)
+        };
+        item.on_click(move |_, window, cx| {
             // Fails when the window is closing.
             let _ = page.update(cx, |page, cx| run(page, &id, index, window, cx));
         })
     };
-    menu.item(item("Rename\u{2026}", |page, id, _, window, cx| {
+    menu.item(item("Rename", "F2", |page, id, _, window, cx| {
         page.rename_scene(id, window, cx);
     }))
-    .item(item("Duplicate", |page, id, _, _, cx| {
+    .item(item("Duplicate", "", |page, id, _, _, cx| {
         page.duplicate_scene(id, cx);
     }))
     .separator()
     .item(
-        item("Move left", |page, id, at, _, cx| {
+        item("Move left", "Alt+Left", |page, id, at, _, cx| {
             page.move_scene(id, at.saturating_sub(1), cx);
         })
         .disabled(index == 0),
     )
     .item(
-        item("Move right", |page, id, at, _, cx| {
+        item("Move right", "Alt+Right", |page, id, at, _, cx| {
             page.move_scene(id, at + 1, cx);
         })
         .disabled(index + 1 >= count),
     )
     .separator()
     .item(
-        item("Delete\u{2026}", |page, id, _, window, cx| {
-            page.ask_to_delete_scene(id, window, cx);
+        item("Delete", "Delete", |page, id, _, _, cx| {
+            page.delete_scene(id, cx);
         })
         .danger()
         .disabled(count < 2),

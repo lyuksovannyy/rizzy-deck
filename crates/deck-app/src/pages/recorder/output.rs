@@ -6,27 +6,33 @@ use super::sources::is_voice;
 use super::text::{
     avatar_hash, bytes, item_name, kind_icon, preference, preference_name, source_icon,
 };
-use super::widgets::{Titled as _, choice, control_size, field, hint, line, problem};
-use crate::services::{Request, Services};
+use super::widgets::{
+    Titled as _, Tone, choice, commands, control_size, copy_button, field, hint, icon_button, line,
+    note, section_line,
+};
+use crate::services::{Request, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, SectionHeader, Segmented, icon};
+use crate::ui::{ROW_INSET, SectionHeader, icon};
 use deck_core::media::SourceId;
+use deck_palette::open::Opener;
 use deck_recorder::{
     Container, Encoder, EncoderPreference, IsoMedia, IsoSource, Person, Quality, SourceSpec,
     VideoCodec,
 };
 use deck_sunbird::protocol::{Participant, SourceType, parse_source_id, source_id};
-use deck_vcam::{Availability, BackendInfo};
+use deck_vcam::{Availability, BackendInfo, Setup};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
+use std::time::Duration;
 
+/// How long a number rests before it counts, without Enter.
+const SETTLE: Duration = Duration::from_millis(1200);
 const REPLAY_SECONDS: std::ops::RangeInclusive<u32> = 5..=3600;
 
 /// What the panel has found out, and its widgets.
@@ -38,9 +44,21 @@ pub struct OutputPanel {
     /// The virtual camera is being turned on or off.
     is_switching: bool,
     replay_seconds: Entity<InputState>,
+    /// The list of separate files is open in place of the panel.
+    pub is_choosing: bool,
+    /// What was chosen when the list was opened. It stays at the top, so that nothing jumps.
+    chosen: Vec<IsoSource>,
+    settling: Option<Task<()>>,
+    choose_button: FocusHandle,
+    files_list: FocusHandle,
+    /// The other ways to a virtual camera are unfolded.
+    shows_ways: bool,
+    /// Somebody looks for ffmpeg right now.
+    pub is_checking: bool,
 }
 
 /// Something that can be recorded into a file of its own.
+#[derive(Clone)]
 struct Candidate {
     source: IsoSource,
     icon: &'static str,
@@ -49,6 +67,15 @@ struct Candidate {
 }
 
 impl OutputPanel {
+    /// Whether the list of separate files is open.
+    pub(super) fn is_choosing(&self) -> bool {
+        self.is_choosing
+    }
+
+    pub(super) fn files_focus(&self) -> FocusHandle {
+        self.files_list.clone()
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<RecorderPage>) -> Self {
         let (min, max) = (*REPLAY_SECONDS.start(), *REPLAY_SECONDS.end());
         let replay_seconds = cx.new(|cx| {
@@ -58,16 +85,17 @@ impl OutputPanel {
                 .step(5.0)
         });
         cx.subscribe(&replay_seconds, |page, field, event, cx| match event {
+            // The arrow buttons change it while the field does not have the keyboard, and typing is
+            // only done with Enter or by leaving.
+            InputEvent::Blur | InputEvent::PressEnter { .. } => page.set_replay_length(&field, cx),
             InputEvent::Change => {
-                let typed = field.read(cx).value().trim().parse::<u32>();
-                if let Ok(seconds) = typed
-                    && REPLAY_SECONDS.contains(&seconds)
-                    && seconds != page.settings.replay_seconds
-                {
-                    page.change_settings(|settings| settings.replay_seconds = seconds, cx);
-                }
+                let page_field = field.clone();
+                page.output.settling = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SETTLE).await;
+                    // Fails when the page is gone.
+                    let _ = this.update(cx, |page, cx| page.set_replay_length(&page_field, cx));
+                }));
             }
-            InputEvent::Blur | InputEvent::PressEnter { .. } => cx.notify(),
             InputEvent::Focus => {}
         })
         .detach();
@@ -77,11 +105,85 @@ impl OutputPanel {
             cameras: Vec::new(),
             is_switching: false,
             replay_seconds,
+            is_choosing: false,
+            chosen: Vec::new(),
+            settling: None,
+            choose_button: cx.focus_handle(),
+            files_list: cx.focus_handle(),
+            shows_ways: false,
+            is_checking: false,
         }
     }
 }
 
 impl RecorderPage {
+    /// Takes over the length that was typed, once it is a whole one.
+    fn set_replay_length(&mut self, field: &Entity<InputState>, cx: &mut Context<Self>) {
+        self.output.settling = None;
+        let typed = field.read(cx).value().trim().parse::<u32>();
+        if let Ok(seconds) = typed
+            && REPLAY_SECONDS.contains(&seconds)
+            && seconds != self.settings.replay_seconds
+        {
+            self.change_settings(|settings| settings.replay_seconds = seconds, cx);
+        }
+        cx.notify();
+    }
+
+    /// Looks for ffmpeg again, after the user has installed it.
+    pub(super) fn check_ffmpeg(&mut self, cx: &mut Context<Self>) {
+        self.output.is_checking = true;
+        let recorder = self.services.recorder.clone();
+        let done = cx.background_spawn(async move { recorder.check_ffmpeg() });
+        cx.spawn(async move |this, cx| {
+            done.await;
+            // Fails when the page is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.output.is_checking = false;
+                this.follow_problems(cx);
+                if this.lacks_ffmpeg() {
+                    this.services.notify.error(
+                        "ffmpeg still does not work",
+                        "If it was installed a moment ago, restart rizzy-deck.",
+                    );
+                } else {
+                    this.output.encoders.clear();
+                    this.look_for_encoders(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn choose_ffmpeg(&mut self, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Use this ffmpeg".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = answer.await;
+            // Fails when the window was closed in the meantime.
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        let path = path.to_string_lossy().into_owned();
+                        this.change_settings(|settings| settings.ffmpeg_path = path, cx);
+                        this.check_ffmpeg(cx);
+                    }
+                }
+                Ok(Err(error)) => {
+                    let notify = &this.services.notify;
+                    notify.error("The file dialog could not be opened", error);
+                }
+                Ok(Ok(None)) | Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
     /// Tries the encoders of the codec in the background, once.
     pub(super) fn look_for_encoders(&mut self, cx: &mut Context<Self>) {
         let codec = self.settings.codec;
@@ -140,8 +242,8 @@ impl RecorderPage {
             let _ = this.update(cx, |this, cx| {
                 this.output.is_switching = false;
                 if let Err(error) = result {
-                    // The panel says it as well, but the reason may be new.
-                    log::warn!("the virtual camera does not start: {error}");
+                    let notify = &this.services.notify;
+                    notify.error("The virtual camera did not start", error);
                 }
                 this.look_for_cameras(cx);
                 cx.notify();
@@ -155,19 +257,18 @@ impl RecorderPage {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .pb(u(12.0))
-            .children(self.render_modes(cx))
-            .child(section_line(cx))
-            .children(self.render_replay(window, cx))
-            .child(section_line(cx))
-            .children(self.render_format(cx))
-            .child(section_line(cx))
-            .children(self.render_camera(cx))
-            .into_any_element()
+    ) -> (Option<AnyElement>, Vec<AnyElement>) {
+        if self.output.is_choosing {
+            return self.render_files(cx);
+        }
+        let mut rows = self.render_modes(cx);
+        rows.push(section_line(cx));
+        rows.extend(self.render_replay(window, cx));
+        rows.push(section_line(cx));
+        rows.extend(self.render_format(cx));
+        rows.push(section_line(cx));
+        rows.extend(self.render_camera(cx));
+        (None, rows)
     }
 
     fn render_modes(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -175,16 +276,15 @@ impl RecorderPage {
         let mut rows = vec![
             SectionHeader::new("Record").into_any_element(),
             field(
-                "Program",
+                "Whole scene",
                 Switch::new("record-program")
                     .checked(settings.record_program)
-                    .accessibility_label("Record the program")
+                    .accessibility_label("Record the whole scene")
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
                         this.change_settings(|settings| settings.record_program = *on, cx);
                     })),
-            )
-            .into_any_element(),
-            hint("The canvas with the mix, as one video.", cx).into_any_element(),
+            ),
+            hint("One video with everything on the canvas and the sound.", cx),
             field(
                 "Separate files",
                 Switch::new("record-sources")
@@ -193,21 +293,129 @@ impl RecorderPage {
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
                         this.change_settings(|settings| settings.record_sources = *on, cx);
                     })),
-            )
-            .into_any_element(),
-            hint(
-                "Every source you check gets a file of its own, in its own size.",
-                cx,
-            )
-            .into_any_element(),
+            ),
+            hint("A file for every source you choose, in its own size.", cx),
         ];
-        let is_on = settings.record_sources || settings.replay_sources;
-        if is_on {
-            for (index, candidate) in self.candidates().into_iter().enumerate() {
-                rows.push(self.render_candidate(index, candidate, cx));
-            }
+        if settings.record_sources || settings.replay_sources {
+            let chosen: Vec<String> = self.setup.sources.iter().map(iso_title).collect();
+            let (text, color) = if chosen.is_empty() {
+                ("None chosen yet".to_owned(), cx.tokens().text_secondary)
+            } else {
+                (chosen.join(", "), cx.tokens().text)
+            };
+            let row = div()
+                .id("separate-files")
+                .role(Role::Group)
+                .aria_label(format!("Files: {text}"))
+                .test_support()
+                .w_full()
+                .min_h(u(32.0))
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .px(u(ROW_INSET))
+                .child(div().flex_none().child("Files"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .text_color(color)
+                        .child(text),
+                )
+                .child(
+                    Button::new("choose-files")
+                        .outline()
+                        .small()
+                        .track_focus(&self.output.choose_button)
+                        .title("Choose\u{2026}")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.output.is_choosing = true;
+                            this.output.chosen = this.setup.sources.clone();
+                            this.side_scroll.set_offset(Point::default());
+                            let list = this.output.files_list.clone();
+                            this.focus_on(&list, cx);
+                        })),
+                );
+            rows.push(row.into_any_element());
         }
         rows
+    }
+
+    fn stop_choosing(&mut self, cx: &mut Context<Self>) {
+        self.output.is_choosing = false;
+        let button = self.output.choose_button.clone();
+        self.focus_on(&button, cx);
+    }
+
+    /// Everything that can have a file of its own.
+    fn render_files(&self, cx: &mut Context<Self>) -> (Option<AnyElement>, Vec<AnyElement>) {
+        let is_first = |source: &IsoSource| {
+            self.output
+                .chosen
+                .iter()
+                .any(|other| same_media(other, source))
+        };
+        let (first, rest): (Vec<_>, Vec<_>) = self
+            .candidates()
+            .into_iter()
+            .partition(|candidate| is_first(&candidate.source));
+        let is_discord = |candidate: &Candidate| candidate.source.owner.is_some();
+        let is_video =
+            |candidate: &Candidate| matches!(candidate.source.media, IsoMedia::Video { .. });
+        let (discord, own): (Vec<_>, Vec<_>) = rest.into_iter().partition(is_discord);
+        let (video, sound): (Vec<_>, Vec<_>) = own.into_iter().partition(is_video);
+        let mut rows = Vec::new();
+        for (title, group) in [
+            ("Chosen", first),
+            ("Video", video),
+            ("Discord", discord),
+            ("Mixer", sound),
+        ] {
+            if group.is_empty() {
+                continue;
+            }
+            rows.push(SectionHeader::new(title).into_any_element());
+            rows.extend(
+                group
+                    .into_iter()
+                    .map(|candidate| self.render_candidate(candidate, cx)),
+            );
+        }
+        let list = div()
+            .id("files-list")
+            .role(Role::Group)
+            .aria_label("Separate files")
+            .test_support()
+            .track_focus(&self.output.files_list)
+            .w_full()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.stop_choosing(cx);
+                }
+            }))
+            .children(rows);
+        let head = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(u(40.0))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .child(
+                        icon_button("files-back", "arrow-left", "Back to the output", cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_choosing(cx))),
+                    )
+                    .child("Separate files"),
+            )
+            .child(line(cx));
+        (Some(head.into_any_element()), vec![list.into_any_element()])
     }
 
     /// What the scenes show, who is in the call, and what the mixer has.
@@ -281,12 +489,8 @@ impl RecorderPage {
         found
     }
 
-    fn render_candidate(
-        &self,
-        index: usize,
-        candidate: Candidate,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The whole row is the check box.
+    fn render_candidate(&self, candidate: Candidate, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.tokens();
         let Candidate {
             source,
@@ -294,48 +498,76 @@ impl RecorderPage {
             is_missing,
         } = candidate;
         let title = iso_title(&source);
-        let is_on = self
-            .setup
-            .sources
-            .iter()
-            .any(|chosen| same_media(chosen, &source));
+        let mut chosen = self.setup.sources.iter();
+        let is_on = chosen.any(|other| same_media(other, &source));
+        let id = match &source.media {
+            IsoMedia::Video { source, .. } => format!("iso-{source:?}"),
+            IsoMedia::Audio { source, .. } => format!("iso-{source}"),
+        };
         div()
-            .h(u(28.0))
+            .id(SharedString::from(id))
+            .role(Role::CheckBox)
+            .aria_label(format!("Record {title} into its own file"))
+            .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
+            .test_support()
+            .tab_index(0)
+            .h(u(32.0))
             .w_full()
             .flex()
             .items_center()
-            .gap(u(8.0))
-            .px(u(ROW_INSET))
-            .child(icon(name, 14.0, tokens.text_tertiary))
+            .gap(u(12.0))
+            .px(u(ROW_INSET - 1.0))
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .hover(|style| style.bg(tokens.hovered))
+            .active(|style| style.bg(tokens.pressed))
+            .child(icon(name, 16.0, tokens.text_secondary))
+            .child(div().flex_1().min_w_0().truncate().child(if is_missing {
+                format!("{title} (not here now)")
+            } else {
+                title
+            }))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(tokens.text_secondary)
-                    .child(if is_missing {
-                        format!("{title} (not here now)")
-                    } else {
-                        title.clone()
+                    .size(u(16.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .map(|this| {
+                        if is_on {
+                            this.border_color(tokens.accent)
+                                .bg(tokens.accent)
+                                .child(icon("check", 12.0, tokens.on_accent))
+                        } else {
+                            this.border_color(tokens.text_tertiary)
+                        }
                     }),
             )
-            .child(
-                Checkbox::new(SharedString::from(format!("iso-{index}")))
-                    .checked(is_on)
-                    .accessibility_label(format!("Record {title} into its own file"))
-                    .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                        let (on, source) = (*on, source.clone());
-                        this.edit_setup(
-                            |setup| {
-                                setup.sources.retain(|other| !same_media(other, &source));
-                                if on {
-                                    setup.sources.push(source);
-                                }
-                            },
-                            cx,
-                        );
-                    })),
-            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let source = source.clone();
+                let spec = match &source.media {
+                    IsoMedia::Video { source, .. } if is_on => Some(source.clone()),
+                    _ => None,
+                };
+                this.edit_setup(
+                    |setup| {
+                        setup.sources.retain(|other| !same_media(other, &source));
+                        if !is_on {
+                            setup.sources.push(source);
+                        }
+                    },
+                    cx,
+                );
+                // The choice may have been kept only for this file.
+                if let Some(spec) = spec {
+                    this.forget_choice(&spec);
+                }
+            }))
             .into_any_element()
     }
 
@@ -376,9 +608,8 @@ impl RecorderPage {
                         }
                         cx.notify();
                     })),
-            )
-            .into_any_element(),
-            hint(about, cx).into_any_element(),
+            ),
+            hint(about, cx),
             field(
                 "Length",
                 div().w(u(128.0)).child(
@@ -388,8 +619,7 @@ impl RecorderPage {
                         .text_size(u(text::BODY))
                         .suffix(div().text_color(tokens.text_tertiary).child("s")),
                 ),
-            )
-            .into_any_element(),
+            ),
             field(
                 "Also separate files",
                 Switch::new("replay-sources")
@@ -398,8 +628,7 @@ impl RecorderPage {
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
                         this.change_settings(|settings| settings.replay_sources = *on, cx);
                     })),
-            )
-            .into_any_element(),
+            ),
             field(
                 "Start with rizzy-deck",
                 Switch::new("replay-on-start")
@@ -408,21 +637,19 @@ impl RecorderPage {
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
                         this.change_settings(|settings| settings.replay_on_start = *on, cx);
                     })),
-            )
-            .into_any_element(),
+            ),
         ]
     }
 
     fn render_format(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        const QUALITIES: [Quality; 4] = [
-            Quality::Small,
-            Quality::Balanced,
-            Quality::High,
-            Quality::Best,
+        const QUALITIES: [(Quality, &str); 4] = [
+            (Quality::Small, "Small files"),
+            (Quality::Balanced, "Balanced"),
+            (Quality::High, "High"),
+            (Quality::Best, "Best"),
         ];
         let settings = &self.settings;
         let tokens = cx.tokens();
-        let page = cx.entity();
         let codecs = VideoCodec::ALL
             .map(|codec| (codec, codec.name().into()))
             .into();
@@ -484,8 +711,7 @@ impl RecorderPage {
                         },
                         cx,
                     )),
-            )
-            .into_any_element(),
+            ),
             field(
                 "Encoder",
                 choice(
@@ -498,39 +724,24 @@ impl RecorderPage {
                     },
                     cx,
                 ),
-            )
-            .into_any_element(),
+            ),
         ];
-        rows.extend(note.map(|note| hint(note, cx).into_any_element()));
-        rows.push(
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(u(4.0))
-                .px(u(ROW_INSET))
-                .py(u(4.0))
-                .child("Quality")
-                .child(
-                    Segmented::new(
-                        "quality",
-                        "Quality",
-                        ["Small", "Balanced", "High", "Best"].map(Into::into).into(),
-                        QUALITIES
-                            .iter()
-                            .position(|quality| *quality == settings.quality),
-                    )
-                    .on_change(move |index, _, cx| {
-                        page.update(cx, |page, cx| {
-                            page.change_settings(
-                                |settings| settings.quality = QUALITIES[index],
-                                cx,
-                            );
-                        });
-                    }),
-                )
-                .into_any_element(),
-        );
+        rows.extend(note.map(|note| hint(note, cx)));
+        rows.push(field(
+            "Quality",
+            choice(
+                "quality",
+                "Quality",
+                QUALITIES
+                    .map(|(quality, name)| (quality, name.into()))
+                    .into(),
+                &settings.quality,
+                |page, quality, cx| {
+                    page.change_settings(|settings| settings.quality = quality, cx);
+                },
+                cx,
+            ),
+        ));
         let shown = folder.display().to_string();
         rows.push(
             div()
@@ -568,7 +779,7 @@ impl RecorderPage {
                                 .outline()
                                 .small()
                                 .title("Open")
-                                .on_click(cx.listener(|this, _, _, _| this.open_folder())),
+                                .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
                         )
                         .child(
                             Button::new("more-settings")
@@ -585,27 +796,19 @@ impl RecorderPage {
                 .into_any_element(),
         );
         if let Some(free) = self.state.disk_free {
-            rows.push(
-                hint(format!("{} free", bytes(free)), cx)
-                    .pt(u(4.0))
-                    .into_any_element(),
-            );
+            rows.push(hint(format!("{} free", bytes(free)), cx));
         }
         rows
     }
 
-    fn open_folder(&self) {
+    fn open_folder(&self, cx: &mut Context<Self>) {
         let folder = self.settings.output_folder();
-        let opened = std::fs::create_dir_all(&folder)
-            .map_err(|error| error.to_string())
-            .and_then(|()| {
-                let opener = self.services.finder.opener();
-                opener.open_path(&folder).map_err(|error| error.to_string())
-            });
-        if let Err(error) = opened {
-            let notify = &self.services.notify;
-            notify.error("The folder could not be opened", error);
-        }
+        let open = move |opener: &dyn Opener| {
+            std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+            let opened = opener.open_path(&folder);
+            opened.map_err(|error| error.to_string())
+        };
+        self.hand_over("The folder could not be opened", open, cx);
     }
 
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -647,14 +850,13 @@ impl RecorderPage {
         let mut rows = vec![
             SectionHeader::new("Virtual camera").into_any_element(),
             field(
-                "Show the program as a camera",
+                "Use the scene as a camera",
                 Switch::new("virtual-camera")
                     .checked(is_on)
                     .disabled(is_switching || (!is_on && usable.is_none()))
-                    .accessibility_label("Virtual camera")
+                    .accessibility_label("Use the scene as a camera")
                     .on_change(cx.listener(|this, on: &bool, _, cx| this.switch_camera(*on, cx))),
-            )
-            .into_any_element(),
+            ),
         ];
         let status = match (camera.status(), usable) {
             _ if is_switching => "Switching\u{2026}".to_owned(),
@@ -690,71 +892,126 @@ impl RecorderPage {
                 .child(hint(status, cx))
                 .into_any_element(),
         );
-        // What is missing for the best one that does not work, with the commands to run.
-        for backend in &self.output.cameras {
-            let Availability::Unavailable { reason, setup } = &backend.availability else {
+        // Why it did not start, or ended.
+        let is_known = |problem: &str| {
+            self.output.cameras.iter().any(|backend| {
+                matches!(&backend.availability, Availability::Unavailable { reason, .. }
+                    if problem.contains(reason.trim_end_matches('.')))
+            })
+        };
+        for problem in &self.problems {
+            if problem.service != ServiceId::VirtualCamera || is_on || is_known(&problem.problem) {
                 continue;
+            }
+            let id = SharedString::from(format!("camera-{}", problem.key));
+            let (text, fix) = (problem.problem.clone(), problem.fix.clone().map(Into::into));
+            rows.push(note(id, Tone::Problem, text, fix, None, cx));
+        }
+        let missing: Vec<&BackendInfo> = (self.output.cameras.iter())
+            .filter(|backend| !backend.availability.is_available())
+            .collect();
+        let shows_ways = self.output.shows_ways;
+        let has_one = is_on || usable.is_some();
+        let hidden = if has_one {
+            &missing[..]
+        } else if let Some((best, others)) = missing.split_first() {
+            // The first is the one that works with the most programs.
+            rows.push(render_way(best, Tone::Problem, cx));
+            others
+        } else {
+            &[]
+        };
+        if !hidden.is_empty() {
+            let title = match hidden {
+                [only] if has_one => format!(
+                    "To use it in {}, set up {}",
+                    only.kind.consumers(),
+                    only.kind.title()
+                ),
+                _ => "Other ways".to_owned(),
             };
-            let title = format!("{}: {reason}", backend.kind.title());
-            let fix = setup.as_ref().map(|setup| setup.summary.clone().into());
-            let commands = setup.as_ref().map(ToString::to_string);
-            let name = backend.kind.title();
-            let copy = commands.clone().map(|commands| {
-                Button::new("copy-setup")
-                    .outline()
-                    .small()
-                    .icon(icon("copy", 12.0, cx.tokens().text_secondary))
-                    .title("Copy the steps")
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(commands.clone()));
-                    })
-            });
-            let steps = setup.as_ref().map(|setup| {
-                let tokens = cx.tokens();
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(u(8.0))
-                    .when(!setup.commands.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .p(u(8.0))
-                                .rounded(px(radius::SMALL))
-                                .bg(tokens.window)
-                                .text_color(tokens.text)
-                                .children(
-                                    setup
-                                        .commands
-                                        .iter()
-                                        .map(|command| div().w_full().child(command.clone())),
-                                ),
-                        )
-                    })
-                    .children(copy)
-                    .into_any_element()
-            });
+            let sign = if shows_ways {
+                icon("chevron-down", 14.0, cx.tokens().text_secondary)
+            } else {
+                icon("chevron-right", 14.0, cx.tokens().text_secondary)
+            };
             rows.push(
                 div()
-                    .px(u(8.0))
-                    .pt(u(4.0))
-                    .child(problem(
-                        SharedString::from(format!("camera-{name}")),
-                        title,
-                        fix,
-                        steps,
-                        cx,
-                    ))
+                    .px(u(ROW_INSET - 8.0))
+                    .child(
+                        div()
+                            .id("other-ways")
+                            .role(Role::Button)
+                            .aria_label(title.clone())
+                            .aria_expanded(shows_ways)
+                            .test_support()
+                            .tab_index(0)
+                            .w_full()
+                            .min_h(u(28.0))
+                            .px(u(7.0))
+                            .py(u(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(u(8.0))
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(cx.tokens().accent.opacity(0.0))
+                            .focus_visible(|style| style.border_color(cx.tokens().accent))
+                            .hover(|style| style.bg(cx.tokens().hovered))
+                            .active(|style| style.bg(cx.tokens().pressed))
+                            .text_size(u(text::SMALL))
+                            .line_height(u(16.0))
+                            .text_color(cx.tokens().text_secondary)
+                            .child(div().flex_1().min_w_0().child(title))
+                            .child(sign)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.output.shows_ways = !this.output.shows_ways;
+                                cx.notify();
+                            })),
+                    )
                     .into_any_element(),
             );
+            if shows_ways {
+                rows.extend(hidden.iter().map(|way| {
+                    let way = render_way(way, Tone::Info, cx);
+                    div().pt(u(4.0)).child(way).into_any_element()
+                }));
+            }
         }
         rows
     }
 }
 
-fn section_line(cx: &App) -> Div {
-    div().pt(u(8.0)).child(line(cx))
+/// What a way to a virtual camera needs.
+fn render_way(backend: &BackendInfo, tone: Tone, cx: &App) -> AnyElement {
+    let Availability::Unavailable { reason, setup } = &backend.availability else {
+        return div().into_any_element();
+    };
+    let name = backend.kind.title();
+    let fix = setup.as_ref().map(|setup| setup.summary.clone().into());
+    let steps = setup.as_ref().map(|setup| render_setup(setup, cx));
+    let id = SharedString::from(format!("camera-{name}"));
+    note(id, tone, format!("{name}: {reason}"), fix, steps, cx)
+}
+
+fn render_setup(setup: &Setup, cx: &App) -> AnyElement {
+    let lines = setup.commands.iter().map(|line| line.clone().into());
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(u(8.0))
+        .when(!setup.commands.is_empty(), |this| {
+            this.child(commands(lines, cx))
+        })
+        .child(copy_button(
+            "copy-setup",
+            "Copy the steps",
+            setup.to_string(),
+            cx,
+        ))
+        .into_any_element()
 }
 
 /// "Automatic (NVENC)", then what works, and what is set even if it does not.
@@ -787,6 +1044,11 @@ fn same_media(a: &IsoSource, b: &IsoSource) -> bool {
         (IsoMedia::Audio { source: a, .. }, IsoMedia::Audio { source: b, .. }) => a == b,
         _ => false,
     }
+}
+
+/// Whether a separate file has this picture.
+pub fn shows(file: &IsoSource, spec: &SourceSpec) -> bool {
+    matches!(&file.media, IsoMedia::Video { source, .. } if source == spec)
 }
 
 fn iso_title(source: &IsoSource) -> String {

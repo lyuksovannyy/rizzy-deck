@@ -1,8 +1,14 @@
 //! How loud a source of sound is right now.
 
+use super::text::{decibels, to_db};
 use crate::services::Media;
+use crate::theme::{ActiveTokens as _, text, u};
+use crate::ui::ROW_INSET;
 use deck_core::flume::RecvTimeoutError;
 use deck_core::media::SourceId;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -11,6 +17,10 @@ use std::time::Duration;
 const FLOOR_DB: f32 = -60.0;
 /// How fast a meter falls, for every time it is read.
 const DECAY: f32 = 0.8;
+/// How often a meter moves.
+const PACE: Duration = Duration::from_millis(60);
+/// The width of what stands at the right end of a track, in design pixels.
+pub const VALUE: f32 = 56.0;
 
 #[derive(Default)]
 struct Shared {
@@ -68,6 +78,123 @@ impl Drop for Meter {
     }
 }
 
+/// A [`Meter`] on the screen. It redraws itself and nothing else.
+pub struct MeterView {
+    meter: Meter,
+    name: SharedString,
+    gain: f32,
+    error: Option<String>,
+    _ticks: Task<()>,
+}
+
+impl MeterView {
+    pub fn new(
+        media: &Media,
+        id: &SourceId,
+        name: SharedString,
+        gain: f32,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let ticks = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PACE).await;
+                let ticked = this.update(cx, |this: &mut Self, cx| {
+                    let error = this.meter.error();
+                    if this.meter.update() || error != this.error {
+                        this.error = error;
+                        cx.notify();
+                    }
+                });
+                if ticked.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            meter: Meter::new(media, id),
+            name,
+            gain,
+            error: None,
+            _ticks: ticks,
+        }
+    }
+
+    pub fn set_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
+        if self.gain != gain {
+            self.gain = gain;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for MeterView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.tokens();
+        let level = self.meter.level(self.gain);
+        let is_silent = level <= 0.0;
+        let spoken = if is_silent {
+            "No signal".to_owned()
+        } else {
+            decibels(self.meter.shown * self.gain)
+        };
+        let small = || div().text_size(u(text::SMALL)).line_height(u(16.0));
+        div()
+            .w_full()
+            .px(u(ROW_INSET))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    // With or without the words at its end.
+                    .h(u(16.0))
+                    .flex()
+                    .items_center()
+                    .gap(u(12.0))
+                    .child(
+                        div()
+                            .id("meter")
+                            .role(Role::Meter)
+                            .aria_label(format!("Level of {}", self.name))
+                            .aria_min_numeric_value(f64::from(FLOOR_DB))
+                            .aria_max_numeric_value(0.0)
+                            .aria_numeric_value(f64::from(
+                                to_db(self.meter.shown * self.gain).min(0.0),
+                            ))
+                            .aria_value(spoken)
+                            .test_support()
+                            .h(u(4.0))
+                            .flex_1()
+                            .min_w_0()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(tokens.separator)
+                            .child(div().h_full().w(relative(level)).rounded_full().bg(
+                                if level > 0.97 {
+                                    tokens.danger
+                                } else {
+                                    tokens.text_secondary
+                                },
+                            )),
+                    )
+                    .child(
+                        small()
+                            .w(u(VALUE))
+                            .flex_none()
+                            .text_right()
+                            .text_color(tokens.text_secondary)
+                            .when(is_silent && self.error.is_none(), |this| {
+                                this.child("No signal")
+                            }),
+                    ),
+            )
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| small().text_color(tokens.danger).child(error)),
+            )
+    }
+}
+
 fn scale(peak: f32) -> f32 {
     if peak <= 0.0 {
         return 0.0;
@@ -115,6 +242,8 @@ fn listen(media: &Media, id: &SourceId, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
 
     #[test]
     fn the_scale_is_in_decibels() {

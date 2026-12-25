@@ -16,6 +16,10 @@ use deck_recorder::{
     AudioTrackSpec, FrameRate, IsoSource, RecorderHandle, RecorderSettings, Scene, SceneCollection,
     SceneItem, SourceSpec, TextSource,
 };
+use deck_sunbird::clock;
+use deck_sunbird::protocol::{SourceType, StreamKey, source_id};
+use deck_sunbird::ring::Format;
+use deck_sunbird::sender::Server;
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -46,8 +50,11 @@ fn main() -> Result<()> {
     );
     std::fs::create_dir_all(&out)?;
     let folder = tempfile::tempdir()?;
-    let server = support::discord(folder.path());
+    let server = Arc::new(support::discord(folder.path()));
     server.set_state(support::call());
+    let voice = server.clone();
+    // Ends with the process.
+    std::thread::spawn(move || speak(&voice));
     write_recordings(folder.path())?;
     let app = support::start(folder.path(), support::with_discord(folder.path()));
     let cx = context(&app);
@@ -73,12 +80,15 @@ fn main() -> Result<()> {
     })?;
 
     app.camera.refuse(Some(
-        "The kernel module v4l2loopback is not installed. Install v4l2loopback-dkms, then restart.",
+        "The service is not running. Start it with: systemctl --user start pipewire",
     ));
     let mut settings: RecorderSettings = app.services.settings.get();
     settings.record_sources = true;
     app.services.settings.set(&settings)?;
     shots.take("recorder-output", WINDOW, |page, cx| {
+        page.open_tab(Tab::Output, cx);
+    })?;
+    shots.take("recorder-files", WINDOW, |page, cx| {
         page.open_tab(Tab::Output, cx);
     })?;
     settings.record_sources = false;
@@ -102,11 +112,17 @@ fn main() -> Result<()> {
     drop(recorder.stop());
     drop(recorder.stop_replay());
 
+    shots.look(Accent::Green, 1.0)?;
+    shots.take("recorder-stacked", SMALLEST, select)?;
     // At twice the size this window has about 370 design pixels left for the page.
     shots.look(Accent::Green, 2.0)?;
     shots.take("recorder-narrow", SMALLEST, select)?;
     shots.take("recorder-narrow-sources", SMALLEST, |page, cx| {
         page.open_add_source(cx);
+    })?;
+    shots.take("recorder-narrow-properties", SMALLEST, |page, cx| {
+        select(page, cx);
+        page.open_tab(Tab::Properties, cx);
     })?;
     shots.take("recorder-narrow-recordings", SMALLEST, |page, cx| {
         page.show(View::Recordings, cx);
@@ -122,6 +138,24 @@ fn main() -> Result<()> {
     let scene = Scene::new("Screen").with_item(screen);
     recorder.set_scenes(SceneCollection::of(scene))?;
     shots.take("recorder-choose", WINDOW, |_, _| {})?;
+    let mut scene = recorder.scenes().scenes.remove(0);
+    let pattern = SourceSpec::Camera {
+        id: "camera:test".into(),
+    };
+    let window = SourceSpec::Window {
+        id: Media::new_picker_id(deck_capture::PickTarget::Window),
+        title: String::new(),
+    };
+    scene.items = vec![
+        SceneItem::new(pattern, 0.0, 0.0, 1920.0, 1080.0),
+        SceneItem::new(window, 960.0, 80.0, 880.0, 495.0),
+    ];
+    scene.items[1].flip.horizontal = true;
+    let window = scene.items[1].id.clone();
+    recorder.set_scenes(SceneCollection::of(scene))?;
+    shots.take("recorder-choose-one", WINDOW, |page, cx| {
+        page.select(Some(window), cx);
+    })?;
     let ffmpeg = settings.ffmpeg_path.clone();
     settings.ffmpeg_path = folder.path().join("ffmpeg").display().to_string();
     app.services.settings.set(&settings)?;
@@ -131,12 +165,57 @@ fn main() -> Result<()> {
     shots.take("recorder-no-ffmpeg", WINDOW, |page, cx| {
         page.open_add_source(cx)
     })?;
+    shots.take("recorder-no-ffmpeg-list", WINDOW, |page, cx| {
+        page.show(View::Recordings, cx);
+    })?;
     settings.ffmpeg_path = ffmpeg;
     app.services.settings.set(&settings)?;
+
+    let many = [
+        "Starting soon",
+        "Game",
+        "Talking",
+        "Desk",
+        "Guests",
+        "Break",
+        "The end",
+    ];
+    let mut scenes = SceneCollection::of(Scene::new("Intro"));
+    scenes.scenes.extend(many.map(Scene::new));
+    for item in ["Clock", "Notes", "Logo"] {
+        let mut text = SceneItem::new(
+            SourceSpec::Text(TextSource::default()),
+            0.0,
+            0.0,
+            300.0,
+            90.0,
+        );
+        text.name = item.into();
+        scenes.scenes[1].items.push(text);
+    }
+    scenes.active = scenes.scenes[1].id.clone();
+    recorder.set_scenes(scenes)?;
+    shots.take("recorder-undo", WINDOW, |_, _| {})?;
+    shots.take("recorder-scenes", WINDOW, |_, _| {})?;
     let out = shots.out.clone();
     drop(shots);
 
-    // A new user, without the plugin, and without a recorder.
+    // A new user, without the plugin.
+    let folder = tempfile::tempdir()?;
+    let app = support::start(folder.path(), support::with_discord(folder.path()));
+    let mut shots = Shots {
+        cx: context(&app),
+        out,
+        app: &app,
+    };
+    shots.look(Accent::Green, 1.0)?;
+    shots.take("recorder-no-plugin", WINDOW, |page, cx| {
+        page.open_add_source(cx);
+    })?;
+    let out = shots.out.clone();
+    drop(shots);
+
+    // The same without a recorder.
     let folder = tempfile::tempdir()?;
     let app = support::start(folder.path(), |backends| Backends {
         recorder: false,
@@ -164,6 +243,35 @@ fn context(app: &Headless) -> HeadlessAppContext {
     let (services, requests): (Services, _) = (app.services.clone(), app.requests.clone());
     cx.update(|cx: &mut App| app::install(services, requests, cx));
     cx
+}
+
+/// Lets the page follow what was pressed.
+fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Result<()> {
+    for _ in 0..12 {
+        cx.advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
+    }
+    Ok(())
+}
+
+/// Ann talks all the time, so that there is a meter with something on it.
+fn speak(server: &Server) {
+    let stream = StreamKey::audio(source_id("1001", SourceType::Voice));
+    let format = Format::PcmI16 {
+        rate: 48_000,
+        channels: 1,
+    };
+    loop {
+        let _ = server.publish(&stream, format, clock::now_ns(), 960, |slot| {
+            for (index, sample) in slot.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let up = index / 40 % 2 == 0;
+                *sample = if up { 5200_i16 } else { -5200 }.to_le_bytes();
+            }
+            true
+        });
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn wait(what: &str, done: impl Fn() -> bool) {
@@ -374,6 +482,35 @@ impl Shots<'_> {
             cx.run_until_parked();
             cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
         }
+        if name == "recorder-undo" {
+            cx.update_window(window, |_, window, cx| {
+                window.click("items", cx);
+                for key in ["home", "down", "delete"] {
+                    window.press(key, cx);
+                    window.render_frame(cx);
+                }
+            })?;
+            settle(cx, window)?;
+        }
+        if name == "recorder-scenes" {
+            cx.update_window(window, |_, window, cx| window.click("scene-menu", cx))?;
+            settle(cx, window)?;
+        }
+        if name == "recorder-no-plugin" {
+            let down = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
+            cx.update_window(window, |_, window, cx| {
+                window.scroll("recorder-side", down, cx);
+            })?;
+            settle(cx, window)?;
+        }
+        if name == "recorder-files" {
+            cx.update_window(window, |_, window, cx| {
+                window.click("choose-files", cx);
+                window.render_frame(cx);
+            })?;
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
+        }
         if name.ends_with("recordings") {
             cx.update_window(window, |_, window, cx| {
                 let at = window.find_by_label("Game night").bounds().center();
@@ -382,8 +519,11 @@ impl Shots<'_> {
                 window.render_frame(cx);
             })?;
         }
-        if name == "recorder-narrow-sources" {
-            let down = ScrollDelta::Pixels(point(px(0.0), px(-640.0)));
+        if matches!(
+            name,
+            "recorder-narrow-sources" | "recorder-narrow-properties"
+        ) {
+            let down = ScrollDelta::Pixels(point(px(0.0), px(-400.0)));
             cx.update_window(window, |_, window, cx| {
                 window.scroll("studio", down, cx);
                 window.render_frame(cx);
