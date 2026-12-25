@@ -236,7 +236,7 @@ mod pipe {
     }
 
     pub fn publish(paths: &Paths, name: &str) -> io::Result<()> {
-        deck_core::fs::write_atomic(&file(paths), name.as_bytes()).map_err(io::Error::other)
+        deck_core::fs::write_atomic(file(paths), name.as_bytes()).map_err(io::Error::other)
     }
 
     pub fn read(paths: &Paths) -> io::Result<String> {

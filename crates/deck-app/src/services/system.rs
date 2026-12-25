@@ -5,7 +5,7 @@ use super::input::input_error;
 use super::macros::ThisComputer;
 use super::{
     CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
-    ServiceError, ServiceId, Services,
+    PluginKit, ServiceError, ServiceId, Services,
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
@@ -34,6 +34,8 @@ pub struct Backends {
     pub capture: Option<Factory<Arc<dyn CaptureBackend>>>,
     /// The receiver of Discord sources.
     pub discord: Option<Factory<deck_sunbird::Receiver>>,
+    /// Installs the plugin that Discord sources come from, when the user asks for it.
+    pub plugin: Option<PluginKit>,
     /// The recorder.
     pub recorder: bool,
     /// The virtual camera, which stays off until it is turned on.
@@ -63,6 +65,7 @@ impl Backends {
             audio: None,
             capture: None,
             discord: None,
+            plugin: None,
             recorder: false,
             camera: None,
             input: None,
@@ -126,6 +129,7 @@ impl Backends {
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::CpalBackend::new())))),
             capture: Some(Arc::new(capture)),
             discord: Some(Arc::new(discord)),
+            plugin: PluginKit::for_system(),
             recorder: true,
             camera: Some(Arc::new(SystemCamera)),
             input: Some(Arc::new(input)),

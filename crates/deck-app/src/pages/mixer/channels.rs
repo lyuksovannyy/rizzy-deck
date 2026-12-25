@@ -6,7 +6,7 @@ use super::meter::MeterView;
 use super::strip::{self, Strip, StripEvent, StripState, active_effects, source_name, sources};
 use super::widgets::{ask_name, report, text_button};
 use crate::bridge;
-use crate::services::{ChainTarget, Services};
+use crate::services::{ChainTarget, Request, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, icon};
 use deck_audio::{
@@ -390,7 +390,18 @@ impl Channels {
         let sources = discord::offered(link.sources());
         if sources.is_empty() {
             let why = discord::why_nobody(link.status().ok().as_ref(), link.call().is_some());
-            return menu.item(PopupMenuItem::new(why).disabled(true));
+            menu = menu.item(PopupMenuItem::new(why).disabled(true));
+            if matches!(link.status(), Ok(deck_sunbird::Status::Searching { .. })) {
+                // The steps are there, with the other ways to use a call.
+                menu = menu.item(
+                    PopupMenuItem::new("Set up under Recorder, Add source\u{2026}").on_click(
+                        |_, _, cx| {
+                            Services::global(cx).request(Request::OpenPage("recorder".into()))
+                        },
+                    ),
+                );
+            }
+            return menu;
         }
         let quiet = cx.tokens().text_secondary;
         for source in sources {

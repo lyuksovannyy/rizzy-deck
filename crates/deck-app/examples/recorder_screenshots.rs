@@ -202,14 +202,29 @@ fn main() -> Result<()> {
 
     // A new user, without the plugin.
     let folder = tempfile::tempdir()?;
-    let app = support::start(folder.path(), support::with_discord(folder.path()));
+    let app = support::start(folder.path(), support::with_plugin(folder.path(), true));
     let mut shots = Shots {
         cx: context(&app),
         out,
         app: &app,
     };
     shots.look(Accent::Green, 1.0)?;
-    shots.take("recorder-no-plugin", WINDOW, |page, cx| {
+    for name in ["recorder-no-plugin", "recorder-install-plugin"] {
+        shots.take(name, WINDOW, |page, cx| page.open_add_source(cx))?;
+    }
+    let out = shots.out.clone();
+    drop(shots);
+
+    // The same with a copy of the program that came without the library.
+    let folder = tempfile::tempdir()?;
+    let app = support::start(folder.path(), support::with_plugin(folder.path(), false));
+    let mut shots = Shots {
+        cx: context(&app),
+        out,
+        app: &app,
+    };
+    shots.look(Accent::Green, 1.0)?;
+    shots.take("recorder-no-plugin-library", WINDOW, |page, cx| {
         page.open_add_source(cx);
     })?;
     let out = shots.out.clone();
@@ -496,11 +511,15 @@ impl Shots<'_> {
             cx.update_window(window, |_, window, cx| window.click("scene-menu", cx))?;
             settle(cx, window)?;
         }
-        if name == "recorder-no-plugin" {
+        if name.starts_with("recorder-no-plugin") {
             let down = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
             cx.update_window(window, |_, window, cx| {
                 window.scroll("recorder-side", down, cx);
             })?;
+            settle(cx, window)?;
+        }
+        if name == "recorder-install-plugin" {
+            cx.update_window(window, |_, window, cx| window.click("install-plugin", cx))?;
             settle(cx, window)?;
         }
         if name == "recorder-files" {

@@ -21,9 +21,9 @@ use rizzy_deck::mod_key;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, ServiceId};
+use rizzy_deck::services::{Backends, PluginState, ServiceId};
 use std::time::Duration;
-use support::{discord, recording, start, with_discord};
+use support::{discord, recording, start, with_discord, with_plugin};
 use tempfile::TempDir;
 
 struct Test {
@@ -703,6 +703,38 @@ fn a_screen_has_a_file_without_being_in_a_scene(cx: &mut TestAppContext) {
     test.click_label(cx, "Record Screen 2 into its own file");
     assert_eq!(names().len(), 3);
     assert_eq!(test.app.screens.forgotten(), [id.to_string()]);
+}
+
+#[gpui_kit::test]
+fn the_plugin_for_discord_is_installed_after_a_question(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let test = open_with(cx, |_| {}, with_plugin(folder.path(), true));
+    let kit = test.app.services.media.plugin().unwrap();
+    test.click(cx, "add-source");
+    settle(cx, "the button", |cx| test.has(cx, "install-plugin"));
+    test.click(cx, "install-plugin");
+    test.press(cx, &["escape"]);
+    assert_eq!(kit.state(), PluginState::Missing, "nobody said yes");
+    test.click(cx, "install-plugin");
+    test.click_label(cx, "Install plugin");
+    settle(cx, "the plugin", |cx| !test.has(cx, "install-plugin"));
+    assert_eq!(kit.state(), PluginState::Installed);
+    assert!(
+        test.has(cx, "discord-problem"),
+        "Discord has yet to load it"
+    );
+}
+
+#[gpui_kit::test]
+fn without_the_plugin_it_says_what_building_it_needs(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let test = open_with(cx, |_| {}, with_plugin(folder.path(), false));
+    test.click(cx, "add-source");
+    settle(cx, "the command", |cx| test.has(cx, "copy-plugin"));
+    assert!(!test.has(cx, "install-plugin"));
+    test.click(cx, "plugin-help");
+    settle(cx, "the page", |_| !test.app.opened.list().is_empty());
+    assert!(test.app.opened.list()[0].ends_with("/sunbird-plugin/README.md"));
 }
 
 #[gpui_kit::test]

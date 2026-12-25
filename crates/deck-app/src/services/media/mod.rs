@@ -17,9 +17,11 @@
 mod desktop;
 mod discord;
 mod hub;
+mod plugin;
 
 pub use discord::{Discord, person, sources_of};
 pub use hub::{Stream, Subscription};
+pub use plugin::{PluginError, PluginKit, PluginState};
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
@@ -230,6 +232,8 @@ struct Inner {
     audio: Audio,
     /// Opens the audio devices, for the sound of the desktop.
     sound_system: Mutex<Option<Factory<Box<dyn deck_audio::Backend>>>>,
+    /// Installs the plugin for Discord.
+    plugin: Mutex<Option<PluginKit>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     changes: Bus<()>,
@@ -257,6 +261,7 @@ impl Media {
             discord: Discord::new(settings, diagnostics, states),
             audio: audio.clone(),
             sound_system: Mutex::default(),
+            plugin: Mutex::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             changes: Bus::new(),
@@ -294,6 +299,15 @@ impl Media {
                 log::warn!("{left} sources are still open");
             }
         });
+    }
+
+    pub(super) fn set_plugin(&self, kit: PluginKit) {
+        *lock(&self.0.plugin) = Some(kit);
+    }
+
+    /// Installs the plugin that passes on Discord calls. `None` where there is no place for it.
+    pub fn plugin(&self) -> Option<PluginKit> {
+        lock(&self.0.plugin).clone()
     }
 
     /// Where the sound of the desktop comes from. Without it there is none.

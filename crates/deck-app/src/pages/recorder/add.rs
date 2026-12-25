@@ -9,7 +9,7 @@ use super::widgets::{
     Lead, Row, Tone, commands, copy_button, hint, icon_button, line, list_focus, note, reveal,
 };
 use super::{RecorderPage, Tab, View};
-use crate::services::{Media, MediaSource, Request, Services};
+use crate::services::{Media, MediaSource, PluginState, Request, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{SectionHeader, icon, step};
 use deck_capture::PickTarget;
@@ -19,14 +19,16 @@ use deck_recorder::{FrameRate, SourceSpec, TestPattern, TextSource};
 use deck_sunbird::protocol::{SourceType, TapState, parse_source_id};
 use deck_sunbird::{Status, SunbirdSettings};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::*;
 
 use super::widgets::Titled as _;
 
-/// Installs the plugin. It is never run for the user.
-pub const PLUGIN_COMMAND: &str = "sunbird-plugin/scripts/install.sh";
+/// Builds and installs the plugin from the source code. It is never run for the user.
+const PLUGIN_COMMAND: &str = "sunbird-plugin/scripts/install.sh";
+const PLUGIN_HELP: &str =
+    "https://github.com/lyuksovannyy/rizzy-deck/blob/main/sunbird-plugin/README.md";
 
 /// The keyboard in these lists.
 pub struct Adder {
@@ -38,6 +40,9 @@ pub struct Adder {
     /// The entry the keys are at; the first one if it is not there.
     at: Option<SharedString>,
     must_show: bool,
+    /// What can be done about the plugin for Discord, once somebody has looked.
+    plugin: Option<PluginState>,
+    is_installing: bool,
 }
 
 impl Adder {
@@ -48,6 +53,8 @@ impl Adder {
             audio_button: cx.focus_handle(),
             at: None,
             must_show: false,
+            plugin: None,
+            is_installing: false,
         }
     }
 }
@@ -122,6 +129,7 @@ impl RecorderPage {
         self.adder.at = None;
         self.adder.must_show = true;
         self.list_sources(cx);
+        self.look_for_plugin(cx);
         self.sync_stage(cx);
         let list = self.adder.list.clone();
         self.focus_on(&list, cx);
@@ -496,7 +504,7 @@ impl RecorderPage {
     }
 
     /// What keeps the sources of Discord away, if something does.
-    fn render_discord_problem(&self, cx: &App) -> Option<AnyElement> {
+    fn render_discord_problem(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = "discord-problem";
         let explanation = match self.media().discord().status() {
             Ok(Status::Connected { .. }) => return None,
@@ -505,7 +513,8 @@ impl RecorderPage {
                 Tone::Problem,
                 "The Sunbird plugin does not fit this version of rizzy-deck.",
                 Some(message.into()),
-                None,
+                matches!(self.adder.plugin, Some(PluginState::Outdated))
+                    .then(|| self.render_plugin(cx)),
                 cx,
             ),
             Ok(Status::Searching { .. }) => note(
@@ -514,7 +523,7 @@ impl RecorderPage {
                 "Voices, cameras and streams of a call come from the Sunbird plugin, which is not \
                  connected.",
                 None,
-                Some(plugin_steps(cx)),
+                Some(self.render_plugin(cx)),
                 cx,
             ),
             Err(crate::services::ServiceError::Off(_)) => {
@@ -545,6 +554,157 @@ impl RecorderPage {
         Some(explanation)
     }
 
+    /// Looks whether the plugin is installed, or can be.
+    fn look_for_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some(kit) = self.media().plugin() else {
+            return;
+        };
+        let state = cx.background_spawn(async move { kit.state() });
+        cx.spawn(async move |this, cx| {
+            let state = state.await;
+            // Fails when the page is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.adder.plugin = Some(state);
+                this.adder.is_installing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// How to get the plugin, as far as this copy of the program can help.
+    fn render_plugin(&self, cx: &mut Context<Self>) -> AnyElement {
+        let allow =
+            "Allow \u{201c}Rizzy Deck Passthrough\u{201d} to run native code when Sunbird asks.";
+        let steps = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(u(8.0))
+            .text_size(u(text::SMALL));
+        let help = || {
+            Button::new("plugin-help")
+                .outline()
+                .small()
+                .title("Open instructions")
+                .on_click(|_, _, cx| open_plugin_help(cx))
+        };
+        let install = |title| {
+            Button::new("install-plugin")
+                .outline()
+                .small()
+                .title(title)
+                .loading(self.adder.is_installing)
+                .disabled(self.adder.is_installing)
+                .on_click(cx.listener(|this, _, window, cx| this.ask_to_install(window, cx)))
+        };
+        let buttons = |buttons: Vec<Button>| {
+            let row = div().flex().flex_wrap().gap(u(8.0));
+            row.children(buttons)
+        };
+        let steps = match &self.adder.plugin {
+            None => steps,
+            Some(PluginState::Installed) => steps
+                .child(step_text(None, "The plugin is installed.", cx))
+                .child(step_text(Some("1."), "Start Discord, or restart it if it runs.", cx))
+                .child(step_text(Some("2."), allow, cx)),
+            Some(PluginState::Missing) => steps
+                .child(step_text(Some("1."), "Install the plugin into Sunbird.", cx))
+                .child(buttons(vec![install("Install plugin\u{2026}"), help()]))
+                .child(step_text(Some("2."), "Restart Discord.", cx))
+                .child(step_text(Some("3."), allow, cx)),
+            Some(PluginState::Outdated) => steps
+                .child(step_text(
+                    Some("1."),
+                    "Another version of the plugin is installed. Replace it with the one of this \
+                     rizzy-deck.",
+                    cx,
+                ))
+                .child(buttons(vec![install("Update plugin\u{2026}"), help()]))
+                .child(step_text(Some("2."), "Restart Discord.", cx))
+                .child(step_text(Some("3."), allow, cx)),
+            Some(PluginState::NoSunbird(home)) => steps
+                .child(step_text(
+                    None,
+                    format!(
+                        "It runs in Sunbird, a part of Discord Phoenix that is not on this computer: \
+                         there is no {}. Install that first.",
+                        home.display()
+                    ),
+                    cx,
+                ))
+                .child(buttons(vec![help()])),
+            Some(PluginState::NoLibrary) => steps
+                .child(step_text(
+                    None,
+                    "This copy of rizzy-deck came without the plugin. Building it needs the source \
+                     code of rizzy-deck and Rust.",
+                    cx,
+                ))
+                .child(step_text(Some("1."), "Run this in the folder of the source code.", cx))
+                .child(commands([PLUGIN_COMMAND.into()], cx))
+                .child(buttons(vec![
+                    copy_button("copy-plugin", "Copy command", PLUGIN_COMMAND.to_owned(), cx),
+                    help(),
+                ]))
+                .child(step_text(Some("2."), "Restart Discord.", cx))
+                .child(step_text(Some("3."), allow, cx)),
+        };
+        steps.into_any_element()
+    }
+
+    /// The plugin's library runs inside another program, so the user says yes to exactly that.
+    fn ask_to_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kit) = self.media().plugin() else {
+            return;
+        };
+        let text = format!(
+            "The plugin and its native library are copied to {}. The library runs inside Discord, \
+             where it reads the voices, cameras and streams of your calls and gives them to \
+             rizzy-deck on this computer. Discord is not restarted.",
+            kit.home.display()
+        );
+        let page = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let page = page.clone();
+            alert
+                .title("Install the plugin into Sunbird?")
+                .description(text.clone())
+                .confirm()
+                .ok_text("Install plugin")
+                .on_ok(move |_, _, cx| {
+                    // Fails when the window is closing.
+                    let _ = page.update(cx, |page, cx| page.install_plugin(cx));
+                    true
+                })
+        });
+    }
+
+    fn install_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some(kit) = self.media().plugin() else {
+            return;
+        };
+        self.adder.is_installing = true;
+        cx.notify();
+        let done = cx.background_spawn(async move { kit.install() });
+        cx.spawn(async move |this, cx| {
+            let result = done.await;
+            // Fails when the page is gone.
+            let _ = this.update(cx, |this, cx| {
+                let notify = &this.services.notify;
+                match result {
+                    Ok(()) => notify.success(
+                        "The Discord plugin is installed",
+                        "Restart Discord, and allow the plugin to run native code when Sunbird asks.",
+                    ),
+                    Err(error) => notify.error("The Discord plugin was not installed", error),
+                }
+                this.look_for_plugin(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Whether the open list is about sound.
     pub(super) fn is_adding(&self) -> bool {
         self.view == View::Studio
@@ -556,37 +716,30 @@ impl RecorderPage {
     }
 }
 
-fn plugin_steps(cx: &App) -> AnyElement {
-    let weak = cx.tokens().text_secondary;
-    let number = |number: &'static str, step: &'static str| {
-        div()
-            .w_full()
-            .flex()
-            .gap(u(8.0))
-            .text_color(weak)
-            .child(div().w(u(12.0)).flex_none().child(number))
-            .child(div().flex_1().min_w_0().child(step))
-    };
+/// A line of instructions, with its number.
+fn step_text(number: Option<&'static str>, step: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .w_full()
         .flex()
-        .flex_col()
         .gap(u(8.0))
-        .text_size(u(text::SMALL))
-        .child(number("1.", "Run this in the folder of rizzy-deck."))
-        .child(commands([PLUGIN_COMMAND.into()], cx))
-        .child(div().flex().child(copy_button(
-            "copy-plugin",
-            "Copy command",
-            PLUGIN_COMMAND.to_owned(),
-            cx,
-        )))
-        .child(number("2.", "Reload the plugins in Discord."))
-        .child(number(
-            "3.",
-            "Allow \u{201c}Rizzy Deck Passthrough\u{201d} to run native code.",
-        ))
-        .into_any_element()
+        .text_color(cx.tokens().text_secondary)
+        .children(number.map(|number| div().w(u(12.0)).flex_none().child(number)))
+        .child(div().flex_1().min_w_0().child(step.into()))
+}
+
+fn open_plugin_help(cx: &mut App) {
+    let services = Services::global(cx).clone();
+    let notify = services.notify.clone();
+    let opened = crate::services::spawn("open link", move || {
+        if let Err(error) = services.finder.opener().open_url(PLUGIN_HELP) {
+            services
+                .notify
+                .error("The instructions were not opened", error);
+        }
+    });
+    if let Err(error) = opened {
+        notify.error("The instructions were not opened", error);
+    }
 }
 
 /// A screen, window or camera.
