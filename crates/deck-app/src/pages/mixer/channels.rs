@@ -1,4 +1,4 @@
-//! All channels next to each other, and the two mixes at the end.
+//! All channels next to each other, and the mixes at the end.
 
 use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
@@ -31,7 +31,7 @@ pub struct ShowEffects(pub ChainTarget);
 pub struct Channels {
     services: Services,
     strips: Vec<Entity<Strip>>,
-    masters: [Entity<Master>; 2],
+    masters: [Entity<Master>; MixId::COUNT],
     /// Which channel gets the keyboard once it exists.
     wanted_focus: Option<ChannelId>,
     /// The strip that had the keyboard when this was drawn last.
@@ -130,6 +130,7 @@ impl Channels {
         for (mix, level) in [
             (MixId::Monitor, levels.monitor),
             (MixId::Stream, levels.stream),
+            (MixId::Microphone, levels.microphone),
         ] {
             let view = self.mix_meter(mix, cx);
             view.update(cx, |view, cx| view.follow(level, now, cx));
@@ -169,7 +170,9 @@ impl Channels {
                 .map(|mixer| mixer.stream_status(Endpoint::Channel(channel.id)).state);
             let silenced = soloed && !channel.solo;
             let state = StripState {
-                silenced: [silenced, silenced && config.solo_scope == SoloScope::Both],
+                silenced: MixId::ALL.map(|mix| {
+                    silenced && (mix == MixId::Monitor || config.solo_scope == SoloScope::Both)
+                }),
                 solo_scope: config.solo_scope,
                 source: self.source_of(channel, route.as_deref(), mixer.as_ref()),
                 effects: active_effects(&self.services, ChainTarget::Channel(channel.id)),
@@ -281,7 +284,7 @@ impl Channels {
             self.services.notify.info(
                 format!("{} is in the mixer", source.info.name),
                 "You hear them from Discord already, so the channel is muted for you. The stream \
-                 gets it.",
+                 gets it, and the virtual microphone does not, or they would hear themselves.",
             );
         }
     }
@@ -460,7 +463,7 @@ impl Channels {
         let bare = self
             .is_bare(cx)
             .then(|| self.render_bare(cx).into_any_element());
-        let room = self.width - 2.0 * master::WIDTH;
+        let room = self.width - MixId::COUNT as f32 * master::WIDTH;
         let cut = cut_width(self.strips.len(), room);
         div()
             .size_full()

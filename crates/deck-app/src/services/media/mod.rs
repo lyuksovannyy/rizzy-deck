@@ -494,9 +494,12 @@ impl Media {
         let this = self.clone();
         let wanted = id.clone();
         self.0.sounds.subscribe(id.clone(), move || {
+            let mut guard = None;
             let items = if Audio::is_tap(&wanted) {
                 let tap = this.0.audio.open_tap(&wanted);
-                tap.map_err(|error| MediaError::Audio(Arc::new(error)))?
+                let tap = tap.map_err(|error| MediaError::Audio(Arc::new(error)))?;
+                guard = tap.guard;
+                tap.chunks
             } else if parse_source_id(wanted.as_str()).is_some_and(|(_, kind)| kind.has_audio()) {
                 this.0.discord.open_audio(&wanted)?
             } else {
@@ -505,7 +508,7 @@ impl Media {
             Ok(Opened {
                 items,
                 error: Box::new(|| None),
-                _guard: Box::new(()),
+                _guard: guard.unwrap_or_else(|| Box::new(())),
             })
         })
     }

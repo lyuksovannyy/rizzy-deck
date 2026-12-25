@@ -289,6 +289,7 @@ impl EffectsView {
             },
             ChainTarget::Mix(MixId::Monitor) => (true, "Monitor mix".into(), None),
             ChainTarget::Mix(MixId::Stream) => (true, "Stream mix".into(), None),
+            ChainTarget::Mix(MixId::Microphone) => (true, "Microphone mix".into(), None),
         };
         let state = self.services.audio.with_chain(self.target, |chain| {
             let sample_rate = chain.spec().sample_rate;

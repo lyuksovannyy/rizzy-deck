@@ -117,7 +117,7 @@ impl Backends {
         Self {
             routing: Some(Arc::new(routing)),
             soundpad: true,
-            audio: Some(Arc::new(|| Ok(Box::new(deck_audio::CpalBackend::new())))),
+            audio: Some(Arc::new(|| Ok(Box::new(deck_audio::SystemBackend::new())))),
             capture: Some(Arc::new(move || {
                 Ok(Arc::new(deck_capture::Capture::new(&capture_paths)))
             })),

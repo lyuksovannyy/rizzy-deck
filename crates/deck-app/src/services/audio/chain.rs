@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 /// Where an effect chain sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChainTarget {
-    /// In a channel, before its faders, so both mixes get the effect.
+    /// In a channel, before its faders, so every mix gets the effect.
     Channel(ChannelId),
     /// Before the master fader of a mix.
     Mix(MixId),
@@ -22,6 +22,7 @@ impl ChainTarget {
             Self::Channel(id) => (0, id.0),
             Self::Mix(MixId::Monitor) => (1, 0),
             Self::Mix(MixId::Stream) => (1, 1),
+            Self::Mix(MixId::Microphone) => (1, 2),
         }
     }
 }

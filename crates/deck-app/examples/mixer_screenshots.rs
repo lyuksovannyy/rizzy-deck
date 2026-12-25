@@ -417,6 +417,7 @@ fn measure(folder: &Path, out: &Path) -> Result<()> {
                     .collect(),
                 monitor: level(20),
                 stream: level(21),
+                microphone: level(22),
             });
             let now = Instant::now() + Duration::from_millis(33) * frame;
             let start = Instant::now();
