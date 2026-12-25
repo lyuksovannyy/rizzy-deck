@@ -118,7 +118,6 @@ pub struct ShortcutsPage {
     problems: Vec<Diagnostic>,
     /// Whether the panel about the system is unfolded; until the user decides, when nothing works.
     unfolded: Option<bool>,
-    /// Asks whether to reset everything, and has the keyboard then.
     /// Why the desktop's settings did not open.
     remedy_error: Option<SharedString>,
     /// The rows with a field in the order shown, with their index in the scrolled list.
