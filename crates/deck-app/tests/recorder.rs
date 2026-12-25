@@ -1624,6 +1624,8 @@ fn the_canvas_stays_in_its_area(cx: &mut TestAppContext) {
         (1000.0, 1300.0),
         (1920.0, 1080.0),
         (3440.0, 1392.0),
+        // What a small window has at twice the size.
+        (410.0, 260.0),
     ];
     for (width, height) in canvases {
         let mut scene = Scene::new("Test");
@@ -1889,16 +1891,15 @@ fn every_file_says_how_it_is_doing(cx: &mut TestAppContext) {
     assert_eq!(file(cx, 0), "Left: Recording, 0:42, 59.9 fps, 12.4 MB");
     assert_eq!(
         file(cx, 1),
-        "Right: Recording, 0:42, 41.2 of 60 fps, 87 frames lost, 12.4 MB. Too slow: the encoder is \
-         too slow."
+        "Right: Recording, 0:42, 41.2 of 60 fps, 87 frames lost, 12.4 MB. The encoder is too slow."
     );
     assert_eq!(
         file(cx, 2),
-        "Window: Ended, 0:42, 12.4 MB. the window was closed"
+        "Window: Ended, 0:42, 12.4 MB. The window was closed."
     );
     assert_eq!(
         file(cx, 3),
-        "Microphone: Failed, 0:42, 12.4 MB. the device is gone"
+        "Microphone: Failed, 0:42, 12.4 MB. The device is gone."
     );
     // The page says what helps.
     let warning = test.label(cx, "rate-missed");
@@ -1985,6 +1986,55 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
     test.click(cx, "camera-scene");
     test.click_last_label(cx, "Same as the recorder");
     assert_eq!(camera.scene(), CameraScene::Active);
+}
+
+/// In a small window at a large scale the notes scroll with the page instead of hiding it.
+#[gpui_kit::test]
+fn everything_scrolls_together_in_a_small_window(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.mode(cx, RecorderMode::Split);
+    test.page
+        .update(cx, |page, cx| page.pretend(split_state(), cx));
+    cx.simulate_window_resize(test.window, size(px(410.0), px(260.0)));
+    cx.run_until_parked();
+    test.act(cx, |_, _| {});
+    test.act(cx, |window, _| {
+        let all = window.find("studio").bounds();
+        let note = window.find("rate-missed").bounds();
+        let tabs = window.find("recorder-tab").bounds();
+        assert!(note.top() >= all.top(), "{note:?} in {all:?}");
+        assert!(tabs.top() >= note.bottom(), "{tabs:?} below {note:?}");
+        assert!(all.size.height > px(80.0), "{all:?}");
+    });
+}
+
+/// What applications play can be recorded apart where the system can copy it.
+#[gpui_kit::test]
+fn applications_are_listed_while_they_play(cx: &mut TestAppContext) {
+    let sound = rizzy_deck::services::headless::FakeSound::default();
+    sound.allow_copies();
+    sound.play("Spotify");
+    let shared = sound.clone();
+    let test = open_with(
+        cx,
+        |_| {},
+        |backends| Backends {
+            routing: Some(std::sync::Arc::new(move || {
+                Ok(std::sync::Arc::new(shared.clone()))
+            })),
+            ..backends
+        },
+    );
+    test.mode(cx, RecorderMode::Split);
+    settle(cx, "the first", |cx| {
+        test.has(cx, "split-mixer:app:Spotify")
+    });
+    sound.play("Celeste");
+    settle(cx, "the second", |cx| {
+        test.has(cx, "split-mixer:app:Celeste")
+    });
+    test.click(cx, "rule-apps");
+    assert!(test.recorder().setup().split.rules.apps);
 }
 
 /// Everything that is written on the screen, and what a screen reader says.

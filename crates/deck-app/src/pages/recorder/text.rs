@@ -39,6 +39,16 @@ pub fn count(count: usize, one: &str) -> String {
     }
 }
 
+/// A reason on a line of its own: "The window was closed.".
+pub fn sentence(reason: &str) -> String {
+    let reason = reason.trim().trim_end_matches('.');
+    let mut letters = reason.chars();
+    match letters.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), letters.as_str()),
+        None => String::new(),
+    }
+}
+
 /// "3 frames lost".
 pub fn frames_lost(lost: u64) -> String {
     let frames = count(lost.try_into().unwrap_or(usize::MAX), "frame");
@@ -335,6 +345,13 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_is_a_sentence() {
+        assert_eq!(sentence("the window was closed"), "The window was closed.");
+        assert_eq!(sentence("NVENC is busy."), "NVENC is busy.");
+        assert_eq!(sentence(" "), "");
+    }
+
+    #[test]
     fn hashes_of_avatars() {
         let url = deck_sunbird::avatar_url("80351110224678912", Some("abc123"));
         assert_eq!(avatar_hash(&url).as_deref(), Some("abc123"));
@@ -358,6 +375,8 @@ mod tests {
             include_str!("widgets.rs"),
             include_str!("add.rs"),
             include_str!("undo.rs"),
+            include_str!("split.rs"),
+            include_str!("thumbs.rs"),
         ];
         let mut names: Vec<&str> = [
             SourceKind::Display,

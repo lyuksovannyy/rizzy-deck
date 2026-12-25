@@ -56,6 +56,7 @@ fn main() -> Result<()> {
     let folder = tempfile::tempdir()?;
     write_recordings(folder.path())?;
     let sound = FakeSound::default();
+    sound.allow_copies();
     for name in ["Spotify", "Firefox", "Celeste"] {
         sound.play(name);
     }
@@ -455,7 +456,7 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
             IsoSource::video("Desk Camera", camera.clone()),
             IsoSource::audio(
                 "Microphone Mix",
-                "mixer:mic",
+                "mixer:microphone",
                 deck_core::media::SourceKind::Microphone,
             ),
         ],
@@ -522,7 +523,7 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
     let microphone = track(
         "Microphone Mix",
         TrackKind::LocalMic,
-        sound("mixer:mic"),
+        sound("mixer:microphone"),
         recording_,
         61_000_000,
     );
@@ -711,7 +712,13 @@ impl Shots<'_> {
         }
         if name == "recorder-narrow-recordings" {
             cx.update_window(window, |_, window, cx| {
-                let at = window.find_by_label("Game night").bounds().center();
+                let mut rows = window.elements().into_iter();
+                let row = rows.find(|row| {
+                    let label = row.label().unwrap_or_default();
+                    label.starts_with("Recording, ")
+                });
+                let Some(row) = row else { return };
+                let at = row.bounds().center();
                 window.pointer_down(at, MouseButton::Left, cx);
                 window.pointer_up(at, MouseButton::Left, cx);
                 window.render_frame(cx);

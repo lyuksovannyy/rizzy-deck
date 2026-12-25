@@ -7,7 +7,7 @@ use super::inspector::rate_options;
 use super::meters::MeterView;
 use super::output::free_name;
 use super::studio::{is_stacked, main_width};
-use super::text::{bytes, clock, count, frames_lost, kind_icon, measured, source_icon};
+use super::text::{bytes, clock, count, frames_lost, kind_icon, measured, sentence, source_icon};
 use super::thumbs::Thumb;
 use super::widgets::{
     FocusRows, Lead, PANEL_INSET, Row, Titled as _, check_box, choice, hint, icon_button,
@@ -208,7 +208,11 @@ impl RecorderPage {
             return;
         }
         self.edit_setup(|setup| setup.mode = mode, cx);
-        self.tab = super::Tab::Sources;
+        // Beside the column there is no such tab, and what is ticked is shown.
+        self.tab = match mode {
+            RecorderMode::Split => super::Tab::Choose,
+            RecorderMode::Standard => super::Tab::Sources,
+        };
         self.adding = false;
         self.audio.adding = false;
         self.output.is_choosing = false;
@@ -414,7 +418,14 @@ impl RecorderPage {
             );
             rows.push(group_title("Applications", Some(rule), cx));
             if apps.is_empty() {
-                rows.push(hint("No application plays anything right now.", cx));
+                let why = match self.services.routing.can_copy_apps() {
+                    true => "No application plays anything right now.",
+                    false => {
+                        "Applications can be recorded when the virtual audio devices run. Settings \
+                         has them under Routing."
+                    }
+                };
+                rows.push(hint(why, cx));
             }
             rows.extend(apps.iter().map(|pick| self.render_sound(pick, cx)));
         }
@@ -915,7 +926,7 @@ impl RecorderPage {
                     .text_size(u(text::SMALL))
                     .line_height(u(16.0))
                     .child(line("Folder", place, "split-folder"))
-                    .child(line("For example", example, "split-example")),
+                    .child(line("Example", example, "split-example")),
             )
             .child(
                 Button::new("split-change-folder")
@@ -1055,7 +1066,12 @@ impl RecorderPage {
             TrackHealth::Interrupted => (tokens.text_tertiary, quiet),
             TrackHealth::Failed => (tokens.danger, tokens.danger),
         };
-        let mut facts: Vec<(String, Hsla)> = vec![(clock(self.state.elapsed), quiet)];
+        // Nothing has been written for one that waits.
+        let is_there = track.health != TrackHealth::Waiting || track.bytes > 0;
+        let mut facts: Vec<(String, Hsla)> = Vec::new();
+        if is_there {
+            facts.push((clock(self.state.elapsed), quiet));
+        }
         if let Some(frames) = track.frames.filter(|_| !is_bad) {
             let is_slow = frames.shortfall.is_some_and(|why| why.loses_frames());
             let color = if is_slow { tokens.danger } else { quiet };
@@ -1066,23 +1082,26 @@ impl RecorderPage {
                 facts.push((frames_lost(frames.lost()), tokens.danger));
             }
         }
-        facts.push((bytes(track.bytes), quiet));
+        if is_there {
+            facts.push((bytes(track.bytes), quiet));
+        }
         let slow = (track.frames)
             .and_then(|frames| frames.shortfall)
             .filter(|why| why.loses_frames() && !is_bad)
-            .map(|why| format!("Too slow: {why}."));
+            .map(|why| why.to_string());
         let problem = track.problem.clone().or(slow);
+        let problem = problem.map(|why| sentence(&why));
         let state = health(track);
         let spoken: Vec<&str> = facts.iter().map(|(fact, _)| fact.as_str()).collect();
-        let label = format!(
-            "{}: {state}, {}{}",
-            track.name,
-            spoken.join(", "),
-            problem
-                .iter()
-                .map(|why| format!(". {why}"))
-                .collect::<String>()
-        );
+        let mut label = format!("{}: {state}", track.name);
+        for fact in spoken {
+            label.push_str(", ");
+            label.push_str(fact);
+        }
+        if let Some(why) = &problem {
+            label.push_str(". ");
+            label.push_str(why);
+        }
         div()
             .id(("split-file", index))
             .role(Role::ListItem)

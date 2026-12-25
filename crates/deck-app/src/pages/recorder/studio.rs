@@ -9,7 +9,7 @@ use super::widgets::{
 use super::{RecorderPage, SetMark, Tab, TogglePause, ToggleRecording, View};
 use crate::services::{Media, ServiceId, ffmpeg_command};
 use crate::shell::page_width;
-use crate::theme::{ActiveTokens as _, design_width, radius, text, u};
+use crate::theme::{ActiveTokens as _, design_height, design_width, radius, text, u};
 use crate::ui::{Keycaps, Segmented, Weight, icon, page_action};
 use deck_recorder::{CallRule, Phase, RecorderMode, SceneId, Shortfall, SourceError};
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
@@ -37,6 +37,9 @@ pub const BAR: f32 = 45.0;
 const INSPECTOR: f32 = 196.0;
 /// With less than this for the panel, everything scrolls together.
 const LEAST_PANEL: f32 = 112.0;
+/// In a window lower than this, everything below the header scrolls together. A large interface scale
+/// does that.
+const LOW_BELOW: f32 = 400.0;
 /// The header and the title bar, until the real room is known.
 const ABOVE: f32 = 126.0;
 
@@ -432,7 +435,11 @@ impl RecorderPage {
         let [scenes, side, inspector, split] = self.sections.clone();
         let whole = StyleRefinement::default().size_full();
         if self.is_split() {
-            self.is_one_scroll = false;
+            self.is_one_scroll = scrolls_whole(window);
+            if self.is_one_scroll {
+                let banners = self.render_banners(false, cx);
+                return self.one_scroll(banners.into_iter().chain([side.into_any_element()]), cx);
+            }
             let side = side.cached(whole.clone()).into_any_element();
             if is_stacked {
                 // What can be chosen is one of its tabs.
@@ -459,21 +466,11 @@ impl RecorderPage {
         ];
         let rest = StyleRefinement::default().w_full().flex_1().min_h_0();
         if self.is_one_scroll {
-            return div()
-                .size_full()
-                .relative()
-                .child(
-                    div()
-                        .id("studio")
-                        .test_support()
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.main_scroll)
-                        .children(top)
-                        .child(side),
-                )
-                .vertical_scrollbar(&self.main_scroll)
-                .into_any_element();
+            let banners = scrolls_whole(window)
+                .then(|| self.render_banners(false, cx))
+                .flatten();
+            let parts = banners.into_iter().chain(top);
+            return self.one_scroll(parts.chain([side.into_any_element()]), cx);
         }
         if is_stacked {
             return div()
@@ -492,6 +489,24 @@ impl RecorderPage {
             .child(inspector.cached(rest))
             .into_any_element();
         Self::beside_list(side.cached(whole), main, cx)
+    }
+
+    /// Everything in one column that scrolls.
+    fn one_scroll(&self, parts: impl IntoIterator<Item = AnyElement>, _: &App) -> AnyElement {
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("studio")
+                    .test_support()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.main_scroll)
+                    .children(parts),
+            )
+            .vertical_scrollbar(&self.main_scroll)
+            .into_any_element()
     }
 
     /// The height of the area with the canvas, which leaves room for what is below it.
@@ -516,12 +531,13 @@ impl RecorderPage {
         } else {
             room - INSPECTOR
         };
-        let height = |most: f32| area_height(main_width(window), shape, MARGIN, most, room);
-        let area = height(most);
-        self.is_one_scroll = is_stacked && room - area - BAR < LEAST_PANEL;
+        let height = |most, room| area_height(main_width(window), shape, MARGIN, most, room);
+        let area = height(most, room);
+        self.is_one_scroll =
+            scrolls_whole(window) || (is_stacked && room - area - BAR < LEAST_PANEL);
         if self.is_one_scroll {
-            // Nothing has to fit below it then.
-            return height(room * 0.8);
+            // Nothing has to fit below it then, and what does not fit is scrolled to.
+            return height(room * 0.8, f32::INFINITY);
         }
         area
     }
@@ -536,7 +552,13 @@ impl RecorderPage {
     }
 
     /// What does not work right now.
-    pub(super) fn render_banners(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// What is wrong, above the page. With `is_beside` the page is below it at the same time, and gets
+    /// at least half of the room.
+    pub(super) fn render_banners(
+        &self,
+        is_beside: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         // Without a recorder the page is about that.
         let Ok(recorder) = &self.recorder else {
             return None;
@@ -601,8 +623,9 @@ impl RecorderPage {
             div()
                 .id("banners")
                 .flex_none()
-                .max_h(relative(0.5))
-                .overflow_y_scroll()
+                .when(is_beside, |this| {
+                    this.max_h(relative(0.5)).overflow_y_scroll()
+                })
                 .flex()
                 .flex_col()
                 .gap(u(8.0))
@@ -1126,6 +1149,16 @@ impl RecorderPage {
 
 pub fn is_stacked(window: &Window) -> bool {
     page_width(window) < STACKED_BELOW
+}
+
+/// Whether the window is so small that the notes scroll with the page.
+pub fn scrolls_whole(window: &Window) -> bool {
+    is_stacked(window) && is_low(window)
+}
+
+/// Whether the window has no room for lines that only explain.
+pub fn is_low(window: &Window) -> bool {
+    design_height(window) < LOW_BELOW
 }
 
 /// The width of the column with the canvas.

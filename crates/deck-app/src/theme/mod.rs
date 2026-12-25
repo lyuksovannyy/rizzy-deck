@@ -222,6 +222,13 @@ pub fn design_width(window: &Window) -> f32 {
     width / u(1.0).to_pixels(window.rem_size())
 }
 
+/// The height inside the frame of the window in design pixels.
+pub fn design_height(window: &Window) -> f32 {
+    let paddings = window_paddings(window);
+    let height = window.viewport_size().height - paddings.top - paddings.bottom;
+    height / u(1.0).to_pixels(window.rem_size())
+}
+
 /// `length` in the pixels of this window, for code that computes with lengths.
 pub fn to_px(length: Rems, window: &Window) -> Pixels {
     length.to_pixels(window.rem_size())

@@ -770,13 +770,17 @@ impl RecorderPage {
                                 this.open_file(target, cx);
                             })),
                     )
-                    .child(
-                        Button::new("reveal-recording")
-                            .outline()
-                            .small()
-                            .title("Show in folder")
-                            .on_click(cx.listener(move |this, _, _, cx| this.reveal(&reveal, cx))),
-                    )
+                    .when(!session.is_split(), |this| {
+                        this.child(
+                            Button::new("reveal-recording")
+                                .outline()
+                                .small()
+                                .title("Show in folder")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.reveal(&reveal, cx)),
+                                ),
+                        )
+                    })
                     .when(!session.is_foreign, |this| {
                         this.child(
                             Button::new("delete-recording")

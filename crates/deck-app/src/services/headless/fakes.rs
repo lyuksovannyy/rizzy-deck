@@ -437,6 +437,7 @@ impl RunningProgram for Ended {
 struct Sound {
     graph: Graph,
     next: u64,
+    can_copy: bool,
 }
 
 /// An audio system with speakers, a microphone, and applications that a test starts and stops.
@@ -481,6 +482,7 @@ impl Default for FakeSound {
                     ..Graph::default()
                 },
                 next: 1,
+                can_copy: false,
             })),
             events: Bus::new(),
         };
@@ -495,6 +497,11 @@ impl Default for FakeSound {
 }
 
 impl FakeSound {
+    /// Applications can be recorded apart, as with PipeWire. Before the services start.
+    pub fn allow_copies(&self) {
+        lock(&self.state).can_copy = true;
+    }
+
     /// Starts an application that plays something, and returns its stream.
     pub fn play(&self, app: &str) -> NodeId {
         self.add(app, app, NodeClass::PlaybackStream)
@@ -605,6 +612,7 @@ impl RoutingBackend for FakeSound {
             device_volume: true,
             set_defaults: true,
             live_events: true,
+            port_links: lock(&self.state).can_copy,
             ..Capabilities::none()
         }
     }

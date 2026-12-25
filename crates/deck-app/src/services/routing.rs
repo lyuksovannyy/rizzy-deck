@@ -177,12 +177,16 @@ impl Routing {
         lock(&self.playing).clone()
     }
 
+    /// Whether [`Self::playing`] can find anybody. On Windows a program is recorded by its file, without
+    /// a copy.
+    pub fn can_copy_apps(&self) -> bool {
+        cfg!(windows) || self.can_copy_desktop()
+    }
+
     /// Looks who plays. Before anybody hears of the new graph.
     fn follow_playing(&self) {
-        // On Windows a program is recorded by its file, without a copy.
-        let is_able = cfg!(windows) || self.can_copy_desktop();
         let playing = match self.graph() {
-            Ok(graph) if is_able => playing_in(&graph),
+            Ok(graph) if self.can_copy_apps() => playing_in(&graph),
             _ => Vec::new(),
         };
         *lock(&self.playing) = playing;

@@ -358,6 +358,9 @@ impl Page for RecorderPage {
             services,
         };
         this.connect(cx);
+        if this.is_split() && !this.is_recording() {
+            this.tab = Tab::Choose;
+        }
         this.follow_problems(cx);
         this.follow_shortcuts(cx);
         this
@@ -1168,7 +1171,7 @@ impl Render for RecorderPage {
             for control in self.render_controls(window, cx) {
                 scaffold = scaffold.action(control);
             }
-            if self.view == View::Studio {
+            if self.view == View::Studio && !studio::is_low(window) {
                 scaffold = scaffold.about(if self.is_split() {
                     "Records every screen, window and sound you tick into a file of its own, all on \
                      one timeline."
@@ -1177,6 +1180,11 @@ impl Render for RecorderPage {
                 });
             }
         }
+        // In the studio of a small window they are a part of what scrolls.
+        let is_inside = self.view == View::Studio && studio::scrolls_whole(window);
+        let banners = (!is_inside)
+            .then(|| self.render_banners(true, cx))
+            .flatten();
         let room = self.room.clone();
         let page_entity = cx.weak_entity();
         let content = div()
@@ -1184,7 +1192,7 @@ impl Render for RecorderPage {
             .relative()
             .flex()
             .flex_col()
-            .children(self.render_banners(cx))
+            .children(banners)
             .child(
                 div()
                     .flex_1()
