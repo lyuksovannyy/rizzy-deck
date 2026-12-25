@@ -6,7 +6,7 @@ use super::{Factory, Lifecycle, Request, STOP_LIMIT};
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
-use deck_input::{FocusedWindow, InputError, InputSimulator, WindowWatcher};
+use deck_input::{DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -65,7 +65,7 @@ type Job = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
 #[derive(Clone)]
 pub struct Input {
     simulator: Slot<Sender<Job>>,
-    watcher: Slot<()>,
+    watcher: Slot<Arc<dyn WindowWatcher>>,
     focused: Arc<Mutex<Option<FocusedWindow>>>,
     focus_changes: Bus<Option<FocusedWindow>>,
     copier: Arc<Mutex<Option<Copier>>>,
@@ -204,7 +204,7 @@ impl Input {
                 return;
             }
         };
-        if !self.watcher.ready(()) {
+        if !self.watcher.ready(Arc::from(watcher)) {
             return;
         }
         let (quit, ended) = flume::bounded::<()>(0);
@@ -212,7 +212,6 @@ impl Input {
         let worker = std::thread::Builder::new()
             .name("focused window".into())
             .spawn(move || {
-                let _watcher = watcher;
                 loop {
                     // `None` is the end, `Some(None)` that no window has the focus.
                     let next = Selector::new()
@@ -283,6 +282,19 @@ impl Input {
     /// The focused window after every change.
     pub fn subscribe_focus(&self) -> Receiver<Option<FocusedWindow>> {
         self.focus_changes.subscribe()
+    }
+
+    /// The windows that are open, to choose an application from. [`InputError::Unsupported`] where
+    /// the desktop does not tell. Blocks for a moment, so not on the main thread.
+    pub fn windows(&self) -> Result<Vec<FocusedWindow>, InputServiceError> {
+        Ok(self.watcher.get()?.windows()?)
+    }
+
+    /// Where the pointer is, in the pixels of the main display that macros count in. Blocks for a
+    /// moment, so not on the main thread.
+    pub fn pointer(&self) -> Result<(i32, i32), InputServiceError> {
+        let point = self.simulate(|input| input.pointer(&DisplaySelector::Primary))?;
+        Ok((point.x.floor() as i32, point.y.floor() as i32))
     }
 
     /// Copies text, also while none of our windows has the focus. May block for a moment, so not

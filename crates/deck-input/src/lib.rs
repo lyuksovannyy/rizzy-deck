@@ -70,7 +70,7 @@ pub mod window;
 #[cfg(target_os = "linux")]
 mod x11;
 
-pub use display::{Display, DisplaySelector, Point, Position, Rect, displays};
+pub use display::{Display, DisplaySelector, Point, Position, Rect, displays, pointer_position};
 pub use error::{InputError, Result};
 pub use simulate::{
     Backend, BackendChoice, InputSimulator, Recorder, SimulatedEvent, Simulator, SimulatorOptions,

@@ -15,9 +15,10 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND,
-    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    InternalGetWindowText, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
+    GetMessageW, GetWindow, GetWindowLongW, GetWindowThreadProcessId, InternalGetWindowText,
+    IsWindowVisible, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
+    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -34,6 +35,18 @@ impl WindowWatcher for Win32Watcher {
 
     fn current(&self) -> Result<Option<FocusedWindow>> {
         Ok(foreground())
+    }
+
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        let windows = top_windows()?.into_iter().filter(|w| is_on_taskbar(*w));
+        Ok(windows
+            .filter_map(describe)
+            // A store app that sleeps leaves its empty frame, which is not an application.
+            .filter(|window| {
+                let process = window.process.as_deref().unwrap_or_default();
+                !window.title.is_empty() && !process.eq_ignore_ascii_case(FRAME_HOST)
+            })
+            .collect())
     }
 
     fn watch(&self) -> Result<WindowEvents> {
@@ -138,6 +151,40 @@ fn foreground() -> Option<FocusedWindow> {
     if window.is_null() {
         return None;
     }
+    describe(window)
+}
+
+/// The windows on the desktop, those in front first.
+fn top_windows() -> Result<Vec<HWND>> {
+    unsafe extern "system" fn visit(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: it is the pointer to `found` below, which outlives the enumeration.
+        unsafe { &mut *(found as *mut Vec<HWND>) }.push(window);
+        TRUE
+    }
+    let mut found: Vec<HWND> = Vec::new();
+    // SAFETY: `found` lives longer than the call, which runs the callback on this thread.
+    if unsafe { EnumWindows(Some(visit), &raw mut found as LPARAM) } == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(InputError::os("listing the open windows", error));
+    }
+    Ok(found)
+}
+
+/// Whether the taskbar has a button for a window: a visible one that belongs to no other, unless
+/// its style says otherwise.
+fn is_on_taskbar(window: HWND) -> bool {
+    // SAFETY: no pointers. For a window that is gone these return 0 or null.
+    let (visible, style, owner) = unsafe {
+        (
+            IsWindowVisible(window) != 0,
+            GetWindowLongW(window, GWL_EXSTYLE) as u32,
+            GetWindow(window, GW_OWNER),
+        )
+    };
+    visible && (style & WS_EX_APPWINDOW != 0 || (style & WS_EX_TOOLWINDOW == 0 && owner.is_null()))
+}
+
+fn describe(window: HWND) -> Option<FocusedWindow> {
     let mut pid = process_id(window)?;
     let mut executable = image_name(pid);
     if file_name(&executable).is_some_and(|name| name.to_lowercase() == FRAME_HOST)

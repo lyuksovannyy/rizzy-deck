@@ -73,6 +73,17 @@ impl I3Watcher {
             InputError::os(format!("connecting to {}", self.socket.display()), error)
         })
     }
+
+    /// Every container there is, as JSON.
+    fn tree(&self) -> Result<Vec<u8>> {
+        let mut socket = self.connect()?;
+        let (_, tree) = socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .and_then(|()| send(&mut socket, GET_TREE, b""))
+            .and_then(|()| receive(&mut socket))
+            .map_err(|error| InputError::os("asking Sway or i3 for its windows", error))?;
+        Ok(tree)
+    }
 }
 
 impl WindowWatcher for I3Watcher {
@@ -81,14 +92,13 @@ impl WindowWatcher for I3Watcher {
     }
 
     fn current(&self) -> Result<Option<FocusedWindow>> {
-        let mut socket = self.connect()?;
-        let tree = socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .and_then(|()| send(&mut socket, GET_TREE, b""))
-            .and_then(|()| receive(&mut socket))
-            .map_err(|error| InputError::os("asking Sway or i3 for its windows", error))?
-            .1;
-        parse(&tree)
+        parse(&self.tree()?)
+    }
+
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        let mut windows = Vec::new();
+        collect(&read(&self.tree()?)?, &mut windows);
+        Ok(windows)
     }
 
     fn watch(&self) -> Result<WindowEvents> {
@@ -162,12 +172,22 @@ fn receive(socket: &mut impl Read) -> std::io::Result<(u32, Vec<u8>)> {
 }
 
 fn parse(tree: &[u8]) -> Result<Option<FocusedWindow>> {
+    Ok(focused(&read(tree)?).and_then(describe))
+}
+
+fn read(tree: &[u8]) -> Result<Node> {
     let mut deserializer = serde_json::Deserializer::from_slice(tree);
     // Containers nest, one level of JSON per level of windows and two more; the default limit of
     // 128 is enough for about 40 levels.
-    let root = Node::deserialize(&mut deserializer)
-        .map_err(|error| InputError::service(SERVICE, error))?;
-    Ok(focused(&root).and_then(describe))
+    Node::deserialize(&mut deserializer).map_err(|error| InputError::service(SERVICE, error))
+}
+
+/// Every window below a container.
+fn collect(node: &Node, windows: &mut Vec<FocusedWindow>) {
+    windows.extend(describe(node));
+    for child in node.nodes.iter().chain(&node.floating_nodes) {
+        collect(child, windows);
+    }
 }
 
 fn focused(node: &Node) -> Option<&Node> {
@@ -225,6 +245,14 @@ mod tests {
         assert_eq!(window.app_id, "Gimp");
         assert_eq!(window.title, "Layers");
         assert_eq!(window.pid, None);
+    }
+
+    #[test]
+    fn open_windows_are_listed() {
+        let mut windows = Vec::new();
+        collect(&read(tree("Layers").as_bytes()).unwrap(), &mut windows);
+        let names: Vec<_> = windows.iter().map(|window| &window.app_id[..]).collect();
+        assert_eq!(names, ["foot", "Gimp"]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use deck_hotkeys::{
     HotkeyManager, HotkeySpec, HotkeyState, HotkeyStatus, RawEvent,
 };
 use deck_palette::PaletteSettings;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -294,6 +294,8 @@ pub struct ShortcutEvent {
 
 struct Owner {
     shortcuts: Vec<OwnedShortcut>,
+    /// The ids whose keys the focused program should get, too.
+    pass_through: BTreeSet<String>,
     events: Sender<ShortcutEvent>,
 }
 
@@ -475,6 +477,16 @@ impl Shortcuts {
         commands.chain(owned).collect()
     }
 
+    /// Whether an owner wants the focused program to get the keys, too.
+    fn passes_through(&self, id: &BindingId) -> bool {
+        let BindingId::Owned { owner, id } = id else {
+            return false;
+        };
+        let owners = lock(&self.0.owners);
+        let owner = owners.get(owner);
+        owner.is_some_and(|owner| owner.pass_through.contains(id))
+    }
+
     /// Makes the system know exactly the bindings that are wanted.
     fn apply(&self, keys: &dyn GlobalKeys) {
         let (specs, mut rejected) = plan(self.wanted());
@@ -482,7 +494,11 @@ impl Shortcuts {
             .iter()
             .map(|(id, spec)| (spec.id.clone(), id.clone()))
             .collect();
-        let refused = keys.replace_all(specs.into_iter().map(|(_, spec)| spec).collect());
+        let specs = specs.into_iter().map(|(id, spec)| {
+            let pass_through = self.passes_through(&id);
+            spec.with_pass_through(pass_through)
+        });
+        let refused = keys.replace_all(specs.collect());
         for (spec, error) in refused {
             if let Some(id) = ids.get(&spec.id) {
                 rejected.insert(id.clone(), BindingHealth::Refused(error.to_string()));
@@ -745,6 +761,7 @@ impl Shortcuts {
         let (events, receiver) = flume::unbounded();
         let owner = Owner {
             shortcuts: Vec::new(),
+            pass_through: BTreeSet::new(),
             events: events.clone(),
         };
         lock(&self.0.owners).insert(name.to_owned(), owner);
@@ -873,12 +890,22 @@ impl ShortcutOwner {
     }
 
     fn change(&self, change: impl FnOnce(&mut Vec<OwnedShortcut>)) {
+        self.change_owner(|owner| change(&mut owner.shortcuts));
+    }
+
+    fn change_owner(&self, change: impl FnOnce(&mut Owner)) {
         if let Some(owner) = lock(&self.service.0.owners).get_mut(&self.name)
             && owner.events.same_channel(&self.identity)
         {
-            change(&mut owner.shortcuts);
+            change(owner);
         }
         self.service.wake();
+    }
+
+    /// Says for which of its shortcuts the focused program should get the keys, too. That is up to
+    /// the system: [`BindingStatus::consumed`] tells whether it worked out.
+    pub fn set_pass_through(&self, ids: BTreeSet<String>) {
+        self.change_owner(|owner| owner.pass_through = ids);
     }
 
     /// Adds a shortcut, or changes the one with this id. An error means that the keys can never be

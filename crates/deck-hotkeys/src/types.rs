@@ -121,6 +121,10 @@ pub struct HotkeySpec {
     pub shortcut: Shortcut,
     /// What it does, for the desktop's own shortcut settings.
     pub description: String,
+    /// Whether the focused program should get the keys, too. It prefers the backends that only
+    /// watch ([`BackendKind::consumes`]); where there is none, the keys are taken all the same.
+    #[serde(default)]
+    pub pass_through: bool,
 }
 
 impl HotkeySpec {
@@ -130,7 +134,15 @@ impl HotkeySpec {
             id: id.into(),
             shortcut,
             description: description.into(),
+            pass_through: false,
         }
+    }
+
+    /// Sets [`Self::pass_through`].
+    #[must_use]
+    pub fn with_pass_through(mut self, pass_through: bool) -> Self {
+        self.pass_through = pass_through;
+        self
     }
 }
 

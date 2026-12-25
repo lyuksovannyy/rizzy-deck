@@ -48,7 +48,7 @@ impl HotkeyManager {
         let spec = HotkeySpec::new(id, shortcut, description);
         self.hub.update(false, |router, backends| {
             router.check(&spec, self.config.allow_any_shortcut)?;
-            let candidates = candidates(backends, spec.shortcut)?;
+            let candidates = candidates(backends, &spec)?;
             router.insert(spec, candidates);
             Ok(())
         })?
@@ -85,7 +85,7 @@ impl HotkeyManager {
             for spec in specs.iter().cloned() {
                 let result = router
                     .check(&spec, self.config.allow_any_shortcut)
-                    .and_then(|()| candidates(backends, spec.shortcut));
+                    .and_then(|()| candidates(backends, &spec));
                 match result {
                     Ok(candidates) => {
                         keep.insert(spec.id.clone());
@@ -198,9 +198,10 @@ impl fmt::Debug for HotkeyManager {
 
 fn candidates(
     backends: &[Box<dyn crate::hub::Backend>],
-    shortcut: Shortcut,
+    spec: &HotkeySpec,
 ) -> Result<Vec<BackendKind>, HotkeyError> {
-    let kinds: Vec<BackendKind> = backends
+    let shortcut = spec.shortcut;
+    let mut kinds: Vec<BackendKind> = backends
         .iter()
         .filter(|backend| backend.supports(shortcut))
         .map(|backend| backend.kind())
@@ -212,5 +213,32 @@ fn candidates(
         )
         .into());
     }
+    prefer(&mut kinds, spec);
     Ok(kinds)
+}
+
+/// Puts the backends that leave the keys to the focused program first, if that is wanted.
+fn prefer(kinds: &mut [BackendKind], spec: &HotkeySpec) {
+    if spec.pass_through {
+        // A stable sort: among equals the order stays.
+        kinds.sort_by_key(|kind| kind.consumes(spec.shortcut));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_to_pass_on_go_to_a_backend_that_only_watches() {
+        let order = |pass_through| {
+            let spec = HotkeySpec::new("a", "Ctrl+F9".parse().unwrap(), "test");
+            let mut kinds = [BackendKind::Portal, BackendKind::X11, BackendKind::Evdev];
+            prefer(&mut kinds, &spec.with_pass_through(pass_through));
+            kinds
+        };
+        use BackendKind::{Evdev, Portal, X11};
+        assert_eq!(order(false), [Portal, X11, Evdev]);
+        assert_eq!(order(true), [Evdev, Portal, X11]);
+    }
 }

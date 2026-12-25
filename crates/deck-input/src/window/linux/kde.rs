@@ -2,9 +2,12 @@
 //! script in `kwin.js` is loaded over D-Bus, listens to KWin's signals, and calls back over D-Bus.
 
 use super::with_process;
+use crate::display::Point;
 use crate::error::{InputError, Result};
 use crate::window::{FocusedWindow, Publisher, WindowEvents, WindowWatcher, events};
 use parking_lot::{Condvar, Mutex};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,6 +21,19 @@ const OBJECT: &str = "/org/rizzydeck/WindowWatcher";
 const INTERFACE: &str = "org.rizzydeck.WindowWatcher";
 const SCRIPT: &str = include_str!("kwin.js");
 const SCRIPT_PREFIX: &str = "rizzy-deck-window-watcher-";
+
+/// Where the pointer is, for [`ask`].
+const POINTER: &str = "({ x: workspace.cursorPos.x, y: workspace.cursorPos.y })";
+/// The windows that a taskbar shows, for [`ask`]. Plasma 6 has the first name, Plasma 5 the second.
+const WINDOWS: &str = "(workspace.windowList ? workspace.windowList() : workspace.clientList())
+    .filter(function (w) { return w.normalWindow && !w.skipTaskbar; })
+    .map(function (w) {
+        return {
+            app_id: String(w.resourceClass || w.desktopFileName || w.resourceName || \"\"),
+            title: String(w.caption || \"\"),
+            pid: Number(w.pid || 0)
+        };
+    })";
 
 /// How many scripts to load at most to get past the numbers of others.
 const MAX_SPARES: usize = 32;
@@ -75,6 +91,61 @@ impl Receiver {
     }
 }
 
+/// The D-Bus object that a script of [`ask`] calls.
+struct Answers(flume::Sender<String>);
+
+#[zbus::interface(name = "org.rizzydeck.WindowWatcher")]
+impl Answers {
+    fn answer(&self, json: String) {
+        // Nobody waits any more for one that comes too late.
+        let _ = self.0.try_send(json);
+    }
+}
+
+/// Lets KWin evaluate an expression of its scripting language, once.
+fn ask<T: DeserializeOwned>(expression: &str) -> Result<T> {
+    let (sender, answers) = flume::bounded(1);
+    let connection = connection::Builder::session()
+        .and_then(|builder| {
+            builder
+                .method_timeout(Duration::from_secs(5))
+                .serve_at(OBJECT, Answers(sender))?
+                .build()
+        })
+        .map_err(error)?;
+    let service = connection
+        .unique_name()
+        .ok_or_else(|| InputError::service(SERVICE, "the D-Bus session gave no name"))?
+        .to_string();
+    let text = format!(
+        "callDBus({service:?}, {OBJECT:?}, {INTERFACE:?}, \"Answer\", JSON.stringify({expression}));"
+    );
+    let script = Script::write_text(&directory(), &text)
+        .map_err(|error| InputError::os("writing the KWin script", error))?;
+    let answer = script.load(&connection).map_err(error).and_then(|()| {
+        answers
+            .recv_timeout(FIRST_REPORT)
+            .map_err(|_| InputError::service(SERVICE, "the script did not answer"))
+    });
+    if let Err(error) = script.unload(&connection) {
+        log::debug!("could not unload the KWin script: {error}");
+    }
+    let _ = std::fs::remove_file(&script.path);
+    serde_json::from_str(&answer?).map_err(|error| InputError::service(SERVICE, error))
+}
+
+/// Where the pointer is.
+pub(crate) fn pointer() -> Result<Point> {
+    ask(POINTER)
+}
+
+/// Where the script files go while KWin has them.
+fn directory() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("rizzy-deck")
+}
+
 /// The script file, and the name of the script in KWin.
 struct Script {
     name: String,
@@ -83,6 +154,14 @@ struct Script {
 
 impl Script {
     fn write(directory: &Path, service: &str) -> std::io::Result<Self> {
+        let text = SCRIPT
+            .replace("SERVICE", &format!("{service:?}"))
+            .replace("PATH", &format!("{OBJECT:?}"))
+            .replace("INTERFACE", &format!("{INTERFACE:?}"));
+        Self::write_text(directory, &text)
+    }
+
+    fn write_text(directory: &Path, text: &str) -> std::io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         std::fs::create_dir_all(directory)?;
         let name = format!(
@@ -91,10 +170,6 @@ impl Script {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let path = directory.join(format!("{name}.js"));
-        let text = SCRIPT
-            .replace("SERVICE", &format!("{service:?}"))
-            .replace("PATH", &format!("{OBJECT:?}"))
-            .replace("INTERFACE", &format!("{INTERFACE:?}"));
         std::fs::write(&path, text)?;
         Ok(Self { name, path })
     }
@@ -232,9 +307,7 @@ impl KdeWatcher {
             .unique_name()
             .ok_or_else(|| InputError::service(SERVICE, "the D-Bus session gave no name"))?
             .to_string();
-        let directory = std::env::var_os("XDG_RUNTIME_DIR")
-            .map_or_else(std::env::temp_dir, PathBuf::from)
-            .join("rizzy-deck");
+        let directory = directory();
         remove_stale(&connection, &directory);
         let script = Script::write(&directory, &service)
             .map_err(|error| InputError::os("writing the KWin script", error))?;
@@ -345,6 +418,20 @@ impl WindowWatcher for KdeWatcher {
         publisher.publish(state.window.clone().flatten());
         state.listeners.push(publisher);
         Ok(events)
+    }
+
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        #[derive(Deserialize)]
+        struct Window {
+            app_id: String,
+            title: String,
+            pid: u32,
+        }
+        let windows: Vec<Window> = ask(WINDOWS)?;
+        Ok(windows
+            .into_iter()
+            .map(|window| with_process(window.app_id, window.title, Some(window.pid)))
+            .collect())
     }
 }
 

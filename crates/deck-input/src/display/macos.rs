@@ -3,18 +3,25 @@
 //! Core Graphics has no names for people. AppKit has, but only on the main thread; elsewhere the
 //! description is the same as the name.
 
-use super::{Display, Rect};
+use super::{Display, Point, Rect};
 use crate::error::{InputError, Result};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetActiveDisplayList,
-    CGMainDisplayID,
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGEvent,
+    CGGetActiveDisplayList, CGMainDisplayID,
 };
 use objc2_foundation::{NSNumber, NSString};
 use std::collections::HashMap;
 
 const MOST: usize = 32;
+
+pub(super) fn pointer() -> Result<Point> {
+    let event = CGEvent::new(None)
+        .ok_or_else(|| InputError::service("macOS", "it did not say where the pointer is"))?;
+    let at = CGEvent::location(Some(&event));
+    Ok(Point { x: at.x, y: at.y })
+}
 
 pub(super) fn displays() -> Result<Vec<Display>> {
     let mut ids = [0; MOST];

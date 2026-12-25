@@ -18,12 +18,16 @@ x11rb::atom_manager! {
     /// The atoms that are needed.
     Atoms: AtomsCookie {
         _NET_ACTIVE_WINDOW,
+        _NET_CLIENT_LIST,
         _NET_WM_NAME,
         _NET_WM_PID,
         UTF8_STRING,
         RIZZY_DECK_STOP,
     }
 }
+
+/// How many open windows are listed at most.
+const MAX_CLIENTS: u32 = 1024;
 
 /// Watches the focused window of an X server.
 pub struct X11Watcher(Arc<Server>);
@@ -39,7 +43,7 @@ impl X11Watcher {
     pub fn open() -> Result<Self> {
         let server = Server::connect()?;
         if server
-            .windows(server.root, server.atoms._NET_ACTIVE_WINDOW)?
+            .windows(server.root, server.atoms._NET_ACTIVE_WINDOW, 1)?
             .is_none()
         {
             return Err(InputError::unsupported(
@@ -71,15 +75,16 @@ impl Server {
         })
     }
 
-    /// The first number of a property of type window. `None` if the property is not there.
-    fn windows(&self, window: Window, property: Atom) -> Result<Option<Window>> {
+    /// The first numbers of a property of type window. `None` if the property is not there.
+    fn windows(&self, window: Window, property: Atom, most: u32) -> Result<Option<Vec<Window>>> {
         let reply = self
             .connection
-            .get_property(false, window, property, AtomEnum::WINDOW, 0, 1)
+            .get_property(false, window, property, AtomEnum::WINDOW, 0, most)
             .map_err(error)?
             .reply()
             .map_err(error)?;
-        Ok(reply.value32().and_then(|mut values| values.next()))
+        // An empty list is one, too; a property that is not there has no type.
+        Ok(reply.value32().map(Iterator::collect))
     }
 
     /// A property as bytes. A window can go away at any time, so errors mean nothing.
@@ -123,7 +128,8 @@ impl Server {
     /// The focused window.
     fn active(&self) -> Result<Option<Window>> {
         Ok(self
-            .windows(self.root, self.atoms._NET_ACTIVE_WINDOW)?
+            .windows(self.root, self.atoms._NET_ACTIVE_WINDOW, 1)?
+            .and_then(|windows| windows.first().copied())
             .filter(|window| *window != 0))
     }
 
@@ -164,6 +170,23 @@ impl WindowWatcher for X11Watcher {
 
     fn current(&self) -> Result<Option<FocusedWindow>> {
         Ok(self.0.active()?.map(|window| self.0.describe(window)))
+    }
+
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        let server = &self.0;
+        let clients = server
+            .windows(server.root, server.atoms._NET_CLIENT_LIST, MAX_CLIENTS)?
+            .ok_or_else(|| {
+                InputError::unsupported(
+                    "listing the open windows",
+                    "the window manager does not set _NET_CLIENT_LIST",
+                )
+            })?;
+        let windows = clients.into_iter().map(|window| server.describe(window));
+        // Panels and windows that were closed meanwhile have no name.
+        Ok(windows
+            .filter(|window| !window.app_id.is_empty() && !window.title.is_empty())
+            .collect())
     }
 
     fn watch(&self) -> Result<WindowEvents> {
@@ -267,6 +290,7 @@ mod tests {
         let watcher = X11Watcher::open().unwrap();
         let current = watcher.current().unwrap();
         println!("{current:?}");
+        println!("{:?}", watcher.windows().unwrap());
         let events = watcher.watch().unwrap();
         let receiver = events.receiver().clone();
         assert_eq!(receiver.recv(), Ok(current));

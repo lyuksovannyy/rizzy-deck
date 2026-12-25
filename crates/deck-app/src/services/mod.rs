@@ -54,7 +54,7 @@ pub use input::{Copier, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
-pub use macros::{MacroServiceError, MacroSystem, Macros, raw_input};
+pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
 pub use media::{
     CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
     MediaSource, Stream, Subscription, VideoSource,

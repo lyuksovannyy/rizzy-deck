@@ -114,6 +114,7 @@ impl Router {
         if let Some(entry) = self.entries.get(&spec.id)
             && entry.binding.shortcut == spec.shortcut
             && entry.binding.description == spec.description
+            && entry.candidates == candidates
         {
             return;
         }
