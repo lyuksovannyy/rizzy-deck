@@ -1,0 +1,575 @@
+//! Every live picture and sound of the application, by [`SourceId`].
+//!
+//! Displays, windows and cameras come from `deck-capture`, voices, streams and cameras of a call
+//! from Discord, mixes and channels from the mixer. A source is opened for the first who wants it
+//! and shared; it is closed when the last [`Stream`] of it is dropped.
+//!
+//! [`DeckSources`] gives the recorder the same sources, so that a preview, a recording and the
+//! virtual camera never open a camera twice.
+//!
+//! # Wayland
+//!
+//! There the user picks a screen or window in a dialog of the desktop, and the list has only the
+//! entries "Display" and "Window". Each use needs an id of its own to remember its choice: make one
+//! with [`Media::new_picker_id`], and forget it with [`Media::forget_choice`] when it is deleted.
+//! The choices are kept between runs.
+
+mod discord;
+mod hub;
+
+pub use discord::Discord;
+pub use hub::{Stream, Subscription};
+
+use super::diagnostics::{Diagnostic, Diagnostics};
+use super::state::{ServiceError, ServiceId, Slot, lock};
+use super::{Audio, AudioServiceError, Factory, Lifecycle, STOP_LIMIT};
+use deck_capture::{
+    Capture, CaptureError, CaptureOptions, CaptureStream, FrameRate, PickTarget, SourceListing,
+    SourceSpec as CaptureSpec,
+};
+use deck_core::bus::Bus;
+use deck_core::flume::Receiver;
+use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame};
+use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
+use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoStream};
+use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
+use hub::{Hub, Opened};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Pictures that wait for a slow reader. More would only be old.
+const VIDEO_QUEUE: usize = 2;
+/// Chunks of sound that wait for a slow reader, about 0.6 s.
+const AUDIO_QUEUE: usize = 64;
+
+/// The section "capture" of the settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureSettings {
+    /// The most pictures per second to take from a screen, window or camera.
+    pub frame_rate: u32,
+    /// Whether the mouse pointer is in the picture of a screen.
+    pub cursor: bool,
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            frame_rate: 60,
+            cursor: true,
+        }
+    }
+}
+
+impl Section for CaptureSettings {
+    const NAME: &'static str = "capture";
+
+    fn descriptors() -> Vec<SettingDescriptor> {
+        let new = |key, title, kind| SettingDescriptor::new(Self::NAME, key, title, kind);
+        vec![
+            new(
+                "frame_rate",
+                "Frame rate",
+                SettingKind::number_in(1.0, 240.0, 1.0, "fps"),
+            )
+            .with_description(
+                "The most pictures per second to take from a screen, window or camera. Applies \
+                 to sources opened from now on.",
+            )
+            .with_keywords(["fps", "screen"]),
+            new("cursor", "Show the mouse pointer", SettingKind::Toggle)
+                .with_description("In the picture of screens and windows.")
+                .with_keywords(["cursor", "screen"]),
+        ]
+    }
+}
+
+/// Why a source is not available. The text is for the user.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum MediaError {
+    /// The service that has the source does not run.
+    #[error(transparent)]
+    Service(#[from] ServiceError),
+    /// The screen, window or camera could not be captured.
+    #[error(transparent)]
+    Capture(#[from] CaptureError),
+    /// The mixer could not give out the sound.
+    #[error(transparent)]
+    Audio(Arc<AudioServiceError>),
+    /// There is no source with this id, or not one of this kind.
+    #[error("the source \"{0}\" was not found")]
+    NotFound(SourceId),
+    /// The source ended.
+    #[error("the source ended")]
+    Ended,
+    /// Something else.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl PartialEq for MediaError {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
+}
+
+/// Where a picture comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VideoSource {
+    /// A screen, window, camera, or a generated picture.
+    Capture(CaptureSpec),
+    /// A stream or camera of a Discord call.
+    Discord(SourceId),
+}
+
+/// A source that can be opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaSource {
+    /// Its id, kind and name.
+    pub info: SourceInfo,
+    /// Whether it has a picture ([`Media::open_video`]).
+    pub video: bool,
+    /// Whether it has sound ([`Media::open_audio`]).
+    pub audio: bool,
+    /// Whether something comes from it now. Others can be opened too, and then wait.
+    pub live: bool,
+    /// More for the user, such as why it is not live.
+    pub note: String,
+}
+
+/// Lists and opens screens, windows and cameras. [`Capture`] is the real one.
+pub trait CaptureBackend: Send + Sync {
+    /// [`Capture::sources`]
+    fn sources(&self) -> SourceListing;
+    /// [`Capture::open`]
+    fn open(
+        &self,
+        spec: &CaptureSpec,
+        options: &CaptureOptions,
+    ) -> Result<CaptureStream, CaptureError>;
+    /// [`Capture::forget`]
+    fn forget(&self, key: &str) -> Result<(), CaptureError>;
+}
+
+impl CaptureBackend for Capture {
+    fn sources(&self) -> SourceListing {
+        self.sources()
+    }
+
+    fn open(
+        &self,
+        spec: &CaptureSpec,
+        options: &CaptureOptions,
+    ) -> Result<CaptureStream, CaptureError> {
+        self.open(spec, options)
+    }
+
+    fn forget(&self, key: &str) -> Result<(), CaptureError> {
+        self.forget(key)
+    }
+}
+
+struct Inner {
+    capture: Slot<Arc<dyn CaptureBackend>>,
+    listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
+    listing_runs: AtomicBool,
+    videos: Hub<VideoSource, VideoFrame>,
+    sounds: Hub<SourceId, AudioChunk>,
+    discord: Discord,
+    audio: Audio,
+    settings: SettingsStore,
+    diagnostics: Diagnostics,
+    changes: Bus<()>,
+}
+
+/// The media hub. Clones share it; any thread may use it, but opening a source blocks until it
+/// runs, which may take as long as the user looks at a dialog. Never do that on the main thread.
+#[derive(Clone)]
+pub struct Media(Arc<Inner>);
+
+impl Media {
+    pub(super) fn new(
+        settings: &SettingsStore,
+        diagnostics: &Diagnostics,
+        audio: &Audio,
+        states: &Bus<ServiceId>,
+    ) -> Self {
+        Self(Arc::new(Inner {
+            capture: Slot::new(ServiceId::Capture, states.clone()),
+            listing: Mutex::default(),
+            listing_runs: AtomicBool::new(false),
+            videos: Hub::new(VIDEO_QUEUE, true),
+            sounds: Hub::new(AUDIO_QUEUE, false),
+            discord: Discord::new(settings, diagnostics, states),
+            audio: audio.clone(),
+            settings: settings.clone(),
+            diagnostics: diagnostics.clone(),
+            changes: Bus::new(),
+        }))
+    }
+
+    pub(super) fn start_capture(
+        &self,
+        open: &Factory<Arc<dyn CaptureBackend>>,
+        lifecycle: &Lifecycle,
+    ) {
+        self.0.capture.starting();
+        match open() {
+            Ok(capture) => {
+                self.0.diagnostics.clear_failure(ServiceId::Capture);
+                let _ = self.0.capture.ready(capture);
+            }
+            Err(error) => {
+                self.0.diagnostics.report_failure(&error);
+                self.0.capture.failed(error);
+                return;
+            }
+        }
+        self.refresh();
+        let this = self.clone();
+        lifecycle.on_stop(ServiceId::Capture, STOP_LIMIT, move || {
+            this.0.capture.stop();
+            // The recorder and the virtual camera have let go of theirs before.
+            let until = std::time::Instant::now() + Duration::from_secs(4);
+            while this.open_count() > 0 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let left = this.open_count();
+            if left > 0 {
+                log::warn!("{left} sources are still open");
+            }
+        });
+    }
+
+    /// The Discord call, its people and their sources.
+    pub fn discord(&self) -> &Discord {
+        &self.0.discord
+    }
+
+    /// Everything that can be opened: what the last [`Self::refresh`] found, the sources of the
+    /// call and the taps of the mixer. Cheap.
+    pub fn sources(&self) -> Vec<MediaSource> {
+        let listing = lock(&self.0.listing);
+        let mut sources: Vec<MediaSource> = listing
+            .iter()
+            .map(|(info, _)| MediaSource {
+                info: info.clone(),
+                video: true,
+                audio: false,
+                live: true,
+                note: String::new(),
+            })
+            .collect();
+        drop(listing);
+        sources.extend(
+            self.0
+                .discord
+                .sources()
+                .into_iter()
+                .map(|source| MediaSource {
+                    video: source.kind.has_video(),
+                    audio: source.kind.has_audio(),
+                    live: source.live,
+                    note: source.note,
+                    info: source.info,
+                }),
+        );
+        sources.extend(
+            self.0
+                .audio
+                .tap_sources()
+                .into_iter()
+                .map(|info| MediaSource {
+                    info,
+                    video: false,
+                    audio: true,
+                    live: true,
+                    note: String::new(),
+                }),
+        );
+        sources
+    }
+
+    /// Looks for screens, windows and cameras again, in the background. [`Self::subscribe`] tells
+    /// when that is done. Do it when a list of sources opens.
+    pub fn refresh(&self) {
+        if self.0.listing_runs.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("media list".into())
+            .spawn(move || {
+                this.list_captures();
+                this.0.listing_runs.store(false, Ordering::Release);
+                this.0.changes.publish(());
+            });
+        if let Err(error) = spawned {
+            self.0.listing_runs.store(false, Ordering::Release);
+            log::error!("the sources could not be listed: {error}");
+        }
+    }
+
+    fn list_captures(&self) {
+        let Ok(capture) = self.0.capture.get() else {
+            return;
+        };
+        let found = capture.sources();
+        let problems = found.problems.iter().enumerate().map(|(index, problem)| {
+            let key = format!("list:{index}");
+            Diagnostic::warning(ServiceId::Capture, key, problem.to_string())
+        });
+        (self.0.diagnostics).replace(ServiceId::Capture, "list:", problems.collect());
+        *lock(&self.0.listing) = found
+            .sources
+            .into_iter()
+            .map(|source| (source.info, source.spec))
+            .collect();
+    }
+
+    /// A message when the screens, windows or cameras in [`Self::sources`] were listed anew. For
+    /// the others see [`Discord::subscribe`] and [`Audio::subscribe`].
+    pub fn subscribe(&self) -> Receiver<()> {
+        self.0.changes.subscribe()
+    }
+
+    /// An id for a screen or window that the user picks in the dialog of a Wayland desktop. The
+    /// first opening shows the dialog, later ones reuse the choice.
+    pub fn new_picker_id(target: PickTarget) -> SourceId {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let stamp = now.unwrap_or_default().as_nanos();
+        SourceId::new(format!("{}:{stamp:x}", picker_name(target)))
+    }
+
+    /// Whether this id asks the user with a dialog when it is opened for the first time.
+    pub fn is_picker(id: &SourceId) -> bool {
+        picker(id).is_some()
+    }
+
+    /// Forgets what the user picked for this id, so that the next opening asks again.
+    pub fn forget_choice(&self, id: &SourceId) -> Result<(), MediaError> {
+        Ok(self.0.capture.get()?.forget(id.as_str())?)
+    }
+
+    /// Opens a picture by its id. Blocks.
+    pub fn open_video(&self, id: &SourceId) -> Result<Stream<VideoFrame>, MediaError> {
+        self.open_video_source(self.find_video(id)?)
+    }
+
+    fn find_video(&self, id: &SourceId) -> Result<VideoSource, MediaError> {
+        if let Some((_, kind)) = parse_source_id(id.as_str()) {
+            return if kind.has_video() {
+                Ok(VideoSource::Discord(id.clone()))
+            } else {
+                Err(MediaError::NotFound(id.clone()))
+            };
+        }
+        if let Some(target) = picker(id) {
+            return Ok(VideoSource::Capture(CaptureSpec::Picker {
+                target,
+                key: id.as_str().to_owned(),
+            }));
+        }
+        let listed = || {
+            let listing = lock(&self.0.listing);
+            let mut sources = listing.iter();
+            let found = sources.find(|(info, _)| info.id == *id);
+            found.map(|(_, spec)| VideoSource::Capture(spec.clone()))
+        };
+        listed()
+            .or_else(|| {
+                self.list_captures();
+                listed()
+            })
+            .ok_or_else(|| MediaError::NotFound(id.clone()))
+    }
+
+    /// Opens a picture that is described, such as an image file or a test pattern. Blocks.
+    pub fn open_video_source(&self, source: VideoSource) -> Result<Stream<VideoFrame>, MediaError> {
+        let this = self.clone();
+        let wanted = source.clone();
+        self.0.videos.subscribe(source, move || match &wanted {
+            VideoSource::Capture(spec) => {
+                let settings: CaptureSettings = this.0.settings.get();
+                let options = CaptureOptions {
+                    frame_rate: FrameRate::new(settings.frame_rate.max(1), 1),
+                    cursor: settings.cursor,
+                    ..CaptureOptions::default()
+                };
+                let stream = this.0.capture.get()?.open(spec, &options)?;
+                let items = stream.frames().clone();
+                let stream = Arc::new(stream);
+                let ended = stream.clone();
+                Ok(Opened {
+                    items,
+                    error: Box::new(move || ended.error().map(MediaError::Capture)),
+                    _guard: Box::new(stream),
+                })
+            }
+            VideoSource::Discord(id) => {
+                let items = this.0.discord.open_video(id)?;
+                Ok(Opened {
+                    items,
+                    error: Box::new(|| None),
+                    _guard: Box::new(()),
+                })
+            }
+        })
+    }
+
+    /// Opens the sound of a voice, a Discord stream, a mix or a mixer channel. Blocks for a moment.
+    pub fn open_audio(&self, id: &SourceId) -> Result<Stream<AudioChunk>, MediaError> {
+        let this = self.clone();
+        let wanted = id.clone();
+        self.0.sounds.subscribe(id.clone(), move || {
+            let items = if Audio::is_tap(&wanted) {
+                let tap = this.0.audio.open_tap(&wanted);
+                tap.map_err(|error| MediaError::Audio(Arc::new(error)))?
+            } else if parse_source_id(wanted.as_str()).is_some_and(|(_, kind)| kind.has_audio()) {
+                this.0.discord.open_audio(&wanted)?
+            } else {
+                return Err(MediaError::NotFound(wanted));
+            };
+            Ok(Opened {
+                items,
+                error: Box::new(|| None),
+                _guard: Box::new(()),
+            })
+        })
+    }
+
+    /// How many sources are open now.
+    pub fn open_count(&self) -> usize {
+        self.0.videos.len() + self.0.sounds.len()
+    }
+
+    /// These sources for a recorder.
+    pub fn provider(&self) -> DeckSources {
+        DeckSources(self.clone())
+    }
+
+    /// The screen, window or camera a scene refers to.
+    fn resolve(&self, spec: &SourceSpec) -> Result<VideoSource, MediaError> {
+        let discord = |user: &str, kind| Ok(VideoSource::Discord(source_id(user, kind).into()));
+        match spec {
+            SourceSpec::Display { id } => self.find_video(id).or_else(|error| match error {
+                MediaError::NotFound(_) => Ok(VideoSource::Capture(CaptureSpec::Display {
+                    id: id.as_str().to_owned(),
+                })),
+                other => Err(other),
+            }),
+            SourceSpec::Window { id, title } => {
+                if let Ok(found) = self.find_video(id) {
+                    return Ok(found);
+                }
+                // After a restart the window has another id. The same title is the next best thing.
+                let listing = lock(&self.0.listing);
+                let mut windows = listing.iter();
+                let same = windows
+                    .find(|(info, _)| info.kind == SourceKind::Window && info.name == *title)
+                    .map(|(_, spec)| spec.clone());
+                Ok(VideoSource::Capture(same.unwrap_or_else(|| {
+                    CaptureSpec::Window {
+                        id: id.as_str().to_owned(),
+                        app: String::new(),
+                        title: title.clone(),
+                    }
+                })))
+            }
+            SourceSpec::Camera { id } => self.find_video(id).or_else(|error| match error {
+                MediaError::NotFound(_) => Ok(VideoSource::Capture(CaptureSpec::Camera {
+                    id: id.as_str().to_owned(),
+                })),
+                other => Err(other),
+            }),
+            SourceSpec::DiscordCamera { user_id } => discord(user_id, SourceType::Camera),
+            SourceSpec::DiscordStream { user_id } => discord(user_id, SourceType::Stream),
+            other => Err(MediaError::Failed(format!(
+                "{:?} is not a live source",
+                other.kind()
+            ))),
+        }
+    }
+}
+
+const fn picker_name(target: PickTarget) -> &'static str {
+    match target {
+        PickTarget::Display => "portal:display",
+        PickTarget::Window => "portal:window",
+        PickTarget::Any => "portal:any",
+    }
+}
+
+/// What the user picks for this id, if it is one that asks.
+fn picker(id: &SourceId) -> Option<PickTarget> {
+    [PickTarget::Display, PickTarget::Window, PickTarget::Any]
+        .into_iter()
+        .find(|target| {
+            let rest = id.as_str().strip_prefix(picker_name(*target));
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        })
+}
+
+/// The media hub as the recorder's source of everything that is live.
+#[derive(Clone)]
+pub struct DeckSources(Media);
+
+impl SourceProvider for DeckSources {
+    fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
+        let source = self.0.resolve(spec).map_err(source_error)?;
+        let stream = self.0.open_video_source(source).map_err(source_error)?;
+        let (frames, open) = stream.into_parts();
+        Ok(VideoStream::new(frames).with_guard(open))
+    }
+
+    fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
+        let stream = self.0.open_audio(id).map_err(source_error)?;
+        let (chunks, open) = stream.into_parts();
+        Ok(AudioStream::new(chunks).with_guard(open))
+    }
+}
+
+/// Tells the recorder whether trying again makes sense.
+fn source_error(error: MediaError) -> SourceError {
+    let text = error.to_string();
+    match error {
+        MediaError::NotFound(_) | MediaError::Capture(CaptureError::NotFound(_)) => {
+            SourceError::NotFound(text)
+        }
+        MediaError::Capture(CaptureError::PermissionDenied { .. } | CaptureError::Cancelled) => {
+            SourceError::Denied(text)
+        }
+        MediaError::Capture(
+            CaptureError::Unsupported(_)
+            | CaptureError::PortalMissing { .. }
+            | CaptureError::MissingProgram { .. },
+        ) => SourceError::Unsupported(text),
+        _ => SourceError::Failed(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_ids_are_recognized_and_differ() {
+        let id = Media::new_picker_id(PickTarget::Window);
+        assert_eq!(picker(&id), Some(PickTarget::Window));
+        assert_eq!(picker(&"portal:display".into()), Some(PickTarget::Display));
+        assert_eq!(picker(&"portal:camera".into()), None);
+        assert_eq!(picker(&"portal:displays".into()), None);
+    }
+
+    #[test]
+    fn a_refusal_is_not_tried_again() {
+        let denied = source_error(MediaError::Capture(CaptureError::Cancelled));
+        assert!(matches!(denied, SourceError::Denied(_)));
+        let missing = source_error(MediaError::NotFound("x".into()));
+        assert!(matches!(missing, SourceError::NotFound(_)));
+        let off = source_error(ServiceError::Off(ServiceId::Capture).into());
+        assert!(matches!(off, SourceError::Failed(_)));
+    }
+}

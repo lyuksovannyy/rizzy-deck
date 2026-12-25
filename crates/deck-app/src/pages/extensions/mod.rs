@@ -29,7 +29,7 @@ impl Page for ExtensionsPage {
     const ICON: &'static str = "puzzle";
 
     fn install(_: &mut App) {
-        nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry()]);
+        nsh_platform_gpui::set_ui_sets(deck_ext::ui_sets());
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {

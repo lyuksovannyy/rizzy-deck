@@ -4,6 +4,7 @@
 //! that (the page last shown, the size of the window) is kept here.
 
 mod main_window;
+mod notices;
 mod palette_window;
 
 pub use main_window::{MainWindow, page_width};
@@ -18,7 +19,7 @@ use deck_core::command::Invocation;
 use deck_core::flume::Receiver;
 use deck_core::settings::General;
 use gpui_kit::base::Root;
-use gpui_kit::{App, Global, WindowBounds, WindowHandle};
+use gpui_kit::{App, ClipboardItem, Global, WindowBounds, WindowHandle};
 use std::time::Duration;
 
 /// Identifies the windows to the desktop, which finds the icon and the name of the application by
@@ -43,6 +44,8 @@ struct Shell {
     palette: Slot,
     /// The page the main window shows, or shows next.
     page: &'static str,
+    /// A panel of an extension for the palette that is opening.
+    panel: Option<deck_ext::Target>,
     /// Where the main window was.
     bounds: Option<WindowBounds>,
     tray: Option<Tray>,
@@ -53,10 +56,12 @@ impl Global for Shell {}
 /// Sets up the windows and carries out the requests from now on. Opens nothing yet.
 pub fn install(requests: Receiver<Request>, cx: &mut App) {
     main_window::bind_keys(cx);
+    cx.set_app_identity(APP_ID, "rizzy-deck");
     cx.set_global(Shell {
         main: Slot::Closed,
         palette: Slot::Closed,
         page: pages::all()[0].id,
+        panel: None,
         bounds: None,
         tray: None,
     });
@@ -127,6 +132,17 @@ fn handle(request: Request, cx: &mut App) {
             }
             open_page(<settings::SettingsPage as pages::Page>::ID, cx);
         }
+        Request::ShowPanel(target) => palette_window::show_panel(target, cx),
+        Request::Invoke(invocation) => {
+            let services = Services::global(cx).clone();
+            if let Err(error) = services.commands.invoke(&invocation) {
+                let command = services.commands.get(invocation.command.as_str());
+                let title = command.map_or(invocation.command.to_string(), |command| command.title);
+                services.notify.error(title, error);
+            }
+        }
+        Request::Notify(notice) => notices::show(notice, cx),
+        Request::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
         Request::Quit => quit(cx),
         Request::Remote(command, reply) => {
             let result = carry_out(command, cx);

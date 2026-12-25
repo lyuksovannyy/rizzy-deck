@@ -87,7 +87,7 @@ pub(super) fn bind_keys(cx: &mut App) {
 /// What the window around the palette needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteEvent {
-    /// The palette is done; close it.
+    /// The palette is done; close it, and then do what [`PaletteView::take_after`] says.
     Dismiss,
 }
 
@@ -125,6 +125,8 @@ pub struct PaletteView {
     actions_scroll: ScrollHandle,
     pushed: Vec<SubView>,
     notice: Option<Notice>,
+    /// What the last action wants done once the palette is gone.
+    after: Option<After>,
     /// Where the button that opens the actions was drawn last.
     actions_button: Rc<Cell<Bounds<Pixels>>>,
     _keystrokes: Subscription,
@@ -144,7 +146,7 @@ impl PaletteView {
     /// A palette over the application's model, with the results for no query.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search for commands and settings\u{2026}")
+            InputState::new(window, cx).placeholder("Search, calculate or run a command\u{2026}")
         });
         cx.subscribe_in(&input, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -165,8 +167,11 @@ impl PaletteView {
                 cx.notify();
             }
         });
-        cx.on_release(|this, _| {
+        cx.on_release(|this, cx| {
             this.search.fetch_add(1, Ordering::Relaxed);
+            let model = this.model.clone();
+            // The palette may go while the model works.
+            cx.defer(move |cx| model.borrow_mut().closed(cx));
         })
         .detach();
 
@@ -202,9 +207,15 @@ impl PaletteView {
             actions_scroll: ScrollHandle::new(),
             pushed: Vec::new(),
             notice: None,
+            after: None,
         };
         this.refresh(cx);
         this
+    }
+
+    /// What to do once the palette is gone, for whoever closes it.
+    pub fn take_after(&mut self) -> Option<After> {
+        self.after.take()
     }
 
     /// Puts the cursor in the search field.
@@ -332,19 +343,51 @@ impl PaletteView {
             .model
             .borrow_mut()
             .activate(&row, &action.id, window, cx);
+        self.conclude(outcome, window, cx);
+    }
+
+    fn conclude(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
         match outcome {
             Outcome::Hide => cx.emit(PaletteEvent::Dismiss),
+            Outcome::HideThen(after) => {
+                self.after = Some(after);
+                cx.emit(PaletteEvent::Dismiss);
+            }
             Outcome::Stay => self.refresh(cx),
             Outcome::Done(text) => self.notice = Some(Notice::Done(text)),
             Outcome::Failed(text) => self.notice = Some(Notice::Failed(text)),
-            Outcome::Push(view) => {
-                match &view.focus {
-                    Some(focus) => focus.focus(window, cx),
-                    None => window.blur(cx),
-                }
-                self.pushed.push(view);
+            Outcome::Push(view) => self.push(view, window, cx),
+            Outcome::SetQuery(query) => {
+                self.chosen = false;
+                self.set_query(&query, window, cx);
+            }
+            Outcome::Later(finished) => {
+                cx.spawn_in(window, async move |this, cx| {
+                    // An error means that the work ended without a word, by a panic.
+                    let finish = finished.recv_async().await;
+                    // Fails when the palette was closed meanwhile.
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let outcome = match finish {
+                            Ok(finish) => finish(window, cx),
+                            Err(_) => Outcome::Failed("That did not work.".into()),
+                        };
+                        this.conclude(outcome, window, cx);
+                    });
+                })
+                .detach();
             }
         }
+        cx.notify();
+    }
+
+    /// Shows a view above the results, with a way back.
+    pub fn push(&mut self, view: SubView, window: &mut Window, cx: &mut Context<Self>) {
+        self.actions = None;
+        match &view.focus {
+            Some(focus) => focus.focus(window, cx),
+            None => window.blur(cx),
+        }
+        self.pushed.push(view);
         cx.notify();
     }
 
@@ -455,7 +498,7 @@ impl PaletteView {
                 let (name, color) = match &row.icon {
                     RowIcon::Named(name) => (Some(name.clone()), None),
                     RowIcon::Tinted(name, color) => (Some(name.clone()), Some(*color)),
-                    RowIcon::File(_) => (None, None),
+                    RowIcon::File(_) | RowIcon::Emoji(_) => (None, None),
                 };
                 let mut element = ListRow::new(("row", place), row.title.clone())
                     .highlights(row.matches.clone())
@@ -467,8 +510,10 @@ impl PaletteView {
                 if let Some(name) = name {
                     element = element.icon(name);
                 }
-                if let RowIcon::File(path) = &row.icon {
-                    element = element.image(path.clone());
+                match &row.icon {
+                    RowIcon::File(path) => element = element.image(path.clone()),
+                    RowIcon::Emoji(emoji) => element = element.emoji(emoji.clone()),
+                    RowIcon::Named(_) | RowIcon::Tinted(..) => {}
                 }
                 match &row.accessory {
                     Accessory::None => element,

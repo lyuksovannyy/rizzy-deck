@@ -1,0 +1,146 @@
+//! Effect chains in the mixer.
+
+use deck_audio::{ChannelId, MixId, Processor};
+use deck_dsp::{Chain, ChainHandle, ChainSlot, ProcessSpec, SpectrumAnalyzer};
+use deck_soundpad::Renderer;
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+
+/// Where an effect chain sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChainTarget {
+    /// In a channel, before its faders, so both mixes get the effect.
+    Channel(ChannelId),
+    /// Before the master fader of a mix.
+    Mix(MixId),
+}
+
+impl ChainTarget {
+    fn order(self) -> (u8, u64) {
+        match self {
+            Self::Channel(id) => (0, id.0),
+            Self::Mix(MixId::Monitor) => (1, 0),
+            Self::Mix(MixId::Stream) => (1, 1),
+        }
+    }
+}
+
+impl Ord for ChainTarget {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order().cmp(&other.order())
+    }
+}
+
+impl PartialOrd for ChainTarget {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A chain in the file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct StoredChain {
+    pub enabled: bool,
+    pub effects: Vec<ChainSlot>,
+}
+
+impl Default for StoredChain {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            effects: Vec::new(),
+        }
+    }
+}
+
+impl StoredChain {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The analyzer of a chain, lent to whoever draws it.
+pub(super) type SharedAnalyzer = Arc<Mutex<Option<SpectrumAnalyzer>>>;
+
+/// The editing side of a chain that is in the mixer, or will be.
+pub(super) struct Entry {
+    pub handle: ChainHandle,
+    pub analyzer: SharedAnalyzer,
+    /// Whether the mixer that runs now has the other side.
+    pub attached: bool,
+}
+
+impl Entry {
+    /// A chain that does not run yet.
+    pub fn new(stored: &StoredChain, spec: ProcessSpec) -> Self {
+        let (_, mut handle) = Chain::new(spec);
+        if let Err(error) = handle.replace_all(&stored.effects) {
+            log::error!("the effects of a channel could not be restored: {error}");
+        }
+        handle.set_enabled(stored.enabled);
+        Self {
+            handle,
+            analyzer: Arc::default(),
+            attached: false,
+        }
+    }
+
+    pub fn stored(&self) -> StoredChain {
+        StoredChain {
+            enabled: self.handle.is_enabled(),
+            effects: self.handle.slots(),
+        }
+    }
+
+    /// The side that goes into the mixer. An earlier one no longer hears from this entry.
+    pub fn processor(&mut self, spec: ProcessSpec, soundpad: Option<Renderer>) -> ChainProcessor {
+        let chain = self.handle.rebuild(spec);
+        *super::lock(&self.analyzer) = self.handle.take_spectrum();
+        ChainProcessor {
+            chain,
+            soundpad,
+            sample_rate: spec.sample_rate,
+            channels: 2,
+        }
+    }
+}
+
+/// Runs a [`Chain`] as a processor of the mixer. In the channels of the soundpad it makes the
+/// sound, too: a channel is processed in every block even if nobody pushes audio into it.
+pub(super) struct ChainProcessor {
+    chain: Chain,
+    soundpad: Option<Renderer>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+thread_local! {
+    /// Whether this thread has made the one-time allocations of the noise suppressor.
+    static WARM: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Processor for ChainProcessor {
+    fn prepare(&mut self, sample_rate: u32, channels: u16, _: usize) {
+        // The chain was made for the format of this mixer and takes blocks of any length.
+        debug_assert_eq!(self.chain.spec().sample_rate, sample_rate);
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        if !WARM.replace(true) {
+            // Allocates, but only in the first block of a mixer thread; see its documentation.
+            deck_dsp::warm_up_audio_thread();
+        }
+        if let Some(soundpad) = &mut self.soundpad {
+            soundpad.render(samples, self.channels, self.sample_rate);
+        }
+        self.chain.process(samples);
+    }
+
+    fn latency_samples(&self) -> usize {
+        self.chain.latency_samples()
+    }
+}

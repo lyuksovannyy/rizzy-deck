@@ -216,6 +216,19 @@ fn use_numbers(cx: &mut TestAppContext, count: usize) -> Rc<RefCell<Log>> {
     log
 }
 
+/// Lets the main thread work until something that ends on another thread is `done`.
+fn settle(cx: &mut TestAppContext, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if done() {
+            return;
+        }
+        assert!(Instant::now() < until, "it did not happen");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn count_dismissals(cx: &mut TestAppContext, view: &Entity<PaletteView>) -> Rc<RefCell<usize>> {
     let count = Rc::new(RefCell::new(0));
     let counter = count.clone();
@@ -419,7 +432,9 @@ fn late_results_replace_the_first_and_keep_the_chosen_row(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn builtin_results_run_commands_and_change_settings(cx: &mut TestAppContext) {
+fn the_engine_runs_commands_and_changes_settings(cx: &mut TestAppContext) {
+    // Chosen rows are carried out on other threads.
+    cx.executor().allow_parking();
     let (services, requests) = setup(cx);
     let (sent, runs): (Sender<()>, _) = unbounded();
     services.commands.register(
@@ -434,15 +449,26 @@ fn builtin_results_run_commands_and_change_settings(cx: &mut TestAppContext) {
     type_text(cx, window, "frobn");
     assert_eq!(selected(cx, &view), "command:test.frobnicate");
     press(cx, window, &["enter"]);
+    settle(cx, || *dismissed.borrow() == 1);
+    // The window around the palette runs it, once it has closed.
+    assert_eq!(runs.len(), 0);
+    let after = view.update(cx, |view, _| view.take_after());
+    cx.update(|cx| after.unwrap().run(cx));
+    let invoked = requests.try_iter().find_map(|request| match request {
+        Request::Invoke(invocation) => Some(invocation),
+        _ => None,
+    });
+    services.commands.invoke(&invoked.unwrap()).unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(*dismissed.borrow(), 1);
 
     let (view, window) = open_palette(cx);
     type_text(cx, window, "close to tray");
     assert_eq!(selected(cx, &view), "setting:general.close_to_tray");
     let before = services.settings.get::<General>().close_to_tray;
-    press(cx, window, &[mod_key!("enter")]);
-    assert_eq!(services.settings.get::<General>().close_to_tray, !before);
+    press(cx, window, &["enter"]);
+    settle(cx, || {
+        services.settings.get::<General>().close_to_tray != before
+    });
     assert_eq!(selected(cx, &view), "setting:general.close_to_tray");
 
     // A sub-view opens and Escape leads back to the results.
@@ -457,7 +483,8 @@ fn builtin_results_run_commands_and_change_settings(cx: &mut TestAppContext) {
     });
     assert_eq!(*dismissed.borrow(), 0);
 
-    press(cx, window, &["enter"]);
+    press(cx, window, &[mod_key!("enter")]);
+    settle(cx, || *dismissed.borrow() == 1);
     assert!(matches!(
         requests.try_recv(),
         Ok(Request::OpenSetting(Some(id))) if id == "general.close_to_tray"
@@ -599,7 +626,7 @@ fn a_setting_opened_by_its_id_has_the_keyboard(cx: &mut TestAppContext) {
     }
 
     // The keys of a color and of a list of options open it.
-    for (id, opened) in [("sample.tint", "Palette"), ("sample.codec", "c5")] {
+    for (id, opened) in [("sample.tint", "HSLA"), ("sample.codec", "c5")] {
         let window = open_setting(cx, id);
         act(cx, window, |window, _| assert!(!has_text(window, opened)));
         press(cx, window, &["enter"]);

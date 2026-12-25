@@ -384,7 +384,15 @@ impl SettingsStore {
     ///
     /// [`Self::get`] and [`Self::set`] work without it; the "section.key" methods do not.
     pub fn register<T: Section>(&self) {
-        let mut descriptors = T::descriptors();
+        self.register_with::<T>(T::descriptors());
+    }
+
+    /// [`Self::register`] with descriptors made at run time in place of [`Section::descriptors`],
+    /// for a section whose choices depend on the machine or the user, such as the installed
+    /// browsers. Call it again when they change.
+    ///
+    /// A descriptor that does not belong to the section is left out.
+    pub fn register_with<T: Section>(&self, mut descriptors: Vec<SettingDescriptor>) {
         descriptors.retain(|d| {
             let fits = d.section == T::NAME && d.id == format!("{}.{}", d.section, d.key);
             if !fits {
@@ -887,9 +895,10 @@ impl Section for General {
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
     /// Follow the operating system.
-    #[default]
     System,
-    /// Always dark.
+    /// Always dark. The default, because the application is designed dark, and a desktop that
+    /// states no preference counts as light to [`Self::System`].
+    #[default]
     Dark,
     /// Always light.
     Light,
@@ -925,7 +934,7 @@ impl Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            theme: Theme::System,
+            theme: Theme::default(),
             accent: Accent::Green,
             glass: true,
             window_opacity: 0.85,
@@ -997,6 +1006,40 @@ mod tests {
     use super::*;
     use crate::color::Rgb;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn descriptors_can_be_made_at_run_time() {
+        let store = SettingsStore::in_memory();
+        let with = |names: &[&str]| {
+            let options = names.iter().map(|name| (*name, *name));
+            let kind = SettingKind::choice(options);
+            store.register_with::<Appearance>(vec![
+                SettingDescriptor::new("appearance", "theme", "Theme", kind),
+                SettingDescriptor::new(
+                    "general",
+                    "theme",
+                    "Not of this section",
+                    SettingKind::Text,
+                ),
+            ]);
+        };
+        with(&["dark"]);
+        assert!(store.set_value("appearance.theme", "light").is_err());
+        with(&["dark", "light"]);
+        store.set_value("appearance.theme", "light").unwrap();
+        assert_eq!(store.get::<Appearance>().theme, Theme::Light);
+        let ids = store.all_descriptors();
+        let ids: Vec<_> = ids.iter().filter(|d| d.key == "theme").collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+    }
+
+    #[test]
+    fn dark_unless_told_otherwise() {
+        assert_eq!(
+            SettingsStore::in_memory().get::<Appearance>().theme,
+            Theme::Dark
+        );
+    }
 
     /// Deliberately without `#[serde(default)]`.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

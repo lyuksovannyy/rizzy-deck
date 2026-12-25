@@ -15,11 +15,49 @@
 //! - The [`palette`] talks to one [`palette::PaletteModel`], so the search engine can be swapped.
 //! - Each feature page is one module under [`pages`] and one entry in its registry.
 //!
+//! # Services
+//!
+//! Every back end is a field of [`services::Services`], reached with `Services::global(cx)`. The
+//! handles are cheap to clone and work from any thread. When a back end does not run, its calls
+//! return a [`services::ServiceError`] that says why, and [`services::Diagnostics`] lists it.
+//!
+//! | Field | Handle | Owns | Used by |
+//! |---|---|---|---|
+//! | `diagnostics` | [`Diagnostics`](services::Diagnostics) | What is missing, and how to fix it | every page |
+//! | `notify` | [`Notifier`](services::Notifier) | Toasts and notifications of the system | every page |
+//! | `shortcuts` | [`Shortcuts`](services::Shortcuts) | Global shortcuts, their recording and their state | Shortcuts, Macros, Soundpad, settings |
+//! | `routing` | [`Routing`](services::Routing) | Virtual devices, routes of applications, the graph of who plays where, the microphone switch | Mixer |
+//! | `audio` | [`Audio`](services::Audio) | The mixer, effect chains, meters, spectra, taps | Mixer; Soundpad for its channels |
+//! | `soundpad` | [`Soundpad`](services::Soundpad) | The sound library and its voices | Soundpad |
+//! | `media` | [`Media`](services::Media) | Live pictures and sounds by source id, Discord calls | Recorder |
+//! | `recorder` | [`Recorder`](services::Recorder) | Scenes, recording, replay | Recorder |
+//! | `camera` | [`VirtualCamera`](services::VirtualCamera) | The virtual camera | Recorder |
+//! | `input` | [`Input`](services::Input) | Simulated keys, the focused window, the clipboard | Macros |
+//! | `macros` | [`Macros`](services::Macros) | The macro library, its engine and triggers | Macros |
+//! | `ai` | [`Ai`](services::Ai) | Providers, conversations, the prompt that waits | AI |
+//! | `extensions` | [`Extensions`](services::Extensions) | The extension host | Extensions |
+//! | `finder` | [`Finder`](services::Finder) | The palette's search engine and calculator | the palette |
+//!
+//! [`services`] tells in which order they start and stop. A view follows a service by bridging its
+//! `subscribe()` with [`bridge::deliver`], and looks again when
+//! [`Services::changes`](services::Services::changes) names it.
+//!
 //! # Adding a feature
 //!
 //! Fill in `src/pages/<name>/`. [`pages::Page::install`] runs once at startup, before any window
-//! exists: register the settings sections and commands there, start the back end and keep it in a
-//! GPUI global of your own. [`pages::Page::new`] builds the view each time the window opens.
+//! exists and before the services start: register commands there and take the
+//! [`ShortcutOwner`](services::Shortcuts::owner) of the feature, but expect every back end to be
+//! off still. [`pages::Page::new`] builds the view each time the window opens. State that is only
+//! the page's lives in the view, or in a global of its own; back ends are never a page's.
+//!
+//! The view stays while another page is open. Pictures, meters and spectra are for the eye only, so
+//! subscribe to them in [`pages::Page::shown`], and let go of them there.
+//!
+//! What pages share is in [`ui`], such as [`ui::ShortcutField`], which records a global shortcut and
+//! says who else has the keys.
+//!
+//! Test pages with [`services::headless::Headless`], which runs the services over stand-ins for the
+//! devices, opens a page in a window that is not shown, and tells what the page did to them.
 
 pub mod app;
 pub mod assets;

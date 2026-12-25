@@ -14,6 +14,7 @@ use crate::bridge;
 use crate::services::Services;
 use deck_core::color::Rgb;
 use deck_core::settings::{Appearance, Theme as ThemeChoice};
+use deck_ext::HostTheme;
 use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
@@ -111,6 +112,8 @@ pub fn apply(cx: &mut App) {
         theme.window_radius = px(radius::PANEL);
     });
     cx.set_global(tokens);
+    let look = HostTheme::from_kit(Theme::global(cx), appearance.reduce_motion);
+    Services::global(cx).extensions.set_theme(look);
     set_reduce_motion_preference(
         if appearance.reduce_motion {
             ReduceMotionPreference::Reduce

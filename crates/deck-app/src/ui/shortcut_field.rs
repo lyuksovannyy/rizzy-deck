@@ -1,0 +1,435 @@
+//! A field that records a shortcut from the keyboard.
+
+use super::{Keycaps, icon};
+use crate::keys;
+use crate::services::{BindingId, BindingInfo, CaptureError, CaptureUpdate, Services};
+use crate::theme::{ActiveTokens as _, radius, text, u};
+use deck_core::keys::Key;
+use deck_core::shortcut::{Shortcut, Trigger};
+use deck_hotkeys::HotkeyError;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::time::Duration;
+
+/// How long the service waits for the keys.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// What a [`ShortcutField`] tells its owner.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShortcutFieldEvent {
+    /// The user recorded other keys, or removed them. The field shows them already; store them.
+    Changed(Option<Shortcut>),
+    /// The user pressed keys that something else has. The field says so and goes on recording. The
+    /// owner may offer to take them away, for a command with
+    /// [`OnConflict::Replace`](crate::services::OnConflict::Replace), and then call
+    /// [`ShortcutField::set_value`].
+    Taken {
+        /// The keys.
+        shortcut: Shortcut,
+        /// Who has them.
+        by: Box<BindingInfo>,
+    },
+}
+
+/// Shows a global shortcut and records another one: for a setting, a command, a macro, a sound.
+///
+/// While it records, Esc leaves the shortcut as it was, and Backspace or Delete removes it. Keys
+/// that cannot be a global shortcut, or that something else has, are refused with a reason. Where
+/// the system allows it, the keys come from the [shortcuts service](crate::services::Shortcuts),
+/// which also gets the ones that the desktop or another application would take. Otherwise they come
+/// from the window.
+///
+/// ```ignore
+/// let field = cx.new(|cx| {
+///     let own = BindingId::Owned { owner: "macros".into(), id: id.to_string() };
+///     ShortcutField::new(name, trigger, window, cx).belonging_to(own)
+/// });
+/// cx.subscribe(&field, |this, _, event, cx| {
+///     if let ShortcutFieldEvent::Changed(shortcut) = event {
+///         this.store(*shortcut, cx);
+///     }
+/// })
+/// .detach();
+/// ```
+pub struct ShortcutField {
+    label: SharedString,
+    value: Option<Shortcut>,
+    /// The binding that is edited, whose keys are not taken.
+    own: Option<BindingId>,
+    error: Option<SharedString>,
+    shows_error: bool,
+    focus: FocusHandle,
+    /// Present while keys are recorded.
+    recording: Option<Recording>,
+}
+
+struct Recording {
+    /// Reads the keys that are recorded in the whole system, if that is how it is done.
+    global: Option<Task<()>>,
+    _keystrokes: Subscription,
+    _blur: Subscription,
+}
+
+impl EventEmitter<ShortcutFieldEvent> for ShortcutField {}
+
+impl ShortcutField {
+    /// A field with this shortcut. The label says to screen readers what the shortcut is for.
+    pub fn new(
+        label: impl Into<SharedString>,
+        value: Option<Shortcut>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            value,
+            own: None,
+            error: None,
+            shows_error: true,
+            focus: cx.focus_handle(),
+            recording: None,
+        }
+    }
+
+    /// Says which binding is edited, so that its own keys do not count as taken.
+    #[must_use]
+    pub fn belonging_to(mut self, own: BindingId) -> Self {
+        self.own = Some(own);
+        self
+    }
+
+    /// Leaves it to the owner to show [`Self::error`], which appears below the field otherwise.
+    /// Observe the field to follow it.
+    #[must_use]
+    pub fn without_error(mut self) -> Self {
+        self.shows_error = false;
+        self
+    }
+
+    /// The shortcut shown.
+    pub fn value(&self) -> Option<Shortcut> {
+        self.value
+    }
+
+    /// Shows another shortcut, without an event. Ends a recording and clears the error.
+    pub fn set_value(&mut self, value: Option<Shortcut>, cx: &mut Context<Self>) {
+        self.value = value;
+        self.stop_recording(cx);
+    }
+
+    /// What is wrong with the keys that were pressed last.
+    pub fn error(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
+
+    /// Says that something is wrong, such as why the shortcut could not be stored.
+    pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        self.error = error;
+        cx.notify();
+    }
+
+    /// Whether it waits for keys.
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// Takes every key press from now on, before any key binding, until a shortcut was pressed or
+    /// the field loses the focus.
+    pub fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.focus.focus(window, cx);
+        let field = cx.weak_entity();
+        let handle = window.window_handle();
+        let keystrokes = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == handle {
+                cx.stop_propagation();
+                // Fails only while the window is being closed.
+                let _ = field.update(cx, |field, cx| {
+                    if !field.is_global() {
+                        field.record(read(&event.keystroke), window, cx);
+                    }
+                });
+            }
+        });
+        let blur = cx.on_blur(&self.focus, window, |field, _, cx| {
+            field.stop_recording(cx);
+        });
+        self.recording = Some(Recording {
+            global: record_globally(window, cx),
+            _keystrokes: keystrokes,
+            _blur: blur,
+        });
+        cx.notify();
+    }
+
+    /// Stops waiting for keys and leaves the shortcut as it is.
+    pub fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Whether the keys come from the shortcuts service, and those of the window do not count.
+    fn is_global(&self) -> bool {
+        (self.recording.as_ref()).is_some_and(|recording| recording.global.is_some())
+    }
+
+    /// Takes what the shortcuts service recorded.
+    fn record_global(
+        &mut self,
+        result: Result<Shortcut, CaptureError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match read_global(result) {
+            Ok(recorded) => self.record(recorded, window, cx),
+            Err(error) => {
+                log::warn!("recording in the window instead: {error}");
+                if let Some(recording) = &mut self.recording {
+                    recording.global = None;
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, recorded: Recorded, window: &mut Window, cx: &mut Context<Self>) {
+        match recorded {
+            Recorded::Nothing => return,
+            Recorded::Cancel => {}
+            Recorded::Clear => self.change(None, cx),
+            Recorded::Shortcut(shortcut) => {
+                if let Some(problem) = self.problem_with(shortcut, cx) {
+                    self.error = Some(problem.into());
+                    // The service records one shortcut at a time.
+                    if self.is_global() {
+                        let global = record_globally(window, cx);
+                        if let Some(recording) = &mut self.recording {
+                            recording.global = global;
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.change(Some(shortcut), cx);
+            }
+        }
+        self.stop_recording(cx);
+    }
+
+    fn change(&mut self, value: Option<Shortcut>, cx: &mut Context<Self>) {
+        if self.value != value {
+            self.value = value;
+            cx.emit(ShortcutFieldEvent::Changed(value));
+            cx.notify();
+        }
+    }
+
+    /// Why these keys cannot be used.
+    fn problem_with(&self, shortcut: Shortcut, cx: &mut Context<Self>) -> Option<String> {
+        // Such a key would be taken from every other application.
+        if let Err(error) = shortcut.is_valid_global() {
+            return Some(format!("{error}."));
+        }
+        if self.value == Some(shortcut) {
+            return None;
+        }
+        let shortcuts = &Services::global(cx).shortcuts;
+        let by = shortcuts.taken_by(shortcut, self.own.as_ref())?;
+        let problem = format!("{} already has these keys.", by.title);
+        let by = Box::new(by);
+        cx.emit(ShortcutFieldEvent::Taken { shortcut, by });
+        Some(problem)
+    }
+}
+
+impl Focusable for ShortcutField {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for ShortcutField {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.tokens();
+        let (label, shortcut) = (self.label.clone(), self.value);
+        let recording = self.is_recording();
+        let (hovered, pressed) = (tokens.pressed, tokens.selected);
+        let field = div()
+            .flex()
+            .items_center()
+            .gap(u(4.0))
+            .when(shortcut.is_some() && !recording, |this| {
+                this.child(
+                    Button::new("clear")
+                        .ghost()
+                        .small()
+                        .icon(icon("x", 14.0, tokens.text_secondary))
+                        .tooltip("Remove shortcut")
+                        .accessibility_label(format!("Remove the shortcut for {label}"))
+                        .on_click(cx.listener(|field, _, _, cx| {
+                            field.error = None;
+                            field.change(None, cx);
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .id("record")
+                    .role(Role::Button)
+                    .aria_label(match shortcut {
+                        Some(shortcut) => format!("{label}: {shortcut}"),
+                        None => format!("Record a shortcut for {label}"),
+                    })
+                    .test_support()
+                    .track_focus(&self.focus)
+                    .tab_index(0)
+                    .h(u(32.0))
+                    .min_w(u(136.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(u(8.0))
+                    .rounded(px(radius::CONTROL))
+                    .border_1()
+                    .border_color(if recording {
+                        tokens.accent
+                    } else {
+                        tokens.outline
+                    })
+                    .text_size(u(text::BODY))
+                    .text_color(tokens.text_secondary)
+                    .when(!recording, |this| {
+                        this.hover(|style| style.bg(hovered))
+                            .active(|style| style.bg(pressed))
+                            .focus_visible(|style| style.border_color(tokens.accent))
+                    })
+                    .map(|this| match (recording, shortcut) {
+                        (true, _) => this.child("Press the keys\u{2026}"),
+                        (false, Some(shortcut)) => this.child(Keycaps::new(shortcut)),
+                        (false, None) => this.child("Record shortcut"),
+                    })
+                    .on_click(cx.listener(|field, _, window, cx| {
+                        field.start_recording(window, cx);
+                    })),
+            );
+        let error = self.error.clone().filter(|_| self.shows_error);
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(u(4.0))
+            .child(field)
+            .when_some(error, |this, error| {
+                this.child(
+                    div()
+                        .id("error")
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
+                        .test_support()
+                        .text_size(u(text::SMALL))
+                        .text_color(tokens.danger)
+                        .child(error),
+                )
+            })
+    }
+}
+
+/// Records with the shortcuts service, if it can.
+fn record_globally(window: &Window, cx: &mut Context<ShortcutField>) -> Option<Task<()>> {
+    let shortcuts = &Services::global(cx).shortcuts;
+    if !shortcuts.can_capture() {
+        return None;
+    }
+    let capture = match shortcuts.start_capture(PATIENCE) {
+        Ok(capture) => capture,
+        Err(error) => {
+            log::warn!("recording in the window instead: {error}");
+            return None;
+        }
+    };
+    Some(cx.spawn_in(window, async move |field, cx| {
+        let result = loop {
+            match capture.updates().recv_async().await {
+                Ok(CaptureUpdate::Held(_)) => {}
+                Ok(CaptureUpdate::Done(result)) => break result,
+                Err(_) => break Err(CaptureError::Hotkey(HotkeyError::Cancelled)),
+            }
+        };
+        // Before another recording starts, which this would cancel otherwise.
+        drop(capture);
+        // Fails when the window was closed meanwhile.
+        let _ = field.update_in(cx, |field, window, cx| {
+            field.record_global(result, window, cx);
+        });
+    }))
+}
+
+/// What a shortcut from the service means.
+fn read_global(result: Result<Shortcut, CaptureError>) -> Result<Recorded, CaptureError> {
+    match result {
+        Ok(shortcut) if shortcut.modifiers.is_empty() => Ok(match shortcut.trigger {
+            Trigger::Key(Key::Backspace | Key::Delete) => Recorded::Clear,
+            _ => Recorded::Shortcut(shortcut),
+        }),
+        Ok(shortcut) => Ok(Recorded::Shortcut(shortcut)),
+        Err(CaptureError::Hotkey(HotkeyError::Cancelled | HotkeyError::TimedOut)) => {
+            Ok(Recorded::Cancel)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What a key press means while recording.
+#[derive(Debug, PartialEq)]
+enum Recorded {
+    /// Leave the shortcut as it was.
+    Cancel,
+    /// Remove the shortcut.
+    Clear,
+    /// This one.
+    Shortcut(Shortcut),
+    /// Not a complete shortcut; go on.
+    Nothing,
+}
+
+fn read(keystroke: &Keystroke) -> Recorded {
+    let plain = !keystroke.modifiers.modified();
+    match keystroke.key.as_str() {
+        "escape" if plain => Recorded::Cancel,
+        "backspace" | "delete" if plain => Recorded::Clear,
+        _ => keys::shortcut_of(keystroke).map_or(Recorded::Nothing, Recorded::Shortcut),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn plain_escape_and_backspace_are_not_recorded() {
+        let read = |keys: &'static str| read(&Keystroke::parse(keys).unwrap());
+        assert_eq!(read("escape"), Recorded::Cancel);
+        assert_eq!(read("backspace"), Recorded::Clear);
+        assert_eq!(read("shift"), Recorded::Nothing);
+        assert_eq!(
+            read("ctrl-alt-k"),
+            Recorded::Shortcut("Ctrl+Alt+K".parse().unwrap())
+        );
+        assert!(matches!(read("ctrl-escape"), Recorded::Shortcut(_)));
+    }
+
+    #[test]
+    fn the_service_says_the_same_in_its_own_way() {
+        let keys = |keys: &str| read_global(Ok(keys.parse().unwrap())).unwrap();
+        assert_eq!(keys("Backspace"), Recorded::Clear);
+        assert!(matches!(keys("Ctrl+Backspace"), Recorded::Shortcut(_)));
+        let cancelled = read_global(Err(HotkeyError::Cancelled.into()));
+        assert_eq!(cancelled.unwrap(), Recorded::Cancel);
+        assert!(read_global(Err(HotkeyError::CaptureBusy.into())).is_err());
+    }
+}

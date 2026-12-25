@@ -1,0 +1,892 @@
+//! Global shortcuts: one manager for the application.
+//!
+//! - **Commands.** Every command of the registry that has a shortcut ([`Keybindings`]) is
+//!   registered with the system; pressing it invokes the command on the main thread. Changes of the
+//!   settings and of the registry are followed.
+//! - **Owners.** A feature with bindings that are not commands (a macro that runs while a key is
+//!   held, push-to-talk) takes a [`ShortcutOwner`] and gets presses and releases.
+//! - **Recording.** [`Shortcuts::start_capture`] waits for the user to press keys anywhere.
+//!
+//! When two bindings want the same keys, commands go first, then the owners by name. The other one
+//! is not registered and says so in [`Shortcuts::list`].
+
+use super::diagnostics::{Diagnostic, Diagnostics};
+use super::keybindings::{self, Binding, Bindings, Keybindings};
+use super::state::{ServiceError, ServiceId, Slot, lock};
+use super::{Factory, Lifecycle, Request, STOP_LIMIT};
+use crate::commands::TOGGLE_PALETTE;
+use deck_core::bus::Bus;
+use deck_core::command::{Command, CommandId, CommandRegistry, Invocation};
+use deck_core::flume::{self, Receiver, Selector, Sender};
+use deck_core::keys::Modifiers;
+use deck_core::settings::{Section, SettingsError, SettingsStore};
+use deck_core::shortcut::{InvalidGlobalShortcut, Shortcut};
+use deck_hotkeys::{
+    BindingState, BindingStatus, CaptureOptions, HotkeyError, HotkeyEvent, HotkeyManager,
+    HotkeySpec, HotkeyState, HotkeyStatus, RawEvent,
+};
+use deck_palette::PaletteSettings;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long changes must rest before the system hears of them, so that a list of commands that is
+/// built up one by one is registered once.
+const SETTLE: Duration = Duration::from_millis(50);
+
+/// What the shortcuts service needs from the system. [`HotkeyManager`] is the real one.
+pub trait GlobalKeys: Send + Sync {
+    /// [`HotkeyManager::replace_all`]
+    fn replace_all(&self, specs: Vec<HotkeySpec>) -> Vec<(HotkeySpec, HotkeyError)>;
+    /// [`HotkeyManager::events`]
+    fn events(&self) -> Receiver<HotkeyEvent>;
+    /// [`HotkeyManager::status`]
+    fn status(&self) -> HotkeyStatus;
+    /// [`HotkeyManager::status_changes`]
+    fn status_changes(&self) -> Receiver<BindingStatus>;
+    /// [`HotkeyManager::capture_with`]
+    fn capture(
+        &self,
+        options: CaptureOptions,
+        on_held: &mut dyn FnMut(Modifiers),
+    ) -> Result<Shortcut, HotkeyError>;
+    /// [`HotkeyManager::cancel_capture`]
+    fn cancel_capture(&self);
+    /// [`HotkeyManager::raw_events`]
+    fn raw_events(&self) -> Result<Receiver<RawEvent>, HotkeyError>;
+    /// [`HotkeyManager::open_desktop_settings`]
+    fn open_desktop_settings(&self) -> Result<(), HotkeyError>;
+}
+
+impl GlobalKeys for HotkeyManager {
+    fn replace_all(&self, specs: Vec<HotkeySpec>) -> Vec<(HotkeySpec, HotkeyError)> {
+        self.replace_all(specs)
+    }
+
+    fn events(&self) -> Receiver<HotkeyEvent> {
+        self.events()
+    }
+
+    fn status(&self) -> HotkeyStatus {
+        self.status()
+    }
+
+    fn status_changes(&self) -> Receiver<BindingStatus> {
+        self.status_changes()
+    }
+
+    fn capture(
+        &self,
+        options: CaptureOptions,
+        on_held: &mut dyn FnMut(Modifiers),
+    ) -> Result<Shortcut, HotkeyError> {
+        self.capture_with(options, on_held)
+    }
+
+    fn cancel_capture(&self) {
+        self.cancel_capture();
+    }
+
+    fn raw_events(&self) -> Result<Receiver<RawEvent>, HotkeyError> {
+        self.raw_events()
+    }
+
+    fn open_desktop_settings(&self) -> Result<(), HotkeyError> {
+        self.open_desktop_settings()
+    }
+}
+
+/// Which binding: a command's, or one of an owner's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BindingId {
+    /// The shortcut of a command.
+    Command(CommandId),
+    /// One that a feature takes care of itself.
+    Owned {
+        /// The name given to [`Shortcuts::owner`].
+        owner: String,
+        /// The owner's own name for it.
+        id: String,
+    },
+}
+
+/// The form in which the system knows it, which must stay the same between runs.
+impl fmt::Display for BindingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(id) => write!(f, "command:{id}"),
+            Self::Owned { owner, id } => write!(f, "{owner}:{id}"),
+        }
+    }
+}
+
+/// How a binding is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindingHealth {
+    /// The service does not run, or has not looked at it yet.
+    Unknown,
+    /// Another binding has the same keys and goes first.
+    Conflict {
+        /// What that one does.
+        with: String,
+    },
+    /// The keys can never be a global shortcut here.
+    Refused(String),
+    /// The system knows it. The state, the backend that serves it and a reason to show are inside.
+    System(BindingStatus),
+}
+
+impl BindingHealth {
+    /// Whether pressing the keys works.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::System(status) if status.state == BindingState::Active)
+    }
+
+    /// What to tell the user about it; empty when there is nothing to say.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Unknown => String::new(),
+            Self::Conflict { with } => format!("{with} already has these keys."),
+            Self::Refused(reason) => reason.clone(),
+            Self::System(status) => status.reason.clone(),
+        }
+    }
+}
+
+/// A global shortcut that is in use or wants to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingInfo {
+    /// Which one.
+    pub id: BindingId,
+    /// What it does.
+    pub title: String,
+    /// The keys.
+    pub shortcut: Shortcut,
+    /// How it is doing.
+    pub health: BindingHealth,
+}
+
+/// What to do when the keys are taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnConflict {
+    /// Return [`BindError::Taken`].
+    Refuse,
+    /// Take them away from another command. Keys of an owner are never taken away.
+    Replace,
+}
+
+/// Why a command did not get its shortcut.
+#[derive(Debug, thiserror::Error)]
+pub enum BindError {
+    /// There is no such command.
+    #[error("there is no command \"{0}\"")]
+    UnknownCommand(CommandId),
+    /// These keys cannot be a global shortcut.
+    #[error(transparent)]
+    Invalid(#[from] InvalidGlobalShortcut),
+    /// Something else has them.
+    #[error("{shortcut} already belongs to {title}")]
+    Taken {
+        /// The keys.
+        shortcut: Shortcut,
+        /// Who has them.
+        by: BindingId,
+        /// What that does.
+        title: String,
+    },
+    /// The settings did not take it.
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+}
+
+/// Why no shortcut was recorded.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum CaptureError {
+    /// The service does not run. Record the keys in the window instead.
+    #[error(transparent)]
+    Service(#[from] ServiceError),
+    /// The user cancelled, it took too long, or the system does not let us watch the keyboard.
+    #[error(transparent)]
+    Hotkey(#[from] HotkeyError),
+}
+
+/// A shortcut of an owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedShortcut {
+    /// The owner's name for it. Keep it the same between runs.
+    pub id: String,
+    /// The keys.
+    pub shortcut: Shortcut,
+    /// What it does, for the user and the desktop's own list.
+    pub description: String,
+}
+
+/// A press or a release of an [`OwnedShortcut`]. They strictly alternate for each id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutEvent {
+    /// [`OwnedShortcut::id`]
+    pub id: String,
+    /// Whether it went down.
+    pub pressed: bool,
+}
+
+struct Owner {
+    shortcuts: Vec<OwnedShortcut>,
+    events: Sender<ShortcutEvent>,
+}
+
+struct Inner {
+    slot: Slot<Arc<dyn GlobalKeys>>,
+    owners: Mutex<BTreeMap<String, Owner>>,
+    /// The bindings that did not get to the system, and why.
+    rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
+    capture_problem: Mutex<Option<String>>,
+    settings: SettingsStore,
+    commands: CommandRegistry,
+    requests: Sender<Request>,
+    diagnostics: Diagnostics,
+    wake: Sender<()>,
+    woken: Receiver<()>,
+    changes: Bus<()>,
+}
+
+/// The shortcuts service. Clones share it; any thread may use it.
+#[derive(Clone)]
+pub struct Shortcuts(Arc<Inner>);
+
+impl Shortcuts {
+    pub(super) fn new(
+        settings: &SettingsStore,
+        commands: &CommandRegistry,
+        requests: Sender<Request>,
+        diagnostics: &Diagnostics,
+        states: &Bus<ServiceId>,
+    ) -> Self {
+        let (wake, woken) = flume::bounded(1);
+        Self(Arc::new(Inner {
+            slot: Slot::new(ServiceId::Shortcuts, states.clone()),
+            owners: Mutex::default(),
+            rejected: Mutex::default(),
+            capture_problem: Mutex::default(),
+            settings: settings.clone(),
+            commands: commands.clone(),
+            requests,
+            diagnostics: diagnostics.clone(),
+            wake,
+            woken,
+            changes: Bus::new(),
+        }))
+    }
+
+    /// Registers what is known by now and follows every change from then on. Call it after the
+    /// owners have made theirs known: what is missing here is forgotten by the desktop, together
+    /// with the keys that the user may have chosen for it there.
+    pub(super) fn start(&self, open: &Factory<Arc<dyn GlobalKeys>>, lifecycle: &Lifecycle) {
+        self.0.slot.starting();
+        let keys = match open() {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.0.diagnostics.report_failure(&error);
+                self.0.slot.failed(error);
+                return;
+            }
+        };
+        // Before the first shortcut, so that nothing is missed.
+        let sources = Sources {
+            events: keys.events(),
+            statuses: keys.status_changes(),
+            settings: self.0.settings.subscribe(),
+            registry: self.0.commands.subscribe(),
+        };
+        self.apply(&*keys);
+        // Owned by the slot alone from here on, so that stopping it gives the shortcuts back.
+        if !self.0.slot.ready(keys) {
+            return;
+        }
+        let (quit, ended) = flume::bounded::<()>(0);
+        let this = self.clone();
+        let worker = std::thread::Builder::new()
+            .name("shortcuts".into())
+            .spawn(move || this.run(&sources, &ended));
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                let error = ServiceError::unavailable(ServiceId::Shortcuts, error);
+                self.0.diagnostics.report_failure(&error);
+                self.0.slot.failed(error);
+                return;
+            }
+        };
+        let this = self.clone();
+        lifecycle.on_stop(ServiceId::Shortcuts, STOP_LIMIT, move || {
+            let keys = this.0.slot.stop();
+            drop(quit);
+            if worker.join().is_err() {
+                log::error!("the shortcuts thread panicked");
+            }
+            if let Some(keys) = keys {
+                keys.cancel_capture();
+            }
+        });
+    }
+
+    fn run(&self, sources: &Sources, ended: &Receiver<()>) {
+        enum Next {
+            Event(HotkeyEvent),
+            Status,
+            Changed,
+            Nothing,
+            End,
+        }
+        let mut due = false;
+        loop {
+            let selector = Selector::new()
+                .recv(ended, |_| Next::End)
+                .recv(&sources.events, |event| {
+                    event.map_or(Next::End, Next::Event)
+                })
+                .recv(&sources.statuses, |status| {
+                    status.map_or(Next::End, |_| Next::Status)
+                })
+                .recv(&self.0.woken, |_| Next::Changed)
+                .recv(&sources.registry, |change| {
+                    change.map_or(Next::End, |_| Next::Changed)
+                })
+                .recv(&sources.settings, |change| match change {
+                    Ok(change)
+                        if change.section == Keybindings::NAME
+                            || change.section == PaletteSettings::NAME =>
+                    {
+                        Next::Changed
+                    }
+                    Ok(_) => Next::Nothing,
+                    Err(_) => Next::End,
+                });
+            let next = if due {
+                match selector.wait_timeout(SETTLE) {
+                    Ok(next) => next,
+                    Err(_) => {
+                        due = false;
+                        if let Ok(keys) = self.0.slot.get() {
+                            self.apply(&*keys);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                selector.wait()
+            };
+            match next {
+                Next::Event(event) => self.dispatch(&event),
+                Next::Status => {
+                    for _ in sources.statuses.try_iter() {}
+                    if let Ok(keys) = self.0.slot.get() {
+                        self.review(&keys.status());
+                    }
+                }
+                Next::Changed => due = true,
+                Next::Nothing => {}
+                Next::End => break,
+            }
+        }
+    }
+
+    /// The bindings that are wanted, in the order in which they get their keys.
+    fn wanted(&self) -> Vec<(BindingId, String, Shortcut)> {
+        let bindings = Bindings::load(&self.0.settings);
+        let mut commands = self.0.commands.list();
+        commands.sort_by(|a, b| a.id.cmp(&b.id));
+        let commands = commands.into_iter().filter_map(|command| {
+            let shortcut = bindings.of(&command)?;
+            Some((BindingId::Command(command.id), command.title, shortcut))
+        });
+        let owners = lock(&self.0.owners);
+        let owned = owners.iter().flat_map(|(owner, owned)| {
+            owned.shortcuts.iter().map(|shortcut| {
+                let id = BindingId::Owned {
+                    owner: owner.clone(),
+                    id: shortcut.id.clone(),
+                };
+                (id, shortcut.description.clone(), shortcut.shortcut)
+            })
+        });
+        commands.chain(owned).collect()
+    }
+
+    /// Makes the system know exactly the bindings that are wanted.
+    fn apply(&self, keys: &dyn GlobalKeys) {
+        let (specs, mut rejected) = plan(self.wanted());
+        let ids: BTreeMap<String, BindingId> = specs
+            .iter()
+            .map(|(id, spec)| (spec.id.clone(), id.clone()))
+            .collect();
+        let refused = keys.replace_all(specs.into_iter().map(|(_, spec)| spec).collect());
+        for (spec, error) in refused {
+            if let Some(id) = ids.get(&spec.id) {
+                rejected.insert(id.clone(), BindingHealth::Refused(error.to_string()));
+            }
+        }
+        *lock(&self.0.rejected) = rejected;
+        self.review(&keys.status());
+    }
+
+    /// Reports what does not work.
+    fn review(&self, status: &HotkeyStatus) {
+        *lock(&self.0.capture_problem) = status.capture_problem.clone();
+        let mut problems: Vec<Diagnostic> = status
+            .bindings
+            .iter()
+            .filter(|binding| binding.state == BindingState::Failed)
+            .map(|binding| {
+                Diagnostic::warning(
+                    ServiceId::Shortcuts,
+                    format!("binding:{}", binding.id),
+                    format!(
+                        "{} for \"{}\" does not work: {}",
+                        binding.shortcut, binding.description, binding.reason
+                    ),
+                )
+                .with_fix("Choose other keys, or see how the desktop handles global shortcuts.")
+            })
+            .collect();
+        problems.extend(lock(&self.0.rejected).iter().map(|(id, health)| {
+            Diagnostic::warning(
+                ServiceId::Shortcuts,
+                format!("binding:{id}"),
+                format!("the shortcut of {id} is not in use: {}", health.text()),
+            )
+            .with_fix("Choose other keys.")
+        }));
+        (self.0.diagnostics).replace(ServiceId::Shortcuts, "binding:", problems);
+        self.0.changes.publish(());
+    }
+
+    fn dispatch(&self, event: &HotkeyEvent) {
+        let pressed = event.state == HotkeyState::Pressed;
+        let Some((owner, id)) = event.id.split_once(':') else {
+            return;
+        };
+        if owner == "command" {
+            if pressed {
+                let request = Request::Invoke(Invocation::new(id));
+                if self.0.requests.send(request).is_err() {
+                    log::debug!("a shortcut was pressed while quitting");
+                }
+            }
+            return;
+        }
+        if let Some(owner) = lock(&self.0.owners).get(owner) {
+            // Fails when the owner is on its way out.
+            let _ = owner.events.send(ShortcutEvent {
+                id: id.to_owned(),
+                pressed,
+            });
+        }
+    }
+
+    fn wake(&self) {
+        // When it is full, the thread is about to look anyway.
+        let _ = self.0.wake.try_send(());
+    }
+
+    /// The shortcut a command has now, to show it.
+    pub fn of(&self, command: &CommandId) -> Option<Shortcut> {
+        let command = self.0.commands.get(command.as_str())?;
+        Bindings::load(&self.0.settings).of(&command)
+    }
+
+    /// Every command with its shortcut, and whether the user chose that. In the order of the ids.
+    pub fn commands(&self) -> Vec<(Command, Option<Shortcut>, bool)> {
+        let bindings = Bindings::load(&self.0.settings);
+        let mut commands = self.0.commands.list();
+        commands.sort_by(|a, b| a.id.cmp(&b.id));
+        commands
+            .into_iter()
+            .map(|command| {
+                let shortcut = bindings.of(&command);
+                let chosen = bindings.is_chosen(&command);
+                (command, shortcut, chosen)
+            })
+            .collect()
+    }
+
+    /// Every binding and how it is doing. May look at the system, so call it off the main thread,
+    /// or once per [`Self::subscribe`] message, not for every frame.
+    pub fn list(&self) -> Vec<BindingInfo> {
+        let status = self.0.slot.get().map(|keys| keys.status()).ok();
+        let rejected = lock(&self.0.rejected).clone();
+        self.wanted()
+            .into_iter()
+            .map(|(id, title, shortcut)| {
+                let known = || {
+                    let binding = status.as_ref()?.binding(&id.to_string())?;
+                    Some(BindingHealth::System(binding.clone()))
+                };
+                let health = rejected
+                    .get(&id)
+                    .cloned()
+                    .or_else(known)
+                    .unwrap_or(BindingHealth::Unknown);
+                BindingInfo {
+                    id,
+                    title,
+                    shortcut,
+                    health,
+                }
+            })
+            .collect()
+    }
+
+    /// The system's own view, with the backends and why some are not available. May take a moment.
+    pub fn system_status(&self) -> Result<HotkeyStatus, ServiceError> {
+        Ok(self.0.slot.get()?.status())
+    }
+
+    /// A message whenever [`Self::list`] may have changed.
+    pub fn subscribe(&self) -> Receiver<()> {
+        self.0.changes.subscribe()
+    }
+
+    /// Who has these keys, not counting `except`.
+    pub fn taken_by(&self, shortcut: Shortcut, except: Option<&BindingId>) -> Option<BindingInfo> {
+        let mut wanted = self.wanted().into_iter();
+        let (id, title, shortcut) =
+            wanted.find(|(id, _, keys)| *keys == shortcut && Some(id) != except)?;
+        Some(BindingInfo {
+            id,
+            title,
+            shortcut,
+            health: BindingHealth::Unknown,
+        })
+    }
+
+    /// Gives a command these keys, or none at all with `None`. Takes effect at once and is saved.
+    /// After an error every binding is as it was.
+    pub fn bind(
+        &self,
+        command: &CommandId,
+        shortcut: Option<Shortcut>,
+        on_conflict: OnConflict,
+    ) -> Result<(), BindError> {
+        let entry = self
+            .0
+            .commands
+            .get(command.as_str())
+            .ok_or_else(|| BindError::UnknownCommand(command.clone()))?;
+        let Some(shortcut) = shortcut else {
+            keybindings::store(&self.0.settings, vec![(entry, Some(Binding::Unbound))])?;
+            return Ok(());
+        };
+        shortcut.is_valid_global()?;
+        let mut choices = self.make_room(command, shortcut, on_conflict)?;
+        choices.push((entry, Some(Binding::Keys(shortcut))));
+        keybindings::store(&self.0.settings, choices)?;
+        Ok(())
+    }
+
+    /// Gives a command its default shortcut back.
+    pub fn reset(&self, command: &CommandId, on_conflict: OnConflict) -> Result<(), BindError> {
+        let entry = self
+            .0
+            .commands
+            .get(command.as_str())
+            .ok_or_else(|| BindError::UnknownCommand(command.clone()))?;
+        let default = if command.as_str() == TOGGLE_PALETTE {
+            PaletteSettings::default().toggle_shortcut
+        } else {
+            entry.default_shortcut
+        };
+        let mut choices = match default {
+            Some(shortcut) => self.make_room(command, shortcut, on_conflict)?,
+            None => Vec::new(),
+        };
+        choices.push((entry, None));
+        keybindings::store(&self.0.settings, choices)?;
+        Ok(())
+    }
+
+    /// The commands that have to give up these keys for `command`, or who does not. Changes
+    /// nothing, so that a refusal leaves every binding as it was.
+    fn make_room(
+        &self,
+        command: &CommandId,
+        shortcut: Shortcut,
+        on_conflict: OnConflict,
+    ) -> Result<Vec<(Command, Option<Binding>)>, BindError> {
+        let mut losers = Vec::new();
+        for (id, title, keys) in self.wanted() {
+            if keys != shortcut {
+                continue;
+            }
+            match &id {
+                BindingId::Command(id) if id == command => {}
+                BindingId::Command(id) if on_conflict == OnConflict::Replace => {
+                    // One that is gone by now needs no room.
+                    let loser = self.0.commands.get(id.as_str());
+                    losers.extend(loser.map(|loser| (loser, Some(Binding::Unbound))));
+                }
+                _ => {
+                    return Err(BindError::Taken {
+                        shortcut,
+                        by: id,
+                        title,
+                    });
+                }
+            }
+        }
+        Ok(losers)
+    }
+
+    /// Takes the place of an owner of shortcuts that are not commands, such as "macros". An
+    /// earlier owner with the same name loses its shortcuts.
+    ///
+    /// The desktop keeps the keys that a user chose there only for bindings that exist when the
+    /// application starts, so take ownership and register in [`crate::pages::Page::install`].
+    pub fn owner(&self, name: &str) -> ShortcutOwner {
+        debug_assert!(!name.contains(':') && name != "command", "{name}");
+        let (events, receiver) = flume::unbounded();
+        let owner = Owner {
+            shortcuts: Vec::new(),
+            events: events.clone(),
+        };
+        lock(&self.0.owners).insert(name.to_owned(), owner);
+        self.wake();
+        ShortcutOwner {
+            name: name.to_owned(),
+            events: receiver,
+            identity: events,
+            service: self.clone(),
+        }
+    }
+
+    /// Whether shortcuts can be recorded anywhere, not only in our own window. Cheap.
+    pub fn can_capture(&self) -> bool {
+        self.0.slot.get().is_ok() && lock(&self.0.capture_problem).is_none()
+    }
+
+    /// Waits until the user presses the keys of a new shortcut. Blocks for up to `timeout`, so use
+    /// [`Self::start_capture`] on the main thread.
+    ///
+    /// Esc cancels, and no other program gets the keys meanwhile. `on_held` hears of the modifiers
+    /// that are held so far.
+    pub fn capture(
+        &self,
+        timeout: Duration,
+        mut on_held: impl FnMut(Modifiers),
+    ) -> Result<Shortcut, CaptureError> {
+        let keys = self.0.slot.get()?;
+        let mut options = CaptureOptions::new(timeout);
+        options.exclusive = true;
+        Ok(keys.capture(options, &mut on_held)?)
+    }
+
+    /// [`Self::capture`] on a thread of its own. Dropping the result cancels it.
+    ///
+    /// An error means that nothing was started: record the keys in the window instead.
+    pub fn start_capture(&self, timeout: Duration) -> Result<Capture, CaptureError> {
+        let keys = self.0.slot.get()?;
+        if let Some(problem) = lock(&self.0.capture_problem).clone() {
+            return Err(ServiceError::unavailable(ServiceId::Shortcuts, problem).into());
+        }
+        let (updates, receiver) = flume::unbounded();
+        let this = self.clone();
+        std::thread::Builder::new()
+            .name("shortcut capture".into())
+            .spawn(move || {
+                let held = updates.clone();
+                let result = this.capture(timeout, move |modifiers| {
+                    let _ = held.send(CaptureUpdate::Held(modifiers));
+                });
+                // Fails when nobody waits for it any more.
+                let _ = updates.send(CaptureUpdate::Done(result));
+            })
+            .map_err(|error| ServiceError::unavailable(ServiceId::Shortcuts, error))?;
+        Ok(Capture {
+            updates: receiver,
+            keys,
+        })
+    }
+
+    /// Every key and mouse button from now on, for recording macros. Drop the receiver to stop.
+    /// [`super::macros::raw_input`] makes an event of the macro recorder from one of these.
+    pub fn raw_events(&self) -> Result<Receiver<RawEvent>, CaptureError> {
+        Ok(self.0.slot.get()?.raw_events()?)
+    }
+
+    /// Opens the page of the desktop's settings with our shortcuts, where there is one.
+    pub fn open_desktop_settings(&self) -> Result<(), CaptureError> {
+        Ok(self.0.slot.get()?.open_desktop_settings()?)
+    }
+}
+
+struct Sources {
+    events: Receiver<HotkeyEvent>,
+    statuses: Receiver<BindingStatus>,
+    settings: Receiver<deck_core::settings::SettingsChange>,
+    registry: Receiver<deck_core::command::RegistryChange>,
+}
+
+/// Gives each shortcut to the first binding that wants it.
+fn plan(
+    wanted: Vec<(BindingId, String, Shortcut)>,
+) -> (
+    Vec<(BindingId, HotkeySpec)>,
+    BTreeMap<BindingId, BindingHealth>,
+) {
+    let mut taken: BTreeMap<Shortcut, String> = BTreeMap::new();
+    let mut rejected = BTreeMap::new();
+    let mut specs = Vec::new();
+    for (id, title, shortcut) in wanted {
+        if let Err(error) = shortcut.is_valid_global() {
+            rejected.insert(id, BindingHealth::Refused(error.to_string()));
+        } else if let Some(with) = taken.get(&shortcut) {
+            rejected.insert(id, BindingHealth::Conflict { with: with.clone() });
+        } else {
+            taken.insert(shortcut, title.clone());
+            let spec = HotkeySpec::new(id.to_string(), shortcut, title);
+            specs.push((id, spec));
+        }
+    }
+    (specs, rejected)
+}
+
+/// A feature's shortcuts that are not commands. Dropping it gives them back.
+pub struct ShortcutOwner {
+    name: String,
+    events: Receiver<ShortcutEvent>,
+    /// Tells this owner from a later one with the same name.
+    identity: Sender<ShortcutEvent>,
+    service: Shortcuts,
+}
+
+impl ShortcutOwner {
+    /// Presses and releases. Clones of the receiver share the messages.
+    pub fn events(&self) -> &Receiver<ShortcutEvent> {
+        &self.events
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Vec<OwnedShortcut>)) {
+        if let Some(owner) = lock(&self.service.0.owners).get_mut(&self.name)
+            && owner.events.same_channel(&self.identity)
+        {
+            change(&mut owner.shortcuts);
+        }
+        self.service.wake();
+    }
+
+    /// Adds a shortcut, or changes the one with this id. An error means that the keys can never be
+    /// a global shortcut. Whether they work shows in [`Shortcuts::list`] a moment later.
+    pub fn register(
+        &self,
+        id: impl Into<String>,
+        shortcut: Shortcut,
+        description: impl Into<String>,
+    ) -> Result<(), InvalidGlobalShortcut> {
+        shortcut.is_valid_global()?;
+        let new = OwnedShortcut {
+            id: id.into(),
+            shortcut,
+            description: description.into(),
+        };
+        self.change(|shortcuts| {
+            match shortcuts.iter_mut().find(|old| old.id == new.id) {
+                Some(old) => *old = new,
+                None => shortcuts.push(new),
+            };
+        });
+        Ok(())
+    }
+
+    /// Removes a shortcut.
+    pub fn unregister(&self, id: &str) {
+        self.change(|shortcuts| shortcuts.retain(|shortcut| shortcut.id != id));
+    }
+
+    /// Makes these the only shortcuts of this owner. Unchanged ones are not interrupted.
+    pub fn replace_all(&self, new: Vec<OwnedShortcut>) {
+        self.change(|shortcuts| *shortcuts = new);
+    }
+}
+
+impl Drop for ShortcutOwner {
+    fn drop(&mut self) {
+        {
+            let mut owners = lock(&self.service.0.owners);
+            let is_ours = owners
+                .get(&self.name)
+                .is_some_and(|owner| owner.events.same_channel(&self.identity));
+            if is_ours {
+                owners.remove(&self.name);
+            }
+        }
+        self.service.wake();
+    }
+}
+
+/// News from a running [`Capture`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureUpdate {
+    /// These modifiers are held.
+    Held(Modifiers),
+    /// The end: the keys, or why there are none. Ask [`Shortcut::is_valid_global`] about them.
+    Done(Result<Shortcut, CaptureError>),
+}
+
+/// A recording of a shortcut that runs. Dropping it cancels it.
+pub struct Capture {
+    updates: Receiver<CaptureUpdate>,
+    keys: Arc<dyn GlobalKeys>,
+}
+
+impl Capture {
+    /// What happens, up to [`CaptureUpdate::Done`]. Bridge it with [`crate::bridge::deliver`].
+    pub fn updates(&self) -> &Receiver<CaptureUpdate> {
+        &self.updates
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // The sender is gone once the recording has ended, and then another one may be running.
+        if !self.updates.is_disconnected() {
+            self.keys.cancel_capture();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(text: &str) -> Shortcut {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn the_first_binding_gets_the_keys() {
+        let command = BindingId::Command("a.b".into());
+        let owned = |id: &str| BindingId::Owned {
+            owner: "macros".into(),
+            id: id.into(),
+        };
+        let (specs, rejected) = plan(vec![
+            (command.clone(), "Command".into(), keys("Ctrl+F5")),
+            (owned("one"), "One".into(), keys("Ctrl+F5")),
+            (owned("two"), "Two".into(), keys("Ctrl+F6")),
+            (owned("three"), "Three".into(), keys("A")),
+        ]);
+        let ids: Vec<_> = specs.iter().map(|(_, spec)| spec.id.as_str()).collect();
+        assert_eq!(ids, ["command:a.b", "macros:two"]);
+        assert_eq!(
+            rejected[&owned("one")],
+            BindingHealth::Conflict {
+                with: "Command".into()
+            }
+        );
+        assert!(matches!(
+            rejected[&owned("three")],
+            BindingHealth::Refused(_)
+        ));
+    }
+}

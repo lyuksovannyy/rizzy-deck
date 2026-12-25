@@ -2,20 +2,23 @@
 //!
 //! [`PaletteView`] is the user interface and knows nothing about what it finds. What it shows
 //! comes from the application's [`PaletteModel`]: text goes in, sections of rows come out, and a
-//! chosen action goes back. [`BuiltinModel`] answers from `deck-core` alone, with commands and
-//! settings; [`set_model`] puts another one in its place, such as the full search engine.
+//! chosen action goes back. The model is the [`EngineModel`], over the search engine of
+//! [`Services::finder`](crate::services::Services::finder); [`set_model`] puts another one in its
+//! place, for tests.
 
-mod builtin;
+mod about;
 mod details;
+mod engine;
+mod icons;
 mod model;
 mod view;
 
-pub use builtin::BuiltinModel;
-pub(crate) use builtin::section_title;
+pub(crate) use about::section_title;
 pub use details::Details;
+pub use engine::{AskHandler, EngineModel, set_ask_handler};
 pub use model::{
-    Accessory, Action, Outcome, PaletteModel, Results, Row, RowIcon, RowKind, Section, SubView,
-    Updates,
+    Accessory, Action, After, Finish, Outcome, PaletteModel, Results, Row, RowIcon, RowKind,
+    Section, SubView, Updates,
 };
 pub use view::{PaletteEvent, PaletteView};
 
@@ -30,11 +33,11 @@ struct ActiveModel(SharedModel);
 
 impl Global for ActiveModel {}
 
-/// Registers the palette's keys and starts with the [`BuiltinModel`].
+/// Registers the palette's keys and starts with the [`EngineModel`].
 pub fn install(cx: &mut App) {
     view::bind_keys(cx);
     if !cx.has_global::<ActiveModel>() {
-        set_model(BuiltinModel, cx);
+        set_model(EngineModel::new(crate::services::Services::global(cx)), cx);
     }
 }
 

@@ -2,7 +2,7 @@
 
 use super::{APP_ID, Shell, Slot};
 use crate::mod_key;
-use crate::pages::{self, FOOTER_PAGES, PageEntry};
+use crate::pages::{self, FOOTER_PAGES, OpenedPage, PageEntry};
 use crate::services::{Request, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, icon};
@@ -72,7 +72,7 @@ pub fn page_width(window: &Window) -> f32 {
 pub struct MainWindow {
     page: &'static str,
     /// The pages that were opened. They stay, so that going back finds them as they were.
-    views: HashMap<&'static str, (AnyView, Option<FocusHandle>)>,
+    views: HashMap<&'static str, OpenedPage>,
     focus: FocusHandle,
 }
 
@@ -105,14 +105,24 @@ impl MainWindow {
 
     /// Shows a page.
     pub fn open(&mut self, page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = page.id;
-        let (_, focus) = self
+        let last = std::mem::replace(&mut self.page, page.id);
+        let is_new = !self.views.contains_key(page.id);
+        if last != page.id
+            && let Some(last) = self.views.get(last)
+        {
+            (last.shown)(false, window, cx);
+        }
+        let opened = self
             .views
             .entry(page.id)
             .or_insert_with(|| (page.build)(window, cx));
+        if is_new || last != page.id {
+            (opened.shown)(true, window, cx);
+        }
         // What had the focus may be on the page that is gone, and keys need a focus inside the
         // window to arrive.
-        focus.as_ref().unwrap_or(&self.focus).focus(window, cx);
+        let focus = opened.focus.as_ref().unwrap_or(&self.focus);
+        focus.focus(window, cx);
         if cx.has_global::<Shell>() {
             cx.global_mut::<Shell>().page = page.id;
         }
@@ -121,7 +131,7 @@ impl MainWindow {
 
     /// The view of the page shown.
     pub fn current_view(&self) -> Option<AnyView> {
-        self.views.get(self.page).map(|(view, _)| view.clone())
+        self.views.get(self.page).map(|page| page.view.clone())
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {

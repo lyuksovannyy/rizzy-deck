@@ -515,6 +515,9 @@ impl Key {
 
     /// The Windows scan code (set 1) and whether it is extended (`KEYEVENTF_EXTENDEDKEY`). It names
     /// the position on every layout, so prefer it to [`Self::to_windows_vk`] for simulating keys.
+    ///
+    /// These are the codes a keyboard hook reports. For [`Key::Pause`] and [`Key::NumLock`] (0x45,
+    /// plain and extended) `SendInput` does not take them: simulate those two by virtual key.
     pub fn to_windows_scancode(self) -> Option<(u16, bool)> {
         WINDOWS_SCANCODES
             .iter()
@@ -559,6 +562,9 @@ impl Key {
 
     /// The Windows virtual-key code on a US layout. Pass [`Self::is_windows_extended`] along when
     /// simulating.
+    ///
+    /// [`Key::Enter`] and [`Key::NumpadEnter`] share 0x0d and differ only in that flag, so a table
+    /// keyed by the code alone holds one of them.
     pub fn to_windows_vk(self) -> Option<u16> {
         present(self.info().vk)
     }

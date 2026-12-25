@@ -20,6 +20,7 @@ pub struct ListRow {
     icon: Option<SharedString>,
     icon_color: Option<Hsla>,
     image: Option<Arc<Path>>,
+    emoji: Option<SharedString>,
     title: SharedString,
     highlights: Vec<Range<usize>>,
     subtitle: SharedString,
@@ -46,6 +47,7 @@ impl ListRow {
             icon: None,
             icon_color: None,
             image: None,
+            emoji: None,
             title: title.into(),
             highlights: Vec::new(),
             subtitle: SharedString::default(),
@@ -77,6 +79,12 @@ impl ListRow {
     /// An image file in place of the icon.
     pub fn image(mut self, path: Arc<Path>) -> Self {
         self.image = Some(path);
+        self
+    }
+
+    /// An emoji in place of the icon.
+    pub fn emoji(mut self, emoji: impl Into<SharedString>) -> Self {
+        self.emoji = Some(emoji.into());
         self
     }
 
@@ -232,6 +240,18 @@ impl RenderOnce for ListRow {
             })
             .when_some(self.image, |this, path| {
                 this.child(img(path).size(u(16.0)).flex_none())
+            })
+            .when_some(self.emoji, |this, emoji| {
+                this.child(
+                    div()
+                        .size(u(16.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(emoji),
+                )
             })
             .when(compact, |this| {
                 let title = self.title;
