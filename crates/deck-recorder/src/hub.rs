@@ -75,6 +75,8 @@ struct VideoState {
     shown: VecDeque<(Duration, Option<VideoFrame>)>,
     /// When it last ended. What comes later cannot be shown before.
     ended: Duration,
+    /// The history began earlier than what is left of it.
+    is_cut: bool,
     size: Option<(u32, u32)>,
     arrivals: Arrivals,
     /// Why it could not be opened, until it delivers again.
@@ -119,6 +121,7 @@ impl VideoState {
         if self.shown.back().is_some_and(|last| last.0 > from) {
             // The source has started over with an earlier time.
             self.shown.clear();
+            self.is_cut = false;
         }
         self.failure = None;
         self.arrivals.add(MediaClock::now());
@@ -142,17 +145,19 @@ impl VideoState {
         let limit = now.saturating_sub(VIDEO_HISTORY);
         while self.shown.get(1).is_some_and(|second| second.0 <= limit) {
             self.shown.pop_front();
+            self.is_cut = true;
         }
     }
 }
 
 impl VideoSource {
     /// The picture that was on at a time; `None` before the first, after the last and in between
-    /// while the source was away.
+    /// while the source was away. For a time that is forgotten already it is the oldest one left.
     pub fn frame_at(&self, time: Duration) -> Option<VideoFrame> {
         let state = self.state.lock();
-        let last = state.shown.iter().rfind(|(from, _)| *from <= time)?;
-        last.1.clone()
+        let on = state.shown.iter().rfind(|(from, _)| *from <= time);
+        let oldest = || state.shown.front().filter(|_| state.is_cut);
+        on.or_else(oldest)?.1.clone()
     }
 
     /// The size of its pictures as far as known.
@@ -529,7 +534,7 @@ mod tests {
         };
         let at = |ms| source.frame_at(ago(ms)).map(|f| f.data()[0]);
         assert_eq!([at(0), at(50), at(100)], [Some(4), Some(3), Some(2)]);
-        assert_eq!(at(600), None, "forgotten");
+        assert_eq!(at(600), Some(2), "forgotten, so the oldest there is");
         source.state.lock().end(ago(10), None);
         assert_eq!([at(15), at(5)], [Some(4), None]);
     }

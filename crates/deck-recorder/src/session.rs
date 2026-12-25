@@ -108,6 +108,20 @@ impl SessionPlan {
         }
     }
 
+    /// How many encoders the graphics card takes for the videos it begins with. Takes a moment if
+    /// there are many. Two work with every driver there is.
+    fn room(&self) -> usize {
+        let videos = self.videos();
+        let size = CanvasSize::FULL_HD;
+        let settings = &self.settings;
+        let picked =
+            (self.catalog).pick(settings.codec, settings.encoder, (size.width, size.height));
+        match picked.ok().and_then(|list| list.into_iter().next()) {
+            Some(first) if videos > 2 => self.catalog.room(&first, videos),
+            _ => videos,
+        }
+    }
+
     /// The videos it begins with.
     fn videos(&self) -> usize {
         let videos = self
@@ -488,6 +502,7 @@ impl Core {
                     raw,
                     encoders: encoders.into(),
                     quality: settings.quality,
+                    share: self.plan.videos().max(1) as u64,
                 })
             }
             None => None,
@@ -621,21 +636,6 @@ impl Core {
             instead,
         });
         others
-    }
-
-    /// Looks how many encoders the graphics card takes for the videos it begins with. Two work with
-    /// every driver there is.
-    fn look_for_room(&self) {
-        let videos = self.plan.videos();
-        let settings = &self.plan.settings;
-        let size = CanvasSize::FULL_HD;
-        let picked =
-            (self.plan.catalog).pick(settings.codec, settings.encoder, (size.width, size.height));
-        let room = match picked.ok().and_then(|list| list.into_iter().next()) {
-            Some(first) if videos > 2 => self.plan.catalog.room(&first, videos),
-            _ => videos,
-        };
-        self.room.lock().prove(room);
     }
 
     /// Completes a track that has only sound, and sends that sound to the one that follows it. The
@@ -903,6 +903,8 @@ impl Session {
         }
         // The codec's encoders are tested before the clock starts; `pick` remembers them.
         plan.catalog.working(plan.settings.codec)?;
+        let mut room = Room::default();
+        room.prove(plan.room());
 
         let sources = plan.sources.clone();
         let now = MediaClock::now();
@@ -917,7 +919,7 @@ impl Session {
             voices: Mutex::default(),
             early: Mutex::default(),
             marks: Mutex::default(),
-            room: Mutex::default(),
+            room: Mutex::new(room),
             program_done: AtomicBool::new(!with_program),
             names: Mutex::default(),
             call: Mutex::new(plan.call.clone()),
@@ -929,7 +931,6 @@ impl Session {
             threads: Mutex::default(),
             lock: Mutex::new(lock),
         };
-        session.core.look_for_room();
         if let Some(format) = session.format() {
             session.start_program(program, format)?;
         }

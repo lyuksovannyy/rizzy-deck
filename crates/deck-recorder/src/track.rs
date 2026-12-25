@@ -59,6 +59,8 @@ pub(crate) struct TrackVideo {
     /// The encoders to use, one after the other.
     pub encoders: VecDeque<Encoder>,
     pub quality: Quality,
+    /// The videos that are recorded together, and share the memory for pictures that wait.
+    pub share: u64,
 }
 
 /// A black picture for an encoder.
@@ -174,6 +176,7 @@ impl Track {
                     }
                 })?,
                 quality: video.quality,
+                share: video.share,
             }),
             None => None,
         };
@@ -426,6 +429,7 @@ mod tests {
                 raw,
                 encoders,
                 quality: Quality::Small,
+                share: 1,
             });
             let (target, codec_args) = match has_video {
                 true => (Target::Matroska(path.clone()), AudioCodec::Aac.args(192)),

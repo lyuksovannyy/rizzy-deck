@@ -276,6 +276,9 @@ fn examine(file: &Path, options: &Options, shown: (f64, f64)) -> Result<(), Box<
     let pairs = || numbers.windows(2).map(|pair| pair[1] - pair[0]);
     let repeated = pairs().filter(|by| *by == 0).count();
     let backwards = pairs().filter(|by| *by < 0).count();
+    if backwards > 0 {
+        println!("  numbers in the pictures: {numbers:?}");
+    }
     let skipped: i64 = pairs().filter(|by| *by > step).map(|by| by - step).sum();
     let length = times.last().unwrap_or(&0.0) - times.first().unwrap_or(&0.0) + 1.0 / rate;
     let fresh = numbers.len() - repeated;
