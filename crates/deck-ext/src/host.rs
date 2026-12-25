@@ -878,8 +878,8 @@ mod tests {
     fn fixture(extra: Value) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let registry = CommandRegistry::new();
-        for id in ["soundpad.play", "soundpad.stop-all", "secret.wipe"] {
-            let fails = id == "soundpad.play";
+        for id in ["soundboard.play", "soundboard.stop-all", "secret.wipe"] {
+            let fails = id == "soundboard.play";
             registry.register(
                 Command::new(id, id),
                 Arc::new(move |i| {
@@ -916,7 +916,7 @@ mod tests {
         let f = fixture(json!({}));
         let _events = f.host.events();
         for (method, params) in [
-            ("commands.invoke", json!({"id": "soundpad.stop-all"})),
+            ("commands.invoke", json!({"id": "soundboard.stop-all"})),
             ("commands.invoke", json!({"id": "there.is.none"})),
             ("notifications.show", json!({"title": "Hi"})),
             ("url.open", json!({"url": "https://example.com"})),
@@ -933,14 +933,16 @@ mod tests {
 
     #[test]
     fn only_declared_commands_are_listed_and_invoked() {
-        let f = fixture(json!({"capabilities": {"commands": ["soundpad.*"]}}));
+        let f = fixture(json!({"capabilities": {"commands": ["soundboard.*"]}}));
         let list = f.channel.call("commands.list", Value::Null).unwrap();
         let ids: Vec<_> = list.as_array().unwrap().iter().map(|c| &c["id"]).collect();
-        assert_eq!(ids, ["soundpad.play", "soundpad.stop-all"]);
+        assert_eq!(ids, ["soundboard.play", "soundboard.stop-all"]);
         let invoke = |id: &str| f.channel.call("commands.invoke", json!({ "id": id }));
+        assert_eq!(invoke("soundboard.stop-all"), Ok(Value::Null));
+        assert_eq!(invoke("soundboard.play"), Err(ErrorCode::Invalid));
+        assert_eq!(invoke("soundboard.none"), Err(ErrorCode::NotFound));
+        // Extensions from before the soundboard had its name.
         assert_eq!(invoke("soundpad.stop-all"), Ok(Value::Null));
-        assert_eq!(invoke("soundpad.play"), Err(ErrorCode::Invalid));
-        assert_eq!(invoke("soundpad.none"), Err(ErrorCode::NotFound));
         assert_eq!(invoke("secret.wipe"), Err(ErrorCode::Denied));
     }
 

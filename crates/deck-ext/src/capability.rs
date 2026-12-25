@@ -6,8 +6,9 @@
 //! call it answers again.
 
 use deck_core::command::CommandId;
+use deck_core::renamed;
 use nsh_core::access;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 
 use crate::error::ManifestError;
@@ -27,9 +28,13 @@ pub const HOST_FUNCTION: &str = "deck";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capabilities {
-    /// The deck commands it may see and invoke: ids ("soundpad.stop-all") or everything below a
-    /// prefix ("soundpad.*").
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// The deck commands it may see and invoke: ids ("soundboard.stop-all") or everything below a
+    /// prefix ("soundboard.*"). Former names of commands are read as the ones of today, so an
+    /// extension made for an older version needs no change and no new approval.
+    #[serde(
+        deserialize_with = "command_names",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub commands: Vec<String>,
     /// It adds rows to the palette for what the user types, so it sees the query.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -46,6 +51,18 @@ pub struct Capabilities {
     /// The hosts it exchanges data with, over HTTPS only: "api.example.com" or "*.example.com".
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network: Vec<String>,
+}
+
+fn command_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let mut names: Vec<String> = Vec::new();
+    for name in Vec::<String>::deserialize(deserializer)? {
+        let now = renamed::current(&name).into_owned();
+        // One that works with both versions asks for the old name and the new one.
+        if now == name || !names.contains(&now) {
+            names.push(now);
+        }
+    }
+    Ok(names)
 }
 
 impl Capabilities {
@@ -86,7 +103,7 @@ impl Capabilities {
 
     /// Whether the command may be seen and invoked.
     pub fn allows_command(&self, id: &str) -> bool {
-        let id = CommandId::new(id);
+        let id = CommandId::new(renamed::current(id));
         self.commands
             .iter()
             .any(|pattern| match pattern.strip_suffix(".*") {
@@ -142,7 +159,7 @@ impl Capabilities {
 
     /// One sentence for each thing it may do, to show before the extension is enabled.
     ///
-    /// `name` gives the title of the command with an id, or for a prefix such as "soundpad.*" what
+    /// `name` gives the title of the command with an id, or for a prefix such as "soundboard.*" what
     /// the commands below it are called together. Without one, the id is shown in quotes.
     pub fn describe_with(&self, name: impl Fn(&str) -> Option<String>) -> Vec<String> {
         let mut out = Vec::new();
@@ -219,6 +236,24 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
+    #[test]
+    fn former_command_names_are_deprecated_aliases() {
+        let old = caps(json!({ "commands": ["soundpad.*", "mixer.mute"] }));
+        let new = caps(json!({ "commands": ["soundboard.*", "mixer.mute"] }));
+        assert_eq!(old, new);
+        assert!(old.within(&new) && new.within(&old), "no new approval");
+        for id in ["soundpad.stop_all", "soundboard.stop_all"] {
+            assert!(old.allows_command(id));
+            assert!(!caps(json!({})).allows_command(id));
+        }
+        assert_eq!(
+            old.describe()[0],
+            "Run every command whose id starts with \u{201c}soundboard.\u{201d}"
+        );
+        let both = caps(json!({ "commands": ["soundboard.stop", "soundpad.stop"] }));
+        assert_eq!(both.commands, ["soundboard.stop"]);
+    }
+
     fn access_of(caps: &Capabilities) -> access::Access {
         access::Access {
             declared: caps.sandbox(),
@@ -229,7 +264,7 @@ mod tests {
     #[test]
     fn nothing_is_granted_by_default() {
         let none = Capabilities::default();
-        assert!(!none.allows_command("soundpad.play"));
+        assert!(!none.allows_command("soundboard.play"));
         assert!(!none.allows_url("https://example.com"));
         let access = access_of(&none);
         assert!(access.allows_host(HOST_FUNCTION));
@@ -252,14 +287,14 @@ mod tests {
     #[test]
     fn a_declaration_reaches_only_what_it_names() {
         let c = caps(json!({
-            "commands": ["soundpad.stop-all", "audio.*"],
+            "commands": ["soundboard.stop-all", "audio.*"],
             "open_url": ["https"],
             "network": ["*.example.com"],
             "clipboard": true
         }));
         c.validate().unwrap();
-        assert!(c.allows_command("soundpad.stop-all"));
-        assert!(!c.allows_command("soundpad.play"));
+        assert!(c.allows_command("soundboard.stop-all"));
+        assert!(!c.allows_command("soundboard.play"));
         assert!(c.allows_command("audio.mute.mic"));
         assert!(!c.allows_command("audiobook.play"));
         assert!(c.allows_url("HTTPS://example.com"));
@@ -315,12 +350,12 @@ mod tests {
     #[test]
     fn each_thing_is_described_in_words_of_its_own() {
         let all = caps(json!({
-            "commands": ["soundpad.stop-all", "gone.away", "mixer.*", "none.*"],
+            "commands": ["soundboard.stop-all", "gone.away", "mixer.*", "none.*"],
             "open_url": ["https", "mailto"],
             "network": ["api.example.com", "*.example.org"]
         }));
         let name = |id: &str| match id {
-            "soundpad.stop-all" => Some("Stop All Sounds".to_owned()),
+            "soundboard.stop-all" => Some("Stop All Sounds".to_owned()),
             "mixer.*" => Some("Mixer".to_owned()),
             _ => None,
         };
