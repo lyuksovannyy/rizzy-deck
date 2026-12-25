@@ -1,0 +1,42 @@
+[package]
+name = "deck-palette"
+description = "UI-free engine of the command palette: providers, ranking, web search, browsers, app launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["http"]
+# Search suggestions over HTTPS with ureq and rustls. Without it, the application passes its own
+# `Fetch`, or there are no suggestions.
+http = ["dep:ureq", "dep:rustls"]
+
+[dependencies]
+deck-core = { path = "../deck-core" }
+log = "0.4"
+parking_lot = "0.12"
+percent-encoding = "2.3"
+# With `ring`, which is a much smaller build than ureq's default, aws-lc.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+ureq = { version = "3.5", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"], optional = true }
+url = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-registry = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.11"
+
+[dev-dependencies]
+# The macOS bundle scanner is tested on every OS.
+plist = "1.11"
+tempfile = "3.27"
