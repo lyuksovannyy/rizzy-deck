@@ -25,7 +25,7 @@ use crate::bridge;
 use crate::mod_key;
 use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
-use crate::theme::{ActiveTokens as _, text, u};
+use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, Keycaps, ListRow, PageScaffold, ROW_INSET, Switch, icon, row_frame};
 use deck_core::platform::Platform;
 use deck_macros::{
@@ -856,6 +856,7 @@ impl MacrosPage {
             .map(|(index, makro)| self.render_row(makro, (index, count), cx))
             .collect();
         let query = self.search.read(cx).value();
+        let ring = tokens.accent;
         div()
             .size_full()
             .flex()
@@ -875,6 +876,7 @@ impl MacrosPage {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .mx(u(4.0))
                     .relative()
                     .child(
                         div()
@@ -888,7 +890,11 @@ impl MacrosPage {
                             .track_scroll(&self.scroll)
                             .flex()
                             .flex_col()
-                            .px(u(8.0))
+                            .px(u(3.0))
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(ring.opacity(0.0))
+                            .focus_visible(|style| style.border_color(ring))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                                 if this.list_focus.is_focused(window)
                                     && this.press(&event.keystroke, window, cx)
