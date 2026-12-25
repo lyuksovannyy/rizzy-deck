@@ -1,7 +1,7 @@
 # rizzy-deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
+radial menus, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
 it on those systems yet.** [Status](#status) has the details.
@@ -16,6 +16,8 @@ it on those systems yet.** [Status](#status) has the details.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
   and any command of the deck. They can be recorded, and macros of
   [pushie](https://github.com/lyuksovannyy/pushie) can be imported.
+- **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
+  turns to more pages. While a menu is open, the app underneath does not get the mouse.
 - **Soundpad**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
 - **Mixer**: channels from devices, applications, the soundpad and Discord, with separate volumes for what
@@ -45,6 +47,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Mouse buttons as shortcuts | Works, needs the `input` group | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
+| Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
 | Mixer and soundpad | Works on PipeWire | Not run | Not run |
 | Virtual audio devices, virtual microphone | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run | No |
@@ -62,6 +65,9 @@ it on those systems yet.** [Status](#status) has the details.
 1. Through the desktop's shortcut portal, which asks once per shortcut. X11 was tried under Xwayland. GNOME
    and Hyprland were not tried.
 2. GNOME needs an extension. GNOME, Sway and i3 were not tried.
+3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
+   locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
+   middle of the screen on other Wayland desktops.
 
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
@@ -81,7 +87,7 @@ rest keeps working.
 | Recording | `ffmpeg` 5.1 or later in the `PATH` |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Simulated keys and mouse | write access to `/dev/uinput` |
-| Mouse buttons as shortcuts, recording macros | the group `input` |
+| Mouse buttons as shortcuts, recording macros, keeping the mouse from games in radial menus | the group `input` |
 
 Access to `/dev/uinput` for whoever sits at the computer:
 
@@ -92,7 +98,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --action=add /dev/uinput
 ```
 
-The group for mouse buttons, after which you log out and in again. Every program you run can then read your
+The group `input`, after which you log out and in again. Every program you run can then read your
 keyboard:
 
 ```sh
@@ -105,7 +111,7 @@ sudo usermod -aG input $USER
 |---|---|
 | Recording | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
 | Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
-| Virtual camera | Windows 11 and the registered camera DLL (see [Windows](#windows-2)), or an installed OBS Studio |
+| Virtual camera | Windows 11 and the registered camera DLL (see [Build on Windows](#build-on-windows)), or an installed OBS Studio |
 
 Windows of programs that run as administrator ignore simulated input, unless rizzy-deck runs as administrator
 too.
@@ -119,7 +125,7 @@ too.
 | Virtual camera | OBS Studio 30 or later, on macOS 13 or later |
 
 macOS asks for these permissions: Screen Recording to capture displays and windows, Camera, Microphone,
-Accessibility for macros, and Input Monitoring for mouse buttons as shortcuts.
+Accessibility for macros and radial menus, and Input Monitoring for mouse buttons as shortcuts.
 
 ## Build
 
@@ -127,7 +133,7 @@ You need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks t
 
 A release build compiles several hundred crates and takes several minutes. The program is about 140 MB.
 
-### Linux
+### Build on Linux
 
 You need a C compiler, `pkg-config`, libclang, and the development files of PipeWire, ALSA, xkbcommon with its
 X11 part, and xcb.
@@ -160,7 +166,7 @@ packaging/linux/install.sh
 It installs into `~/.local`; `PREFIX` changes that, and `--uninstall` removes it again. For a package, set
 `DESTDIR` too.
 
-### Windows
+### Build on Windows
 
 Not tried on Windows; the code was only type-checked from Linux. The expected steps:
 
@@ -180,7 +186,7 @@ regsvr32 "C:\Program Files\rizzy-deck\rizzy_deck_camera_source.dll"
 
 There is no installer yet.
 
-### macOS
+### Build on macOS
 
 Not tried on macOS. The expected steps:
 
@@ -194,15 +200,16 @@ The script makes `rizzy-deck.app` next to the built program. Use the bundle and 
 ends a program that opens a camera without the text in the bundle's `Info.plist`. The script signs for this
 Mac only, unless `SIGN_IDENTITY` names a certificate; it does not notarize.
 
-### Without libclang
+### Build without libclang
 
 `cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript. On Windows
 and macOS that removes the need for libclang. On Linux, PipeWire still needs it.
 
 ## Use
 
-The first start shows a short welcome. After that the program stays in the tray, and Ctrl+Alt+Space opens
-the palette; the shortcut can be changed under Shortcuts.
+The first start shows a short welcome. After that the program stays in the tray. The palette opens with
+Ctrl+Alt+Space on Linux, Alt+Space on Windows and Option+Space on macOS; the shortcut can be changed under
+Shortcuts.
 
 A second start talks to the running one:
 
@@ -215,7 +222,7 @@ rizzy-deck --help
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Settings | `~/.config/rizzy-deck` | `%APPDATA%\rizzy-deck` | `~/Library/Application Support/rizzy-deck` |
-| Macros, sounds, scenes | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
+| Macros, radial menus, sounds, scenes | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
 | Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
 
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
