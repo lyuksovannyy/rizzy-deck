@@ -6,14 +6,16 @@ use super::widgets::{picker, report};
 use crate::bridge;
 use crate::services::{AudioNews, BindingId, OnConflict, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, Keycaps, ShortcutField, ShortcutFieldEvent};
+use crate::ui::{EmptyState, ShortcutField, ShortcutFieldEvent};
 use deck_audio::ChannelId;
+use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 use std::time::Instant;
 
@@ -79,7 +81,7 @@ impl VoiceView {
             field_of: 0,
             meter: cx.new(|_| MeterView::new(Axis::Horizontal)),
             levels: None,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             width: 0.0,
             _tasks: tasks,
@@ -320,6 +322,7 @@ impl VoiceView {
                             name,
                             Some(132.0),
                             tokens.text,
+                            1,
                             cx,
                         )
                         .dropdown_menu(move |menu, _, _| {
@@ -353,7 +356,19 @@ impl VoiceView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
-        let name = SharedString::from(self.voice.presets()[index].name.clone());
+        let preset = &self.voice.presets()[index];
+        let name = SharedString::from(preset.name.clone());
+        let keys = |index: usize| {
+            let shortcut = self.shortcuts.get(index).copied().flatten()?;
+            Some(shortcut.parts_for(Platform::current()).join(" "))
+        };
+        // A line for the keys as soon as one voice has some, so that all tiles are the same.
+        let has_keys = self.shortcuts.iter().any(Option::is_some);
+        let keys = keys(index);
+        let tooltip = SharedString::from(match &keys {
+            Some(keys) => format!("{name}  ({keys})\n{}", preset.description),
+            None => format!("{name}\n{}", preset.description),
+        });
         let is_on = self
             .current
             .as_ref()
@@ -379,11 +394,14 @@ impl VoiceView {
             .test_support()
             .flex_1()
             .min_w_0()
-            .h(u(40.0))
+            .h(u(match has_keys {
+                true => 52.0,
+                false => 40.0,
+            }))
             .px(u(12.0))
             .flex()
-            .items_center()
-            .gap(u(8.0))
+            .flex_col()
+            .justify_center()
             .rounded(px(radius::CONTROL))
             .border_1()
             .border_color(border)
@@ -392,14 +410,18 @@ impl VoiceView {
             .active(|style| style.bg(pressed))
             .text_size(u(text::BODY))
             .text_color(tokens.text)
-            .child(div().flex_1().min_w_0().truncate().child(name))
-            .children(
-                self.shortcuts
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .map(Keycaps::new),
-            )
+            .line_height(u(18.0))
+            .child(div().w_full().truncate().child(name))
+            .children(keys.map(|keys| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(u(text::SMALL))
+                    .line_height(u(16.0))
+                    .text_color(tokens.text_secondary)
+                    .child(keys)
+            }))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus.focus(window, cx);
                 this.apply(index, cx);
@@ -492,7 +514,6 @@ impl Render for VoiceView {
                             .aria_label("Voices")
                             .test_support()
                             .track_focus(&self.focus)
-                            .tab_index(0)
                             .on_key_down(cx.listener(Self::on_key))
                             .size_full()
                             .overflow_y_scroll()

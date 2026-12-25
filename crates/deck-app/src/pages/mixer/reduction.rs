@@ -45,9 +45,9 @@ fn bars(kind: EffectKind, reading: &Telemetry) -> Vec<(f32, f32)> {
 /// What the bar says, in words.
 pub fn legend(kind: EffectKind) -> &'static str {
     match kind {
-        EffectKind::MultibandCompressor => "Gain reduction by band",
+        EffectKind::MultibandCompressor => "Reduction per band",
         EffectKind::AutoGain => "Gain",
-        EffectKind::NoiseSuppression => "Speech detected",
+        EffectKind::NoiseSuppression => "Speech",
         _ => "Gain reduction",
     }
 }

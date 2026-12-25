@@ -4,32 +4,37 @@ use super::catalog_view::{CatalogEvent, CatalogView};
 use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
 use super::voice::VoiceChanger;
-use super::widgets::{IconToggle, ask_name, confirm, note, report, text_button};
+use super::widgets::{IconToggle, Typing, ask_name, confirm, note, report, text_button};
 use crate::bridge;
 use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, icon};
 use deck_audio::MixId;
+use deck_dsp::presets::LoadedPresets;
 use deck_dsp::{
     BandShape, ChainError, ChainHandle, ChainPreset, ChainSlot, EffectConfig, EffectKind, EqBand,
     GraphicPreset, MAX_BANDS, MAX_EFFECTS, NodeId, ParametricEqParams,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Below this width of the page, in design pixels, the settings are under the list.
 const NARROW: f32 = 560.0;
 /// The width of the list, in design pixels.
 const LIST: f32 = 284.0;
+/// Where everything in the view starts, in design pixels.
+pub(super) const EDGE: f32 = 20.0;
 /// Most of an equalizer's gain, up and down.
 const MAX_GAIN: f32 = 30.0;
 
@@ -75,11 +80,9 @@ struct State {
     delay_ms: f32,
 }
 
-/// A number that is being typed.
-pub(super) struct Typing {
-    pub field: Field,
-    pub input: Entity<InputState>,
-}
+/// The effects of each channel and mix before a preset replaced them. The page keeps it, because the
+/// view is a new one each time it is opened.
+pub type Undo = Rc<RefCell<BTreeMap<ChainTarget, Vec<ChainSlot>>>>;
 
 /// An effect that is dragged to another place.
 #[derive(Clone)]
@@ -117,9 +120,11 @@ pub struct EffectsView {
     selected: Option<NodeId>,
     /// The band of the equalizer that is chosen.
     pub(super) band: usize,
-    pub(super) typing: Option<Typing>,
-    /// The effects before a preset replaced them.
-    before: Option<Vec<ChainSlot>>,
+    /// The number that is being typed.
+    pub(super) typing: Option<(Field, Typing)>,
+    undo: Undo,
+    /// The user's own presets, read when the view opened and after each change.
+    presets: Arc<LoadedPresets>,
     catalog: Option<Entity<CatalogView>>,
     graph: Entity<Graph>,
     /// The small bars in the list.
@@ -142,7 +147,12 @@ impl EventEmitter<Closed> for EffectsView {}
 
 impl EffectsView {
     /// The effects of `target`.
-    pub fn new(target: ChainTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        target: ChainTarget,
+        undo: Undo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let services = Services::global(cx).clone();
         let voice = VoiceChanger::global(cx);
         let tasks = [
@@ -166,7 +176,7 @@ impl EffectsView {
         let graph = cx.new(|_| Graph::new());
         cx.subscribe(&graph, |this, _, event, cx| this.on_graph(*event, cx))
             .detach();
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         let mut this = Self {
             services,
@@ -176,7 +186,8 @@ impl EffectsView {
             selected: None,
             band: 0,
             typing: None,
-            before: None,
+            undo,
+            presets: Arc::default(),
             catalog: None,
             graph,
             readings: HashMap::new(),
@@ -191,6 +202,7 @@ impl EffectsView {
             _tasks: tasks,
             renders: 0,
         };
+        this.read_presets(cx);
         this.refresh(cx);
         this.selected = this.state.nodes.first().map(|node| node.id);
         this.show_selected(cx);
@@ -400,10 +412,28 @@ impl EffectsView {
 
     pub(super) fn set_config(&mut self, config: EffectConfig, cx: &mut Context<Self>) {
         if let Some(id) = self.selected {
-            self.edit("The effect was not changed", cx, |chain| {
-                chain.set_config(id, config)
-            });
+            self.set_config_of(id, config, cx);
         }
+    }
+
+    pub(super) fn set_config_of(
+        &mut self,
+        id: NodeId,
+        config: EffectConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit("The effect was not changed", cx, |chain| {
+            chain.set_config(id, config)
+        });
+    }
+
+    /// The settings of an effect as they are now.
+    pub(super) fn config_of(&self, id: NodeId) -> Option<EffectConfig> {
+        let config = self.services.audio.with_chain(self.target, |chain| {
+            let node = chain.nodes().iter().find(|node| node.id == id);
+            node.map(|node| node.config.clone())
+        });
+        config.ok().flatten()
     }
 
     /// Where an effect may go: the ones of the voice stay together at the end.
@@ -422,10 +452,7 @@ impl EffectsView {
             (Some(after), _) => after + 1,
             (None, _) => usize::MAX,
         });
-        let mut config = kind.default_config();
-        if let EffectConfig::ParametricEq(params) = &mut config {
-            params.bands = starting_bands();
-        }
+        let config = initial_config(kind);
         let added = self.edit("The effect was not added", cx, |chain| {
             chain.insert(index, config)
         });
@@ -579,27 +606,23 @@ impl EffectsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-        cx.subscribe(&input, |this, input, event, cx| {
-            let done = matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur);
-            // Escape was first, or another field is open by now.
-            let open = (this.typing.as_ref()).is_some_and(|typing| typing.input == input);
-            if !done || !open {
-                return;
-            }
-            if let Some(typing) = this.typing.take()
-                && let Some(value) = super::values::parse(&input.read(cx).value())
-            {
-                this.set(typing.field, value, cx);
-            }
-            cx.notify();
-        })
-        .detach();
-        self.typing = Some(Typing { field, input });
+        let typing = Typing::open(
+            text,
+            window,
+            cx,
+            |this: &Self| this.typing.as_ref().map(|(_, typing)| typing),
+            move |this, typed, enter, window, cx| {
+                this.typing = None;
+                // The text is rounded, so one that was left as it was must not be read back.
+                if let Some(value) = typed.and_then(|typed| super::values::parse(&typed)) {
+                    this.set(field, value, cx);
+                }
+                if enter {
+                    this.focus.focus(window, cx);
+                }
+            },
+        );
+        self.typing = Some((field, typing));
         cx.notify();
     }
 
@@ -631,7 +654,7 @@ impl EffectsView {
         let old = self.own_slots();
         let result = self.voice.replace_others(self.target, slots);
         if report("The effects were not changed", result, &self.services).is_some() {
-            self.before = Some(old);
+            self.undo.borrow_mut().insert(self.target, old);
         }
         self.catalog = None;
         self.refresh(cx);
@@ -649,14 +672,58 @@ impl EffectsView {
             .collect()
     }
 
+    /// Reads the user's presets in the background.
+    fn read_presets(&self, cx: &mut Context<Self>) {
+        let folder = self.services.audio.presets_dir().to_owned();
+        let read = (cx.background_executor())
+            .spawn(async move { deck_dsp::load_presets(&folder).map_err(|e| e.to_string()) });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            // Fails only when the view was closed.
+            let _ = this.update(cx, |this, cx| {
+                let what = "Your presets could not be read";
+                if let Some(presets) = report(what, read, &this.services) {
+                    for error in &presets.errors {
+                        log::warn!("a preset is left out: {error}");
+                    }
+                    this.presets = Arc::new(presets);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Changes the files of the presets in the background, which goes on when the view is closed.
+    fn change_presets(
+        &self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&Services) + Send + 'static,
+    ) {
+        let services = self.services.clone();
+        let changed = cx
+            .background_executor()
+            .spawn(async move { change(&services) });
+        let this = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            changed.await;
+            // Fails only when the view was closed.
+            let _ = this.update(cx, |this, cx| this.read_presets(cx));
+        })
+        .detach();
+    }
+
     /// Saves the effects as a preset of the user's.
-    pub fn save_as(&mut self, name: &str) {
+    pub fn save_as(&mut self, name: &str, cx: &mut Context<Self>) {
         let preset = ChainPreset::new(name, self.own_slots());
-        let result = preset.save(self.services.audio.presets_dir());
-        if report("The preset was not saved", result, &self.services).is_some() {
-            let text = "It is in the Presets menu of every channel and mix.";
-            (self.services.notify).success(format!("Saved \u{201c}{name}\u{201d}"), text);
-        }
+        self.change_presets(cx, move |services| {
+            let result = preset.save(services.audio.presets_dir());
+            if report("The preset was not saved", result, services).is_some() {
+                let title = format!("Saved \u{201c}{}\u{201d}", preset.name);
+                let text = "It is in the Presets menu of every channel and mix.";
+                services.notify.success(title, text);
+            }
+        });
     }
 
     fn ask_to_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -670,7 +737,7 @@ impl EffectsView {
             cx,
             move |name, _, cx| {
                 // Fails only when the view was closed.
-                let _ = this.update(cx, |this, _| this.save_as(&name));
+                let _ = this.update(cx, |this, cx| this.save_as(&name, cx));
             },
         );
     }
@@ -682,16 +749,22 @@ impl EffectsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let services = self.services.clone();
+        let this = cx.weak_entity();
         confirm(
             format!("Delete the preset \u{201c}{name}\u{201d}?"),
             "Channels that use its effects keep them.",
             "Delete",
             window,
             cx,
-            move |_, _| {
-                let result = deck_dsp::delete_preset(&path);
-                report("The preset was not deleted", result, &services);
+            move |_, cx| {
+                let path = path.clone();
+                // Fails only when the view was closed.
+                let _ = this.update(cx, |this, cx| {
+                    this.change_presets(cx, move |services| {
+                        let result = deck_dsp::delete_preset(&path);
+                        report("The preset was not deleted", result, services);
+                    });
+                });
             },
         );
     }
@@ -715,13 +788,10 @@ impl EffectsView {
         }
         let view = this.read(cx);
         let empty = view.own_slots().is_empty();
-        let own = deck_dsp::load_presets(view.services.audio.presets_dir());
-        let own = own.unwrap_or_default();
-        for error in &own.errors {
-            log::warn!("a preset is left out: {error}");
-        }
+        let own = view.presets.clone();
         let mut menu = menu.max_h(px(440.0)).scrollable(true);
-        if let Some(before) = view.before.clone() {
+        let before = view.undo.borrow().get(&view.target).cloned();
+        if let Some(before) = before {
             let item = PopupMenuItem::new("Bring back the effects from before");
             menu = menu
                 .item(does(this, item, move |this, _, cx| this.load(&before, cx)))
@@ -807,20 +877,22 @@ impl EffectsView {
     fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens();
         let this = cx.weak_entity();
-        let label = "Effects on";
         div()
             .flex_none()
             .h(u(44.0))
             .flex()
             .items_center()
             .gap(u(8.0))
-            .px(u(12.0))
+            .px(u(EDGE))
             .border_b_1()
             .border_color(tokens.separator)
             .child(
-                IconToggle::new("back", "arrow-left", "Back to the channels")
-                    .key("Esc")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Closed))),
+                // The icon is on the line of everything below, and not the area around it.
+                div().ml(u(-(IconToggle::SIZE - 14.0) / 2.0)).child(
+                    IconToggle::new("back", "arrow-left", "Back to the channels")
+                        .key("Esc")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Closed))),
+                ),
             )
             .child(
                 div()
@@ -828,7 +900,10 @@ impl EffectsView {
                     .min_w_0()
                     .truncate()
                     .text_color(tokens.text)
-                    .child(format!("{} effects", self.state.name)),
+                    .child(match self.is_narrow() {
+                        true => self.state.name.clone(),
+                        false => format!("{} effects", self.state.name).into(),
+                    }),
             )
             .when(self.state.delay_ms >= 0.5 && !self.is_narrow(), |this| {
                 this.child(note(format!("{:.0} ms delay", self.state.delay_ms), cx).flex_none())
@@ -840,15 +915,32 @@ impl EffectsView {
                 },
             ))
             .child(
-                Switch::new("enabled")
-                    .small()
-                    .checked(self.state.enabled)
-                    .accessibility_label(label)
-                    .tooltip(match self.state.enabled {
-                        true => "Switch all effects off",
-                        false => "Switch the effects on",
-                    })
-                    .on_change(cx.listener(|this, on: &bool, _, cx| this.set_enabled(*on, cx))),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .child(
+                        div()
+                            .text_color(tokens.text_secondary)
+                            .child(match self.is_narrow() {
+                                true => "On",
+                                false => "Effects on",
+                            }),
+                    )
+                    .child(
+                        Switch::new("enabled")
+                            .small()
+                            .checked(self.state.enabled)
+                            .accessibility_label("Effects on")
+                            .tooltip(match self.state.enabled {
+                                true => "Switch all effects off",
+                                false => "Switch the effects on",
+                            })
+                            .on_change(
+                                cx.listener(|this, on: &bool, _, cx| this.set_enabled(*on, cx)),
+                            ),
+                    ),
             )
     }
 
@@ -999,7 +1091,8 @@ impl EffectsView {
         let rows: Vec<_> = (0..self.state.nodes.len())
             .map(|index| self.render_node(index, keyboard, cx).into_any_element())
             .collect();
-        let empty = rows.is_empty();
+        // The other side says it while there is nothing to choose.
+        let empty = rows.is_empty() && self.state.input_db.is_some();
         div()
             .id("chain")
             .role(Role::ListBox)
@@ -1011,7 +1104,6 @@ impl EffectsView {
             })
             .test_support()
             .track_focus(&self.focus)
-            .tab_index(0)
             .on_key_down(cx.listener(Self::on_key))
             .flex()
             .flex_col()
@@ -1028,14 +1120,14 @@ impl EffectsView {
             .into_any_element()
     }
 
-    fn render_add(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_add(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let full = self.state.nodes.len() >= MAX_EFFECTS;
         div()
             .flex_none()
             .flex()
             .items_center()
             .gap(u(8.0))
-            .px(u(12.0))
+            .px(u(EDGE))
             .py(u(8.0))
             .border_t_1()
             .border_color(cx.tokens().separator)
@@ -1058,10 +1150,31 @@ impl EffectsView {
                 "No effects",
                 "What you add here changes everything in this mix.",
             )
+            .action(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .child(
+                        text_button("add-first", Some("plus"), "Add effect", cx).on_click(
+                            cx.listener(|this, _, window, cx| this.open_catalog(window, cx)),
+                        ),
+                    )
+                    .child(note("or press A", cx)),
+            )
             .into_any_element();
         }
         self.render_panel(window, cx)
     }
+}
+
+/// The settings of a new effect, which "Reset all settings" brings back.
+pub(super) fn initial_config(kind: EffectKind) -> EffectConfig {
+    let mut config = kind.default_config();
+    if let EffectConfig::ParametricEq(params) = &mut config {
+        params.bands = starting_bands();
+    }
+    config
 }
 
 /// The bands of a new equalizer, to be dragged where they are needed. They change nothing yet.
@@ -1103,11 +1216,22 @@ impl Render for EffectsView {
             .border_color(line)
             .child(self.graph.clone());
         let list = self.render_list(keyboard, cx);
-        let add = self.render_add(cx).into_any_element();
+        let is_bare = self.state.nodes.is_empty() && self.state.input_db.is_none();
+        let add = (!is_bare).then(|| self.render_add(cx));
         let choosing = self.catalog.is_some();
         let right = self.render_right(window, cx);
         let content = match narrow {
             true if choosing => div().flex_1().min_h_0().child(right).into_any_element(),
+            // There is no list, so what is here takes its keys.
+            _ if is_bare => div()
+                .flex_1()
+                .min_h_0()
+                .when(!choosing, |this| {
+                    this.track_focus(&self.focus)
+                        .on_key_down(cx.listener(Self::on_key))
+                })
+                .child(right)
+                .into_any_element(),
             true => div()
                 .relative()
                 .flex_1()
@@ -1119,7 +1243,7 @@ impl Render for EffectsView {
                         .overflow_y_scroll()
                         .track_scroll(&self.panel_scroll)
                         .child(list)
-                        .child(add)
+                        .children(add)
                         .child(div().border_t_1().border_color(line).child(right)),
                 )
                 .vertical_scrollbar(&self.panel_scroll)
@@ -1145,7 +1269,7 @@ impl Render for EffectsView {
                                 .child(list)
                                 .vertical_scrollbar(&self.list_scroll),
                         )
-                        .child(add),
+                        .children(add),
                 )
                 .child(div().flex_1().min_w_0().h_full().child(right))
                 .into_any_element(),
@@ -1175,5 +1299,22 @@ impl Render for EffectsView {
             .child(self.render_header(cx))
             .child(graph)
             .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_new_equalizer_has_bands_that_change_nothing() {
+        let EffectConfig::ParametricEq(params) = initial_config(EffectKind::ParametricEq) else {
+            panic!("not an equalizer");
+        };
+        assert_eq!(params.bands.len(), starting_bands().len());
+        assert!(params.bands.iter().all(|band| band.gain_db == 0.0));
+        let gate = EffectKind::Gate;
+        assert_eq!(initial_config(gate), gate.default_config());
     }
 }

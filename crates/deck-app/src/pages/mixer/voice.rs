@@ -4,11 +4,12 @@
 //! The mixer saves the chain by itself. What belongs to the voice in it is written down here, in
 //! `voice.json`, so that the voice is still known, and can be taken off, after a restart.
 
-use crate::services::{Audio, ChainTarget, Services};
+use crate::bridge;
+use crate::services::{Audio, AudioNews, ChainTarget, Services};
 use deck_audio::{ChannelId, SourceConfig};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation};
-use deck_core::flume::Receiver;
+use deck_core::flume::{self, Receiver, Sender};
 use deck_core::fs::{load_json, save_json};
 use deck_dsp::{
     ChainHandle, ChainPreset, ChainSlot, EffectKind, MAX_EFFECTS, NodeId, voice_presets,
@@ -17,6 +18,7 @@ use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// Why the voice was not changed.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +51,11 @@ struct Saved {
     applied_to: Option<ChannelId>,
     /// Its effects, to find them again.
     effects: Vec<EffectKind>,
+    /// The effects of the channel were switched off before the voice came.
+    was_off: bool,
+    /// The places of the user's own effects that are bypassed meanwhile, so that the voice does not
+    /// bring them back.
+    bypassed: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -56,12 +63,23 @@ struct State {
     saved: Saved,
     /// The effects of the voice, once they were found in the chain.
     nodes: Option<Vec<NodeId>>,
+    /// The effects at the places in [`Saved::bypassed`], once they were looked up.
+    bypassed: Option<Vec<NodeId>>,
+    /// `saved` is not written down yet.
+    changed: bool,
+}
+
+/// What the thread that writes the file is told.
+enum Write {
+    Save(Saved),
+    /// Answer once everything before is written.
+    Flush(Sender<()>),
 }
 
 struct Inner {
     audio: Audio,
     presets: Vec<ChainPreset>,
-    file: PathBuf,
+    writer: Sender<Write>,
     state: Mutex<State>,
     changes: Bus<()>,
 }
@@ -95,7 +113,8 @@ fn find_effects(chain: &[EffectKind], wanted: &[EffectKind]) -> Option<usize> {
         .rposition(|window| window == wanted)
 }
 
-/// Finds the effects of the voice in the chain after a restart.
+/// Finds the effects of the voice in the chain after a restart, and notices when the user took some
+/// of them out or moved something. [`VoiceChanger::settle`] comes afterwards.
 fn adopt(state: &mut State, chain: &ChainHandle) -> Vec<NodeId> {
     let nodes = chain.nodes();
     let found = match state.nodes.take() {
@@ -116,7 +135,49 @@ fn adopt(state: &mut State, chain: &ChainHandle) -> Vec<NodeId> {
         }
     };
     state.nodes = Some(found.clone());
+
+    let place = |id: &NodeId| nodes.iter().position(|node| node.id == *id);
+    let bypassed = match state.bypassed.take() {
+        Some(known) => known,
+        None => (state.saved.bypassed.iter())
+            .filter_map(|at| Some(nodes.get(*at)?.id))
+            .collect(),
+    };
+    let places: Vec<usize> = bypassed.iter().filter_map(place).collect();
+    state.bypassed = Some(bypassed);
+    let effects: Vec<EffectKind> = (found.iter())
+        .filter_map(|id| Some(nodes[place(id)?].config.kind()))
+        .collect();
+    if state.saved.effects != effects || state.saved.bypassed != places {
+        state.saved.effects = effects;
+        state.saved.bypassed = places;
+        state.changed = true;
+    }
     found
+}
+
+/// Writes the file on a thread of its own, which ends with the voice changer.
+fn spawn_writer(file: PathBuf) -> Sender<Write> {
+    let (writer, orders) = flume::unbounded::<Write>();
+    let spawned = std::thread::Builder::new()
+        .name("voice file".into())
+        .spawn(move || {
+            for order in orders {
+                match order {
+                    Write::Save(saved) => {
+                        if let Err(error) = save_json(&file, &saved) {
+                            log::error!("the voice was not saved: {error}");
+                        }
+                    }
+                    // Whoever asked may have given up.
+                    Write::Flush(done) => drop(done.send(())),
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log::error!("the voice will not be saved: {error}");
+    }
+    writer
 }
 
 impl VoiceChanger {
@@ -135,8 +196,11 @@ impl VoiceChanger {
         Self(Arc::new(Inner {
             audio: services.audio.clone(),
             presets: voice_presets(),
-            file,
-            state: Mutex::new(State { saved, nodes: None }),
+            writer: spawn_writer(file),
+            state: Mutex::new(State {
+                saved,
+                ..State::default()
+            }),
             changes: Bus::with_capacity(16),
         }))
     }
@@ -176,15 +240,16 @@ impl VoiceChanger {
 
     /// The channel whose voice is changed.
     pub fn channel(&self) -> Option<ChannelId> {
-        let chosen = self.lock().saved.channel;
-        self.pick(chosen)
+        let saved = self.lock().saved.clone();
+        self.pick(&saved)
     }
 
-    fn pick(&self, chosen: Option<ChannelId>) -> Option<ChannelId> {
+    /// The channel that was chosen, or else the one the voice is in, or else the first microphone.
+    fn pick(&self, saved: &Saved) -> Option<ChannelId> {
         let channels = self.channels();
         let exists = |id: &ChannelId| channels.iter().any(|(channel, _)| channel == id);
-        chosen
-            .filter(exists)
+        (saved.channel.filter(exists))
+            .or_else(|| saved.applied_to.filter(exists))
             .or_else(|| channels.first().map(|(channel, _)| *channel))
     }
 
@@ -197,11 +262,13 @@ impl VoiceChanger {
         self.0
             .audio
             .with_chain(ChainTarget::Channel(channel), |chain| {
+                let found = adopt(&mut state, chain);
                 if chain.is_enabled() {
-                    nodes = adopt(&mut state, chain);
+                    nodes = found;
                 }
             })
             .ok()?;
+        self.settle(&mut state);
         (!nodes.is_empty()).then_some(voice)
     }
 
@@ -212,10 +279,31 @@ impl VoiceChanger {
             Some(channel) if ChainTarget::Channel(channel) == target => {}
             _ => return Vec::new(),
         }
-        self.0
-            .audio
-            .with_chain(target, |chain| adopt(&mut state, chain))
-            .unwrap_or_default()
+        let nodes = (self.0.audio).with_chain(target, |chain| adopt(&mut state, chain));
+        self.settle(&mut state);
+        nodes.unwrap_or_default()
+    }
+
+    /// Follows what the user did to the effects of the voice by hand.
+    fn follow(&self, target: ChainTarget) {
+        let is_changed = self.lock().saved.applied_to.map(ChainTarget::Channel) == Some(target);
+        if is_changed {
+            self.nodes(target);
+        }
+    }
+
+    /// Writes down what [`adopt`] noticed. A voice without effects is off.
+    fn settle(&self, state: &mut State) {
+        if !std::mem::take(&mut state.changed) {
+            return;
+        }
+        if state.saved.effects.is_empty()
+            && state.saved.applied_to.is_some()
+            && let Err(error) = self.take_off(state)
+        {
+            log::warn!("the rest of the voice was not taken off: {error}");
+        }
+        self.save(state);
     }
 
     /// Replaces the effects of a chain, except those of the voice, which stay behind them.
@@ -248,10 +336,17 @@ impl VoiceChanger {
             let nodes = chain.replace_all(&all).map_err(|_| VoiceError::Full)?;
             if is_changed {
                 state.nodes = Some(nodes[slots.len()..].to_vec());
+                // The new effects are wanted, voice or not.
+                state.bypassed = Some(Vec::new());
+                state.saved.bypassed.clear();
+                state.saved.was_off = false;
+                state.changed = true;
             }
             chain.set_enabled(true);
             Ok(())
-        })?
+        })??;
+        self.settle(&mut state);
+        Ok(())
     }
 
     /// Takes the effects of the voice out of the chain they are in.
@@ -267,19 +362,28 @@ impl VoiceChanger {
                         // Cannot fail: it was found a moment ago.
                         let _ = chain.remove(id);
                     }
+                    if state.saved.was_off {
+                        chain.set_enabled(false);
+                    }
+                    for id in state.bypassed.take().unwrap_or_default() {
+                        // Fails for one that the user removed meanwhile.
+                        let _ = chain.set_bypassed(id, false);
+                    }
                 })?;
         }
         state.nodes = Some(Vec::new());
         state.saved.voice = None;
         state.saved.applied_to = None;
         state.saved.effects.clear();
+        state.saved.was_off = false;
+        state.saved.bypassed.clear();
+        state.bypassed = Some(Vec::new());
+        state.changed = false;
         Ok(())
     }
 
     fn put_on(&self, state: &mut State, preset: &ChainPreset) -> Result<(), VoiceError> {
-        let channel = self
-            .pick(state.saved.channel)
-            .ok_or(VoiceError::NoMicrophone)?;
+        let channel = self.pick(&state.saved).ok_or(VoiceError::NoMicrophone)?;
         let target = ChainTarget::Channel(channel);
         // Before the old voice goes, so that nothing changes when there is no room.
         let is_same = state.saved.applied_to == Some(channel);
@@ -294,7 +398,22 @@ impl VoiceChanger {
             return Err(VoiceError::Full);
         }
         self.take_off(state)?;
+        let mut was_off = false;
+        let mut bypassed = Vec::new();
         let nodes = self.0.audio.with_chain(target, |chain| {
+            was_off = !chain.is_enabled();
+            if was_off {
+                // Only the voice is wanted, not the effects that the user had switched off.
+                let own = chain.nodes().iter().enumerate();
+                bypassed = own
+                    .filter(|(_, node)| !node.bypassed)
+                    .map(|(at, node)| (at, node.id))
+                    .collect();
+                for (_, id) in &bypassed {
+                    // Cannot fail: it was listed a moment ago.
+                    let _ = chain.set_bypassed(*id, true);
+                }
+            }
             chain.set_enabled(true);
             preset
                 .effects
@@ -303,6 +422,9 @@ impl VoiceChanger {
                 .collect::<Result<Vec<_>, _>>()
         })?;
         state.nodes = Some(nodes.map_err(|_| VoiceError::Full)?);
+        state.bypassed = Some(bypassed.iter().map(|(_, id)| *id).collect());
+        state.saved.bypassed = bypassed.iter().map(|(at, _)| *at).collect();
+        state.saved.was_off = was_off;
         state.saved.voice = Some(preset.name.clone());
         state.saved.last = Some(preset.name.clone());
         state.saved.applied_to = Some(channel);
@@ -313,10 +435,19 @@ impl VoiceChanger {
     }
 
     fn save(&self, state: &State) {
-        if let Err(error) = save_json(&self.0.file, &state.saved) {
-            log::error!("the voice was not saved: {error}");
-        }
+        // Fails only when the thread could not be started, which was logged.
+        let _ = self.0.writer.send(Write::Save(state.saved.clone()));
         self.0.changes.publish(());
+    }
+
+    /// Waits until everything is written.
+    pub fn flush(&self) {
+        let (done, written) = flume::bounded(1);
+        if self.0.writer.send(Write::Flush(done)).is_ok()
+            && written.recv_timeout(Duration::from_secs(2)).is_err()
+        {
+            log::error!("the voice was not written in time");
+        }
     }
 
     /// Changes the voice; the name may be written as in a command.
@@ -421,6 +552,21 @@ pub fn install(cx: &mut App) {
     let services = Services::global(cx);
     let voice = VoiceChanger::new(services);
     register(&services.commands, &voice);
+    let follower = voice.clone();
+    bridge::deliver_to_app(services.audio.subscribe(), cx, move |news, _| {
+        for news in news {
+            if let AudioNews::ChainChanged(target) = news {
+                follower.follow(target);
+            }
+        }
+    })
+    .detach();
+    let last = voice.clone();
+    cx.on_app_quit(move |_| {
+        last.flush();
+        async {}
+    })
+    .detach();
     cx.set_global(voice);
 }
 

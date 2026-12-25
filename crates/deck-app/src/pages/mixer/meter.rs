@@ -61,6 +61,10 @@ impl Side {
 /// What is on the screen: the levels, the peaks, and whether it clipped.
 type Picture = ([f32; 2], [f32; 2], bool);
 
+/// The sign for clipping beyond the loud end, along the meter, and the space before it, in design
+/// pixels.
+const SIGN: (f32, f32) = (5.0, 2.0);
+
 /// Shows the level of a channel or a mix in both its sides.
 pub struct MeterView {
     axis: Axis,
@@ -69,6 +73,8 @@ pub struct MeterView {
     clipped_at: Option<Instant>,
     /// How often it had clipped when the last level came.
     clips: Option<u64>,
+    /// Nobody hears it.
+    dimmed: bool,
     drawn: Picture,
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
@@ -83,6 +89,7 @@ impl MeterView {
             last: None,
             clipped_at: None,
             clips: None,
+            dimmed: false,
             drawn: Default::default(),
             renders: 0,
         }
@@ -94,6 +101,19 @@ impl MeterView {
             self.axis = axis;
             cx.notify();
         }
+    }
+
+    /// Shows the level without color, because nobody hears it.
+    pub fn set_dimmed(&mut self, dimmed: bool, cx: &mut Context<Self>) {
+        if self.dimmed != dimmed {
+            self.dimmed = dimmed;
+            cx.notify();
+        }
+    }
+
+    /// Whether it says that the sound was too loud.
+    pub fn is_clipped(&self) -> bool {
+        self.clipped_at.is_some()
     }
 
     /// The next level.
@@ -151,7 +171,10 @@ impl Render for MeterView {
         let tokens = cx.tokens();
         let (rest, lit, loud, line) = (
             tokens.control_off.opacity(TRACK_OPACITY),
-            tokens.accent,
+            match self.dimmed {
+                true => tokens.text_tertiary,
+                false => tokens.accent,
+            },
             tokens.danger,
             tokens.text_secondary,
         );
@@ -164,6 +187,9 @@ impl Render for MeterView {
                     true => (bounds.size.height, bounds.size.width),
                     false => (bounds.size.width, bounds.size.height),
                 };
+                let sign = u(SIGN.0).to_pixels(window.rem_size());
+                let whole = length;
+                let length = whole - sign - u(SIGN.1).to_pixels(window.rem_size());
                 let gap = px(2.0);
                 let width = (thickness - gap) / 2.0;
                 // A part of one of the bars, from the silent end on.
@@ -190,13 +216,13 @@ impl Render for MeterView {
                     }
                     let peak = length * peaks[side];
                     if peak > px(2.0) {
-                        let color = if clipped { loud } else { line };
-                        window.paint_quad(fill(part(side, peak - px(2.0), peak), color));
+                        window.paint_quad(fill(part(side, peak - px(2.0), peak), line));
                     }
-                    if clipped {
-                        let from = length - px(4.0);
-                        window.paint_quad(fill(part(side, from, length), loud).corner_radii(round));
-                    }
+                    // Apart from the bar, so that it shows with an accent of the same color, too.
+                    let color = if clipped { loud } else { rest };
+                    window.paint_quad(
+                        fill(part(side, whole - sign, whole), color).corner_radii(px(1.0)),
+                    );
                 }
             },
         );

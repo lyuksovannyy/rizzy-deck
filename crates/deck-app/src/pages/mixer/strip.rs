@@ -1,16 +1,17 @@
 //! The strip of one channel: its level, its two faders, and everything that belongs to it.
 
-use super::level::{Fader, Scale, decibels};
+use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
-use super::widgets::{IconToggle, ask_name, confirm, report};
+use super::widgets::{IconToggle, Typing, ask_name, confirm, note, report, value_button};
 use crate::services::{ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceSelection, Direction, Endpoint, MixId, MixerHandle,
-    SourceConfig, StreamState,
+    SoloScope, SourceConfig, StreamState,
 };
 use deck_core::accent::Accent;
+use deck_core::color::Rgb;
 use deck_routing::RoutingConfig;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -21,11 +22,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// The least width of a strip, in design pixels.
-pub const MIN_WIDTH: f32 = 87.0;
+pub const MIN_WIDTH: f32 = 96.0;
 /// The most.
 pub const MAX_WIDTH: f32 = 124.0;
 /// The space between the edge of a strip and what is in it, in design pixels.
 const INSET: f32 = 4.0;
+/// The height of the icons above the faders, in design pixels.
+const HEAD: f32 = 16.0;
+/// The width of a level with its unit, in design pixels.
+const FLAT_LEVEL: f32 = 56.0;
 
 /// Icons to choose from, with their names.
 const ICONS: &[(&str, &str)] = &[
@@ -45,13 +50,34 @@ const ICONS: &[(&str, &str)] = &[
 ];
 
 /// The icon of a mix.
-pub const fn mix_icon(mix: MixId, muted: bool) -> &'static str {
-    match (mix, muted) {
-        (MixId::Monitor, false) => "headphones",
-        (MixId::Monitor, true) => "headphone-off",
-        (MixId::Stream, false) => "radio",
-        (MixId::Stream, true) => "radio-off",
+pub const fn mix_icon(mix: MixId) -> &'static str {
+    match mix {
+        MixId::Monitor => "headphones",
+        MixId::Stream => "radio",
     }
+}
+
+/// The icon of a button that mutes.
+pub const fn mute_icon(muted: bool) -> &'static str {
+    match muted {
+        true => "volume-x",
+        false => "volume-2",
+    }
+}
+
+/// The accent that a stored color was chosen from. The file has the color for one theme, and each
+/// accent has another for a dark and a light one.
+fn accent_of(stored: Rgb) -> Accent {
+    (Accent::presets().iter().copied())
+        .find(|accent| accent.color(true) == stored || accent.color(false) == stored)
+        .unwrap_or(Accent::Custom(stored))
+}
+
+/// Every icon that the strips and masters name.
+#[cfg(test)]
+pub fn icon_names() -> impl Iterator<Item = &'static str> {
+    let own = ["volume-2", "volume-x", "headphones", "radio", "audio-lines"];
+    ICONS.iter().map(|(name, _)| *name).chain(own)
 }
 
 /// What a mix is called.
@@ -116,9 +142,28 @@ pub struct StripState {
     pub stream: StreamState,
     /// The name of its source.
     pub source: SharedString,
+    /// Whether the solo of another channel keeps it out of a mix, in the order of [`MixId::ALL`].
+    pub silenced: [bool; 2],
+    /// Which mixes a solo is about.
+    pub solo_scope: SoloScope,
 }
 
 impl StripState {
+    /// Whether the user muted it for this mix, alone or for both.
+    fn is_muted(&self, mix: MixId) -> bool {
+        self.config.muted || self.config.send(mix).muted
+    }
+
+    /// Whether the user muted it for both mixes, in whatever way.
+    pub fn is_muted_everywhere(&self) -> bool {
+        MixId::ALL.into_iter().all(|mix| self.is_muted(mix))
+    }
+
+    /// Whether it is in this mix now.
+    pub fn is_in(&self, mix: MixId) -> bool {
+        !self.is_muted(mix) && !self.silenced[mix as usize]
+    }
+
     /// Whether the channel belongs to the soundpad, which would make it again.
     pub fn is_soundpad(&self) -> bool {
         matches!(&self.config.source, SourceConfig::Push { key } if key.starts_with("soundpad."))
@@ -137,6 +182,8 @@ pub struct Strip {
     meter: Entity<MeterView>,
     focus: FocusHandle,
     narrow: bool,
+    /// A level that is being typed.
+    typing: Option<(MixId, Typing)>,
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
 }
@@ -152,14 +199,22 @@ impl Focusable for Strip {
 impl Strip {
     /// The strip of a channel.
     pub fn new(state: StripState, narrow: bool, cx: &mut Context<Self>) -> Self {
-        Self {
+        let this = Self {
             services: Services::global(cx).clone(),
             state,
             meter: cx.new(|_| MeterView::new(axis_of(narrow))),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             narrow,
+            typing: None,
             renders: 0,
-        }
+        };
+        this.dim_meter(cx);
+        this
+    }
+
+    fn dim_meter(&self, cx: &mut Context<Self>) {
+        let dimmed = !MixId::ALL.into_iter().any(|mix| self.state.is_in(mix));
+        (self.meter).update(cx, |meter, cx| meter.set_dimmed(dimmed, cx));
     }
 
     /// The meter, to be fed.
@@ -181,6 +236,7 @@ impl Strip {
     pub fn set_state(&mut self, state: StripState, cx: &mut Context<Self>) {
         if self.state != state {
             self.state = state;
+            self.dim_meter(cx);
             cx.notify();
         }
     }
@@ -214,6 +270,7 @@ impl Strip {
         let what = format!("{} was not changed", self.state.config.name);
         if let Some(Some(config)) = report(&what, result, &self.services) {
             self.state.config = config;
+            self.dim_meter(cx);
         }
         cx.notify();
     }
@@ -223,13 +280,58 @@ impl Strip {
     }
 
     fn toggle_mute(&mut self, mix: MixId, cx: &mut Context<Self>) {
+        if self.state.config.muted {
+            // Back into this mix, and into this one only.
+            self.act(cx, |mixer, id| {
+                mixer.set_send_muted(id, mix.other(), true)?;
+                mixer.set_send_muted(id, mix, false)?;
+                mixer.set_muted(id, false)
+            });
+            return;
+        }
         let muted = !self.state.config.send(mix).muted;
         self.act(cx, |mixer, id| mixer.set_send_muted(id, mix, muted));
+    }
+
+    /// Ends every mute of a channel that is in no mix.
+    fn unmute(&mut self, cx: &mut Context<Self>) {
+        let both = MixId::ALL.map(|mix| self.state.config.send(mix).muted) == [true; 2];
+        self.act(cx, |mixer, id| {
+            if both {
+                for mix in MixId::ALL {
+                    mixer.set_send_muted(id, mix, false)?;
+                }
+            }
+            mixer.set_muted(id, false)
+        });
+    }
+
+    /// Lets the user type a level in place of its number.
+    fn type_level(&mut self, mix: MixId, window: &mut Window, cx: &mut Context<Self>) {
+        let typing = Typing::open(
+            decibels(self.state.config.send(mix).gain_db),
+            window,
+            cx,
+            |this: &Self| this.typing.as_ref().map(|(_, typing)| typing),
+            move |this, typed, enter, window, cx| {
+                this.typing = None;
+                if let Some(db) = typed.and_then(|typed| parse_level(&typed)) {
+                    this.set_fader(mix, db, cx);
+                }
+                if enter {
+                    this.focus.focus(window, cx);
+                }
+            },
+        );
+        self.typing = Some((mix, typing));
+        cx.notify();
     }
 
     fn toggle_solo(&mut self, cx: &mut Context<Self>) {
         let solo = !self.state.config.solo;
         self.act(cx, |mixer, id| mixer.set_solo(id, solo));
+        // It changes what the others are in.
+        cx.emit(StripEvent::Rearranged);
     }
 
     fn toggle_link(&mut self, cx: &mut Context<Self>) {
@@ -309,6 +411,16 @@ impl Strip {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
+        if self.typing.is_some() {
+            // What is typed is for the field.
+            if stroke.key == "escape" {
+                self.typing = None;
+                self.focus.focus(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if modifiers.control || modifiers.platform || modifiers.function {
             return;
         }
@@ -335,7 +447,10 @@ impl Strip {
 
     /// The color of the channel; the accent unless it has one of its own.
     fn color(&self, cx: &App) -> Hsla {
-        (self.state.config.color).map_or(cx.tokens().accent_text, theme::color)
+        let tokens = cx.tokens();
+        (self.state.config.color).map_or(tokens.accent_text, |stored| {
+            theme::color(accent_of(stored).color(tokens.dark))
+        })
     }
 
     fn fader(&self, mix: MixId, axis: Axis, cx: &Context<Self>) -> Fader {
@@ -355,29 +470,59 @@ impl Strip {
             Scale::LEVEL,
             axis,
         )
-        .dimmed(send.muted || config.muted)
+        .dimmed(!self.state.is_in(mix))
+        .tab_index(1)
         .on_change(move |db, _, cx| {
             // Fails only when the channel is gone.
             let _ = this.update(cx, |this, cx| this.set_fader(mix, db, cx));
         })
     }
 
-    fn readout(&self, mix: MixId, cx: &App) -> Div {
+    /// The level as a number, which opens a field; with its unit where there is room.
+    fn readout(&self, mix: MixId, unit: bool, cx: &Context<Self>) -> Stateful<Div> {
         let config = &self.state.config;
-        let send = config.send(mix);
         let tokens = cx.tokens();
-        div()
-            .text_size(u(text::SMALL))
-            .line_height(u(16.0))
-            .text_color(match send.muted || config.muted {
-                true => tokens.text_tertiary,
-                false => tokens.text_secondary,
-            })
-            .child(decibels(send.gain_db))
+        let level = decibels(config.send(mix).gain_db);
+        let id = match mix {
+            MixId::Monitor => "monitor-level",
+            MixId::Stream => "stream-level",
+        };
+        value_button(
+            id,
+            format!("{}, {} level", config.name, mix_name(mix)),
+            match unit {
+                true => format!("{level} dB"),
+                false => level,
+            },
+            match self.state.is_in(mix) {
+                true => tokens.text_secondary,
+                false => tokens.text_tertiary,
+            },
+            2,
+            cx,
+        )
+        .text_size(u(text::SMALL))
+        .line_height(u(16.0))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.type_level(mix, window, cx);
+        }))
+    }
+
+    /// The field in place of the number of this mix.
+    fn level_field(&self, mix: MixId) -> Option<AnyElement> {
+        let (typed, typing) = self.typing.as_ref()?;
+        let label = format!("{}, {} level", self.state.config.name, mix_name(mix));
+        (*typed == mix).then(|| {
+            typing
+                .field("level-input", label)
+                .text_size(u(text::SMALL))
+                .into_any_element()
+        })
     }
 
     fn mute_button(&self, mix: MixId, cx: &Context<Self>) -> IconToggle {
-        let muted = self.state.config.send(mix).muted;
+        let muted = self.state.is_muted(mix);
         let (id, key) = match mix {
             MixId::Monitor => ("monitor-mute", "M"),
             MixId::Stream => ("stream-mute", "Shift M"),
@@ -388,10 +533,11 @@ impl Strip {
             (MixId::Stream, false) => "Mute for the stream",
             (MixId::Stream, true) => "Let the stream hear it",
         };
-        IconToggle::new(id, mix_icon(mix, muted), label)
+        IconToggle::new(id, mute_icon(muted), label)
             .key(key)
             .on(muted)
             .on_color(cx.tokens().danger)
+            .tab_index(3)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(mix, cx)))
     }
 
@@ -404,18 +550,22 @@ impl Strip {
         IconToggle::new("link", icon, label)
             .key("L")
             .on(linked)
+            .tab_index(4)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_link(cx)))
     }
 
     fn solo_button(&self, cx: &Context<Self>) -> IconToggle {
         let solo = self.state.config.solo;
-        let label = match solo {
-            true => "Hear the other channels again",
-            false => "Solo: hear only this",
+        let label = match (solo, self.state.solo_scope) {
+            (true, SoloScope::Monitor) => "Solo is on. Hear the other channels again",
+            (true, SoloScope::Both) => "Solo is on. Let the others in again, also on the stream",
+            (false, SoloScope::Monitor) => "Solo: hear only this. The stream is not changed",
+            (false, SoloScope::Both) => "Solo: only this, also on the stream",
         };
         IconToggle::new("solo", "ear", label)
             .key("S")
             .on(solo)
+            .tab_index(5)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_solo(cx)))
     }
 
@@ -423,6 +573,7 @@ impl Strip {
         IconToggle::new("effects", "audio-waveform", "Effects")
             .key("E")
             .count(self.state.effects)
+            .tab_index(6)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(StripEvent::OpenEffects)))
     }
 
@@ -431,6 +582,7 @@ impl Strip {
         Button::new("channel-menu")
             .ghost()
             .xsmall()
+            .tab_index(7)
             .icon(icon("ellipsis", 14.0, cx.tokens().text_secondary))
             .tooltip("More")
             .accessibility_label(format!("More for {}", self.state.config.name))
@@ -522,7 +674,7 @@ impl Strip {
             window,
             cx,
             move |menu, _, cx| {
-                let current = colors.read(cx).state.config.color;
+                let current = colors.read(cx).state.config.color.map(accent_of);
                 let tokens = cx.tokens();
                 let own = PopupMenuItem::new("Accent color")
                     .icon(icon("circle", 14.0, tokens.accent))
@@ -534,7 +686,7 @@ impl Strip {
                     let rgb = accent.color(tokens.dark);
                     let item = PopupMenuItem::new(accent.title())
                         .icon(icon("circle", 14.0, theme::color(rgb)))
-                        .checked(current == Some(rgb));
+                        .checked(current == Some(*accent));
                     menu.item(does(&colors, item, move |this, _, cx| {
                         this.act(cx, |mixer, id| mixer.set_color(id, Some(rgb)));
                     }))
@@ -598,27 +750,50 @@ impl Strip {
             .min_w_0()
             .overflow_hidden()
             .text_size(u(text::BODY))
-            .text_color(match self.state.config.muted {
-                true => cx.tokens().text_tertiary,
-                false => cx.tokens().text,
-            })
+            .text_color(
+                match self.state.is_muted_everywhere() || self.state.silenced[0] {
+                    true => cx.tokens().text_tertiary,
+                    false => cx.tokens().text,
+                },
+            )
             .child(SharedString::from(self.state.config.name.clone()))
     }
 
-    /// Where the sound comes from, or what is wrong with that.
-    fn source_line(&self, cx: &App) -> impl Styled + IntoElement + use<> {
+    /// Where the sound comes from, or why there is none. A mute can be ended here.
+    fn source_line(&self, cx: &Context<Self>) -> impl Styled + IntoElement + use<> {
         let tokens = cx.tokens();
-        let (text, detail, color) = if self.state.config.muted {
-            ("Muted".into(), "Muted everywhere".into(), tokens.danger)
+        let muted = self.state.is_muted_everywhere();
+        let (text, detail, color) = if muted {
+            ("Muted".into(), "Unmute".into(), tokens.danger)
         } else if let StreamState::Waiting(reason) = &self.state.stream {
             let reason = SharedString::from(reason.clone());
             ("No signal".into(), reason, tokens.danger)
+        } else if self.state.silenced[0] {
+            let why = "Another channel is on solo".into();
+            ("Not on solo".into(), why, tokens.text_tertiary)
         } else {
             let source = self.state.source.clone();
             (source.clone(), source, tokens.text_tertiary)
         };
+        let name = self.state.config.name.clone();
         div()
-            .id("source")
+            .id(match muted {
+                true => "unmute",
+                false => "source",
+            })
+            .when(muted, |this| {
+                this.role(Role::Button)
+                    .aria_label(format!("Unmute {name}"))
+                    .tab_index(3)
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(tokens.text))
+                    .active(|style| style.text_color(tokens.text_secondary))
+                    .focus_visible(|style| style.underline())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.unmute(cx);
+                    }))
+            })
             .test_support()
             .min_w_0()
             .truncate()
@@ -633,15 +808,22 @@ impl Strip {
     fn render_tall(&self, cx: &Context<Self>) -> Div {
         let config = &self.state.config;
         let channel_icon = config.icon.clone().unwrap_or_else(|| "audio-lines".into());
-        let column = |mix| {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(u(4.0))
-                .child(self.readout(mix, cx))
-                .child(self.mute_button(mix, cx))
+        let half = || div().flex_1().min_w_0().flex().justify_center();
+        let field = MixId::ALL.into_iter().find_map(|mix| self.level_field(mix));
+        let levels = div().h(u(18.0)).flex().items_center();
+        let levels = match field {
+            Some(field) => levels.child(field),
+            None => levels
+                .child(half().child(self.readout(MixId::Monitor, false, cx).test_support()))
+                .child(note("dB", cx).flex_none())
+                .child(half().child(self.readout(MixId::Stream, false, cx).test_support())),
+        };
+        let head = |mix| {
+            div().w(u(THICKNESS)).flex().justify_center().child(icon(
+                mix_icon(mix),
+                12.0,
+                cx.tokens().text_tertiary,
+            ))
         };
         div()
             .size_full()
@@ -662,17 +844,34 @@ impl Strip {
                     )
                     .child(
                         // Room for two lines, so that the faders of all channels start together.
-                        div()
-                            .h(u(36.0))
-                            .child(self.title(cx).line_height(u(18.0)).line_clamp(2)),
+                        div().h(u(36.0)).child(
+                            self.title(cx)
+                                .w_full()
+                                .line_height(u(18.0))
+                                .line_clamp(2)
+                                .text_ellipsis(),
+                        ),
                     )
                     .child(self.source_line(cx)),
+            )
+            .child(
+                // Which fader is for which mix, with the icons of the masters.
+                div()
+                    .h(u(HEAD))
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .gap(u(4.0))
+                    .child(head(MixId::Monitor))
+                    .child(div().w(u(super::meter::THICKNESS)))
+                    .child(head(MixId::Stream)),
             )
             .child(
                 div()
                     .flex_1()
                     .min_h(u(96.0))
-                    .py(u(8.0))
+                    .pt(u(4.0))
+                    .pb(u(8.0))
                     .flex()
                     .justify_center()
                     .gap(u(4.0))
@@ -680,11 +879,13 @@ impl Strip {
                     .child(div().h_full().py(u(6.0)).child(self.meter.clone()))
                     .child(self.fader(MixId::Stream, Axis::Vertical, cx)),
             )
+            .child(levels)
             .child(
                 div()
+                    .mt(u(2.0))
                     .flex()
-                    .child(column(MixId::Monitor))
-                    .child(column(MixId::Stream)),
+                    .child(half().child(self.mute_button(MixId::Monitor, cx)))
+                    .child(half().child(self.mute_button(MixId::Stream, cx))),
             )
             .child(
                 div()
@@ -706,14 +907,29 @@ impl Strip {
                 .flex()
                 .items_center()
                 .gap(u(8.0))
-                .child(self.mute_button(mix, cx))
+                .child(
+                    div()
+                        .w(u(IconToggle::SIZE))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .child(icon(mix_icon(mix), 14.0, cx.tokens().text_tertiary)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .child(self.fader(mix, Axis::Horizontal, cx)),
                 )
-                .child(self.readout(mix, cx).w(u(36.0)).text_right())
+                .child(div().w(u(FLAT_LEVEL)).flex_none().child(
+                    self.level_field(mix).unwrap_or_else(|| {
+                        self.readout(mix, true, cx)
+                            .text_right()
+                            .test_support()
+                            .into_any_element()
+                    }),
+                ))
+                .child(self.mute_button(mix, cx))
         };
         div()
             .w_full()
@@ -751,7 +967,7 @@ impl Strip {
             .child(
                 div()
                     .pl(u(IconToggle::SIZE + 14.0))
-                    .pr(u(50.0))
+                    .pr(u(FLAT_LEVEL + IconToggle::SIZE + 22.0))
                     .child(self.meter.clone()),
             )
             .child(row(MixId::Stream))
@@ -854,7 +1070,9 @@ impl Render for Strip {
             .aria_label(self.state.config.name.clone())
             .test_support()
             .track_focus(&self.focus)
-            .tab_index(0)
+            // Tab goes through one strip after the other.
+            .tab_group()
+            .tab_index(self.state.index as isize)
             .on_key_down(cx.listener(Self::on_key))
             .map(|this| match narrow {
                 true => this.w_full().px(u(12.0)).py(u(12.0)),
@@ -877,5 +1095,22 @@ impl Render for Strip {
                 true => self.render_flat(cx),
                 false => self.render_tall(cx),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn stored_colors_are_accents_again() {
+        for accent in Accent::presets() {
+            for dark in [true, false] {
+                assert_eq!(accent_of(accent.color(dark)), *accent);
+            }
+        }
+        let own = Rgb::from_u32(0x123456);
+        assert_eq!(accent_of(own), Accent::Custom(own));
     }
 }

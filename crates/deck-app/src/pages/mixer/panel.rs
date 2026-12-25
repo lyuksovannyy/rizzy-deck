@@ -1,27 +1,29 @@
 //! The settings of one effect, made from what the effect says about its parameters.
 
 use super::catalog::description;
-use super::effects::{EffectsView, Field, curves, shapes};
+use super::effects::{EDGE, EffectsView, Field, curves, initial_config, shapes};
 use super::graph::has_gain;
 use super::level::{Fader, Scale, decibels};
 use super::reduction::{has_reading, legend};
 use super::values;
-use super::widgets::{IconToggle, note, picker, text_button};
+use super::widgets::{IconToggle, note, picker, text_button, value_button};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{SectionHeader, Segmented};
+use crate::ui::{ROW_INSET, SectionHeader, Segmented};
 use deck_dsp::effects::convolver::MAX_IMPULSE_SECONDS;
-use deck_dsp::{EffectConfig, ImpulseResponse, MAX_BANDS, ParamKind, ParamSpec};
+use deck_dsp::{EffectConfig, ImpulseResponse, MAX_BANDS, NodeId, ParamKind, ParamSpec};
 use deck_soundpad::SoundReader;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 
+/// The width of the labels in front of the controls, in design pixels.
+const LABEL: f32 = 132.0;
 /// The rate that impulse responses are read at. The convolver converts from any.
 const IMPULSE_RATE: u32 = 48_000;
 
@@ -50,28 +52,56 @@ struct Number {
     scale: Scale,
 }
 
+/// A label with its controls.
+#[derive(IntoElement)]
+struct Labeled {
+    label: SharedString,
+    stacked: bool,
+    color: Hsla,
+    controls: Vec<AnyElement>,
+}
+
+impl ParentElement for Labeled {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.controls.extend(elements);
+    }
+}
+
+impl RenderOnce for Labeled {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let tooltip = self.label.clone();
+        let label = div()
+            .id(SharedString::from(format!("label:{}", self.label)))
+            .truncate()
+            .text_color(self.color)
+            // For a language or a text size that needs more room than there is.
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .child(self.label);
+        let controls = |this: Div| this.min_h(u(32.0)).flex().items_center().gap(u(12.0));
+        match self.stacked {
+            true => div()
+                .pt(u(4.0))
+                .child(label)
+                .child(controls(div()).children(self.controls)),
+            false => controls(div())
+                .child(label.w(u(LABEL)).flex_none())
+                .children(self.controls),
+        }
+    }
+}
+
 impl EffectsView {
-    /// A label in front of a control.
-    fn labeled(&self, label: impl Into<SharedString>, cx: &App) -> Div {
-        div()
-            .min_h(u(32.0))
-            .flex()
-            .items_center()
-            .gap(u(12.0))
-            .child(
-                div()
-                    .w(u(match self.is_narrow() {
-                        true => 96.0,
-                        false => 132.0,
-                    }))
-                    .flex_none()
-                    .truncate()
-                    .text_color(cx.tokens().text_secondary)
-                    .child(label.into()),
-            )
+    /// A label in front of a control, or above it when there is little room.
+    fn labeled(&self, label: impl Into<SharedString>, cx: &App) -> Labeled {
+        Labeled {
+            label: label.into(),
+            stacked: self.is_narrow(),
+            color: cx.tokens().text_secondary,
+            controls: Vec::new(),
+        }
     }
 
-    fn render_number(&self, number: Number, cx: &Context<Self>) -> Div {
+    fn render_number(&self, number: Number, cx: &Context<Self>) -> Labeled {
         let Number {
             field,
             key,
@@ -100,37 +130,23 @@ impl EffectsView {
             // Fails only when the view was closed.
             let _ = this.update(cx, |this, cx| this.set(field, value, cx));
         });
-        let typing = (self.typing.as_ref()).filter(|typing| typing.field == field);
+        let typing = (self.typing.as_ref()).filter(|(typed, _)| *typed == field);
         let value = match typing {
-            Some(typing) => Input::new(&typing.input)
-                .xsmall()
-                .id(SharedString::from(format!("{key}-input")))
-                .aria_label(label.clone())
+            Some((_, typing)) => typing
+                .field(SharedString::from(format!("{key}-input")), label.clone())
                 .text_size(u(text::BODY))
                 .into_any_element(),
             None => {
                 let text = shown.clone();
-                div()
-                    .id(SharedString::from(format!("{key}-value")))
-                    .role(Role::Button)
-                    .aria_label(format!("{label}: {shown}. Type a value"))
-                    .test_support()
-                    .tab_index(0)
+                let id = SharedString::from(format!("{key}-value"));
+                value_button(id, &label, shown, tokens.text, 0, cx)
                     .w_full()
                     .px(u(6.0))
-                    .rounded(px(radius::SMALL))
-                    .border_1()
-                    .border_color(tokens.accent.opacity(0.0))
                     .text_right()
-                    .text_color(tokens.text)
-                    .cursor(CursorStyle::IBeam)
-                    .hover(|style| style.bg(tokens.hovered))
-                    .active(|style| style.bg(tokens.pressed))
-                    .focus_visible(|style| style.border_color(tokens.accent))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.type_into(field, text.clone(), window, cx);
                     }))
-                    .child(shown)
+                    .test_support()
                     .into_any_element()
             }
         };
@@ -145,7 +161,7 @@ impl EffectsView {
         spec: &'static ParamSpec,
         config: &EffectConfig,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Labeled {
         let value = config
             .param(spec.key)
             .unwrap_or_else(|| values::default_of(spec));
@@ -199,6 +215,7 @@ impl EffectsView {
                         options[chosen],
                         Some(172.0),
                         cx.tokens().text,
+                        1,
                         cx,
                     )
                     .dropdown_menu(move |menu, _, _| {
@@ -291,6 +308,7 @@ impl EffectsView {
             band.shape.label(),
             Some(132.0),
             cx.tokens().text,
+            1,
             cx,
         )
         .dropdown_menu(move |menu, _, _| {
@@ -355,7 +373,7 @@ impl EffectsView {
                         )
                         .child(div().flex_1())
                         .child(
-                            IconToggle::new("remove-band", "trash-2", "Remove band").on_click(
+                            IconToggle::new("remove-band", "trash", "Remove band").on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.remove_band(index, cx);
                                 }),
@@ -372,6 +390,8 @@ impl EffectsView {
 
     /// Lets the user choose a recording of a room or a speaker.
     fn choose_impulse(&mut self, cx: &mut Context<Self>) {
+        // Another effect may be chosen by the time the file is read.
+        let Some(node) = self.selected() else { return };
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -397,23 +417,30 @@ impl EffectsView {
             let read = read.await;
             // Fails only when the view was closed.
             let _ = this.update(cx, |this, cx| match read {
-                Ok(impulse) => this.set_impulse(Some(impulse), cx),
+                Ok(impulse) => this.set_impulse(node, Some(impulse), cx),
                 Err(error) => (this.services.notify).error("The file was not loaded", error),
             });
         })
         .detach();
     }
 
-    /// Gives the convolver that is shown another sound.
-    pub fn set_impulse(&mut self, impulse: Option<ImpulseResponse>, cx: &mut Context<Self>) {
-        if let Some(EffectConfig::Convolver(params)) = self.current().map(|node| &node.config) {
-            let mut params = params.clone();
-            params.impulse = impulse;
-            self.set_config(EffectConfig::Convolver(params), cx);
-        }
+    /// Gives this convolver another sound, whatever is shown.
+    pub fn set_impulse(
+        &mut self,
+        node: NodeId,
+        impulse: Option<ImpulseResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(EffectConfig::Convolver(mut params)) = self.config_of(node) else {
+            let why = "The effect it was for was removed.";
+            (self.services.notify).error("The recording was not used", why);
+            return;
+        };
+        params.impulse = impulse;
+        self.set_config_of(node, EffectConfig::Convolver(params), cx);
     }
 
-    fn render_impulse(&self, config: &EffectConfig, cx: &Context<Self>) -> Option<Div> {
+    fn render_impulse(&self, config: &EffectConfig, cx: &Context<Self>) -> Option<Labeled> {
         let EffectConfig::Convolver(params) = config else {
             return None;
         };
@@ -499,10 +526,10 @@ impl EffectsView {
             })
             .child(
                 IconToggle::new("reset", "rotate-ccw", "Reset all settings")
-                    .disabled(*config == kind.default_config())
+                    .disabled(*config == initial_config(kind))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.typing = None;
-                        this.set_config(kind.default_config(), cx);
+                        this.set_config(initial_config(kind), cx);
                     })),
             )
             .into_any_element()
@@ -527,7 +554,8 @@ impl EffectsView {
                             .map(|(label, spec)| self.render_param(label, spec, &node.config, cx));
                         div()
                             .when(!title.is_empty(), |this| {
-                                this.child(SectionHeader::new(title))
+                                // Its text is on the line of the labels.
+                                this.child(div().mx(u(-ROW_INSET)).child(SectionHeader::new(title)))
                             })
                             .children(rows)
                     });
@@ -550,7 +578,7 @@ impl EffectsView {
                     .children(groups)
             }
         };
-        let content = content.px(u(16.0)).py(u(12.0));
+        let content = content.px(u(EDGE)).py(u(12.0));
         if self.is_narrow() {
             // Scrolls with the list above it.
             return content.into_any_element();

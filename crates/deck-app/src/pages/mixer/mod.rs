@@ -5,6 +5,7 @@ pub mod apps;
 mod catalog;
 mod catalog_view;
 pub mod channels;
+mod discord;
 pub mod effects;
 pub mod graph;
 pub mod level;
@@ -29,6 +30,7 @@ use crate::ui::{EmptyState, PageScaffold, Segmented};
 use apps::Apps;
 use channels::{Channels, ShowEffects};
 use deck_audio::AudioEvent;
+use deck_sunbird::Event;
 use effects::EffectsView;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -71,6 +73,7 @@ pub struct MixerPage {
     voice: Entity<VoiceView>,
     /// Shown instead of the channels.
     effects: Option<Entity<EffectsView>>,
+    undo: effects::Undo,
     /// Why there is no mixer.
     down: Option<ServiceError>,
     /// What does not work although the mixer runs.
@@ -78,7 +81,7 @@ pub struct MixerPage {
     shows_problems: bool,
     visible: bool,
     focus: FocusHandle,
-    _tasks: [Task<()>; 3],
+    _tasks: [Task<()>; 4],
     /// How often it was drawn, for tests and measurements.
     pub renders: usize,
 }
@@ -111,7 +114,8 @@ impl MixerPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| EffectsView::new(target, window, cx));
+        let undo = self.undo.clone();
+        let view = cx.new(|cx| EffectsView::new(target, undo, window, cx));
         cx.subscribe_in(
             &view,
             window,
@@ -159,6 +163,8 @@ impl MixerPage {
         }
         let live = self.visible && self.tab == Tab::Voice;
         self.voice.update(cx, |voice, cx| voice.set_live(live, cx));
+        let live = self.visible && self.tab == Tab::Applications;
+        self.apps.update(cx, |apps, cx| apps.set_live(live, cx));
     }
 
     /// Looks again at whether the mixer runs.
@@ -297,6 +303,16 @@ impl Page for MixerPage {
             bridge::deliver(services.diagnostics.subscribe(), cx, |this, _, cx| {
                 this.check(cx);
             }),
+            bridge::deliver(
+                services.media.discord().subscribe(),
+                cx,
+                |this, events, cx| {
+                    // Who is in the call is written on their channels. Who speaks is not.
+                    if (events.iter()).any(|event| !matches!(event, Event::Speaking { .. })) {
+                        this.channels.update(cx, Channels::refresh);
+                    }
+                },
+            ),
         ];
         let mut this = Self {
             down: services.audio.mixer().err(),
@@ -306,10 +322,11 @@ impl Page for MixerPage {
             apps: cx.new(Apps::new),
             voice: cx.new(|cx| VoiceView::new(window, cx)),
             effects: None,
+            undo: effects::Undo::default(),
             problems: Vec::new(),
             shows_problems: false,
             visible: false,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             _tasks: tasks,
             renders: 0,
         };
@@ -333,10 +350,9 @@ impl Render for MixerPage {
         let width = page_width(window);
         self.voice.update(cx, |voice, _| voice.set_width(width));
         let narrow = width < NARROW;
-        if self.channels.read(cx).is_narrow() != narrow {
-            self.channels
-                .update(cx, |channels, cx| channels.set_narrow(narrow, cx));
-        }
+        self.channels
+            .update(cx, |channels, cx| channels.set_layout(narrow, width, cx));
+        self.apps.update(cx, |apps, cx| apps.set_narrow(narrow, cx));
         if let Some(effects) = &self.effects {
             effects.update(cx, |effects, _| effects.set_width(width));
         }
@@ -381,5 +397,86 @@ impl Render for MixerPage {
                     .when(shows_problems, |this| this.child(self.render_problems(cx)))
                     .child(div().flex_1().min_h_0().child(content)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::assets::{Assets, icon_path};
+    use core::prelude::v1::test;
+    use gpui_kit::AssetSource as _;
+
+    /// Every text in the page that may be the name of an icon: one that a call is given which
+    /// draws one.
+    fn icons_in(source: &str) -> Vec<&str> {
+        let calls = [
+            "icon(\"",
+            ".icon(\"",
+            ".with_icon(\"",
+            "EmptyState::new(\"",
+            "Some(\"",
+        ];
+        let mut names = Vec::new();
+        for call in calls {
+            for (at, _) in source.match_indices(call) {
+                let rest = &source[at + call.len()..];
+                names.extend(rest.split('"').next());
+            }
+        }
+        // The second text of an IconToggle.
+        for (at, _) in source.match_indices("IconToggle::new(") {
+            let texts: Vec<&str> = source[at..].splitn(5, '"').collect();
+            if let [_, _, between, name, _] = texts[..]
+                && between.trim() == ","
+            {
+                names.push(name);
+            }
+        }
+        // Icons are written in small letters, which other texts are not.
+        names.retain(|name| {
+            (name.chars()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        });
+        names
+    }
+
+    #[test]
+    fn every_icon_exists() {
+        let sources = [
+            include_str!("apps.rs"),
+            include_str!("catalog_view.rs"),
+            include_str!("channels.rs"),
+            include_str!("effects.rs"),
+            include_str!("master.rs"),
+            include_str!("mod.rs"),
+            include_str!("panel.rs"),
+            include_str!("strip.rs"),
+            include_str!("voice.rs"),
+            include_str!("voice_view.rs"),
+            include_str!("widgets.rs"),
+        ];
+        // Without the tests, which have texts of their own.
+        let sources = sources.map(|source| source.split("#[cfg(test)]\nmod tests").next());
+        let mut names: Vec<&str> = (sources.into_iter().flatten()).flat_map(icons_in).collect();
+        assert!(names.contains(&"trash"), "the search still finds them");
+        names.extend(super::strip::icon_names());
+        // Chosen by a match.
+        names.extend([
+            "pin",
+            "mic",
+            "link",
+            "unlink",
+            "ear",
+            "monitor",
+            "messages-square",
+            "mic-vocal",
+            "grip-vertical",
+            "speaker",
+            "arrow-left",
+            "power",
+        ]);
+        for name in names {
+            let found = Assets.load(&icon_path(name));
+            assert!(found.is_ok_and(|icon| icon.is_some()), "no icon {name:?}");
+        }
     }
 }

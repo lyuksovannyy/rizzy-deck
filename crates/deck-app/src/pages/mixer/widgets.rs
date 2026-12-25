@@ -5,7 +5,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, icon};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,6 +27,7 @@ pub struct IconToggle {
     on_color: Option<Hsla>,
     plain: bool,
     focus: Option<FocusHandle>,
+    tab_index: isize,
     disabled: bool,
     on_click: Option<ClickHandler>,
 }
@@ -51,6 +52,7 @@ impl IconToggle {
             on_color: None,
             plain: false,
             focus: None,
+            tab_index: 0,
             disabled: false,
             on_click: None,
         }
@@ -83,6 +85,12 @@ impl IconToggle {
     /// A handle to give the button the keyboard with.
     pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
+        self
+    }
+
+    /// When Tab reaches it, among what is around it.
+    pub fn tab_index(mut self, index: isize) -> Self {
+        self.tab_index = index;
         self
     }
 
@@ -126,10 +134,18 @@ impl RenderOnce for IconToggle {
             Some(key) => SharedString::from(format!("{}  ({key})", self.label)),
             None => self.label.clone(),
         };
-        let rest = match on && !self.plain {
-            true => tokens.pressed,
-            false => tokens.hovered.opacity(0.0),
+        // What is on differs by its background as well, and what warns has another than what is
+        // chosen.
+        let (rest, hovered, pressed) = match (on && !self.plain, self.on_color) {
+            (true, Some(color)) => (color.opacity(0.2), color.opacity(0.28), color.opacity(0.36)),
+            (true, None) => (
+                tokens.selected,
+                tokens.selected_hover,
+                tokens.selected_pressed,
+            ),
+            (false, _) => (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed),
         };
+        let (index, enabled) = (self.tab_index, !self.disabled);
         div()
             .id(self.id)
             .role(Role::Button)
@@ -137,7 +153,9 @@ impl RenderOnce for IconToggle {
             .aria_disabled(self.disabled)
             .when_some(self.on, |this, on| this.aria_toggled(on.into()))
             .test_support()
-            .when_some(self.focus, |this, focus| this.track_focus(&focus))
+            .when_some(self.focus, |this, focus| {
+                this.track_focus(&focus.tab_index(index).tab_stop(enabled))
+            })
             .h(u(Self::SIZE))
             .min_w(u(Self::SIZE))
             .px(u(3.0))
@@ -155,9 +173,9 @@ impl RenderOnce for IconToggle {
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .when(self.disabled, |this| this.opacity(DISABLED))
             .when(!self.disabled, |this| {
-                this.tab_index(0)
-                    .hover(|style| style.bg(tokens.hovered))
-                    .active(|style| style.bg(tokens.pressed))
+                this.tab_index(index)
+                    .hover(|style| style.bg(hovered))
+                    .active(|style| style.bg(pressed))
                     .focus_visible(|style| style.border_color(tokens.accent))
             })
             .child(icon(&self.icon, 14.0, color))
@@ -291,6 +309,84 @@ pub fn ask_name(
     });
 }
 
+/// A text, mostly a number, that is typed in the place where it stands.
+pub struct Typing {
+    input: Entity<InputState>,
+}
+
+impl Typing {
+    /// Lets the user type, starting with `text`. `done` is told once, with what was typed unless it
+    /// is still the same, and whether that was with Enter. The owner drops this then, or earlier to
+    /// give up.
+    pub fn open<V: 'static>(
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        current: impl Fn(&V) -> Option<&Self> + 'static,
+        done: impl Fn(&mut V, Option<String>, bool, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
+        let text = text.into();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text.clone()));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
+            let enter = match event {
+                InputEvent::PressEnter { .. } => true,
+                InputEvent::Blur => false,
+                _ => return,
+            };
+            // Escape was first, or another field is open by now.
+            if !current(this).is_some_and(|typing| typing.input == *input) {
+                return;
+            }
+            let typed = input.read(cx).value();
+            let typed = (typed != text).then(|| typed.to_string());
+            done(this, typed, enter, window, cx);
+            cx.notify();
+        })
+        .detach();
+        Self { input }
+    }
+
+    /// The field.
+    pub fn field(&self, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Input {
+        Input::new(&self.input)
+            .xsmall()
+            .id(id)
+            .aria_label(label.into())
+    }
+}
+
+/// A value that opens a field when it is clicked. Tests find it once the caller has added
+/// `test_support()`.
+pub fn value_button(
+    id: impl Into<ElementId>,
+    label: impl std::fmt::Display,
+    shown: impl Into<SharedString>,
+    color: Hsla,
+    tab_index: isize,
+    cx: &App,
+) -> Stateful<Div> {
+    let tokens = cx.tokens();
+    let shown = shown.into();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(format!("{label}: {shown}. Type a value"))
+        .tab_index(tab_index)
+        .rounded(px(radius::SMALL))
+        .border_1()
+        .border_color(tokens.accent.opacity(0.0))
+        .text_color(color)
+        .cursor(CursorStyle::IBeam)
+        .hover(|style| style.bg(tokens.hovered))
+        .active(|style| style.bg(tokens.pressed))
+        .focus_visible(|style| style.border_color(tokens.accent))
+        .child(shown)
+}
+
 /// Asks before something is lost.
 pub fn confirm(
     title: impl Into<SharedString>,
@@ -319,19 +415,21 @@ pub fn confirm(
 }
 
 /// A button that shows what is chosen and opens a menu; `width` in design pixels, or as wide as
-/// there is room.
+/// there is room. A long name goes over that many `lines`.
 pub fn picker(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     value: impl Into<SharedString>,
     width: Option<f32>,
     color: Hsla,
+    lines: usize,
     cx: &App,
 ) -> Button {
     let (label, value) = (label.into(), value.into());
     Button::new(id)
         .outline()
         .xsmall()
+        .when(lines > 1, |this| this.h(u(16.0 * lines as f32 + 8.0)))
         .map(|this| match width {
             Some(width) => this.w(u(width)),
             None => this.w_full(),
@@ -348,7 +446,11 @@ pub fn picker(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .line_height(u(16.0))
+                        .map(|this| match lines > 1 {
+                            true => this.whitespace_normal().line_clamp(lines).text_ellipsis(),
+                            false => this.truncate(),
+                        })
                         .text_color(color)
                         .child(value),
                 )

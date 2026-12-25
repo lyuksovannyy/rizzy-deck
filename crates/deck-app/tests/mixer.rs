@@ -13,6 +13,7 @@ use gpui_kit::{
     Point, TestAppContext, Window, point, px,
 };
 use rizzy_deck::pages::mixer::effects::EffectsView;
+use rizzy_deck::pages::mixer::voice::VoiceChanger;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{AudioSettings, Backends, ChainTarget, Services};
@@ -30,10 +31,19 @@ struct Mixer {
 }
 
 fn start(folder: &Path, works: bool) -> (Headless, FakeSound) {
+    start_with(folder, works, |_| {})
+}
+
+/// The same with other back ends than usual.
+fn start_with(
+    folder: &Path,
+    works: bool,
+    change: impl FnOnce(&mut Backends),
+) -> (Headless, FakeSound) {
     let mut app = Headless::prepare(folder).unwrap();
     let sound = FakeSound::default();
     let system = sound.clone();
-    let backends = Backends {
+    let mut backends = Backends {
         routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),
         audio: Some(Arc::new(move || match works {
             true => Ok(Box::new(FakeAudio)),
@@ -41,12 +51,16 @@ fn start(folder: &Path, works: bool) -> (Headless, FakeSound) {
         })),
         ..app.backends()
     };
+    change(&mut backends);
     app.run(backends).unwrap();
     (app, sound)
 }
 
 fn open(folder: &Path, cx: &mut TestAppContext) -> Mixer {
-    let (app, sound) = start(folder, true);
+    show(start(folder, true), cx)
+}
+
+fn show((app, sound): (Headless, FakeSound), cx: &mut TestAppContext) -> Mixer {
     app.install(cx);
     let (page, window) = app.open_page::<MixerPage>(cx);
     let services = app.services.clone();
@@ -73,10 +87,26 @@ fn act(cx: &mut TestAppContext, window: AnyWindowHandle, f: impl FnOnce(&mut Win
     cx.run_until_parked();
 }
 
+/// Lets the threads of the services and the tasks work for a while.
+fn settle_quietly(cx: &mut TestAppContext, time: Duration) {
+    let start = Instant::now();
+    settle(cx, "some quiet", |_| start.elapsed() > time);
+}
+
 fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&'static str]) {
     for key in keys {
         act(cx, window, |window, cx| window.press(key, cx));
     }
+}
+
+/// Presses the button that has the keyboard: it acts when the key comes up again.
+fn push(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    use gpui_kit::{InputEvent as _, KeyUpEvent, Keystroke};
+    act(cx, window, |window, cx| {
+        window.press("space", cx);
+        let keystroke = Keystroke::parse("space").unwrap();
+        window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+    });
 }
 
 fn run(services: &Services, id: &str) -> Result<(), CommandError> {
@@ -140,6 +170,39 @@ impl Mixer {
         let read =
             (self.services().audio).with_chain(target, |chain| chain.nodes()[index].config.clone());
         read.unwrap()
+    }
+
+    fn show_applications(&self, cx: &mut TestAppContext) {
+        self.page.update(cx, |page, cx| {
+            page.open_tab(Tab::Applications, cx);
+        });
+        settle(cx, "the application", |cx| {
+            cx.update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("app", 0usize)).is_some()
+            })
+            .unwrap()
+        });
+    }
+
+    /// Chooses another device for the first application.
+    fn move_app(&self, cx: &mut TestAppContext, device: &str) {
+        act(cx, self.window, |window, cx| {
+            window.within(("app", 0usize)).click("target", cx);
+        });
+        act(cx, self.window, |window, cx| {
+            click_label(window, device, cx);
+        });
+    }
+
+    /// Where the first application plays, as its button says it.
+    fn app_target(&self, cx: &mut TestAppContext) -> Option<String> {
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            let target = window.within(("app", 0usize)).find("target");
+            target.label().map(str::to_owned)
+        })
+        .unwrap()
     }
 
     fn add_effect(&self, cx: &mut TestAppContext, search: &'static str) {
@@ -378,31 +441,22 @@ fn applications_are_moved_and_stay_where_they_were_put(cx: &mut TestAppContext) 
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let window = mixer.window;
+    // A paused application whose place nobody knows cannot be pinned: there is nothing to keep.
     mixer.sound.play("Spotify");
-    mixer.page.update(cx, |page, cx| {
-        page.open_tab(Tab::Applications, cx);
-    });
-    settle(cx, "the application", |cx| {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.try_find(("app", 0usize)).is_some()
-        })
-        .unwrap()
-    });
+    mixer.show_applications(cx);
+    assert_eq!(
+        mixer.app_target(cx).as_deref(),
+        Some("Where Spotify plays: Choose channel")
+    );
     act(cx, window, |window, cx| {
-        window.within(("app", 0usize)).click("target", cx);
+        window.within(("app", 0usize)).click("pin", cx);
     });
-    act(cx, window, |window, cx| {
-        click_label(window, "Music", cx);
-    });
-    let target = |cx: &mut TestAppContext| {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let target = window.within(("app", 0usize)).find("target");
-            target.label().map(str::to_owned)
-        })
-        .unwrap()
-    };
+    assert!(
+        (mixer.services().settings.get::<RoutingConfig>().rules).is_empty(),
+        "no rule to nowhere"
+    );
+    mixer.move_app(cx, "Music");
+    let target = |cx: &mut TestAppContext| mixer.app_target(cx);
     settle(cx, "the move", |cx| {
         target(cx).as_deref() == Some("Where Spotify plays: Music")
     });
@@ -469,10 +523,11 @@ fn voices_change_by_click_and_by_command_and_survive_a_restart(cx: &mut TestAppC
 
         cx.update_window(window, |_, window, _| window.remove_window())
             .unwrap();
+        cx.update(|cx| VoiceChanger::global(cx).flush());
         services.shutdown();
     }
     let (app, _) = start(folder.path(), true);
-    let voice = rizzy_deck::pages::mixer::voice::VoiceChanger::new(&app.services);
+    let voice = VoiceChanger::new(&app.services);
     let until = Instant::now() + Duration::from_secs(20);
     while voice.current().as_deref() != Some("Cyborg") {
         assert!(Instant::now() < until, "{:?}", voice.current());
@@ -634,10 +689,15 @@ fn presets_are_saved_and_loaded_elsewhere(cx: &mut TestAppContext) {
     mixer.add_effect(cx, "gate");
     mixer.add_effect(cx, "reverb");
     let effects = mixer.effects(cx).unwrap();
-    effects.update(cx, |effects, _| effects.save_as("Hall"));
+    effects.update(cx, |effects, cx| effects.save_as("Hall", cx));
+    settle(cx, "the file", |_| {
+        let folder = mixer.services().audio.presets_dir();
+        deck_dsp::load_presets(folder).is_ok_and(|read| read.presets.len() == 1)
+    });
     press(cx, window, &["escape"]);
 
     mixer.click(cx, "Game", "effects");
+    settle_quietly(cx, Duration::from_millis(200));
     act(cx, window, |window, cx| window.click("presets", cx));
     act(cx, window, |window, cx| {
         click_label(window, "Hall", cx);
@@ -715,4 +775,438 @@ fn every_command_of_the_voices_can_have_a_shortcut(cx: &mut TestAppContext) {
             "{id}"
         );
     }
+}
+
+#[gpui_kit::test]
+fn tab_reaches_every_part(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    let first = mixer.id(&mixer.names()[0]);
+    let second = mixer.id(&mixer.names()[1]);
+    // From the strip through its controls, in the order in which they are seen, to the next strip.
+    let at = |cx: &mut TestAppContext, control: Option<&'static str>, strip: ChannelId| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let found = match control {
+                Some(id) => window.within(("strip", strip.0)).find(id),
+                None => window.find(("strip", strip.0)),
+            };
+            found.focused() == Some(true)
+        })
+        .unwrap()
+    };
+    let mut presses = 0;
+    while !at(cx, None, first) {
+        press(cx, window, &["tab"]);
+        presses += 1;
+        assert!(presses < 40, "Tab does not reach a strip");
+    }
+    press(cx, window, &["tab"]);
+    assert!(at(cx, Some("monitor-fader"), first));
+    press(cx, window, &["tab"]);
+    assert!(at(cx, Some("stream-fader"), first));
+    // Two numbers, and then the mute buttons.
+    let before = mixer.channel(&mixer.names()[0]);
+    press(cx, window, &["tab", "tab", "tab"]);
+    push(cx, window);
+    let name = mixer.names()[0].clone();
+    assert_ne!(mixer.channel(&name).monitor.muted, before.monitor.muted);
+    push(cx, window);
+    press(cx, window, &["tab"]);
+    push(cx, window);
+    let channel = mixer.channel(&name);
+    assert_eq!(channel.monitor.muted, before.monitor.muted);
+    assert_ne!(channel.stream.muted, before.stream.muted);
+    let mut presses = 0;
+    while !at(cx, None, second) {
+        press(cx, window, &["tab"]);
+        presses += 1;
+        assert!(presses < 10, "Tab does not leave the first strip");
+    }
+    press(cx, window, &["tab", "down"]);
+    let name = mixer.names()[1].clone();
+    assert_eq!(mixer.channel(&name).monitor.gain_db, -1.0);
+
+    let reaches = |cx: &mut TestAppContext, id: &'static str| {
+        (0..40).any(|_| {
+            press(cx, window, &["tab"]);
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(id).focused() == Some(true)
+            })
+            .unwrap()
+        })
+    };
+    (mixer.page).update(cx, |page, cx| page.open_tab(Tab::Voice, cx));
+    assert!(reaches(cx, "voices"), "the grid of voices");
+    (mixer.page).update(cx, |page, cx| page.open_tab(Tab::Channels, cx));
+    mixer.click(cx, "Microphone", "effects");
+    mixer.add_effect(cx, "compressor");
+    assert!(reaches(cx, "threshold_db"), "a setting");
+    assert!(reaches(cx, "chain"), "the list of effects");
+}
+
+#[gpui_kit::test]
+fn levels_are_typed_in_decibels(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    let mut type_level = |button: &'static str, text: &'static str, key: &'static str| {
+        mixer.click(cx, "Music", button);
+        act(cx, window, |window, cx| window.input(text, cx));
+        press(cx, window, &[key]);
+        let music = mixer.channel("Music");
+        (music.monitor.gain_db, music.stream.gain_db)
+    };
+    assert_eq!(type_level("stream-level", "-7,5 dB", "enter"), (0.0, -7.5));
+    assert_eq!(type_level("monitor-level", "99", "enter"), (12.0, -7.5));
+    assert_eq!(type_level("monitor-level", "-3", "escape"), (12.0, -7.5));
+    assert_eq!(type_level("monitor-level", "loud", "enter"), (12.0, -7.5));
+
+    act(cx, window, |window, cx| {
+        click_label(window, "Stream mix level: 0.0 dB. Type a value", cx);
+    });
+    act(cx, window, |window, cx| window.input("-4.5", cx));
+    press(cx, window, &["enter"]);
+    let config = mixer.services().audio.config().unwrap();
+    assert_eq!(config.mix(MixId::Stream).gain_db, -4.5);
+}
+
+#[gpui_kit::test]
+fn a_voice_with_fewer_effects_ends_in_another_run(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let left = {
+        let mixer = open(folder.path(), cx);
+        let voice = cx.update(|cx| VoiceChanger::global(cx));
+        voice.set("Robot").unwrap();
+        let target = ChainTarget::Channel(mixer.id("Microphone"));
+        mixer.click(cx, "Microphone", "effects");
+        let effects = mixer.effects(cx).unwrap();
+        let first = voice.nodes(target)[0];
+        effects.update(cx, |effects, cx| effects.remove(first, cx));
+        cx.run_until_parked();
+        assert_eq!(voice.current().as_deref(), Some("Robot"));
+        let left = mixer.chain("Microphone").len();
+        settle_quietly(cx, Duration::from_millis(100));
+        voice.flush();
+        cx.update_window(mixer.window, |_, window, _| window.remove_window())
+            .unwrap();
+        mixer.services().shutdown();
+        left
+    };
+    let (app, _) = start(folder.path(), true);
+    let voice = VoiceChanger::new(&app.services);
+    let until = Instant::now() + Duration::from_secs(20);
+    while voice.current().is_none() {
+        assert!(Instant::now() < until, "the voice is found again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let target = ChainTarget::Channel(voice.channel().unwrap());
+    let count = || {
+        let count = app.services.audio.with_chain(target, |c| c.nodes().len());
+        count.unwrap()
+    };
+    assert_eq!(count(), left);
+    voice.off().unwrap();
+    assert_eq!(count(), 0, "all of it is gone");
+}
+
+#[gpui_kit::test]
+fn the_voice_stays_with_its_microphone(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let audio = mixer.services().audio.mixer().unwrap();
+    let voice = cx.update(|cx| VoiceChanger::global(cx));
+    let first = mixer.id("Microphone");
+    let source = deck_audio::SourceConfig::default_input();
+    let second = (audio.add_channel(ChannelConfig::new("Guitar", source))).unwrap();
+    voice.set("Robot").unwrap();
+    assert_eq!(voice.channel(), Some(first));
+    // The other microphone is the first one now.
+    audio.move_channel(second, 0).unwrap();
+    voice.set("Ghost").unwrap();
+    assert_eq!(voice.channel(), Some(first));
+    assert!(mixer.chain("Guitar").is_empty());
+    voice.off().unwrap();
+    assert!(mixer.chain("Microphone").is_empty());
+}
+
+#[gpui_kit::test]
+fn a_voice_leaves_effects_that_were_off_alone(cx: &mut TestAppContext) {
+    use EffectKind::{Gate, Reverb};
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let voice = cx.update(|cx| VoiceChanger::global(cx));
+    let target = ChainTarget::Channel(mixer.id("Microphone"));
+    let audio = &mixer.services().audio;
+    let is_enabled = || {
+        audio
+            .with_chain(target, |chain| chain.is_enabled())
+            .unwrap()
+    };
+    let own = audio.with_chain(target, |chain| {
+        chain.add(Gate.default_config()).unwrap();
+        let off = chain.add(Reverb.default_config()).unwrap();
+        chain.set_bypassed(off, true).unwrap();
+        chain.set_enabled(false);
+    });
+    own.unwrap();
+    voice.set("Robot").unwrap();
+    assert!(is_enabled());
+    let chain = mixer.chain("Microphone");
+    assert_eq!(chain[..2], [(Gate, true), (Reverb, true)]);
+    assert!(!chain[2].1);
+    voice.set("Ghost").unwrap();
+    voice.off().unwrap();
+    assert!(!is_enabled());
+    assert_eq!(mixer.chain("Microphone"), [(Gate, false), (Reverb, true)]);
+}
+
+#[gpui_kit::test]
+fn an_application_with_other_rules_is_moved_by_hand(cx: &mut TestAppContext) {
+    use deck_routing::RoutingRule;
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let settings = &mixer.services().settings;
+    let set_rule = |pattern: &str, enabled| {
+        let mut rule = RoutingRule::playback(pattern, DeviceRef::Channel("game".into()));
+        rule.enabled = enabled;
+        settings
+            .update(|config: &mut RoutingConfig| config.rules = vec![rule])
+            .unwrap();
+    };
+    set_rule("Spotify", false);
+    let stream = mixer.sound.play("Spotify");
+    mixer.show_applications(cx);
+    mixer.move_app(cx, "Music");
+    let says = |cx: &mut TestAppContext, target: &str| {
+        let wanted = format!("Where Spotify plays: {target}");
+        settle(cx, target, |cx| {
+            mixer.app_target(cx).as_ref() == Some(&wanted)
+        });
+    };
+    says(cx, "Music");
+
+    // A rule for many applications decides, until somebody asks for the default.
+    mixer.sound.stop(stream);
+    set_rule("Spot*", true);
+    mixer.sound.play("Spotify");
+    says(cx, "Game");
+    mixer.move_app(cx, "System default");
+    says(cx, "Test Speakers");
+}
+
+#[gpui_kit::test]
+fn a_number_that_was_not_changed_stays_exact(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    mixer.click(cx, "Microphone", "effects");
+    mixer.add_effect(cx, "compressor");
+    let target = ChainTarget::Channel(mixer.id("Microphone"));
+    let read = || mixer.config("Microphone", 0).param("threshold_db").unwrap();
+    let set = mixer.services().audio.with_chain(target, |chain| {
+        let id = chain.nodes()[0].id;
+        chain.set_param(id, "threshold_db", -20.123_456).unwrap();
+    });
+    set.unwrap();
+    let exact = read();
+    cx.run_until_parked();
+    act(cx, window, |window, cx| {
+        window.click("threshold_db-value", cx);
+    });
+    press(cx, window, &["enter"]);
+    assert_eq!(read(), exact);
+}
+
+#[gpui_kit::test]
+fn a_mix_gets_its_first_effect_with_the_keyboard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let target = ChainTarget::Mix(MixId::Stream);
+    act(cx, mixer.window, |window, cx| {
+        (mixer.page).update(cx, |page, cx| page.open_effects(target, window, cx));
+    });
+    mixer.add_effect(cx, "limiter");
+    let count = (mixer.services().audio).with_chain(target, |chain| chain.nodes().len());
+    assert_eq!(count.unwrap(), 1);
+}
+
+#[gpui_kit::test]
+fn a_new_equalizer_and_a_reset_one_are_the_same(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    mixer.click(cx, "Microphone", "effects");
+    mixer.add_effect(cx, "equalizer");
+    let new = mixer.config("Microphone", 0);
+    act(cx, window, |window, cx| {
+        let from = window.find(("band", 1usize)).bounds().center();
+        window.drag(from, from + point(px(60.0), px(-40.0)), cx);
+    });
+    assert_ne!(mixer.config("Microphone", 0), new);
+    act(cx, window, |window, cx| window.click("reset", cx));
+    assert_eq!(mixer.config("Microphone", 0), new);
+    let EffectConfig::ParametricEq(params) = new else {
+        panic!("not an equalizer")
+    };
+    assert!(!params.bands.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_preset_can_be_undone_after_the_effects_were_closed(cx: &mut TestAppContext) {
+    use EffectKind::{Gate, Reverb};
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    mixer.click(cx, "Microphone", "effects");
+    mixer.add_effect(cx, "gate");
+    let effects = mixer.effects(cx).unwrap();
+    let slots = [Reverb.default_config().into()];
+    effects.update(cx, |effects, cx| effects.load(&slots, cx));
+    drop(effects);
+    press(cx, window, &["escape"]);
+    assert!(mixer.effects(cx).is_none());
+    mixer.click(cx, "Microphone", "effects");
+    assert_eq!(mixer.chain("Microphone"), [(Reverb, false)]);
+    act(cx, window, |window, cx| window.click("presets", cx));
+    act(cx, window, |window, cx| {
+        click_label(window, "Bring back the effects from before", cx);
+    });
+    assert_eq!(mixer.chain("Microphone"), [(Gate, false)]);
+}
+
+#[gpui_kit::test]
+fn a_recording_goes_to_the_convolver_it_was_chosen_for(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let target = ChainTarget::Channel(mixer.id("Microphone"));
+    let ids = mixer.services().audio.with_chain(target, |chain| {
+        [0, 1].map(|_| chain.add(EffectKind::Convolver.default_config()).unwrap())
+    });
+    let [first, second] = ids.unwrap();
+    mixer.click(cx, "Microphone", "effects");
+    let effects = mixer.effects(cx).unwrap();
+    let impulse = deck_dsp::ImpulseResponse::new(48_000, 1, &[1.0, 0.5]).unwrap();
+    effects.update(cx, |effects, cx| {
+        // Chosen for the first one; then the user went on to the second.
+        effects.select(Some(second), cx);
+        effects.set_impulse(first, Some(impulse), cx);
+    });
+    let has = |index| match mixer.config("Microphone", index) {
+        EffectConfig::Convolver(params) => params.impulse.is_some(),
+        other => panic!("{other:?}"),
+    };
+    assert!(has(0) && !has(1));
+}
+
+#[gpui_kit::test]
+fn muting_everywhere_is_seen_and_undone(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    mixer.click(cx, "Music", "monitor-mute");
+    mixer.click(cx, "Music", "stream-mute");
+    let id = mixer.id("Music");
+    act(cx, mixer.window, |window, _| {
+        window.within(("strip", id.0)).find("unmute");
+    });
+    mixer.click(cx, "Music", "unmute");
+    let music = mixer.channel("Music");
+    assert!(!music.monitor.muted && !music.stream.muted);
+}
+
+#[gpui_kit::test]
+fn somebody_in_a_call_becomes_a_channel(cx: &mut TestAppContext) {
+    use deck_sunbird::protocol::{Call, CallKind, Participant, Snapshot, Source, SourceType};
+    use deck_sunbird::protocol::{StreamKey, TapState, TapStatus, source_id};
+    use deck_sunbird::sender::{Server, ServerConfig};
+    use deck_sunbird::{Endpoint, Receiver, ReceiverConfig, clock, ring::Format};
+
+    let folder = tempfile::tempdir().unwrap();
+    let endpoint = match cfg!(windows) {
+        true => Endpoint::new(format!(r"\\.\pipe\rizzy-deck-mixer-{}", std::process::id())),
+        false => Endpoint::new(folder.path().join("run").join("sunbird.sock")),
+    };
+    let config = ServerConfig {
+        endpoint: endpoint.clone(),
+        plugin: "9.9".into(),
+    };
+    let discord = Server::start(config, || {}).unwrap();
+    let source = |user: &str, kind| Source {
+        id: source_id(user, kind),
+        kind,
+        user_id: user.into(),
+        live: true,
+        audio_live: true,
+        video_live: false,
+        note: String::new(),
+    };
+    let person = |id: &str, name: &str, is_self| Participant {
+        user_id: id.into(),
+        name: name.into(),
+        is_self,
+        ..Participant::default()
+    };
+    discord.set_state(Snapshot {
+        call: Some(Call {
+            kind: CallKind::Server,
+            guild_id: Some("1".into()),
+            guild_name: "Birds".into(),
+            channel_id: "2".into(),
+            channel_name: "Nest".into(),
+        }),
+        participants: vec![person("10", "me", true), person("20", "Ann", false)],
+        sources: vec![
+            source("10", SourceType::Microphone),
+            source("20", SourceType::Voice),
+        ],
+        tap: TapStatus {
+            state: TapState::Ready,
+            message: String::new(),
+        },
+    });
+    let app = start_with(folder.path(), true, |backends| {
+        backends.discord = Some(Arc::new(move || {
+            Receiver::start(ReceiverConfig {
+                endpoint: endpoint.clone(),
+                client: "test".into(),
+                retry: Duration::from_millis(20),
+            })
+            .map_err(|error| panic!("{error}"))
+        }));
+    });
+    let mixer = show(app, cx);
+    let window = mixer.window;
+    let link = mixer.services().media.discord().clone();
+    settle(cx, "the call", |_| link.sources().len() == 2);
+
+    act(cx, window, |window, cx| window.click("add-channel", cx));
+    act(cx, window, |window, cx| {
+        assert!(window.try_find_by_label("Your microphone").is_none());
+        click_label(window, "Ann", cx);
+    });
+    settle(cx, "the channel", |_| {
+        mixer.names().contains(&"Ann".to_owned())
+    });
+    let ann = mixer.channel("Ann");
+    assert!(ann.monitor.muted, "Discord plays it already");
+    assert!(!ann.stream.muted);
+
+    // What Ann says is in the channel.
+    let key = StreamKey::audio("discord:20:voice");
+    let format = Format::PcmI16 {
+        rate: 48_000,
+        channels: 1,
+    };
+    let audio = mixer.services().audio.mixer().unwrap();
+    settle(cx, "the voice", |_| {
+        discord.publish(&key, format, clock::now_ns(), 960, |slot| {
+            slot.as_chunks_mut::<2>().0.fill(8000i16.to_le_bytes());
+            true
+        });
+        let meters = audio.meters();
+        let mut meters = meters.channels.iter();
+        meters.any(|(id, meter)| *id == ann.id && meter.peak[0] > 0.1)
+    });
 }

@@ -6,23 +6,27 @@ use super::widgets::{
 };
 use crate::bridge;
 use crate::services::{Diagnostic, Routing, ServiceError, ServiceId, Services};
-use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, ListRow, SectionHeader};
+use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::{EmptyState, ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon};
 use deck_audio::{DeviceSelection, MixId};
 use deck_routing::{
     Capabilities, DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, MatchField, Node,
     NodeId, RouteMode, RoutingConfig, RoutingRule, VirtualCable, detect_cables, is_routable,
 };
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The width of the button with the device of an application, in design pixels.
-const PICKER: f32 = 132.0;
+const PICKER: f32 = 168.0;
+/// The same on a narrow page.
+const NARROW_PICKER: f32 = 132.0;
 
 /// Everything one application plays, or everything it records.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,21 +39,85 @@ pub struct AppStreams {
     pub detail: SharedString,
     /// Its streams.
     pub streams: Vec<NodeId>,
-    /// Where it plays or records.
+    /// Where it plays or records, or will when it goes on; or that this is to be chosen.
     pub target: SharedString,
-    /// The same as a rule says it, if it is a device of the deck or the default.
-    pub device: DeviceRef,
+    /// The same as a rule says it, if it is known.
+    pub device: Option<DeviceRef>,
+    /// Whether it is connected to nothing now.
+    pub paused: bool,
     /// Whether a rule for just this application is kept.
     pub pinned: bool,
 }
 
-/// What the page knows of the audio system.
+/// What the page knows of the audio system. All of it is asked for in the background, because the
+/// router lets nobody else in while it changes devices, which may take seconds.
 #[derive(Default)]
 struct Known {
     graph: Arc<Graph>,
     /// The nodes of the deck's own devices.
     ours: BTreeMap<NodeId, DeckDevice>,
+    /// The node behind each device of the deck, its own or one in its place.
+    nodes: BTreeMap<DeckDevice, Node>,
     capabilities: Option<Capabilities>,
+    /// The output of the mixer that feeds the virtual microphone.
+    feed: Option<DeviceSelection>,
+}
+
+impl Known {
+    /// Asks the services. Blocks for as long as the router is busy.
+    fn look(services: &Services) -> Self {
+        let config = services.settings.get::<RoutingConfig>();
+        let known = services.routing.with_router(|router| {
+            let devices = [
+                (DeckDevice::Microphone, Direction::Recording),
+                (DeckDevice::MicrophoneFeed, Direction::Playback),
+                (DeckDevice::Stream, Direction::Playback),
+            ];
+            let channels = (config.channels.iter())
+                .map(|channel| (DeckDevice::Channel(channel.id.clone()), Direction::Playback));
+            let nodes = devices.into_iter().chain(channels);
+            Self {
+                graph: router.backend().graph(),
+                ours: (router.devices().into_iter())
+                    .map(|(device, node)| (node.node, device))
+                    .collect(),
+                nodes: nodes
+                    .filter_map(|(device, direction)| {
+                        let node = router.resolve(&device.reference(), direction)?;
+                        Some((device, node))
+                    })
+                    .collect(),
+                capabilities: Some(router.backend().capabilities()),
+                feed: None,
+            }
+        });
+        let mut known = known.unwrap_or_default();
+        if let Some(feed) = known.nodes.get(&DeckDevice::MicrophoneFeed)
+            && let Ok(mixer) = services.audio.mixer()
+        {
+            let devices = mixer.devices();
+            known.feed = devices
+                .of(deck_audio::Direction::Output)
+                .find(|device| device.id.name() == feed.name || device.name == feed.description)
+                .map(|device| DeviceSelection::Id(device.id.clone()));
+        }
+        known
+    }
+
+    /// The device that a node is, as a rule says it.
+    fn reference_of(&self, node: &Node) -> DeviceRef {
+        match self.ours.get(&node.id) {
+            Some(ours) => ours.reference(),
+            None => DeviceRef::Device(node.name.clone()),
+        }
+    }
+
+    /// Where a stream that is connected to nothing will go when it plays.
+    fn pending(&self, stream: &Node) -> Option<&Node> {
+        let target = stream.target.as_deref()?;
+        let by_serial = || self.graph.node_by_serial(target.parse().ok()?);
+        self.graph.node_by_name(target).or_else(by_serial)
+    }
 }
 
 /// The view.
@@ -57,6 +125,15 @@ pub struct Apps {
     services: Services,
     config: RoutingConfig,
     known: Known,
+    /// Whether `known` was ever filled.
+    is_known: bool,
+    /// Somebody looks at it.
+    live: bool,
+    /// Something changed since `known` was asked for.
+    stale: bool,
+    /// It is being asked for.
+    looking: bool,
+    narrow: bool,
     down: Option<ServiceError>,
     problems: Vec<Diagnostic>,
     streams: Vec<AppStreams>,
@@ -99,20 +176,24 @@ fn collect(
             }
         }
         for (name, nodes) in found {
+            let pin =
+                (config.rules.iter()).find(|rule| rule.enabled && is_pin(rule, &name, direction));
             // Where the first stream that is connected goes; most applications have one.
             let device = nodes
                 .iter()
                 .flat_map(|node| graph.devices_of(node.id))
                 .find_map(|id| graph.node(id));
-            let (device, target) = match device {
-                None => (DeviceRef::Default, "Paused".into()),
-                Some(node) => match known.ours.get(&node.id) {
-                    Some(ours) => (ours.reference(), name_of(&ours.reference())),
-                    None => (
-                        DeviceRef::Device(node.name.clone()),
-                        SharedString::from(node.label().to_owned()),
-                    ),
-                },
+            let paused = device.is_none();
+            let device = match device {
+                Some(node) => Some(known.reference_of(node)),
+                None => pin.map(|rule| rule.target.clone()).or_else(|| {
+                    let pending = nodes.iter().find_map(|node| known.pending(node))?;
+                    Some(known.reference_of(pending))
+                }),
+            };
+            let target = match &device {
+                Some(device) => name_of(device),
+                None => "Choose channel".into(),
             };
             let mut titles: Vec<&str> = nodes.iter().map(|node| node.media_name.as_str()).collect();
             titles.retain(|title| !title.is_empty() && *title != name);
@@ -122,11 +203,14 @@ fn collect(
                 (_, 1) => String::new(),
                 (_, count) => format!("{count} streams"),
             };
+            let detail = match (paused, detail.is_empty()) {
+                (true, true) => "Paused".into(),
+                (true, false) => format!("Paused, {detail}"),
+                (false, _) => detail,
+            };
             apps.push(AppStreams {
-                pinned: config
-                    .rules
-                    .iter()
-                    .any(|rule| is_pin(rule, &name, direction)),
+                pinned: pin.is_some(),
+                paused,
                 name: name.into(),
                 direction,
                 detail: detail.into(),
@@ -152,6 +236,22 @@ fn in_background(
             report(what, action(&services.routing), &services);
         })
         .detach();
+}
+
+/// Where an application has to be put by hand to be at the default of the system, which only a rule
+/// for many applications makes necessary.
+fn by_default(graph: &Graph, config: &RoutingConfig, app: &AppStreams) -> Option<DeviceRef> {
+    let rules = config.effective_rules();
+    let is_ruled = |stream: &NodeId| {
+        graph.node(*stream).is_some_and(|node| {
+            (rules.iter()).any(|rule| rule.mode == RouteMode::Move && rule.matches(node))
+        })
+    };
+    if !app.streams.iter().any(is_ruled) {
+        return None;
+    }
+    let device = graph.default_device(app.direction)?;
+    Some(DeviceRef::Device(device.name.clone()))
 }
 
 fn move_all(
@@ -191,6 +291,11 @@ impl Apps {
             services,
             config: RoutingConfig::default(),
             known: Known::default(),
+            is_known: false,
+            live: false,
+            stale: true,
+            looking: false,
+            narrow: false,
             down: None,
             problems: Vec::new(),
             streams: Vec::new(),
@@ -206,35 +311,92 @@ impl Apps {
         &self.streams
     }
 
+    /// Follows the audio system from now on, or stops.
+    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        self.live = live;
+        if live && self.stale {
+            self.refresh(cx);
+        }
+    }
+
+    /// Lays the rows out for the width there is.
+    pub fn set_narrow(&mut self, narrow: bool, cx: &mut Context<Self>) {
+        if self.narrow != narrow {
+            self.narrow = narrow;
+            cx.notify();
+        }
+    }
+
+    /// Shows what can be known at once, and asks for the rest in the background.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let routing = &self.services.routing;
+        self.stale = true;
+        if !self.live {
+            return;
+        }
         let config = self.services.settings.get::<RoutingConfig>();
-        let down = routing.status().err();
-        let known = routing.with_router(|router| Known {
-            graph: router.backend().graph(),
-            ours: router
-                .devices()
-                .into_iter()
-                .map(|(device, node)| (node.node, device))
-                .collect(),
-            capabilities: Some(router.backend().capabilities()),
-        });
-        let known = known.unwrap_or_default();
-        let streams = collect(&known, &config, |device| name_in(&config, device));
+        let down = self.services.routing.status().err();
         let problems = self.services.diagnostics.of(ServiceId::Routing);
-        let same = self.config == config
-            && self.down == down
-            && self.streams == streams
-            && self.problems == problems
-            && self.known.ours == known.ours
-            && self.known.capabilities == known.capabilities
-            && self.known.graph.nodes.len() == known.graph.nodes.len();
-        self.config = config;
-        self.known = known;
-        self.down = down;
-        self.streams = streams;
-        self.problems = problems;
-        if !same {
+        if self.config != config || self.down != down || self.problems != problems {
+            self.config = config;
+            self.down = down;
+            self.problems = problems;
+            self.streams = self.collect();
+            cx.notify();
+        }
+        self.look(cx);
+    }
+
+    fn collect(&self) -> Vec<AppStreams> {
+        let name_of = |device: &DeviceRef| name_in(&self.config, &self.known.graph, device);
+        collect(&self.known, &self.config, name_of)
+    }
+
+    /// One job at a time; what changes meanwhile leads to one more after it.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        if self.looking {
+            return;
+        }
+        self.looking = true;
+        self.stale = false;
+        let services = self.services.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { Known::look(&services) });
+        cx.spawn(async move |this, cx| {
+            let known = job.await;
+            // Fails only while the window is being closed.
+            let _ = this.update(cx, |this, cx| {
+                this.looking = false;
+                this.take(known, cx);
+                if this.stale && this.live {
+                    this.look(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn take(&mut self, known: Known, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.known, known);
+        let streams = self.collect();
+        let names = |known: &Known| -> Vec<(NodeId, String)> {
+            let devices = [Direction::Playback, Direction::Recording].into_iter();
+            devices
+                .flat_map(|direction| known.graph.devices(direction))
+                .map(|node| (node.id, node.label().to_owned()))
+                .collect()
+        };
+        let present = |known: &Known| -> Vec<DeckDevice> { known.nodes.keys().cloned().collect() };
+        if !self.is_known
+            || self.streams != streams
+            || old.ours != self.known.ours
+            || old.capabilities != self.known.capabilities
+            || old.feed != self.known.feed
+            || present(&old) != present(&self.known)
+            || names(&old) != names(&self.known)
+        {
+            self.is_known = true;
+            self.streams = streams;
             cx.notify();
         }
     }
@@ -264,7 +426,11 @@ impl Apps {
         }
         let streams = app.streams.clone();
         // Without a hand on it, the rules decide, or the system.
-        let by_hand = (!app.pinned && device != DeviceRef::Default).then_some(device);
+        let by_hand = match device {
+            _ if app.pinned => None,
+            DeviceRef::Default => by_default(&self.known.graph, &self.config, app),
+            device => Some(device),
+        };
         in_background(
             "The application was not moved",
             &self.services,
@@ -276,7 +442,10 @@ impl Apps {
     /// Keeps an application where it is from now on, or stops doing so.
     pub fn set_pinned(&mut self, app: &AppStreams, pinned: bool, cx: &mut Context<Self>) {
         let (name, direction) = (app.name.clone(), app.direction);
-        let device = app.device.clone();
+        // Without a device there is nothing to keep; the button is off then.
+        let Some(device) = app.device.clone() else {
+            return;
+        };
         let target = device.clone();
         self.configure("The rule was not changed", cx, move |config| {
             config.rules.retain(|rule| !is_pin(rule, &name, direction));
@@ -312,16 +481,16 @@ impl Apps {
     fn targets(
         &self,
         direction: Direction,
-        current: &DeviceRef,
+        current: Option<&DeviceRef>,
     ) -> Vec<Option<(SharedString, DeviceRef, bool)>> {
         let mut list = vec![Some((
             SharedString::from("System default"),
             DeviceRef::Default,
-            *current == DeviceRef::Default,
+            current == Some(&DeviceRef::Default),
         ))];
         let mut offer = |device: DeviceRef| {
-            let name = name_in(&self.config, &device);
-            let checked = device == *current;
+            let name = name_in(&self.config, &self.known.graph, &device);
+            let checked = Some(&device) == current;
             list.push(Some((name, device, checked)));
         };
         if direction == Direction::Playback {
@@ -342,7 +511,7 @@ impl Apps {
                 continue;
             }
             let device = DeviceRef::Device(node.name.clone());
-            let checked = device == *current;
+            let checked = Some(&device) == current;
             list.push(Some((node.label().to_owned().into(), device, checked)));
         }
         list
@@ -353,7 +522,7 @@ impl Apps {
         this: &WeakEntity<Self>,
         menu: PopupMenu,
         direction: Direction,
-        current: &DeviceRef,
+        current: Option<&DeviceRef>,
         cx: &mut Context<PopupMenu>,
         choose: impl Fn(&mut Self, DeviceRef, &mut Context<Self>) + Clone + 'static,
     ) -> PopupMenu {
@@ -379,6 +548,13 @@ impl Apps {
         )
     }
 
+    fn picker_width(&self) -> f32 {
+        match self.narrow {
+            true => NARROW_PICKER,
+            false => PICKER,
+        }
+    }
+
     fn render_stream(&self, index: usize, app: &AppStreams, cx: &Context<Self>) -> ListRow {
         let capabilities = self.known.capabilities.as_ref();
         let (can_move, icon_name) = match app.direction {
@@ -387,7 +563,9 @@ impl Apps {
         };
         let this = cx.weak_entity();
         let (moved, pinned) = (app.clone(), app.clone());
+        let can_pin = can_move && app.device.is_some();
         let pin_label = match app.pinned {
+            _ if app.device.is_none() => "Choose a channel first".to_owned(),
             true => format!("Stop always using {} for {}", app.target, app.name),
             false => format!("Always use {} for {}", app.target, app.name),
         };
@@ -399,8 +577,12 @@ impl Apps {
             "target",
             label,
             app.target.clone(),
-            Some(PICKER),
-            cx.tokens().text,
+            Some(self.picker_width()),
+            match app.device {
+                Some(_) => cx.tokens().text,
+                None => cx.tokens().text_tertiary,
+            },
+            1,
             cx,
         )
         .disabled(!can_move)
@@ -410,7 +592,7 @@ impl Apps {
                 &this,
                 menu,
                 app.direction,
-                &app.device.clone(),
+                app.device.clone().as_ref(),
                 cx,
                 move |this, device, cx| this.send_to(&app, device, cx),
             )
@@ -427,7 +609,7 @@ impl Apps {
                     .child(
                         IconToggle::new("pin", "pin", pin_label)
                             .on(app.pinned)
-                            .disabled(!can_move)
+                            .disabled(!can_pin)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_pinned(&pinned, !pinned.pinned, cx);
                             })),
@@ -473,14 +655,17 @@ impl Apps {
             .into_any_element()
     }
 
-    fn render_rule(&self, index: usize, rule: &RoutingRule, cx: &Context<Self>) -> ListRow {
+    /// "Spotify always plays into Music", with the switch and the end of the rule at the edge. On a
+    /// narrow page the second half is on a line of its own.
+    fn render_rule(&self, index: usize, rule: &RoutingRule, cx: &Context<Self>) -> AnyElement {
+        let tokens = cx.tokens();
         let this = cx.weak_entity();
         let current = rule.target.clone();
         let direction = rule.direction;
-        let title = match rule.pattern.trim() {
+        let title = SharedString::from(match rule.pattern.trim() {
             "*" => "Every application".to_owned(),
             pattern => pattern.to_owned(),
-        };
+        });
         let what = match (direction, rule.mode) {
             (Direction::Playback, RouteMode::Move) => "always plays into",
             (Direction::Playback, RouteMode::Copy) => "also plays into",
@@ -488,67 +673,103 @@ impl Apps {
             (Direction::Recording, RouteMode::Copy) => "also records",
         };
         let removed = rule.clone();
-        ListRow::new(("rule", index), title.clone())
-            .icon("pin")
-            .subtitle(what)
-            .role(Role::ListItem)
-            .trailing(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.0))
-                    .child(
-                        picker(
-                            "target",
-                            format!("Device for {title}"),
-                            name_in(&self.config, &current),
-                            Some(PICKER),
-                            cx.tokens().text,
-                            cx,
-                        )
-                        .dropdown_menu(move |menu, _, cx| {
-                            Self::target_menu(
-                                &this,
-                                menu,
-                                direction,
-                                &current,
-                                cx,
-                                move |this, device, cx| {
-                                    this.configure("The rule was not changed", cx, |config| {
-                                        if let Some(rule) = config.rules.get_mut(index) {
-                                            rule.target = device;
-                                        }
-                                    });
-                                },
-                            )
-                        }),
-                    )
-                    .child(
-                        Switch::new("enabled")
-                            .small()
-                            .checked(rule.enabled)
-                            .accessibility_label(format!("Use the rule for {title}"))
-                            .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                                let on = *on;
-                                this.configure("The rule was not changed", cx, |config| {
-                                    if let Some(rule) = config.rules.get_mut(index) {
-                                        rule.enabled = on;
-                                    }
-                                });
-                            })),
-                    )
-                    .child(
-                        IconToggle::new("remove", "x", format!("Remove the rule for {title}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let removed = removed.clone();
-                                this.configure("The rule was not removed", cx, |config| {
-                                    if config.rules.get(index) == Some(&removed) {
-                                        config.rules.remove(index);
-                                    }
-                                });
-                            })),
-                    ),
+        let target = picker(
+            "target",
+            format!("Device for {title}"),
+            name_in(&self.config, &self.known.graph, &current),
+            (!self.narrow).then_some(PICKER),
+            match rule.enabled {
+                true => tokens.text,
+                false => tokens.text_tertiary,
+            },
+            1,
+            cx,
+        )
+        .dropdown_menu(move |menu, _, cx| {
+            Self::target_menu(
+                &this,
+                menu,
+                direction,
+                Some(&current),
+                cx,
+                move |this, device, cx| {
+                    this.configure("The rule was not changed", cx, |config| {
+                        if let Some(rule) = config.rules.get_mut(index) {
+                            rule.target = device;
+                        }
+                    });
+                },
             )
+        });
+        let switch = Switch::new("enabled")
+            .small()
+            .checked(rule.enabled)
+            .accessibility_label(format!("Use the rule for {title}"))
+            .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                let on = *on;
+                this.configure("The rule was not changed", cx, |config| {
+                    if let Some(rule) = config.rules.get_mut(index) {
+                        rule.enabled = on;
+                    }
+                });
+            }));
+        let remove = IconToggle::new("remove", "x", format!("Remove the rule for {title}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let removed = removed.clone();
+                this.configure("The rule was not removed", cx, |config| {
+                    if config.rules.get(index) == Some(&removed) {
+                        config.rules.remove(index);
+                    }
+                });
+            }));
+        let line = || div().flex().items_center().gap(u(8.0));
+        let name = div()
+            .min_w_0()
+            .truncate()
+            .text_color(match rule.enabled {
+                true => tokens.text,
+                false => tokens.text_tertiary,
+            })
+            .child(title.clone());
+        let what = div()
+            .flex_none()
+            .text_color(tokens.text_tertiary)
+            .child(what);
+        let head = line()
+            .gap(u(ICON_GAP))
+            .child(icon("pin", 16.0, tokens.text_secondary));
+        let edge = line().flex_none().child(switch).child(remove);
+        div()
+            .id(("rule", index))
+            .role(Role::ListItem)
+            .aria_label(title)
+            .test_support()
+            .px(u(ROW_INSET))
+            .rounded(px(radius::CONTROL))
+            .hover(|style| style.bg(tokens.hovered))
+            .text_size(u(text::BODY))
+            .line_height(u(20.0))
+            .map(|row| match self.narrow {
+                true => row
+                    .py(u(6.0))
+                    .child(head.child(name.flex_1()).child(edge))
+                    .child(
+                        line()
+                            .pl(u(16.0 + ICON_GAP))
+                            .pt(u(4.0))
+                            .child(what)
+                            .child(div().flex_1().min_w_0().child(target)),
+                    ),
+                false => row.h(u(ListRow::HEIGHT)).flex().items_center().child(
+                    head.size_full()
+                        .child(name.max_w(relative(0.4)))
+                        .child(what)
+                        .child(target)
+                        .child(div().flex_1())
+                        .child(edge),
+                ),
+            })
+            .into_any_element()
     }
 
     fn render_rules(&self, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -562,7 +783,7 @@ impl Apps {
         }
         rows.extend(
             (self.config.rules.iter().enumerate())
-                .map(|(index, rule)| self.render_rule(index, rule, cx).into_any_element()),
+                .map(|(index, rule)| self.render_rule(index, rule, cx)),
         );
         let this = cx.weak_entity();
         rows.push(
@@ -596,25 +817,6 @@ impl Apps {
         rows
     }
 
-    /// What went wrong with a device of the deck.
-    fn problem_of(&self, device: &DeckDevice, description: &str) -> Option<&Diagnostic> {
-        let reference = format!("use {} (", device.reference());
-        self.problems
-            .iter()
-            .find(|problem| problem.key.ends_with(description) || problem.key.contains(&reference))
-    }
-
-    /// Whether the device exists, and which one it is.
-    fn node_of(&self, device: &DeckDevice) -> Option<Node> {
-        let direction = match device {
-            DeckDevice::Microphone => Direction::Recording,
-            _ => Direction::Playback,
-        };
-        self.services
-            .routing
-            .resolve(&device.reference(), direction)
-    }
-
     /// A row for a device that applications see.
     fn render_device(
         &self,
@@ -626,23 +828,27 @@ impl Apps {
     ) -> AnyElement {
         let tokens = cx.tokens();
         let can_create = self.capabilities_create(device);
-        let node = self.node_of(device).filter(|_| wanted);
-        let problem = self.problem_of(device, &title).filter(|_| wanted);
-        let subtitle = match (&node, problem) {
-            (Some(node), _) if !can_create => format!("Uses {}", node.label()),
-            (Some(_), _) => purpose.to_owned(),
-            (None, Some(problem)) => match &problem.fix {
-                Some(fix) => format!("{} {fix}", problem.problem),
-                None => problem.problem.clone(),
-            },
-            (None, None) if !wanted => "Off".to_owned(),
-            (None, None) if !can_create => "No device chosen".to_owned(),
-            (None, None) => "Not there yet".to_owned(),
+        let node = self.known.nodes.get(device).filter(|_| wanted);
+        let problem = (self.problems.iter())
+            .find(|problem| wanted && about(problem, &self.config).as_ref() == Some(device));
+        let subtitle = match node {
+            // The problem stands below, where it has room.
+            _ if problem.is_some() => String::new(),
+            Some(node) if !can_create => format!("Uses {}", node.label()),
+            Some(_) => purpose.to_owned(),
+            None if wanted && !can_create => "No device chosen".to_owned(),
+            None => String::new(),
         };
-        let dot = match (&node, problem, wanted) {
-            (Some(_), ..) => tokens.accent,
-            (None, Some(_), _) => tokens.danger,
-            _ => tokens.text_tertiary,
+        let (status, dot) = match (node, problem, wanted) {
+            (_, _, false) => ("Off", tokens.text_tertiary),
+            (_, Some(_), _) => ("Not connected", tokens.danger),
+            (Some(_), None, _) => ("Ready", tokens.accent),
+            (None, None, _) if !self.is_known => ("", tokens.text_tertiary),
+            (None, None, _) => ("Not there yet", tokens.text_tertiary),
+        };
+        let status_color = match problem {
+            Some(_) => tokens.danger,
+            None => tokens.text_tertiary,
         };
         let name = match device {
             DeckDevice::Channel(id) => format!("device-{id}"),
@@ -688,7 +894,7 @@ impl Apps {
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "mic",
         };
         let device_picker = (wanted && !can_create).then(|| self.device_picker(device, cx));
-        ListRow::new(SharedString::from(name), title)
+        let row = ListRow::new(SharedString::from(name), title)
             .icon(row_icon)
             .icon_color(Some(dot))
             .subtitle(subtitle)
@@ -698,8 +904,28 @@ impl Apps {
                     .flex()
                     .items_center()
                     .gap(u(8.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(u(text::SMALL))
+                            .text_color(status_color)
+                            .child(status),
+                    )
                     .children(device_picker)
                     .child(trailing),
+            );
+        let Some(problem) = problem else {
+            return row.into_any_element();
+        };
+        let (problem, fix) = explain(problem, &self.config);
+        div()
+            .child(row)
+            .child(
+                note(format!("{problem} {fix}"), cx)
+                    .text_color(tokens.text_secondary)
+                    .pl(u(ROW_INSET + 16.0 + ICON_GAP))
+                    .pr(u(ROW_INSET))
+                    .pb(u(8.0)),
             )
             .into_any_element()
     }
@@ -732,8 +958,9 @@ impl Apps {
             "device",
             "Installed device",
             shown,
-            Some(PICKER),
+            Some(self.picker_width()),
             cx.tokens().text,
+            1,
             cx,
         )
         .dropdown_menu(move |menu, _, cx| {
@@ -810,12 +1037,7 @@ impl Apps {
     /// Says when nothing plays into the deck's microphone, and offers to change that.
     fn render_feed(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let mixer = self.services.audio.mixer().ok()?;
-        let feed = (self.services.routing).resolve(&DeviceRef::Microphone, Direction::Playback)?;
-        let devices = mixer.devices();
-        let feed = devices
-            .of(deck_audio::Direction::Output)
-            .find(|device| device.id.name() == feed.name || device.name == feed.description)?;
-        let wanted = DeviceSelection::Id(feed.id.clone());
+        let wanted = self.known.feed.clone()?;
         if mixer.config().stream.device == wanted {
             return None;
         }
@@ -849,6 +1071,18 @@ impl Apps {
         )
     }
 
+    /// Whether the device has a row that is on, which tells its problems.
+    fn has_row(&self, device: &DeckDevice) -> bool {
+        match device {
+            DeckDevice::Channel(id) => {
+                let mut channels = self.config.channels.iter();
+                channels.any(|channel| channel.enabled && channel.id == *id)
+            }
+            DeckDevice::Stream => self.config.stream_device,
+            DeckDevice::Microphone | DeckDevice::MicrophoneFeed => self.config.microphone_device,
+        }
+    }
+
     fn render_devices(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let prefix = self.config.device_prefix.trim();
         let enabled = self.config.enabled;
@@ -874,6 +1108,19 @@ impl Apps {
                         })),
                 )
                 .into_any_element(),
+        );
+        // What no row below tells.
+        rows.extend(
+            (self.problems.iter())
+                .filter(|problem| {
+                    !enabled || !about(problem, &self.config).is_some_and(|d| self.has_row(&d))
+                })
+                .map(|problem| {
+                    let (text, fix) = explain(problem, &self.config);
+                    let told = Diagnostic::warning(ServiceId::Routing, problem.key.clone(), text);
+                    let row = problem_row(&told.with_fix(fix), cx);
+                    row.px(u(ROW_INSET)).into_any_element()
+                }),
         );
         if !enabled {
             return rows;
@@ -904,25 +1151,6 @@ impl Apps {
                 cx,
             ));
         }
-        // What the rows do not say already.
-        let descriptions: Vec<(DeckDevice, String)> = self
-            .config
-            .device_specs(DEFAULT_NAMESPACE)
-            .into_iter()
-            .map(|(device, spec)| (device, spec.description))
-            .collect();
-        let told = |problem: &Diagnostic| {
-            descriptions.iter().any(|(device, description)| {
-                *device != DeckDevice::MicrophoneFeed
-                    && self.problem_of(device, description) == Some(problem)
-            }) || problem.key.contains("failed:use ")
-        };
-        rows.extend(
-            self.problems
-                .iter()
-                .filter(|problem| !told(problem))
-                .map(|problem| problem_row(problem, cx).px(u(12.0)).into_any_element()),
-        );
         if let Some(capabilities) = &self.known.capabilities {
             rows.extend(capabilities.notes.iter().map(|text| {
                 note(text.clone(), cx)
@@ -936,7 +1164,8 @@ impl Apps {
 }
 
 /// The name of a device for the user.
-fn name_in(config: &RoutingConfig, device: &DeviceRef) -> SharedString {
+fn name_in(config: &RoutingConfig, graph: &Graph, device: &DeviceRef) -> SharedString {
+    let prefix = config.device_prefix.trim();
     match device {
         DeviceRef::Default => "System default".into(),
         DeviceRef::Channel(id) => {
@@ -946,10 +1175,75 @@ fn name_in(config: &RoutingConfig, device: &DeviceRef) -> SharedString {
                 |channel| channel.name.clone().into(),
             )
         }
-        DeviceRef::Stream => "Stream".into(),
-        DeviceRef::Microphone => "Virtual microphone".into(),
-        DeviceRef::Device(name) => name.clone().into(),
+        DeviceRef::Stream => format!("{prefix} Stream").into(),
+        DeviceRef::Microphone => format!("{prefix} Microphone").into(),
+        DeviceRef::Device(name) => match graph.node_by_name(name) {
+            Some(node) => node.label().to_owned().into(),
+            None => format!("{name} (not connected)").into(),
+        },
     }
+}
+
+/// The device of the deck that a problem is about, if it is one.
+fn about(problem: &Diagnostic, config: &RoutingConfig) -> Option<DeckDevice> {
+    let action = problem.key.strip_prefix("failed:")?;
+    let own = match action {
+        "connect the virtual microphone" => Some(DeckDevice::Microphone),
+        "send the stream mix to the stream output" => Some(DeckDevice::Stream),
+        _ => None,
+    };
+    own.or_else(|| {
+        let specs = config.device_specs(DEFAULT_NAMESPACE).into_iter();
+        let channels = (config.channels.iter()).map(|c| DeckDevice::Channel(c.id.clone()));
+        let by_name = specs
+            .filter(|(_, spec)| action.strip_suffix(spec.description.as_str()).is_some())
+            .map(|(device, _)| device);
+        let by_reference = channels
+            .chain([DeckDevice::Stream, DeckDevice::Microphone])
+            .filter(|device| action.starts_with(&format!("use {} (", device.reference())));
+        by_name.chain(by_reference).next()
+    })
+    .map(|device| match device {
+        // One device to the user.
+        DeckDevice::MicrophoneFeed => DeckDevice::Microphone,
+        device => device,
+    })
+}
+
+/// A problem of the routing and what to do, in words of the page. The log has those of the router,
+/// with the numbers of nodes and ports.
+fn explain(problem: &Diagnostic, config: &RoutingConfig) -> (String, String) {
+    const AGAIN: &str = "Turn Virtual audio devices off and on again.";
+    let action = problem.key.strip_prefix("failed:").unwrap_or_default();
+    let fix = problem.fix.clone();
+    let text = match (action, about(problem, config)) {
+        ("connect the virtual microphone", _) => "The virtual microphone is not connected.".into(),
+        ("send the stream mix to the stream output", _) => {
+            "The stream mix does not reach this output.".into()
+        }
+        (action, Some(device)) if action.starts_with("use ") => {
+            let name = name_in(config, &Graph::default(), &device.reference());
+            return (
+                format!("The device chosen for {name} is not there."),
+                fix.unwrap_or_else(|| "Connect it, or choose another one.".into()),
+            );
+        }
+        (action, Some(_)) if action.starts_with("create ") => {
+            "The system did not create this device.".into()
+        }
+        (action, Some(_)) if action.starts_with("remove ") => {
+            "The system did not remove this device.".into()
+        }
+        (action, None) if action.starts_with("move ") => {
+            return (
+                "An application could not be moved to its device.".into(),
+                fix.unwrap_or_else(|| "Choose the device again in the list above.".into()),
+            );
+        }
+        ("set up the audio devices", _) => "The virtual audio devices are not complete.".into(),
+        _ => "The audio system refused a change of the devices.".into(),
+    };
+    (text, fix.unwrap_or_else(|| AGAIN.into()))
 }
 
 /// The name of the side of a cable that applications record from.
@@ -986,6 +1280,14 @@ fn use_device(
 
 impl Render for Apps {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.down.is_none() && !self.is_known {
+            return EmptyState::new(
+                "app-window",
+                "Looking for applications\u{2026}",
+                "The audio system is being asked what plays.",
+            )
+            .into_any_element();
+        }
         if let Some(error) = &self.down {
             let (title, text) = match error {
                 ServiceError::Starting(_) => (
@@ -1033,6 +1335,149 @@ impl Render for Apps {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+    use deck_routing::{AppInfo, NodeClass, NodeState};
+
+    fn node(id: u64, name: &str, description: &str, class: NodeClass) -> Node {
+        Node {
+            id: NodeId(id),
+            serial: id + 100,
+            name: name.into(),
+            description: description.into(),
+            class,
+            app: AppInfo {
+                name: name.into(),
+                ..AppInfo::default()
+            },
+            media_name: String::new(),
+            media_role: String::new(),
+            state: NodeState::Running,
+            volume: None,
+            is_virtual: false,
+            is_filter: false,
+            captures_monitor: false,
+            attached_to: None,
+            target: None,
+            owner: None,
+        }
+    }
+
+    fn graph(nodes: impl IntoIterator<Item = Node>) -> Graph {
+        Graph {
+            nodes: nodes.into_iter().map(|node| (node.id, node)).collect(),
+            ..Graph::default()
+        }
+    }
+
+    /// Spotify, and the channel for music.
+    fn known(spotify: impl FnOnce(&mut Node)) -> Known {
+        let mut stream = node(1, "Spotify", "Spotify", NodeClass::PlaybackStream);
+        spotify(&mut stream);
+        let music = node(2, "deck.music", "Rizzy Deck: Music", NodeClass::Sink);
+        Known {
+            graph: Arc::new(graph([stream, music])),
+            ours: [(NodeId(2), DeckDevice::Channel("music".into()))].into(),
+            ..Known::default()
+        }
+    }
+
+    fn only(known: &Known, config: &RoutingConfig) -> AppStreams {
+        let name_of = |device: &DeviceRef| name_in(config, &known.graph, device);
+        let mut apps = collect(known, config, name_of);
+        assert_eq!(apps.len(), 1);
+        apps.remove(0)
+    }
+
+    #[test]
+    fn a_paused_application_is_nowhere_unless_that_is_known() {
+        let mut config = RoutingConfig::default();
+        let music = DeviceRef::Channel("music".into());
+        let app = only(&known(|_| {}), &config);
+        assert_eq!((app.device, app.target.as_ref()), (None, "Choose channel"));
+        assert_eq!(app.detail, "Paused");
+        // It was sent there, by the serial of the device or by its name.
+        for target in ["102", "deck.music"] {
+            let known = known(|stream| stream.target = Some(target.into()));
+            assert_eq!(only(&known, &config).device, Some(music.clone()));
+        }
+        let nowhere = known(|stream| stream.target = Some("-1".into()));
+        assert_eq!(only(&nowhere, &config).device, None);
+        // A rule says where it will go.
+        config.rules = vec![RoutingRule::playback("Spotify", DeviceRef::Stream)];
+        let app = only(&known(|_| {}), &config);
+        assert_eq!(app.target, "Rizzy Deck Stream");
+        assert!(app.pinned && app.paused);
+    }
+
+    #[test]
+    fn a_rule_that_is_off_pins_nothing() {
+        let mut config = RoutingConfig::default();
+        let mut rule = RoutingRule::playback("Spotify", DeviceRef::Stream);
+        rule.enabled = false;
+        config.rules = vec![rule];
+        let app = only(&known(|s| s.attached_to = Some(NodeId(2))), &config);
+        assert!(!app.pinned);
+        assert_eq!(app.target, "Music");
+    }
+
+    #[test]
+    fn the_default_is_chosen_by_hand_where_a_rule_would_go_first() {
+        let mut graph = graph([
+            node(1, "Spotify", "Spotify", NodeClass::PlaybackStream),
+            node(7, "alsa.speakers", "Desk Speakers", NodeClass::Sink),
+        ]);
+        graph.defaults.sink = Some("alsa.speakers".into());
+        let mut config = RoutingConfig::default();
+        let app = AppStreams {
+            name: "Spotify".into(),
+            direction: Direction::Playback,
+            detail: "".into(),
+            streams: vec![NodeId(1)],
+            target: "".into(),
+            device: None,
+            paused: false,
+            pinned: false,
+        };
+        assert_eq!(by_default(&graph, &config, &app), None);
+        config.rules = vec![RoutingRule::playback("Spot*", DeviceRef::Stream)];
+        let speakers = Some(DeviceRef::Device("alsa.speakers".into()));
+        assert_eq!(by_default(&graph, &config, &app), speakers);
+        config.rules[0].enabled = false;
+        assert_eq!(by_default(&graph, &config, &app), None);
+    }
+
+    #[test]
+    fn problems_belong_to_their_device_and_are_plain() {
+        let config = RoutingConfig::default();
+        let problem = |action: &str| {
+            let text = format!("cannot {action}: audio node 57 was not found");
+            Diagnostic::warning(ServiceId::Routing, format!("failed:{action}"), text)
+        };
+        for (action, device) in [
+            (
+                "connect the virtual microphone",
+                Some(DeckDevice::Microphone),
+            ),
+            (
+                "create Rizzy Deck Microphone Feed",
+                Some(DeckDevice::Microphone),
+            ),
+            (
+                "create Rizzy Deck: Music",
+                Some(DeckDevice::Channel("music".into())),
+            ),
+            (
+                "send the stream mix to the stream output",
+                Some(DeckDevice::Stream),
+            ),
+            ("set up the audio devices", None),
+        ] {
+            let problem = problem(action);
+            assert_eq!(about(&problem, &config), device, "{action}");
+            let (text, fix) = explain(&problem, &config);
+            assert!(!text.contains("57") && text.ends_with('.'), "{text}");
+            assert!(fix.ends_with('.'), "{fix}");
+        }
+    }
 
     #[test]
     fn a_pin_is_a_rule_for_one_application() {
@@ -1070,7 +1515,16 @@ mod tests {
     #[test]
     fn devices_have_names() {
         let config = RoutingConfig::default();
-        let name = |device| name_in(&config, &device);
+        let speakers = node(7, "alsa.speakers", "Desk Speakers", NodeClass::Sink);
+        let graph = graph([speakers]);
+        let name = |device| name_in(&config, &graph, &device);
+        assert_eq!(name(DeviceRef::Microphone), "Rizzy Deck Microphone");
+        assert_eq!(
+            name(DeviceRef::Device("alsa.speakers".into())),
+            "Desk Speakers"
+        );
+        let gone = DeviceRef::Device("alsa.headset".into());
+        assert_eq!(name(gone), "alsa.headset (not connected)");
         assert_eq!(name(DeviceRef::Channel("voice-chat".into())), "Voice Chat");
         assert_eq!(name(DeviceRef::Channel("gone".into())), "gone (removed)");
         assert_eq!(name(DeviceRef::Default), "System default");

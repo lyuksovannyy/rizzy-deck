@@ -1,6 +1,6 @@
 //! The fader, which the parameter sliders of the effects are made of, too.
 
-use crate::theme::{ActiveTokens as _, u};
+use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::DISABLED;
 use deck_audio::gain::{MAX_DB, MIN_DB, db_to_fader, fader_to_db};
 use gpui_kit::base::TestSupportExt as _;
@@ -15,6 +15,8 @@ const THUMB: (f32, f32) = (10.0, 20.0);
 const TRACK: f32 = 4.0;
 /// The track is much longer than that of a switch, so it is quieter.
 pub const TRACK_OPACITY: f32 = 0.45;
+/// How much of the thumb is left when the value has no effect.
+const DIMMED: f32 = 0.5;
 /// How wide the control is across the track, in design pixels.
 pub const THICKNESS: f32 = 24.0;
 
@@ -143,6 +145,42 @@ pub fn decibels(db: f32) -> String {
     }
 }
 
+/// Reads a level that somebody typed, and brings it into the range of a fader.
+pub fn parse_level(text: &str) -> Option<f32> {
+    let lower = text.trim().to_lowercase();
+    if ["-\u{221e}", "-inf"]
+        .iter()
+        .any(|start| lower.starts_with(start))
+    {
+        return Some(MIN_DB);
+    }
+    super::values::parse(text).map(|db| db.clamp(MIN_DB, MAX_DB))
+}
+
+/// The levels written beside a vertical fader, in decibels.
+const MARKS: [f32; 4] = [0.0, -12.0, -24.0, -48.0];
+
+/// A scale to stand beside a vertical fader of the same height.
+pub fn marks(cx: &App) -> Div {
+    let color = cx.tokens().text_tertiary;
+    div()
+        .flex_none()
+        .w(u(24.0))
+        .h_full()
+        .py(u(THUMB.0 / 2.0 + 2.0))
+        .text_size(u(text::SMALL))
+        .line_height(u(16.0))
+        .text_color(color)
+        .child(div().relative().size_full().children(MARKS.map(|db| {
+            div()
+                .absolute()
+                .right_0()
+                .bottom(relative(Scale::LEVEL.position(db)))
+                .mb(u(-8.0))
+                .child(format!("{db:.0}"))
+        })))
+}
+
 type ChangeHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
 /// A fader or a slider that is dragged from where it is, so that taking hold of it does not change
@@ -162,6 +200,7 @@ pub struct Fader {
     jumps: bool,
     dimmed: bool,
     disabled: bool,
+    tab_index: isize,
     on_change: Option<ChangeHandler>,
 }
 
@@ -186,6 +225,7 @@ impl Fader {
             jumps: false,
             dimmed: false,
             disabled: false,
+            tab_index: 0,
             on_change: None,
         }
     }
@@ -211,6 +251,12 @@ impl Fader {
     /// Dims the fader and takes it out of reach.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// When Tab reaches it, among what is around it.
+    pub fn tab_index(mut self, index: isize) -> Self {
+        self.tab_index = index;
         self
     }
 
@@ -240,6 +286,7 @@ impl RenderOnce for Fader {
             held: None,
         });
         let focus = grip.read(cx).focus.clone();
+        let focus = focus.tab_index(self.tab_index).tab_stop(true);
         let held = grip.read(cx).held.is_some();
         let tokens = cx.tokens();
         let group = SharedString::from(format!("fader:{:?}", self.id));
@@ -252,7 +299,7 @@ impl RenderOnce for Fader {
             let color = if held {
                 tokens.accent
             } else if self.dimmed {
-                tokens.text_tertiary
+                tokens.text_tertiary.opacity(DIMMED)
             } else {
                 tokens.text_secondary
             };
@@ -412,7 +459,6 @@ impl RenderOnce for Fader {
             .when(self.disabled, |this| this.opacity(DISABLED))
             .when(!self.disabled, |this| {
                 this.track_focus(&focus)
-                    .tab_index(0)
                     .cursor(match vertical {
                         true => CursorStyle::ResizeUpDown,
                         false => CursorStyle::ResizeLeftRight,
@@ -447,7 +493,7 @@ impl RenderOnce for Fader {
                             0.0
                         };
                         let color = match self.dimmed {
-                            true => tokens.text_tertiary,
+                            true => tokens.text_tertiary.opacity(DIMMED),
                             false => tokens.accent,
                         };
                         this.child(bar(from, position, color))
@@ -501,6 +547,15 @@ mod tests {
         assert_eq!(level(-3.0, "left", false), None);
         let other = Modifiers::alt();
         assert_eq!(Scale::LEVEL.key(0.0, "up", Axis::Vertical, other), None);
+    }
+
+    #[test]
+    fn levels_are_typed() {
+        assert_eq!(parse_level("-12,5 dB"), Some(-12.5));
+        assert_eq!(parse_level("99"), Some(MAX_DB));
+        assert_eq!(parse_level("-500"), Some(MIN_DB));
+        assert_eq!(parse_level(&decibels(MIN_DB)), Some(MIN_DB));
+        assert_eq!(parse_level("loud"), None);
     }
 
     #[test]

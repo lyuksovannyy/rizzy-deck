@@ -1,9 +1,9 @@
 //! The strip of a mix: how loud it is, and where it goes.
 
-use super::level::{Fader, Scale, decibels};
+use super::level::{Fader, Scale, decibels, marks, parse_level};
 use super::meter::MeterView;
-use super::strip::{mix_icon, mix_name};
-use super::widgets::{IconToggle, picker, report};
+use super::strip::{mix_icon, mix_name, mute_icon};
+use super::widgets::{IconToggle, Typing, picker, report, value_button};
 use crate::services::{ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
@@ -13,13 +13,17 @@ use deck_audio::{
 };
 use deck_routing::{DEFAULT_NAMESPACE, DeckDevice, RoutingConfig};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// The width of a master strip, in design pixels.
-pub const WIDTH: f32 = 92.0;
+pub const WIDTH: f32 = 128.0;
+/// The width of a level with its unit, in design pixels.
+const LEVEL: f32 = 56.0;
 
 /// The user wants to see the effects of the mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,8 @@ pub struct Master {
     state: MasterState,
     meter: Entity<MeterView>,
     narrow: bool,
+    /// The level that is being typed.
+    typing: Option<Typing>,
     /// The button that opens the effects.
     effects_focus: FocusHandle,
 }
@@ -60,7 +66,8 @@ impl Master {
             state,
             meter: cx.new(|_| MeterView::new(axis_of(narrow))),
             narrow,
-            effects_focus: cx.focus_handle(),
+            typing: None,
+            effects_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -78,6 +85,7 @@ impl Master {
     pub fn set_state(&mut self, state: MasterState, cx: &mut Context<Self>) {
         if self.state != state {
             self.state = state;
+            self.dim_meter(cx);
             cx.notify();
         }
     }
@@ -111,7 +119,33 @@ impl Master {
         if let Some(config) = report(&what, result, &self.services) {
             self.state.solo_scope = config.solo_scope;
             self.state.config = config.mix(mix).clone();
+            self.dim_meter(cx);
         }
+        cx.notify();
+    }
+
+    fn dim_meter(&self, cx: &mut Context<Self>) {
+        let muted = self.state.config.muted;
+        (self.meter).update(cx, |meter, cx| meter.set_dimmed(muted, cx));
+    }
+
+    /// Lets the user type the level in place of its number.
+    fn type_level(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.typing = Some(Typing::open(
+            decibels(self.state.config.gain_db),
+            window,
+            cx,
+            |this: &Self| this.typing.as_ref(),
+            |this, typed, enter, window, cx| {
+                this.typing = None;
+                if let Some(db) = typed.and_then(|typed| parse_level(&typed)) {
+                    this.act(cx, |mixer, mix| mixer.set_mix_fader(mix, db));
+                }
+                if enter {
+                    this.effects_focus.focus(window, cx);
+                }
+            },
+        ));
         cx.notify();
     }
 
@@ -148,7 +182,7 @@ impl Master {
             (MixId::Stream, false) => "Mute the whole stream mix",
             (MixId::Stream, true) => "Send the stream mix again",
         };
-        IconToggle::new("mute", mix_icon(self.mix, muted), label)
+        IconToggle::new("mute", mute_icon(muted), label)
             .on(muted)
             .on_color(cx.tokens().danger)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
@@ -161,45 +195,103 @@ impl Master {
             .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenEffects)))
     }
 
-    fn readout(&self, cx: &App) -> Div {
+    /// The level as a number, which opens a field.
+    fn readout(&self, cx: &Context<Self>) -> Div {
         let tokens = cx.tokens();
-        div()
+        let label = format!("{} mix level", mix_name(self.mix));
+        let content = match &self.typing {
+            Some(typing) => typing
+                .field("level-input", label)
+                .text_size(u(text::SMALL))
+                .into_any_element(),
+            None => value_button(
+                "level",
+                label,
+                format!("{} dB", decibels(self.state.config.gain_db)),
+                match self.state.config.muted {
+                    true => tokens.text_tertiary,
+                    false => tokens.text_secondary,
+                },
+                0,
+                cx,
+            )
             .text_size(u(text::SMALL))
             .line_height(u(16.0))
-            .text_color(match self.state.config.muted {
-                true => tokens.text_tertiary,
-                false => tokens.text_secondary,
-            })
-            .child(decibels(self.state.config.gain_db))
+            .text_center()
+            .on_click(cx.listener(|this, _, window, cx| this.type_level(window, cx)))
+            .test_support()
+            .into_any_element(),
+        };
+        div().w(u(LEVEL)).flex_none().child(content)
+    }
+
+    /// What is rarely needed: whom a solo is for.
+    fn menu_button(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.mix != MixId::Monitor {
+            return None;
+        }
+        let this = cx.weak_entity();
+        let both = self.state.solo_scope == SoloScope::Both;
+        let button = Button::new("mix-menu")
+            .ghost()
+            .xsmall()
+            .icon(icon("ellipsis", 14.0, cx.tokens().text_secondary))
+            .tooltip("More")
+            .accessibility_label("More for the Monitor mix");
+        Some(button.dropdown_menu(move |menu, _, _| {
+            let this = this.clone();
+            menu.item(
+                PopupMenuItem::new("Solo silences the stream, too")
+                    .checked(both)
+                    .on_click(move |_, _, cx| {
+                        let scope = match both {
+                            true => SoloScope::Monitor,
+                            false => SoloScope::Both,
+                        };
+                        // Fails only while the window is being closed.
+                        let _ = this.update(cx, |this, cx| {
+                            this.act(cx, |mixer, _| mixer.set_solo_scope(scope));
+                        });
+                    }),
+            )
+        }))
     }
 
     /// The device the mix is played to, as a button that changes it.
     fn output(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
-        let (name, detail, color) = match (&self.state.stream, &self.state.config.device) {
-            (StreamState::Running { name, .. }, _) => {
-                let name = SharedString::from(name.clone());
-                (name.clone(), name, tokens.text)
-            }
-            (StreamState::Waiting(reason), _) => {
-                ("Not connected".into(), reason.clone().into(), tokens.danger)
-            }
-            (StreamState::Idle, DeviceSelection::None) => {
-                let detail = match self.mix {
-                    MixId::Monitor => "You hear nothing. Choose where the mix is played.",
-                    MixId::Stream => "The mix goes nowhere. Choose where it is played.",
-                };
-                ("No output".into(), detail.into(), tokens.text_tertiary)
-            }
-            (StreamState::Idle, _) => ("Opening\u{2026}".into(), "".into(), tokens.text_tertiary),
-        };
+        let (name, detail, color): (SharedString, SharedString, Hsla) =
+            match (&self.state.stream, &self.state.config.device) {
+                (StreamState::Running { name, .. }, _) => {
+                    let prefix = self.services.settings.get::<RoutingConfig>().device_prefix;
+                    let short = short_name(name, &prefix).to_owned();
+                    (short.into(), name.clone().into(), tokens.text)
+                }
+                (StreamState::Waiting(reason), _) => {
+                    ("Not connected".into(), reason.clone().into(), tokens.danger)
+                }
+                (StreamState::Idle, DeviceSelection::None) => {
+                    let detail = match self.mix {
+                        MixId::Monitor => "You hear nothing. Choose where the mix is played.",
+                        MixId::Stream => "The mix goes nowhere. Choose where it is played.",
+                    };
+                    ("No output".into(), detail.into(), tokens.text_tertiary)
+                }
+                (StreamState::Idle, _) => {
+                    ("Opening\u{2026}".into(), "".into(), tokens.text_tertiary)
+                }
+            };
         let this = cx.weak_entity();
         let label = SharedString::from(format!("Output of the {} mix", mix_name(self.mix)));
         let tooltip: SharedString = match detail.is_empty() {
             true => label.clone(),
             false => detail,
         };
-        picker("output", label, name, None, color, cx)
+        let lines = match self.narrow {
+            true => 1,
+            false => 2,
+        };
+        picker("output", label, name, None, color, lines, cx)
             .tooltip(tooltip)
             .dropdown_menu(move |menu, _, cx| match this.upgrade() {
                 Some(this) => Self::output_menu(&this, menu, cx),
@@ -208,14 +300,9 @@ impl Master {
     }
 
     fn output_menu(this: &Entity<Self>, menu: PopupMenu, cx: &mut Context<PopupMenu>) -> PopupMenu {
-        let (services, mix, current, scope) = {
+        let (services, current) = {
             let this = this.read(cx);
-            (
-                this.services.clone(),
-                this.mix,
-                this.state.config.device.clone(),
-                this.state.solo_scope,
-            )
+            (this.services.clone(), this.state.config.device.clone())
         };
         let mut menu = menu.max_h(px(400.0)).scrollable(true);
         for (name, choice) in outputs(&services, &current) {
@@ -231,24 +318,6 @@ impl Master {
                 },
             ));
         }
-        if mix == MixId::Monitor {
-            let this = this.downgrade();
-            let both = scope == SoloScope::Both;
-            menu = menu.separator().item(
-                PopupMenuItem::new("Solo silences the stream, too")
-                    .checked(both)
-                    .on_click(move |_, _, cx| {
-                        let scope = match both {
-                            true => SoloScope::Monitor,
-                            false => SoloScope::Both,
-                        };
-                        // Fails only while the window is being closed.
-                        let _ = this.update(cx, |this, cx| {
-                            this.act(cx, |mixer, _| mixer.set_solo_scope(scope));
-                        });
-                    }),
-            );
-        }
         menu
     }
 
@@ -260,7 +329,7 @@ impl Master {
         div()
             .id("title")
             .text_size(u(text::BODY))
-            .line_height(u(20.0))
+            .line_height(u(18.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(cx.tokens().text)
             .tooltip(move |window, cx| Tooltip::new(what).build(window, cx))
@@ -277,13 +346,14 @@ impl Master {
                 div()
                     .px(u(4.0))
                     .child(div().h(u(24.0)).flex().items_center().child(icon(
-                        mix_icon(self.mix, false),
+                        mix_icon(self.mix),
                         16.0,
                         tokens.text_secondary,
                     )))
                     .child(self.title(cx)),
             )
-            .child(div().h(u(36.0)).pt(u(6.0)).child(self.output(cx)))
+            // As high as the head of a strip, so that all faders stand on one line.
+            .child(div().h(u(50.0)).pt(u(4.0)).child(self.output(cx)))
             .child(
                 div()
                     .flex_1()
@@ -293,18 +363,27 @@ impl Master {
                     .flex()
                     .justify_center()
                     .gap(u(6.0))
+                    // Once is enough, as every fader has the same scale.
+                    .children((self.mix == MixId::Monitor).then(|| marks(cx)))
                     .child(self.fader(Axis::Vertical, cx))
-                    .child(div().h_full().py(u(6.0)).child(self.meter.clone())),
+                    .child(div().h_full().py(u(6.0)).child(self.meter.clone()))
+                    // Keeps the fader in the middle.
+                    .children((self.mix == MixId::Monitor).then(|| div().w(u(10.0)))),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(u(4.0))
-                    .child(self.readout(cx))
-                    .child(self.mute_button(cx))
-                    .child(div().mt(u(4.0)).child(self.effects_button(cx))),
+                    .child(self.readout(cx).h(u(18.0)))
+                    .child(div().mt(u(2.0)).child(self.mute_button(cx)))
+                    .child(
+                        div()
+                            .mt(u(8.0))
+                            .flex()
+                            .child(self.effects_button(cx))
+                            .children(self.menu_button(cx)),
+                    ),
             )
     }
 
@@ -321,14 +400,14 @@ impl Master {
                     .gap(u(8.0))
                     .child(self.title(cx).w(u(56.0)).flex_none())
                     .child(div().flex_1().min_w_0().child(self.output(cx)))
-                    .child(self.effects_button(cx)),
+                    .child(self.effects_button(cx))
+                    .children(self.menu_button(cx)),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(u(8.0))
-                    .child(self.mute_button(cx))
                     .child(
                         div()
                             .flex_1()
@@ -336,7 +415,8 @@ impl Master {
                             .child(self.fader(Axis::Horizontal, cx))
                             .child(div().px(u(6.0)).child(self.meter.clone())),
                     )
-                    .child(self.readout(cx).w(u(36.0)).text_right()),
+                    .child(self.readout(cx))
+                    .child(self.mute_button(cx)),
             )
     }
 }
@@ -346,6 +426,13 @@ const fn axis_of(narrow: bool) -> Axis {
         true => Axis::Horizontal,
         false => Axis::Vertical,
     }
+}
+
+/// The name of an output without what all outputs of the deck start with: "Microphone Feed".
+fn short_name<'a>(name: &'a str, prefix: &str) -> &'a str {
+    let rest = name.strip_prefix(prefix.trim());
+    let rest = rest.map(|rest| rest.trim_start_matches([':', ' ']));
+    rest.filter(|rest| !rest.is_empty()).unwrap_or(name)
 }
 
 /// Where a mix can go. The outputs that applications play into are not offered, because the mix
@@ -409,6 +496,18 @@ impl Render for Master {
             .role(Role::Group)
             .aria_label(format!("{} mix", mix_name(self.mix)))
             .test_support()
+            // Behind all channels, however many there are.
+            .tab_group()
+            .tab_index(deck_audio::MAX_CHANNELS as isize + self.mix as isize)
+            // The group is not a stop itself.
+            .tab_stop(false)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.typing.take().is_some() {
+                    cx.stop_propagation();
+                    this.effects_focus.focus(window, cx);
+                    cx.notify();
+                }
+            }))
             .rounded(px(radius::CONTROL))
             .map(|this| match narrow {
                 true => this.w_full().px(u(12.0)).py(u(8.0)),
@@ -418,5 +517,20 @@ impl Render for Master {
                 true => self.render_flat(cx),
                 false => self.render_tall(cx),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn the_decks_own_outputs_have_short_names() {
+        let short = |name| short_name(name, "Rizzy Deck");
+        assert_eq!(short("Rizzy Deck Microphone Feed"), "Microphone Feed");
+        assert_eq!(short("Rizzy Deck: Game"), "Game");
+        assert_eq!(short("Headphones"), "Headphones");
+        assert_eq!(short("Rizzy Deck"), "Rizzy Deck");
     }
 }
