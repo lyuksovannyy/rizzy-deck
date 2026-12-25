@@ -35,6 +35,7 @@ use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoS
 use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -101,6 +102,10 @@ pub enum MediaError {
     /// There is no source with this id, or not one of this kind.
     #[error("the source \"{0}\" was not found")]
     NotFound(SourceId),
+    /// It would open a dialog of the desktop, and somebody asked for none, see
+    /// [`Media::hold_dialogs`].
+    #[error("no screen or window is chosen yet")]
+    NotChosen,
     /// The source ended.
     #[error("the source ended")]
     Ended,
@@ -177,7 +182,37 @@ impl CaptureBackend for Capture {
     }
 }
 
+/// Which dialogs of the desktop may open.
+#[derive(Default)]
+struct Dialogs {
+    /// How many [`DialogHold`]s there are.
+    holds: usize,
+    allowed: HashSet<SourceId>,
+}
+
+/// While one of these exists, the recorder does not open a dialog of the desktop for a source that
+/// was not allowed to. From [`Media::hold_dialogs`].
+pub struct DialogHold(Arc<Inner>);
+
+impl DialogHold {
+    /// Lets the dialog for this id open from now on.
+    pub fn allow(&self, id: SourceId) {
+        lock(&self.0.dialogs).allowed.insert(id);
+    }
+}
+
+impl Drop for DialogHold {
+    fn drop(&mut self) {
+        let mut dialogs = lock(&self.0.dialogs);
+        dialogs.holds -= 1;
+        if dialogs.holds == 0 {
+            dialogs.allowed.clear();
+        }
+    }
+}
+
 struct Inner {
+    dialogs: Mutex<Dialogs>,
     capture: Slot<Arc<dyn CaptureBackend>>,
     listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
     listing_runs: AtomicBool,
@@ -203,6 +238,7 @@ impl Media {
         states: &Bus<ServiceId>,
     ) -> Self {
         Self(Arc::new(Inner {
+            dialogs: Mutex::default(),
             capture: Slot::new(ServiceId::Capture, states.clone()),
             listing: Mutex::default(),
             listing_runs: AtomicBool::new(false),
@@ -364,6 +400,27 @@ impl Media {
     pub fn remembers_choice(&self, id: &SourceId) -> bool {
         !Self::is_picker(id)
             || (self.0.capture.get()).is_ok_and(|capture| capture.remembers(id.as_str()))
+    }
+
+    /// Keeps the recorder from opening dialogs of the desktop nobody asked for, for as long as the
+    /// result lives. A source that has nothing chosen yet is then refused
+    /// ([`Media::is_not_chosen`]), until it is allowed and tried again. Without a hold it asks.
+    pub fn hold_dialogs(&self) -> DialogHold {
+        lock(&self.0.dialogs).holds += 1;
+        DialogHold(self.0.clone())
+    }
+
+    fn is_held(&self, id: &SourceId) -> bool {
+        let is_held = {
+            let dialogs = lock(&self.0.dialogs);
+            dialogs.holds > 0 && !dialogs.allowed.contains(id)
+        };
+        is_held && !self.remembers_choice(id)
+    }
+
+    /// Whether a source was refused because of a [`DialogHold`].
+    pub fn is_not_chosen(error: &SourceError) -> bool {
+        matches!(error, SourceError::Denied(text) if *text == MediaError::NotChosen.to_string())
     }
 
     /// Opens a picture by its id. Blocks.
@@ -531,6 +588,11 @@ pub struct DeckSources(Media);
 
 impl SourceProvider for DeckSources {
     fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
+        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = spec
+            && self.0.is_held(id)
+        {
+            return Err(source_error(MediaError::NotChosen));
+        }
         let source = self.0.resolve(spec).map_err(source_error)?;
         let stream = self.0.open_video_source(source).map_err(source_error)?;
         let (frames, open) = stream.into_parts();
@@ -551,9 +613,8 @@ fn source_error(error: MediaError) -> SourceError {
         MediaError::NotFound(_) | MediaError::Capture(CaptureError::NotFound(_)) => {
             SourceError::NotFound(text)
         }
-        MediaError::Capture(CaptureError::PermissionDenied { .. } | CaptureError::Cancelled) => {
-            SourceError::Denied(text)
-        }
+        MediaError::Capture(CaptureError::PermissionDenied { .. } | CaptureError::Cancelled)
+        | MediaError::NotChosen => SourceError::Denied(text),
         MediaError::Capture(
             CaptureError::Unsupported(_)
             | CaptureError::PortalMissing { .. }
@@ -580,6 +641,8 @@ mod tests {
     fn a_refusal_is_not_tried_again() {
         let denied = source_error(MediaError::Capture(CaptureError::Cancelled));
         assert!(matches!(denied, SourceError::Denied(_)));
+        assert!(!Media::is_not_chosen(&denied));
+        assert!(Media::is_not_chosen(&source_error(MediaError::NotChosen)));
         let missing = source_error(MediaError::NotFound("x".into()));
         assert!(matches!(missing, SourceError::NotFound(_)));
         let off = source_error(ServiceError::Off(ServiceId::Capture).into());

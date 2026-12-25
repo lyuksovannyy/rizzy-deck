@@ -174,6 +174,8 @@ impl CaptureBackend for FakeScreens {
 #[derive(Default)]
 struct Camera {
     refused: Option<String>,
+    /// Listed as available all the same.
+    is_unnoticed: bool,
     /// While it is on.
     config: Option<VcamConfig>,
     watchers: u32,
@@ -206,7 +208,17 @@ impl FakeCamera {
 
     /// Makes turning it on fail for this reason from now on, or work again with `None`.
     pub fn refuse(&self, reason: Option<&str>) {
-        lock(&self.state).refused = reason.map(str::to_owned);
+        let mut state = lock(&self.state);
+        state.refused = reason.map(str::to_owned);
+        state.is_unnoticed = false;
+    }
+
+    /// Makes turning it on fail for this reason although it is listed as available, as when
+    /// another program is faster.
+    pub fn refuse_unnoticed(&self, reason: &str) {
+        let mut state = lock(&self.state);
+        state.refused = Some(reason.to_owned());
+        state.is_unnoticed = true;
     }
 
     /// Makes this many programs watch it.
@@ -238,7 +250,9 @@ impl CameraBackend for FakeCamera {
     }
 
     fn list(&self) -> Vec<BackendInfo> {
-        let availability = match &lock(&self.state).refused {
+        let state = lock(&self.state);
+        let availability = match &state.refused {
+            _ if state.is_unnoticed => Availability::Available,
             None => Availability::Available,
             Some(reason) => Availability::Unavailable {
                 reason: reason.clone(),
