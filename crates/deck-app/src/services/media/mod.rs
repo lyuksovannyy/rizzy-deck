@@ -151,6 +151,8 @@ pub trait CaptureBackend: Send + Sync {
     ) -> Result<CaptureStream, CaptureError>;
     /// [`Capture::forget`]
     fn forget(&self, key: &str) -> Result<(), CaptureError>;
+    /// [`Capture::remembers`]
+    fn remembers(&self, key: &str) -> bool;
 }
 
 impl CaptureBackend for Capture {
@@ -168,6 +170,10 @@ impl CaptureBackend for Capture {
 
     fn forget(&self, key: &str) -> Result<(), CaptureError> {
         self.forget(key)
+    }
+
+    fn remembers(&self, key: &str) -> bool {
+        self.remembers(key)
     }
 }
 
@@ -351,6 +357,13 @@ impl Media {
     /// Forgets what the user picked for this id, so that the next opening asks again.
     pub fn forget_choice(&self, id: &SourceId) -> Result<(), MediaError> {
         Ok(self.0.capture.get()?.forget(id.as_str())?)
+    }
+
+    /// Whether opening this id shows no dialog: it is not one that asks, or the user has picked
+    /// something for it before.
+    pub fn remembers_choice(&self, id: &SourceId) -> bool {
+        !Self::is_picker(id)
+            || (self.0.capture.get()).is_ok_and(|capture| capture.remembers(id.as_str()))
     }
 
     /// Opens a picture by its id. Blocks.

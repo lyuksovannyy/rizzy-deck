@@ -5,7 +5,7 @@ use crate::encoder::{Encoder, EncoderCatalog, VideoCodec};
 use crate::error::RecorderError;
 use crate::events::{Events, Phase, RecorderEvent, RecorderState, ReplayState};
 use crate::ffmpeg::Ffmpeg;
-use crate::hub::SourceHub;
+use crate::hub::{SourceHub, SourceStatus};
 use crate::manifest::{CallInfo, CallType, ParticipantState, Roster};
 use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template, unix_ms};
 use crate::pacing::FrameRate;
@@ -397,6 +397,11 @@ impl RecorderHandle {
     /// source works or is not in use.
     pub fn retry_source(&self, source: &SourceSpec) {
         self.shared.hub.retry_video(source);
+    }
+
+    /// How a picture source is doing: its size, and why it failed. `None` if nothing uses it now.
+    pub fn source_status(&self, source: &SourceSpec) -> Option<SourceStatus> {
+        self.shared.hub.video_status(source)
     }
 
     /// Like [`Self::retry_source`] for sound.
