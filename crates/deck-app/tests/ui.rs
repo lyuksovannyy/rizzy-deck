@@ -930,6 +930,31 @@ fn search_engines_are_switched_and_added(cx: &mut TestAppContext) {
     click(cx, window, "engine-bing");
     assert!(palette_settings(&services).disabled_engines.is_empty());
 
+    // It does not come back on while something else has its keyword, and says so.
+    click(cx, window, "engine-google");
+    let taken = |settings: &mut deck_palette::PaletteSettings| {
+        let link = deck_palette::settings::QuickLink {
+            name: "Docs".into(),
+            target: "https://docs.rs/{query}".into(),
+            keyword: "g".into(),
+            ..Default::default()
+        };
+        settings.quick_links = vec![link];
+    };
+    services.settings.update(taken).unwrap();
+    click(cx, window, "engine-google");
+    assert_eq!(palette_settings(&services).disabled_engines, ["google"]);
+    act(cx, window, |window, _| {
+        assert!(has_text(window, "Google stays off"));
+    });
+    let free = |settings: &mut deck_palette::PaletteSettings| settings.quick_links.clear();
+    services.settings.update(free).unwrap();
+    click(cx, window, "engine-google");
+    assert!(palette_settings(&services).disabled_engines.is_empty());
+    act(cx, window, |window, _| {
+        assert!(window.try_find("entries-error").is_none());
+    });
+
     add_to(cx, window, "palette.engines");
     type_text(cx, window, "Arch Wiki");
     click(cx, window, "entry-address");

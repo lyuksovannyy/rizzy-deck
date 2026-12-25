@@ -183,6 +183,8 @@ impl Entry {
             Self::Engine(mut engine) => {
                 if engine.id.is_empty() {
                     engine.id = free_id(&engine.name, settings);
+                    // An engine that was removed while it was off may have left the id there.
+                    settings.disabled_engines.retain(|id| *id != engine.id);
                 }
                 engine
                     .check()
@@ -237,16 +239,24 @@ impl Entry {
         Ok(())
     }
 
-    /// Puts it back where it was removed from.
-    fn insert(self, index: usize, settings: &mut PaletteSettings) {
+    /// Puts it back where it was removed from, unless its keyword was given away meanwhile.
+    fn insert(self, index: usize, settings: &mut PaletteSettings) -> Result<(), String> {
         fn insert<T>(list: &mut Vec<T>, index: usize, entry: T) {
             list.insert(index.min(list.len()), entry);
+        }
+        match &self {
+            Self::Engine(engine) if is_on(engine, settings) => {
+                unused_keyword(&engine.keyword, None, settings)?;
+            }
+            Self::Link(link) => unused_keyword(&link.keyword, None, settings)?,
+            Self::Engine(_) | Self::Alias(_) => {}
         }
         match self {
             Self::Engine(engine) => insert(&mut settings.engines, index, engine),
             Self::Link(link) => insert(&mut settings.quick_links, index, link),
             Self::Alias(alias) => insert(&mut settings.aliases, index, alias),
         }
+        Ok(())
     }
 
     /// Takes it out, and says where it was.
@@ -308,6 +318,25 @@ fn builtin(settings: &PaletteSettings) -> Vec<SearchEngine> {
 
 fn is_on(engine: &SearchEngine, settings: &PaletteSettings) -> bool {
     !settings.disabled_engines.contains(&engine.id)
+}
+
+/// Turns an engine on or off. It stays off while something else has its keyword.
+fn switch_engine(id: &str, on: bool, settings: &mut PaletteSettings) -> Result<(), String> {
+    if on {
+        let mut engines = builtin(settings)
+            .into_iter()
+            .chain(settings.engines.clone());
+        let engine = engines.find(|engine| engine.id == id);
+        if let Some(engine) = engine.filter(|engine| !is_on(engine, settings)) {
+            unused_keyword(&engine.keyword, None, settings)
+                .map_err(|error| format!("{} stays off. {error}", engine.name))?;
+        }
+    }
+    settings.disabled_engines.retain(|other| other != id);
+    if !on {
+        settings.disabled_engines.push(id.to_owned());
+    }
+    Ok(())
 }
 
 /// Fails when an engine that is on or a link has this keyword, because only one of them would work.
@@ -758,21 +787,15 @@ impl EntryList {
 
     fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some((index, entry)) = self.removed.take() {
-            self.apply(cx, |settings| {
-                entry.insert(index, settings);
-                Ok(())
-            });
+            self.apply(cx, |settings| entry.clone().insert(index, settings));
+            if self.error.is_some() {
+                self.removed = Some((index, entry));
+            }
         }
     }
 
     fn switch(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
-        self.apply(cx, |settings| {
-            settings.disabled_engines.retain(|other| other != id);
-            if !on {
-                settings.disabled_engines.push(id.to_owned());
-            }
-            Ok(())
-        });
+        self.apply(cx, |settings| switch_engine(id, on, settings));
     }
 
     fn row(
@@ -935,7 +958,15 @@ impl Render for EntryList {
             .children(rows)
             .children(added)
             .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_color(tokens.danger).child(error))
+                this.child(
+                    div()
+                        .id("entries-error")
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
+                        .test_support()
+                        .text_color(tokens.danger)
+                        .child(error),
+                )
             })
             .children(removed)
             .when(
@@ -1030,7 +1061,53 @@ mod tests {
         let index = removed.remove(&mut settings).unwrap();
         assert_eq!(settings.quick_links.len(), 2);
         assert_eq!(removed.remove(&mut settings), None);
-        removed.insert(index, &mut settings);
+        removed.insert(index, &mut settings).unwrap();
         assert_eq!(settings, before);
+    }
+
+    #[test]
+    fn an_engine_stays_off_while_its_keyword_is_taken() {
+        let mut settings = PaletteSettings::default();
+        switch_engine("google", false, &mut settings).unwrap();
+        link("Docs", "g").put(None, &mut settings).unwrap();
+        let before = settings.clone();
+        let error = switch_engine("google", true, &mut settings).unwrap_err();
+        assert!(error.contains("Google stays off"), "{error}");
+        assert!(error.contains("keyword of Docs"), "{error}");
+        assert_eq!(settings, before);
+
+        // Free again, and then the link cannot come back with it.
+        let docs = Entry::Link(settings.quick_links[0].clone());
+        docs.remove(&mut settings).unwrap();
+        switch_engine("google", true, &mut settings).unwrap();
+        assert!(settings.disabled_engines.is_empty());
+        let error = docs.insert(0, &mut settings).unwrap_err();
+        assert!(error.contains("keyword of Google"), "{error}");
+        assert!(settings.quick_links.is_empty());
+    }
+
+    #[test]
+    fn a_new_engine_is_on() {
+        let mut settings = PaletteSettings::default();
+        let engine = || {
+            Entry::Engine(SearchEngine::new(
+                "",
+                "Example",
+                "ex",
+                "https://x.org/?q={query}",
+            ))
+        };
+        engine().put(None, &mut settings).unwrap();
+        let first = settings.engines[0].clone();
+        switch_engine(&first.id, false, &mut settings).unwrap();
+        let first = Entry::Engine(first);
+        let index = first.remove(&mut settings).unwrap();
+        // Put back, it is off as before.
+        first.clone().insert(index, &mut settings).unwrap();
+        assert_eq!(settings.disabled_engines, ["example"]);
+        first.remove(&mut settings).unwrap();
+        engine().put(None, &mut settings).unwrap();
+        assert_eq!(settings.engines[0].id, "example");
+        assert!(is_on(&settings.engines[0], &settings));
     }
 }
