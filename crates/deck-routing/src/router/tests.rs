@@ -1,0 +1,1058 @@
+use super::*;
+use crate::device::{Capabilities, DeviceSpec};
+use crate::graph::tests::{add_node, link};
+use crate::graph::{Defaults, NodeClass, Volume};
+use crate::mic::{MicControl, MicRules};
+use crate::ownership::{OwnerTag, stale_devices};
+
+/// An audio server in memory, whose streams go to the default device by themselves.
+struct Fake {
+    live: Arc<crate::live::LiveGraph>,
+    graph: Mutex<Graph>,
+    next: Mutex<u64>,
+    owner: OwnerTag,
+    capabilities: Capabilities,
+    calls: Mutex<Vec<String>>,
+    /// Errors for the next attempts to create a device.
+    failures: Mutex<Vec<RoutingError>>,
+}
+
+/// Marks a link that no session manager made.
+const BY_HAND: u64 = 1 << 63;
+
+impl Fake {
+    fn new() -> Arc<Self> {
+        Self::with(Capabilities {
+            virtual_sinks: true,
+            virtual_sources: true,
+            port_links: true,
+            move_playback: true,
+            move_recording: true,
+            live_events: true,
+            max_device_level: 2.0,
+            max_stream_level: 2.0,
+            ..Capabilities::none()
+        })
+    }
+
+    fn with(capabilities: Capabilities) -> Arc<Self> {
+        let fake = Self {
+            live: Arc::default(),
+            graph: Mutex::default(),
+            next: Mutex::new(100),
+            owner: OwnerTag::current("test"),
+            capabilities,
+            calls: Mutex::default(),
+            failures: Mutex::default(),
+        };
+        fake.boot();
+        Arc::new(fake)
+    }
+
+    /// Starts the server, with the serials it always starts with.
+    fn boot(&self) {
+        *self.next.lock() = 100;
+        let fake = self;
+        fake.add("speakers", NodeClass::Sink);
+        fake.add("mic", NodeClass::Source);
+        fake.change(|g| {
+            g.defaults.sink = Some("speakers".into());
+            g.defaults.source = Some("mic".into());
+            g.has_session_manager = true;
+        });
+    }
+
+    /// Ends the server, and everything in it.
+    fn crash(&self) {
+        self.change(|g| *g = Graph::default());
+        self.live.events.publish(GraphEvent::Disconnected);
+    }
+
+    fn calls(&self, part: &str) -> usize {
+        let calls = self.calls.lock();
+        calls.iter().filter(|c| c.contains(part)).count()
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut Graph) -> T) -> T {
+        let mut graph = self.graph.lock();
+        let result = change(&mut graph);
+        self.live.set(graph.clone());
+        result
+    }
+
+    fn add(&self, name: &str, class: NodeClass) -> NodeId {
+        let id = {
+            let mut next = self.next.lock();
+            *next += 1;
+            *next
+        };
+        self.change(|g| {
+            let node = add_node(g, id, name, class.clone(), &["FL", "FR"]);
+            let stream = g.nodes.get_mut(&node).unwrap();
+            stream.volume = Some(Volume {
+                level: 1.0,
+                muted: false,
+            });
+            settle(g, node);
+            node
+        })
+    }
+
+    fn device_of(&self, stream: NodeId) -> Vec<String> {
+        let graph = self.live.get();
+        let devices = graph.devices_of(stream);
+        devices
+            .iter()
+            .map(|d| graph.nodes[d].name.clone())
+            .collect()
+    }
+
+    fn call(&self, text: String) {
+        self.calls.lock().push(text);
+    }
+}
+
+/// Connects a stream to its target or the default device, as a session manager would.
+fn settle(g: &mut Graph, stream: NodeId) {
+    let node = &g.nodes[&stream];
+    let Some(direction) = node.stream_direction() else {
+        return;
+    };
+    let target = node.target.as_ref().and_then(|t| t.parse().ok());
+    let target = target.and_then(|t| g.node_by_serial(t));
+    let device = target.or_else(|| g.default_device(direction)).map(|d| d.id);
+    // The links of others stay, and ports that they connect cannot be linked again.
+    g.links
+        .retain(|l| (l.output_node != stream && l.input_node != stream) || l.id & BY_HAND != 0);
+    if let Some(device) = device {
+        let (output, input) = match direction {
+            Direction::Playback => (stream, device),
+            Direction::Recording => (device, stream),
+        };
+        if !g.is_linked(output, input) {
+            link(g, output, input);
+        }
+    }
+}
+
+fn remove_node(g: &mut Graph, id: NodeId) {
+    g.nodes.remove(&id);
+    g.ports.retain(|_, p| p.node != id);
+    let streams: Vec<_> = g
+        .links
+        .iter()
+        .map(|l| (l.output_node, l.input_node))
+        .collect();
+    g.links
+        .retain(|l| l.output_node != id && l.input_node != id);
+    for (output, input) in streams {
+        if input == id && g.nodes.contains_key(&output) {
+            settle(g, output);
+        }
+        if output == id && g.nodes.contains_key(&input) {
+            settle(g, input);
+        }
+    }
+}
+
+impl RoutingBackend for Fake {
+    fn name(&self) -> &'static str {
+        "Fake"
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+    fn graph(&self) -> Arc<Graph> {
+        self.live.get()
+    }
+    fn snapshot(&self) -> Result<Graph> {
+        Ok(self.graph.lock().clone())
+    }
+    fn subscribe(&self) -> flume::Receiver<GraphEvent> {
+        self.live.events.subscribe()
+    }
+    fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice> {
+        self.call(format!("create {}", spec.name));
+        if let Some(error) = self.failures.lock().pop() {
+            return Err(error);
+        }
+        if !self.capabilities.virtual_sinks {
+            let feature = format!("creating {:?}", spec.description);
+            return Err(RoutingError::unsupported(feature, "install a cable"));
+        }
+        if spec.name.contains("broken") {
+            return Err(RoutingError::Invalid("broken".into()));
+        }
+        let class = match spec.direction {
+            Direction::Playback => NodeClass::Sink,
+            Direction::Recording => NodeClass::Source,
+        };
+        let node = self.add(&spec.name, class);
+        self.change(|g| {
+            let n = g.nodes.get_mut(&node).unwrap();
+            n.owner = Some(self.owner.clone());
+            n.description.clone_from(&spec.description);
+            if spec.direction == Direction::Recording {
+                // The inputs of the virtual microphone.
+                for (index, channel) in ["FL", "FR"].into_iter().enumerate() {
+                    let id = PortId(node.0 * 100 + 50 + index as u64);
+                    let port = crate::graph::Port {
+                        id,
+                        node,
+                        index: index as u32,
+                        name: channel.to_owned(),
+                        direction: crate::graph::PortDirection::Input,
+                        channel: channel.to_owned(),
+                        is_monitor: false,
+                        is_audio: true,
+                    };
+                    g.ports.insert(id, port);
+                }
+            }
+        });
+        Ok(VirtualDevice {
+            node,
+            serial: node.0,
+            spec: spec.clone(),
+        })
+    }
+    fn remove_device(&self, device: &VirtualDevice) -> Result<()> {
+        self.call(format!("remove {}", device.spec.name));
+        self.change(|g| remove_node(g, device.node));
+        Ok(())
+    }
+    fn reclaim_stale(&self) -> Result<Vec<String>> {
+        self.call("reclaim".to_owned());
+        let stale = stale_devices(&self.live.get(), &self.owner, OwnerTag::is_alive);
+        Ok(self.change(|g| {
+            let names = stale.iter().map(|id| g.nodes[id].name.clone()).collect();
+            stale.iter().for_each(|id| remove_node(g, *id));
+            names
+        }))
+    }
+    fn link_ports(&self, output: PortId, input: PortId) -> Result<()> {
+        self.change(|g| {
+            g.links.push(crate::graph::Link {
+                id: BY_HAND | (output.0 * 10_000 + input.0),
+                output_node: g.ports[&output].node,
+                output_port: output,
+                input_node: g.ports[&input].node,
+                input_port: input,
+            });
+        });
+        Ok(())
+    }
+    fn unlink_ports(&self, output: PortId, input: PortId) -> Result<()> {
+        let same = |l: &crate::graph::Link| l.output_port == output && l.input_port == input;
+        self.change(|g| g.links.retain(|l| !same(l)));
+        Ok(())
+    }
+    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome> {
+        let id = *self.next.lock() + 1;
+        self.change(|g| {
+            let name = device.map(|d| g.nodes[&d].name.clone());
+            self.call(format!("move {} {name:?}", g.nodes[&stream].name));
+            let node = g.nodes.get_mut(&stream).unwrap();
+            node.target = device.map(|d| d.to_string());
+            if node.media_name == "paused" {
+                return Ok(MoveOutcome::Pending);
+            }
+            if !self.capabilities.moves_whole_process {
+                settle(g, stream);
+                return Ok(MoveOutcome::Moved);
+            }
+            // The application opens a new stream on the other device.
+            *self.next.lock() = id;
+            let old = g.nodes[&stream].clone();
+            remove_node(g, stream);
+            let new = add_node(g, id, &old.name, old.class.clone(), &["FL", "FR"]);
+            g.nodes.insert(
+                new,
+                Node {
+                    id: new,
+                    serial: id,
+                    ..old
+                },
+            );
+            settle(g, new);
+            Ok(MoveOutcome::Moved)
+        })
+    }
+    fn set_volume(&self, node: NodeId, level: f32) -> Result<()> {
+        self.change(|g| {
+            g.nodes
+                .get_mut(&node)
+                .unwrap()
+                .volume
+                .as_mut()
+                .unwrap()
+                .level = level
+        });
+        Ok(())
+    }
+    fn set_mute(&self, node: NodeId, muted: bool) -> Result<()> {
+        self.change(|g| {
+            g.nodes
+                .get_mut(&node)
+                .unwrap()
+                .volume
+                .as_mut()
+                .unwrap()
+                .muted = muted
+        });
+        Ok(())
+    }
+    fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()> {
+        self.call(format!("default {direction:?} {name:?}"));
+        self.change(|g| {
+            g.configured_defaults
+                .set(direction, name.map(str::to_owned));
+            let fallback = match direction {
+                Direction::Playback => "speakers",
+                Direction::Recording => "mic",
+            };
+            let effective = name.unwrap_or(fallback);
+            g.defaults.set(direction, Some(effective.to_owned()));
+        });
+        Ok(())
+    }
+}
+
+fn options() -> RouterOptions {
+    RouterOptions {
+        namespace: "test".into(),
+        state_file: None,
+    }
+}
+
+fn start(fake: &Arc<Fake>, config: RoutingConfig) -> Router {
+    let router = Router::start(fake.clone(), config, options()).unwrap();
+    assert_eq!(router.reconcile(), []);
+    router
+}
+
+fn with_rules(rules: Vec<RoutingRule>) -> RoutingConfig {
+    RoutingConfig {
+        rules,
+        ..RoutingConfig::default()
+    }
+}
+
+/// Changes the configuration and applies it.
+fn reconfigure(router: &Router, change: impl FnOnce(&mut RoutingConfig)) -> Vec<RoutingError> {
+    let mut config = router.config();
+    change(&mut config);
+    router.set_config(config);
+    router.reconcile()
+}
+
+fn music() -> DeviceRef {
+    DeviceRef::Channel("music".into())
+}
+
+/// Waits for the worker thread.
+#[track_caller]
+fn eventually(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "it did not happen");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn devices_come_and_go() {
+    let fake = Fake::new();
+    let before = fake.live.get();
+    let router = start(&fake, RoutingConfig::default());
+    assert_eq!(router.devices().len(), 8);
+    let feed = router.resolve(&DeviceRef::Microphone, Direction::Playback);
+    let microphone = router.resolve(&DeviceRef::Microphone, Direction::Recording);
+    let (feed, microphone) = (feed.unwrap(), microphone.unwrap());
+    assert_eq!(microphone.description, "Rizzy Deck Microphone");
+    assert!(fake.live.get().is_linked(feed.id, microphone.id));
+    assert_eq!(router.resolve(&music(), Direction::Recording), None);
+
+    let mut config = router.config();
+    config.microphone_device = false;
+    config.channels.truncate(1);
+    config.channels[0].name = "Games".into();
+    router.set_config(config);
+    eventually(|| router.devices().len() == 2);
+    let game = DeviceRef::Channel("game".into());
+    let game = router.resolve(&game, Direction::Playback).unwrap();
+    assert_eq!(game.description, "Rizzy Deck: Games");
+
+    assert_eq!(router.shutdown(), []);
+    assert_eq!(fake.live.get(), before);
+}
+
+#[test]
+fn a_device_that_vanishes_is_created_again() {
+    let fake = Fake::new();
+    let router = start(&fake, RoutingConfig::default());
+    let id = router.devices()[&DeckDevice::Stream].node;
+    fake.change(|g| remove_node(g, id));
+    eventually(|| router.devices()[&DeckDevice::Stream].node != id);
+}
+
+#[test]
+fn rules_apply_to_streams_as_they_appear_and_are_undone() {
+    let fake = Fake::new();
+    let rules = vec![RoutingRule::playback("spotify", music())];
+    let router = start(
+        &fake,
+        RoutingConfig {
+            rules,
+            ..Default::default()
+        },
+    );
+    let events = router.subscribe();
+    let spotify = fake.add("Spotify", NodeClass::PlaybackStream);
+    let other = fake.add("Other", NodeClass::PlaybackStream);
+    eventually(|| fake.device_of(spotify) == ["test.channel.music"]);
+    assert_eq!(fake.device_of(other), ["speakers"]);
+    let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+    let expected = RouterEvent::Routed {
+        app: "Spotify".into(),
+        device: "Rizzy Deck: Music".into(),
+        mode: RouteMode::Move,
+    };
+    assert_eq!(event, expected);
+
+    // The user moves it away: the rule does not fight that.
+    let speakers = fake.live.get().node_by_name("speakers").unwrap().id;
+    fake.move_stream(spotify, Some(speakers)).unwrap();
+    router.reconcile();
+    assert_eq!(fake.device_of(spotify), ["speakers"]);
+
+    // Moved by hand through the router: later rules do not touch it.
+    router.move_stream(other, Some(&DeviceRef::Stream)).unwrap();
+    let mut config = router.config();
+    config.rules = vec![RoutingRule::playback("*", music())];
+    router.set_config(config);
+    let third = fake.add("Third", NodeClass::PlaybackStream);
+    eventually(|| fake.device_of(third) == ["test.channel.music"]);
+    assert_eq!(fake.device_of(other), ["test.stream"]);
+    router.move_stream(other, None).unwrap();
+    eventually(|| fake.device_of(other) == ["test.channel.music"]);
+
+    let mut config = router.config();
+    config.rules.clear();
+    router.set_config(config);
+    eventually(|| fake.device_of(third) == ["speakers"]);
+}
+
+#[test]
+fn streams_go_back_to_their_own_target() {
+    let fake = Fake::new();
+    let headset = fake.add("headset", NodeClass::Sink);
+    let app = fake.add("App", NodeClass::PlaybackStream);
+    fake.move_stream(app, Some(headset)).unwrap();
+    let rules = vec![RoutingRule::playback("app", music())];
+    let router = start(
+        &fake,
+        RoutingConfig {
+            rules,
+            ..Default::default()
+        },
+    );
+    assert_eq!(fake.device_of(app), ["test.channel.music"]);
+    drop(router);
+    assert_eq!(fake.device_of(app), ["headset"]);
+}
+
+#[test]
+fn automatic_modes_add_links_and_remove_them() {
+    let fake = Fake::new();
+    let player = fake.add("Player", NodeClass::PlaybackStream);
+    let caller = fake.add("Caller", NodeClass::RecordingStream);
+    let config = RoutingConfig {
+        auto_capture: true,
+        auto_streaming: true,
+        ..Default::default()
+    };
+    let router = start(&fake, config);
+    assert_eq!(fake.device_of(player), ["speakers", "test.microphone_feed"]);
+    assert_eq!(fake.device_of(caller), ["mic", "test.microphone"]);
+    let late = fake.add("Late", NodeClass::PlaybackStream);
+    eventually(|| fake.device_of(late).len() == 2);
+    router.set_config(RoutingConfig::default());
+    eventually(|| fake.device_of(player) == ["speakers"] && fake.device_of(caller) == ["mic"]);
+}
+
+#[test]
+fn defaults_are_changed_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("defaults.json");
+    let fake = Fake::new();
+    let config = RoutingConfig {
+        default_sink: Some(DeviceRef::Channel("system".into())),
+        default_source: Some(DeviceRef::Microphone),
+        ..Default::default()
+    };
+    let options = RouterOptions {
+        state_file: Some(file.clone()),
+        ..options()
+    };
+    let new = || Router::start(fake.clone(), config.clone(), options.clone()).unwrap();
+    let router = new();
+    assert_eq!(router.reconcile(), []);
+    let ours = Defaults {
+        sink: Some("test.channel.system".into()),
+        source: Some("test.microphone".into()),
+    };
+    assert_eq!(fake.live.get().defaults, ours);
+    assert!(file.exists());
+
+    // The user picks another microphone; that one stays.
+    fake.set_default(Direction::Recording, Some("mic")).unwrap();
+    router.reconcile();
+    drop(router);
+    let configured = &fake.live.get().configured_defaults;
+    assert_eq!(configured.sink, None, "nothing was configured before");
+    assert_eq!(configured.source.as_deref(), Some("mic"));
+    assert!(!file.exists());
+
+    // A crash: the file and the defaults stay behind, and the next run knows what was before.
+    fake.set_default(Direction::Playback, Some("speakers"))
+        .unwrap();
+    let router = new();
+    router.reconcile();
+    let noted = std::fs::read(&file).unwrap();
+    drop(router);
+    std::fs::write(&file, noted).unwrap();
+    fake.set_default(Direction::Playback, Some("test.channel.system"))
+        .unwrap();
+    let router = new();
+    router.reconcile();
+    drop(router);
+    let configured = &fake.live.get().configured_defaults;
+    assert_eq!(configured.sink.as_deref(), Some("speakers"));
+}
+
+#[test]
+fn devices_of_a_crashed_run_are_removed_first() {
+    let fake = Fake::new();
+    let stale = fake.add("test.old", NodeClass::Sink);
+    fake.change(|g| {
+        let owner = OwnerTag {
+            namespace: "test".into(),
+            process_id: u32::MAX,
+            started: 1,
+        };
+        g.nodes.get_mut(&stale).unwrap().owner = Some(owner);
+    });
+    let router = start(&fake, RoutingConfig::default());
+    assert!(fake.live.get().node(stale).is_none());
+    assert_eq!(fake.calls.lock()[0], "reclaim");
+    drop(router);
+}
+
+#[test]
+fn a_failure_is_reported_once_per_configuration() {
+    let fake = Fake::new();
+    let mut config = RoutingConfig::default();
+    config.channels[0].id = "broken".into();
+    let router = Router::start(fake.clone(), config.clone(), options()).unwrap();
+    let broken = [RoutingError::Invalid("broken".into())];
+    assert_eq!(router.reconcile(), broken);
+    assert_eq!(router.devices().len(), 7);
+    let events = router.subscribe();
+    assert_eq!(router.reconcile(), broken, "it still does not work");
+    assert_eq!(fake.calls("broken"), 1, "but it is not tried again");
+    assert!(events.is_empty());
+    router.set_config(config);
+    eventually(|| fake.calls("broken") == 2);
+}
+
+/// The actions that failed, sorted.
+fn failed(events: &flume::Receiver<RouterEvent>) -> Vec<String> {
+    let actions = events.try_iter().filter_map(|e| match e {
+        RouterEvent::Failed { action, .. } => Some(action),
+        _ => None,
+    });
+    let mut actions: Vec<_> = actions.collect();
+    actions.sort();
+    actions
+}
+
+/// Waits until the worker has nothing to do, and starts with a new configuration.
+fn quiet(fake: &Arc<Fake>) -> (Router, flume::Receiver<RouterEvent>) {
+    let off = RoutingConfig {
+        enabled: false,
+        ..RoutingConfig::default()
+    };
+    let router = start(fake, off);
+    let events = router.subscribe();
+    (router, events)
+}
+
+#[test]
+fn what_needs_a_driver_is_reported() {
+    let fake = Fake::with(Capabilities {
+        move_playback: true,
+        moves_whole_process: true,
+        ..Capabilities::none()
+    });
+    let (router, events) = quiet(&fake);
+    let config = RoutingConfig {
+        default_sink: Some(DeviceRef::Channel("system".into())),
+        auto_capture: true,
+        ..with_rules(vec![
+            RoutingRule::playback("spotify", music()),
+            RoutingRule::recording("discord", DeviceRef::Microphone),
+        ])
+    };
+    router.set_config(config);
+    let errors = router.reconcile();
+    assert_eq!(
+        failed(&events),
+        [
+            "apply routing rules", // recording
+            "apply routing rules", // copies
+            "apply the rule spotify -> channel:music",
+            "create Rizzy Deck Microphone",
+            "create Rizzy Deck Stream",
+            "create Rizzy Deck: Browser",
+            "create Rizzy Deck: Game",
+            "create Rizzy Deck: Music",
+            "create Rizzy Deck: System",
+            "create Rizzy Deck: Voice Chat",
+            "make channel:system the default device",
+        ]
+    );
+    assert!(errors.len() >= 9);
+    for error in &errors {
+        assert!(matches!(error, RoutingError::Unsupported(_)), "{error}");
+    }
+    let text = errors.iter().map(|e| e.to_string()).collect::<String>();
+    assert!(text.contains("install a cable. In the routing settings: set an installed device"));
+    // Not again without a new configuration.
+    assert_eq!(router.reconcile(), errors);
+    assert_eq!(failed(&events), [""; 0]);
+
+    // Installing cables helps at once. The microphone comes first.
+    let sink = fake.add("CABLE Input (VB-Audio Virtual Cable)", NodeClass::Sink);
+    let source = fake.add("CABLE Output (VB-Audio Virtual Cable)", NodeClass::Source);
+    let id = |device: &DeviceRef, direction| router.resolve(device, direction).map(|n| n.id);
+    let sides =
+        || [Direction::Playback, Direction::Recording].map(|d| id(&DeviceRef::Microphone, d));
+    assert_eq!(sides(), [Some(sink), Some(source)]);
+    assert_eq!(id(&DeviceRef::Stream, Direction::Playback), None);
+    let second = fake.add("CABLE-B Input (VB-Audio Cable B)", NodeClass::Sink);
+    fake.add("CABLE-B Output (VB-Audio Cable B)", NodeClass::Source);
+    let cables = [sink, second];
+    let used = [sides()[0], id(&DeviceRef::Stream, Direction::Playback)].map(Option::unwrap);
+    assert!(used[0] != used[1] && used.iter().all(|id| cables.contains(id)));
+    let left = router.reconcile();
+    let text = left.iter().map(|e| e.to_string()).collect::<String>();
+    assert!(!text.contains("Rizzy Deck Microphone") && !text.contains("Rizzy Deck Stream"));
+    assert!(text.contains("Rizzy Deck: Music"));
+
+    // A channel on the first cable leaves the second one to the microphone.
+    let errors = reconfigure(&router, |c| {
+        c.channels.retain(|c| c.id == "music");
+        c.channels[0].device = Some("CABLE Input".into());
+        c.stream_device = false;
+        c.default_sink = None;
+        c.auto_capture = false;
+        c.rules.truncate(1);
+    });
+    assert_eq!(errors, []);
+    assert_eq!(id(&music(), Direction::Playback), Some(sink));
+    assert_eq!(sides()[0], Some(second));
+    assert_eq!(fake.calls("remove"), 0);
+}
+
+#[test]
+fn a_configured_device_that_is_missing_is_reported() {
+    let fake = Fake::new();
+    let (router, events) = quiet(&fake);
+    let mut config = with_rules(vec![
+        RoutingRule::playback("a", DeviceRef::Device("headset".into())),
+        RoutingRule::playback("b", DeviceRef::Channel("nothing".into())),
+        RoutingRule::recording("c", DeviceRef::Stream),
+        RoutingRule {
+            enabled: false,
+            ..RoutingRule::playback("d", DeviceRef::Device("gone".into()))
+        },
+    ]);
+    config.channels[0].device = Some("headset".into());
+    config.stream_endpoint = Some("capture card".into());
+    config.microphone_sink = Some("CABLE Input".into());
+    config.default_source = Some(DeviceRef::Device("studio mic".into()));
+    router.set_config(config);
+    router.reconcile();
+    assert_eq!(
+        failed(&events),
+        [
+            "apply the rule a -> device:headset",
+            "apply the rule b -> channel:nothing",
+            "apply the rule c -> stream",
+            "make device:studio mic the default device",
+            "use channel:game (Playback)",
+            "use microphone (Playback)",
+            "use microphone (Recording)",
+            "use stream (Playback)",
+        ]
+    );
+    // Plugging it in is enough.
+    fake.add("headset", NodeClass::Sink);
+    let text = |errors: Vec<RoutingError>| format!("{errors:?}");
+    let errors = text(router.reconcile());
+    assert!(!errors.contains("headset") && errors.contains("capture card"));
+}
+
+#[test]
+fn a_device_is_tried_again_after_a_temporary_failure() {
+    let fake = Fake::new();
+    let (router, events) = quiet(&fake);
+    let slow = RoutingError::NotApplied("too slow".into());
+    fake.failures.lock().push(slow.clone());
+    router.set_config(RoutingConfig::default());
+    let errors = router.reconcile();
+    if fake.calls("create") == 1 {
+        assert_eq!(errors, [slow], "the first timeout ends the pass");
+    }
+    eventually(|| router.devices().len() == 8);
+    assert_eq!(router.reconcile(), []);
+    assert_eq!(failed(&events).len(), 1);
+    assert_eq!(fake.calls("create"), 9);
+}
+
+#[test]
+fn nothing_is_tried_without_a_session_manager() {
+    let fake = Fake::new();
+    let app = fake.add("App", NodeClass::PlaybackStream);
+    fake.change(|g| g.has_session_manager = false);
+    let config = with_rules(vec![RoutingRule::playback("app", music())]);
+    let router = Router::start(fake.clone(), config, options()).unwrap();
+    let errors = router.reconcile();
+    assert!(matches!(&errors[..], [RoutingError::Unavailable(_)]));
+    assert_eq!(fake.calls(""), 0);
+    fake.change(|g| g.has_session_manager = true);
+    eventually(|| fake.device_of(app) == ["test.channel.music"]);
+    assert_eq!(router.reconcile(), []);
+
+    // A new one that has forgotten the move is told again.
+    fake.change(|g| g.has_session_manager = false);
+    router.reconcile();
+    fake.change(|g| {
+        g.nodes.get_mut(&app).unwrap().target = None;
+        settle(g, app);
+        g.has_session_manager = true;
+    });
+    eventually(|| fake.device_of(app) == ["test.channel.music"]);
+}
+
+#[test]
+fn everything_is_made_anew_after_a_restart_of_the_server() {
+    let fake = Fake::new();
+    let config = RoutingConfig {
+        auto_capture: true,
+        ..with_rules(vec![RoutingRule::playback("app", music())])
+    };
+    let play = || fake.add("App", NodeClass::PlaybackStream);
+    let expected = ["test.channel.music", "test.microphone_feed"];
+    let router = start(&fake, config);
+    let old = router.devices();
+    let app = play();
+    eventually(|| fake.device_of(app) == expected);
+
+    fake.crash();
+    eventually(|| router.devices().is_empty());
+    assert!(matches!(
+        &router.reconcile()[..],
+        [RoutingError::Unavailable(_)]
+    ));
+    fake.boot();
+    fake.live.events.publish(GraphEvent::Connected);
+    eventually(|| router.devices().len() == 8);
+    assert_eq!(router.reconcile(), []);
+    let new = router.devices();
+    assert!(
+        old.values()
+            .any(|o| new.values().any(|n| n.serial == o.serial)),
+        "serials are used again"
+    );
+    let feed = new[&DeckDevice::MicrophoneFeed].node;
+    let microphone = new[&DeckDevice::Microphone].node;
+    assert!(fake.live.get().is_linked(feed, microphone));
+    let app = play();
+    eventually(|| fake.device_of(app) == expected);
+    assert_eq!(router.shutdown(), []);
+    assert_eq!(fake.live.get().devices(Direction::Playback).count(), 1);
+}
+
+#[test]
+fn a_stream_moved_by_hand_follows_its_channel() {
+    let fake = Fake::new();
+    let router = start(&fake, RoutingConfig::default());
+    let app = fake.add("App", NodeClass::PlaybackStream);
+    let on_music = || fake.device_of(app) == ["test.channel.music"];
+    let outcome = router.move_stream(app, Some(&music()));
+    assert_eq!(outcome, Ok(MoveOutcome::Moved));
+    let rename = |c: &mut RoutingConfig| c.channels[1].name = "Tunes".into();
+    assert_eq!(reconfigure(&router, rename), []);
+    let device = router.resolve(&music(), Direction::Playback).unwrap();
+    assert_eq!(device.description, "Rizzy Deck: Tunes");
+    assert!(on_music());
+    let vanishing = router.devices()[&DeckDevice::Channel("music".into())].node;
+    fake.change(|g| remove_node(g, vanishing));
+    eventually(on_music);
+
+    // Moved elsewhere by another program, it stays there.
+    let speakers = fake.live.get().node_by_name("speakers").unwrap().id;
+    fake.move_stream(app, Some(speakers)).unwrap();
+    reconfigure(&router, |c| c.channels[1].name = "Music".into());
+    assert_eq!(fake.device_of(app), ["speakers"]);
+
+    // Without the channel, rules apply again.
+    router.move_stream(app, Some(&music())).unwrap();
+    let errors = reconfigure(&router, |c| {
+        c.channels.remove(1);
+        c.rules = vec![RoutingRule::playback("app", DeviceRef::Stream)];
+    });
+    assert_eq!(errors, []);
+    assert_eq!(fake.device_of(app), ["test.stream"]);
+}
+
+#[test]
+fn a_rule_holds_a_stream_that_was_there_by_default() {
+    let fake = Fake::new();
+    let system = || DeviceRef::Channel("system".into());
+    let config = RoutingConfig {
+        default_sink: Some(system()),
+        ..with_rules(vec![RoutingRule::playback("app", system())])
+    };
+    let router = start(&fake, config);
+    let app = fake.add("App", NodeClass::PlaybackStream);
+    assert_eq!(fake.device_of(app), ["test.channel.system"]);
+    router.reconcile();
+    fake.set_default(Direction::Playback, Some("speakers"))
+        .unwrap();
+    fake.change(|g| settle(g, app));
+    router.reconcile();
+    assert_eq!(fake.device_of(app), ["test.channel.system"]);
+}
+
+#[test]
+fn a_copy_does_not_take_the_links_of_a_move() {
+    let fake = Fake::new();
+    let app = fake.add("App", NodeClass::PlaybackStream);
+    let rule = RoutingRule::playback("app", DeviceRef::Microphone);
+    let config = RoutingConfig {
+        auto_capture: true,
+        ..with_rules(vec![rule.clone()])
+    };
+    let router = start(&fake, config);
+    let feed = ["test.microphone_feed"];
+    assert_eq!(fake.device_of(app), feed);
+    reconfigure(&router, |c| c.auto_capture = false);
+    assert_eq!(fake.device_of(app), feed);
+
+    // The copy comes first, then the move.
+    reconfigure(&router, |c| {
+        c.auto_capture = true;
+        c.rules.clear();
+    });
+    assert_eq!(fake.device_of(app), ["speakers", "test.microphone_feed"]);
+    reconfigure(&router, |c| c.rules = vec![rule]);
+    reconfigure(&router, |c| c.auto_capture = false);
+    assert_eq!(fake.device_of(app), feed);
+
+    // By hand.
+    reconfigure(&router, |c| {
+        c.auto_capture = true;
+        c.rules.clear();
+    });
+    router
+        .move_stream(app, Some(&DeviceRef::Microphone))
+        .unwrap();
+    reconfigure(&router, |c| c.auto_capture = false);
+    assert_eq!(fake.device_of(app), feed);
+}
+
+#[test]
+fn undoing_a_copy_leaves_links_that_were_there() {
+    let fake = Fake::new();
+    let app = fake.add("App", NodeClass::PlaybackStream);
+    let router = start(&fake, RoutingConfig::default());
+    let feed = router.devices()[&DeckDevice::MicrophoneFeed].node;
+    let left = pair_ports(&fake.live.get(), app, feed)[0];
+    fake.link_ports(left.0, left.1).unwrap();
+    assert_eq!(reconfigure(&router, |c| c.auto_capture = true), []);
+    assert!(fake.live.get().is_linked(app, feed));
+    assert_eq!(reconfigure(&router, |c| c.auto_capture = false), []);
+    let graph = fake.live.get();
+    let links: Vec<_> = graph.links_between(app, feed).collect();
+    assert_eq!(links.len(), 1);
+    assert_eq!((links[0].output_port, links[0].input_port), left);
+}
+
+#[test]
+fn a_paused_stream_is_routed_when_it_plays() {
+    let fake = Fake::new();
+    let router = start(&fake, with_rules(vec![RoutingRule::playback("*", music())]));
+    let events = router.subscribe();
+    // Not connected to anything yet.
+    let app = fake.change(|g| {
+        let app = add_node(g, 900, "App", NodeClass::PlaybackStream, &["FL", "FR"]);
+        g.nodes.get_mut(&app).unwrap().media_name = "paused".into();
+        app
+    });
+    eventually(|| fake.calls("move App") == 1);
+    router.reconcile();
+    assert!(events.is_empty(), "nothing has moved yet");
+    fake.change(|g| settle(g, app));
+    let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(event, RouterEvent::Routed { app, .. } if app == "App"));
+    router.reconcile();
+    assert!(events.is_empty());
+    assert_eq!(fake.calls("move App"), 1);
+}
+
+#[test]
+fn moves_are_remembered_by_process_where_streams_are_replaced() {
+    let fake = Fake::with(Capabilities {
+        moves_whole_process: true,
+        ..Fake::new().capabilities.clone()
+    });
+    let router = start(&fake, with_rules(vec![RoutingRule::playback("*", music())]));
+    let id = || {
+        let graph = fake.live.get();
+        graph.streams(Direction::Playback).next().map(|n| n.id)
+    };
+    let on = || id().map(|id| fake.device_of(id)).unwrap_or_default();
+    let process = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "router::tests::sleeper", "--ignored"])
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    let mut process = process.unwrap();
+    let play = || {
+        fake.change(|g| {
+            let app = add_node(g, 900, "App", NodeClass::PlaybackStream, &["FL", "FR"]);
+            g.nodes.get_mut(&app).unwrap().app.process_id = Some(process.id());
+            settle(g, app);
+            app
+        })
+    };
+    let first = play();
+    eventually(|| on() == ["test.channel.music"]);
+    assert_ne!(id(), Some(first), "a new stream");
+    router.reconcile();
+    assert_eq!(fake.calls("move App"), 1);
+
+    // By hand, and the rule does not take it back.
+    router
+        .move_stream(id().unwrap(), Some(&DeviceRef::Stream))
+        .unwrap();
+    router.reconcile();
+    assert_eq!(on(), ["test.stream"]);
+    // The process closes its stream and opens another one, still where the user wants it.
+    let last = id().unwrap();
+    let target = fake.live.get().nodes[&last].target.clone();
+    fake.change(|g| remove_node(g, last));
+    router.reconcile();
+    let calls = fake.calls("move App");
+    fake.change(|g| {
+        let app = add_node(g, 901, "App", NodeClass::PlaybackStream, &["FL", "FR"]);
+        let node = g.nodes.get_mut(&app).unwrap();
+        node.app.process_id = Some(process.id());
+        node.target = target;
+        settle(g, app);
+    });
+    router.reconcile();
+    assert_eq!(on(), ["test.stream"]);
+    assert_eq!(fake.calls("move App"), calls);
+
+    // Back to what the rule says, and at the end to where it was at first.
+    router.move_stream(id().unwrap(), None).unwrap();
+    eventually(|| on() == ["test.channel.music"]);
+    assert_eq!(router.shutdown(), []);
+    assert_eq!(on(), ["speakers"]);
+    let _ = process.kill();
+    let _ = process.wait();
+}
+
+/// Another process for the test above.
+#[test]
+#[ignore = "a helper of another test"]
+fn sleeper() {
+    std::thread::sleep(Duration::from_secs(10));
+}
+
+#[test]
+fn without_virtual_devices_an_installed_cable_is_used() {
+    let fake = Fake::with(Capabilities::none());
+    let sink = fake.add("CABLE Input (VB-Audio Virtual Cable)", NodeClass::Sink);
+    let source = fake.add("CABLE Output (VB-Audio Virtual Cable)", NodeClass::Source);
+    let mut config = RoutingConfig {
+        stream_device: false,
+        ..RoutingConfig::default()
+    };
+    config.channels.truncate(1);
+    config.channels[0].device = Some("speakers".into());
+    let router = start(&fake, config);
+    assert!(router.devices().is_empty());
+    let microphone = |direction| {
+        let node = router.resolve(&DeviceRef::Microphone, direction);
+        node.map(|n| n.id)
+    };
+    let both = [Some(sink), Some(source)];
+    let sides = || [Direction::Playback, Direction::Recording].map(microphone);
+    assert_eq!(sides(), both);
+    let game = DeviceRef::Channel("game".into());
+    assert!(router.resolve(&game, Direction::Playback).is_some());
+    assert!(router.resolve(&music(), Direction::Playback).is_none());
+    // The names of the driver's documentation, one side or both.
+    let choose = |sink: Option<&str>, source: Option<&str>| {
+        reconfigure(&router, |c| {
+            c.microphone_sink = sink.map(str::to_owned);
+            c.microphone_source = source.map(str::to_owned);
+        })
+    };
+    assert_eq!(choose(Some("CABLE Input"), Some("CABLE Output")), []);
+    assert_eq!(sides(), both);
+    assert_eq!(choose(Some("CABLE Input"), None), []);
+    assert_eq!(sides(), both);
+}
+
+#[test]
+fn microphone_actions() {
+    let fake = Fake::new();
+    let discord = fake.add("Discord", NodeClass::RecordingStream);
+    let obs = fake.add("OBS", NodeClass::RecordingStream);
+    let microphone = MicControl::new(fake.as_ref());
+    assert_eq!(microphone.toggle(), Ok(true));
+    assert_eq!(microphone.is_muted(), Ok(true));
+    assert_eq!(microphone.toggle(), Ok(false));
+    assert_eq!(microphone.adjust_volume(5.0), Ok(2.0));
+    let rules: MicRules = "discord, !all".parse().unwrap();
+    assert_eq!(microphone.apply_rules(&rules, 0.8), Ok(2));
+    let level = |id| fake.live.get().nodes[&id].volume.unwrap().level;
+    assert_eq!((level(discord), level(obs)), (0.8, 0.0));
+    assert_eq!(microphone.node().unwrap().volume.unwrap().level, 0.8);
+    let nobody = microphone.with_device(NodeId(1));
+    assert!(matches!(nobody.toggle(), Err(RoutingError::NotFound(_))));
+}
+
+#[test]
+fn a_toggle_sees_what_the_last_poll_has_not() {
+    let fake = Fake::with(Capabilities {
+        live_events: false,
+        ..Fake::new().capabilities.clone()
+    });
+    let microphone = MicControl::new(fake.as_ref());
+    // Another program mutes it, and the graph in memory is from before.
+    let id = microphone.node().unwrap().id;
+    let volume = Volume {
+        level: 0.5,
+        muted: true,
+    };
+    fake.graph.lock().nodes.get_mut(&id).unwrap().volume = Some(volume);
+    assert_eq!(microphone.is_muted(), Ok(true));
+    assert_eq!(microphone.toggle(), Ok(false));
+    assert_eq!(microphone.adjust_volume(0.25), Ok(0.75));
+}

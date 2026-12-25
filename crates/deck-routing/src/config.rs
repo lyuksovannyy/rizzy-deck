@@ -1,0 +1,363 @@
+//! The settings of the routing engine.
+
+use crate::device::DeviceSpec;
+use crate::graph::Direction;
+use crate::rules::{DeviceRef, RoutingRule};
+use deck_core::settings::{Section, SettingDescriptor, SettingKind};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// A mixer channel that applications can play into.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    /// A short id for rules and device names: "game".
+    pub id: String,
+    /// The name to show: "Game".
+    pub name: String,
+    /// Whether its device exists.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// An existing device to use instead of creating a virtual one, by name or description; see
+    /// [`Graph::device`](crate::Graph::device). On Windows and macOS, where devices need a driver,
+    /// this is the only way to have channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl ChannelConfig {
+    /// A channel with its own virtual device.
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            device: None,
+        }
+    }
+}
+
+/// Settings section "routing": devices, rules and defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    /// Whether to create devices and apply rules at all.
+    pub enabled: bool,
+    /// What the names of the devices start with: "Rizzy Deck".
+    pub device_prefix: String,
+    /// The mixer channels.
+    pub channels: Vec<ChannelConfig>,
+    /// Create the "Rizzy Deck Stream" sink.
+    pub stream_device: bool,
+    /// Create the "Rizzy Deck Microphone" source.
+    pub microphone_device: bool,
+    /// An existing sink to use as the stream target instead. Without it, where devices need a
+    /// driver, an installed virtual cable that the microphone does not use is detected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_endpoint: Option<String>,
+    /// An existing sink that feeds the microphone, for systems that need a driver ("CABLE Input").
+    /// Without it an installed virtual cable is detected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone_sink: Option<String>,
+    /// The source on the other side of it ("CABLE Output").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone_source: Option<String>,
+    /// Rules, in order of precedence.
+    pub rules: Vec<RoutingRule>,
+    /// Send what every application plays to the microphone as well.
+    pub auto_capture: bool,
+    /// Give the deck's microphone to every application that records, besides its own source.
+    pub auto_streaming: bool,
+    /// The default output while the deck runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_sink: Option<DeviceRef>,
+    /// The default input while the deck runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_source: Option<DeviceRef>,
+    /// Put the previous defaults back on exit.
+    pub restore_defaults: bool,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        let channels = [
+            ("game", "Game"),
+            ("music", "Music"),
+            ("browser", "Browser"),
+            ("voice-chat", "Voice Chat"),
+            ("system", "System"),
+        ];
+        Self {
+            enabled: true,
+            device_prefix: "Rizzy Deck".to_owned(),
+            channels: channels.map(|(id, n)| ChannelConfig::new(id, n)).into(),
+            stream_device: true,
+            microphone_device: true,
+            stream_endpoint: None,
+            microphone_sink: None,
+            microphone_source: None,
+            rules: Vec::new(),
+            auto_capture: false,
+            auto_streaming: false,
+            default_sink: None,
+            default_source: None,
+            restore_defaults: true,
+        }
+    }
+}
+
+/// A device of the deck.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeckDevice {
+    /// The sink of a mixer channel, by its id. The mixer records its monitor.
+    Channel(String),
+    /// The sink with the stream mix, for streaming software to record.
+    Stream,
+    /// The sink the mixer plays the processed microphone into.
+    MicrophoneFeed,
+    /// The source other applications pick as their microphone.
+    Microphone,
+}
+
+impl DeckDevice {
+    /// How rules and settings refer to it. Both sides of the microphone are
+    /// [`DeviceRef::Microphone`].
+    pub fn reference(&self) -> DeviceRef {
+        match self {
+            Self::Channel(id) => DeviceRef::Channel(id.clone()),
+            Self::Stream => DeviceRef::Stream,
+            Self::MicrophoneFeed | Self::Microphone => DeviceRef::Microphone,
+        }
+    }
+}
+
+impl RoutingConfig {
+    /// The virtual devices this configuration asks for, in the order to create them. `namespace`
+    /// starts their internal names.
+    pub fn device_specs(&self, namespace: &str) -> Vec<(DeckDevice, DeviceSpec)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let namespace = node_name_part(namespace);
+        let prefix = self.device_prefix.trim();
+        let mut specs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for channel in &self.channels {
+            let id = node_name_part(&channel.id);
+            let wanted = channel.enabled && channel.device.is_none() && !id.is_empty();
+            if !wanted || !seen.insert(id.clone()) {
+                continue;
+            }
+            specs.push((
+                DeckDevice::Channel(channel.id.clone()),
+                DeviceSpec::stereo(
+                    format!("{namespace}.channel.{id}"),
+                    format!("{prefix}: {}", channel.name),
+                    Direction::Playback,
+                ),
+            ));
+        }
+        if self.stream_device && self.stream_endpoint.is_none() {
+            let name = format!("{namespace}.stream");
+            let description = format!("{prefix} Stream");
+            let spec = DeviceSpec::stereo(name, description, Direction::Playback);
+            specs.push((DeckDevice::Stream, spec));
+        }
+        let own_microphone = self.microphone_sink.is_none() && self.microphone_source.is_none();
+        if self.microphone_device && own_microphone {
+            for (device, suffix, title, direction) in [
+                (
+                    DeckDevice::MicrophoneFeed,
+                    "microphone_feed",
+                    "Microphone Feed",
+                    Direction::Playback,
+                ),
+                (
+                    DeckDevice::Microphone,
+                    "microphone",
+                    "Microphone",
+                    Direction::Recording,
+                ),
+            ] {
+                let name = format!("{namespace}.{suffix}");
+                let spec = DeviceSpec::stereo(name, format!("{prefix} {title}"), direction);
+                specs.push((device, spec));
+            }
+        }
+        specs
+    }
+
+    /// The rules in effect: the list, then what the automatic modes stand for.
+    pub fn effective_rules(&self) -> Vec<RoutingRule> {
+        let mut rules = self.rules.clone();
+        if self.auto_capture {
+            rules.push(RoutingRule::playback("*", DeviceRef::Microphone).copying());
+        }
+        if self.auto_streaming {
+            rules.push(RoutingRule::recording("*", DeviceRef::Microphone).copying());
+        }
+        rules
+    }
+}
+
+/// Keeps what is safe in the name of a node: no spaces, colons (which separate ports) or quotes.
+fn node_name_part(text: &str) -> String {
+    let safe = |c: char| match c {
+        'a'..='z' | '0'..='9' | '_' => c,
+        'A'..='Z' => c.to_ascii_lowercase(),
+        _ => '_',
+    };
+    text.trim().chars().map(safe).collect()
+}
+
+impl Section for RoutingConfig {
+    const NAME: &'static str = "routing";
+
+    fn descriptors() -> Vec<SettingDescriptor> {
+        let new = |key, title, kind| SettingDescriptor::new(Self::NAME, key, title, kind);
+        let toggle = |key, title| new(key, title, SettingKind::Toggle);
+        vec![
+            toggle("enabled", "Virtual audio devices")
+                .with_description("Create the deck's audio devices and apply routing rules.")
+                .with_keywords(["sink", "wave link", "routing"]),
+            new("device_prefix", "Device name", SettingKind::Text)
+                .with_description("What the names of the deck's devices start with."),
+            new("channels", "Mixer channels", SettingKind::List)
+                .with_description("Each channel is an output that applications can play into."),
+            toggle("stream_device", "Stream output")
+                .with_description("An output with the mix for streaming software.")
+                .with_keywords(["obs", "broadcast"]),
+            toggle("microphone_device", "Virtual microphone")
+                .with_description("A microphone with effects that other applications can pick.")
+                .with_keywords(["mic", "voicemod", "input"]),
+            new("stream_endpoint", "Stream device", SettingKind::Text)
+                .with_description("An existing output to use as the stream output."),
+            new(
+                "microphone_sink",
+                "Microphone cable input",
+                SettingKind::Text,
+            )
+            .with_description(
+                "Where to play the microphone, such as CABLE Input. Empty uses an installed cable.",
+            )
+            .with_keywords(["vb-cable", "blackhole"]),
+            new(
+                "microphone_source",
+                "Microphone cable output",
+                SettingKind::Text,
+            )
+            .with_description("What applications record from, such as CABLE Output.")
+            .with_keywords(["vb-cable", "blackhole"]),
+            new("rules", "Routing rules", SettingKind::List)
+                .with_description("Which application plays into which channel.")
+                .with_keywords(["application", "spotify", "move"]),
+            toggle("auto_capture", "Share all applications")
+                .with_description("Send the sound of every application to the virtual microphone.")
+                .with_keywords(["auto capture"]),
+            toggle("auto_streaming", "Microphone for everyone")
+                .with_description("Give the virtual microphone to every application that records.")
+                .with_keywords(["auto streaming"]),
+            new("default_sink", "Default output", SettingKind::Text).with_description(
+                "The default output while the deck runs, such as channel:system.",
+            ),
+            new("default_source", "Default input", SettingKind::Text)
+                .with_description("The default input while the deck runs, such as microphone."),
+            toggle("restore_defaults", "Restore defaults on exit")
+                .with_description("Put the previous default devices back when the deck quits."),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::MatchField;
+    use deck_core::settings::SettingsStore;
+
+    #[test]
+    fn default_devices() {
+        let specs = RoutingConfig::default().device_specs("rizzy-deck");
+        let names: Vec<_> = specs.iter().map(|(_, s)| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "rizzy_deck.channel.game",
+                "rizzy_deck.channel.music",
+                "rizzy_deck.channel.browser",
+                "rizzy_deck.channel.voice_chat",
+                "rizzy_deck.channel.system",
+                "rizzy_deck.stream",
+                "rizzy_deck.microphone_feed",
+                "rizzy_deck.microphone",
+            ]
+        );
+        assert_eq!(specs[3].1.description, "Rizzy Deck: Voice Chat");
+        assert_eq!(specs[7].1.description, "Rizzy Deck Microphone");
+        assert_eq!(specs[7].1.direction, Direction::Recording);
+    }
+
+    #[test]
+    fn existing_devices_replace_virtual_ones() {
+        let mut config = RoutingConfig {
+            stream_endpoint: Some("x".into()),
+            microphone_sink: Some("CABLE Input".into()),
+            ..Default::default()
+        };
+        config.channels.truncate(3);
+        config.channels[0].device = Some("speakers".into());
+        config.channels[1].enabled = false;
+        config
+            .channels
+            .push(ChannelConfig::new("BROWSER", "Same id"));
+        let specs = config.device_specs("t");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].0, DeckDevice::Channel("browser".into()));
+        config.enabled = false;
+        assert!(config.device_specs("t").is_empty());
+    }
+
+    #[test]
+    fn it_is_a_settings_section() {
+        let store = SettingsStore::in_memory();
+        store.register::<RoutingConfig>();
+        assert_eq!(store.get::<RoutingConfig>(), RoutingConfig::default());
+        let mut config = RoutingConfig {
+            auto_capture: true,
+            default_sink: Some(DeviceRef::Channel("system".into())),
+            ..Default::default()
+        };
+        config.rules = vec![
+            RoutingRule::playback("Spotify", DeviceRef::Channel("music".into())),
+            RoutingRule::playback("Game", DeviceRef::Stream)
+                .with_field(MatchField::Role)
+                .copying(),
+        ];
+        store.set(&config).unwrap();
+        assert_eq!(store.get::<RoutingConfig>(), config);
+        assert_eq!(config.effective_rules().len(), 3);
+        store
+            .set_value("routing.default_sink", "device:speakers")
+            .unwrap();
+        assert!(store.set_value("routing.default_sink", "nonsense").is_err());
+        for descriptor in RoutingConfig::descriptors() {
+            let id = &descriptor.id;
+            assert!(store.reset_value(id).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_short_rule_in_a_file_is_enough() {
+        let text = r#"
+            [[rules]]
+            pattern = "spotify"
+            target = "channel:music"
+        "#;
+        let config: RoutingConfig = deck_core::toml::from_str(text).unwrap();
+        let expected = RoutingRule::playback("spotify", DeviceRef::Channel("music".into()));
+        assert_eq!(config.rules, [expected]);
+    }
+}
