@@ -9,6 +9,7 @@ mod list_row;
 mod scaffold;
 mod section_header;
 mod segmented;
+mod shortcut_field;
 
 pub use empty_state::EmptyState;
 pub use keycap::Keycaps;
@@ -16,6 +17,7 @@ pub use list_row::ListRow;
 pub use scaffold::PageScaffold;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};
+pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
 
 use crate::assets::icon_path;
 use crate::theme::u;

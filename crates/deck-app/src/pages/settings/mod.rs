@@ -6,7 +6,6 @@
 
 mod appearance;
 mod control;
-mod shortcut;
 
 pub use control::SettingControl;
 

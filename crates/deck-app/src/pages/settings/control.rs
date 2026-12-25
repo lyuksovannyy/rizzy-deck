@@ -1,10 +1,9 @@
 //! The control for one setting.
 
 use super::appearance;
-use super::shortcut::{Recorded, Recorder, read, read_global};
-use crate::services::{CaptureError, Services};
+use crate::services::Services;
 use crate::theme::{self, ActiveTokens as _, text, u};
-use crate::ui::{DISABLED, Segmented, icon, number};
+use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, number};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, SettingDescriptor, SettingKind};
 use deck_core::shortcut::Shortcut;
@@ -68,7 +67,7 @@ enum Kind {
     Number(Entity<InputState>),
     Segments,
     Select(Entity<SelectState<Vec<Choice>>>),
-    Shortcut(Recorder),
+    Shortcut(Entity<ShortcutField>),
     Color(Entity<ColorPickerState>),
     List(Entity<InputState>),
     Theme,
@@ -199,7 +198,9 @@ impl SettingControl {
                 .detach();
                 Kind::Select(select)
             }
-            SettingKind::Shortcut => Kind::Shortcut(Recorder::new(cx)),
+            SettingKind::Shortcut => {
+                Kind::Shortcut(Self::shortcut_field(setting, value, window, cx))
+            }
             SettingKind::Color => Kind::Color(Self::color_picker(value, window, cx)),
             SettingKind::List => {
                 let field = cx.new(|cx| InputState::new(window, cx).placeholder("Add an entry"));
@@ -212,6 +213,39 @@ impl SettingControl {
                 Kind::List(field)
             }
         }
+    }
+
+    fn shortcut_field(
+        setting: &SettingDescriptor,
+        value: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ShortcutField> {
+        let title = setting.title.clone();
+        let shortcut = as_shortcut(value);
+        let field = cx.new(|cx| ShortcutField::new(title, shortcut, window, cx).without_error());
+        cx.subscribe(&field, |this, field, event, cx| {
+            let ShortcutFieldEvent::Changed(shortcut) = event else {
+                return;
+            };
+            let text = shortcut.map(|shortcut| shortcut.to_string());
+            this.commit(text.unwrap_or_default(), cx);
+            if let Some(error) = this.error.clone() {
+                let stored = as_shortcut(this.value(cx).as_ref());
+                field.update(cx, |field, cx| {
+                    field.set_value(stored, cx);
+                    field.set_error(Some(error), cx);
+                });
+            }
+        })
+        .detach();
+        // The row of the setting has the place for it.
+        cx.observe(&field, |this, field, cx| {
+            this.error = field.read(cx).error();
+            cx.notify();
+        })
+        .detach();
+        field
     }
 
     fn text_field(
@@ -338,7 +372,7 @@ impl SettingControl {
             Kind::Select(select) => {
                 select.update(cx, |select, cx| select.focus(window, cx));
             }
-            Kind::Shortcut(recorder) => recorder.focus_handle().focus(window, cx),
+            Kind::Shortcut(field) => field.focus_handle(cx).focus(window, cx),
             Kind::Color(picker) => picker.focus_handle(cx).focus(window, cx),
             // Each of these is drawn with this handle.
             Kind::Toggle | Kind::Slider(_) | Kind::Segments | Kind::Theme | Kind::Accent(_) => {
@@ -383,7 +417,8 @@ impl SettingControl {
                 let color = as_accent(value).map(|accent| accent.color(wanted.dark));
                 picker.read(cx).value().map(theme::to_rgb) == color
             }
-            Kind::Toggle | Kind::Segments | Kind::Shortcut(_) | Kind::List(_) | Kind::Theme => true,
+            Kind::Shortcut(field) => field.read(cx).value() == as_shortcut(value),
+            Kind::Toggle | Kind::Segments | Kind::List(_) | Kind::Theme => true,
         };
         self.shown = shows.then_some(wanted);
     }
@@ -494,92 +529,6 @@ impl SettingControl {
         cx.notify();
     }
 
-    pub(super) fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.error = None;
-        if let Kind::Shortcut(recorder) = &mut self.kind {
-            recorder.start(window, cx);
-        }
-    }
-
-    pub(super) fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        if let Kind::Shortcut(recorder) = &mut self.kind {
-            recorder.stop();
-        }
-        self.error = None;
-        cx.notify();
-    }
-
-    /// Why these keys cannot be used.
-    fn problem_with(&self, shortcut: Shortcut, cx: &App) -> Option<String> {
-        // Such a key would be taken from every other application.
-        if let Err(error) = shortcut.is_valid_global() {
-            return Some(format!("{error}."));
-        }
-        let value = self.value(cx);
-        if value.as_ref().and_then(Value::as_str) == Some(shortcut.to_string().as_str()) {
-            return None;
-        }
-        let other = Services::global(cx).shortcuts.taken_by(shortcut, None)?;
-        Some(format!("{} already has these keys.", other.title))
-    }
-
-    pub(super) fn record_keystroke(
-        &mut self,
-        keystroke: &Keystroke,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Kind::Shortcut(recorder) = &self.kind
-            && !recorder.is_global()
-        {
-            self.record(read(keystroke), window, cx);
-        }
-    }
-
-    /// Takes what the shortcuts service recorded.
-    pub(super) fn record_global(
-        &mut self,
-        result: Result<Shortcut, CaptureError>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match read_global(result) {
-            Ok(recorded) => self.record(recorded, window, cx),
-            Err(error) => {
-                log::warn!("recording in the window instead: {error}");
-                if let Kind::Shortcut(recorder) = &mut self.kind {
-                    recorder.go_on(false, window, cx);
-                }
-            }
-        }
-    }
-
-    fn record(&mut self, recorded: Recorded, window: &mut Window, cx: &mut Context<Self>) {
-        match recorded {
-            Recorded::Nothing => return,
-            Recorded::Cancel => {}
-            Recorded::Clear => self.commit("", cx),
-            Recorded::Shortcut(shortcut) => {
-                let problem = self.problem_with(shortcut, cx);
-                if let Some(problem) = problem {
-                    self.error = Some(problem.into());
-                } else {
-                    self.commit(shortcut.to_string(), cx);
-                }
-                if self.error.is_some() {
-                    if let Kind::Shortcut(recorder) = &mut self.kind
-                        && recorder.is_global()
-                    {
-                        recorder.go_on(true, window, cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        self.stop_recording(cx);
-    }
-
     fn items(&self, cx: &App) -> Vec<Value> {
         match self.value(cx) {
             Some(Value::Array(items)) => items,
@@ -675,7 +624,11 @@ impl SettingControl {
                     picker.update(cx, |picker, cx| picker.set_value(color, window, cx));
                 }
             }
-            Kind::Toggle | Kind::Segments | Kind::Shortcut(_) | Kind::List(_) | Kind::Theme => {}
+            Kind::Shortcut(field) => {
+                let shortcut = as_shortcut(value.as_ref());
+                field.update(cx, |field, cx| field.set_value(shortcut, cx));
+            }
+            Kind::Toggle | Kind::Segments | Kind::List(_) | Kind::Theme => {}
         }
     }
 
@@ -825,12 +778,7 @@ impl SettingControl {
                         .text_size(u(text::BODY)),
                 )
                 .into_any_element(),
-            Kind::Shortcut(recorder) => {
-                let shortcut = value
-                    .and_then(Value::as_str)
-                    .and_then(|text| text.parse::<Shortcut>().ok());
-                recorder.render(&title, shortcut, cx)
-            }
+            Kind::Shortcut(field) => field.clone().into_any_element(),
             Kind::Color(picker) => {
                 let color = picker.read(cx).value();
                 appearance::color_button(picker, color, false, Vec::new(), title, window, cx)
@@ -930,6 +878,10 @@ fn as_text(value: &Value) -> String {
         Value::String(text) => text.clone(),
         value => as_number(value).map_or_else(|| value.to_string(), number),
     }
+}
+
+fn as_shortcut(value: Option<&Value>) -> Option<Shortcut> {
+    value?.as_str()?.parse().ok()
 }
 
 fn as_accent(value: Option<&Value>) -> Option<Accent> {

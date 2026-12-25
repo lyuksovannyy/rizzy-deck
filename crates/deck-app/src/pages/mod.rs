@@ -9,15 +9,20 @@ pub mod macros;
 pub mod mixer;
 pub mod recorder;
 pub mod settings;
+pub mod shortcuts;
 pub mod soundpad;
 
 use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Window};
+use std::rc::Rc;
 
 /// A page of the main window.
 ///
 /// The view is made when the page is first opened in a window, and stays with the window. State
 /// that must outlive it belongs in a global that [`Self::install`] sets up. Back ends are in
 /// [`crate::services::Services`] already.
+///
+/// The view lives on, unseen, while another page is open. What costs something for as long as it is
+/// subscribed (preview frames, meters, a spectrum) starts and ends in [`Self::shown`].
 pub trait Page: Render + Sized {
     /// Identifies the page: "mixer". The command `<id>.open` opens it.
     const ID: &'static str;
@@ -36,12 +41,33 @@ pub trait Page: Render + Sized {
     /// Builds the view.
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self;
 
+    /// The page came on the screen, or another page took its place. The first call follows
+    /// [`Self::new`] at once.
+    ///
+    /// Subscribe here to what only matters while somebody looks, such as
+    /// `RecorderHandle::frames`, `Audio::subscribe_meters` and `Audio::spectrum`, and drop it when
+    /// `visible` is false. When the window closes the view is dropped instead, without a call, so
+    /// keep the subscriptions in its fields.
+    fn shown(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = (visible, window, cx);
+    }
+
     /// What gets the keyboard when the page opens. A page with key bindings of its own needs this,
     /// as an element inside its key context.
     fn initial_focus(&self) -> Option<FocusHandle> {
         None
     }
 }
+
+/// The view of a page in a window.
+pub(crate) struct OpenedPage {
+    pub view: AnyView,
+    pub focus: Option<FocusHandle>,
+    /// [`Page::shown`]
+    pub shown: ShownHook,
+}
+
+type ShownHook = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// A page as the shell knows it.
 #[derive(Clone, Copy)]
@@ -53,7 +79,7 @@ pub struct PageEntry {
     /// [`Page::ICON`]
     pub icon: &'static str,
     pub(crate) install: fn(&mut App),
-    pub(crate) build: fn(&mut Window, &mut App) -> (AnyView, Option<FocusHandle>),
+    pub(crate) build: fn(&mut Window, &mut App) -> OpenedPage,
 }
 
 impl PageEntry {
@@ -66,8 +92,13 @@ impl PageEntry {
             install: P::install,
             build: |window, cx| {
                 let page = cx.new(|cx| P::new(window, cx));
-                let focus = page.read(cx).initial_focus();
-                (page.into(), focus)
+                OpenedPage {
+                    focus: page.read(cx).initial_focus(),
+                    view: page.clone().into(),
+                    shown: Rc::new(move |visible, window, cx| {
+                        page.update(cx, |page, cx| page.shown(visible, window, cx));
+                    }),
+                }
             },
         }
     }
@@ -83,6 +114,7 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<ai::AiPage>(),
         PageEntry::of::<extensions::ExtensionsPage>(),
+        PageEntry::of::<shortcuts::ShortcutsPage>(),
         PageEntry::of::<settings::SettingsPage>(),
     ];
     PAGES
