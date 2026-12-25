@@ -4,6 +4,8 @@
 //! that (the page last shown, the size of the window) is kept here.
 
 mod main_window;
+#[cfg(any(target_os = "macos", test))]
+mod menu;
 mod notices;
 mod palette_window;
 
@@ -60,6 +62,8 @@ impl Global for Shell {}
 /// Sets up the windows and carries out the requests from now on. Opens nothing yet.
 pub fn install(requests: Receiver<Request>, cx: &mut App) {
     main_window::bind_keys(cx);
+    #[cfg(target_os = "macos")]
+    menu::install(cx);
     cx.set_app_identity(APP_ID, "rizzy-deck");
     cx.set_global(Shell {
         main: Slot::Closed,
