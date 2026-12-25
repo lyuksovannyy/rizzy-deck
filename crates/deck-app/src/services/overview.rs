@@ -4,6 +4,7 @@
 use super::state::{ServiceError, ServiceId, sentence};
 use super::{Services, Severity};
 use deck_ai::Readiness;
+use deck_radial::RadialSettings;
 use deck_sunbird::Status;
 
 /// How a service is doing.
@@ -181,6 +182,16 @@ impl Services {
             ServiceId::Macros => {
                 self.macros.engine()?;
                 working("Macros can be recorded and run.")
+            }
+            ServiceId::Radial => {
+                let store = self.radial.store()?;
+                if !self.settings.get::<RadialSettings>().enabled {
+                    return Err(ServiceError::Off(service));
+                }
+                working(match store.snapshot().menus.len() {
+                    0 => "Ready. There is no menu yet.",
+                    _ => "Menus open with their shortcuts.",
+                })
             }
             ServiceId::Ai => match self.ai.registry()?.default_provider() {
                 Ok(provider) => match provider.readiness() {

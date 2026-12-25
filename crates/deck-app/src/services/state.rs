@@ -31,6 +31,8 @@ pub enum ServiceId {
     Windows,
     /// The macro engine and its library.
     Macros,
+    /// Radial menus.
+    Radial,
     /// Language models and conversations.
     Ai,
     /// Native Shell extensions.
@@ -39,7 +41,7 @@ pub enum ServiceId {
 
 impl ServiceId {
     /// All of them, in the order of the Diagnostics page.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Recorder,
         Self::Capture,
         Self::VirtualCamera,
@@ -47,6 +49,7 @@ impl ServiceId {
         Self::Routing,
         Self::Soundpad,
         Self::Macros,
+        Self::Radial,
         Self::Input,
         Self::Windows,
         Self::Shortcuts,
@@ -71,6 +74,7 @@ impl ServiceId {
             Self::Input => "Simulated input",
             Self::Windows => "Focused window",
             Self::Macros => "Macros",
+            Self::Radial => "Radial menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
         }

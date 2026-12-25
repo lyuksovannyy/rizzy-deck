@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod extensions;
 pub mod macros;
 pub mod mixer;
+pub mod radial;
 pub mod recorder;
 pub mod settings;
 pub mod shortcuts;
@@ -113,6 +114,7 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<mixer::MixerPage>(),
         PageEntry::of::<soundpad::SoundpadPage>(),
         PageEntry::of::<macros::MacrosPage>(),
+        PageEntry::of::<radial::RadialPage>(),
         PageEntry::of::<ai::AiPage>(),
         PageEntry::of::<extensions::ExtensionsPage>(),
         PageEntry::of::<shortcuts::ShortcutsPage>(),
