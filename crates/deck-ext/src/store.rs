@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use deck_core::fs::{load_json, save_json};
+use deck_core::fs::{SetAside, load_json_or_set_aside, save_json};
 use deck_core::paths::Paths;
 use serde::{Deserialize, Serialize};
 
@@ -69,30 +69,32 @@ pub struct Store {
     data: PathBuf,
     state_file: PathBuf,
     state: State,
+    set_aside: Option<SetAside>,
 }
 
 impl Store {
     /// Opens the store below the app's directories, making them if needed.
+    ///
+    /// A damaged state file is kept under another name, and every extension is off: without a
+    /// readable state nothing third-party runs. One that cannot be read at all is an error, because
+    /// the next change would replace it.
     pub fn open(paths: &Paths) -> Result<Self, ExtError> {
         let state_file = paths.config_dir.join("extensions.json");
-        let state = match load_json(&state_file) {
-            Ok(state) => state,
-            Err(error) => {
-                // Without a readable state nothing third-party runs, which is the safe reading.
-                if !error.is_not_found() {
-                    log::warn!("extensions: {error}; treating every extension as disabled");
-                }
-                State::default()
-            }
-        };
+        let (state, set_aside) = load_json_or_set_aside(&state_file)?.or_default();
         let store = Self {
             extensions: paths.data_subdir("extensions")?,
             data: paths.data_subdir("extension-data")?,
             state_file,
             state,
+            set_aside,
         };
         store.clear_leftovers();
         Ok(store)
+    }
+
+    /// The state file that was there, if it was damaged.
+    pub fn set_aside(&self) -> Option<&SetAside> {
+        self.set_aside.as_ref()
     }
 
     /// The directory extensions are installed in.
@@ -413,6 +415,30 @@ mod tests {
             "{}",
             error(3)
         );
+    }
+
+    #[test]
+    fn a_damaged_state_is_kept_and_not_written_over() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Paths::with_root(root.path())
+            .config_dir
+            .join("extensions.json");
+        let damaged = r#"{"extensions": {"demo": {"enabled": true,"#;
+        deck_core::fs::write_atomic(&state, damaged).unwrap();
+        let mut s = store(root.path());
+        let aside = s.set_aside().unwrap().clone();
+        assert_eq!(aside.file, state);
+        write_extension(&s.directory().join("demo"), json!({}));
+        let manifest = Manifest::load(&s.directory().join("demo")).unwrap();
+        assert_eq!(s.status(&manifest, false), Status::Disabled);
+        s.enable(&manifest).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside.kept).unwrap(), damaged);
+        assert!(store(root.path()).set_aside().is_none());
+
+        // What cannot be read at all may be fine: nothing is written over it.
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        assert!(Store::open(&Paths::with_root(root.path())).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use deck_core::fs::{FsError, save_json};
+use deck_core::fs::{FsError, SetAside, save_json};
 use nsh_core::storage::{StorageBackend, StorageChange};
 use nsh_engine::FileStorage;
 
@@ -33,13 +33,16 @@ pub(crate) struct ExtensionData {
 }
 
 impl ExtensionData {
-    pub(crate) fn open(dir: PathBuf) -> Self {
-        Self {
+    /// Also returns the settings file that was there, if it was damaged.
+    pub(crate) fn open(dir: PathBuf) -> (Self, Option<SetAside>) {
+        let (values, set_aside) = Values::open(dir.join("settings.json"));
+        let data = Self {
             storage_dir: dir.join("nsh"),
-            values: Mutex::new(Values::open(dir.join("settings.json"))),
+            values: Mutex::new(values),
             writing: Mutex::default(),
             entries: Mutex::new(Entries::Unopened),
-        }
+        };
+        (data, set_aside)
     }
 
     /// The directory Native Shell is told to keep the app's data in.
@@ -111,7 +114,7 @@ mod tests {
         let manifest = crate::Manifest::parse(&manifest_json(settings).to_string()).unwrap();
         let set = |key: &str| StorageChange::Set(key.to_owned(), "secret".to_owned());
 
-        let data = ExtensionData::open(dir.clone());
+        let (data, _) = ExtensionData::open(dir.clone());
         data.write(set("a")).unwrap();
         data.values()
             .set(&manifest.settings, "on", Some(json!(true)))
