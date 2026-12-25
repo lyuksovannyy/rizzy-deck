@@ -287,6 +287,25 @@ mod tests {
         }
     }
 
+    /// Listens to the default output for a second. Plays and keeps nothing.
+    #[test]
+    #[ignore = "needs a sound server with an output"]
+    fn the_real_output_gives_its_sound() {
+        let heard = |devices: &DeviceList| {
+            heard_output(devices, |_| false, &DeviceSelection::Default).cloned()
+        };
+        let desktop = start(Box::new(deck_audio::CpalBackend::new()), heard).unwrap();
+        let mut length = Duration::ZERO;
+        while length < Duration::from_secs(1) {
+            let chunk = desktop
+                .chunks
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let frames = chunk.samples().len() / usize::from(chunk.format().channels.max(1));
+            length += Duration::from_secs(1) * frames as u32 / chunk.format().sample_rate;
+        }
+    }
+
     #[test]
     fn it_follows_the_output() {
         let default = Arc::new(Mutex::new("speakers"));
