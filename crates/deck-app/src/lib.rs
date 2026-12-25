@@ -36,6 +36,7 @@
 //! | `macros` | [`Macros`](services::Macros) | The macro library, its engine and triggers | Macros |
 //! | `ai` | [`Ai`](services::Ai) | Providers, conversations, the prompt that waits | AI |
 //! | `extensions` | [`Extensions`](services::Extensions) | The extension host | Extensions |
+//! | `emoji` | [`Emoji`](services::Emoji) | What was picked in the emoji picker | the emoji picker and its page |
 //! | `finder` | [`Finder`](services::Finder) | The palette's search engine and calculator | the palette |
 //!
 //! [`services`] tells in which order they start and stop. A view follows a service by bridging its
@@ -64,6 +65,7 @@ pub mod assets;
 pub mod bridge;
 pub mod cli;
 pub mod commands;
+pub mod emoji;
 pub mod ipc;
 pub mod keys;
 pub mod logging;
