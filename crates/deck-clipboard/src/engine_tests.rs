@@ -1,0 +1,591 @@
+use super::*;
+use crate::backend::fake::Fake;
+use crate::content::PNG;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::TempDir;
+
+struct Setup {
+    dir: TempDir,
+    fake: Fake,
+    engine: Engine,
+    time: Arc<AtomicU64>,
+    focused: Arc<Mutex<Option<SourceApp>>>,
+}
+
+impl Setup {
+    fn new(config: Config) -> Self {
+        Self::at(tempfile::tempdir().unwrap(), config)
+    }
+
+    fn at(dir: TempDir, config: Config) -> Self {
+        let time = Arc::new(AtomicU64::new(1_000_000));
+        let focused = Arc::new(Mutex::new(None));
+        let options = Options {
+            clock: {
+                let time = time.clone();
+                Box::new(move || time.load(Ordering::Relaxed))
+            },
+            focused: {
+                let focused = focused.clone();
+                Box::new(move || focused.lock().clone())
+            },
+            ..Options::new(dir.path().join("clipboard"), config)
+        };
+        let (engine, aside) = Engine::open(options).unwrap();
+        assert_eq!(aside, None);
+        let fake = Fake::new();
+        engine.attach(Arc::new(fake.clone())).unwrap();
+        Self {
+            dir,
+            fake,
+            engine,
+            time,
+            focused,
+        }
+    }
+
+    /// Quits and starts again.
+    fn again(self, config: Config) -> Self {
+        let Self { dir, engine, .. } = self;
+        drop(engine);
+        Self::at(dir, config)
+    }
+
+    fn copy(&self, text: &str) {
+        self.time.fetch_add(1, Ordering::Relaxed);
+        self.fake.copy(Content::text(text));
+    }
+
+    fn list(&self) -> Vec<Arc<Entry>> {
+        self.engine.snapshot().tabs[0].entries.clone()
+    }
+
+    fn pins(&self) -> Vec<Arc<Entry>> {
+        self.engine.snapshot().tabs[0].pinned.clone()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.list().iter().map(|entry| entry.text.clone()).collect()
+    }
+
+    fn files(&self) -> Vec<String> {
+        let blobs = self.dir.path().join("clipboard/blobs");
+        let files = blobs.read_dir().unwrap().flatten();
+        files
+            .map(|file| file.file_name().into_string().unwrap())
+            .collect()
+    }
+
+    fn index(&self) -> PathBuf {
+        self.dir.path().join("clipboard/index.json")
+    }
+}
+
+/// An image of one color.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 40]));
+    let mut data = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut data, image::ImageFormat::Png).unwrap();
+    data.into_inner()
+}
+
+#[test]
+fn what_is_copied_is_kept_once_with_the_newest_on_top() {
+    let setup = Setup::new(Config::default());
+    let events = setup.engine.subscribe();
+    for text in ["one", "two", "one", "  \n "] {
+        setup.copy(text);
+    }
+    assert_eq!(setup.texts(), ["one", "two"]);
+    assert_eq!(setup.list()[0].copies, 2);
+    assert_eq!(events.drain().filter(|e| *e == Event::Changed).count(), 3);
+}
+
+#[test]
+fn every_format_comes_back_as_it_was() {
+    let setup = Setup::new(Config::default());
+    let rich = Content::text("bold")
+        .with(HTML, *b"<b>bold</b>")
+        .with(content::RTF, *b"{\\rtf1 \\b bold}")
+        .with("chromium/x-web-custom-data", *b"\0\xff\x01");
+    setup
+        .fake
+        .copy(rich.clone().with("application/x-unknown", *b"?"));
+    let long = "a long text\n".repeat(5000);
+    setup.fake.copy(Content::text(long.clone()));
+    let image = Content::new().with(PNG, png(1200, 300));
+    setup.fake.copy(image.clone());
+    let files = Content::new().with(URIS, uris_of(&["/tmp/a b", "/tmp/c"]).into_bytes());
+    setup.fake.copy(files.clone());
+
+    let setup = setup.again(Config::default());
+    let list = setup.list();
+    let kinds: Vec<Kind> = list.iter().map(|entry| entry.kind).collect();
+    assert_eq!(kinds, [Kind::Files, Kind::Image, Kind::Text, Kind::Text]);
+    let content = |index: usize| setup.engine.content_of(&list[index]).unwrap();
+
+    assert_eq!(content(3), rich);
+    assert!(list[3].is_formatted());
+    assert_eq!(content(2), Content::text(long.clone()));
+    assert!(!list[2].is_whole());
+    assert_eq!(setup.engine.text_of(&list[2]).unwrap(), long);
+    assert_eq!(content(1), image);
+    let picture = list[1].picture.as_ref().unwrap();
+    assert_eq!((picture.width, picture.height), (1200, 300));
+    let thumbnail = setup.engine.thumbnail(&list[1]).unwrap().unwrap();
+    let thumbnail = image::load_from_memory(&thumbnail).unwrap();
+    assert_eq!((thumbnail.width(), thumbnail.height()), (640, 160));
+    assert_eq!(content(0).files(), files.files());
+    assert_eq!(list[0].text, "/tmp/a b\n/tmp/c");
+    assert_eq!(content(0).plain_text().unwrap(), "/tmp/a b\n/tmp/c");
+}
+
+#[test]
+fn secrets_are_not_even_read() {
+    let setup = Setup::new(Config::default());
+    let secret = Content::text("hunter2");
+    setup
+        .fake
+        .copy_as(secret.clone(), true, None, Selection::Clipboard);
+    let marked = secret.clone().with(content::KDE_SECRET, *b"secret");
+    setup.fake.copy(marked.clone());
+    assert_eq!(setup.texts(), [""; 0]);
+    assert_eq!(setup.fake.asked(), [""; 0]);
+    assert_eq!(setup.engine.status().skipped, None);
+    // Not when the user pins the clipboard either.
+    setup.fake.copy_as(secret, true, None, Selection::Clipboard);
+    let refused = setup.engine.capture().unwrap_err();
+    assert!(matches!(
+        refused,
+        ClipboardError::NotKept(Skipped::Sensitive)
+    ));
+    setup.engine.flush();
+    assert_eq!(setup.files(), [""; 0]);
+}
+
+#[test]
+fn ignored_applications_are_not_read() {
+    let setup = Setup::new(Config::default());
+    let app = |name: &str, id: &str| SourceApp {
+        name: name.into(),
+        ids: vec![id.into()],
+    };
+    *setup.focused.lock() = Some(app("KeePassXC", "org.keepassxc.KeePassXC"));
+    setup.copy("hunter2");
+    assert_eq!(setup.fake.asked(), [""; 0]);
+
+    // What the system says about the owner counts more than who has the focus.
+    let owner = Some(app("Editor", "editor"));
+    let text = Content::text("a line");
+    setup.fake.copy_as(text, false, owner, Selection::Clipboard);
+    *setup.focused.lock() = Some(app("Firefox", "firefox"));
+    setup.copy("a page");
+    let list = setup.list();
+    assert_eq!(setup.texts(), ["a page", "a line"]);
+    assert_eq!(list[0].app.as_deref(), Some("Firefox"));
+    assert_eq!(list[1].app.as_deref(), Some("Editor"));
+}
+
+#[test]
+fn a_pause_ends_by_itself_and_outlives_a_restart() {
+    let setup = Setup::new(Config::default());
+    setup.engine.pause(None).unwrap();
+    setup.copy("not this");
+    assert_eq!(
+        setup.engine.status().skipped.map(|(why, _)| why),
+        Some(Skipped::Paused)
+    );
+    let setup = setup.again(Config::default());
+    assert_eq!(setup.engine.status().paused, Some(Pause { until: None }));
+    setup.copy("nor this");
+    setup.engine.resume().unwrap();
+    setup.copy("this");
+    setup.engine.pause(Some(Duration::from_secs(60))).unwrap();
+    setup.copy("not now");
+    setup.time.fetch_add(60, Ordering::Relaxed);
+    setup.copy("again");
+    assert_eq!(setup.texts(), ["again", "this"]);
+    assert_eq!(setup.engine.status().paused, None);
+}
+
+#[test]
+fn a_pause_that_is_over_ends_without_a_copy() {
+    let setup = Setup::new(Config::default());
+    let events = setup.engine.subscribe();
+    setup.engine.pause(Some(Duration::from_secs(1))).unwrap();
+    setup.time.fetch_add(2, Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_secs(5);
+    while setup.engine.status().paused.is_some() && Instant::now() < until {
+        let _ = events.recv_deadline(until);
+    }
+    assert_eq!(setup.engine.status().paused, None);
+}
+
+#[test]
+fn limits_hold_for_new_entries_and_when_they_change() {
+    let mut config = Config::default();
+    config.limits.entries = 3;
+    config.keep.max_text = 10;
+    let setup = Setup::new(config.clone());
+    for text in ["a", "b", "c", "d", "longer than that"] {
+        setup.copy(text);
+    }
+    assert_eq!(setup.texts(), ["d", "c", "b"]);
+    assert_eq!(
+        setup.engine.status().skipped.map(|(why, _)| why),
+        Some(Skipped::TooLarge)
+    );
+    let oldest = setup.list()[2].id;
+    setup.engine.set_pinned(&[oldest], true);
+    config.limits.entries = 1;
+    setup.engine.configure(config).unwrap();
+    assert_eq!(setup.texts(), ["d"]);
+    assert_eq!(setup.pins().len(), 1);
+}
+
+#[test]
+fn the_budget_deletes_the_files_of_old_images() {
+    let mut config = Config::default();
+    let one = png(300, 300).len() as u64;
+    config.limits.bytes = one * 5;
+    let setup = Setup::new(config);
+    for width in 300..310 {
+        let image = Content::new().with(PNG, png(width, 300));
+        setup.fake.copy(image);
+    }
+    setup.engine.flush();
+    let left = setup.list().len();
+    assert!((1..=5).contains(&left), "{left}");
+    assert!(setup.engine.status().size <= one * 5);
+    // An image of this size is its own thumbnail, or has one more file for it.
+    assert!(setup.files().len() <= left * 2);
+}
+
+#[test]
+fn kinds_that_are_not_wanted_are_left_alone() {
+    let mut config = Config::default();
+    config.keep.images = false;
+    config.keep.formatted = false;
+    let setup = Setup::new(config);
+    setup.fake.copy(Content::new().with(PNG, png(2, 2)));
+    let html = Content::text("text").with(HTML, *b"<b>text</b>");
+    setup.fake.copy(html);
+    let list = setup.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        setup.engine.content_of(&list[0]).unwrap(),
+        Content::text("text")
+    );
+}
+
+#[test]
+fn the_primary_selection_is_watched_only_when_asked_for() {
+    let select = |setup: &Setup| {
+        let text = Content::text("selected");
+        setup.fake.copy_as(text, false, None, Selection::Primary);
+    };
+    let setup = Setup::new(Config::default());
+    select(&setup);
+    assert_eq!(setup.texts(), [""; 0]);
+    let config = Config {
+        primary: true,
+        ..Config::default()
+    };
+    setup.engine.configure(config).unwrap();
+    select(&setup);
+    assert_eq!(setup.texts(), ["selected"]);
+}
+
+#[test]
+fn links_dragged_from_a_browser_are_text() {
+    let setup = Setup::new(Config::default());
+    let link = Content::new()
+        .with(URIS, *b"https://a.example/\r\n")
+        .with("text/x-moz-url", *b"x");
+    setup.fake.copy(link);
+    let list = setup.list();
+    assert_eq!(list[0].kind, Kind::Link);
+    assert_eq!(list[0].text, "https://a.example/");
+}
+
+#[test]
+fn removed_entries_keep_their_files_until_the_undo_is_gone() {
+    let setup = Setup::new(Config::default());
+    setup.fake.copy(Content::new().with(PNG, png(900, 900)));
+    let id = setup.list()[0].id;
+    let removed = setup.engine.remove(&[id]);
+    setup.engine.flush();
+    assert_eq!(setup.files().len(), 2);
+    setup.engine.restore(removed);
+    assert_eq!(setup.list().len(), 1);
+    assert!(setup.engine.content(id).is_ok());
+    drop(setup.engine.remove(&[id]));
+    setup.engine.flush();
+    assert_eq!(setup.files(), [""; 0]);
+}
+
+#[test]
+fn clearing_deletes_the_files_even_while_a_view_shows_them() {
+    let setup = Setup::new(Config::default());
+    setup.fake.copy(Content::new().with(PNG, png(900, 900)));
+    setup.fake.copy(Content::new().with(PNG, png(900, 800)));
+    let pinned = setup.list()[0].id;
+    setup.engine.set_pinned(&[pinned], true);
+    let shown = setup.engine.snapshot();
+    setup.engine.clear(None, false);
+    assert_eq!(setup.files().len(), 2, "the pinned image and its thumbnail");
+    assert!(setup.engine.content(pinned).is_ok());
+    setup.engine.clear(None, true);
+    assert_eq!(setup.files(), [""; 0]);
+    assert!(
+        !std::fs::read_to_string(setup.index())
+            .unwrap()
+            .contains("image/png")
+    );
+    assert!(setup.engine.content_of(&shown.tabs[0].pinned[0]).is_err());
+}
+
+#[test]
+fn texts_are_edited_and_noted() {
+    let setup = Setup::new(Config::default());
+    let html = Content::text("old").with(HTML, *b"<b>old</b>");
+    setup.fake.copy(html);
+    setup.copy("#102030");
+    let id = setup.list()[1].id;
+    setup.engine.set_note(id, "  a note ").unwrap();
+    setup.engine.edit(id, "https://new.example").unwrap();
+    let entry = setup.list()[1].clone();
+    assert_eq!((entry.kind, entry.note.as_str()), (Kind::Link, "a note"));
+    assert_eq!(
+        setup.engine.content(id).unwrap(),
+        Content::text("https://new.example")
+    );
+    assert!(setup.engine.edit(id, "  ").is_err());
+    // Another entry with the same text goes.
+    setup.engine.edit(id, "#102030").unwrap();
+    assert_eq!(setup.texts(), ["#102030"]);
+    assert!(setup.list()[0].color.is_some());
+
+    setup.fake.copy(Content::new().with(PNG, png(2, 2)));
+    let image = setup.list()[0].id;
+    assert!(setup.engine.edit(image, "text").is_err());
+    assert!(setup.engine.edit(EntryId(99), "text").is_err());
+}
+
+#[test]
+fn entries_are_merged_in_the_given_order() {
+    let setup = Setup::new(Config::default());
+    for text in ["one", "two", "three"] {
+        setup.copy(text);
+    }
+    let list = setup.list();
+    let ids = [list[2].id, list[0].id];
+    setup.engine.merge(&ids, "\n").unwrap();
+    assert_eq!(setup.texts()[0], "one\nthree");
+    assert_eq!(setup.texts().len(), 4);
+    assert!(setup.engine.merge(&ids[..1], "\n").is_err());
+
+    for files in [&["/a", "/b"][..], &["/b", "/c"]] {
+        setup
+            .fake
+            .copy(Content::new().with(URIS, uris_of(files).into_bytes()));
+    }
+    let list = setup.list();
+    setup.engine.merge(&[list[1].id, list[0].id], "\n").unwrap();
+    assert_eq!(setup.list()[0].kind, Kind::Files);
+    assert_eq!(setup.texts()[0], "/a\n/b\n/c");
+}
+
+#[test]
+fn the_clipboard_is_pinned_even_during_a_pause() {
+    let setup = Setup::new(Config::default());
+    assert!(matches!(setup.engine.capture(), Err(ClipboardError::Empty)));
+    setup.engine.pause(None).unwrap();
+    setup.copy("this one");
+    let id = setup.engine.capture().unwrap();
+    setup.engine.set_pinned(&[id], true);
+    assert_eq!(setup.pins()[0].text, "this one");
+    assert_eq!(setup.engine.capture().unwrap(), id);
+}
+
+#[test]
+fn pins_and_tabs_are_there_after_a_restart() {
+    let setup = Setup::new(Config::default());
+    for text in ["a", "b", "c"] {
+        setup.copy(text);
+    }
+    let list = setup.list();
+    setup.engine.set_pinned(&[list[2].id, list[1].id], true);
+    setup.engine.move_pin(list[1].id, -1);
+    let work = setup.engine.add_tab("Work").unwrap();
+    setup.engine.put_in(&[list[0].id], work, false).unwrap();
+    let before = setup.engine.snapshot().tabs;
+    let setup = setup.again(Config::default());
+    assert_eq!(setup.engine.snapshot().tabs, before);
+    setup.copy("d");
+    assert!(setup.list()[0].id > list[0].id, "ids are not used again");
+}
+
+#[test]
+#[cfg(unix)]
+fn the_files_are_for_their_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let setup = Setup::new(Config::default());
+    setup.fake.copy(Content::new().with(PNG, png(2, 2)));
+    setup.engine.pause(None).unwrap();
+    setup.engine.flush();
+    let dir = setup.dir.path().join("clipboard");
+    let mut seen = 0;
+    for (path, expected) in [(dir.clone(), 0o700), (dir.join("blobs"), 0o700)] {
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), expected);
+        for file in path.read_dir().unwrap().flatten() {
+            if file.path().is_file() {
+                assert_eq!(mode(&file.path()), 0o600, "{:?}", file.path());
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen >= 3, "{seen}");
+}
+
+#[test]
+fn in_memory_nothing_is_on_disk() {
+    let setup = Setup::new(Config::default());
+    setup.copy("on disk");
+    setup.fake.copy(Content::new().with(PNG, png(2, 2)));
+    setup.engine.flush();
+    assert!(setup.index().exists());
+    let config = Config {
+        in_memory: true,
+        ..Config::default()
+    };
+    setup.engine.configure(config.clone()).unwrap();
+    setup.copy("in memory");
+    setup.fake.copy(Content::new().with(PNG, png(3, 3)));
+    setup.engine.flush();
+    assert!(!setup.index().exists());
+    assert_eq!(setup.files(), [""; 0]);
+    assert_eq!(setup.list().len(), 4);
+    for entry in setup.list() {
+        assert!(!setup.engine.content_of(&entry).unwrap().is_empty());
+    }
+
+    // Back again, everything is written.
+    setup.engine.configure(Config::default()).unwrap();
+    let setup = setup.again(config.clone());
+    assert_eq!(setup.list().len(), 4);
+    assert!(!setup.index().exists());
+    let setup = setup.again(config);
+    assert_eq!(setup.list().len(), 0);
+}
+
+#[test]
+fn a_damaged_index_is_set_aside_with_its_files() {
+    let setup = Setup::new(Config::default());
+    setup.fake.copy(Content::new().with(PNG, png(900, 900)));
+    let index = setup.index();
+    let Setup { dir, engine, .. } = setup;
+    drop(engine);
+    let good = std::fs::read_to_string(&index).unwrap();
+    std::fs::write(&index, &good[..good.len() / 2]).unwrap();
+
+    let options = || Options::new(dir.path().join("clipboard"), Config::default());
+    let (engine, aside) = Engine::open(options()).unwrap();
+    let aside = aside.unwrap();
+    assert_eq!(aside.file, index);
+    assert_eq!(
+        std::fs::read_to_string(&aside.kept).unwrap(),
+        good[..good.len() / 2]
+    );
+    engine.add(Content::text("new"), None).unwrap();
+    drop(engine);
+    let (engine, aside) = Engine::open(options()).unwrap();
+    assert_eq!(aside, None);
+    assert_eq!(engine.snapshot().tabs[0].entries.len(), 1);
+    let blobs = dir.path().join("clipboard/blobs");
+    assert_eq!(blobs.read_dir().unwrap().count(), 2);
+}
+
+#[test]
+fn a_newer_index_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index.json");
+    let newer = r#"{"version": 99, "history": "something else"}"#;
+    std::fs::write(&index, newer).unwrap();
+    let opened = Engine::open(Options::new(dir.path(), Config::default()));
+    assert!(matches!(opened, Err(ClipboardError::Newer(99))));
+    assert_eq!(std::fs::read_to_string(&index).unwrap(), newer);
+}
+
+#[test]
+fn an_entry_whose_file_is_gone_is_dropped() {
+    let setup = Setup::new(Config::default());
+    setup.copy("text");
+    setup.fake.copy(Content::new().with(PNG, png(900, 900)));
+    setup.engine.flush();
+    for file in setup.files() {
+        std::fs::remove_file(setup.dir.path().join("clipboard/blobs").join(file)).unwrap();
+    }
+    let image = setup.list()[0].clone();
+    assert!(setup.engine.content_of(&image).is_err());
+    let setup = setup.again(Config::default());
+    assert_eq!(setup.texts(), ["text"]);
+}
+
+#[test]
+fn a_history_that_cannot_be_saved_says_so_once() {
+    let setup = Setup::new(Config::default());
+    let index = setup.index();
+    // A directory in its place cannot be replaced.
+    std::fs::create_dir_all(index.join("in-the-way")).unwrap();
+    let events = setup.engine.subscribe();
+    let failed = |event: &Event| matches!(event, Event::NotSaved(_));
+    setup.copy("a");
+    setup.engine.flush();
+    setup.copy("b");
+    setup.engine.flush();
+    assert_eq!(events.drain().filter(failed).count(), 1);
+    std::fs::remove_dir_all(&index).unwrap();
+    setup.engine.flush();
+    assert!(events.drain().any(|event| event == Event::Saved));
+    let setup = setup.again(Config::default());
+    assert_eq!(setup.texts(), ["b", "a"]);
+}
+
+#[test]
+fn pins_travel_in_a_file() {
+    let setup = Setup::new(Config::default());
+    setup.copy("text");
+    setup.fake.copy(Content::new().with(PNG, png(20, 10)));
+    let ids: Vec<EntryId> = setup.list().iter().map(|entry| entry.id).collect();
+    setup.engine.set_note(ids[1], "mine").unwrap();
+    let file = setup.dir.path().join("pins.json");
+    assert_eq!(setup.engine.export(&file, &ids).unwrap(), 2);
+
+    let other = Setup::new(Config::default());
+    other.copy("text");
+    assert_eq!(other.engine.import(&file).unwrap(), 2);
+    assert_eq!(other.engine.import(&file).unwrap(), 0);
+    let pins = other.pins();
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins[0].kind, Kind::Image);
+    assert_eq!(pins[0].picture.as_ref().unwrap().width, 20);
+    assert_eq!(other.texts(), [""; 0], "the pinned one is the same");
+
+    for foreign in ["not json", "{}", r#"{"format":"other","version":1}"#] {
+        std::fs::write(&file, foreign).unwrap();
+        let error = other.engine.import(&file).unwrap_err();
+        assert!(matches!(error, ClipboardError::Import(_)), "{error}");
+    }
+}
+
+#[test]
+fn a_clipboard_that_goes_away_is_reported() {
+    let setup = Setup::new(Config::default());
+    let events = setup.engine.subscribe();
+    assert_eq!(setup.engine.status().backend, Some("test"));
+    setup.fake.lose();
+    assert!(events.drain().any(|event| matches!(event, Event::Lost(_))));
+    assert_eq!(setup.engine.status().backend, None);
+}
