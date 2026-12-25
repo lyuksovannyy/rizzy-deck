@@ -194,6 +194,9 @@ impl Page for ExtensionsPage {
             }
         })
         .detach();
+        // It shows files that were damaged.
+        let problems = services.diagnostics.subscribe();
+        bridge::deliver(problems, cx, |_: &mut Self, _, cx| cx.notify()).detach();
         // These need the window, which the bridge does not have.
         let pages = services.extensions.pages();
         cx.spawn_in(window, async move |this, cx| {
@@ -887,6 +890,7 @@ impl Render for ExtensionsPage {
                 .flex()
                 .flex_col()
                 .children(self.render_not_installed(cx))
+                .children(Self::render_damaged(cx))
                 .child(div().flex_1().min_h_0().child(content));
             PageScaffold::new(Self::TITLE)
                 .when(self.listed.is_ok(), |this| {

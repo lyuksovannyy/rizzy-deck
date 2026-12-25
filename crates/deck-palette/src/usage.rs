@@ -71,19 +71,19 @@ struct State {
 }
 
 impl UsageStore {
-    /// Loads `path`. A file that is missing or broken starts empty. `None` keeps everything in
-    /// memory.
+    /// Loads `path`. A file that is missing or damaged starts empty, and the damaged one is kept
+    /// under another name. `None` keeps everything in memory, as does a file that cannot be read.
     pub fn open(path: Option<PathBuf>) -> Self {
-        let file = path.as_ref().map(fs::load_json::<File>);
-        let file = match file {
-            Some(Ok(file)) => file,
-            Some(Err(error)) => {
-                if !error.is_not_found() {
-                    log::warn!("{error}; the palette forgets which rows were used");
+        let (path, file) = match path {
+            None => (None, File::default()),
+            Some(path) => match fs::load_json_or_set_aside::<File>(&path) {
+                Ok(loaded) => (Some(path), loaded.or_default().0),
+                Err(error) => {
+                    // The next save would replace a file that may be fine.
+                    log::warn!("{error}; the palette does not remember what is used this time");
+                    (None, File::default())
                 }
-                File::default()
-            }
-            None => File::default(),
+            },
         };
         let inner = Arc::new(Inner {
             path,

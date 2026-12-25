@@ -5,8 +5,8 @@ use super::{
 };
 use crate::assets::{Assets, icon_path};
 use crate::services::sentence;
-use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
-use crate::ui::{ICON_GAP, ROW_INSET, SectionHeader, icon};
+use crate::theme::{ActiveTokens as _, Tokens, text, u};
+use crate::ui::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon, row_frame};
 use deck_ext::{ExtensionInfo, ExtensionState};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Icon;
@@ -51,17 +51,17 @@ pub(super) fn picture(info: &ExtensionInfo, size: f32, color: Hsla) -> AnyElemen
 impl Listed {
     /// The state in a word, and its color on a row that is `selected` or not.
     fn state(&self, selected: bool, tokens: &Tokens) -> (&'static str, Hsla) {
-        // The usual ones are too weak on a selection.
-        let (quiet, asks) = if selected {
-            (tokens.text_secondary, tokens.text)
+        // The usual one is too weak on a selection.
+        let quiet = if selected {
+            tokens.text_secondary
         } else {
-            (tokens.text_tertiary, tokens.accent_text)
+            tokens.text_tertiary
         };
         match &self.info.state {
             ExtensionState::Enabled if self.health.rests_for.is_some() => ("Paused", tokens.danger),
             ExtensionState::Enabled => ("On", quiet),
             ExtensionState::Disabled => ("Off", quiet),
-            ExtensionState::NeedsApproval => ("Needs approval", asks),
+            ExtensionState::NeedsApproval => ("Needs approval", tokens.warning),
             ExtensionState::Broken(_) => ("Broken", tokens.danger),
         }
     }
@@ -143,7 +143,7 @@ impl ExtensionsPage {
         let developer = self.render_row(
             Choice::Developer,
             "Write an extension".into(),
-            36.0,
+            ListRow::COMPACT,
             icon("code-xml", 16.0, color).into_any_element(),
             developer,
             full,
@@ -237,8 +237,14 @@ impl ExtensionsPage {
                             .aria_label(state)
                             .test_support()
                             .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(u(4.0))
                             .text_size(u(text::SMALL))
                             .text_color(state_color)
+                            .when(info.state == ExtensionState::NeedsApproval, |this| {
+                                this.child(icon("triangle-alert", 12.0, state_color))
+                            })
                             .child(state),
                     ),
             )
@@ -256,10 +262,10 @@ impl ExtensionsPage {
             )
             .into_any_element();
         let label = format!("{name}, {state}").into();
-        self.render_row(choice, label, 52.0, picture, body, full, cx)
+        self.render_row(choice, label, ListRow::TWO_LINES, picture, body, full, cx)
     }
 
-    /// A row like [`crate::ui::ListRow`], with room for two lines and a focus of its own.
+    /// A row like a [`ListRow`], with room for two lines and a focus of its own.
     #[expect(clippy::too_many_arguments, reason = "the parts of a row")]
     fn render_row(
         &mut self,
@@ -278,19 +284,8 @@ impl ExtensionsPage {
         };
         let selected = self.selected == choice;
         let tokens = cx.tokens();
-        let ring = tokens.accent;
         // Alone on the page, nothing beside the list shows which row is the selected one.
-        let (rest, hovered, pressed) = if selected && !full {
-            (
-                tokens.selected,
-                tokens.selected_hover,
-                tokens.selected_pressed,
-            )
-        } else {
-            (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed)
-        };
-        div()
-            .id(SharedString::from(id))
+        row_frame(div().id(SharedString::from(id)), selected && !full, tokens)
             .role(Role::ListBoxOption)
             .aria_label(label)
             .aria_selected(selected)
@@ -303,13 +298,6 @@ impl ExtensionsPage {
             .items_center()
             .gap(u(ICON_GAP))
             .px(u(ROW_INSET))
-            .rounded(px(radius::CONTROL))
-            .border_1()
-            .border_color(ring.opacity(0.0))
-            .bg(rest)
-            .hover(|style| style.bg(hovered))
-            .active(|style| style.bg(pressed))
-            .focus_visible(|style| style.border_color(ring))
             .child(picture)
             .child(body)
             .when(full, |this| {

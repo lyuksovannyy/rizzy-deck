@@ -100,13 +100,6 @@ pub(super) fn parse_moment(text: &str) -> Option<f64> {
     Some(seconds)
 }
 
-/// An error of a back end as a sentence: with a capital and a full stop.
-pub(super) fn sentence(text: &str) -> String {
-    let mut chars = text.trim().trim_end_matches('.').chars();
-    let first = chars.next().into_iter().flat_map(char::to_uppercase);
-    first.chain(chars).chain(['.']).collect()
-}
-
 /// The first symbol of a text, with everything that belongs to it: skin tones, joined emoji, flags.
 pub(super) fn first_symbol(text: &str) -> Option<String> {
     const JOINER: char = '\u{200d}';

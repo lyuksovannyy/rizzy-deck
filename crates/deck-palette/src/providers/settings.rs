@@ -115,6 +115,11 @@ fn shown(kind: &SettingKind, value: &Value) -> Option<String> {
                 unit => format!("{number} {unit}"),
             }
         }
+        (SettingKind::Entries, Value::Array(entries)) => match entries.len() {
+            0 => String::new(),
+            1 => "1 entry".into(),
+            count => format!("{count} entries"),
+        },
         (_, Value::String(text)) => text.clone(),
         _ => return None,
     };

@@ -1,6 +1,6 @@
 //! What to tell the user when there is no answer, and what can be done about it.
 
-use crate::services::AiServiceError;
+use crate::services::{AiServiceError, sentence};
 use deck_ai::{AiError, HarnessKind, TimeoutKind};
 use gpui_kit::SharedString;
 
@@ -111,6 +111,17 @@ impl Failure {
                 } else {
                     sentence(reason)
                 },
+                vec![settings],
+            ),
+            AiError::NotRestrictable { provider, note } => Self::new(
+                format!("{provider} needs your permission"),
+                note.clone(),
+                vec![settings],
+            ),
+            AiError::UnencryptedKey { provider } => Self::new(
+                format!("The key of {provider} was not sent"),
+                "Its address starts with http://, so others on the network could read the key. Use \
+                 an https:// address, or allow it in the provider's settings.",
                 vec![settings],
             ),
             AiError::Http {
@@ -255,20 +266,6 @@ fn sign_in(kind: HarnessKind) -> (&'static str, &'static str) {
             (kind.program(), " and sign in")
         }
     }
-}
-
-/// The message with a capital letter and a full stop.
-pub(super) fn sentence(message: &str) -> String {
-    let message = message.trim();
-    let mut chars = message.chars();
-    let mut text: String = match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => return String::new(),
-    };
-    if !text.ends_with(['.', '!', '?', '\u{2026}', ':', '}']) {
-        text.push('.');
-    }
-    text
 }
 
 /// The command an installation hint contains, if it has one: the part between backticks, or what

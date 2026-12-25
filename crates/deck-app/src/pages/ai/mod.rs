@@ -7,7 +7,6 @@
 //! - [`answer`]: the view inside the palette.
 
 pub mod answer;
-mod args;
 mod choose;
 mod composer;
 mod failure;
@@ -356,16 +355,16 @@ impl AiPage {
                      detected automatically.",
                 )
                 .action(
-                    parts::primary("ai-setup", "Open Providers")
+                    parts::primary("ai-setup", "Open providers")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_providers(cx))),
                 )
                 .into_any_element()
             } else {
-                let mut text = "Conversations are saved on this computer.".to_owned();
+                let mut text = "Chats are saved on this computer.".to_owned();
                 if let Some(name) = choose::provider_name(hub, session) {
                     text.push_str(&format!(" Questions are sent to {name}."));
                 }
-                EmptyState::new("sparkles", "New conversation", text)
+                EmptyState::new("sparkles", "New chat", text)
                     .action(
                         div()
                             .flex()
@@ -431,7 +430,7 @@ impl Render for AiPage {
             let title = &session.conversation().title;
             match title.split_whitespace().collect::<Vec<_>>().join(" ") {
                 title if !title.is_empty() => title.into(),
-                _ if session.is_blank() => "New conversation".into(),
+                _ if session.is_blank() => "New chat".into(),
                 _ => "Untitled".into(),
             }
         };
@@ -444,9 +443,9 @@ impl Render for AiPage {
         } else {
             if single {
                 let label = if self.list_open {
-                    "Hide conversations"
+                    "Hide chats"
                 } else {
-                    "Show conversations"
+                    "Show chats"
                 };
                 page = page.action(
                     Button::new("ai-show-list")

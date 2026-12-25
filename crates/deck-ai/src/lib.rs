@@ -91,7 +91,11 @@ pub use conversation::{
     Conversation, ConversationError, ConversationId, ConversationStore, ConversationSummary, Turn,
 };
 pub use error::{AiError, TimeoutKind};
-pub use harness::{Detector, HarnessKind, Install, OutputFormat, ToolAccess};
+pub use harness::{
+    Detector, HarnessKind, Install, OutputFormat, ToolAccess, check_command_line,
+    join_command_line, split_command_line,
+};
+pub use http::sends_in_clear;
 pub use registry::{Provider, Readiness, Registry};
 pub use secrets::{ApiKey, KeySource, Secrets, SecretsError};
 pub use settings::{

@@ -1,6 +1,7 @@
 //! What every service has in common: its name, its errors, and a place for its back end.
 
 use deck_core::bus::Bus;
+use deck_core::text::sentence;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -116,28 +117,6 @@ impl ServiceError {
             Self::Unavailable { service, .. } => *service,
         }
     }
-}
-
-/// `text` with a capital and a full stop.
-pub(crate) fn sentence(text: &str) -> String {
-    let text = text.trim();
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    // Names that are written small stay so.
-    let mut result: String = if ["ffmpeg", "rizzy-deck"]
-        .iter()
-        .any(|name| text.starts_with(name))
-    {
-        text.to_owned()
-    } else {
-        first.to_uppercase().chain(chars).collect()
-    };
-    if !result.ends_with(['.', '!', '?', '\u{2026}']) {
-        result.push('.');
-    }
-    result
 }
 
 /// Locks even when another thread panicked while it held the lock: the state behind the locks of

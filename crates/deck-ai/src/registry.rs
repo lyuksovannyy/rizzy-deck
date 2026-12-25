@@ -331,7 +331,9 @@ mod tests {
             registry.configure(settings.clone());
             seen.push(id);
         }
-        assert_eq!(seen.len(), 3 + HarnessKind::ALL.len(), "{seen:?}");
+        // Gemini cannot be limited to reading, so it waits for the user's permission.
+        assert_eq!(seen.len(), 3 + HarnessKind::ALL.len() - 1, "{seen:?}");
+        assert!(!seen.contains(&"gemini".to_owned()));
     }
 
     #[test]

@@ -62,6 +62,24 @@ pub enum AiError {
         /// What is wrong.
         reason: String,
     },
+    /// The key would go over the network unencrypted, which the settings do not allow.
+    #[error(
+        "the key of {provider} was not sent: its address starts with http://, so others on the \
+         network could read it"
+    )]
+    UnencryptedKey {
+        /// The provider's name.
+        provider: String,
+    },
+    /// The tool cannot be held to the access the settings give it, so it is not started.
+    #[error("{provider} was not started. {note}")]
+    NotRestrictable {
+        /// The provider's name.
+        provider: String,
+        /// Why, and what to choose instead, see
+        /// [`HarnessKind::access_note`](crate::HarnessKind::access_note).
+        note: String,
+    },
     /// The server answered with an error status, or reported one inside an answer.
     #[error("the server answered {status}: {message}")]
     Http {

@@ -559,8 +559,8 @@ impl ExtensionsPage {
                 );
                 Note {
                     id: "needs-approval",
-                    icon: "shield-alert",
-                    color: tokens.accent_text,
+                    icon: "triangle-alert",
+                    color: tokens.warning,
                     title: "It changed and asks for more permissions".into(),
                     text: "It stays off until you allow them.".into(),
                     action: Some(review.into_any_element()),

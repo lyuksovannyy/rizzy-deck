@@ -1,6 +1,8 @@
 //! The control for one setting.
 
 use super::appearance;
+use super::entries::{EntryKind, EntryList};
+use super::linked::{self, DeviceSetting, Owner};
 use crate::services::Services;
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, number, percent};
@@ -12,6 +14,7 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -112,6 +115,13 @@ enum Kind {
     Shortcut(Entity<ShortcutField>),
     Color(Entity<ColorPickerState>),
     List(Entity<InputState>),
+    /// The entries of a table, below the text of the setting.
+    Entries(Entity<EntryList>),
+    /// Another page has the editor.
+    Linked(Owner),
+    Device(DeviceSetting),
+    /// Entries that nobody has an editor for.
+    Unknown,
     Theme,
     Accent(Entity<ColorPickerState>),
 }
@@ -176,9 +186,20 @@ impl SettingControl {
         match setting.id.as_str() {
             "appearance.theme" => return Kind::Theme,
             "appearance.accent" => return Kind::Accent(Self::color_picker(value, window, cx)),
-            _ => {}
+            id => {
+                if let Some(owner) = Owner::of(id) {
+                    return Kind::Linked(owner);
+                }
+                if let Some(device) = DeviceSetting::of(id) {
+                    return Kind::Device(device);
+                }
+            }
         }
         match &setting.kind {
+            SettingKind::Entries => match EntryKind::of(&setting.id) {
+                Some(kind) => Kind::Entries(cx.new(|cx| EntryList::new(kind, cx))),
+                None => Kind::Unknown,
+            },
             SettingKind::Toggle => Kind::Toggle,
             SettingKind::Text => Kind::Text(Self::text_field(value, false, "", window, cx)),
             SettingKind::Secret => Kind::Text(Self::text_field(value, true, "Not set", window, cx)),
@@ -393,6 +414,11 @@ impl SettingControl {
         picker
     }
 
+    /// Whether it needs a line of its own, below the text of the setting.
+    pub fn is_wide(&self) -> bool {
+        matches!(self.kind, Kind::Entries(_))
+    }
+
     /// What is wrong with the last value entered.
     pub fn error(&self) -> Option<SharedString> {
         self.error.clone()
@@ -428,8 +454,16 @@ impl SettingControl {
             }
             Kind::Shortcut(field) => field.focus_handle(cx).focus(window, cx),
             Kind::Color(picker) => picker.focus_handle(cx).focus(window, cx),
+            Kind::Entries(list) => list.update(cx, |list, cx| list.focus(window, cx)),
+            Kind::Unknown => {}
             // Each of these is drawn with this handle.
-            Kind::Toggle | Kind::Slider(_) | Kind::Segments | Kind::Theme | Kind::Accent(_) => {
+            Kind::Toggle
+            | Kind::Slider(_)
+            | Kind::Segments
+            | Kind::Linked(_)
+            | Kind::Device(_)
+            | Kind::Theme
+            | Kind::Accent(_) => {
                 self.focus.focus(window, cx);
             }
         }
@@ -472,7 +506,14 @@ impl SettingControl {
                 picker.read(cx).value().map(theme::to_rgb) == color
             }
             Kind::Shortcut(field) => field.read(cx).value() == as_shortcut(value),
-            Kind::Toggle | Kind::Segments | Kind::List(_) | Kind::Theme => true,
+            Kind::Toggle
+            | Kind::Segments
+            | Kind::List(_)
+            | Kind::Entries(_)
+            | Kind::Linked(_)
+            | Kind::Device(_)
+            | Kind::Unknown
+            | Kind::Theme => true,
         };
         self.shown = shows.then_some(wanted);
     }
@@ -675,7 +716,15 @@ impl SettingControl {
                 let shortcut = as_shortcut(value.as_ref());
                 field.update(cx, |field, cx| field.set_value(shortcut, cx));
             }
-            Kind::Toggle | Kind::Segments | Kind::List(_) | Kind::Theme => {}
+            // It draws what the store has, too.
+            Kind::Entries(list) => list.update(cx, |_, cx| cx.notify()),
+            Kind::Toggle
+            | Kind::Segments
+            | Kind::List(_)
+            | Kind::Linked(_)
+            | Kind::Device(_)
+            | Kind::Unknown
+            | Kind::Theme => {}
         }
     }
 
@@ -886,6 +935,76 @@ impl SettingControl {
                     )
                     .into_any_element()
             }
+            Kind::Entries(list) => div()
+                .flex_1()
+                .min_w_0()
+                .child(list.clone())
+                .into_any_element(),
+            Kind::Linked(owner) => {
+                let owner = *owner;
+                self.focus_scope(false)
+                    .flex()
+                    .items_center()
+                    .gap(u(12.0))
+                    .child(
+                        div()
+                            .max_w(u(WIDTH))
+                            .truncate()
+                            .text_color(tokens.text_secondary)
+                            .child(linked::summary(&self.setting.id, cx)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("open-{id}")))
+                            .outline()
+                            .small()
+                            .accessibility_label(format!("{title}: {}", owner.button()))
+                            .child(div().text_size(u(text::BODY)).child(owner.button()))
+                            .on_click(move |_, _, cx| owner.open(cx)),
+                    )
+                    .into_any_element()
+            }
+            Kind::Device(device) => {
+                let (device, stored) = (*device, value.cloned());
+                let name = device.name(value, cx);
+                let this = cx.weak_entity();
+                self.focus_scope(false)
+                    .max_w(u(WIDTH))
+                    .child(
+                        Button::new(id)
+                            .outline()
+                            .w_full()
+                            .dropdown_caret(true)
+                            .accessibility_label(format!("{title}: {name}"))
+                            .child(div().text_size(u(text::BODY)).truncate().child(name))
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                                let menu = menu.max_h(px(400.0)).scrollable(true);
+                                let choices = device.choices(stored.as_ref(), cx);
+                                choices.into_iter().fold(menu, |menu, (choice, name)| {
+                                    let this = this.clone();
+                                    let is_stored = choice.as_deref()
+                                        == stored.as_ref().and_then(Value::as_str);
+                                    let choose =
+                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                            // Fails only while the window is being closed.
+                                            let _ = this.update(cx, |this, cx| match &choice {
+                                                Some(value) => this.commit(value.clone(), cx),
+                                                None => this.reset(cx),
+                                            });
+                                        };
+                                    menu.item(
+                                        PopupMenuItem::new(name)
+                                            .checked(is_stored)
+                                            .on_click(choose),
+                                    )
+                                })
+                            }),
+                    )
+                    .into_any_element()
+            }
+            Kind::Unknown => div()
+                .text_color(tokens.text_secondary)
+                .child("Only in the settings file")
+                .into_any_element(),
             Kind::Theme => {
                 let appearance = Services::global(cx).settings.get::<Appearance>();
                 appearance::theme_picker(&appearance, &self.focus, cx)
@@ -953,11 +1072,14 @@ impl Render for SettingControl {
                 cx.notify();
             });
         }
-        let changed = self.values.is_default(&self.setting.id) == Some(false);
+        // Its own page resets a linked one, and to lose a list takes more than a click.
+        let can_reset = !matches!(self.kind, Kind::Linked(_) | Kind::Entries(_));
+        let changed = can_reset && self.values.is_default(&self.setting.id) == Some(false);
         let control = self.render_kind(value.as_ref(), window, cx);
         let color = cx.tokens().text_secondary;
         div()
             .max_w_full()
+            .when(self.is_wide(), |this| this.w_full())
             .flex()
             .items_center()
             .gap(u(8.0))

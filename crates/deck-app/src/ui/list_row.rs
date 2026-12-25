@@ -1,5 +1,5 @@
 use super::{DISABLED, ICON_GAP, ROW_INSET, icon};
-use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -9,6 +9,29 @@ use std::path::Path;
 use std::sync::Arc;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The background, edge and focus ring of a row in a list, the same in every list: the current row
+/// has the tint of the accent whether or not the list has the keyboard, and the ring shows the
+/// latter. For rows that hold more than a [`ListRow`] can.
+pub fn row_frame(row: Stateful<Div>, selected: bool, tokens: &Tokens) -> Stateful<Div> {
+    let ring = tokens.accent;
+    let (rest, hovered, pressed) = if selected {
+        (
+            tokens.selected,
+            tokens.selected_hover,
+            tokens.selected_pressed,
+        )
+    } else {
+        (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed)
+    };
+    row.rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(ring.opacity(0.0))
+        .bg(rest)
+        .hover(move |style| style.bg(hovered))
+        .active(move |style| style.bg(pressed))
+        .focus_visible(move |style| style.border_color(ring))
+}
 
 /// A row of a list: icon, title, subtitle and something at the right end.
 ///
@@ -40,6 +63,11 @@ pub struct ListRow {
 impl ListRow {
     /// The usual height, in design pixels.
     pub const HEIGHT: f32 = 40.0;
+
+    /// The height in a list beside what it selects, in design pixels.
+    pub const COMPACT: f32 = 36.0;
+    /// The height there of a row with a second line.
+    pub const TWO_LINES: f32 = 52.0;
 
     /// A row with a title.
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Self {

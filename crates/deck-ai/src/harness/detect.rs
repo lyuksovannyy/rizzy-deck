@@ -151,6 +151,7 @@ impl Detector {
             path: path.to_owned(),
             args: vec!["--version".into()],
             path_var: self.path_var(),
+            env: Vec::new(),
             dir: None,
             stdin: None,
         };

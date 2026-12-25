@@ -27,7 +27,8 @@ pub(super) fn save(services: &Services) -> bool {
             true
         }
         Err(error) => {
-            let is_news = diagnostics.of(ServiceId::Settings).is_empty();
+            let known = diagnostics.of(ServiceId::Settings);
+            let is_news = known.iter().all(|problem| problem.key != SAVE);
             let problem = format!("The settings are not saved: {error}");
             diagnostics.report(
                 Diagnostic::warning(ServiceId::Settings, SAVE, problem.as_str()).with_fix(

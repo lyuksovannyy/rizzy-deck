@@ -11,8 +11,8 @@ use std::sync::Arc;
 /// Tells the shortcut that is in effect for a command, as the user may have changed it.
 pub type ShortcutOf = Arc<dyn Fn(&CommandId) -> Option<Shortcut> + Send + Sync>;
 
-/// Everything in the [`CommandRegistry`] that runs without arguments, since there is no way to give
-/// any here. The ids of its rows are "command:" and the command's id.
+/// Everything in the [`CommandRegistry`] that can run on its own: a row has no
+/// [arguments](Command::needs_args) to give. The ids of its rows are "command:" and the command's id.
 pub struct CommandsProvider {
     registry: CommandRegistry,
     shortcut_of: Option<ShortcutOf>,

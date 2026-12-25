@@ -6,8 +6,11 @@
 
 mod appearance;
 mod control;
+mod entries;
+mod linked;
 
 pub use control::{SettingControl, SettingValues};
+pub(crate) use entries::{EntryForm, EntryFormEvent};
 
 use super::Page;
 use crate::bridge;
@@ -19,7 +22,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, ListRow, PageScaffold, ROW_INSET, SearchField, SectionHeader,
 };
-use deck_core::settings::SettingDescriptor;
+use deck_core::settings::{General, Section as _, SettingDescriptor};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -34,6 +37,23 @@ const HIGHLIGHT: Duration = Duration::from_secs(2);
 /// The width of the page, in design pixels, below which the sections are above the settings instead
 /// of beside them.
 const STACKED_BELOW: f32 = 560.0;
+
+/// The sections in the order of the page: the application, then the features as in the sidebar.
+const SECTIONS: [&str; 13] = [
+    "general",
+    "appearance",
+    "palette",
+    "calculator",
+    "recorder",
+    "capture",
+    "virtual_camera",
+    "sunbird",
+    "audio",
+    "routing",
+    "soundpad",
+    "input",
+    "ai",
+];
 
 /// The settings that were asked for before a page existed to show them.
 #[derive(Default)]
@@ -120,10 +140,7 @@ impl Page for SettingsPage {
         let descriptors = services.settings.all_descriptors();
         let mut this = Self {
             search,
-            section: descriptors
-                .first()
-                .map(|setting| setting.section.clone())
-                .unwrap_or_default(),
+            section: General::NAME.to_owned(),
             descriptors,
             controls: HashMap::new(),
             scroll: ScrollHandle::new(),
@@ -216,6 +233,11 @@ impl SettingsPage {
                 sections.push(&setting.section);
             }
         }
+        // Those of extensions and the like keep their order, at the end.
+        sections.sort_by_key(|section| {
+            let place = SECTIONS.iter().position(|known| known == section);
+            place.unwrap_or(SECTIONS.len())
+        });
         sections
     }
 
@@ -228,6 +250,7 @@ impl SettingsPage {
         let control = self.control(&setting.id, window, cx)?;
         let tokens = cx.tokens();
         let highlighted = self.highlighted.as_ref() == Some(&setting.id);
+        let wide = control.read(cx).is_wide();
         let (error, note, disabled) = {
             let control = control.read(cx);
             let disabled = control.unavailable(cx).is_some();
@@ -287,7 +310,12 @@ impl SettingsPage {
                             )
                         }),
                 )
-                .child(control),
+                .child(
+                    div()
+                        .max_w_full()
+                        .when(wide, |this| this.w_full())
+                        .child(control),
+                ),
         )
     }
 }
@@ -433,7 +461,7 @@ impl Render for SettingsPage {
                                             }),
                                         )
                                     } else {
-                                        this.w(u(168.0))
+                                        this.w(u(188.0))
                                             .h_full()
                                             .overflow_y_scroll()
                                             .flex_col()

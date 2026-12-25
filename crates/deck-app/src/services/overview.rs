@@ -1,8 +1,8 @@
 //! How every service is doing, the ones that work included: for the Diagnostics page, and for the
 //! welcome.
 
-use super::state::{ServiceError, ServiceId, sentence};
-use super::{Services, Severity};
+use super::state::{ServiceError, ServiceId};
+use super::{Services, Severity, sentence};
 use deck_ai::Readiness;
 use deck_radial::RadialSettings;
 use deck_sunbird::Status;

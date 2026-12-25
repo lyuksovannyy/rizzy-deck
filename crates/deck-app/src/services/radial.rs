@@ -15,8 +15,8 @@
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::shortcuts::{OwnedShortcut, ShortcutEvent, ShortcutOwner};
-use super::state::{ServiceError, ServiceId, Slot, sentence};
-use super::{Lifecycle, Request, STOP_LIMIT, Shortcuts};
+use super::state::{ServiceError, ServiceId, Slot};
+use super::{Lifecycle, Request, STOP_LIMIT, Shortcuts, sentence};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Selector, Sender};

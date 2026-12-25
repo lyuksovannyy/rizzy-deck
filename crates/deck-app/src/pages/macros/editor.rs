@@ -9,7 +9,7 @@ use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use super::record::{RecordEvent, RecordPanel};
 use super::{Redo, TestRun, Undo};
-use crate::services::{BindingHealth, BindingId, Services, Trial};
+use crate::services::{BindingHealth, BindingId, Services, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent,
@@ -2128,17 +2128,4 @@ fn id_of(path: &ActionPath) -> String {
         }
     }
     id
-}
-
-/// `text` with a capital and a full stop.
-pub(super) fn sentence(text: &str) -> String {
-    let mut chars = text.trim().chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    let mut text: String = first.to_uppercase().chain(chars).collect();
-    if !text.ends_with(['.', '!', '?']) {
-        text.push('.');
-    }
-    text
 }

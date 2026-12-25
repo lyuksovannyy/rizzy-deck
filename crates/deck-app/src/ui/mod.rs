@@ -21,7 +21,7 @@ mod undo_bar;
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
 pub use keycap::Keycaps;
-pub use list_row::ListRow;
+pub use list_row::{ListRow, row_frame};
 pub use page_action::{Weight, page_action};
 pub use scaffold::PageScaffold;
 pub use search_field::SearchField;

@@ -31,6 +31,8 @@ pub enum Lack {
     Program,
     /// The address or the command, which nobody has entered yet.
     Field,
+    /// The user's permission for what cannot be prevented. The row to give it says why.
+    Permission,
     /// Something else.
     Other,
 }
@@ -216,7 +218,7 @@ pub struct Hub {
     asleep: Option<(Receiver<Job>, Sender<Done>)>,
     sessions: HashMap<ConversationId, Entity<Session>>,
     current: Entity<Session>,
-    /// New conversations with a text that was typed and not sent, the latest last.
+    /// New chats with a text that was typed and not sent, the latest last.
     unsent: Vec<Entity<Session>>,
     list: Vec<ConversationSummary>,
     listed: bool,
@@ -381,9 +383,7 @@ impl Hub {
         let _ = self.files.send(Job::List);
         let store = self.services.ai.conversations().clone();
         if let Err(error) = history::start(store, work, report) {
-            self.services
-                .notify
-                .error("Conversations cannot be saved", error);
+            self.services.notify.error("Chats cannot be saved", error);
         }
     }
 
@@ -426,14 +426,11 @@ impl Hub {
                     .partition_point(|known| known.updated_ms > summary.updated_ms);
                 self.list.insert(place, summary);
             }
-            Done::NotSaved(error) => self
-                .services
-                .notify
-                .error("The conversation was not saved", error),
+            Done::NotSaved(error) => self.services.notify.error("The chat was not saved", error),
             Done::NotDeleted(error) => {
                 self.services
                     .notify
-                    .error("The conversation was not deleted", error);
+                    .error("The chat was not deleted", error);
                 let _ = self.files.send(Job::List);
             }
         }
@@ -535,10 +532,9 @@ impl Hub {
     pub fn rename(&mut self, id: &ConversationId, title: &str, cx: &mut Context<Self>) {
         match self.sessions.get(id) {
             Some(session) if session.read(cx).is_unreadable() => {
-                self.services.notify.error(
-                    "The conversation was not renamed",
-                    "Its file could not be read.",
-                );
+                self.services
+                    .notify
+                    .error("The chat was not renamed", "Its file could not be read.");
                 return;
             }
             Some(session) => session.update(cx, |session, cx| session.rename(title, cx)),
@@ -892,11 +888,16 @@ fn look(services: &Services) -> Found {
                     lack: match error {
                         AiError::MissingKey { env, .. } => Lack::Key(env.clone().into()),
                         AiError::NotInstalled { .. } => Lack::Program,
+                        AiError::NotRestrictable { .. } | AiError::UnencryptedKey { .. } => {
+                            Lack::Permission
+                        }
                         _ => Lack::Other,
                     },
                     brief: match error {
                         AiError::MissingKey { .. } => "Needs an API key".into(),
                         AiError::NotInstalled { .. } => "Not installed".into(),
+                        AiError::NotRestrictable { .. } => "Needs your permission".into(),
+                        AiError::UnencryptedKey { .. } => "Address is not encrypted".into(),
                         _ => "Not set up".into(),
                     },
                     failure: Failure::of(error, Some(&config.id), &name),

@@ -37,6 +37,8 @@ pub(crate) struct Program {
     pub args: Vec<OsString>,
     /// The `PATH` for the child.
     pub path_var: Option<OsString>,
+    /// More variables, on top of the deck's own.
+    pub env: Vec<(&'static str, String)>,
     pub dir: Option<PathBuf>,
     pub stdin: Option<String>,
 }
@@ -77,6 +79,9 @@ pub(crate) fn run(
         .stderr(Stdio::piped());
     if let Some(path) = &program.path_var {
         command.env("PATH", path);
+    }
+    for (name, value) in &program.env {
+        command.env(name, value);
     }
     if let Some(dir) = &program.dir {
         command.current_dir(dir);
@@ -269,6 +274,7 @@ mod tests {
             path: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             path_var: None,
+            env: Vec::new(),
             dir: None,
             stdin: None,
         }

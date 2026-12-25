@@ -1,11 +1,25 @@
 //! Putting the rows of all providers in order.
 
 use crate::item::{Item, Section};
+use crate::providers::CALCULATION_EXAMPLE;
 use crate::query::ALIAS_SCORE;
 use std::collections::HashMap;
 
 /// How many rows the "Recent" section has at most.
 const MAX_RECENT: usize = 8;
+
+/// What the palette offers before anything is typed. The ids are those of rows; ones that there are
+/// no rows for are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Start {
+    /// The rows under "Suggestions", in this order. Those that were used are under "Recent" instead.
+    pub suggested: Vec<String>,
+    /// The rows that come first in their own section, in this order.
+    pub first: Vec<String>,
+    /// What the ids of rows start with that are too many or too special to list. They are found by
+    /// typing, and shown once they were used.
+    pub unlisted: Vec<String>,
+}
 
 /// Orders rows for display.
 ///
@@ -14,14 +28,15 @@ const MAX_RECENT: usize = 8;
 /// [`Section`]). Rows with a fixed place, such as the fallbacks, neither count nor are cut. A section
 /// with a row of at least [`ALIAS_SCORE`], whose alias was typed exactly, is above even an answer.
 ///
-/// With `is_empty`, for an empty query, the most used rows move to a section of their own, and
-/// settings and search engines are only shown there.
+/// With `start`, for an empty query, the most used rows move to a section of their own, and
+/// settings and search engines are only shown there. The rest is as [`Start`] says, and then by name.
 pub fn rank(
     items: impl IntoIterator<Item = Item>,
     boosts: &HashMap<String, f64>,
     limit: usize,
-    is_empty: bool,
+    start: Option<&Start>,
 ) -> Vec<Item> {
+    let is_empty = start.is_some();
     let mut unique: Vec<Item> = Vec::new();
     let mut positions: HashMap<String, usize> = HashMap::new();
     for mut item in items {
@@ -45,8 +60,23 @@ pub fn rank(
     };
     // Sorting is stable, so rows with equal scores in the end stay as their provider gave them,
     // except for those without any order, which go by name.
-    if is_empty {
-        unique.sort_by_cached_key(|item| item.title.to_lowercase());
+    if let Some(start) = start {
+        let place = |list: &[String], item: &Item| {
+            let found = list.iter().position(|id| *id == item.id);
+            found.unwrap_or(list.len())
+        };
+        unique.retain(|item| {
+            item.score > 0.0 || !start.unlisted.iter().any(|id| item.id.starts_with(id))
+        });
+        unique.sort_by_cached_key(|item| {
+            let (suggested, first) = (place(&start.suggested, item), place(&start.first, item));
+            (suggested, first, item.title.to_lowercase())
+        });
+        for item in &mut unique {
+            if item.score == 0.0 && start.suggested.contains(&item.id) {
+                item.section = Section::Suggestions;
+            }
+        }
     }
     unique.sort_by(better);
 
@@ -62,6 +92,10 @@ pub fn rank(
             _ if is_empty && matches!(item.section, Section::Settings | Section::Web) => {}
             _ => middle.push(item),
         }
+    }
+    // Whoever uses the palette knows what it can do.
+    if is_empty && !top.is_empty() {
+        middle.retain(|item| item.id != CALCULATION_EXAMPLE);
     }
     middle.truncate(limit.saturating_sub(if is_empty { top.len() } else { 0 }));
     top.sort_by_key(|item| item.section.order());
@@ -110,10 +144,10 @@ mod tests {
             item("c2", Commands, 60.0),
             item("answer", Answer, 0.0),
         ];
-        let ranked = rank(items.clone(), &HashMap::new(), 10, false);
+        let ranked = rank(items.clone(), &HashMap::new(), 10, None);
         assert_eq!(ids(&ranked), ["answer", "a1", "a2", "c2", "c1", "fallback"]);
         // The limit cuts the worst rows, not the last ones.
-        let ranked = rank(items, &HashMap::new(), 3, false);
+        let ranked = rank(items, &HashMap::new(), 3, None);
         assert_eq!(ids(&ranked), ["answer", "a1", "c2", "c1", "fallback"]);
     }
 
@@ -126,7 +160,7 @@ mod tests {
             item("c1", Commands, 50.0),
             item("c2", Commands, ALIAS_SCORE),
         ];
-        let ranked = rank(items, &HashMap::new(), 10, false);
+        let ranked = rank(items, &HashMap::new(), 10, None);
         // The section stays in one piece.
         assert_eq!(ids(&ranked), ["c2", "c1", "answer", "url", "a1"]);
     }
@@ -141,12 +175,12 @@ mod tests {
                 item("used", Commands, score),
             ]
         };
-        let ranked = rank(rows(70.0), &boosts, 10, false);
+        let ranked = rank(rows(70.0), &boosts, 10, None);
         assert_eq!(ids(&ranked), ["exact", "used", "other"]);
-        let ranked = rank(rows(50.0), &boosts, 10, false);
+        let ranked = rank(rows(50.0), &boosts, 10, None);
         assert_eq!(ids(&ranked), ["exact", "other", "used"]);
         let untracked = rows(70.0).map(Item::untracked);
-        let ranked = rank(untracked, &boosts, 10, false);
+        let ranked = rank(untracked, &boosts, 10, None);
         assert_eq!(ids(&ranked), ["exact", "other", "used"]);
     }
 
@@ -162,9 +196,56 @@ mod tests {
             item("cmd z", Commands, 0.0),
             item("cmd c", Commands, 0.0),
         ];
-        let ranked = rank(items, &boosts, 10, true);
+        let ranked = rank(items, &boosts, 10, Some(&Start::default()));
         assert_eq!(ids(&ranked), ["set 2", "app b", "cmd c", "cmd z", "app a"]);
         assert_eq!(ranked[1].section, Section::Recent);
+    }
+
+    #[test]
+    fn an_empty_query_starts_with_what_is_suggested() {
+        let list = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let start = Start {
+            suggested: list(&["z", CALCULATION_EXAMPLE, "gone", "b"]),
+            first: list(&["page 2", "page 1"]),
+            unlisted: list(&["voice "]),
+        };
+        let rows = || {
+            [
+                item("a", Commands, 0.0),
+                item("b", Commands, 0.0),
+                item("page 1", Commands, 0.0),
+                item("page 2", Commands, 0.0),
+                item("voice 1", Commands, 0.0),
+                item("voice 2", Commands, 0.0),
+                item("z", Commands, 0.0),
+                item("app", Applications, 0.0),
+                item(CALCULATION_EXAMPLE, Section::Suggestions, 0.0),
+            ]
+        };
+        let ranked = rank(rows(), &HashMap::new(), 20, Some(&start));
+        let expected = [
+            "z",
+            CALCULATION_EXAMPLE,
+            "b",
+            "page 2",
+            "page 1",
+            "a",
+            "app",
+        ];
+        assert_eq!(ids(&ranked), expected);
+        let suggested = ranked.iter().filter(|i| i.section == Section::Suggestions);
+        assert_eq!(suggested.count(), 3);
+
+        // Once something was used, that comes first, and the example has done its job.
+        let boosts = HashMap::from([("voice 2".to_owned(), 5.0), ("z".to_owned(), 9.0)]);
+        let ranked = rank(rows(), &boosts, 20, Some(&start));
+        assert_eq!(
+            ids(&ranked),
+            ["z", "voice 2", "b", "page 2", "page 1", "a", "app"]
+        );
+        // While typing, all of it is found.
+        let ranked = rank(rows(), &HashMap::new(), 20, None);
+        assert_eq!(ranked.len(), rows().len());
     }
 
     #[test]
@@ -174,7 +255,7 @@ mod tests {
             item("b", Commands, 2.0),
             item("a", Commands, 3.0),
         ];
-        let ranked = rank(items, &HashMap::new(), 10, false);
+        let ranked = rank(items, &HashMap::new(), 10, None);
         assert_eq!(ids(&ranked), ["a", "b"]);
         assert_eq!(ranked[0].score, 3.0);
     }

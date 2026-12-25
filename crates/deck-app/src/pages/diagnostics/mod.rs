@@ -4,7 +4,9 @@
 mod problems;
 
 pub use problems::Indicator;
-pub(crate) use problems::{failures, from_failure, header, header_link, open, place, row};
+pub(crate) use problems::{
+    failures, from_failure, header, header_link, open, open_file, place, row,
+};
 
 use super::Page;
 use super::shortcuts::labeled;

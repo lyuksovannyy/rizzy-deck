@@ -27,8 +27,8 @@ use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, Keycaps, PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable,
-    UndoBar, Weight, icon, page_action,
+    EmptyState, Keycaps, ListRow, PageScaffold, ROW_INSET, Removed, SearchField, Switch,
+    Unavailable, UndoBar, Weight, icon, page_action, row_frame,
 };
 use deck_core::platform::Platform;
 use deck_macros::{
@@ -54,8 +54,8 @@ const SINGLE_BELOW: f32 = 640.0;
 const LIST_WIDTH: f32 = 272.0;
 /// The heights of a macro in the list: with its name and keys, and with a line about how it is run
 /// and where.
-const ROW: f32 = 36.0;
-const TALL_ROW: f32 = 52.0;
+const ROW: f32 = ListRow::COMPACT;
+const TALL_ROW: f32 = ListRow::TWO_LINES;
 /// Shortcuts with more keys than this go to the second line.
 const FEW_KEYS: usize = 2;
 
@@ -642,7 +642,7 @@ impl MacrosPage {
                 this.import = Some(match result {
                     Ok(report) => summary_of(&report),
                     Err(error) => Import::Done {
-                        text: editor::sentence(&error.to_string()).into(),
+                        text: crate::services::sentence(&error.to_string()).into(),
                         details: Vec::new(),
                         failed: true,
                     },
@@ -674,7 +674,6 @@ impl MacrosPage {
         &self,
         makro: &Macro,
         position: (usize, usize),
-        focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.tokens().clone();
@@ -682,17 +681,6 @@ impl MacrosPage {
         let name = name_of(makro);
         let is_current = self.current(cx).as_ref() == Some(&id);
         let state = self.state_of(makro);
-        let (rest, hovered, pressed) = if is_current && focused {
-            (
-                tokens.selected,
-                tokens.selected_hover,
-                tokens.selected_pressed,
-            )
-        } else if is_current {
-            (tokens.hovered, tokens.hovered, tokens.pressed)
-        } else {
-            (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed)
-        };
         // The faintest text would be lost on the background of the selected row.
         let quiet = if is_current {
             tokens.text_secondary
@@ -769,68 +757,67 @@ impl MacrosPage {
                 this.drop_at(from, drop, cx);
             }))
             .child(
-                div()
-                    .id(SharedString::from(format!("macro-{id}")))
-                    .role(Role::ListBoxOption)
-                    .aria_label(spoken.join(", "))
-                    .aria_selected(is_current)
-                    .aria_position_in_set(position.0 + 1)
-                    .aria_size_of_set(position.1)
-                    .test_support()
-                    .group(row.clone())
-                    .h(u(if is_tall { TALL_ROW } else { ROW }))
-                    .flex()
-                    .items_center()
-                    .gap(u(8.0))
-                    .pl(u(ROW_INSET))
-                    .pr(u(8.0))
-                    .rounded(px(radius::CONTROL))
-                    .bg(rest)
-                    .hover(|style| style.bg(hovered))
-                    .active(|style| style.bg(pressed))
-                    .line_height(u(20.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(u(4.0))
-                            .child(first)
-                            .children(second),
-                    )
-                    .child(
-                        // A click on it is not one on the row.
-                        div()
-                            .id("switch")
-                            .flex_none()
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            // That a macro is on is not worth a mark in every row.
-                            .when(makro.enabled && !is_current, |this| {
-                                this.opacity(0.0)
-                                    .group_hover(row, |style| style.opacity(1.0))
-                            })
-                            .child(
-                                Switch::new(SharedString::from(format!("enable-{id}")))
-                                    .small()
-                                    .tab_stop(false)
-                                    .checked(makro.enabled)
-                                    .accessibility_label(format!("Enable {label}"))
-                                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                                        this.set_enabled(&switch, *on, cx);
-                                    })),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.list_focus.focus(window, cx);
-                        this.open(&click, window, cx);
-                    }))
-                    .when(can_move, |this| {
-                        this.on_drag(Dragged(id), move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.new(|_| DragLabel(label.clone().into()))
+                row_frame(
+                    div().id(SharedString::from(format!("macro-{id}"))),
+                    is_current,
+                    &tokens,
+                )
+                .role(Role::ListBoxOption)
+                .aria_label(spoken.join(", "))
+                .aria_selected(is_current)
+                .aria_position_in_set(position.0 + 1)
+                .aria_size_of_set(position.1)
+                .test_support()
+                .group(row.clone())
+                .h(u(if is_tall { TALL_ROW } else { ROW }))
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .pl(u(ROW_INSET))
+                .pr(u(8.0))
+                .line_height(u(20.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(u(4.0))
+                        .child(first)
+                        .children(second),
+                )
+                .child(
+                    // A click on it is not one on the row.
+                    div()
+                        .id("switch")
+                        .flex_none()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        // That a macro is on is not worth a mark in every row.
+                        .when(makro.enabled && !is_current, |this| {
+                            this.opacity(0.0)
+                                .group_hover(row, |style| style.opacity(1.0))
                         })
-                    }),
+                        .child(
+                            Switch::new(SharedString::from(format!("enable-{id}")))
+                                .small()
+                                .tab_stop(false)
+                                .checked(makro.enabled)
+                                .accessibility_label(format!("Enable {label}"))
+                                .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                    this.set_enabled(&switch, *on, cx);
+                                })),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.list_focus.focus(window, cx);
+                    this.open(&click, window, cx);
+                }))
+                .when(can_move, |this| {
+                    this.on_drag(Dragged(id), move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| DragLabel(label.clone().into()))
+                    })
+                }),
             )
             .child(drop_mark::<Dragged>(group, 0.0, tokens.accent))
             .into_any_element()
@@ -852,17 +839,17 @@ impl MacrosPage {
             .child(drop_mark::<Dragged>(group, 0.0, cx.tokens().accent))
     }
 
-    fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens().clone();
-        let focused = self.list_focus.contains_focused(window, cx);
         let found = self.found(cx);
         let count = found.len();
         let rows: Vec<AnyElement> = found
             .into_iter()
             .enumerate()
-            .map(|(index, makro)| self.render_row(makro, (index, count), focused, cx))
+            .map(|(index, makro)| self.render_row(makro, (index, count), cx))
             .collect();
         let query = self.search.read(cx).value();
+        let ring = tokens.accent;
         div()
             .size_full()
             .flex()
@@ -876,6 +863,7 @@ impl MacrosPage {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .mx(u(4.0))
                     .relative()
                     .child(
                         div()
@@ -889,7 +877,11 @@ impl MacrosPage {
                             .track_scroll(&self.scroll)
                             .flex()
                             .flex_col()
-                            .px(u(8.0))
+                            .px(u(3.0))
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(ring.opacity(0.0))
+                            .focus_visible(|style| style.border_color(ring))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                                 if this.list_focus.is_focused(window)
                                     && this.press(&event.keystroke, window, cx)
@@ -924,11 +916,11 @@ impl MacrosPage {
         };
         if let (1, Some((id, error))) = (self.unsaved.len(), self.unsaved.first_key_value()) {
             let title = format!("{} is not saved.", name(id));
-            return (title.into(), vec![editor::sentence(error).into()]);
+            return (title.into(), vec![crate::services::sentence(error).into()]);
         }
         let title = format!("{} macros are not saved.", self.unsaved.len());
         let details = self.unsaved.iter().map(|(id, error)| {
-            let error = editor::sentence(error);
+            let error = crate::services::sentence(error);
             format!("{}: {error}", name(id)).into()
         });
         (title.into(), details.collect())
@@ -1081,11 +1073,11 @@ fn summary_of(report: &ImportReport) -> Import {
     for (path, error) in &report.failed {
         let file = path.file_name().unwrap_or(path.as_os_str());
         let file = file.to_string_lossy();
-        details.push(format!("{file}: {}", editor::sentence(&error.to_string())).into());
+        details.push(format!("{file}: {}", crate::services::sentence(&error.to_string())).into());
     }
     for (makro, notes) in &report.imported {
         for note in notes {
-            let note = editor::sentence(note);
+            let note = crate::services::sentence(note);
             details.push(format!("{}: {note}", name_of(makro)).into());
         }
     }
@@ -1216,7 +1208,7 @@ impl Render for MacrosPage {
             Some(error) => {
                 let (problem, fix) = match error {
                     ServiceError::Unavailable { problem, fix, .. } => (problem, fix),
-                    error => (editor::sentence(&error.to_string()), None),
+                    error => (crate::services::sentence(&error.to_string()), None),
                 };
                 Unavailable::new("Macros are not available", problem)
                     .fix(fix)
@@ -1245,7 +1237,7 @@ impl Render for MacrosPage {
             )
             .into_any_element(),
             None => {
-                let list = self.render_list(window, cx);
+                let list = self.render_list(cx);
                 let editor = div().flex_1().min_w_0().h_full().children(self.editor.clone());
                 if is_alone {
                     editor.into_any_element()

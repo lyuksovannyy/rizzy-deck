@@ -3,6 +3,9 @@
 use super::state::{ServiceError, ServiceId, lock};
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
+use deck_core::fs::SetAside;
+use deck_core::text::sentence;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// How bad a [`Diagnostic`] is.
@@ -38,9 +41,27 @@ impl Diagnostic {
             service,
             key: key.into(),
             severity: Severity::Warning,
-            problem: super::state::sentence(&problem.into()),
+            problem: sentence(&problem.into()),
             fix: None,
         }
+    }
+
+    /// A damaged file was set aside, and what it had starts over: `lost` says what, such as "The
+    /// settings are back to the defaults".
+    pub fn set_aside(service: ServiceId, file: &SetAside, lost: &str) -> Self {
+        let key = format!("{SET_ASIDE}{}", file.kept.display());
+        let problem = format!("{} {}", sentence(lost), sentence(&file.reason));
+        Self::warning(service, key, problem).with_fix(format!(
+            "Your old file is still there. To use it again, correct {} and give it the name {}, \
+             then start Rizzy Deck again.",
+            file.kept.display(),
+            file.file.file_name().unwrap_or_default().to_string_lossy(),
+        ))
+    }
+
+    /// The old file, if the problem is [one of those](Self::set_aside).
+    pub fn kept_file(&self) -> Option<&Path> {
+        self.key.strip_prefix(SET_ASIDE).map(Path::new)
     }
 
     /// Says how to fix it.
@@ -50,6 +71,8 @@ impl Diagnostic {
     }
 }
 
+/// How the keys of [`Diagnostic::set_aside`] start.
+const SET_ASIDE: &str = "set-aside:";
 /// The key of the diagnostic that says why a service did not start.
 const START: &str = "start";
 

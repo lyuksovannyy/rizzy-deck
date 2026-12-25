@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use deck_core::bus::Bus;
 use deck_core::command::{CommandRegistry, Invocation};
+use deck_core::fs::SetAside;
 use deck_core::fuzzy::{FuzzyMatch, FuzzyMatcher};
 use deck_core::paths::Paths;
 use flume::Receiver;
@@ -189,6 +190,16 @@ pub struct Health {
     pub last_error: Option<String>,
 }
 
+/// A file whose content could not be used, see [`ExtensionHost::take_damaged`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedFile {
+    /// The extension whose settings it had, by id. `None` for the file that says which extensions
+    /// are on and what they may do.
+    pub extension: Option<String>,
+    /// Where it was, where it is now and what is wrong with it.
+    pub file: SetAside,
+}
+
 /// A palette row and whose it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtensionRow {
@@ -267,6 +278,8 @@ struct Inner {
     /// What each extension keeps, while something uses it: engines of an extension that is not
     /// loaded any more may still.
     data: Mutex<BTreeMap<String, Weak<ExtensionData>>>,
+    /// What nobody was told of yet.
+    damaged: Mutex<Vec<DamagedFile>>,
     query: AtomicU64,
 }
 
@@ -320,6 +333,10 @@ impl ExtensionHost {
             .map(|b| Ok((Arc::new(Manifest::parse(b.manifest)?), *b)))
             .collect::<Result<_, ManifestError>>()?;
         let store = Store::open(paths)?;
+        let damaged = store.set_aside().map(|file| DamagedFile {
+            extension: None,
+            file: file.clone(),
+        });
         let host = Self(Arc::new(Inner {
             shared: Arc::new(Shared {
                 registry,
@@ -337,6 +354,7 @@ impl ExtensionHost {
             listed: RwLock::default(),
             loaded: RwLock::default(),
             data: Mutex::default(),
+            damaged: Mutex::new(damaged.into_iter().collect()),
             query: AtomicU64::new(0),
         }));
         host.reload()?;
@@ -379,6 +397,13 @@ impl ExtensionHost {
         if let Ok(extension) = self.loaded(id) {
             extension.dismiss_error();
         }
+    }
+
+    /// The damaged files that were set aside since the last call. The user should be told: which
+    /// extensions run, or the settings of one, have started over. Look again after a message of
+    /// [`Self::changes`].
+    pub fn take_damaged(&self) -> Vec<DamagedFile> {
+        std::mem::take(&mut *lock(&self.0.damaged))
     }
 
     /// The directory extensions are installed in. Never blocks.
@@ -495,7 +520,12 @@ impl ExtensionHost {
         if let Some(data) = used.get(id).and_then(Weak::upgrade) {
             return data;
         }
-        let data = Arc::new(ExtensionData::open(store.data_dir(id)));
+        let (data, set_aside) = ExtensionData::open(store.data_dir(id));
+        if let Some(file) = set_aside {
+            let extension = Some(id.to_owned());
+            lock(&self.0.damaged).push(DamagedFile { extension, file });
+        }
+        let data = Arc::new(data);
         used.insert(id.to_owned(), Arc::downgrade(&data));
         data
     }

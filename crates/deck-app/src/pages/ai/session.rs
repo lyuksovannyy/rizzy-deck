@@ -178,10 +178,10 @@ impl Session {
                 self.unreadable = true;
                 self.renamed = None;
                 self.failure = Some(Failure::new(
-                    "This conversation could not be read",
+                    "This chat could not be read",
                     format!(
                         "Its file was left as it is. {}",
-                        super::failure::sentence(&error)
+                        crate::services::sentence(&error)
                     ),
                     vec![Fix::Reload, Fix::NewChat],
                 ));

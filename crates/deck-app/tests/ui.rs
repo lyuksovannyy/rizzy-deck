@@ -864,3 +864,218 @@ fn search_finds_settings_of_every_section(cx: &mut TestAppContext) {
         assert!(window.try_find("general.start_minimized").is_none());
     });
 }
+
+fn palette_settings(services: &Services) -> deck_palette::PaletteSettings {
+    services.settings.get()
+}
+
+/// The settings of the palette, in a window high enough to need no scrolling.
+fn open_palette_settings(cx: &mut TestAppContext) -> (Services, AnyWindowHandle) {
+    let (services, _) = setup(cx);
+    let window = cx.open_window(size(px(1000.0), px(3000.0)), |window, cx| {
+        let page = cx.new(|cx| SettingsPage::new(window, cx));
+        page.update(cx, |page, cx| page.show_section("palette", window, cx));
+        Root::new(page, window, cx)
+    });
+    cx.run_until_parked();
+    (services, window.into())
+}
+
+/// Opens the form for a new entry of this list.
+fn add_to(cx: &mut TestAppContext, window: AnyWindowHandle, setting: &str) {
+    let row = gpui_kit::SharedString::from(format!("setting-{setting}"));
+    act(cx, window, |window, cx| {
+        window.within(row).click("entry-add", cx)
+    });
+}
+
+#[gpui_kit::test]
+fn quick_links_are_added_changed_and_removed(cx: &mut TestAppContext) {
+    let (services, window) = open_palette_settings(cx);
+    let links = || palette_settings(&services).quick_links;
+    add_to(cx, window, "palette.quick_links");
+    // The form has the keyboard.
+    type_text(cx, window, "Docs");
+    click(cx, window, "entry-address");
+    type_text(cx, window, "some words");
+    press(cx, window, &["enter"]);
+    act(cx, window, |window, _| {
+        assert!(has_text(window, "neither an address nor the full path"));
+    });
+    assert_eq!(links(), []);
+    press(cx, window, &[mod_key!("a")]);
+    type_text(cx, window, "docs.rs/{query}");
+    click(cx, window, "entry-keyword");
+    type_text(cx, window, "d");
+    click(cx, window, "entry-save");
+    let link = links().pop().unwrap();
+    assert_eq!((&*link.name, &*link.keyword), ("Docs", "d"));
+    assert_eq!(link.target, "docs.rs/{query}");
+    assert_eq!(link.browser, None);
+
+    click(cx, window, "edit-Docs");
+    type_text(cx, window, "Rust docs");
+    click(cx, window, "entry-cancel");
+    assert_eq!(links(), std::slice::from_ref(&link));
+    click(cx, window, "edit-Docs");
+    type_text(cx, window, "Rust docs");
+    press(cx, window, &["enter"]);
+    assert_eq!(links()[0].name, "Rust docs");
+
+    click(cx, window, "remove-Rust docs");
+    assert_eq!(links(), []);
+    click(cx, window, "entry-undo");
+    assert_eq!(links().len(), 1);
+}
+
+#[gpui_kit::test]
+fn search_engines_are_switched_and_added(cx: &mut TestAppContext) {
+    let (services, window) = open_palette_settings(cx);
+    click(cx, window, "engine-bing");
+    assert_eq!(palette_settings(&services).disabled_engines, ["bing"]);
+    click(cx, window, "engine-bing");
+    assert!(palette_settings(&services).disabled_engines.is_empty());
+
+    // It does not come back on while something else has its keyword, and says so.
+    click(cx, window, "engine-google");
+    let taken = |settings: &mut deck_palette::PaletteSettings| {
+        let link = deck_palette::settings::QuickLink {
+            name: "Docs".into(),
+            target: "https://docs.rs/{query}".into(),
+            keyword: "g".into(),
+            ..Default::default()
+        };
+        settings.quick_links = vec![link];
+    };
+    services.settings.update(taken).unwrap();
+    click(cx, window, "engine-google");
+    assert_eq!(palette_settings(&services).disabled_engines, ["google"]);
+    act(cx, window, |window, _| {
+        assert!(has_text(window, "Google stays off"));
+    });
+    let free = |settings: &mut deck_palette::PaletteSettings| settings.quick_links.clear();
+    services.settings.update(free).unwrap();
+    click(cx, window, "engine-google");
+    assert!(palette_settings(&services).disabled_engines.is_empty());
+    act(cx, window, |window, _| {
+        assert!(window.try_find("entries-error").is_none());
+    });
+
+    add_to(cx, window, "palette.engines");
+    type_text(cx, window, "Arch Wiki");
+    click(cx, window, "entry-address");
+    type_text(
+        cx,
+        window,
+        "https://wiki.archlinux.org/index.php?search={query}",
+    );
+    press(cx, window, &["enter"]);
+    let engine = palette_settings(&services).engines.pop().unwrap();
+    assert_eq!((&*engine.id, &*engine.name), ("arch-wiki", "Arch Wiki"));
+    assert!(engine.check().is_ok());
+}
+
+#[gpui_kit::test]
+fn settings_that_other_pages_edit_lead_there(cx: &mut TestAppContext) {
+    let (services, requests) = setup(cx);
+    services.register_section::<deck_ai::AiSettings>();
+    services.register_section::<deck_routing::RoutingConfig>();
+    let (_page, window) = open_settings(cx, "routing");
+    act(cx, window, |window, _| {
+        assert!(
+            window.try_find("add").is_none(),
+            "nothing is typed into a table"
+        );
+        assert!(!has_text(window, "enabled = true"));
+    });
+    click(cx, window, "open-routing.channels");
+    let asked: Vec<_> = requests.try_iter().collect();
+    assert!(
+        asked
+            .iter()
+            .any(|ask| matches!(ask, Request::OpenPage(page) if page == "mixer")),
+        "{asked:?}"
+    );
+    // A device that is not there now is shown by its name.
+    let id = "routing.default_sink";
+    (services.settings.set_value(id, "channel:music")).unwrap();
+    cx.run_until_parked();
+    act(cx, window, |window, _| {
+        assert!(has_text(window, "Default output: Music (mixer channel)"));
+        assert!(has_text(window, "Stream device: Automatic"));
+    });
+
+    let (_page, window) = open_settings(cx, "ai");
+    for id in ["open-ai.providers", "open-ai.default_provider"] {
+        click(cx, window, id);
+        let asked: Vec<_> = requests.try_iter().collect();
+        let leads = |ask: &Request| matches!(ask, Request::Invoke(invocation) if invocation.command.as_str() == "ai.providers");
+        assert!(asked.iter().any(leads), "{asked:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn sections_have_the_names_of_the_features(cx: &mut TestAppContext) {
+    let (services, _requests) = setup(cx);
+    services.register_section::<deck_ai::AiSettings>();
+    services.register_section::<deck_routing::RoutingConfig>();
+    let (_page, window) = open_settings(cx, "general");
+    act(cx, window, |window, _| {
+        let label = |id: &'static str| window.find(id).label().unwrap().to_string();
+        assert_eq!(label("section-ai"), "AI");
+        assert_eq!(label("section-routing"), "Virtual audio devices");
+        let top = |id: &'static str| window.find(id).bounds().top();
+        assert!(top("section-general") < top("section-palette"));
+        assert!(top("section-palette") < top("section-calculator"));
+        assert!(top("section-routing") < top("section-ai"));
+        assert!(
+            top("section-ai") < top("section-sample"),
+            "others come last"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_keeps_an_address_and_names_a_command(cx: &mut TestAppContext) {
+    // The engine answers from a thread of its own.
+    cx.executor().allow_parking();
+    let (services, _requests) = setup(cx);
+    let (view, window) = open_palette(cx);
+    let choose = |cx: &mut TestAppContext, title: &str| {
+        let index = view.read_with(cx, |view, _| {
+            let actions = &view.selected_row().unwrap().actions;
+            actions
+                .iter()
+                .position(|action| action.title.starts_with(title))
+        });
+        press(cx, window, &[mod_key!("k")]);
+        for _ in 0..index.unwrap_or_else(|| panic!("no {title}")) {
+            press(cx, window, &["down"]);
+        }
+        press(cx, window, &["enter"]);
+    };
+    type_text(cx, window, "https://docs.rs");
+    assert_eq!(selected(cx, &view), "web:address");
+    choose(cx, "Create Quick Link");
+    type_text(cx, window, "Docs");
+    press(cx, window, &["enter"]);
+    let link = palette_settings(&services).quick_links.pop().unwrap();
+    assert_eq!((&*link.name, &*link.target), ("Docs", "https://docs.rs/"));
+
+    // The results are back, with the keyboard in the search field.
+    press(cx, window, &[mod_key!("a")]);
+    type_text(cx, window, "Docs");
+    assert_eq!(selected(cx, &view), "link:Docs");
+    choose(cx, "Set Alias");
+    type_text(cx, window, "zq");
+    press(cx, window, &["enter"]);
+    press(cx, window, &[mod_key!("a")]);
+    type_text(cx, window, "zq");
+    assert_eq!(selected(cx, &view), "link:Docs");
+    // Again, it is the same alias that changes. Escape leaves it.
+    choose(cx, "Set Alias");
+    type_text(cx, window, "x");
+    press(cx, window, &["escape"]);
+    assert_eq!(palette_settings(&services).aliases.len(), 1);
+    assert_eq!(palette_settings(&services).aliases[0].alias, "zq");
+}

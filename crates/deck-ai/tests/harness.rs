@@ -3,7 +3,8 @@
 
 use deck_ai::{
     AiError, AiSettings, BackendConfig, ChatEvent, ChatRequest, CommandConfig, Detector,
-    HarnessConfig, HarnessKind, OutputFormat, ProviderConfig, Registry, Secrets, ToolAccess,
+    HarnessConfig, HarnessKind, OutputFormat, ProviderConfig, Readiness, Registry, Secrets,
+    ToolAccess,
 };
 use deck_core::paths::Paths;
 use std::os::unix::fs::PermissionsExt;
@@ -33,7 +34,14 @@ fn setup_with(
     let names = HarnessKind::ALL.map(HarnessKind::program);
     for name in names.into_iter().chain(["custom"]) {
         let file = bin.join(name);
-        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        // Codex is asked for its MCP servers first.
+        let servers = match name {
+            "codex" => {
+                "case \"$*\" in *'mcp list --json'*) echo '[{\"name\":\"files\"}]'; exit;; esac\n"
+            }
+            _ => "",
+        };
+        std::fs::write(&file, format!("#!/bin/sh\n{servers}{script}\n")).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut providers: Vec<_> = HarnessKind::ALL
@@ -42,7 +50,8 @@ fn setup_with(
                 harness,
                 program: String::new(),
                 extra_args: Vec::new(),
-                tools: ToolAccess::ReadOnly,
+                // The strictest there is.
+                tools: harness.access_levels()[0],
                 working_dir: String::new(),
             };
             ProviderConfig::new(harness.id(), "", BackendConfig::Harness(config)).with_model("m")
@@ -93,6 +102,7 @@ fn every_tool_answers() {
     ] {
         let script = format!(
             "cat > \"$0.stdin\"; echo \"$@\" > \"$0.args\"; pwd > \"$0.dir\"\n\
+             echo \"$OPENCODE_CONFIG_CONTENT\" > \"$0.config\"\n\
              for a in \"$@\"; do case \"$a\" in *.md) cat \"${{a#*=}}\" > \"$0.system\";; esac; done\n\
              cat '{}'",
             fixture(file)
@@ -118,7 +128,110 @@ fn every_tool_answers() {
         assert!(read("dir").contains("ai-workspace"), "{kind:?}");
         let system = read("system") + &read("stdin");
         assert_eq!(system.matches("Be brief.").count(), 1, "{kind:?}");
+        match kind {
+            HarnessKind::Codex => {
+                let off = "-c mcp_servers={files={enabled=false}}";
+                assert!(read("args").contains(off), "{}", read("args"));
+            }
+            HarnessKind::OpenCode => {
+                assert!(read("args").contains("--agent rizzy-deck-no-tools"));
+                assert!(read("config").contains(r#""permission":{"*":"deny"}"#));
+            }
+            _ => {}
+        }
     }
+}
+
+fn set_access(settings: &mut AiSettings, access: ToolAccess) {
+    for provider in &mut settings.providers {
+        if let BackendConfig::Harness(own) = &mut provider.backend {
+            own.tools = access;
+        }
+    }
+}
+
+#[test]
+fn a_tool_that_cannot_be_limited_is_not_started() {
+    let script = "touch \"$0.ran\"; echo ok";
+    let access = |setup: &Setup, id: &str| {
+        let provider = setup.registry.get(id).unwrap();
+        let asked = setup.registry.chat(Some(id), ChatRequest::ask("hi"));
+        (provider.readiness(), asked)
+    };
+    let refused = [
+        ("gemini", ToolAccess::ReadOnly),
+        ("gemini", ToolAccess::None),
+        ("codex", ToolAccess::None),
+    ];
+    for (id, level) in refused {
+        let setup = setup_with(script, "", OutputFormat::Text, |settings| {
+            set_access(settings, level);
+        });
+        let (readiness, asked) = access(&setup, id);
+        assert!(
+            matches!(
+                readiness,
+                Readiness::NotReady(AiError::NotRestrictable { .. })
+            ),
+            "{id} {level:?}: {readiness:?}"
+        );
+        assert!(
+            matches!(asked, Err(AiError::NotRestrictable { .. })),
+            "{id}"
+        );
+        assert!(!setup.dir.path().join(format!("bin/{id}.ran")).exists());
+    }
+    let allowed = setup_with(script, "", OutputFormat::Text, |settings| {
+        set_access(settings, ToolAccess::Configured);
+    });
+    assert!(matches!(
+        access(&allowed, "gemini").0,
+        Readiness::Installed(_)
+    ));
+}
+
+#[test]
+fn codex_is_not_limited_in_another_directory_than_its_own() {
+    let script = "touch \"$0.ran\"; echo ok";
+    let with = |level| {
+        setup_with(script, "", OutputFormat::Text, |settings| {
+            set_access(settings, level);
+            for provider in &mut settings.providers {
+                if let BackendConfig::Harness(own) = &mut provider.backend {
+                    own.extra_args = vec!["--cd".into(), "/tmp".into()];
+                }
+            }
+        })
+    };
+    let setup = with(ToolAccess::ReadOnly);
+    let readiness = setup.registry.get("codex").unwrap().readiness();
+    let Readiness::NotReady(AiError::InvalidConfig { reason, .. }) = readiness else {
+        panic!("{readiness:?}");
+    };
+    assert!(reason.contains("--cd"), "{reason}");
+    assert!(reason.contains("working directory"), "{reason}");
+    let asked = setup.registry.chat(Some("codex"), ChatRequest::ask("hi"));
+    assert!(matches!(asked, Err(AiError::InvalidConfig { .. })));
+    assert!(!setup.dir.path().join("bin/codex.ran").exists());
+    // Without limits it is the user's business.
+    let setup = with(ToolAccess::Configured);
+    let readiness = setup.registry.get("codex").unwrap().readiness();
+    assert!(matches!(readiness, Readiness::Installed(_)));
+}
+
+#[test]
+fn codex_is_not_asked_while_its_servers_are_unknown() {
+    let setup = setup("touch \"$0.ran\"", "", OutputFormat::Text);
+    let program = setup.dir.path().join("bin/codex");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\ncase \"$1\" in mcp) echo nonsense;; *) touch \"$0.ran\";; esac\n",
+    )
+    .unwrap();
+    let chat = setup.registry.chat(Some("codex"), ChatRequest::ask("hi"));
+    let error = chat.unwrap().wait().unwrap_err();
+    assert!(error.to_string().contains("MCP servers"), "{error}");
+    assert!(!setup.dir.path().join("bin/codex.ran").exists());
 }
 
 #[test]

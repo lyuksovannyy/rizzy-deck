@@ -10,7 +10,7 @@ use crate::providers::{
     QuickLinksProvider, SettingsProvider, ShortcutOf, SuggestionsProvider, WebProvider, web,
 };
 use crate::query::{Config, Generations, Query};
-use crate::ranking::rank;
+use crate::ranking::{Start, rank};
 use crate::settings::{self, PaletteSettings};
 use crate::usage::UsageStore;
 use deck_core::bus::{LossySender, lossy_channel};
@@ -51,6 +51,8 @@ pub struct PaletteDeps {
     pub browsers: BrowserCatalog,
     /// Where usage is remembered; `None` for the time of the process.
     pub usage_file: Option<PathBuf>,
+    /// What to offer before anything is typed.
+    pub start: Start,
 }
 
 impl PaletteDeps {
@@ -70,6 +72,7 @@ impl PaletteDeps {
             apps: apps::system_catalog(paths),
             browsers: browsers::system_catalog(paths),
             usage_file: Some(paths.data_dir.join("palette/usage.json")),
+            start: Start::default(),
         }
     }
 
@@ -155,6 +158,7 @@ struct Shared {
     apps: AppCatalog,
     browsers: BrowserCatalog,
     usage: UsageStore,
+    start: Start,
     providers: RwLock<Vec<Arc<dyn Provider>>>,
     workers: RwLock<Vec<Worker>>,
     config: Mutex<(Arc<Config>, Receiver<SettingsChange>)>,
@@ -206,6 +210,7 @@ impl Palette {
             apps: deps.apps,
             browsers: deps.browsers,
             usage: UsageStore::open(deps.usage_file),
+            start: deps.start,
             providers: RwLock::new(providers),
             workers: RwLock::default(),
             config: Mutex::new((config, changes)),
@@ -274,6 +279,18 @@ impl Palette {
     /// as a flipped setting. The number of the query stays the same. `None` before the first query.
     pub fn refresh(&self) -> Option<Results> {
         self.shared.refresh()
+    }
+
+    /// What to call after a change that came from elsewhere, such as an answer from the network that
+    /// a row shows: [`Self::refresh`], with the results going to [`Self::updates`]. It does not keep
+    /// the palette alive. Not for the UI's thread.
+    pub fn show_again(&self) -> impl Fn() + Clone + Send + Sync + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.show_again();
+            }
+        }
     }
 
     /// Stops all work, when the palette closes. The next [`Self::query`] starts again.
@@ -465,7 +482,8 @@ impl Shared {
                 current.instant.iter().chain(streamed).cloned(),
                 &self.usage.boosts(),
                 query.config().settings.max_results.clamp(1, 1000),
-                query.text().is_empty() && *query.route() == crate::query::Route::Root,
+                (query.text().is_empty() && *query.route() == crate::query::Route::Root)
+                    .then_some(&self.start),
             ),
             pending: current.pending > 0,
         }

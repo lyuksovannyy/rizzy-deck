@@ -587,11 +587,13 @@ impl Shortcuts {
         Bindings::load(&self.0.settings).of(&command)
     }
 
-    /// Every command that a shortcut can run, with its shortcut, and whether the user chose that. In the order of the ids.
+    /// Every command with its shortcut, and whether the user chose that. In the order of the ids.
+    ///
+    /// Without those that [need arguments](Command::needs_args): keys have none to give. One that
+    /// was given a shortcut all the same is there, so that it can be taken away.
     pub fn commands(&self) -> Vec<(Command, Option<Shortcut>, bool)> {
         let bindings = Bindings::load(&self.0.settings);
         let mut commands = self.0.commands.list();
-        commands.retain(|command| !command.needs_args);
         commands.sort_by(|a, b| a.id.cmp(&b.id));
         commands
             .into_iter()
@@ -600,6 +602,7 @@ impl Shortcuts {
                 let chosen = bindings.is_chosen(&command);
                 (command, shortcut, chosen)
             })
+            .filter(|(command, shortcut, _)| !command.needs_args || shortcut.is_some())
             .collect()
     }
 

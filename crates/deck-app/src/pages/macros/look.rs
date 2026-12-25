@@ -103,7 +103,7 @@ pub fn issue_text(kind: &IssueKind) -> String {
                 .into()
         }
         IssueKind::UnknownCommand(_) => "This command no longer exists. Choose another one.".into(),
-        kind => super::editor::sentence(&kind.to_string()),
+        kind => crate::services::sentence(&kind.to_string()),
     }
 }
 
