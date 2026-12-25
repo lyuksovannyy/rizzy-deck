@@ -92,7 +92,7 @@ pub enum RecorderError {
     /// The file on disk can neither be read nor moved away, and saving would destroy it.
     #[error(
         "the old file cannot be read and could not be moved away, so it is not replaced; move it \
-         yourself and restart rizzy-deck"
+         yourself and restart Rizzy Deck"
     )]
     NotSaved,
     /// The recorder has shut down.

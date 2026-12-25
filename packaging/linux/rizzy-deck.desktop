@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=rizzy-deck
+Name=Rizzy Deck
 GenericName=Desktop Deck
 Comment=Command palette, macros, soundpad, mixer and recorder
 Exec=rizzy-deck

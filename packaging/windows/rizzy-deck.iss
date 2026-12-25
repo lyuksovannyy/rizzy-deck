@@ -13,7 +13,7 @@
 
 [Setup]
 AppId={{6E1B8C52-0C0B-4C0E-9A3B-5E0B7C0D3F41}
-AppName=rizzy-deck
+AppName=Rizzy Deck
 AppVersion={#Version}
 VersionInfoVersion={#Version}
 OutputBaseFilename=rizzy-deck-{#Version}-{#Architecture}-setup
@@ -44,10 +44,10 @@ Source: "{#Camera}"; DestDir: "{app}"; DestName: "rizzy_deck_camera_source.dll";
   Flags: ignoreversion regserver noregerror restartreplace uninsrestartdelete
 
 [Icons]
-Name: "{autoprograms}\rizzy-deck"; Filename: "{app}\rizzy-deck.exe"
+Name: "{autoprograms}\Rizzy Deck"; Filename: "{app}\rizzy-deck.exe"
 
 [Run]
 ; As the user and not as the administrator that installs: a program of an administrator is not reached
 ; by the drag and drop of others.
-Filename: "{app}\rizzy-deck.exe"; Description: "{cm:LaunchProgram,rizzy-deck}"; \
+Filename: "{app}\rizzy-deck.exe"; Description: "{cm:LaunchProgram,Rizzy Deck}"; \
   Flags: nowait postinstall skipifsilent runasoriginaluser
