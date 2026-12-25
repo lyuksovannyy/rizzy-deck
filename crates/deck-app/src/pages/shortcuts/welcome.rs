@@ -79,7 +79,7 @@ struct Feature {
 }
 
 /// What the list shows, in its order.
-const FEATURES: [Feature; 7] = [
+const FEATURES: [Feature; 8] = [
     Feature {
         id: "recording",
         title: "Recording",
@@ -109,6 +109,12 @@ const FEATURES: [Feature; 7] = [
         title: "Macros",
         text: "Press keys, click and open things with one shortcut.",
         services: &[ServiceId::Macros, ServiceId::Input],
+    },
+    Feature {
+        id: "radial",
+        title: "Radial menus",
+        text: "Pick an action from a ring around the pointer.",
+        services: &[ServiceId::Radial],
     },
     Feature {
         id: "ai",

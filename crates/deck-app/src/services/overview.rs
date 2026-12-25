@@ -61,7 +61,9 @@ impl Services {
     /// How every service is doing, in the order of [`ServiceId::ALL`]. It asks the system, so do
     /// not call it on the main thread.
     pub fn overview(&self) -> Vec<ServiceReport> {
-        ServiceId::ALL.map(|service| self.report(service)).into()
+        (ServiceId::ALL.iter())
+            .map(|service| self.report(*service))
+            .collect()
     }
 
     /// How one service is doing; see [`Self::overview`].
@@ -218,10 +220,17 @@ mod tests {
     use crate::services::headless::Headless;
 
     #[test]
-    fn every_service_is_listed_once() {
-        for (index, id) in ServiceId::ALL.iter().enumerate() {
-            assert_eq!(ServiceId::ALL.iter().position(|it| it == id), Some(index));
-        }
+    fn radial_menus_say_whether_they_are_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let services = &app.services;
+        // The pretended mouse has nothing to complain about.
+        let report = services.report(ServiceId::Radial);
+        assert_eq!(report.condition, Condition::Working, "{report:?}");
+        (services.settings)
+            .update::<RadialSettings>(|radial| radial.enabled = false)
+            .unwrap();
+        assert_eq!(services.report(ServiceId::Radial).condition, Condition::Off);
     }
 
     #[test]

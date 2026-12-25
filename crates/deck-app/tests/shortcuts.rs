@@ -436,7 +436,8 @@ fn every_service_is_listed_with_its_state(cx: &mut TestAppContext) {
     let with_problems: Vec<_> = (app.services.diagnostics.list().iter())
         .map(|problem| problem.service)
         .collect();
-    for service in ServiceId::ALL {
+    assert!(ServiceId::ALL.contains(&ServiceId::Radial));
+    for &service in ServiceId::ALL {
         let is_listed = shows(cx, window, &format!("service-{service:?}"));
         assert_eq!(is_listed, !with_problems.contains(&service), "{service:?}");
     }
@@ -540,13 +541,14 @@ fn the_welcome_says_what_works_and_leads_to_the_rest(cx: &mut TestAppContext) {
             .advance_clock(std::time::Duration::from_millis(100));
         label_of(cx, window, "feature-macros") == "Macros: Ready"
     });
-    // Seven features, each with a state.
+    // Eight features, each with a state.
     for id in [
         "recording",
         "camera",
         "mixer",
         "microphone",
         "macros",
+        "radial",
         "ai",
         "discord",
     ] {
