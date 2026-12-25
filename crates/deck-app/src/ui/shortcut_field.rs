@@ -89,7 +89,7 @@ impl ShortcutField {
             own: None,
             error: None,
             shows_error: true,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_index(0).tab_stop(true),
             recording: None,
         }
     }
@@ -285,7 +285,6 @@ impl Render for ShortcutField {
                     })
                     .test_support()
                     .track_focus(&self.focus)
-                    .tab_index(0)
                     .h(u(32.0))
                     .min_w(u(136.0))
                     .flex()
