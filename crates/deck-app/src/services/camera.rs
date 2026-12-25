@@ -41,7 +41,8 @@ pub struct CameraSettings {
     /// How a picture of another shape is fitted in.
     pub fit: Fit,
     /// The id of the scene to show. Empty for the one that is on in the recorder. A change counts at
-    /// once and does not restart the camera. [`VirtualCamera::scene`] says what is shown.
+    /// once and does not restart the camera. [`VirtualCamera::scene`] says what is shown. It is chosen
+    /// on the Recorder page and not among the settings, where it would be an id.
     pub scene: String,
 }
 
@@ -119,10 +120,6 @@ impl Section for CameraSettings {
                     ("cover", "Fill the frame"),
                     ("stretch", "Stretch"),
                 ]),
-            ),
-            new("scene", "Scene", SettingKind::Text).with_description(
-                "The id of the scene the camera shows. Empty for the one that is on in the \
-                 recorder. It is easier to choose on the Recorder page.",
             ),
         ]
     }

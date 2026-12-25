@@ -361,7 +361,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "release"
         }
     );
+    let events = handle.subscribe();
+    let asked = Instant::now();
     handle.start(StartOptions::default()).wait()?;
+    println!("  it began after {:.2} s", asked.elapsed().as_secs_f64());
     let before = (made.load(Ordering::Relaxed), late.load(Ordering::Relaxed));
     let begun = Instant::now();
     let mut render = Vec::new();
@@ -369,7 +372,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::thread::sleep(Duration::from_millis(100));
         render.push(handle.state().render_time);
     }
+    for event in events.drain() {
+        // What went wrong, such as an encoder that had to be replaced.
+        if let RecorderEvent::EncoderReplaced { .. }
+        | RecorderEvent::RateMissed { .. }
+        | RecorderEvent::HardwareFull { .. }
+        | RecorderEvent::Failed { .. } = event
+        {
+            println!("  {event:?}");
+        }
+    }
     let state = handle.state();
+    println!("  report {:?}", state.frames);
     let seconds = begun.elapsed().as_secs_f64();
     let made = (made.load(Ordering::Relaxed) - before.0) as f64 / seconds;
     let late = late.load(Ordering::Relaxed) - before.1;

@@ -641,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_consumers_get_the_newest_frame() {
+    fn slow_consumers_get_the_newest_frames() {
         let stream = spawn(Backend::Generator, &options(), |sink, stop| {
             for value in 0..10 {
                 let data = pixel(value);
@@ -653,9 +653,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let frame = stream.next_frame(Duration::from_secs(1)).unwrap();
-        assert_eq!(frame.data()[0], 9);
-        assert!(stream.frames().is_empty());
+        let waiting: Vec<u8> = stream.frames().drain().map(|it| it.data()[0]).collect();
+        assert_eq!(waiting, [7, 8, 9]);
         let info = stream.info();
         assert_eq!((info.frames, info.skipped), (10, 10 - WAITING as u64));
         assert_eq!(info.stage, Stage::Streaming);

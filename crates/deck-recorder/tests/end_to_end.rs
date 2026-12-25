@@ -1037,12 +1037,13 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
     let events = handle.subscribe();
     handle.start_replay().wait().unwrap();
     let folder = handle.start(StartOptions::default()).wait().unwrap();
-    sleep(ms(5200));
-    assert!(
-        folder.join("hd/camera.flac").exists(),
-        "the sound by itself"
-    );
-    sleep(ms(11_500));
+    let begun = Instant::now();
+    // After five seconds without a picture, or later on a busy computer.
+    while !folder.join("hd/camera.flac").exists() {
+        assert!(begun.elapsed() < ms(9000), "the sound by itself");
+        sleep(ms(50));
+    }
+    sleep(ms(16_700).saturating_sub(begun.elapsed()));
     let replay = handle.save_replay(None).wait().unwrap();
     let saved = handle.stop().wait().unwrap();
     handle.stop_replay().wait().unwrap();

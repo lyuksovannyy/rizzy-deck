@@ -24,8 +24,9 @@ it on those systems yet.** [Status](#status) has the details.
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
-  source in a file of its own, or both, and can keep the last seconds as an instant replay.
-- **Virtual camera**: other programs see the scene as a webcam.
+  source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
+  you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
+- **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
