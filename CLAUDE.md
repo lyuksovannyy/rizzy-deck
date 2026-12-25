@@ -14,6 +14,9 @@ and a scene recorder with per-source recording, a virtual camera and Discord sou
 
 ## Layout
 
+`packaging/` has the icon, the Linux launcher entry with its install script, and the macOS bundle. `README.md`
+has the status of each feature per OS: update it when something is run on an OS for the first time.
+
 `crates/*` are the workspace members. Only `deck-app` (the `rizzy-deck` binary) and `deck-ext` depend on
 GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 
@@ -34,6 +37,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay |
 | `deck-vcam` | Virtual camera output |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
+| `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. Built by `sunbird-plugin/scripts/install.sh`, not by the app |
 | `deck-ext` | Native Shell extension host |
 | `deck-app` | The GPUI Kit application |
 
@@ -95,6 +99,15 @@ export CARGO_TARGET_DIR="$HOME/.cache/rizzy-deck/target" CARGO_BUILD_JOBS=8
 Cargo serializes builds that share a target directory, so a command may wait on "Blocking waiting for file
 lock"; that is expected, let it wait. Build one crate at a time (`-p <crate>`); do not build the whole
 workspace from a feature branch. Never create a `target/` inside the repo or a worktree.
+
+The shared directory is for checks of single crates. Builds from other worktrees can replace files in it while
+yours runs; doctests in particular have failed with "can't find crate" or "extern location ... does not exist"
+and passed when repeated alone. A full `cargo test --workspace` that has to give a trustworthy answer, such as
+on `main` after merges, gets a directory of its own, which is large and is deleted after:
+
+```sh
+CARGO_TARGET_DIR="$HOME/.cache/rizzy-deck/target-full" cargo test --workspace
+```
 
 `libclang` is not installed system-wide. Crates that run bindgen (PipeWire for `deck-capture` and `deck-vcam`,
 QuickJS for `deck-ext/tsx`) need these two variables as well, pointing at an unpacked copy of Arch's clang:

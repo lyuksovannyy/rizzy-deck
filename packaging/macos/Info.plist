@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>app.rizzydeck.RizzyDeck</string>
+    <key>CFBundleName</key>
+    <string>rizzy-deck</string>
+    <key>CFBundleDisplayName</key>
+    <string>rizzy-deck</string>
+    <key>CFBundleExecutable</key>
+    <string>rizzy-deck</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.3</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- macOS ends a program that opens a camera or a microphone without these. -->
+    <key>NSCameraUsageDescription</key>
+    <string>rizzy-deck shows and records the cameras you add to a scene.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>rizzy-deck mixes, changes and records the microphones you add to the mixer.</string>
+</dict>
+</plist>
