@@ -41,6 +41,14 @@ channel with a virtual cable: it would be in the stream mix twice.
 The recorder also offers the same sound as "Desktop Audio". Add it only without the Desktop channel, or while
 that is muted in the stream mix. Otherwise everything is in the video twice, and the Recorder page warns of it.
 
+## The system microphone
+
+Windows lets no program create an audio device, so the microphone of the deck is the output side of a cable.
+With one set as the virtual microphone, the deck makes it the default input, for ordinary programs and for
+calls (Windows has a default for each), and gives both back when the mixer stops. The interface for that,
+`IPolicyConfig`, is not documented by Microsoft; where it does not answer, the Mixer says so, and you
+choose the cable under Settings > System > Sound > Input.
+
 ## The installer
 
 `packaging\windows\build.ps1` builds the program, its camera component and an installer, and says at its
@@ -68,7 +76,11 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    and the soundpad, and neither themselves nor a video that plays. The recording has all of it.
    A program moved to a channel with a second cable is heard once in the headphones, and once in the
    recording after the Desktop channel was muted.
-6. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
-7. Capturing displays, windows and a camera, with two displays of the same model.
-8. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
-9. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
+6. The system microphone: with the mixer on, Sound > Input shows the cable, for calls too, and Discord set to
+   "Default" hears the soundboard. Another microphone picked there is recorded by the mixer within a second, and
+   the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
+   it again with the switch off, the real microphone is back.
+7. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
+8. Capturing displays, windows and a camera, with two displays of the same model.
+9. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
+10. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
