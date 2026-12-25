@@ -72,3 +72,6 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 7. Capturing displays, windows and a camera, with two displays of the same model.
 8. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
 9. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
+10. The emoji picker: Win+. opens ours and not the panel of Windows, or the page Emojis says that the keys are
+    taken. A picked emoji arrives in the app that was in front, and the clipboard is as before. Windows has no
+    flags, so those show as letters.

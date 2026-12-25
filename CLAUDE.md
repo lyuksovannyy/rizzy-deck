@@ -26,6 +26,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-process` | Child processes that are stopped together with everything they start |
 | `deck-macos` | What several crates need from macOS: permissions, Core Audio process taps, versions |
 | `deck-math` | Calculator: expressions, functions, number bases, unit conversion |
+| `deck-emoji` | Emojis and Unicode symbols from generated tables (`data/generate.py`), their search, text styles, what was used |
 | `deck-palette` | Palette engine: providers, ranking, web search engines, browsers, app launcher entries |
 | `deck-ai` | AI: HTTP APIs and local CLI harnesses (claude, codex, omp, pi, custom), streaming |
 | `deck-hotkeys` | Global shortcuts: XDG portal, evdev, X11, Windows, macOS |
