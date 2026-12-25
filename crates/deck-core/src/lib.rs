@@ -14,6 +14,7 @@
 //! | [`accent`] | The accent color choices and the button/tint/text palette derived from each |
 //! | [`keys`] | Physical keys, mouse buttons and modifiers, with evdev, Windows, macOS, X11 and portal codes |
 //! | [`injected`] | Telling the input the deck simulates from the user's |
+//! | [`programs`] | Finding programs by name as Windows does, and joining their arguments |
 //! | [`shortcut`] | A modifier set plus a key or mouse button: parsing, display per OS, validity as a global hotkey |
 //! | [`fuzzy`] | Fuzzy matching and ranking for the command palette |
 //! | [`command`] | The command registry through which hotkeys, macros and the palette trigger every feature |
@@ -47,6 +48,7 @@ pub mod keys;
 pub mod media;
 pub mod paths;
 pub mod platform;
+pub mod programs;
 pub mod settings;
 pub mod shortcut;
 

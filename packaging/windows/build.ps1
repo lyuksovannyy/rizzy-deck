@@ -2,10 +2,10 @@
 #
 #   packaging\windows\build.ps1
 #
-# Needs Rust with the MSVC tools, CMake and LLVM (libclang), and Inno Setup 6.3 or later for the
+# Needs Rust with the MSVC tools, LLVM (libclang), and Inno Setup 6.3 or later for the
 # installer:
 #
-#   winget install Rustlang.Rustup Kitware.CMake LLVM.LLVM JRSoftware.InnoSetup
+#   winget install Rustlang.Rustup LLVM.LLVM JRSoftware.InnoSetup
 #
 # -SkipInstaller only builds and checks the files.
 param([switch]$SkipInstaller)
