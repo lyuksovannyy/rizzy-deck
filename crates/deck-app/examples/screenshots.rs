@@ -104,7 +104,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     cx.update(|cx| palette::set_model(EngineModel::new(Services::global(cx)), cx));
     shoot_page(&mut cx, &out, "main-window", "mixer")?;
-    shoot_page(&mut cx, &out, "extensions", "extensions")?;
     shoot_settings(&mut cx, &out, "settings-general", "general")?;
 
     look(&mut cx, Theme::Dark, Accent::Purple)?;
@@ -329,7 +328,7 @@ fn shoot<V: Render>(
         cx.update_window(handle, |_, window, cx| window.press(key, cx))?;
         cx.run_until_parked();
     }
-    // Lets the example extension draw.
+    // Lets what other threads do arrive.
     for _ in 0..10 {
         std::thread::sleep(Duration::from_millis(20));
         cx.run_until_parked();
