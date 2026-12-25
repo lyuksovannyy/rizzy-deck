@@ -26,6 +26,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-hotkeys` | Global shortcuts: XDG portal, evdev, X11, Windows, macOS |
 | `deck-input` | Input simulation and focused-window detection |
 | `deck-macros` | Macro model and engine (pushie-compatible) |
+| `deck-radial` | Radial menus: model, geometry, sessions, pointer capture per OS |
 | `deck-dsp` | Effects, voice changers, meters, spectrum (pure DSP, no I/O) |
 | `deck-audio` | Devices, streams, resampling, the mixer graph (channels, monitor and stream mixes), meters |
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |

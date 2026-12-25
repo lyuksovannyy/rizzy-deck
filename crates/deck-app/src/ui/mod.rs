@@ -10,6 +10,7 @@ mod scaffold;
 mod section_header;
 mod segmented;
 mod shortcut_field;
+mod swatches;
 mod switch;
 
 pub use empty_state::EmptyState;
@@ -19,12 +20,14 @@ pub use scaffold::PageScaffold;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};
 pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
+pub use swatches::{Swatches, color_button};
 pub use switch::Switch;
 
 use crate::assets::icon_path;
-use crate::theme::u;
-use gpui_kit::component::{Icon, Sizable as _};
-use gpui_kit::{Hsla, Styled as _};
+use crate::theme::{text, u};
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::Button;
+use gpui_kit::{Hsla, ParentElement as _, SharedString, Styled as _, div};
 
 /// The space between the edge of a row and its content, in design pixels. Headers, search fields and
 /// buttons above a list use it, too, so that everything starts on the same line.
@@ -39,9 +42,23 @@ pub const DISABLED: f32 = 0.5;
 pub fn icon(name: &str, size: f32, color: Hsla) -> Icon {
     Icon::empty()
         .path(icon_path(name))
-        .with_size(gpui_kit::component::Size::Medium)
+        // Not the Kit's `with_size`, which has five sizes and overrules this one.
         .size(u(size))
         .text_color(color)
+}
+
+/// A button with a label in the size of the text around it.
+pub trait Named {
+    /// Sets the label. The Kit's own `label` has one size, which is larger than ours.
+    fn named(self, label: impl Into<SharedString>) -> Self;
+}
+
+impl Named for Button {
+    fn named(self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        self.accessibility_label(label.clone())
+            .child(div().text_size(u(text::BODY)).child(label))
+    }
 }
 
 /// A number as a person writes it: without the noise of floating point, and without zeros at the
@@ -55,6 +72,16 @@ pub fn number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::color;
+
+    #[test]
+    fn an_icon_has_the_size_that_was_asked_for() {
+        let mut icon = icon("flag", 11.0, color(deck_core::color::Rgb::WHITE));
+        let size = icon.style().size.clone();
+        assert_eq!(size.width, Some(u(11.0).into()));
+        // The Kit draws nothing else, unless it is given one of its own sizes on top.
+        assert_eq!(size.height, Some(u(11.0).into()));
+    }
 
     #[test]
     fn numbers_are_short() {

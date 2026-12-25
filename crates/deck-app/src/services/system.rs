@@ -3,6 +3,7 @@
 use super::camera::SystemCamera;
 use super::input::input_error;
 use super::macros::ThisComputer;
+use super::radial::RadialSystem;
 use super::{
     CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
     ServiceError, ServiceId, Services,
@@ -43,6 +44,8 @@ pub struct Backends {
     pub clipboard: Option<Copier>,
     /// The macro engine, and what it needs besides simulated keys.
     pub macros: Option<Arc<dyn MacroSystem>>,
+    /// Radial menus, and what takes the mouse for them.
+    pub radial: Option<RadialSystem>,
     /// Language models.
     pub ai: Option<Factory<deck_ai::Registry>>,
     /// Extensions, with the ones that are part of the application.
@@ -66,6 +69,7 @@ impl Backends {
             windows: None,
             clipboard: None,
             macros: None,
+            radial: None,
             ai: None,
             extensions: None,
             shortcuts: None,
@@ -124,6 +128,7 @@ impl Backends {
             windows: Some(Arc::new(windows)),
             clipboard: Some(Arc::new(deck_input::copy_without_focus)),
             macros: Some(Arc::new(ThisComputer)),
+            radial: Some(RadialSystem::system()),
             ai: Some(Arc::new(move || {
                 Ok(deck_ai::Registry::new(&ai_paths, ai_settings.get()))
             })),

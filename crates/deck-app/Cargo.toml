@@ -17,6 +17,10 @@ path = "src/main.rs"
 [[example]]
 name = "screenshots"
 
+# The same for radial menus.
+[[example]]
+name = "radial_screenshots"
+
 [features]
 # Extensions written in TypeScript. On by default: without it every extension a user installs is
 # listed as broken, and only the built-in ones work. It needs libclang at build time (QuickJS
@@ -39,6 +43,7 @@ deck-input = { path = "../deck-input" }
 deck-macros = { path = "../deck-macros" }
 deck-math = { path = "../deck-math" }
 deck-palette = { path = "../deck-palette" }
+deck-radial = { path = "../deck-radial" }
 deck-recorder = { path = "../deck-recorder" }
 deck-routing = { path = "../deck-routing" }
 deck-soundpad = { path = "../deck-soundpad" }
@@ -65,6 +70,8 @@ signal-hook = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+# GPUI makes the ids of Wayland displays from their names with it.
+uuid = { version = "1", features = ["v5"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.29", default-features = false }
@@ -73,7 +80,10 @@ tray-icon = { version = "0.29", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

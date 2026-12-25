@@ -43,6 +43,7 @@ fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Discord => Place::Settings(deck_sunbird::SunbirdSettings::NAME),
         ServiceId::Input | ServiceId::Windows => Place::Settings(InputSettings::NAME),
         ServiceId::Macros => Place::Page("macros"),
+        ServiceId::Radial => Place::Page("radial_menus"),
         ServiceId::Ai => Place::Page("ai"),
         ServiceId::Extensions => Place::Page("extensions"),
     })
@@ -545,6 +546,7 @@ mod tests {
             ServiceId::Recorder,
             ServiceId::VirtualCamera,
             ServiceId::Macros,
+            ServiceId::Radial,
             ServiceId::Ai,
             ServiceId::Extensions,
         ];
@@ -554,6 +556,8 @@ mod tests {
                 "{service}"
             );
         }
+        // The shortcuts of radial menus lead to their page as well.
+        assert!(home("radial").is_some());
     }
 
     #[test]

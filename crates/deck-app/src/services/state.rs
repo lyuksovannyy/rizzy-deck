@@ -29,6 +29,8 @@ pub enum ServiceId {
     Windows,
     /// The macro engine and its library.
     Macros,
+    /// Radial menus.
+    Radial,
     /// Language models and conversations.
     Ai,
     /// Native Shell extensions.
@@ -50,6 +52,7 @@ impl ServiceId {
             Self::Input => "Simulated input",
             Self::Windows => "Focused window",
             Self::Macros => "Macros",
+            Self::Radial => "Radial menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
         }

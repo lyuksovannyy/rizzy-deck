@@ -138,8 +138,10 @@ fn access_error(error: io::Error) -> InputError {
 }
 
 impl UinputBackend {
-    /// Creates the devices.
+    /// Creates the devices, unless [`NO_INPUT_DEVICES_ENV`](deck_core::platform::NO_INPUT_DEVICES_ENV)
+    /// is set.
     pub fn open(text: TextOptions) -> Result<Self> {
+        crate::simulate::check_allowed()?;
         Ok(Self {
             devices: Devices::create().map_err(access_error)?,
             typist: Typist::new(text),
