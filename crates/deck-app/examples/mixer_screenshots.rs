@@ -11,7 +11,7 @@
 #[path = "../tests/support/sound.rs"]
 mod sound;
 
-use deck_audio::{ChannelConfig, Meter, Meters};
+use deck_audio::{ChannelConfig, Meter, Meters, MixId};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
@@ -23,9 +23,10 @@ use gpui_kit::{
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages;
 use rizzy_deck::pages::mixer::effects::EffectsView;
+use rizzy_deck::pages::mixer::voice::VoiceChanger;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless};
-use rizzy_deck::services::{Backends, ChainTarget, Services};
+use rizzy_deck::services::{Backends, ChainTarget, OnConflict, Services};
 use rizzy_deck::shell::MainWindow;
 use sound::{FakeAudio, fill_mixer};
 use std::error::Error;
@@ -182,6 +183,8 @@ fn main() -> Result<()> {
     system.record("OBS Studio");
     fill_mixer(&studio.app.services)?;
     route_applications(&mut studio)?;
+    // Paused: it is connected to nothing.
+    system.play("Podcast Player");
     let (page, window) = studio.window(WINDOW)?;
     studio.shoot(window, "channels")?;
     page.update(&mut studio.cx, |page, cx| {
@@ -193,6 +196,8 @@ fn main() -> Result<()> {
         page.voice().update(cx, |voice, cx| voice.apply(10, cx));
     });
     studio.shoot(window, "voice")?;
+    bind_voices(&studio.app.services)?;
+    studio.shoot(window, "voice-shortcuts")?;
     fill_chain(&studio.app.services)?;
     let microphone = find_channel(&studio.app.services, "Microphone")?;
     let effects = studio.open_effects(&page, window, microphone)?;
@@ -209,6 +214,8 @@ fn main() -> Result<()> {
         effects.update(cx, |effects, cx| effects.open_catalog(window, cx));
     })?;
     studio.shoot(window, "catalog")?;
+    studio.open_effects(&page, window, ChainTarget::Mix(MixId::Stream))?;
+    studio.shoot(window, "effects-empty")?;
     studio.close(window)?;
     // Only one view at a time gets the spectrum.
     drop((page, effects));
@@ -241,7 +248,14 @@ fn main() -> Result<()> {
     effects.update(&mut studio.cx, |effects, cx| effects.select(second, cx));
     studio.shoot(window, "purple")?;
     studio.close(window)?;
-    drop(page);
+    drop((page, effects));
+
+    // What is hard: many channels, long names, silence, and the accent that warnings have too.
+    crowd(&studio.app.services)?;
+    studio.wear(Accent::Red, Theme::Dark, 1.0)?;
+    let (_page, window) = studio.window(WINDOW)?;
+    studio.shoot(window, "crowded")?;
+    studio.close(window)?;
 
     let (mut studio, _) = Studio::open(&folder.path().join("empty"), &out, true)?;
     studio
@@ -308,6 +322,52 @@ fn route_applications(studio: &mut Studio) -> Result<()> {
             target: DeviceRef::Channel("music".into()),
         });
     })?;
+    Ok(())
+}
+
+/// Shortcuts for some of the voices, short and long.
+fn bind_voices(services: &Services) -> Result<()> {
+    for (voice, shortcut) in [("Robot", "Ctrl+1"), ("Alien Queen", "Ctrl+Alt+Shift+F11")] {
+        let command = VoiceChanger::command(voice);
+        (services.shortcuts).bind(&command, Some(shortcut.parse()?), OnConflict::Refuse)?;
+    }
+    Ok(())
+}
+
+/// Twelve channels: one with a long name, one silent, one alone, and one that is too loud.
+fn crowd(services: &Services) -> Result<()> {
+    let mixer = services.audio.mixer()?;
+    let mut names = [
+        "Friends in the living room",
+        "Guitar",
+        "Synthesizer",
+        "Line In",
+    ]
+    .into_iter();
+    while mixer.config().channels.len() < 12 {
+        let name = names.next().unwrap_or("Extra");
+        mixer.add_channel(ChannelConfig::new(name, sound::tone(440.0, -20.0)))?;
+    }
+    for channel in mixer.config().channels {
+        match channel.name.as_str() {
+            "Guitar" => mixer.set_source(channel.id, sound::tone(330.0, 6.0))?,
+            "Friends in the living room" => {
+                // Before the others, to be seen without scrolling.
+                mixer.move_channel(channel.id, 1)?;
+            }
+            "Game" => {
+                for mix in MixId::ALL {
+                    mixer.set_send_muted(channel.id, mix, true)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let guitar = mixer.config().channels;
+    if let Some(guitar) = guitar.iter().find(|channel| channel.name == "Guitar") {
+        mixer.move_channel(guitar.id, 2)?;
+        mixer.set_solo(guitar.id, true)?;
+    }
     Ok(())
 }
 
