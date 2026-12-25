@@ -89,6 +89,14 @@ impl BufferPool {
         self.free.lock().pop().unwrap_or_default()
     }
 
+    /// Takes a buffer back that was not shared.
+    fn give(&self, data: Vec<u8>) {
+        let mut free = self.free.lock();
+        if data.capacity() > 0 && free.len() < Self::KEEP {
+            free.push(data);
+        }
+    }
+
     /// Shares a buffer, which comes back when the last clone is dropped.
     pub fn share(&self, data: Vec<u8>) -> Bytes {
         Bytes::from_owner(Pooled {
@@ -281,14 +289,14 @@ impl Compositor {
             old.used = round;
             return;
         }
-        let recycled = match self.cache.remove(&item.id).and_then(|old| old.layer) {
+        let mut recycled = match self.cache.remove(&item.id).and_then(|old| old.layer) {
             Some(Layer {
                 pixels: Pixels::Owned(data),
                 ..
             }) => data,
             _ => Vec::new(),
         };
-        let layer = make_layer(&frame, &placement, recycled);
+        let layer = make_layer(&frame, &placement, &mut recycled);
         let cached = Cached {
             placement,
             frame,
@@ -337,7 +345,8 @@ impl Compositor {
             radius: 0.0,
             clip: (0..width, 0..height),
         };
-        let layer = make_layer(frame, &placement, self.pool.take());
+        let mut spare = self.pool.take();
+        let layer = make_layer(frame, &placement, &mut spare);
         let layers: Vec<(&Layer, u32)> = layer.iter().map(|layer| (layer, 256)).collect();
         let row_len = width * 4;
         let mut out = self.pool.take();
@@ -348,6 +357,15 @@ impl Compositor {
                 let inside = (0..width, 0..height);
                 draw_row(row, first + i, &layers, &inside, [b, g, r, 255]);
             }
+        });
+        // Whether it was needed or not: a frame of this size is allocated for every picture
+        // otherwise.
+        self.pool.give(match layer {
+            Some(Layer {
+                pixels: Pixels::Owned(data),
+                ..
+            }) => data,
+            _ => spare,
         });
         self.frame(width, height, out, frame.pts())
     }
@@ -425,7 +443,8 @@ fn blend_row(dest: &mut [u8], source: &[u8], opacity: u32) {
     }
 }
 
-fn make_layer(frame: &VideoFrame, place: &Placement, buffer: Vec<u8>) -> Option<Layer> {
+/// `buffer` is taken if the pixels have to be made.
+fn make_layer(frame: &VideoFrame, place: &Placement, buffer: &mut Vec<u8>) -> Option<Layer> {
     let (source_width, source_height) = (frame.width() as usize, frame.height() as usize);
     let side = |from: f32, to: f32, len: usize| {
         let cut = |part: f32| f64::from(if part.is_finite() { part } else { 0.0 }).clamp(0.0, 1.0);
@@ -545,7 +564,7 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: Vec<u8>) -> Option<
             stride,
             width: source_width,
         };
-        let mut scaled = buffer;
+        let mut scaled = std::mem::take(buffer);
         resize::resize(picture, &across, &down, &mut scaled);
         if turned {
             let mut upright = Vec::new();
