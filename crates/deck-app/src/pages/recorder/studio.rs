@@ -289,6 +289,9 @@ impl RecorderPage {
                 Phase::Recording | Phase::Idle => clock(state.elapsed),
             };
             add(phase, tokens.text, true);
+            if state.waits_for_call {
+                add("Waiting for a call".into(), quiet, true);
+            }
             let dropped = state.dropped_frames;
             if dropped > 0 {
                 let frames = count(dropped.try_into().unwrap_or(usize::MAX), "frame");

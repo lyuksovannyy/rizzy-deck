@@ -40,6 +40,8 @@ pub struct ReplayState {
 pub struct RecorderState {
     /// What it is doing.
     pub phase: Phase,
+    /// Whether the recording has nothing yet: it waits for somebody in a call.
+    pub waits_for_call: bool,
     /// The length of the recording so far, without pauses.
     pub elapsed: Duration,
     /// The size of its files.

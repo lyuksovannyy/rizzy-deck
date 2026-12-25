@@ -25,7 +25,7 @@ use crate::naming::{date, ensure_id_folder, sanitize, unix_ms};
 use crate::pacing::FrameRate;
 use crate::pipeline::{AudioPart, SOUND_DELAY, file_argument};
 use crate::program::{Format, FormatLock, Program, ProgramFrame};
-use crate::ring::{Keep, Ring, Storage};
+use crate::ring::{Held, Keep, Ring, Storage};
 use crate::scene::CanvasSize;
 use crate::settings::{Container, RecorderSettings};
 use crate::setup::{AudioTrackSpec, IsoMedia, IsoSource};
@@ -59,6 +59,8 @@ const MAX_SIZES: usize = 6;
 const MAX_BACKLOG: u64 = 11 * SAMPLE_RATE as u64;
 /// Samples handled at once: a fifth of a second.
 const BLOCK: u64 = SAMPLE_RATE as u64 / 5;
+/// Replays begin at the key frame before, so this much more than their length is kept.
+const REPLAY_SLACK: Duration = Duration::from_secs(4);
 /// The name of the program file without extension.
 const PROGRAM_STEM: &str = "program";
 /// The name of the file with all voices, as the call recorder calls it.
@@ -82,11 +84,12 @@ pub(crate) struct SessionPlan {
     pub catalog: EncoderCatalog,
     pub hub: SourceHub,
     pub events: Events,
-    pub call: CallInfo,
     /// Whether to record the program.
     pub program: bool,
     pub audio: Vec<AudioTrackSpec>,
     pub sources: Vec<IsoSource>,
+    /// The call it begins in.
+    pub call: Option<CallInfo>,
     /// Whether more may come later, so that it can start without any.
     pub expects_sources: bool,
     /// The frame rate of the scene.
@@ -208,6 +211,8 @@ struct Feed {
 /// What the threads of a session share.
 struct Core {
     plan: SessionPlan,
+    /// The call it is about, which may have begun after it.
+    call: Mutex<Option<CallInfo>>,
     timeline: Mutex<Timeline>,
     entries: Mutex<Vec<Arc<Entry>>>,
     feeds: Mutex<Vec<Feed>>,
@@ -546,8 +551,7 @@ impl Core {
         };
         let is_old = |entry: &Entry| {
             let removed = *entry.removed.lock();
-            // Replays begin at the key frame before.
-            removed.is_some_and(|at| at + length.length() + Duration::from_secs(4) < now)
+            removed.is_some_and(|at| at + length.length() + REPLAY_SLACK < now)
         };
         self.entries.lock().retain(|entry| {
             let old = is_old(entry);
@@ -693,6 +697,7 @@ impl Session {
             skipped: AtomicU64::new(0),
             program_done: AtomicBool::new(!with_program),
             names: Mutex::default(),
+            call: Mutex::new(plan.call.clone()),
             plan,
         });
         let session = Self {
@@ -807,6 +812,16 @@ impl Session {
             Some((source.name.clone(), error))
         };
         sources.iter().filter(is_new).filter_map(add).collect()
+    }
+
+    /// Says which call it is in, for one that began before it. The first call counts.
+    pub fn join_call(&self, call: &CallInfo) {
+        self.core.call.lock().get_or_insert_with(|| call.clone());
+    }
+
+    /// Whether there was nothing to record yet, and it waits for people to come.
+    pub fn is_waiting(&self) -> bool {
+        self.core.plan.expects_sources && self.core.entries.lock().is_empty()
     }
 
     /// Closes the source of an entry. What was recorded stays in the buffer until it is too old.
@@ -1048,6 +1063,32 @@ impl Session {
         stats
     }
 
+    /// How far back a buffer reaches at most.
+    pub fn length(&self) -> Option<Duration> {
+        match &self.core.plan.destination {
+            Destination::Folder(_) => None,
+            Destination::Rings { length, .. } => Some(length.length()),
+        }
+    }
+
+    /// What every buffer takes.
+    pub fn held(&self) -> Vec<Held> {
+        let now = self.core.elapsed();
+        let entries = self.core.entries.lock();
+        let held = |entry: &Arc<Entry>| {
+            let ring = entry.ring.lock();
+            let removed = *entry.removed.lock();
+            Some(Held {
+                stays_from_ms: removed.map(|at| {
+                    let ago = now.saturating_sub(at + REPLAY_SLACK);
+                    ago.as_millis() as u64
+                }),
+                ..ring.as_ref()?.held()
+            })
+        };
+        entries.iter().filter_map(held).collect()
+    }
+
     pub fn folder(&self) -> Option<&Path> {
         match &self.core.plan.destination {
             Destination::Folder(folder) => Some(folder),
@@ -1120,7 +1161,7 @@ impl Session {
         };
         let mut manifest = Manifest {
             kind: kind.to_owned(),
-            call: self.core.plan.call.clone(),
+            call: self.core.call.lock().clone().unwrap_or_default(),
             date: date(self.created_ms),
             created_unix_ms: self.created_ms,
             duration_ms: length,
@@ -1308,7 +1349,10 @@ impl Session {
             let _ = fs::remove_dir(&folder);
             return Err(RecorderError::Ffmpeg {
                 what: "recording".to_owned(),
-                message: "no source delivered anything".to_owned(),
+                message: match entries.is_empty() {
+                    true => "nobody was in a call while it ran".to_owned(),
+                    false => "no source delivered anything".to_owned(),
+                },
             });
         }
         let manifest = self.manifest("recording", &files, 0, length, roster, true);

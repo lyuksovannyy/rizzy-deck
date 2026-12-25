@@ -11,6 +11,7 @@ use crate::manifest::{CallInfo, CallType, ParticipantState, Roster};
 use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template, unix_ms};
 use crate::pacing::FrameRate;
 use crate::program::{PreviewOptions, Program};
+use crate::ring::length_that_fits;
 use crate::scene::{CanvasSize, Scene, SceneCollection, SceneId, SourceSpec};
 use crate::session::{Destination, Saved, Session, SessionPlan, separate_streams};
 use crate::settings::{RecorderSettings, ReplayStorage};
@@ -741,7 +742,13 @@ impl Control {
             Request::SaveReplay(end, length, reply) => self.save_replay(end, length, reply),
             Request::Settings(settings) => self.set_settings(*settings),
             Request::Setup(setup) => self.set_setup(setup),
-            Request::Call(call) => self.call = call,
+            Request::Call(call) => {
+                let running = self.recording.iter().filter(|running| running.sources);
+                for (running, call) in running.zip(&call) {
+                    running.session.join_call(call);
+                }
+                self.call = call;
+            }
             Request::People(people) => {
                 let now = now_ms();
                 self.roster.update(now, &people);
@@ -856,14 +863,14 @@ impl Control {
             catalog: self.catalog()?,
             hub: self.hub.clone(),
             events: self.shared.events.clone(),
-            call: self.call.clone().unwrap_or_default(),
+            call: self.call.clone(),
             program,
             audio: self.setup.audio.clone(),
             sources: match sources {
                 true => self.sources(),
                 false => Vec::new(),
             },
-            expects_sources: sources && self.waits_for_people(),
+            expects_sources: sources && self.setup.call.is_any(),
             rate: {
                 let scenes = self.shared.scenes.lock();
                 scenes
@@ -871,11 +878,6 @@ impl Control {
                     .map_or(FrameRate::FPS_60, |scene| scene.fps)
             },
         })
-    }
-
-    /// Whether somebody who joins or turns on a camera would be recorded.
-    fn waits_for_people(&self) -> bool {
-        self.setup.call.is_any() && self.call.is_some()
     }
 
     /// Creates a folder for a recording.
@@ -916,7 +918,8 @@ impl Control {
         self.publish_state(Some(Phase::Starting));
         let program = options.program.unwrap_or(self.settings.record_program);
         let sources = options.sources.unwrap_or(self.settings.record_sources);
-        let has_sources = self.waits_for_people() || !self.sources().is_empty();
+        // It can also begin before the call does, and waits for it.
+        let has_sources = self.setup.call.is_any() || !self.sources().is_empty();
         if !program && (!sources || !has_sources) {
             return Err(RecorderError::NothingToRecord);
         }
@@ -1037,11 +1040,12 @@ impl Control {
         Ok(())
     }
 
-    /// The program is also kept if there would be nothing else.
+    /// The program is also kept if there would be nothing else, as long as there is no call.
     fn replay_has_program(&self) -> bool {
+        let waits_for_people = self.setup.call.is_any() && self.call.is_some();
         self.settings.record_program
             || !self.settings.replay_sources
-            || (self.sources().is_empty() && !self.waits_for_people())
+            || (self.sources().is_empty() && !waits_for_people)
     }
 
     fn restart_replay(&mut self) {
@@ -1214,14 +1218,15 @@ impl Control {
         if self.settings.replay_storage != ReplayStorage::Memory {
             return;
         }
-        let stats = running.session.stats();
-        let Some(length) = shorter(stats.bytes, stats.buffered, self.memory) else {
+        let held = running.session.held();
+        let length = running.session.length().unwrap_or_default();
+        let Some(length) = length_that_fits(&held, length, self.memory) else {
             return;
         };
         running.session.set_length(length);
         if !running.warned {
             running.warned = true;
-            let bytes = stats.bytes;
+            let bytes = held.iter().map(|held| held.bytes).sum();
             log::warn!("the replay buffer takes {bytes} bytes and is shortened to {length:?}");
             let event = RecorderEvent::ReplayShortened { length, bytes };
             self.shared.events.publish(event);
@@ -1257,6 +1262,7 @@ impl Control {
                 true => Phase::Paused,
                 false => Phase::Recording,
             };
+            state.waits_for_call = session.is_waiting();
             state.elapsed = stats.elapsed;
             state.bytes_written = stats.bytes;
             state.dropped_frames = stats.dropped;
@@ -1304,16 +1310,6 @@ fn answer<T>(events: &Events, what: &str, result: Result<T, RecorderError>, repl
     }
     // Nobody has to wait for it.
     let _ = reply.send(result);
-}
-
-/// How long a buffer can be that holds so many bytes and so much time now, if it is too large. A
-/// little shorter than would just fit, as pictures differ.
-fn shorter(bytes: u64, held: Duration, limit: u64) -> Option<Duration> {
-    if bytes <= limit || held.is_zero() {
-        return None;
-    }
-    let length = held.mul_f64(limit as f64 / bytes as f64 * 0.8);
-    Some(length.max(Duration::from_secs(5)))
 }
 
 /// Whether the replay buffer has to start again after a change.
@@ -1560,12 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn a_buffer_is_shortened_to_what_the_memory_takes() {
-        let second = Duration::from_secs(1);
-        assert_eq!(shorter(100, second * 60, 100), None);
-        assert_eq!(shorter(200, second * 60, 100), Some(second * 24));
-        assert_eq!(shorter(1 << 40, second * 60, 1), Some(second * 5));
-        assert_eq!(shorter(200, Duration::ZERO, 100), None);
+    fn a_buffer_may_take_some_memory() {
         let memory = disk::memory_for_replay();
         assert!(memory >= 256 << 20, "{memory}");
     }

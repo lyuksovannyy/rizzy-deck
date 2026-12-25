@@ -1041,15 +1041,22 @@ fn everyone_in_the_call_is_recorded_without_being_selected() {
             ..ParticipantState::default()
         }
     };
-    handle.set_call(Some(CallInfo::default()));
-    // It can begin while nobody else is there.
+    // It can begin before the call.
     handle.start(StartOptions::default()).wait().unwrap();
+    assert!(handle.state().waits_for_call);
     sleep(ms(500));
+    let call = |name: &str| CallInfo {
+        channel_name: name.into(),
+        ..CallInfo::default()
+    };
+    handle.set_call(Some(call("Lounge")));
     handle.set_participants(vec![somebody("ann")]);
     sleep(ms(2500));
     handle.set_participants(vec![somebody("ann"), somebody("ben")]);
     sleep(ms(3000));
+    assert!(!handle.state().waits_for_call);
     handle.set_participants(vec![somebody("ben")]);
+    handle.set_call(Some(call("Another")));
     sleep(ms(1500));
     let saved = handle.stop().wait().unwrap();
     assert_eq!(failures(&events), []);
@@ -1064,6 +1071,30 @@ fn everyone_in_the_call_is_recorded_without_being_selected() {
     ];
     assert_eq!(files[..3], wanted);
     assert_eq!(files[3..], ["ben (ben)/camera.mkv"]);
+    assert_eq!(manifest.call.channel_name, "Lounge");
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_recording_that_waited_for_nobody_says_so() {
+    let studio = studio(RecordingSetup::default(), |settings| {
+        settings.record_program = false;
+        settings.record_sources = true;
+    });
+    let handle = studio.recorder.handle();
+    let folder = handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(500));
+    let error = handle.stop().wait().unwrap_err().to_string();
+    assert!(error.contains("nobody was in a call"), "{error}");
+    assert!(!folder.exists());
+
+    // Without the rule there is nothing to wait for.
+    handle.set_setup(RecordingSetup {
+        call: CallRule::NOBODY,
+        ..RecordingSetup::default()
+    });
+    let refused = handle.start(StartOptions::default()).wait();
+    assert!(matches!(refused, Err(RecorderError::NothingToRecord)));
 }
 
 #[test]

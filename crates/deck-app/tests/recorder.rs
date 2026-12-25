@@ -1247,6 +1247,31 @@ fn the_commands_work_without_the_page(cx: &mut TestAppContext) {
 }
 
 /// Records for real: needs ffmpeg.
+/// What the page promises before the call is what then happens.
+#[gpui_kit::test]
+#[ignore = "needs ffmpeg"]
+fn a_recording_of_everyone_can_begin_before_the_call(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let mut settings = test.settings();
+    settings.record_program = false;
+    settings.record_sources = true;
+    test.app.services.settings.set(&settings).unwrap();
+    settle(cx, "the plan", |cx| {
+        test.label(cx, "recorder-status") == "Records everyone in a call"
+    });
+    test.click(cx, "record");
+    settle(cx, "waiting", |cx| {
+        test.label(cx, "recorder-status")
+            .contains("Waiting for a call")
+    });
+    assert!(test.recorder().is_recording());
+    test.click(cx, "record");
+    settle(cx, "the end", |_| {
+        let state = test.recorder().state();
+        !test.recorder().is_recording() && state.finishing == 0
+    });
+}
+
 #[gpui_kit::test]
 #[ignore = "needs ffmpeg"]
 fn a_recording_is_made_with_every_mode(cx: &mut TestAppContext) {
