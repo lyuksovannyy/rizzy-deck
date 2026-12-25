@@ -816,3 +816,380 @@ fn private_the_desktop_is_what_plays_outside_the_channels() {
     backend.set_default(Direction::Playback, None).unwrap();
     backend.remove_device(&hardware).unwrap();
 }
+
+fn route(id: &str, source: RouteSource, destination: RouteDestination) -> AudioRoute {
+    AudioRoute::new(id, source, destination)
+}
+
+fn app(name: &str) -> AppRef {
+    AppRef {
+        name: name.into(),
+        binary: String::new(),
+    }
+}
+
+fn plays(name: &str) -> RouteSource {
+    RouteSource::App {
+        app: app(name),
+        title: None,
+    }
+}
+
+/// Two tones, two devices and a router, in the throwaway session.
+struct Stage {
+    dir: tempfile::TempDir,
+    backend: Arc<dyn RoutingBackend>,
+    router: Router,
+    hardware: Vec<VirtualDevice>,
+}
+
+const GAME: f32 = 440.0;
+const VOICE: f32 = 1_000.0;
+
+impl Stage {
+    fn new(namespace: &str) -> Self {
+        require_private();
+        let dir = tempfile::tempdir().unwrap();
+        write_sine(&dir.path().join("game"), GAME, 0.5, 60.0);
+        write_sine(&dir.path().join("voice"), VOICE, 0.25, 60.0);
+        let backend = open(namespace);
+        let device = |name: &str, direction| {
+            let spec = DeviceSpec::stereo(format!("test.{name}"), name, direction);
+            backend.create_device(&spec).unwrap()
+        };
+        let hardware = vec![
+            speakers(backend.as_ref()),
+            device("headphones", Direction::Playback),
+            device("mic", Direction::Recording),
+        ];
+        backend
+            .set_default(Direction::Recording, Some("test.mic"))
+            .unwrap();
+        let config = RoutingConfig {
+            channels: Vec::new(),
+            microphone_device: false,
+            stream_device: false,
+            ..RoutingConfig::default()
+        };
+        let router = Router::start(backend.clone(), config, options(namespace)).unwrap();
+        assert_eq!(router.reconcile(), []);
+        Self {
+            dir,
+            backend,
+            router,
+            hardware,
+        }
+    }
+
+    /// Speaks into the microphone: a null source has inputs.
+    fn voice(&self) -> Stream {
+        let voice = Stream::unconnected("Voice", &self.dir.path().join("voice"));
+        let pid = voice.0.id();
+        let node = eventually("the voice", || {
+            let graph = self.backend.graph();
+            let mut streams = graph.streams(Direction::Playback);
+            let node = streams.find(|n| n.app.process_id == Some(pid))?.id;
+            (!graph.ports_of(node, PortDirection::Output).is_empty()).then_some(node)
+        });
+        self.backend
+            .link_nodes(node, self.hardware[2].node)
+            .unwrap();
+        voice
+    }
+
+    fn game(&self) -> Stream {
+        Stream::new("--playback", "Game", None, &self.dir.path().join("game"))
+    }
+
+    fn call(&self, name: &str) -> Recorder {
+        let file = self.dir.path().join(format!("{name}.raw"));
+        Recorder {
+            _stream: Stream::new("--record", "Call", None, &file),
+            file,
+        }
+    }
+
+    /// What a device plays or records.
+    fn listen(&self, device: &str) -> Vec<f32> {
+        let file = self.dir.path().join("listen.raw");
+        let recorder = Command::new("parec")
+            .args(["--raw", "--format=float32le", "--channels=2"])
+            .args(["--rate=48000", "--latency-msec=50"])
+            .arg(format!("--device={device}"))
+            .stdout(std::fs::File::create(&file).unwrap())
+            .spawn();
+        let mut recorder = recorder.expect("parec is installed");
+        std::thread::sleep(Duration::from_millis(1500));
+        recorder.kill().unwrap();
+        recorder.wait().unwrap();
+        tail(&file)
+    }
+
+    fn set(&self, routes: Vec<AudioRoute>) {
+        let config = RoutingConfig {
+            routes,
+            ..self.router.config()
+        };
+        self.router.set_config(config);
+        assert_eq!(self.router.reconcile(), []);
+    }
+
+    fn wait_for(&self, id: &str, wanted: RouteState) {
+        eventually(&format!("{wanted:?}"), || {
+            (self.router.route_statuses().get(id)?.state == wanted).then_some(())
+        });
+    }
+
+    fn end(self) {
+        assert_eq!(self.router.shutdown(), []);
+        for direction in [Direction::Playback, Direction::Recording] {
+            self.backend.set_default(direction, None).unwrap();
+        }
+        for device in &self.hardware {
+            self.backend.remove_device(device).unwrap();
+        }
+    }
+}
+
+struct Recorder {
+    _stream: Stream,
+    file: std::path::PathBuf,
+}
+
+impl Recorder {
+    /// What it has heard lately.
+    fn hears(&self) -> Vec<f32> {
+        std::thread::sleep(Duration::from_millis(1200));
+        tail(&self.file)
+    }
+}
+
+/// The left side of the last half second of a stereo recording.
+fn tail(file: &Path) -> Vec<f32> {
+    let bytes = std::fs::read(file).unwrap();
+    let frames = bytes.as_chunks::<8>().0;
+    let left = frames
+        .iter()
+        .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()));
+    let half = RATE as usize / 2;
+    let left: Vec<f32> = left.collect();
+    assert!(left.len() > half, "only {} frames", left.len());
+    left[left.len() - half..].to_vec()
+}
+
+/// How loud one frequency is in a sound that may have others.
+fn tone(sound: &[f32], frequency: f32) -> f32 {
+    let step = std::f64::consts::TAU * f64::from(frequency) / f64::from(RATE);
+    let (mut sin, mut cos) = (0.0, 0.0);
+    for (i, sample) in sound.iter().enumerate() {
+        let phase = step * i as f64;
+        sin += f64::from(*sample) * phase.sin();
+        cos += f64::from(*sample) * phase.cos();
+    }
+    (2.0 * sin.hypot(cos) / sound.len() as f64) as f32
+}
+
+#[track_caller]
+fn assert_tone(sound: &[f32], frequency: f32, amplitude: f32) {
+    let heard = tone(sound, frequency);
+    let margin = 0.01 + amplitude * 0.03;
+    assert!(
+        (heard - amplitude).abs() < margin,
+        "{frequency} Hz: {heard} instead of {amplitude}"
+    );
+}
+
+/// A game in a call, in place of the microphone and together with it.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_route_goes_into_the_microphone_of_an_application() {
+    let stage = Stage::new("rizzy-test-route-app");
+    let _voice = stage.voice();
+    let _game = stage.game();
+    let call = stage.call("call");
+    let sound = call.hears();
+    assert_tone(&sound, VOICE, 0.25);
+    assert_tone(&sound, GAME, 0.0);
+
+    let to_call = |keep_microphone| RouteDestination::App {
+        app: app("Call"),
+        keep_microphone,
+    };
+    let mut game = route("game", plays("Game"), to_call(false));
+    stage.set(vec![game.clone()]);
+    stage.wait_for("game", RouteState::Active);
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.5);
+    assert_tone(&sound, VOICE, 0.0);
+    // The game is heard as before.
+    assert_tone(&stage.listen("test.speakers.monitor"), GAME, 0.5);
+
+    game.destination = to_call(true);
+    stage.set(vec![game.clone()]);
+    stage.wait_for("game", RouteState::Active);
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.5);
+    assert_tone(&sound, VOICE, 0.25);
+
+    // Volumes are cubic.
+    game.volume = 50;
+    stage.set(vec![game.clone()]);
+    assert_tone(&call.hears(), GAME, 0.0625);
+    game.muted = true;
+    stage.set(vec![game.clone()]);
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.0);
+    assert_tone(&sound, VOICE, 0.25);
+    // Both sides are the same, so together they are as loud as each.
+    (game.muted, game.volume, game.mono) = (false, 100, true);
+    stage.set(vec![game.clone()]);
+    assert_tone(&call.hears(), GAME, 0.5);
+
+    game.enabled = false;
+    stage.set(vec![game]);
+    stage.wait_for("game", RouteState::Off);
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.0);
+    assert_tone(&sound, VOICE, 0.25);
+    drop(call);
+    stage.end();
+    assert_eq!(devices_named("rizzy_test_route_app"), [""; 0]);
+}
+
+/// Another output, in addition to the usual one and instead of it, also when the application is
+/// started again.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_route_goes_to_another_output() {
+    let stage = Stage::new("rizzy-test-route-out");
+    let headphones = RouteDestination::Output {
+        device: RouteDevice {
+            name: Some("test.headphones".into()),
+            label: "Headphones".into(),
+        },
+    };
+    let mut out = route("out", plays("Game"), headphones);
+    stage.set(vec![out.clone()]);
+    let waiting = RouteState::Waiting("Game to play something".into());
+    stage.wait_for("out", waiting.clone());
+    let hear = || {
+        let on = |device: &str| tone(&stage.listen(&format!("test.{device}.monitor")), GAME);
+        [on("speakers"), on("headphones")]
+    };
+    let near = |heard: [f32; 2], wanted: [f32; 2]| {
+        let fits = heard.iter().zip(wanted).all(|(h, w)| (h - w).abs() < 0.02);
+        assert!(fits, "{heard:?} instead of {wanted:?}");
+    };
+    let game = stage.game();
+    stage.wait_for("out", RouteState::Active);
+    near(hear(), [0.5, 0.5]);
+
+    out.keep_audible = false;
+    stage.set(vec![out.clone()]);
+    stage.wait_for("out", RouteState::Active);
+    near(hear(), [0.0, 0.5]);
+
+    drop(game);
+    stage.wait_for("out", waiting);
+    let _game = stage.game();
+    stage.wait_for("out", RouteState::Active);
+    near(hear(), [0.0, 0.5]);
+
+    out.keep_audible = true;
+    stage.set(vec![out.clone()]);
+    near(hear(), [0.5, 0.5]);
+    stage.set(Vec::new());
+    near(hear(), [0.5, 0.0]);
+    stage.end();
+    assert_eq!(devices_named("rizzy_test_route_out"), [""; 0]);
+}
+
+/// A virtual microphone that applications choose, fed by an input device and by what an output
+/// plays.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_routes_share_a_virtual_microphone() {
+    let stage = Stage::new("rizzy-test-route-mic");
+    let _voice = stage.voice();
+    let _game = stage.game();
+    let radio = || RouteDestination::Microphone {
+        name: "My Radio".into(),
+    };
+    let device = RouteDevice::default;
+    let input = route("mic", RouteSource::Input { device: device() }, radio());
+    let mut output = route("out", RouteSource::Output { device: device() }, radio());
+    stage.set(vec![input, output.clone()]);
+    for id in ["mic", "out"] {
+        stage.wait_for(id, RouteState::Active);
+    }
+    let graph = stage.backend.snapshot().unwrap();
+    let microphone = graph.device(Direction::Recording, "My Radio").unwrap();
+    assert!(microphone.is_source());
+    let sound = stage.listen(&microphone.name);
+    assert_tone(&sound, VOICE, 0.25);
+    assert_tone(&sound, GAME, 0.5);
+    output.enabled = false;
+    let routes = [stage.router.config().routes[0].clone(), output];
+    stage.set(routes.to_vec());
+    let sound = stage.listen(&microphone.name);
+    assert_tone(&sound, VOICE, 0.25);
+    assert_tone(&sound, GAME, 0.0);
+    stage.end();
+    assert_eq!(devices_named("rizzy_test_route_mic"), [""; 0]);
+}
+
+/// Leaves a route behind. Only does so for the test below.
+#[test]
+#[ignore = "a helper of another test"]
+fn crash_with_a_route() {
+    if std::env::var_os("RIZZY_TEST_CRASH").is_some() {
+        let namespace = "rizzy-test-route-crash";
+        let to_call = RouteDestination::App {
+            app: app("Call"),
+            keep_microphone: false,
+        };
+        let config = RoutingConfig {
+            channels: Vec::new(),
+            microphone_device: false,
+            stream_device: false,
+            routes: vec![route("1", plays("Game"), to_call)],
+            ..RoutingConfig::default()
+        };
+        let router = Router::start(open(namespace), config, options(namespace)).unwrap();
+        eventually("the route", || {
+            let _ = router.reconcile();
+            (router.route_statuses().get("1")?.state == RouteState::Active).then_some(())
+        });
+        std::process::abort();
+    }
+}
+
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_route_ends_with_the_next_start_after_a_crash() {
+    let stage = Stage::new("rizzy-test-route-survivor");
+    let _voice = stage.voice();
+    let _game = stage.game();
+    let call = stage.call("call");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_with_a_route", "--ignored", "--nocapture"])
+        .env("RIZZY_TEST_CRASH", "1")
+        .output()
+        .unwrap();
+    let namespace = "rizzy_test_route_crash";
+    // The bus and the virtual microphone.
+    let left = devices_named(namespace);
+    assert_eq!(left.len(), 2, "{left:?} {output:?}");
+    // The links are PipeWire's own, so the sound goes on without the program.
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.5);
+    assert_tone(&sound, VOICE, 0.0);
+
+    open("rizzy-test-route-crash").reclaim_stale().unwrap();
+    assert_eq!(devices_named(namespace), [""; 0]);
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.0);
+    assert_tone(&sound, VOICE, 0.25);
+    drop(call);
+    stage.end();
+}

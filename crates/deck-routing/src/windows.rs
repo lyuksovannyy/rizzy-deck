@@ -27,6 +27,13 @@
 //!   no session at that time.
 //! - Applications that open a device by name rather than the default one ignore it.
 //!
+//! # Routes
+//!
+//! Endpoints cannot be connected to each other, so the application carries the sound of a route
+//! ([`CarryJob`](crate::CarryJob)): it records the source, with process loopback for an
+//! application, and plays it to the output or into a spare virtual cable. The application that is
+//! to hear the route is moved to the input of that cable, like above. Not run on this OS yet.
+//!
 //! # Default devices
 //!
 //! Changing the default device has no documented interface either. `IPolicyConfig` is what the

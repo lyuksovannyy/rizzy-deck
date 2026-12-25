@@ -1134,6 +1134,8 @@ fn private_sinks_serve_the_channels_and_cables_the_rest() {
     assert_eq!(stream.map(|node| node.id), Some(cable));
 }
 
+mod routes;
+
 /// Core Audio in small: the channels are taps, for which macOS asks the user.
 mod taps {
     use super::*;
@@ -1155,7 +1157,7 @@ mod taps {
 
     impl TapMaker for Answer {
         type Tap = ();
-        fn make(&self, _: &DeviceSpec, _: &Contents) -> std::result::Result<(), NoTap> {
+        fn make(&self, _: &DeviceSpec, _: &Contents, _: bool) -> std::result::Result<(), NoTap> {
             self.check()
         }
         fn change(&self, _: &(), _: &Contents) -> std::result::Result<(), NoTap> {
@@ -1173,9 +1175,9 @@ mod taps {
         }
     }
 
-    struct Mac {
+    pub(super) struct Mac {
         /// The devices and applications without the taps.
-        system: Mutex<Graph>,
+        pub system: Mutex<Graph>,
         live: Arc<crate::live::LiveGraph>,
         taps: Mutex<Taps<Answer>>,
         answer: Answer,
@@ -1186,7 +1188,7 @@ mod taps {
     const PID: u32 = 1;
 
     impl Mac {
-        fn new(answer: Option<bool>) -> Arc<Self> {
+        pub fn new(answer: Option<bool>) -> Arc<Self> {
             let mut graph = Graph {
                 has_session_manager: true,
                 ..Graph::default()
@@ -1212,7 +1214,7 @@ mod taps {
         }
 
         /// What the thread that polls does every second.
-        fn poll(&self) {
+        pub fn poll(&self) {
             self.live.update(|| self.snapshot()).unwrap();
         }
 
@@ -1221,7 +1223,7 @@ mod taps {
             self.poll();
         }
 
-        fn plays_on(&self) -> String {
+        pub fn plays_on(&self) -> String {
             let graph = self.live.get();
             graph.nodes[&graph.nodes[&APP].attached_to.unwrap()]
                 .name
@@ -1295,6 +1297,12 @@ mod taps {
                 false => MoveOutcome::Pending,
             })
         }
+        fn copy_streams(&self, device: NodeId, streams: &[NodeId]) -> Result<()> {
+            let processes = streams.iter().map(|_| PID).collect();
+            self.taps.lock().copy(device, processes)?;
+            self.poll();
+            Ok(())
+        }
         fn device_problem(&self, device: NodeId) -> Option<RoutingError> {
             self.taps.lock().problem_of(device)
         }
@@ -1312,6 +1320,10 @@ mod taps {
             self.poll();
             Ok(())
         }
+    }
+
+    pub(super) fn music_only() -> RoutingConfig {
+        channels(Vec::new())
     }
 
     /// Only the channels, so that nothing else can fail.

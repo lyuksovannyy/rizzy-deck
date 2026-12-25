@@ -17,7 +17,7 @@ use crate::device::DeviceSpec;
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeClass, NodeId, NodeState};
 use crate::ownership::OwnerTag;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Set in the ids of these outputs. Those of devices and processes are below, see
 /// [`side`](crate::side).
@@ -42,9 +42,14 @@ pub(crate) enum NoTap {
 /// Makes taps. One that is dropped is gone.
 pub(crate) trait TapMaker {
     type Tap;
-    /// A tap that is found by `name` and silences what it contains while it is read.
-    fn make(&self, spec: &DeviceSpec, contents: &Contents)
-    -> std::result::Result<Self::Tap, NoTap>;
+    /// A tap that is found by the name of `spec`. If it `silences` what it contains, that is not
+    /// heard elsewhere while the tap is read.
+    fn make(
+        &self,
+        spec: &DeviceSpec,
+        contents: &Contents,
+        silences: bool,
+    ) -> std::result::Result<Self::Tap, NoTap>;
     fn change(&self, tap: &Self::Tap, contents: &Contents) -> std::result::Result<(), NoTap>;
     /// Whether the user lets us make taps, as far as is known. Asks nobody.
     fn is_allowed(&self) -> bool;
@@ -58,11 +63,19 @@ pub(crate) struct AudioProcess {
     pub pid: u32,
 }
 
+struct Tap<T> {
+    tap: T,
+    contents: Contents,
+    silences: bool,
+}
+
 struct Sink<T> {
     index: u32,
     spec: DeviceSpec,
     owner: OwnerTag,
-    tap: Option<(T, Contents)>,
+    /// The processes that it has as well, although they play elsewhere.
+    copied: BTreeSet<u32>,
+    tap: Option<Tap<T>>,
     /// Why it does not get what it should contain.
     problem: Option<RoutingError>,
 }
@@ -141,6 +154,7 @@ impl<M: TapMaker> Taps<M> {
             index: self.next,
             spec: spec.clone(),
             owner: owner.clone(),
+            copied: BTreeSet::new(),
             tap: None,
             problem: None,
         };
@@ -189,6 +203,16 @@ impl<M: TapMaker> Taps<M> {
         self.assigned.extend(before.map(|to| (pid, to)));
         self.update();
         Err(error)
+    }
+
+    /// Lets an output have what these processes play, who are heard as before.
+    pub fn copy(&mut self, id: NodeId, processes: BTreeSet<u32>) -> Result<()> {
+        let index = self.index_of(id)?;
+        if let Some(sink) = self.sinks.iter_mut().find(|sink| sink.index == index) {
+            sink.copied = processes;
+        }
+        self.update();
+        self.problem_of(id).map_or(Ok(()), Err)
     }
 
     /// Makes an output that of every process that is in no other, or none.
@@ -300,10 +324,14 @@ impl<M: TapMaker> Taps<M> {
 
     /// The audio objects of the processes that `belongs` picks by their sink.
     fn objects(&self, belongs: impl Fn(u32) -> bool) -> Vec<u32> {
-        let mut objects: Vec<u32> = self
-            .processes
-            .iter()
-            .filter(|p| self.assigned.get(&p.pid).is_some_and(|to| belongs(to.sink)))
+        let is_assigned = |pid| self.assigned.get(&pid).is_some_and(|to| belongs(to.sink));
+        self.objects_of(is_assigned)
+    }
+
+    fn objects_of(&self, is_wanted: impl Fn(u32) -> bool) -> Vec<u32> {
+        let processes = self.processes.iter();
+        let mut objects: Vec<u32> = processes
+            .filter(|process| is_wanted(process.pid))
             .map(|p| p.object)
             .collect();
         objects.sort_unstable();
@@ -315,23 +343,45 @@ impl<M: TapMaker> Taps<M> {
     fn update(&mut self) {
         for position in 0..self.sinks.len() {
             let index = self.sinks[position].index;
-            let contents = match self.default == Some(index) {
+            let copied = &self.sinks[position].copied;
+            let mut contents = match self.default == Some(index) {
                 true => Contents::AllBut(self.objects(|sink| sink != index)),
                 false => Contents::Only(self.objects(|sink| sink == index)),
             };
+            // A tap silences everything it has or nothing. Who is copied has to be heard.
+            let silences = copied.is_empty();
+            if let Contents::Only(objects) = &mut contents {
+                objects.extend(self.objects_of(|pid| copied.contains(&pid)));
+                objects.sort_unstable();
+                objects.dedup();
+            }
             let sink = &mut self.sinks[position];
+            if sink
+                .tap
+                .as_ref()
+                .is_some_and(|tap| tap.silences != silences)
+            {
+                // Both have the same name, so the old one goes first.
+                sink.tap = None;
+            }
             let result = match &mut sink.tap {
-                Some((_, current)) if *current == contents => Ok(()),
-                Some((tap, current)) => {
-                    let changed = self.maker.change(tap, &contents);
-                    changed.map(|()| *current = contents)
+                Some(tap) if tap.contents == contents => Ok(()),
+                Some(tap) => {
+                    let changed = self.maker.change(&tap.tap, &contents);
+                    changed.map(|()| tap.contents = contents)
                 }
                 // Not before somebody plays into it, because it makes macOS ask the user. After
                 // that it stays, so that the mixer does not lose its source with every pause.
                 None if contents == Contents::Only(Vec::new()) => Ok(()),
                 None => {
-                    let made = self.maker.make(&sink.spec, &contents);
-                    made.map(|tap| sink.tap = Some((tap, contents)))
+                    let made = self.maker.make(&sink.spec, &contents, silences);
+                    made.map(|tap| {
+                        sink.tap = Some(Tap {
+                            tap,
+                            contents,
+                            silences,
+                        });
+                    })
                 }
             };
             sink.problem = match result {
@@ -355,6 +405,8 @@ mod tests {
         taps: BTreeMap<String, Contents>,
         refusal: Option<NoTap>,
         made: u32,
+        /// Whether the last one silences what it has.
+        silences: bool,
     }
 
     #[derive(Clone, Default)]
@@ -371,12 +423,18 @@ mod tests {
     impl TapMaker for Fake {
         type Tap = Tap;
 
-        fn make(&self, spec: &DeviceSpec, contents: &Contents) -> std::result::Result<Tap, NoTap> {
+        fn make(
+            &self,
+            spec: &DeviceSpec,
+            contents: &Contents,
+            silences: bool,
+        ) -> std::result::Result<Tap, NoTap> {
             let mut world = self.0.borrow_mut();
             if let Some(refusal) = &world.refusal {
                 return Err(refusal.clone());
             }
             world.made += 1;
+            world.silences = silences;
             world.taps.insert(spec.name.clone(), contents.clone());
             Ok(Tap(self.clone(), spec.name.clone()))
         }
@@ -523,6 +581,22 @@ mod tests {
         rig.taps.set_default(None).unwrap();
         assert_eq!(rig.tap("system"), Some(Contents::Only(vec![])));
         assert_eq!(rig.device_of(GAME), NodeId(1));
+    }
+
+    #[test]
+    fn who_is_copied_is_heard_as_before() {
+        let mut rig = Rig::new();
+        rig.taps
+            .copy(rig.music, BTreeSet::from([SPOTIFY.pid]))
+            .unwrap();
+        assert_eq!(rig.tap("music"), Some(Contents::Only(vec![70])));
+        assert!(!rig.world.0.borrow().silences);
+        assert_eq!(rig.device_of(SPOTIFY), NodeId(1));
+        rig.taps.copy(rig.music, BTreeSet::new()).unwrap();
+        rig.taps.assign(SPOTIFY.pid, Some(rig.music)).unwrap();
+        assert_eq!(rig.tap("music"), Some(Contents::Only(vec![70])));
+        assert!(rig.world.0.borrow().silences);
+        assert_eq!(rig.world.0.borrow().taps.len(), 1);
     }
 
     #[test]

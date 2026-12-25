@@ -51,6 +51,9 @@ pub enum RoutingError {
     /// The request was accepted, but the graph did not change accordingly in time.
     #[error("{0}")]
     NotApplied(String),
+    /// The sound would come back to where it is taken from.
+    #[error("{0}")]
+    Feedback(String),
     /// The request makes no sense, such as linking two inputs.
     #[error("{0}")]
     Invalid(String),

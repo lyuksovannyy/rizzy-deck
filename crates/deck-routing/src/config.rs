@@ -2,10 +2,11 @@
 
 use crate::device::DeviceSpec;
 use crate::graph::Direction;
+use crate::route::{AudioRoute, MixerPath, RouteDestination};
 use crate::rules::{DeviceRef, RoutingRule};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A mixer channel that applications can play into.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +72,12 @@ pub struct RoutingConfig {
     pub auto_capture: bool,
     /// Give the deck's microphone to every application that records, besides its own source.
     pub auto_streaming: bool,
+    /// Sounds that are sent from one place to another, next to the mixer.
+    pub routes: Vec<AudioRoute>,
+    /// The ways of sound through the mixer, for telling which routes would feed back. Not a setting:
+    /// whoever runs the mixer says so.
+    #[serde(skip)]
+    pub mixer_paths: Vec<MixerPath>,
     /// Create a sink with a copy of everything that plays outside the mixer channels, for whoever
     /// records the desktop. Not a setting: it exists while somebody records from it.
     #[serde(skip)]
@@ -106,6 +113,8 @@ impl Default for RoutingConfig {
             rules: Vec::new(),
             auto_capture: false,
             auto_streaming: false,
+            routes: Vec::new(),
+            mixer_paths: Vec::new(),
             desktop_device: false,
             default_sink: None,
             default_source: None,
@@ -128,18 +137,23 @@ pub enum DeckDevice {
     Microphone,
     /// The sink with what plays outside the channels; see [`RoutingConfig::desktop_device`].
     Desktop,
+    /// The sink that an [`AudioRoute`] passes through, by its id.
+    Route(String),
+    /// The source that an [`AudioRoute`] is heard from, by the name or the application it is for.
+    RouteMicrophone(String),
 }
 
 impl DeckDevice {
     /// How rules and settings refer to it. Both sides of the microphone are
-    /// [`DeviceRef::Microphone`].
-    pub fn reference(&self) -> DeviceRef {
-        match self {
+    /// [`DeviceRef::Microphone`]. Nothing refers to the devices of a route.
+    pub fn reference(&self) -> Option<DeviceRef> {
+        Some(match self {
             Self::Channel(id) => DeviceRef::Channel(id.clone()),
             Self::Stream => DeviceRef::Stream,
             Self::MicrophoneFeed | Self::Microphone => DeviceRef::Microphone,
             Self::Desktop => DeviceRef::Desktop,
-        }
+            Self::Route(_) | Self::RouteMicrophone(_) => return None,
+        })
     }
 }
 
@@ -202,6 +216,7 @@ impl RoutingConfig {
             let spec = DeviceSpec::stereo(name, description, Direction::Playback);
             specs.push((DeckDevice::Desktop, spec));
         }
+        self.route_specs(&namespace, prefix, &mut specs);
         specs
     }
 
@@ -219,6 +234,68 @@ impl RoutingConfig {
         }
         rules
     }
+
+    /// Adds the devices of the routes that are on.
+    fn route_specs(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        specs: &mut Vec<(DeckDevice, DeviceSpec)>,
+    ) {
+        // Different names may look the same as the name of a node. The routes that are off count as
+        // well, so that no device gets another name when one is switched.
+        let mut taken: BTreeSet<String> = BTreeSet::new();
+        let mut free = |name: String| {
+            let numbered = (2..).map(|n| format!("{name}_{n}"));
+            let mut names = std::iter::once(name.clone()).chain(numbered);
+            let name = names.find(|name| !taken.contains(name)).unwrap_or(name);
+            taken.insert(name.clone());
+            name
+        };
+        let mut microphones: BTreeMap<DeckDevice, String> = BTreeMap::new();
+        for route in &self.routes {
+            let (bus, microphone) = crate::route::devices(route);
+            let name = free(format!(
+                "{namespace}{ROUTE_PART}{}",
+                node_name_part(&route.id)
+            ));
+            let mut add = |device: DeckDevice, spec: DeviceSpec| {
+                if route.enabled && !specs.iter().any(|(known, _)| *known == device) {
+                    specs.push((device, spec));
+                }
+            };
+            let description = format!("{prefix} Route: {}", route.title(self));
+            add(
+                bus,
+                DeviceSpec::stereo(name, description, Direction::Playback),
+            );
+            let Some(microphone) = microphone else {
+                continue;
+            };
+            let label = route.destination_label();
+            let part = node_name_part(&label);
+            let (name, description) = match &route.destination {
+                RouteDestination::Microphone { .. } => (format!("{namespace}.input.{part}"), label),
+                _ => (
+                    format!("{namespace}.input.for_{part}"),
+                    format!("{prefix} for {label}"),
+                ),
+            };
+            let name = microphones
+                .entry(microphone.clone())
+                .or_insert_with(|| free(name));
+            let spec = DeviceSpec::stereo(name.clone(), description, Direction::Recording);
+            add(microphone, spec);
+        }
+    }
+}
+
+/// What follows the namespace in the name of a route's bus.
+const ROUTE_PART: &str = ".route.";
+
+/// Whether a device with this internal name is the bus of a route.
+pub(crate) fn is_route_name(name: &str) -> bool {
+    name.contains(ROUTE_PART)
 }
 
 /// Whether a device with this internal name is the sink of a mixer channel.
@@ -282,6 +359,9 @@ impl Section for RoutingConfig {
             toggle("auto_streaming", "Microphone for everyone")
                 .with_description("Give the virtual microphone to every application that records.")
                 .with_keywords(["auto streaming"]),
+            new("routes", "Audio routes", SettingKind::Entries)
+                .with_description("Sounds that are sent from one application or device to another.")
+                .with_keywords(["loopback", "send", "virtual microphone", "stream"]),
             new("default_sink", "Default output", SettingKind::Text)
                 .with_description("What applications play into by default while Rizzy Deck runs."),
             new("default_source", "Default input", SettingKind::Text).with_description(

@@ -138,6 +138,9 @@ pub struct Node {
     pub is_virtual: bool,
     /// A part of a filter or loopback rather than an application.
     pub is_filter: bool,
+    /// Names the filter or loopback that this is a part of. What goes into one part comes out of the
+    /// others.
+    pub link_group: Option<String>,
     /// Records what a sink plays (a screen recorder, for example), not a microphone.
     pub captures_monitor: bool,
     /// The device a stream is attached to, on systems that do not expose ports.
@@ -165,6 +168,7 @@ impl Node {
             volume: None,
             is_virtual: false,
             is_filter: false,
+            link_group: None,
             captures_monitor: false,
             attached_to: None,
             target: None,

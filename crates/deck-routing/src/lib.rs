@@ -13,6 +13,9 @@
 //!   it creates the devices of the deck, applies [`RoutingRule`]s to streams as they appear, sets
 //!   the default devices, and puts everything back when dropped.
 //! - [`MicControl`] and [`MicRules`] are the microphone actions of macros, with pushie's rules.
+//! - An [`AudioRoute`] sends the sound of one thing to another: of an application, a device or the
+//!   deck itself into the input of an application, a virtual microphone or an output. The [`Router`]
+//!   keeps them, too, and refuses those that would feed back.
 //! - Devices carry an [`OwnerTag`]. What a crashed run left behind is found by it at the next start.
 //!
 //! # The deck's devices
@@ -23,6 +26,8 @@
 //! | "Rizzy Deck Stream" | sink | The mixer plays the stream mix; streaming software records its monitor. |
 //! | "Rizzy Deck Microphone Feed" | sink | The mixer plays the processed microphone. |
 //! | "Rizzy Deck Microphone" | source | Hears the feed. Applications pick it as their microphone. |
+//! | "Rizzy Deck Route: ..." | sink | The bus of an [`AudioRoute`]: its volume, mute and meter. |
+//! | a name of the user, "Rizzy Deck for Discord" | source | Hears the routes that end there. |
 //!
 //! [`Router::resolve`] gives the node of each, so that the mixer need not know their names.
 //!
@@ -34,6 +39,7 @@
 //! | Virtual devices | yes | needs a driver: an installed VB-CABLE, VoiceMeeter or similar is used | mixer channels through process taps (14.6); a microphone or an output for others needs a driver: BlackHole or similar is used; aggregate and multi-output devices can be created |
 //! | Move applications | each stream | each process, through an undocumented interface | each process, into mixer channels (14.6) |
 //! | Links, copies | yes | no | no |
+//! | Routes | links in the audio server | a [`CarryJob`] for the application: it records a program or a device and plays it | a [`CarryJob`], with process taps (14.6) for applications; no other microphone for an application |
 //! | Application volume | 0 to 200 % | 0 to 100 % | with the fader of the mixer channel |
 //! | Device volume | 0 to 200 % | 0 to 100 % | 0 to 100 %, where the device has one |
 //! | Default devices | yes, restored on exit | yes, through an undocumented interface | yes |
@@ -71,6 +77,7 @@ mod graph;
 mod live;
 mod mic;
 mod ownership;
+mod route;
 mod router;
 mod rules;
 #[cfg(any(target_os = "macos", test))]
@@ -98,6 +105,10 @@ pub use graph::{
 };
 pub use mic::{MicControl, MicRules};
 pub use ownership::{DEFAULT_NAMESPACE, OwnerTag, ParseOwnerError, stale_devices};
+pub use route::{
+    AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MAX_ROUTE_VOLUME, MixerEnd, MixerPath,
+    ParseSoundError, RouteDestination, RouteDevice, RouteSource, RouteState, RouteStatus,
+};
 pub use router::{Router, RouterEvent, RouterOptions};
 pub use rules::{
     DeviceRef, MatchField, ParseDeviceError, PlannedRoute, RouteMode, RoutingRule, is_routable,

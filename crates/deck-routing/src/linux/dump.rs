@@ -1,5 +1,6 @@
 //! Reads the JSON of `pw-dump` and `pw-dump --monitor`.
 
+use crate::config::is_route_name;
 use crate::graph::{
     AppInfo, Defaults, Graph, Link, Node, NodeClass, NodeId, NodeState, Port, PortDirection,
     PortId, Volume, linear_to_level,
@@ -216,7 +217,8 @@ impl Objects {
         };
         let from_sink = |l: &&Link| {
             let output = graph.nodes.get(&l.output_node);
-            output.is_some_and(|n| n.class == NodeClass::Sink)
+            // The bus of a route stands for whatever the route sends.
+            output.is_some_and(|n| n.class == NodeClass::Sink && !is_ours_for_route(n))
         };
         let on_monitor = graph.links.iter().filter(from_sink);
         let on_monitor: Vec<_> = on_monitor.map(|l| l.input_node).collect();
@@ -255,7 +257,8 @@ impl Objects {
         let is_device = node.is_sink() || node.is_source();
         node.is_virtual =
             is_device && (props.flag("node.virtual") || !props.0.contains_key("device.id"));
-        node.is_filter = props.text("node.link-group").is_some();
+        node.link_group = props.text("node.link-group");
+        node.is_filter = node.link_group.is_some();
         node.captures_monitor = props.flag("stream.capture.sink")
             || props.flag("stream.monitor")
             || props
@@ -294,6 +297,10 @@ impl Objects {
             .unwrap_or_else(|| node.name.clone());
         node
     }
+}
+
+fn is_ours_for_route(node: &Node) -> bool {
+    node.owner.is_some() && is_route_name(&node.name)
 }
 
 fn node_class(media_class: String) -> NodeClass {
