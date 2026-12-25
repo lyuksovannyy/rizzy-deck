@@ -6,8 +6,10 @@ use super::{Input, Lifecycle, Notifier, Request, STOP_LIMIT};
 use deck_core::bus::Bus;
 use deck_core::command::{CommandId, CommandRegistry};
 use deck_core::flume::{self, Receiver, Selector, Sender};
+use deck_core::fuzzy::FuzzyMatcher;
 use deck_core::paths::Paths;
-use deck_ext::manifest::RowAction;
+use deck_ext::api::PaletteRow;
+use deck_ext::manifest::{CommandAction, Manifest, RowAction};
 use deck_ext::{
     BuiltIn, ExtensionHost, ExtensionRow, ExtensionState, HostEvent, HostTheme, SurfaceKind, Target,
 };
@@ -81,7 +83,10 @@ impl Extensions {
         let host = match ExtensionHost::new(paths, commands.clone(), builtins) {
             Ok(host) => host,
             Err(error) => {
-                let error = ServiceError::unavailable(ServiceId::Extensions, error);
+                let folder = paths.data_dir.display();
+                let error = ServiceError::unavailable(ServiceId::Extensions, error).with_fix(
+                    format!("Make sure that {folder} is a folder you can write to, then start rizzy-deck again"),
+                );
                 self.0.diagnostics.report_failure(&error);
                 self.0.slot.failed(error);
                 return;
@@ -342,7 +347,9 @@ impl StreamProvider for Rows {
             }
             sink.push(items).is_ok()
         };
-        if !deliver(results.rows.clone()) || !results.is_waiting() {
+        let mut rows = results.rows.clone();
+        rows.extend(pages(&host, query.text()));
+        if !deliver(rows) || !results.is_waiting() {
             return;
         }
         let mut waited = Duration::ZERO;
@@ -357,4 +364,61 @@ impl StreamProvider for Rows {
             }
         }
     }
+}
+
+/// The pages of enabled extensions that `text` finds, but for those that a command or a palette row
+/// of the extension opens already.
+fn pages(host: &ExtensionHost, text: &str) -> Vec<ExtensionRow> {
+    let matcher = FuzzyMatcher::new(text);
+    let mut rows = Vec::new();
+    for info in host.extensions() {
+        let Some(manifest) = info.manifest else {
+            continue;
+        };
+        if info.state != ExtensionState::Enabled {
+            continue;
+        }
+        for page in &manifest.pages {
+            if text.trim().is_empty() || has_entry(&manifest, &page.id) {
+                continue;
+            }
+            // Also found by the name of the extension, which is in the row's trailing text.
+            let matched = matcher.matches(&page.title).or_else(|| {
+                let mut found = matcher.matches(&manifest.name)?;
+                found.indices.clear();
+                Some(found)
+            });
+            if matched.is_none() {
+                continue;
+            }
+            rows.push(ExtensionRow {
+                extension: info.id.clone(),
+                extension_name: manifest.name.clone(),
+                row: PaletteRow {
+                    // No id of the manifest has a colon.
+                    id: format!("page:{}", page.id),
+                    title: page.title.clone(),
+                    subtitle: "Open page".into(),
+                    icon: page.icon.clone(),
+                    action: RowAction::Page {
+                        page: page.id.clone(),
+                        params: Default::default(),
+                    },
+                },
+                matched,
+            });
+        }
+    }
+    rows
+}
+
+/// Whether the palette has something of the extension's own that opens the page.
+fn has_entry(manifest: &Manifest, id: &str) -> bool {
+    let command = manifest
+        .commands
+        .iter()
+        .any(|command| matches!(&command.action, CommandAction::Page { page } if page == id));
+    let item = (manifest.palette.items.iter())
+        .any(|item| matches!(&item.action, RowAction::Page { page, .. } if page == id));
+    command || item
 }

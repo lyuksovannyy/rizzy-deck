@@ -65,6 +65,7 @@ pub use shortcuts::{
     GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
 };
 pub use soundpad::Soundpad;
+pub(crate) use state::sentence;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
