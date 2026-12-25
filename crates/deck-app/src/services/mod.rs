@@ -21,6 +21,7 @@ mod ai;
 mod audio;
 mod camera;
 mod diagnostics;
+mod discord_channels;
 mod extensions;
 mod finder;
 pub mod headless;
@@ -45,6 +46,7 @@ pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
 };
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
+pub use discord_channels::DiscordChannels;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, Finder};
@@ -326,6 +328,7 @@ impl Services {
         if let Some(open) = discord {
             self.step(ServiceId::Discord, move |all| {
                 all.media.discord().start(&open, &all.lifecycle);
+                DiscordChannels::start(&all.audio, &all.media, &all.lifecycle);
             });
         }
         if let Some(open) = capture {
