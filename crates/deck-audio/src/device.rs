@@ -75,7 +75,8 @@ pub struct DeviceInfo {
     pub direction: Direction,
     /// Whether it is the system's default for its direction.
     pub is_default: bool,
-    /// Whether it records what another device plays, as PulseAudio's monitor sources do.
+    /// Whether it records what applications play, as PulseAudio's monitor sources do. On macOS
+    /// every pure output has such an entry with the same id, besides one for all of them.
     pub is_loopback: bool,
     /// The format it runs in, if it told.
     pub format: Option<AudioFormat>,
@@ -138,6 +139,12 @@ impl OpenStream {
 pub trait Backend: Send {
     /// The devices present now. Called about once a second, so it should be cheap.
     fn devices(&mut self) -> Result<DeviceList, AudioError>;
+
+    /// Whether a stream on this device may stop calling back while there is nothing to hear, so that
+    /// a pause is no sign of trouble.
+    fn may_pause(&self, _: &DeviceInfo) -> bool {
+        false
+    }
 
     /// The format a stream on this device should use.
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError>;

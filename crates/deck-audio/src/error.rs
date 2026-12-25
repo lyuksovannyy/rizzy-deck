@@ -15,6 +15,12 @@ pub enum AudioError {
         /// How to grant the access.
         hint: String,
     },
+    /// The system has asked the user for access. Opening the device again tells the answer.
+    #[error("waiting for you to allow Rizzy Deck to {what}")]
+    PermissionPending {
+        /// What the user was asked for, such as "use the microphone".
+        what: &'static str,
+    },
     /// No audio server or subsystem answers.
     #[error("no audio system is available: {0}")]
     HostUnavailable(String),

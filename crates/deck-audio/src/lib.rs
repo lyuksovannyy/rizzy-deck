@@ -86,6 +86,8 @@
 
 mod channel_map;
 mod config;
+#[cfg(target_os = "macos")]
+mod core_audio;
 mod cpal_backend;
 mod device;
 mod drift;

@@ -5,9 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
-thiserror = "2.0"
-
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 libc = "0.2"
@@ -47,3 +44,4 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSUUID",
     "NSValue",
 ] }
+thiserror = "2.0"

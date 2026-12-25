@@ -5,8 +5,9 @@
 //!   the ALSA devices are used, and the server is looked for again every few seconds. Run on
 //!   PipeWire; the ALSA path has only been compiled.
 //! - **Windows**: WASAPI in shared mode. Compiled for this OS, not run on it yet.
-//! - **macOS**: Core Audio. The microphone needs the user's consent, and until it is given the system
-//!   may deliver silence rather than an error. Not run on this OS yet.
+//! - **macOS**: Core Audio. The microphone needs the user's consent, which is asked for before one is
+//!   opened. Outputs can be recorded from macOS 14.6 on, without what this process plays. Not run on
+//!   this OS yet.
 //!
 //! Every call into the audio system runs on a short-lived thread with a deadline, because a hung
 //! server would otherwise hang the engine with it. A call that misses the deadline is left behind;
@@ -43,6 +44,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const CONVERT_FRAMES: usize = 8_192;
 /// Looks at the devices before a fallback host is given up for the preferred one.
 const HOST_RETRY: u32 = 5;
+/// The id of the input that hears every application, on macOS.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const SYSTEM_SOUND: &str = "coreaudio-tap:system";
 
 /// The devices of the operating system.
 #[derive(Default)]
@@ -52,6 +56,8 @@ pub struct CpalBackend {
     formats: HashMap<(DeviceId, Direction), Option<AudioFormat>>,
     lookups: u32,
     attempts: Attempts,
+    #[cfg(target_os = "macos")]
+    loopbacks: crate::core_audio::Loopbacks,
 }
 
 impl CpalBackend {
@@ -116,14 +122,26 @@ impl Backend for CpalBackend {
         if let Ok(devices) = &devices {
             self.host = Some(host);
             self.attempts.keep_present(devices);
+            #[cfg(target_os = "macos")]
+            self.loopbacks.remember(devices);
         }
         devices
     }
 
+    fn may_pause(&self, device: &DeviceInfo) -> bool {
+        // Core Audio starts the device of a tap when an application plays.
+        cfg!(target_os = "macos") && device.is_loopback
+    }
+
     fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError> {
+        #[cfg(target_os = "macos")]
+        let id = &match direction {
+            Direction::Input => self.loopbacks.prepare(id)?,
+            Direction::Output => id.clone(),
+        };
         let id = id.clone();
         bounded(LIST_TIMEOUT, "asking for a device's format", move || {
-            let config = stream_config(&find(&id, direction)?, direction)?;
+            let config = stream_config(&find_new(&id, direction)?, direction)?;
             Ok(AudioFormat::new(config.sample_rate(), config.channels()))
         })?
     }
@@ -134,13 +152,19 @@ impl Backend for CpalBackend {
         request: StreamRequest,
         sink: CaptureSink,
     ) -> Result<OpenStream, AudioError> {
-        open(
+        #[cfg(target_os = "macos")]
+        let (id, tap) = (&self.loopbacks.prepare(id)?, self.loopbacks.take(id));
+        let stream = open(
             &mut self.attempts,
             id,
             Direction::Input,
             request,
             move |device, config, format| build_input(device, config, format, sink),
-        )
+        )?;
+        // Fields and tuples are dropped in their order: the reader goes first.
+        #[cfg(target_os = "macos")]
+        let stream = OpenStream::new((stream, tap));
+        Ok(stream)
     }
 
     fn open_output(
@@ -244,6 +268,10 @@ fn list(
         if alsa && !is_useful_alsa(cpal_id.id()) {
             continue;
         }
+        #[cfg(target_os = "macos")]
+        if crate::core_audio::is_internal(cpal_id.id()) {
+            continue;
+        }
         for (direction, default) in &defaults {
             let direction = *direction;
             let fits = match direction {
@@ -270,18 +298,66 @@ fn list(
             list.push(DeviceInfo {
                 name: description.name().to_owned(),
                 is_default: default.as_ref() == Some(&cpal_id),
-                is_loopback: cfg!(target_os = "linux") && id.as_str().ends_with(".monitor"),
+                is_loopback: is_loopback(&id, direction),
                 id,
                 direction,
                 format,
             });
         }
     }
+    #[cfg(target_os = "macos")]
+    add_loopbacks(&mut list);
     formats.retain(|(id, direction), _| {
         list.iter()
             .any(|d| d.id == *id && d.direction == *direction)
     });
     Ok(DeviceList(list))
+}
+
+/// Whether the system lists this device to record what applications play.
+fn is_loopback(id: &DeviceId, direction: Direction) -> bool {
+    #[cfg(target_os = "macos")]
+    if direction == Direction::Input && deck_macos::tap::is_tap(id.name()) {
+        return true;
+    }
+    direction == Direction::Input && cfg!(target_os = "linux") && id.as_str().ends_with(".monitor")
+}
+
+/// Lists every device that only plays as an input that hears it, and one input that hears them all.
+/// A device that also records can only be heard through the latter: its own input has its id.
+#[cfg(any(target_os = "macos", test))]
+fn add_loopbacks(list: &mut Vec<DeviceInfo>) {
+    let of = |direction: Direction| {
+        let devices = list.iter().filter(move |d| d.direction == direction);
+        devices.map(|d| d.id.clone()).collect::<Vec<_>>()
+    };
+    let (inputs, outputs) = (of(Direction::Input), of(Direction::Output));
+    if outputs.is_empty() {
+        return;
+    }
+    let mut heard: Vec<DeviceInfo> = list
+        .iter()
+        .filter(|d| d.direction == Direction::Output && !inputs.contains(&d.id))
+        .map(|device| DeviceInfo {
+            name: format!("Sound of {}", device.name),
+            direction: Direction::Input,
+            is_default: false,
+            is_loopback: true,
+            ..device.clone()
+        })
+        .collect();
+    heard.insert(
+        0,
+        DeviceInfo {
+            id: DeviceId::new(SYSTEM_SOUND),
+            name: "System sound".into(),
+            direction: Direction::Input,
+            is_default: false,
+            is_loopback: true,
+            format: None,
+        },
+    );
+    list.append(&mut heard);
 }
 
 /// ALSA lists dozens of plugins per card. Kept are the ones that convert formats and share the card,
@@ -316,6 +392,22 @@ fn find(id: &DeviceId, direction: Direction) -> Result<cpal::Device, AudioError>
                     })
         })
         .ok_or_else(missing)
+}
+
+/// Like [`find`], but gives a device that was made a moment ago the time to appear.
+fn find_new(id: &DeviceId, direction: Direction) -> Result<cpal::Device, AudioError> {
+    #[cfg(target_os = "macos")]
+    if deck_macos::tap::is_tap(id.name()) {
+        for _ in 0..20 {
+            match find(id, direction) {
+                Err(AudioError::DeviceNotFound(_)) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                found => return found,
+            }
+        }
+    }
+    find(id, direction)
 }
 
 /// The device's own format, with float samples if it takes them.
@@ -357,7 +449,7 @@ fn open(
     let attempt = (id.clone(), direction, request.buffer_frames);
     let id = id.clone();
     let stream = attempts.run(attempt, OPEN_TIMEOUT, move || {
-        let device = find(&id, direction)?;
+        let device = find_new(&id, direction)?;
         let supported = stream_config(&device, direction)?;
         let format = AudioFormat::new(supported.sample_rate(), supported.channels());
         if format != request.format {
@@ -629,6 +721,43 @@ mod tests {
         assert_eq!((health.xruns(), health.fault()), (1, None));
         on_error(cpal::Error::new(ErrorKind::DeviceNotAvailable));
         assert_eq!(health.fault(), Some(StreamFault::DeviceLost));
+    }
+
+    #[test]
+    fn outputs_can_be_heard_on_macos() {
+        let device = |id: &str, direction| DeviceInfo {
+            id: DeviceId::new(id),
+            name: id.into(),
+            direction,
+            is_default: true,
+            is_loopback: false,
+            format: Some(AudioFormat::STEREO_48K),
+        };
+        let mut list = vec![
+            device("coreaudio:mic", Direction::Input),
+            device("coreaudio:speakers", Direction::Output),
+            device("coreaudio:headset", Direction::Input),
+            device("coreaudio:headset", Direction::Output),
+        ];
+        add_loopbacks(&mut list);
+        let list = DeviceList(list);
+        let loopbacks: Vec<_> = list
+            .of(Direction::Input)
+            .filter(|d| d.is_loopback)
+            .collect();
+        let ids: Vec<_> = loopbacks.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, [SYSTEM_SOUND, "coreaudio:speakers"]);
+        assert!(loopbacks.iter().all(|d| !d.is_default));
+        let speakers = DeviceId::new("coreaudio:speakers");
+        assert!(list.find(Direction::Input, &speakers).unwrap().is_loopback);
+        assert!(!list.find(Direction::Output, &speakers).unwrap().is_loopback);
+
+        let mut nothing = Vec::new();
+        add_loopbacks(&mut nothing);
+        assert!(
+            nothing.is_empty(),
+            "nothing plays, so there is nothing to hear"
+        );
     }
 
     #[test]

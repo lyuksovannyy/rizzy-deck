@@ -35,6 +35,7 @@ const BUFFER_STEPS: [Option<u32>; 4] = [Some(1), Some(4), Some(16), None];
 
 struct Running {
     device: DeviceId,
+    may_pause: bool,
     _stream: OpenStream,
     health: Arc<StreamHealth>,
     stats: Arc<RingStats>,
@@ -195,7 +196,7 @@ impl Supervisor {
 
             let present = devices.find(direction, &running.device).is_some();
             let fault = running.health.fault();
-            let stalled = now.duration_since(running.progress) > STALL;
+            let stalled = !running.may_pause && now.duration_since(running.progress) > STALL;
             let moved = target.is_some_and(|target| target.id != running.device);
             if present && fault.is_none() && !stalled && !moved {
                 return;
@@ -263,6 +264,12 @@ impl Supervisor {
                 });
                 self.shared.set_state(endpoint, state);
                 slot.running = Some(running);
+            }
+            // An answer may come at any moment, and the user is looking at the question already.
+            Err(error @ AudioError::PermissionPending { .. }) => {
+                slot.retry_at = now.max(Instant::now()) + RETRY;
+                self.shared
+                    .set_state(endpoint, StreamState::Waiting(error.to_string()));
             }
             Err(error) => {
                 if matches!(
@@ -342,6 +349,7 @@ impl Supervisor {
         let started = now.max(Instant::now());
         let running = Running {
             device: device.id.clone(),
+            may_pause: self.backend.may_pause(device),
             _stream: stream,
             callbacks: health.callbacks(),
             health,
@@ -421,6 +429,7 @@ mod tests {
         feeds: HashMap<DeviceId, PlaybackFeed>,
         requests: Vec<(DeviceId, Option<u32>)>,
         failure: Option<fn() -> AudioError>,
+        may_pause: bool,
         /// How many of the next listings fail.
         bad_listings: u32,
     }
@@ -487,6 +496,10 @@ mod tests {
                 return Err(AudioError::Timeout("listing devices"));
             }
             Ok(world.devices.clone())
+        }
+
+        fn may_pause(&self, _: &DeviceInfo) -> bool {
+            self.0.lock().may_pause
         }
 
         fn format(&mut self, _: &DeviceId, _: Direction) -> Result<AudioFormat, AudioError> {
@@ -657,6 +670,44 @@ mod tests {
         rig.world.0.lock().failure = None;
         rig.after(16.0);
         assert!(rig.world.is_open("usb"));
+    }
+
+    #[test]
+    fn a_question_to_the_user_is_no_failure() {
+        let mut rig = Rig::new();
+        rig.world.plug("usb", Direction::Input, true);
+        rig.world.0.lock().failure = Some(|| AudioError::PermissionPending {
+            what: "use the microphone",
+        });
+        let mic = rig.mic(DeviceSelection::Default);
+        rig.after(0.0);
+        for _ in 0..100 {
+            rig.after(0.6);
+        }
+        let status = rig.handle.stream_status(Endpoint::Channel(mic));
+        let StreamState::Waiting(reason) = status.state else {
+            panic!("{status:?}");
+        };
+        assert!(reason.contains("allow Rizzy Deck"), "{reason}");
+        let failed = |e: &AudioEvent| matches!(e, AudioEvent::StreamFailed { .. });
+        assert!(!rig.events().iter().any(failed));
+        // However long the user took, the answer counts at once.
+        rig.world.0.lock().failure = None;
+        rig.after(0.6);
+        assert!(rig.world.is_open("usb"));
+    }
+
+    #[test]
+    fn a_stream_that_may_pause_is_left_alone() {
+        let mut rig = Rig::new();
+        rig.world.plug("system", Direction::Input, true);
+        rig.world.0.lock().may_pause = true;
+        rig.mic(DeviceSelection::Default);
+        rig.after(0.0);
+        for _ in 0..10 {
+            rig.after(2.0);
+        }
+        assert_eq!(rig.world.0.lock().requests.len(), 1);
     }
 
     #[test]

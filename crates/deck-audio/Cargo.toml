@@ -27,6 +27,7 @@ cpal = "0.18.2"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+deck-macos = { path = "../deck-macos" }
 mach2 = "0.6"
 
 [dev-dependencies]
