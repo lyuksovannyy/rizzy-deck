@@ -14,6 +14,7 @@ use super::diagnostics::{Diagnostic, Diagnostics};
 use super::keybindings::{self, Binding, Bindings, Keybindings};
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Factory, Lifecycle, Request, STOP_LIMIT};
+use crate::commands::TOGGLE_PALETTE;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandId, CommandRegistry, Invocation};
 use deck_core::flume::{self, Receiver, Selector, Sender};
@@ -561,6 +562,7 @@ impl Shortcuts {
     }
 
     /// Gives a command these keys, or none at all with `None`. Takes effect at once and is saved.
+    /// After an error every binding is as it was.
     pub fn bind(
         &self,
         command: &CommandId,
@@ -573,12 +575,13 @@ impl Shortcuts {
             .get(command.as_str())
             .ok_or_else(|| BindError::UnknownCommand(command.clone()))?;
         let Some(shortcut) = shortcut else {
-            keybindings::store(&self.0.settings, &entry, Some(Binding::Unbound))?;
+            keybindings::store(&self.0.settings, vec![(entry, Some(Binding::Unbound))])?;
             return Ok(());
         };
         shortcut.is_valid_global()?;
-        self.make_room(command, shortcut, on_conflict)?;
-        keybindings::store(&self.0.settings, &entry, Some(Binding::Keys(shortcut)))?;
+        let mut choices = self.make_room(command, shortcut, on_conflict)?;
+        choices.push((entry, Some(Binding::Keys(shortcut))));
+        keybindings::store(&self.0.settings, choices)?;
         Ok(())
     }
 
@@ -589,37 +592,50 @@ impl Shortcuts {
             .commands
             .get(command.as_str())
             .ok_or_else(|| BindError::UnknownCommand(command.clone()))?;
-        if let Some(shortcut) = entry.default_shortcut {
-            self.make_room(command, shortcut, on_conflict)?;
-        }
-        keybindings::store(&self.0.settings, &entry, None)?;
+        let default = if command.as_str() == TOGGLE_PALETTE {
+            PaletteSettings::default().toggle_shortcut
+        } else {
+            entry.default_shortcut
+        };
+        let mut choices = match default {
+            Some(shortcut) => self.make_room(command, shortcut, on_conflict)?,
+            None => Vec::new(),
+        };
+        choices.push((entry, None));
+        keybindings::store(&self.0.settings, choices)?;
         Ok(())
     }
 
+    /// The commands that have to give up these keys for `command`, or who does not. Changes
+    /// nothing, so that a refusal leaves every binding as it was.
     fn make_room(
         &self,
         command: &CommandId,
         shortcut: Shortcut,
         on_conflict: OnConflict,
-    ) -> Result<(), BindError> {
-        let except = BindingId::Command(command.clone());
-        while let Some(taken) = self.taken_by(shortcut, Some(&except)) {
-            let other = match &taken.id {
+    ) -> Result<Vec<(Command, Option<Binding>)>, BindError> {
+        let mut losers = Vec::new();
+        for (id, title, keys) in self.wanted() {
+            if keys != shortcut {
+                continue;
+            }
+            match &id {
+                BindingId::Command(id) if id == command => {}
                 BindingId::Command(id) if on_conflict == OnConflict::Replace => {
-                    self.0.commands.get(id.as_str())
+                    // One that is gone by now needs no room.
+                    let loser = self.0.commands.get(id.as_str());
+                    losers.extend(loser.map(|loser| (loser, Some(Binding::Unbound))));
                 }
-                _ => None,
-            };
-            let Some(other) = other else {
-                return Err(BindError::Taken {
-                    shortcut,
-                    by: taken.id,
-                    title: taken.title,
-                });
-            };
-            keybindings::store(&self.0.settings, &other, Some(Binding::Unbound))?;
+                _ => {
+                    return Err(BindError::Taken {
+                        shortcut,
+                        by: id,
+                        title,
+                    });
+                }
+            }
         }
-        Ok(())
+        Ok(losers)
     }
 
     /// Takes the place of an owner of shortcuts that are not commands, such as "macros". An

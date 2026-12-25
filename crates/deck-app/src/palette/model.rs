@@ -210,6 +210,9 @@ impl Action {
 pub enum Outcome {
     /// It closes.
     Hide,
+    /// It closes, and once its window is gone this happens. For everything that should find the
+    /// desktop as it was before the palette opened, commands above all.
+    HideThen(After),
     /// It stays, and searches again.
     Stay,
     /// It stays and says this at the bottom, such as "Copied".
@@ -223,6 +226,34 @@ pub enum Outcome {
     /// It stays until the work on another thread is done, and then does what that says. If it is
     /// closed meanwhile, the end of the work goes unnoticed.
     Later(Receiver<Finish>),
+}
+
+/// What happens after the palette has closed.
+pub struct After {
+    pub(crate) needs_focus: bool,
+    run: Box<dyn FnOnce(&mut App)>,
+}
+
+impl After {
+    /// Runs this on the main thread when the palette is gone.
+    pub fn new(run: impl FnOnce(&mut App) + 'static) -> Self {
+        Self {
+            needs_focus: false,
+            run: Box::new(run),
+        }
+    }
+
+    /// Waits until another window has the keyboard as well, but not for long: what follows types
+    /// into it.
+    pub fn needs_focus(mut self, needs_focus: bool) -> Self {
+        self.needs_focus = needs_focus;
+        self
+    }
+
+    /// Does it now. The shell calls this; so may a test.
+    pub fn run(self, cx: &mut App) {
+        (self.run)(cx);
+    }
 }
 
 /// What is left to do on the main thread after an [`Outcome::Later`].

@@ -19,8 +19,9 @@ use deck_input::{DisplaySelector, InputError, InputSimulator, Position};
 use deck_macros::{
     ActionError, EngineError, FocusedApp, ImportReport, InputSink, LibraryError, Macro,
     MacroEngine, MacroEvent, MacroHost, MacroId, MacroLibrary, MicMute, MicRules, RawInput,
+    RunningProgram,
 };
-use deck_palette::open::{Opener as _, SystemOpener};
+use deck_palette::open::Opener;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
@@ -46,6 +47,42 @@ pub enum MacroServiceError {
     /// The engine refused.
     #[error(transparent)]
     Engine(#[from] EngineError),
+}
+
+/// What macros need from the computer that no other service has.
+pub trait MacroSystem: Send + Sync {
+    /// [`MacroHost::run_program`]
+    fn run_program(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<Box<dyn RunningProgram>, ActionError>;
+    /// [`InputSink::display_size`]
+    fn display_size(&self) -> Result<(u32, u32), ActionError>;
+}
+
+/// The real one.
+pub(super) struct ThisComputer;
+
+impl MacroSystem for ThisComputer {
+    fn run_program(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<Box<dyn RunningProgram>, ActionError> {
+        deck_macros::process::spawn(program, args)
+    }
+
+    fn display_size(&self) -> Result<(u32, u32), ActionError> {
+        let displays = deck_input::displays().map_err(ActionError::failed)?;
+        let primary = displays
+            .iter()
+            .find(|display| display.primary)
+            .or(displays.first())
+            .ok_or_else(|| ActionError::failed(InputError::NoDisplay))?;
+        // The pixels in which `move_to` counts.
+        Ok((primary.rect.width as u32, primary.rect.height as u32))
+    }
 }
 
 #[derive(Clone)]
@@ -75,8 +112,10 @@ impl Macros {
     #[expect(clippy::too_many_arguments, reason = "it connects this many services")]
     pub(super) fn start(
         &self,
+        system: &Arc<dyn MacroSystem>,
         paths: &Paths,
         input: &Input,
+        opener: Arc<dyn Opener>,
         routing: &Routing,
         shortcuts: &Shortcuts,
         commands: &CommandRegistry,
@@ -97,8 +136,13 @@ impl Macros {
             commands: commands.clone(),
             input: input.clone(),
             routing: routing.clone(),
+            opener,
+            system: system.clone(),
         };
-        let sink = Keyboard(input.clone());
+        let sink = Keyboard {
+            input: input.clone(),
+            system: system.clone(),
+        };
         let engine = Arc::new(MacroEngine::new(Arc::new(sink), Arc::new(host)));
         let events = engine.subscribe();
         self.load(&library, &engine);
@@ -333,14 +377,17 @@ pub fn raw_input(event: &RawEvent) -> RawInput {
 }
 
 /// The input simulator as the engine wants it.
-struct Keyboard(Input);
+struct Keyboard {
+    input: Input,
+    system: Arc<dyn MacroSystem>,
+}
 
 impl Keyboard {
     fn run<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut dyn InputSimulator) -> Result<T, InputError> + Send + 'static,
     ) -> Result<T, ActionError> {
-        self.0.simulate(action).map_err(ActionError::failed)
+        self.input.simulate(action).map_err(ActionError::failed)
     }
 }
 
@@ -387,14 +434,7 @@ impl InputSink for Keyboard {
     }
 
     fn display_size(&self) -> Result<(u32, u32), ActionError> {
-        let displays = deck_input::displays().map_err(ActionError::failed)?;
-        let primary = displays
-            .iter()
-            .find(|display| display.primary)
-            .or(displays.first())
-            .ok_or_else(|| ActionError::failed(InputError::NoDisplay))?;
-        // The pixels in which `move_to` counts.
-        Ok((primary.rect.width as u32, primary.rect.height as u32))
+        self.system.display_size()
     }
 }
 
@@ -403,6 +443,8 @@ struct Host {
     commands: CommandRegistry,
     input: Input,
     routing: Routing,
+    opener: Arc<dyn Opener>,
+    system: Arc<dyn MacroSystem>,
 }
 
 impl MacroHost for Host {
@@ -446,9 +488,15 @@ impl MacroHost for Host {
     }
 
     fn open_url(&self, url: &str) -> Result<(), ActionError> {
-        SystemOpener::new()
-            .open_url(url)
-            .map_err(ActionError::failed)
+        self.opener.open_url(url).map_err(ActionError::failed)
+    }
+
+    fn run_program(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<Box<dyn RunningProgram>, ActionError> {
+        self.system.run_program(program, args)
     }
 }
 

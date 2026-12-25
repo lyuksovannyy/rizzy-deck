@@ -17,8 +17,8 @@ pub(crate) use about::section_title;
 pub use details::Details;
 pub use engine::{AskHandler, EngineModel, set_ask_handler};
 pub use model::{
-    Accessory, Action, Finish, Outcome, PaletteModel, Results, Row, RowIcon, RowKind, Section,
-    SubView, Updates,
+    Accessory, Action, After, Finish, Outcome, PaletteModel, Results, Row, RowIcon, RowKind,
+    Section, SubView, Updates,
 };
 pub use view::{PaletteEvent, PaletteView};
 

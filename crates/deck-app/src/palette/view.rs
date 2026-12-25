@@ -87,7 +87,7 @@ pub(super) fn bind_keys(cx: &mut App) {
 /// What the window around the palette needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteEvent {
-    /// The palette is done; close it.
+    /// The palette is done; close it, and then do what [`PaletteView::take_after`] says.
     Dismiss,
 }
 
@@ -125,6 +125,8 @@ pub struct PaletteView {
     actions_scroll: ScrollHandle,
     pushed: Vec<SubView>,
     notice: Option<Notice>,
+    /// What the last action wants done once the palette is gone.
+    after: Option<After>,
     /// Where the button that opens the actions was drawn last.
     actions_button: Rc<Cell<Bounds<Pixels>>>,
     _keystrokes: Subscription,
@@ -205,9 +207,15 @@ impl PaletteView {
             actions_scroll: ScrollHandle::new(),
             pushed: Vec::new(),
             notice: None,
+            after: None,
         };
         this.refresh(cx);
         this
+    }
+
+    /// What to do once the palette is gone, for whoever closes it.
+    pub fn take_after(&mut self) -> Option<After> {
+        self.after.take()
     }
 
     /// Puts the cursor in the search field.
@@ -341,6 +349,10 @@ impl PaletteView {
     fn conclude(&mut self, outcome: Outcome, window: &mut Window, cx: &mut Context<Self>) {
         match outcome {
             Outcome::Hide => cx.emit(PaletteEvent::Dismiss),
+            Outcome::HideThen(after) => {
+                self.after = Some(after);
+                cx.emit(PaletteEvent::Dismiss);
+            }
             Outcome::Stay => self.refresh(cx),
             Outcome::Done(text) => self.notice = Some(Notice::Done(text)),
             Outcome::Failed(text) => self.notice = Some(Notice::Failed(text)),

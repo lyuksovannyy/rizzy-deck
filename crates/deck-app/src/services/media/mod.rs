@@ -22,14 +22,14 @@ pub use hub::{Stream, Subscription};
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
-use super::{Audio, AudioServiceError, Lifecycle, STOP_LIMIT};
+use super::{Audio, AudioServiceError, Factory, Lifecycle, STOP_LIMIT};
 use deck_capture::{
-    Capture, CaptureError, CaptureOptions, FrameRate, PickTarget, SourceSpec as CaptureSpec,
+    Capture, CaptureError, CaptureOptions, CaptureStream, FrameRate, PickTarget, SourceListing,
+    SourceSpec as CaptureSpec,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
 use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame};
-use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoStream};
 use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
@@ -139,8 +139,40 @@ pub struct MediaSource {
     pub note: String,
 }
 
+/// Lists and opens screens, windows and cameras. [`Capture`] is the real one.
+pub trait CaptureBackend: Send + Sync {
+    /// [`Capture::sources`]
+    fn sources(&self) -> SourceListing;
+    /// [`Capture::open`]
+    fn open(
+        &self,
+        spec: &CaptureSpec,
+        options: &CaptureOptions,
+    ) -> Result<CaptureStream, CaptureError>;
+    /// [`Capture::forget`]
+    fn forget(&self, key: &str) -> Result<(), CaptureError>;
+}
+
+impl CaptureBackend for Capture {
+    fn sources(&self) -> SourceListing {
+        self.sources()
+    }
+
+    fn open(
+        &self,
+        spec: &CaptureSpec,
+        options: &CaptureOptions,
+    ) -> Result<CaptureStream, CaptureError> {
+        self.open(spec, options)
+    }
+
+    fn forget(&self, key: &str) -> Result<(), CaptureError> {
+        self.forget(key)
+    }
+}
+
 struct Inner {
-    capture: Slot<Capture>,
+    capture: Slot<Arc<dyn CaptureBackend>>,
     listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
     listing_runs: AtomicBool,
     videos: Hub<VideoSource, VideoFrame>,
@@ -178,9 +210,23 @@ impl Media {
         }))
     }
 
-    pub(super) fn start_capture(&self, paths: &Paths, lifecycle: &Lifecycle) {
+    pub(super) fn start_capture(
+        &self,
+        open: &Factory<Arc<dyn CaptureBackend>>,
+        lifecycle: &Lifecycle,
+    ) {
         self.0.capture.starting();
-        let _ = self.0.capture.ready(Capture::new(paths));
+        match open() {
+            Ok(capture) => {
+                self.0.diagnostics.clear_failure(ServiceId::Capture);
+                let _ = self.0.capture.ready(capture);
+            }
+            Err(error) => {
+                self.0.diagnostics.report_failure(&error);
+                self.0.capture.failed(error);
+                return;
+            }
+        }
         self.refresh();
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Capture, STOP_LIMIT, move || {

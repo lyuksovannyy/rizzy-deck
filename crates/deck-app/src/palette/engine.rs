@@ -3,9 +3,11 @@
 use super::model::*;
 use super::{about, icons};
 use crate::commands::TOGGLE_PALETTE;
-use crate::services::{Finder, Prompt, ROW_PREFIX, Request, Services, spawn};
+use crate::services::{Chosen, Finder, Prompt, ROW_PREFIX, Request, Services, spawn};
 use deck_core::command::CommandId;
 use deck_core::flume;
+use deck_math::Evaluation;
+use deck_palette::item as engine;
 use deck_palette::item::Section as Group;
 use deck_palette::{Accessory as Extra, Item, Performed, Results as Found, View};
 use gpui_kit::{App, ClipboardItem, Global, SharedString, Window};
@@ -47,33 +49,48 @@ struct Current {
     items: HashMap<String, Item>,
     /// What the user typed.
     query: String,
+    /// The calculation on the screen.
+    calculation: Option<Shown>,
+}
+
+/// A result of the calculator, as the user sees it.
+struct Shown {
+    text: String,
+    /// `None` once the user has taken it: calculated again with itself as the last answer, it may
+    /// come to something else.
+    result: Option<Evaluation>,
 }
 
 /// The palette's model over [`deck_palette`].
-pub struct EngineModel {
+pub struct EngineModel(Arc<Shared>);
+
+/// What the model shares with the thread that waits for late results, which does not keep it alive.
+struct Shared {
     finder: Finder,
-    current: Arc<Mutex<Current>>,
+    current: Mutex<Current>,
 }
 
 impl EngineModel {
     /// The model over the engine of `services`. There can be one at a time, because the answers of
     /// the engine that take a while go to one receiver.
     pub fn new(services: &Services) -> Self {
-        let finder = services.finder.clone();
-        let current = Arc::<Mutex<Current>>::default();
-        let updates = finder.engine().updates();
-        let shared = Arc::downgrade(&current);
+        let updates = services.finder.engine().updates();
+        let shared = Arc::new(Shared {
+            finder: services.finder.clone(),
+            current: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&shared);
         let follow = move || {
             while let Ok(found) = updates.recv() {
-                let Some(current) = shared.upgrade() else {
+                let Some(shared) = weak.upgrade() else {
                     return;
                 };
-                let mut current = lock(&current);
+                let mut current = lock(&shared.current);
                 // Answers to an older text, or to nobody.
                 if found.generation != current.generation {
                     continue;
                 }
-                let results = current.take_in(&found);
+                let results = current.take_in(&found, &shared.finder);
                 if let Some(updates) = &current.updates {
                     updates.send(results);
                 }
@@ -82,7 +99,7 @@ impl EngineModel {
         if let Err(error) = spawn("palette updates", follow) {
             log::error!("the palette cannot show late results: {error}");
         }
-        Self { finder, current }
+        Self(shared)
     }
 }
 
@@ -91,30 +108,49 @@ fn lock(current: &Mutex<Current>) -> MutexGuard<'_, Current> {
 }
 
 impl Current {
-    fn take_in(&mut self, found: &Found) -> Results {
+    fn take_in(&mut self, found: &Found, finder: &Finder) -> Results {
         if found.generation != self.generation {
             self.generation = found.generation;
             self.items.clear();
+            self.calculation = None;
         }
         for item in &found.items {
+            if item.id == CALCULATION {
+                self.show_calculation(&item.title, finder);
+            }
             self.items.insert(item.id.clone(), item.clone());
         }
         results(found)
+    }
+
+    /// Keeps the result that `text` shows, to remember exactly that when the user takes it.
+    fn show_calculation(&mut self, text: &str, finder: &Finder) {
+        if (self.calculation.as_ref()).is_some_and(|shown| shown.text == text) {
+            return;
+        }
+        let result = finder
+            .calculator()
+            .preview(&calculation_of(finder, &self.query))
+            .filter(|result| result.formatted == text);
+        self.calculation = Some(Shown {
+            text: text.to_owned(),
+            result,
+        });
     }
 }
 
 impl PaletteModel for EngineModel {
     fn search(&mut self, query: &str, updates: Updates, _: &mut App) -> Results {
         // Locked all the while, so that an answer cannot overtake the results it belongs to.
-        let mut current = lock(&self.current);
+        let mut current = lock(&self.0.current);
         let same = current.generation != 0 && current.query == query;
         // The same text again only wants to see what an action changed, without losing what came
         // late.
-        let again = same.then(|| self.finder.engine().refresh()).flatten();
-        let found = again.unwrap_or_else(|| self.finder.engine().query(query));
+        let again = same.then(|| self.0.finder.engine().refresh()).flatten();
+        let found = again.unwrap_or_else(|| self.0.finder.engine().query(query));
         current.query = query.to_owned();
         current.updates = Some(updates);
-        current.take_in(&found)
+        current.take_in(&found, &self.0.finder)
     }
 
     fn activate(&mut self, row: &str, action: &str, _: &mut Window, cx: &mut App) -> Outcome {
@@ -122,18 +158,24 @@ impl PaletteModel for EngineModel {
         if row.starts_with(ROW_PREFIX) {
             // A panel comes in place of the results, by a request.
             return match services.extensions.activate_row(row) {
-                Ok(true) => Outcome::Stay,
-                Ok(false) => Outcome::Hide,
+                Ok(Chosen::Panel) => Outcome::Stay,
+                Ok(Chosen::Done) => Outcome::Hide,
+                Ok(Chosen::Command { command, row }) => {
+                    let run = move |cx: &mut App| {
+                        let services = Services::global(cx);
+                        if let Err(error) = services.extensions.run(&row) {
+                            services.notify.error("The command did not run", error);
+                        }
+                    };
+                    Outcome::HideThen(After::new(run).needs_focus(types(&command)))
+                }
                 Err(error) => Outcome::Failed(error.into()),
             };
         }
         if action == DETAILS {
             return details(row, &services, cx);
         }
-        let (item, query) = {
-            let current = lock(&self.current);
-            (current.items.get(row).cloned(), current.query.clone())
-        };
+        let item = lock(&self.0.current).items.get(row).cloned();
         let chosen = item.and_then(|item| {
             let index: usize = action.parse().ok()?;
             let entry = std::iter::once(&item.primary).chain(&item.secondary);
@@ -144,12 +186,25 @@ impl PaletteModel for EngineModel {
             return Outcome::Failed("This result is gone.".into());
         };
         if item.id == CALCULATION {
-            let text = calculation_of(&self.finder, &query);
-            self.finder.calculator().commit(&text);
+            let mut current = lock(&self.0.current);
+            let shown = current.calculation.as_mut();
+            if let Some(result) = shown.and_then(|shown| shown.result.take()) {
+                self.0.finder.calculator().commit(&result);
+            }
         }
-        // Starting a program or a command may take up to a second.
+        if let engine::Action::Invoke(invocation) = action {
+            // The command finds the desktop as it was: a macro types into the window that was in
+            // front, and a recording does not show the palette.
+            self.0.finder.engine().record_use(&item);
+            let needs_focus = types(&invocation.command);
+            let run = move |cx: &mut App| {
+                Services::global(cx).request(Request::Invoke(invocation));
+            };
+            return Outcome::HideThen(After::new(run).needs_focus(needs_focus));
+        }
+        // Starting a program may take up to a second.
         let (done, finished) = flume::bounded(1);
-        let engine = self.finder.engine().clone();
+        let engine = self.0.finder.engine().clone();
         let work = spawn("palette action", move || {
             let performed = engine.choose(&item, &action);
             let finish: Finish = Box::new(move |window, cx| match performed {
@@ -166,10 +221,15 @@ impl PaletteModel for EngineModel {
     }
 
     fn closed(&mut self, cx: &mut App) {
-        self.finder.engine().cancel();
-        *lock(&self.current) = Current::default();
+        self.0.finder.engine().cancel();
+        *lock(&self.0.current) = Current::default();
         Services::global(cx).extensions.palette_closed();
     }
+}
+
+/// Whether a command may press keys, which have to reach the window that was in front.
+fn types(command: &CommandId) -> bool {
+    command.is_under("macros")
 }
 
 /// The calculation in what was typed, without the prefix that asks for one.

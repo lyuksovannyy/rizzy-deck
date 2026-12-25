@@ -7,7 +7,7 @@ use super::keybindings::Bindings;
 use super::state::lock;
 use deck_core::command::CommandRegistry;
 use deck_core::settings::SettingsStore;
-use deck_math::{Kind, Session, Value};
+use deck_math::{Evaluation, Kind, Session, Value};
 use deck_palette::open::Opener;
 use deck_palette::providers::{CalcResult, Calculator as Calculates};
 use deck_palette::{Palette, PaletteDeps};
@@ -19,13 +19,19 @@ use std::sync::{Arc, Mutex};
 pub struct Calculator(Arc<Mutex<Session>>);
 
 impl Calculator {
-    /// Remembers the result of `text` as the last answer, because the user took it.
-    pub fn commit(&self, text: &str) {
-        let mut session = lock(&self.0);
-        match session.preview(text) {
-            Ok(result) => session.commit(&result),
-            Err(error) => log::debug!("{text:?} was not remembered: {error}"),
-        }
+    /// What `text` comes to, or `None` if it is not a calculation. Nothing is remembered.
+    pub fn preview(&self, text: &str) -> Option<Evaluation> {
+        let session = lock(&self.0);
+        (session.is_math_like(text))
+            .then(|| session.preview(text).ok())
+            .flatten()
+    }
+
+    /// Remembers this result as the last answer, because the user took it. Give it what
+    /// [`Self::preview`] returned when the result was shown, and once: calculated again, "ans * 2"
+    /// is something else.
+    pub fn commit(&self, result: &Evaluation) {
+        lock(&self.0).commit(result);
     }
 
     /// Changes how it calculates: degrees, separators, exchange rates.
@@ -36,11 +42,7 @@ impl Calculator {
 
 impl Calculates for Calculator {
     fn evaluate(&self, text: &str) -> Option<CalcResult> {
-        let session = lock(&self.0);
-        if !session.is_math_like(text) {
-            return None;
-        }
-        let result = session.preview(text).ok()?;
+        let result = self.preview(text)?;
         let mut alternatives = Vec::new();
         if let (Kind::Number | Kind::Radix(_), Value::Number(number)) = (result.kind, &result.value)
             && let Some(whole) = number.as_int()
@@ -123,9 +125,10 @@ mod tests {
         assert_eq!(show("2+2"), Some("4".into()));
         assert_eq!(show("firefox"), None);
         assert_eq!(show("ans * 10"), None, "seeing a result is not taking it");
-        calculator.commit("2+2");
+        let commit = |text| calculator.commit(&calculator.preview(text).unwrap());
+        commit("2+2");
         assert_eq!(show("ans * 10"), Some("40".into()));
-        calculator.commit("size = 12");
+        commit("size = 12");
         assert_eq!(show("size / 3"), Some("4".into()));
     }
 

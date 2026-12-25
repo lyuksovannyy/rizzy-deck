@@ -4,6 +4,7 @@
 //!
 //! - [`Audio::mixer`] is the engine's own handle, with every fader, mute and device. Ask for it
 //!   each time: after a failure of the engine there is a new one ([`AudioNews::EngineRestarted`]).
+//! - [`Audio::config`] is what to draw. It is there while the engine is down, too.
 //! - Its configuration saves itself. [`AudioNews::MixerChanged`] says that something in it is
 //!   different, whoever changed it.
 //! - [`Audio::with_chain`] edits the effects of a channel or a mix ([`ChainTarget`]), also while the
@@ -168,6 +169,8 @@ struct Inner {
     extras: Mutex<Extras>,
     /// Something in `chains` or `extras` is not in the file yet.
     dirty: AtomicBool,
+    /// The mixer as it was seen last, for as long as the service runs.
+    known: Mutex<Option<MixerConfig>>,
     player: Mutex<Option<Player>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
@@ -178,6 +181,9 @@ struct Inner {
     extras_file: PathBuf,
     presets: PathBuf,
 }
+
+// The locks are taken in the order `chains`, `extras`, the mixer's own. `known` and `player` are held
+// for a moment only, with nothing else taken meanwhile.
 
 /// The audio service. Clones share it; any thread may use it, but not an audio callback.
 #[derive(Clone)]
@@ -196,6 +202,7 @@ impl Audio {
             chains: Mutex::default(),
             extras: Mutex::default(),
             dirty: AtomicBool::new(false),
+            known: Mutex::default(),
             player: Mutex::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
@@ -229,6 +236,7 @@ impl Audio {
                 MixerConfig::default()
             }
         };
+        *lock(&self.0.known) = Some(config.clone());
         let mut keeper = Keeper {
             service: self.clone(),
             open: open.clone(),
@@ -259,6 +267,7 @@ impl Audio {
                 Err(error) => log::error!("the audio service had no thread: {error}"),
             }
             this.0.slot.stop();
+            lock(&this.0.known).take();
             lock(&this.0.chains).clear();
         });
     }
@@ -267,6 +276,16 @@ impl Audio {
     /// restarted engine has another one.
     pub fn mixer(&self) -> Result<MixerHandle, ServiceError> {
         self.0.slot.get()
+    }
+
+    /// The channels, faders and devices, as they are or as they will be again: also while the
+    /// engine is down, or switched off in the settings. An error only while the service does not
+    /// run.
+    pub fn config(&self) -> Result<MixerConfig, ServiceError> {
+        match self.mixer() {
+            Ok(mixer) => Ok(mixer.config()),
+            Err(error) => lock(&self.0.known).clone().ok_or(error),
+        }
     }
 
     /// What happens in the mixer.
@@ -280,8 +299,9 @@ impl Audio {
         self.0.meters.subscribe()
     }
 
-    /// Reads or edits the effects of a channel or a mix. They take effect at once, survive a
-    /// restart of the engine, and are saved.
+    /// Reads or edits the effects of a channel or a mix. They take effect at once, or as soon as
+    /// the engine runs if it is down or switched off. They survive a restart of the engine and are
+    /// saved.
     ///
     /// Do not call this service inside the closure.
     pub fn with_chain<T>(
@@ -289,15 +309,24 @@ impl Audio {
         target: ChainTarget,
         edit: impl FnOnce(&mut ChainHandle) -> T,
     ) -> Result<T, AudioServiceError> {
-        let mixer = self.mixer()?;
-        if let ChainTarget::Channel(id) = target
-            && mixer.channel(id).is_none()
-        {
-            return Err(AudioError::UnknownChannel(id).into());
-        }
         let (result, changed) = {
             let mut chains = lock(&self.0.chains);
-            let entry = self.attached(&mut chains, &mixer, target)?;
+            // Asked under the lock: whoever stops an engine or starts one takes it afterwards, and
+            // so finds what is attached here.
+            let config = self.config()?;
+            if let ChainTarget::Channel(id) = target
+                && config.channel(id).is_none()
+            {
+                return Err(AudioError::UnknownChannel(id).into());
+            }
+            let entry = match self.mixer() {
+                Ok(mixer) => self.attached(&mut chains, &mixer, target)?,
+                Err(_) => self.entry(
+                    &mut chains,
+                    target,
+                    spec_for(EngineConfig::default().format),
+                ),
+            };
             let before = entry.stored();
             let result = edit(&mut entry.handle);
             (result, entry.stored() != before)
@@ -309,6 +338,18 @@ impl Audio {
         Ok(result)
     }
 
+    /// The entry of `target`, which is made from the file if it is the first time.
+    fn entry<'a>(
+        &self,
+        chains: &'a mut BTreeMap<ChainTarget, Entry>,
+        target: ChainTarget,
+        spec: ProcessSpec,
+    ) -> &'a mut Entry {
+        chains
+            .entry(target)
+            .or_insert_with(|| Entry::new(&lock(&self.0.extras).chain(target), spec))
+    }
+
     /// The entry of `target`, with its other side in the mixer.
     fn attached<'a>(
         &self,
@@ -316,15 +357,8 @@ impl Audio {
         mixer: &MixerHandle,
         target: ChainTarget,
     ) -> Result<&'a mut Entry, AudioError> {
-        let format = mixer.format();
-        let spec = ProcessSpec {
-            sample_rate: format.sample_rate,
-            channels: usize::from(format.channels),
-            max_block: format.frames_in(EngineConfig::default().block).max(1),
-        };
-        let entry = chains
-            .entry(target)
-            .or_insert_with(|| Entry::new(&lock(&self.0.extras).chain(target), spec));
+        let spec = spec_for(mixer.format());
+        let entry = self.entry(chains, target, spec);
         if !entry.attached {
             let renderer = match target {
                 ChainTarget::Channel(id) => self.renderer(mixer, id),
@@ -352,11 +386,12 @@ impl Audio {
         Some(player.as_ref()?.renderer(target))
     }
 
-    /// The spectrum of what leaves a channel's or mix's effects. The analysis runs while the result
+    /// The spectrum of what leaves a channel's or mix's effects, which takes a running mixer. The
+    /// analysis runs while the result
     /// exists; there can be one at a time per target, and a second one shows nothing.
     pub fn spectrum(&self, target: ChainTarget) -> Result<Spectrum, AudioServiceError> {
-        let mixer = self.mixer()?;
         let mut chains = lock(&self.0.chains);
+        let mixer = self.mixer()?;
         let entry = self.attached(&mut chains, &mixer, target)?;
         let mut analyzer = lock(&entry.analyzer).take();
         if let Some(analyzer) = &mut analyzer {
@@ -413,15 +448,23 @@ impl Audio {
         Ok(id)
     }
 
-    /// Removes a channel, and the output device that belongs to it.
+    /// Removes a channel, and the output device that belongs to it. Takes a running mixer; without
+    /// one, nothing is removed.
     pub fn remove_channel(&self, channel: ChannelId) -> Result<(), AudioServiceError> {
-        if let Some(route) = self.app_channel(channel) {
+        let mixer = self.mixer()?;
+        // Held until the end, because the keeper arranges the channels as soon as the settings
+        // change, and would find a route without its channel or a channel without its route.
+        let mut extras = lock(&self.0.extras);
+        let mut routes = extras.routes.iter();
+        let route = routes.find_map(|(route, id)| (*id == channel).then(|| route.clone()));
+        if let Some(route) = route {
             self.0.settings.update::<RoutingConfig>(|config| {
                 config.channels.retain(|channel| channel.id != route);
             })?;
-            lock(&self.0.extras).routes.remove(&route);
+            extras.routes.remove(&route);
+            self.0.dirty.store(true, Ordering::Release);
         }
-        self.mixer()?.remove_channel(channel)?;
+        mixer.remove_channel(channel)?;
         Ok(())
     }
 
@@ -487,6 +530,15 @@ impl Audio {
             }
         }
         self.0.diagnostics.clear(ServiceId::Audio, "save");
+    }
+}
+
+/// What a chain in a mixer of this format has to process.
+fn spec_for(format: deck_core::media::AudioFormat) -> ProcessSpec {
+    ProcessSpec {
+        sample_rate: format.sample_rate,
+        channels: usize::from(format.channels),
+        max_block: format.frames_in(EngineConfig::default().block).max(1),
     }
 }
 
@@ -652,6 +704,8 @@ impl Keeper {
     }
 
     fn drop_engine(&mut self) {
+        // First, so that no chain is attached to the old mixer after this.
+        self.service.0.slot.starting();
         self.engine = None;
         self.events = None;
         for entry in lock(&self.service.0.chains).values_mut() {
@@ -689,7 +743,9 @@ impl Keeper {
         self.engine = Some(engine);
         self.arrange();
         self.attach_chains(&mixer);
-        let _ = self.service.0.slot.ready(mixer);
+        let _ = self.service.0.slot.ready(mixer.clone());
+        // Those that were edited for the first time a moment ago, when the mixer was not there yet.
+        self.attach_chains(&mixer);
         if is_restart {
             self.service.0.news.publish(AudioNews::EngineRestarted);
         }
@@ -790,7 +846,8 @@ impl Keeper {
         let result = {
             let mut extras = lock(&inner.extras);
             let before = extras.clone();
-            let routes = layout::routes(&config, &devices);
+            // Read again under the lock, because a channel may have been removed meanwhile.
+            let routes = layout::routes(&inner.settings.get(), &devices);
             let mut result = layout::sync_routes(&mixer, &mut extras.routes, &routes);
             if result.is_ok()
                 && !extras.microphone_connected
@@ -856,6 +913,7 @@ impl Keeper {
             });
             self.attach_chains(&mixer);
         }
+        *lock(&self.service.0.known) = Some(config.clone());
         self.config = config;
         self.changed_at = Some(Instant::now());
         self.service.0.news.publish(AudioNews::MixerChanged);

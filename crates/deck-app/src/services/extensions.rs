@@ -4,11 +4,13 @@ use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Input, Lifecycle, Notifier, Request, STOP_LIMIT};
 use deck_core::bus::Bus;
-use deck_core::command::CommandRegistry;
+use deck_core::command::{CommandId, CommandRegistry};
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::paths::Paths;
 use deck_ext::manifest::RowAction;
-use deck_ext::{BuiltIn, ExtensionHost, ExtensionState, HostEvent, HostTheme, SurfaceKind, Target};
+use deck_ext::{
+    BuiltIn, ExtensionHost, ExtensionRow, ExtensionState, HostEvent, HostTheme, SurfaceKind, Target,
+};
 use deck_palette::matching::Field;
 use deck_palette::open::Opener;
 use deck_palette::{Action, Icon, Item, ItemAction, Query, StreamProvider, StreamSink, item};
@@ -37,7 +39,7 @@ struct Inner {
     pages: Bus<()>,
     theme: Mutex<Option<HostTheme>>,
     /// The rows of the last query, by the id of their item.
-    rows: Mutex<HashMap<String, deck_ext::ExtensionRow>>,
+    rows: Mutex<HashMap<String, ExtensionRow>>,
 }
 
 /// The extension service. Clones share it; any thread may use it.
@@ -233,19 +235,43 @@ impl Extensions {
         }
     }
 
-    /// Does what choosing the palette row with this id does. The result says whether it shows a
-    /// panel, for which the palette has to stay open.
-    pub(crate) fn activate_row(&self, id: &str) -> Result<bool, String> {
+    /// Does what choosing the palette row with this id does, unless that is a command: it has to
+    /// wait until the palette is gone, and then [`Self::run`] runs it.
+    pub(crate) fn activate_row(&self, id: &str) -> Result<Chosen, String> {
         let row = lock(&self.0.rows).get(id).cloned();
         let row = row.ok_or("this result is gone")?;
+        match &row.row.action {
+            RowAction::Command { command, .. } => Ok(Chosen::Command {
+                command: command.as_str().into(),
+                row: Box::new(row),
+            }),
+            RowAction::Panel { .. } => self.run(&row).map(|()| Chosen::Panel),
+            _ => self.run(&row).map(|()| Chosen::Done),
+        }
+    }
+
+    /// Does what this palette row stands for.
+    pub(crate) fn run(&self, row: &ExtensionRow) -> Result<(), String> {
         let host = self.host().map_err(|error| error.to_string())?;
-        host.activate(&row).map_err(|error| error.to_string())?;
-        Ok(matches!(row.row.action, RowAction::Panel { .. }))
+        host.activate(row).map_err(|error| error.to_string())
     }
 
     pub(super) fn palette_rows(&self) -> Arc<dyn StreamProvider> {
         Arc::new(Rows(Arc::downgrade(&self.0)))
     }
+}
+
+/// What came of choosing a palette row of an extension.
+pub(crate) enum Chosen {
+    /// It is done.
+    Done,
+    /// It shows a panel, for which the palette has to stay open.
+    Panel,
+    /// It wants to run a command, by [`Extensions::run`].
+    Command {
+        command: CommandId,
+        row: Box<ExtensionRow>,
+    },
 }
 
 /// The rows of extensions, for the palette. Choosing one goes to [`Extensions::activate_row`],
@@ -256,7 +282,7 @@ impl Extensions {
 struct Rows(Weak<Inner>);
 
 impl Rows {
-    fn item(row: &deck_ext::ExtensionRow, query: &Query) -> Item {
+    fn item(row: &ExtensionRow, query: &Query) -> Item {
         let id = format!("{ROW_PREFIX}{}:{}", row.extension, row.row.id);
         let fields = [
             Field::new(&row.row.subtitle, 0.6),
@@ -302,7 +328,7 @@ impl StreamProvider for Rows {
         };
         let results = host.query_palette(query.text());
         lock(&service.0.rows).clear();
-        let deliver = |rows: Vec<deck_ext::ExtensionRow>| {
+        let deliver = |rows: Vec<ExtensionRow>| {
             let mut items = Vec::new();
             {
                 let mut known = lock(&service.0.rows);

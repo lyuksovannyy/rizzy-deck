@@ -16,8 +16,8 @@ use deck_core::flume::{self, Receiver, Selector};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
-    DeckDevice, DeviceRef, Direction, Graph, MicControl, MicRules, Node, Router, RouterEvent,
-    RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
+    DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules, Node, Router,
+    RouterEvent, RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +41,7 @@ pub struct Routing {
     settings: SettingsStore,
     diagnostics: Diagnostics,
     events: Bus<RouterEvent>,
+    graph_changes: Bus<()>,
 }
 
 impl Routing {
@@ -54,6 +55,8 @@ impl Routing {
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             events: Bus::new(),
+            // One message says it all, however many changes it stands for.
+            graph_changes: Bus::with_capacity(1),
         }
     }
 
@@ -79,18 +82,21 @@ impl Routing {
             }
         };
         let events = router.subscribe();
+        let graph = router.backend().subscribe();
         // What failed before the subscription.
         self.report(router.reconcile().iter());
         self.link_stream(&router);
         if !self.slot.ready(Arc::new(router)) {
             return;
         }
+        // Whoever listened before the start has not seen this graph.
+        self.graph_changes.publish(());
 
         let (quit, ended) = flume::bounded::<()>(0);
         let this = self.clone();
         let worker = std::thread::Builder::new()
             .name("routing".into())
-            .spawn(move || this.run(&events, &changes, &ended));
+            .spawn(move || this.run(&events, &graph, &changes, &ended));
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Routing, STOP_LIMIT, move || {
             drop(quit);
@@ -108,11 +114,13 @@ impl Routing {
     fn run(
         &self,
         events: &Receiver<RouterEvent>,
+        graph: &Receiver<GraphEvent>,
         changes: &Receiver<deck_core::settings::SettingsChange>,
         ended: &Receiver<()>,
     ) {
         enum Next {
             Event(RouterEvent),
+            Graph,
             Settings(String),
             End,
         }
@@ -120,6 +128,7 @@ impl Routing {
             let next = Selector::new()
                 .recv(ended, |_| Next::End)
                 .recv(events, |event| event.map_or(Next::End, Next::Event))
+                .recv(graph, |event| event.map_or(Next::End, |_| Next::Graph))
                 .recv(changes, |change| {
                     change.map_or(Next::End, |change| Next::Settings(change.section))
                 })
@@ -139,6 +148,10 @@ impl Routing {
                         _ => {}
                     }
                     self.events.publish(event);
+                }
+                Next::Graph => {
+                    for _ in graph.try_iter() {}
+                    self.graph_changes.publish(());
                 }
                 Next::Settings(section) if section == RoutingConfig::NAME => {
                     if let Ok(router) = self.slot.get() {
@@ -200,9 +213,23 @@ impl Routing {
     }
 
     /// Everything the audio system has: devices, applications that play or record, links. Cheap,
-    /// as it was reported last.
+    /// as it was reported last, so the main thread may ask for it. [`Self::subscribe_graph`] says
+    /// when to ask again.
+    ///
+    /// Acting on it is not cheap: moving a stream, or changing a volume or a mute, with
+    /// [`Self::with_router`] waits for the audio system. Do that on a background thread.
     pub fn graph(&self) -> Result<Arc<Graph>, ServiceError> {
         self.with_router(|router| router.backend().graph())
+    }
+
+    /// A message after every change of [`Self::graph`]: an application started or stopped playing, a
+    /// volume or a default device changed, the audio system came or went. Several changes may share
+    /// one message.
+    ///
+    /// The receiver can be made at any time. While the service is off it stays silent, and it hears
+    /// of the first graph when the service starts.
+    pub fn subscribe_graph(&self) -> Receiver<()> {
+        self.graph_changes.subscribe()
     }
 
     /// The deck's devices that exist now.

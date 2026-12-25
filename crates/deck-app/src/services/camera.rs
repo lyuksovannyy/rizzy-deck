@@ -1,7 +1,8 @@
 //! The virtual camera, which other programs see as a webcam.
 //!
 //! It shows the program of the recorder: `vcam.start`, `vcam.stop` and `vcam.toggle` are commands,
-//! and [`VirtualCamera::start_with`] takes any other picture.
+//! and [`VirtualCamera::start_with`] takes any other picture. The camera itself comes from a
+//! [`CameraBackend`], so that tests need no device.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
@@ -9,7 +10,7 @@ use super::{Lifecycle, Notifier, Recorder, STOP_LIMIT};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry};
 use deck_core::flume::{self, Receiver, Selector};
-use deck_core::media::VideoRx;
+use deck_core::media::{VideoFrame, VideoRx};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_recorder::{CanvasSize, FrameRate, PreviewOptions};
 use deck_vcam::{
@@ -98,7 +99,7 @@ impl Section for CameraSettings {
 /// Why the camera did not start.
 #[derive(Debug, thiserror::Error)]
 pub enum CameraError {
-    /// The recorder, whose picture it would show, does not run; or the application is quitting.
+    /// The service does not run, or the recorder whose picture it would show does not.
     #[error(transparent)]
     Service(#[from] ServiceError),
     /// The system has no virtual camera. [`VcamError::setup`] says how to get one.
@@ -106,15 +107,67 @@ pub enum CameraError {
     Camera(#[from] VcamError),
 }
 
+/// Makes virtual cameras. The system's own are those of `deck-vcam`.
+pub trait CameraBackend: Send + Sync {
+    /// Makes a camera appear. Blocks for up to a few seconds.
+    fn open(&self, config: VcamConfig) -> Result<Box<dyn CameraOutput>, VcamError>;
+    /// The ways to have a camera here, and what is missing for each.
+    fn list(&self) -> Vec<BackendInfo>;
+}
+
+/// A virtual camera that other programs see until it is dropped.
+pub trait CameraOutput: Send {
+    /// What takes the pictures, for the thread that hands them over. It fails once the camera has
+    /// ended.
+    fn sink(&self) -> CameraSink;
+    /// How it is doing.
+    fn status(&self) -> VcamStatus;
+    /// Changes from now on.
+    fn events(&self) -> Receiver<VcamEvent>;
+}
+
+/// Shows a picture in a [`CameraOutput`].
+pub type CameraSink = Box<dyn Fn(VideoFrame) -> Result<(), VcamError> + Send>;
+
+/// The virtual cameras of this system.
+pub(super) struct SystemCamera;
+
+impl CameraBackend for SystemCamera {
+    fn open(&self, config: VcamConfig) -> Result<Box<dyn CameraOutput>, VcamError> {
+        Ok(Box::new(Device::open(config)?))
+    }
+
+    fn list(&self) -> Vec<BackendInfo> {
+        deck_vcam::list_backends()
+    }
+}
+
+impl CameraOutput for Device {
+    fn sink(&self) -> CameraSink {
+        let sink = self.sink();
+        Box::new(move |frame| sink.send(frame))
+    }
+
+    fn status(&self) -> VcamStatus {
+        self.status()
+    }
+
+    fn events(&self) -> Receiver<VcamEvent> {
+        self.events()
+    }
+}
+
 /// The camera while it is on.
 struct Running {
-    device: Mutex<Option<Device>>,
+    device: Mutex<Option<Box<dyn CameraOutput>>>,
     /// Dropped to end the thread that feeds it.
     quit: Mutex<Option<flume::Sender<()>>>,
 }
 
 struct Inner {
     slot: Slot<Arc<Running>>,
+    /// Set while the service runs.
+    backend: Mutex<Option<Arc<dyn CameraBackend>>>,
     /// One start or stop at a time.
     switching: Mutex<()>,
     settings: SettingsStore,
@@ -136,6 +189,7 @@ impl VirtualCamera {
     ) -> Self {
         Self(Arc::new(Inner {
             slot: Slot::new(ServiceId::VirtualCamera, states.clone()),
+            backend: Mutex::default(),
             switching: Mutex::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
@@ -146,10 +200,12 @@ impl VirtualCamera {
 
     pub(super) fn launch(
         &self,
+        backend: Arc<dyn CameraBackend>,
         commands: &CommandRegistry,
         notifier: &Notifier,
         lifecycle: &Lifecycle,
     ) {
+        *lock(&self.0.backend) = Some(backend);
         type Switch = fn(&VirtualCamera) -> Result<(), CameraError>;
         let register = |id: &str, title: &str, icon: &str, switch: Switch| {
             let command = Command::new(id, title)
@@ -187,6 +243,7 @@ impl VirtualCamera {
         let this = self.clone();
         lifecycle.on_stop(ServiceId::VirtualCamera, STOP_LIMIT, move || {
             let _switching = lock(&this.0.switching);
+            lock(&this.0.backend).take();
             if let Some(running) = this.0.slot.stop() {
                 running.end();
             }
@@ -198,8 +255,18 @@ impl VirtualCamera {
         }
     }
 
+    /// What makes the camera, or why the service cannot turn one on.
+    fn backend(&self) -> Result<Arc<dyn CameraBackend>, ServiceError> {
+        if let Err(stopped @ ServiceError::Stopped(_)) = self.0.slot.get() {
+            return Err(stopped);
+        }
+        let backend = lock(&self.0.backend).clone();
+        backend.ok_or(ServiceError::Off(ServiceId::VirtualCamera))
+    }
+
     /// Turns it on with the picture of the recorder. Blocks for up to 5 s.
     pub fn start(&self) -> Result<(), CameraError> {
+        self.backend()?;
         let recorder = self.0.recorder.handle()?;
         let settings: CameraSettings = self.0.settings.get();
         let frames = recorder.frames(PreviewOptions {
@@ -212,12 +279,13 @@ impl VirtualCamera {
     /// Turns it on with this picture, or changes to it. Blocks for up to 5 s.
     pub fn start_with(&self, frames: VideoRx) -> Result<(), CameraError> {
         let _switching = lock(&self.0.switching);
+        let backend = self.backend()?;
         if let Ok(running) = self.0.slot.get() {
             running.end();
         }
         let slot = &self.0.slot;
         slot.starting();
-        let device = match Device::open(self.0.settings.get::<CameraSettings>().config()) {
+        let device = match backend.open(self.0.settings.get::<CameraSettings>().config()) {
             Ok(device) => device,
             Err(error) => {
                 let mut failure = ServiceError::unavailable(ServiceId::VirtualCamera, &error);
@@ -286,12 +354,12 @@ impl VirtualCamera {
     fn feed(
         &self,
         frames: &VideoRx,
-        sink: &deck_vcam::VcamSink,
+        sink: &CameraSink,
         events: &Receiver<VcamEvent>,
         ended: &Receiver<()>,
     ) -> Result<(), String> {
         enum Next {
-            Frame(deck_core::media::VideoFrame),
+            Frame(VideoFrame),
             Event(VcamEvent),
             NoMoreFrames,
             End,
@@ -309,7 +377,7 @@ impl VirtualCamera {
             }
             match selector.wait() {
                 Next::Frame(frame) => {
-                    if let Err(error) = sink.send(frame) {
+                    if let Err(error) = sink(frame) {
                         // Turning it off closes the sink, too.
                         return if ended.is_disconnected() {
                             Ok(())
@@ -354,9 +422,11 @@ impl VirtualCamera {
     }
 
     /// The ways to have a virtual camera on this system, and what is missing for each. Reads
-    /// files, so not for every frame.
+    /// files, so not for every frame. Empty while the service does not run.
     pub fn backends(&self) -> Vec<BackendInfo> {
-        deck_vcam::list_backends()
+        self.backend()
+            .map(|backend| backend.list())
+            .unwrap_or_default()
     }
 
     /// A message whenever [`Self::is_on`] or [`Self::status`] may have changed.

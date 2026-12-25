@@ -108,20 +108,34 @@ impl Bindings {
     }
 }
 
-/// Stores the user's choice. `None` takes the choice back, so that the default applies again.
+/// Stores the user's choices, those of the commands other than the palette in one step. `None`
+/// takes a choice back, so that the default applies again.
 pub(super) fn store(
     settings: &SettingsStore,
-    command: &Command,
-    choice: Option<Binding>,
+    choices: Vec<(Command, Option<Binding>)>,
 ) -> Result<(), SettingsError> {
-    if command.id.as_str() == TOGGLE_PALETTE {
+    let (palette, others): (Vec<_>, Vec<_>) = choices
+        .into_iter()
+        .partition(|(command, _)| command.id.as_str() == TOGGLE_PALETTE);
+    if !others.is_empty() {
+        settings.update::<Keybindings>(|bindings| {
+            for (command, choice) in others {
+                choose(bindings, &command, choice);
+            }
+        })?;
+    }
+    for (_, choice) in palette {
         let shortcut = match choice {
             None => PaletteSettings::default().toggle_shortcut,
             Some(Binding::Keys(shortcut)) => Some(shortcut),
             Some(_) => None,
         };
-        return settings.update::<PaletteSettings>(|palette| palette.toggle_shortcut = shortcut);
+        settings.update::<PaletteSettings>(|palette| palette.toggle_shortcut = shortcut)?;
     }
+    Ok(())
+}
+
+fn choose(bindings: &mut Keybindings, command: &Command, choice: Option<Binding>) {
     // The default as an explicit choice would no longer follow a change of the default.
     let is_default = match &choice {
         None => true,
@@ -129,13 +143,11 @@ pub(super) fn store(
         Some(Binding::Unbound) => command.default_shortcut.is_none(),
         Some(Binding::Unreadable(_)) => false,
     };
-    settings.update::<Keybindings>(|bindings| {
-        let id = command.id.to_string();
-        match choice {
-            Some(choice) if !is_default => bindings.commands.insert(id, choice),
-            _ => bindings.commands.remove(&id),
-        };
-    })
+    let id = command.id.to_string();
+    match choice {
+        Some(choice) if !is_default => bindings.commands.insert(id, choice),
+        _ => bindings.commands.remove(&id),
+    };
 }
 
 #[cfg(test)]
@@ -163,17 +175,25 @@ mod tests {
         assert_eq!(shortcut(&record), Some(keys("Ctrl+F9")));
         assert_eq!(shortcut(&mark), None);
 
-        store(&settings, &record, Some(Binding::Keys(keys("Ctrl+F10")))).unwrap();
-        store(&settings, &mark, Some(Binding::Keys(keys("Ctrl+F11")))).unwrap();
+        store(
+            &settings,
+            vec![(record.clone(), Some(Binding::Keys(keys("Ctrl+F10"))))],
+        )
+        .unwrap();
+        store(
+            &settings,
+            vec![(mark.clone(), Some(Binding::Keys(keys("Ctrl+F11"))))],
+        )
+        .unwrap();
         assert_eq!(shortcut(&record), Some(keys("Ctrl+F10")));
         assert_eq!(shortcut(&mark), Some(keys("Ctrl+F11")));
         assert!(Bindings::load(&settings).is_chosen(&record));
 
-        store(&settings, &record, Some(Binding::Unbound)).unwrap();
+        store(&settings, vec![(record.clone(), Some(Binding::Unbound))]).unwrap();
         assert_eq!(shortcut(&record), None);
-        store(&settings, &record, None).unwrap();
+        store(&settings, vec![(record.clone(), None)]).unwrap();
         assert_eq!(shortcut(&record), Some(keys("Ctrl+F9")));
-        store(&settings, &mark, Some(Binding::Unbound)).unwrap();
+        store(&settings, vec![(mark.clone(), Some(Binding::Unbound))]).unwrap();
         assert_eq!(settings.get::<Keybindings>(), Keybindings::default());
     }
 
@@ -183,11 +203,15 @@ mod tests {
         let palette = Command::new(TOGGLE_PALETTE, "Toggle Palette");
         let default = PaletteSettings::default().toggle_shortcut;
         assert_eq!(Bindings::load(&settings).of(&palette), default);
-        store(&settings, &palette, Some(Binding::Keys(keys("Ctrl+F1")))).unwrap();
+        store(
+            &settings,
+            vec![(palette.clone(), Some(Binding::Keys(keys("Ctrl+F1"))))],
+        )
+        .unwrap();
         let stored = settings.get::<PaletteSettings>().toggle_shortcut;
         assert_eq!(stored, Some(keys("Ctrl+F1")));
         assert_eq!(settings.get::<Keybindings>(), Keybindings::default());
-        store(&settings, &palette, None).unwrap();
+        store(&settings, vec![(palette.clone(), None)]).unwrap();
         assert_eq!(Bindings::load(&settings).of(&palette), default);
     }
 

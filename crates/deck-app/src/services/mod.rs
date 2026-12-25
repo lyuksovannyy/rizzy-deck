@@ -41,19 +41,21 @@ pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
     Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, Spectrum, tap_id,
 };
-pub use camera::{CameraError, CameraSettings, VirtualCamera};
+pub use camera::{
+    CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
+};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use extensions::Extensions;
-pub(crate) use extensions::ROW_PREFIX;
+pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, Finder};
-pub use input::{Input, InputServiceError, InputSettings};
+pub use input::{Copier, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
-pub use macros::{MacroServiceError, Macros, raw_input};
+pub use macros::{MacroServiceError, MacroSystem, Macros, raw_input};
 pub use media::{
-    CaptureSettings, DeckSources, Discord, Media, MediaError, MediaSource, Stream, Subscription,
-    VideoSource,
+    CaptureBackend, CaptureSettings, DeckSources, Discord, Media, MediaError, MediaSource, Stream,
+    Subscription, VideoSource,
 };
 pub use notify::{Level, Notice, Notifier};
 pub use recorder::Recorder;
@@ -289,11 +291,15 @@ impl Services {
             camera,
             input,
             windows,
+            clipboard,
             macros,
             ai,
             extensions,
             shortcuts,
         } = backends;
+        if let Some(copier) = clipboard {
+            self.input.set_copier(copier);
+        }
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
                 all.routing.start(&open, &all.paths, &all.lifecycle);
@@ -321,9 +327,9 @@ impl Services {
                 all.media.discord().start(&open, &all.lifecycle);
             });
         }
-        if capture {
-            self.step(ServiceId::Capture, |all| {
-                all.media.start_capture(&all.paths, &all.lifecycle);
+        if let Some(open) = capture {
+            self.step(ServiceId::Capture, move |all| {
+                all.media.start_capture(&open, &all.lifecycle);
             });
         }
         if recorder {
@@ -337,9 +343,9 @@ impl Services {
                 );
             });
         }
-        if camera {
-            self.step(ServiceId::VirtualCamera, |all| {
-                (all.camera).launch(&all.commands, &all.notify, &all.lifecycle);
+        if let Some(backend) = camera {
+            self.step(ServiceId::VirtualCamera, move |all| {
+                (all.camera).launch(backend, &all.commands, &all.notify, &all.lifecycle);
             });
         }
         if let Some(open) = input {
@@ -352,11 +358,13 @@ impl Services {
                 all.input.start_watcher(&open, &all.lifecycle);
             });
         }
-        if macros {
-            self.step(ServiceId::Macros, |all| {
+        if let Some(system) = macros {
+            self.step(ServiceId::Macros, move |all| {
                 all.macros.start(
+                    &system,
                     &all.paths,
                     &all.input,
+                    all.finder.opener().clone(),
                     &all.routing,
                     &all.shortcuts,
                     &all.commands,

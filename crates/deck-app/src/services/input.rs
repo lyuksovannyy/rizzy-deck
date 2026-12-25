@@ -56,6 +56,9 @@ pub enum InputServiceError {
     Input(#[from] InputError),
 }
 
+/// Copies a text without a focused window. [`InputError::Unsupported`] leaves it to the toolkit.
+pub type Copier = Arc<dyn Fn(&str) -> Result<(), InputError> + Send + Sync>;
+
 type Job = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
 
 /// The input service. Clones share it; any thread may use it.
@@ -65,6 +68,7 @@ pub struct Input {
     watcher: Slot<()>,
     focused: Arc<Mutex<Option<FocusedWindow>>>,
     focus_changes: Bus<Option<FocusedWindow>>,
+    copier: Arc<Mutex<Option<Copier>>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     requests: Sender<Request>,
@@ -82,10 +86,16 @@ impl Input {
             watcher: Slot::new(ServiceId::Windows, states.clone()),
             focused: Arc::default(),
             focus_changes: Bus::new(),
+            copier: Arc::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             requests,
         }
+    }
+
+    /// Sets how [`Self::copy`] works.
+    pub(super) fn set_copier(&self, copier: Copier) {
+        *lock(&self.copier) = Some(copier);
     }
 
     /// Opens the simulator on the thread that uses it. Opening takes a moment, so this returns
@@ -279,10 +289,11 @@ impl Input {
     /// on the main thread, which has `cx.write_to_clipboard`.
     pub fn copy(&self, text: &str) -> Result<(), ServiceError> {
         // Wayland gives the clipboard only to the focused window, except through data control.
-        match deck_input::copy_without_focus(text) {
-            Ok(()) => return Ok(()),
-            Err(InputError::Unsupported(_)) => {}
-            Err(error) => log::warn!("copying without a window did not work: {error}"),
+        let copier = lock(&self.copier).clone();
+        match copier.map(|copy| copy(text)) {
+            Some(Ok(())) => return Ok(()),
+            None | Some(Err(InputError::Unsupported(_))) => {}
+            Some(Err(error)) => log::warn!("copying without a window did not work: {error}"),
         }
         self.requests
             .send(Request::Copy(text.to_owned()))

@@ -64,6 +64,7 @@ impl Soundpad {
         let events = pad.subscribe();
         let owner = shortcuts.owner("soundpad");
         let mut bound = bindings(&pad);
+        let mut held = BTreeMap::new();
         owner.replace_all(owned(&pad, &bound));
         if !self.slot.ready(pad.clone()) {
             return;
@@ -103,10 +104,19 @@ impl Soundpad {
                         }
                         Next::Settings(_) => {}
                         Next::Shortcut(event) => {
-                            let Some((shortcut, _)) = bound.get(&event.id) else {
+                            let bound = bound.get(&event.id).map(|(shortcut, _)| *shortcut);
+                            let shortcut = if event.pressed {
+                                held.extend(bound.map(|shortcut| (event.id, shortcut)));
+                                bound
+                            } else {
+                                // The keys that went down, even if the sound has lost them since:
+                                // it still waits for the release.
+                                held.remove(&event.id).or(bound)
+                            };
+                            let Some(shortcut) = shortcut else {
                                 continue;
                             };
-                            if let Err(error) = pad.handle_shortcut(*shortcut, event.pressed) {
+                            if let Err(error) = pad.handle_shortcut(shortcut, event.pressed) {
                                 notifier.error("The sound did not play", error);
                             }
                         }

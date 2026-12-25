@@ -24,6 +24,8 @@ name = "screenshots"
 # leave it out.
 default = ["tsx"]
 tsx = ["deck-ext/tsx"]
+# Helpers for tests that open windows; see `services::headless`. Never in a build for users.
+test-support = ["gpui-kit/test-support"]
 
 [dependencies]
 deck-ai = { path = "../deck-ai" }
@@ -75,5 +77,7 @@ objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+# Turns the feature on for the tests in tests/ and the examples.
+rizzy-deck = { path = ".", features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3.27"

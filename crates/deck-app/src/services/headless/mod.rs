@@ -11,15 +11,57 @@
 //! # }
 //! ```
 //!
-//! A test of the user interface installs the services in place of the real ones:
+//! # Testing a page
+//!
+//! The helpers for windows need the feature `test-support`, which the tests of this crate have on
+//! by its own dev-dependency on itself. Tests are written with [`gpui_kit::test`]:
 //!
 //! ```ignore
-//! let app = Headless::start(folder.path())?;
-//! cx.update(|cx| rizzy_deck::app::install(app.services.clone(), app.requests.clone(), cx));
+//! use rizzy_deck::pages::mixer::MixerPage;
+//! use rizzy_deck::services::headless::{Headless, settle};
+//!
+//! #[gpui_kit::test]
+//! fn a_channel_can_be_muted(cx: &mut gpui_kit::TestAppContext) {
+//!     let folder = tempfile::tempdir().unwrap();
+//!     let app = Headless::start(folder.path()).unwrap();
+//!     app.install(cx);
+//!     let (page, window) = app.open_page::<MixerPage>(cx);
+//!     // ... click something in `window` ...
+//!     settle(cx, "muting", |cx| page.read_with(cx, |page, _| page.is_muted()));
+//! }
 //! ```
 //!
-//! What has no back end here (virtual devices, screens, Discord, the virtual camera, the focused
-//! window) is off, and its handles return [`ServiceError::Off`](super::ServiceError::Off).
+//! `Headless::install` calls `cx.executor().allow_parking()`. A test that sets up its own window
+//! has to do that as well: the test executor takes a task that waits for a thread, as every bridged
+//! channel does, for a deadlock, and panics. `settle` waits for what such a thread brings about.
+//!
+//! # What stands in for what
+//!
+//! | Back end | Stand-in |
+//! |---|---|
+//! | Global shortcuts | [`FakeKeys`] |
+//! | Simulated keys and mouse | [`Headless::typed`] |
+//! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
+//! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
+//! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
+//! | The virtual camera | [`FakeCamera`] |
+//! | Audio devices | None: the mixer runs without any |
+//! | Recordings | Go to "recordings" in the folder of the test. They need ffmpeg |
+//! | Language models | No keys and no programs, so none is available |
+//!
+//! The virtual audio devices, Discord and the focused window are off, and their handles return
+//! [`ServiceError::Off`](super::ServiceError::Off). For the first there is [`FakeSound`]. For a
+//! Discord call, let [`deck_sunbird::sender::Server`] listen at an address in the folder of the
+//! test, and give [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
+//! [`ReceiverConfig::endpoint`](deck_sunbird::ReceiverConfig::endpoint) is that address.
+
+mod fakes;
+#[cfg(any(test, feature = "test-support"))]
+mod window;
+
+pub use fakes::{FakeCamera, FakeScreens, FakeSound};
+#[cfg(any(test, feature = "test-support"))]
+pub use window::settle;
 
 use super::state::lock;
 use super::{Backends, GlobalKeys, Request, Services};
@@ -38,6 +80,8 @@ use deck_input::Simulator;
 use deck_palette::PaletteDeps;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
+use deck_recorder::RecorderSettings;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,8 +114,14 @@ pub struct Headless {
     pub keys: FakeKeys,
     /// What was typed, clicked and moved.
     pub typed: deck_input::Recorder,
-    /// Addresses, files and programs that were opened.
+    /// Addresses, files and programs that were opened, also by macros.
     pub opened: Opened,
+    /// Texts that were copied without a window.
+    pub copied: Copied,
+    /// The screens, windows and cameras.
+    pub screens: FakeScreens,
+    /// The virtual camera.
+    pub camera: FakeCamera,
 }
 
 impl Headless {
@@ -89,6 +139,14 @@ impl Headless {
         let paths = Paths::with_root(folder);
         paths.create_all()?;
         let settings = SettingsStore::open(&paths)?;
+        settings.register::<RecorderSettings>();
+        settings.update::<RecorderSettings>(|recorder| {
+            // Empty means the user's own folder for videos.
+            if recorder.output_dir.trim().is_empty() {
+                recorder.output_dir = folder.join("recordings").display().to_string();
+            }
+        })?;
+        let screens = FakeScreens::new(&paths);
         let opened = Opened::default();
         let opener = opened.clone();
         let (services, requests) =
@@ -102,6 +160,9 @@ impl Headless {
             keys: FakeKeys::default(),
             typed: deck_input::Recorder::new(),
             opened,
+            copied: Copied::default(),
+            screens,
+            camera: FakeCamera::default(),
         })
     }
 
@@ -111,14 +172,21 @@ impl Headless {
         let typed = self.typed.clone();
         let paths = self.services.paths.clone();
         let settings = self.services.settings.clone();
+        let (copied, screens) = (self.copied.clone(), self.screens.clone());
         Backends {
             soundpad: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::NullBackend)))),
+            capture: Some(Arc::new(move || Ok(Arc::new(screens.clone())))),
             recorder: true,
+            camera: Some(Arc::new(self.camera.clone())),
             input: Some(Arc::new(move || {
                 Ok(Box::new(Simulator::new(typed.clone(), Duration::ZERO)))
             })),
-            macros: true,
+            clipboard: Some(Arc::new(move |text| {
+                copied.write_down(text);
+                Ok(())
+            })),
+            macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             ai: Some(Arc::new(move || {
                 // No environment, so no keys, and no folders, so no command line tools.
                 let secrets = deck_ai::Secrets::with_env(&paths, |_| None);
@@ -182,9 +250,28 @@ impl Opened {
         lock(&self.0).clone()
     }
 
-    fn add(&self, what: impl Into<String>) -> Result<(), OpenError> {
+    fn write_down(&self, what: impl Into<String>) {
         lock(&self.0).push(what.into());
+    }
+
+    fn add(&self, what: impl Into<String>) -> Result<(), OpenError> {
+        self.write_down(what);
         Ok(())
+    }
+}
+
+/// The texts that were copied without a window. Clones share the list.
+#[derive(Debug, Clone, Default)]
+pub struct Copied(Arc<Mutex<Vec<String>>>);
+
+impl Copied {
+    /// The texts so far.
+    pub fn list(&self) -> Vec<String> {
+        lock(&self.0).clone()
+    }
+
+    fn write_down(&self, text: &str) {
+        lock(&self.0).push(text.to_owned());
     }
 }
 
@@ -211,6 +298,8 @@ struct Keys {
     bound: Vec<HotkeySpec>,
     refused: Vec<Shortcut>,
     capture: Option<Sender<Result<Shortcut, HotkeyError>>>,
+    /// The ids whose keys are down.
+    held: BTreeSet<String>,
 }
 
 /// Global shortcuts that a test presses. Clones share them.
@@ -257,6 +346,17 @@ impl FakeKeys {
     }
 
     fn send(&self, id: &str, state: HotkeyState) {
+        {
+            let held = &mut lock(&self.keys).held;
+            match state {
+                HotkeyState::Pressed => held.insert(id.to_owned()),
+                HotkeyState::Released => held.remove(id),
+            };
+        }
+        self.publish(id, state);
+    }
+
+    fn publish(&self, id: &str, state: HotkeyState) {
         self.events.publish(HotkeyEvent {
             id: id.to_owned(),
             state,
@@ -290,7 +390,20 @@ impl GlobalKeys for FakeKeys {
         let (refused, bound) = specs
             .into_iter()
             .partition(|spec: &HotkeySpec| keys.refused.contains(&spec.shortcut));
-        keys.bound = bound;
+        let old = std::mem::replace(&mut keys.bound, bound);
+        // As the real one does it: a binding that goes away, or gets other keys, is let go of.
+        let gone: Vec<HotkeySpec> = old
+            .into_iter()
+            .filter(|old| {
+                let mut bound = keys.bound.iter();
+                !bound.any(|new| new.id == old.id && new.shortcut == old.shortcut)
+            })
+            .collect();
+        for spec in gone {
+            if keys.held.remove(&spec.id) {
+                self.publish(&spec.id, HotkeyState::Released);
+            }
+        }
         let refuse = |spec: HotkeySpec| {
             let error = HotkeyError::System("the test refuses these keys".into());
             (spec, error)

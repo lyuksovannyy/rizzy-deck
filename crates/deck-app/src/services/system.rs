@@ -1,7 +1,12 @@
 //! The back ends of the running system.
 
+use super::camera::SystemCamera;
 use super::input::input_error;
-use super::{Factory, GlobalKeys, InputSettings, ServiceError, ServiceId, Services};
+use super::macros::ThisComputer;
+use super::{
+    CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
+    ServiceError, ServiceId, Services,
+};
 use crate::shell::APP_ID;
 use deck_core::paths::HOME_ENV;
 use deck_ext::BuiltIn;
@@ -14,7 +19,7 @@ use std::sync::Arc;
 const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
 
 /// Which back ends [`Services::start`] starts, and how it opens them. What is `None` or false stays
-/// off. Tests take [`Backends::none`] or [`super::headless::backends`] and change fields.
+/// off. Tests take [`Backends::none`] or [`Headless::backends`](super::headless::Headless::backends) and change fields.
 pub struct Backends {
     /// Virtual audio devices.
     pub routing: Option<Factory<Arc<dyn RoutingBackend>>>,
@@ -23,19 +28,21 @@ pub struct Backends {
     /// The audio devices of the mixer.
     pub audio: Option<Factory<Box<dyn deck_audio::Backend>>>,
     /// Screens, windows and cameras.
-    pub capture: bool,
+    pub capture: Option<Factory<Arc<dyn CaptureBackend>>>,
     /// The receiver of Discord sources.
     pub discord: Option<Factory<deck_sunbird::Receiver>>,
     /// The recorder.
     pub recorder: bool,
     /// The virtual camera, which stays off until it is turned on.
-    pub camera: bool,
+    pub camera: Option<Arc<dyn CameraBackend>>,
     /// Simulated keys and mouse.
     pub input: Option<Factory<Box<dyn InputSimulator>>>,
     /// The focused window.
     pub windows: Option<Factory<Box<dyn WindowWatcher>>>,
-    /// The macro engine.
-    pub macros: bool,
+    /// Copies texts while none of our windows has the focus. Without it, the toolkit does it.
+    pub clipboard: Option<Copier>,
+    /// The macro engine, and what it needs besides simulated keys.
+    pub macros: Option<Arc<dyn MacroSystem>>,
     /// Language models.
     pub ai: Option<Factory<deck_ai::Registry>>,
     /// Extensions, with the ones that are part of the application.
@@ -51,13 +58,14 @@ impl Backends {
             routing: None,
             soundpad: false,
             audio: None,
-            capture: false,
+            capture: None,
             discord: None,
             recorder: false,
-            camera: false,
+            camera: None,
             input: None,
             windows: None,
-            macros: false,
+            clipboard: None,
+            macros: None,
             ai: None,
             extensions: None,
             shortcuts: None,
@@ -100,18 +108,22 @@ impl Backends {
                 Arc::new(HotkeyManager::new(hotkeys().with_state_dir(&state_dir)));
             Ok(keys)
         };
+        let capture_paths = services.paths.clone();
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
             routing: Some(Arc::new(routing)),
             soundpad: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::CpalBackend::new())))),
-            capture: true,
+            capture: Some(Arc::new(move || {
+                Ok(Arc::new(deck_capture::Capture::new(&capture_paths)))
+            })),
             discord: Some(Arc::new(discord)),
             recorder: true,
-            camera: true,
+            camera: Some(Arc::new(SystemCamera)),
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),
-            macros: true,
+            clipboard: Some(Arc::new(deck_input::copy_without_focus)),
+            macros: Some(Arc::new(ThisComputer)),
             ai: Some(Arc::new(move || {
                 Ok(deck_ai::Registry::new(&ai_paths, ai_settings.get()))
             })),
