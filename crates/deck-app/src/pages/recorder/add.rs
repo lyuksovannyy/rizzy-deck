@@ -10,17 +10,19 @@ use super::widgets::{
 };
 use super::{RecorderPage, Tab, View};
 use crate::services::{Media, MediaSource, Request, Services};
+use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{SectionHeader, icon, step};
 use deck_capture::PickTarget;
 use deck_core::media::{SourceId, SourceKind};
 use deck_core::settings::Section as _;
+use deck_macos::Permission;
 use deck_recorder::{FrameRate, SourceSpec, TestPattern, TextSource};
 use deck_sunbird::protocol::{SourceType, TapState, parse_source_id};
 use deck_sunbird::{Status, SunbirdSettings};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 
 use super::widgets::Titled as _;
@@ -292,6 +294,10 @@ impl RecorderPage {
     /// Everything that can be added to the scene.
     fn source_lines(&mut self, cx: &mut Context<Self>) -> Vec<Line> {
         let mut lines = Vec::new();
+        if self.media().screens_denied() {
+            lines.push(Line::Title("Screens and windows"));
+            lines.push(Line::Note(self.render_screen_permission(cx)));
+        }
         for (title, kind) in [
             ("Screens", SourceKind::Display),
             ("Windows", SourceKind::Window),
@@ -346,6 +352,48 @@ impl RecorderPage {
                 .into(),
         ]);
         lines
+    }
+
+    /// How to get the screens and windows that macOS keeps from us.
+    fn render_screen_permission(&self, cx: &mut Context<Self>) -> AnyElement {
+        let allow = Button::new("allow-screens")
+            .primary()
+            .small()
+            .title("Allow screen recording")
+            .on_click(cx.listener(|this, _, _, cx| this.allow_screens(cx)));
+        let restart = Button::new("restart-for-screens")
+            .outline()
+            .small()
+            .title("Restart Rizzy Deck")
+            .on_click(|_, _, cx| Services::global(cx).request(Request::Restart));
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .gap(u(8.0))
+            .child(allow)
+            .child(restart);
+        note(
+            "screen-permission",
+            Tone::Info,
+            "macOS hides screens and windows until you allow Rizzy Deck to record them.",
+            Some(
+                "Turn on Rizzy Deck in the settings that open, then restart it. Until then macOS \
+                 does not apply your choice."
+                    .into(),
+            ),
+            Some(buttons.into_any_element()),
+            cx,
+        )
+    }
+
+    /// Asks macOS, which also enters the application into the list, and shows that list.
+    fn allow_screens(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.media().request_screens() {
+            let services = Services::global(cx);
+            (services.notify).error("macOS was not asked for the permission", error);
+            return;
+        }
+        permissions::open_settings(Permission::ScreenRecording, cx);
     }
 
     /// The cameras and streams of a call, or why there are none.
@@ -541,8 +589,22 @@ impl RecorderPage {
     }
 }
 
+/// What the plugin cannot do on this system, to say it before the user installs it.
+fn plugin_limit(os: &str, arch: &str) -> Option<&'static str> {
+    // As in the module `tap` of deck-sunbird-native.
+    if (os, arch) == ("linux", "x86_64") {
+        return None;
+    }
+    Some(
+        "On this system the plugin only tells who is in the call. It can pass on voices, cameras \
+         and streams on 64-bit Linux PCs so far. To record a call here, add the window of Discord as \
+         a source, and its sound through a channel of the mixer.",
+    )
+}
+
 fn plugin_steps(cx: &App) -> AnyElement {
     let weak = cx.tokens().text_secondary;
+    let limit = plugin_limit(std::env::consts::OS, std::env::consts::ARCH);
     let number = |number: &'static str, step: &'static str| {
         div()
             .w_full()
@@ -558,6 +620,7 @@ fn plugin_steps(cx: &App) -> AnyElement {
         .flex_col()
         .gap(u(8.0))
         .text_size(u(text::SMALL))
+        .children(limit.map(|limit| div().w_full().child(limit)))
         .child(number("1.", "Run this in the folder of rizzy-deck."))
         .child(commands([PLUGIN_COMMAND.into()], cx))
         .child(div().flex().child(copy_button(
@@ -598,4 +661,21 @@ fn capture(source: &MediaSource) -> Entry {
     };
     let add = Add::Item(spec, name.clone(), place);
     Entry::new(entry_id, lead, name, add).about(info.detail.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plugin_limit;
+
+    #[test]
+    fn the_limits_of_the_plugin_are_told_before_it_is_installed() {
+        assert_eq!(plugin_limit("linux", "x86_64"), None);
+        for (os, arch) in [
+            ("linux", "aarch64"),
+            ("macos", "aarch64"),
+            ("windows", "x86_64"),
+        ] {
+            assert!(plugin_limit(os, arch).is_some(), "{os} {arch}");
+        }
+    }
 }

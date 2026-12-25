@@ -31,6 +31,7 @@ use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
 use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
+use deck_macos::Permission;
 use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoStream};
 use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
 use hub::{Hub, Opened};
@@ -158,6 +159,10 @@ pub trait CaptureBackend: Send + Sync {
     fn forget(&self, key: &str) -> Result<(), CaptureError>;
     /// [`Capture::remembers`]
     fn remembers(&self, key: &str) -> bool;
+    /// Asks the user to let this program see the screen, where the system wants that.
+    fn request_screens(&self) -> Result<(), String> {
+        Permission::ScreenRecording.request()
+    }
 }
 
 impl CaptureBackend for Capture {
@@ -216,6 +221,8 @@ struct Inner {
     capture: Slot<Arc<dyn CaptureBackend>>,
     listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
     listing_runs: AtomicBool,
+    /// The system does not let this program see the screen.
+    screens_denied: AtomicBool,
     videos: Hub<VideoSource, VideoFrame>,
     sounds: Hub<SourceId, AudioChunk>,
     discord: Discord,
@@ -242,6 +249,7 @@ impl Media {
             capture: Slot::new(ServiceId::Capture, states.clone()),
             listing: Mutex::default(),
             listing_runs: AtomicBool::new(false),
+            screens_denied: AtomicBool::new(false),
             videos: Hub::new(VIDEO_QUEUE, true),
             sounds: Hub::new(AUDIO_QUEUE, false),
             discord: Discord::new(settings, diagnostics, states),
@@ -359,6 +367,11 @@ impl Media {
             return;
         };
         let found = capture.sources();
+        let is_denied = found.problems.iter().any(|problem| {
+            matches!(problem, CaptureError::PermissionDenied { hint, .. }
+                if Permission::mentioned_in(hint) == Some(Permission::ScreenRecording))
+        });
+        self.0.screens_denied.store(is_denied, Ordering::Release);
         let problems = found.problems.iter().enumerate().map(|(index, problem)| {
             let key = format!("list:{index}");
             Diagnostic::warning(ServiceId::Capture, key, problem.to_string())
@@ -369,6 +382,20 @@ impl Media {
             .into_iter()
             .map(|source| (source.info, source.spec))
             .collect();
+    }
+
+    /// Whether there are no screens and windows because the system does not let this program see
+    /// them, by the last [`Self::refresh`]. Only macOS does so.
+    pub fn screens_denied(&self) -> bool {
+        self.0.screens_denied.load(Ordering::Acquire)
+    }
+
+    /// Asks the user to let this program see the screen. macOS shows a dialog the first time, and
+    /// always puts the program into the list in its settings, where they can allow it. That counts
+    /// from the next start on.
+    pub fn request_screens(&self) -> Result<(), MediaError> {
+        let capture = self.0.capture.get()?;
+        capture.request_screens().map_err(MediaError::Failed)
     }
 
     /// A message when the screens, windows or cameras in [`Self::sources`] were listed anew. For
