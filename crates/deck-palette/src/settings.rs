@@ -3,10 +3,10 @@
 use crate::browsers::{Browser, BrowserId};
 use crate::engines::{self, SearchEngine};
 use deck_core::keys::{Key, Modifiers};
+use deck_core::platform::Platform;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_core::shortcut::Shortcut;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 
 /// A link the user defined, found by its name and opened by its keyword.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -88,10 +88,19 @@ pub struct PaletteSettings {
     pub disabled_providers: Vec<String>,
 }
 
+/// Alt+Space, except on Linux, where KDE has its own launcher there and GNOME the window menu.
+fn default_shortcut() -> Shortcut {
+    let modifiers = match Platform::current() {
+        Platform::Linux => Modifiers::CTRL | Modifiers::ALT,
+        Platform::Windows | Platform::MacOs => Modifiers::ALT,
+    };
+    Shortcut::new(modifiers, Key::Space)
+}
+
 impl Default for PaletteSettings {
     fn default() -> Self {
         Self {
-            toggle_shortcut: Some(Shortcut::new(Modifiers::ALT, Key::Space)),
+            toggle_shortcut: Some(default_shortcut()),
             max_results: 40,
             default_engine: "google".into(),
             default_browser: String::new(),
@@ -135,165 +144,148 @@ impl PaletteSettings {
     }
 }
 
-thread_local! {
-    /// What the choices of engine and browser are while [`register`] runs.
-    ///
-    /// [`Section::descriptors`] takes no arguments, so what depends on the user and the machine has
-    /// to come from outside. The store calls it on the registering thread, so other threads and
-    /// other stores never see these choices.
-    static CHOICES: RefCell<Choices> = RefCell::default();
-}
-
-/// Engines and browsers as (id, name).
-#[derive(Default)]
-struct Choices {
-    engines: Vec<(String, String)>,
-    browsers: Vec<(String, String)>,
-}
-
 /// Registers the section in `store` with the engines and browsers there are now, so that the
 /// settings page offers them and [`SettingsStore::set_value`] takes them.
 /// [`Palette`](crate::Palette) calls it whenever they change. Do not register the section any other
 /// way: it would offer the built-in engines only.
 pub fn register(store: &SettingsStore, engines: &[SearchEngine], browsers: &[Browser]) {
-    let choices = Choices {
-        engines: engines
-            .iter()
-            .map(|engine| (engine.id.clone(), engine.name.clone()))
-            .collect(),
-        browsers: browsers
-            .iter()
-            .map(|browser| (browser.id.to_string(), browser.name.clone()))
-            .collect(),
-    };
-    CHOICES.set(choices);
-    store.register::<PaletteSettings>();
+    let engines = engines
+        .iter()
+        .map(|engine| (engine.id.clone(), engine.name.clone()));
+    let browsers = browsers
+        .iter()
+        .map(|browser| (browser.id.to_string(), browser.name.clone()));
+    store.register_with::<PaletteSettings>(descriptors(engines.collect(), browsers.collect()));
 }
 
 impl Section for PaletteSettings {
     const NAME: &'static str = "palette";
 
     fn descriptors() -> Vec<SettingDescriptor> {
-        let new =
-            |key: &str, title: &str, kind| SettingDescriptor::new(Self::NAME, key, title, kind);
-        let toggle = |key: &str, title: &str, description: &str| {
-            new(key, title, SettingKind::Toggle).with_description(description)
-        };
-        let prefix = |key: &str, title: &str, description: &str| {
-            new(key, title, SettingKind::Text)
-                .with_description(description)
-                .with_keywords(["prefix"])
-        };
-        let Choices { engines, browsers } = CHOICES.take();
-        let engines = if engines.is_empty() {
-            let builtin = engines::builtin().into_iter();
-            builtin.map(|engine| (engine.id, engine.name)).collect()
-        } else {
-            engines
-        };
-        let system = (String::new(), "System default".to_owned());
-        let browsers = std::iter::once(system).chain(browsers);
-        vec![
-            new("toggle_shortcut", "Palette shortcut", SettingKind::Shortcut)
-                .with_description("Shows and hides the command palette from anywhere.")
-                .with_keywords(["hotkey", "launcher"]),
-            new(
-                "max_results",
-                "Palette results",
-                SettingKind::number(5.0, 200.0, 5.0),
-            )
-            .with_description("The most rows the palette shows.")
-            .with_keywords(["limit", "maximum", "rows"]),
-            new(
-                "default_engine",
-                "Search engine",
-                SettingKind::choice(engines),
-            )
-            .with_description("Used for web searches without a keyword.")
-            .with_keywords(["google", "web", "default"]),
-            new("default_browser", "Browser", SettingKind::choice(browsers))
-                .with_description("Where the palette opens web pages.")
-                .with_keywords(["web", "default"]),
-            toggle(
-                "suggestions",
-                "Search suggestions",
-                "While you type a web search, send it to the search engine for completions.",
-            )
-            .with_keywords(["privacy", "autocomplete"]),
-            toggle(
-                "show_commands",
-                "Commands in palette",
-                "Find what rizzy-deck can do.",
-            ),
-            toggle(
-                "show_applications",
-                "Applications in palette",
-                "Find and start installed programs.",
-            )
-            .with_keywords(["launcher", "apps"]),
-            toggle(
-                "show_settings",
-                "Settings in palette",
-                "Find settings, and switch them on or off in place.",
-            ),
-            toggle(
-                "show_calculator",
-                "Calculator in palette",
-                "Show the result of a calculation as you type it.",
-            )
-            .with_keywords(["math"]),
-            toggle(
-                "show_web_search",
-                "Web search in palette",
-                "Offer to search the web and to open addresses.",
-            ),
-            toggle(
-                "show_ai",
-                "AI in palette",
-                "Offer to ask the AI what you typed.",
-            ),
-            toggle(
-                "show_quick_links",
-                "Quick links in palette",
-                "Find your quick links.",
-            ),
-            prefix(
-                "calculator_prefix",
-                "Calculator prefix",
-                "Start with this to calculate.",
-            ),
-            prefix(
-                "search_prefix",
-                "Web search prefix",
-                "Start with this to search the web.",
-            ),
-            prefix(
-                "command_prefix",
-                "Command prefix",
-                "Start with this to find commands only.",
-            ),
-            prefix("ai_prefix", "AI prefix", "Start with this to ask the AI."),
-            new("engines", "Custom search engines", SettingKind::List)
-                .with_description("Your own search engines, with {query} in the address."),
-            new(
-                "disabled_engines",
-                "Hidden search engines",
-                SettingKind::List,
-            )
-            .with_description("Built-in search engines that are switched off."),
-            new("quick_links", "Quick links", SettingKind::List)
-                .with_description("Pages, files and folders to open by name or keyword.")
-                .with_keywords(["bookmarks", "shortcuts"]),
-            new("aliases", "Aliases", SettingKind::List)
-                .with_description("Short names for anything the palette finds."),
-            new(
-                "disabled_providers",
-                "Hidden palette providers",
-                SettingKind::List,
-            )
-            .with_description("Other sources of results that are switched off."),
-        ]
+        let builtin = engines::builtin().into_iter();
+        let engines = builtin.map(|engine| (engine.id, engine.name)).collect();
+        descriptors(engines, Vec::new())
     }
+}
+
+/// The descriptors with these engines and browsers, as (id, name), to choose from.
+fn descriptors(
+    engines: Vec<(String, String)>,
+    browsers: Vec<(String, String)>,
+) -> Vec<SettingDescriptor> {
+    let new = |key: &str, title: &str, kind| {
+        SettingDescriptor::new(PaletteSettings::NAME, key, title, kind)
+    };
+    let toggle = |key: &str, title: &str, description: &str| {
+        new(key, title, SettingKind::Toggle).with_description(description)
+    };
+    let prefix = |key: &str, title: &str, description: &str| {
+        new(key, title, SettingKind::Text)
+            .with_description(description)
+            .with_keywords(["prefix"])
+    };
+    let system = (String::new(), "System default".to_owned());
+    let browsers = std::iter::once(system).chain(browsers);
+    vec![
+        new("toggle_shortcut", "Palette shortcut", SettingKind::Shortcut)
+            .with_description("Shows and hides the command palette from anywhere.")
+            .with_keywords(["hotkey", "launcher"]),
+        new(
+            "max_results",
+            "Palette results",
+            SettingKind::number(5.0, 200.0, 5.0),
+        )
+        .with_description("The most rows the palette shows.")
+        .with_keywords(["limit", "maximum", "rows"]),
+        new(
+            "default_engine",
+            "Search engine",
+            SettingKind::choice(engines),
+        )
+        .with_description("Used for web searches without a keyword.")
+        .with_keywords(["google", "web", "default"]),
+        new("default_browser", "Browser", SettingKind::choice(browsers))
+            .with_description("Where the palette opens web pages.")
+            .with_keywords(["web", "default"]),
+        toggle(
+            "suggestions",
+            "Search suggestions",
+            "While you type a web search, send it to the search engine for completions.",
+        )
+        .with_keywords(["privacy", "autocomplete"]),
+        toggle(
+            "show_commands",
+            "Commands in palette",
+            "Find what rizzy-deck can do.",
+        ),
+        toggle(
+            "show_applications",
+            "Applications in palette",
+            "Find and start installed programs.",
+        )
+        .with_keywords(["launcher", "apps"]),
+        toggle(
+            "show_settings",
+            "Settings in palette",
+            "Find settings, and switch them on or off in place.",
+        ),
+        toggle(
+            "show_calculator",
+            "Calculator in palette",
+            "Show the result of a calculation as you type it.",
+        )
+        .with_keywords(["math"]),
+        toggle(
+            "show_web_search",
+            "Web search in palette",
+            "Offer to search the web and to open addresses.",
+        ),
+        toggle(
+            "show_ai",
+            "AI in palette",
+            "Offer to ask the AI what you typed.",
+        ),
+        toggle(
+            "show_quick_links",
+            "Quick links in palette",
+            "Find your quick links.",
+        ),
+        prefix(
+            "calculator_prefix",
+            "Calculator prefix",
+            "Start with this to calculate.",
+        ),
+        prefix(
+            "search_prefix",
+            "Web search prefix",
+            "Start with this to search the web.",
+        ),
+        prefix(
+            "command_prefix",
+            "Command prefix",
+            "Start with this to find commands only.",
+        ),
+        prefix("ai_prefix", "AI prefix", "Start with this to ask the AI."),
+        new("engines", "Custom search engines", SettingKind::List)
+            .with_description("Your own search engines, with {query} in the address."),
+        new(
+            "disabled_engines",
+            "Hidden search engines",
+            SettingKind::List,
+        )
+        .with_description("Built-in search engines that are switched off."),
+        new("quick_links", "Quick links", SettingKind::List)
+            .with_description("Pages, files and folders to open by name or keyword.")
+            .with_keywords(["bookmarks", "shortcuts"]),
+        new("aliases", "Aliases", SettingKind::List)
+            .with_description("Short names for anything the palette finds."),
+        new(
+            "disabled_providers",
+            "Hidden palette providers",
+            SettingKind::List,
+        )
+        .with_description("Other sources of results that are switched off."),
+    ]
 }
 
 #[cfg(test)]
@@ -358,6 +350,11 @@ mod tests {
     fn the_default_shortcut_can_be_global() {
         let shortcut = PaletteSettings::default().toggle_shortcut.unwrap();
         assert_eq!(shortcut.is_valid_global(), Ok(()));
-        assert_eq!(shortcut.to_string(), "Alt+Space");
+        let expected = if cfg!(target_os = "linux") {
+            "Ctrl+Alt+Space"
+        } else {
+            "Alt+Space"
+        };
+        assert_eq!(shortcut.to_string(), expected);
     }
 }
