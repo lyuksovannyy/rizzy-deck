@@ -63,6 +63,8 @@ pub struct Tokens {
     pub on_accent: Hsla,
     /// Errors and destructive actions.
     pub danger: Hsla,
+    /// Something that works only in part.
+    pub warning: Hsla,
 }
 
 impl Global for Tokens {}
@@ -165,6 +167,7 @@ impl Tokens {
             accent_text: text_on(accent.base, &[on(raised), on(hovered)]),
             on_accent: color(accent.on_accent),
             danger: text_on(pick(0xf4707a, 0xc42b36), &[on(selected_hover)]),
+            warning: text_on(pick(0xf5c242, 0x8f5f00), &[on(selected_hover)]),
         }
     }
 
@@ -267,7 +270,7 @@ impl Tokens {
 }
 
 /// `color` as it looks on an opaque background.
-fn over(color: Hsla, background: Rgb) -> Rgb {
+pub fn over(color: Hsla, background: Rgb) -> Rgb {
     let (top, share) = (to_rgb(color), f64::from(color.a));
     // GPUI blends encoded values.
     let blend = |top: u8, bottom: u8| {
@@ -383,6 +386,7 @@ mod tests {
                     ("tertiary", tokens.text_tertiary),
                     ("accent", tokens.accent_text),
                     ("danger", tokens.danger),
+                    ("warning", tokens.warning),
                 ] {
                     assert_contrast(text, surface, 4.5, &format!("{name} {place}"));
                 }

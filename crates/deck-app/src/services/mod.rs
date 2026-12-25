@@ -119,6 +119,8 @@ pub enum Request {
     Copy(String),
     /// End the process.
     Quit,
+    /// End the process and start it again, for a service that can only start with it.
+    Restart,
     /// Carry out a command of another process and tell it how it went.
     Remote(RemoteCommand, Sender<Result<(), String>>),
 }
