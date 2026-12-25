@@ -2,18 +2,33 @@
 //! up: it says why and ends, instead of waiting for somebody to close a window that nobody sees.
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Makes [`the_program`] run the program, with these arguments.
+const ARGUMENTS: &str = "RIZZY_DECK_TEST_ARGUMENTS";
+
+/// The program, in a process of its own, started by [`run`]. Not the built binary: worktrees that
+/// share a target directory replace each other's.
+#[test]
+fn the_program() {
+    let Ok(arguments) = std::env::var(ARGUMENTS) else {
+        return;
+    };
+    let code = rizzy_deck::app::main(arguments.split_whitespace().map(OsString::from));
+    std::process::exit(if code == ExitCode::FAILURE { 1 } else { 0 });
+}
 
 /// Runs the program without a display until it ends. Returns what it wrote to the error output.
 fn run(home: &Path, arguments: &[&str]) -> (ExitStatus, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rizzy-deck"))
-        .args(arguments)
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_program", "--nocapture"])
+        .env(ARGUMENTS, arguments.join(" "))
         .env("RIZZY_DECK_HOME", home)
         .env("RIZZY_DECK_NO_INPUT_DEVICES", "1")
         .env_remove("WAYLAND_DISPLAY")
