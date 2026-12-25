@@ -170,7 +170,7 @@ impl RecorderHandle {
         );
         let words = ["clip", "instant replay"];
         add(
-            command(SAVE_REPLAY, "Save Replay", &words, "history"),
+            command(SAVE_REPLAY, "Save Replay", &words, "rotate-ccw-clock"),
             |handle, invocation| {
                 let args: Option<ReplayArgs> = invocation.parse_args()?;
                 if !handle.state().replay.active {
@@ -183,7 +183,12 @@ impl RecorderHandle {
         );
         let words = ["clip", "buffer"];
         add(
-            command(TOGGLE_REPLAY, "Toggle Instant Replay", &words, "history"),
+            command(
+                TOGGLE_REPLAY,
+                "Toggle Instant Replay",
+                &words,
+                "rotate-ccw-clock",
+            ),
             |handle, _| {
                 match handle.state().replay.active {
                     true => drop(handle.stop_replay()),

@@ -5,8 +5,9 @@ use deck_core::flume::unbounded;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{App, AppContext as _, TestAppContext};
+use gpui_kit::{App, AppContext as _, AssetSource as _, TestAppContext};
 use rizzy_deck::app;
+use rizzy_deck::assets::{Assets, icon_path};
 use rizzy_deck::palette::{
     EngineModel, Finish, Outcome, PaletteModel, PaletteView, Results, RowKind,
 };
@@ -738,4 +739,36 @@ fn a_notice_reaches_a_window_or_the_system(cx: &mut TestAppContext) {
     services.notify.success("Replay saved", "/videos/2");
     cx.run_until_parked();
     assert_eq!(toasts(cx), 1, "the second takes the place of the first");
+}
+
+/// Every command of a running application, those of the pages and services included.
+#[gpui_kit::test]
+fn commands_have_icons_and_titles_in_one_style(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    install(cx, &app);
+    let commands = app.services.commands.list();
+    for id in ["recorder.start", "soundpad.stop_all", "vcam.toggle"] {
+        assert!(
+            commands.iter().any(|command| command.id.as_str() == id),
+            "no {id}"
+        );
+    }
+    for command in commands {
+        let (id, title) = (&command.id, &command.title);
+        let small = [
+            "a", "an", "and", "by", "from", "in", "of", "or", "the", "to",
+        ];
+        for (index, word) in title.split(' ').enumerate() {
+            let is_small = index > 0 && small.contains(&word);
+            let starts = word
+                .chars()
+                .next()
+                .is_some_and(|first| !first.is_lowercase());
+            assert!(is_small || starts || word == "rizzy-deck", "{id}: {title}");
+        }
+        let icon = command.icon.unwrap_or_else(|| panic!("{id} has no icon"));
+        let path = icon_path(&icon);
+        assert!(Assets.load(&path).unwrap().is_some(), "{id}: no {icon}");
+    }
 }

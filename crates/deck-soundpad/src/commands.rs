@@ -115,67 +115,67 @@ impl Soundpad {
     fn commands(&self) -> Vec<(Command, Action)> {
         let command = |id: &str, title: &str, words: &[&str]| {
             Command::new(id, title)
+                .with_icon(icon_of(id))
                 .with_category(CATEGORY)
                 .with_keywords(["soundboard"].iter().chain(words).copied())
         };
         let needs = |what: &str| format!("Needs the id or name of a {what}");
         let mut commands = vec![
             (
-                command("soundpad.play", "Play a sound", &["sound"]).with_subtitle(needs("sound")),
+                command("soundpad.play", "Play a Sound", &["sound"]).with_subtitle(needs("sound")),
                 Action::Play,
             ),
             (
-                command("soundpad.press", "Hold a sound", &["sound"]).with_subtitle(needs("sound")),
+                command("soundpad.press", "Hold a Sound", &["sound"]).with_subtitle(needs("sound")),
                 Action::Press,
             ),
             (
-                command("soundpad.release", "Let go of a sound", &["sound"])
+                command("soundpad.release", "Let Go of a Sound", &["sound"])
                     .with_subtitle(needs("sound")),
                 Action::Release,
             ),
             (
-                command("soundpad.stop", "Stop a sound", &["sound"]).with_subtitle(needs("sound")),
+                command("soundpad.stop", "Stop a Sound", &["sound"]).with_subtitle(needs("sound")),
                 Action::Stop,
             ),
             (
                 command(
                     "soundpad.stop_all",
-                    "Stop all sounds",
+                    "Stop All Sounds",
                     &["silence", "panic", "mute"],
-                )
-                .with_icon("square"),
+                ),
                 Action::StopAll,
             ),
             (
-                command("soundpad.pause", "Pause all sounds", &[]).with_icon("pause"),
+                command("soundpad.pause", "Pause All Sounds", &[]),
                 Action::Pause,
             ),
             (
-                command("soundpad.resume", "Resume all sounds", &["continue"]).with_icon("play"),
+                command("soundpad.resume", "Resume All Sounds", &["continue"]),
                 Action::Resume,
             ),
             (
                 command(
                     "soundpad.toggle_pause",
-                    "Pause or resume sounds",
+                    "Pause or Resume Sounds",
                     &["continue"],
                 ),
                 Action::TogglePause,
             ),
             (
-                command("soundpad.board.next", "Next soundpad board", &["page"]),
+                command("soundpad.board.next", "Next Soundpad Board", &["page"]),
                 Action::Step(1),
             ),
             (
                 command(
                     "soundpad.board.previous",
-                    "Previous soundpad board",
+                    "Previous Soundpad Board",
                     &["page"],
                 ),
                 Action::Step(-1),
             ),
             (
-                command("soundpad.board.open", "Open a soundpad board", &["page"])
+                command("soundpad.board.open", "Open a Soundpad Board", &["page"])
                     .with_subtitle(needs("board")),
                 Action::OpenBoard,
             ),
@@ -191,6 +191,7 @@ impl Soundpad {
                 };
                 let id = format!("soundpad.play.{}", sound.id);
                 let mut command = Command::new(id, &sound.name)
+                    .with_icon("music")
                     .with_category(CATEGORY)
                     .with_subtitle(subtitle)
                     .with_keywords(sound.tags.iter().map(String::as_str).chain(["sound"]));
@@ -201,7 +202,8 @@ impl Soundpad {
             }
             for board in library.boards() {
                 let id = format!("soundpad.board.open.{}", board.id);
-                let mut command = Command::new(id, format!("Open board {}", board.name))
+                let mut command = Command::new(id, format!("Open Board {}", board.name))
+                    .with_icon("layout-grid")
                     .with_category(CATEGORY)
                     .with_keywords(["soundboard", "page"]);
                 if let Some(SoundIcon::Icon(icon)) = &board.icon {
@@ -274,6 +276,19 @@ impl Soundpad {
             }
         }
         Ok(())
+    }
+}
+
+/// The icon of a command that is not about one sound or board.
+fn icon_of(id: &str) -> &'static str {
+    match id {
+        "soundpad.play" | "soundpad.resume" | "soundpad.toggle_pause" => "play",
+        "soundpad.press" => "pointer",
+        "soundpad.pause" => "pause",
+        "soundpad.release" | "soundpad.stop" | "soundpad.stop_all" => "square",
+        "soundpad.board.next" => "arrow-right",
+        "soundpad.board.previous" => "arrow-left",
+        _ => "layout-grid",
     }
 }
 
