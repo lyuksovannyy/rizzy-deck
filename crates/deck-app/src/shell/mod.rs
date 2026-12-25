@@ -247,6 +247,8 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
 
     fn start(cx: &mut TestAppContext) -> Services {
+        // The main window has threads of the services look for media, which wake its tasks.
+        cx.executor().allow_parking();
         let (services, requests) =
             Services::new(Paths::with_root("/nowhere"), SettingsStore::in_memory());
         cx.update(|cx| app::install(services.clone(), requests, cx));
