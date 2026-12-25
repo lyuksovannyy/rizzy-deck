@@ -2,7 +2,7 @@
 
 use deck_audio::{ChannelId, MixId, Processor};
 use deck_dsp::{Chain, ChainHandle, ChainSlot, ProcessSpec, SpectrumAnalyzer};
-use deck_soundpad::Renderer;
+use deck_soundboard::Renderer;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -96,23 +96,23 @@ impl Entry {
     }
 
     /// The side that goes into the mixer. An earlier one no longer hears from this entry.
-    pub fn processor(&mut self, spec: ProcessSpec, soundpad: Option<Renderer>) -> ChainProcessor {
+    pub fn processor(&mut self, spec: ProcessSpec, soundboard: Option<Renderer>) -> ChainProcessor {
         let chain = self.handle.rebuild(spec);
         *super::lock(&self.analyzer) = self.handle.take_spectrum();
         ChainProcessor {
             chain,
-            soundpad,
+            soundboard,
             sample_rate: spec.sample_rate,
             channels: 2,
         }
     }
 }
 
-/// Runs a [`Chain`] as a processor of the mixer. In the channels of the soundpad it makes the
+/// Runs a [`Chain`] as a processor of the mixer. In the channels of the soundboard it makes the
 /// sound, too: a channel is processed in every block even if nobody pushes audio into it.
 pub(super) struct ChainProcessor {
     chain: Chain,
-    soundpad: Option<Renderer>,
+    soundboard: Option<Renderer>,
     sample_rate: u32,
     channels: u16,
 }
@@ -135,14 +135,14 @@ impl Processor for ChainProcessor {
             // Allocates, but only in the first block of a mixer thread; see its documentation.
             deck_dsp::warm_up_audio_thread();
         }
-        if let Some(soundpad) = &mut self.soundpad {
-            soundpad.render(samples, self.channels, self.sample_rate);
+        if let Some(soundboard) = &mut self.soundboard {
+            soundboard.render(samples, self.channels, self.sample_rate);
         }
         self.chain.process(samples);
     }
 
     fn is_active(&self) -> bool {
-        self.soundpad.as_ref().is_some_and(Renderer::is_playing)
+        self.soundboard.as_ref().is_some_and(Renderer::is_playing)
     }
 
     fn latency_samples(&self) -> usize {
@@ -153,7 +153,7 @@ impl Processor for ChainProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_soundpad::{PlayRequest, Player, PlayerConfig, SoundId, Target};
+    use deck_soundboard::{PlayRequest, Player, PlayerConfig, SoundId, Target};
 
     #[test]
     fn a_sound_that_starts_with_silence_is_active() {

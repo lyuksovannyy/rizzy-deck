@@ -28,7 +28,7 @@ pub struct Backends {
     /// Virtual audio devices.
     pub routing: Option<Factory<Arc<dyn RoutingBackend>>>,
     /// The sound library and its player.
-    pub soundpad: bool,
+    pub soundboard: bool,
     /// The audio devices of the mixer.
     pub audio: Option<Factory<Box<dyn deck_audio::Backend>>>,
     /// Screens, windows and cameras.
@@ -64,7 +64,7 @@ impl Backends {
     pub fn none() -> Self {
         Self {
             routing: None,
-            soundpad: false,
+            soundboard: false,
             audio: None,
             capture: None,
             discord: None,
@@ -129,7 +129,7 @@ impl Backends {
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
             routing: Some(Arc::new(routing)),
-            soundpad: true,
+            soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::SystemBackend::new())))),
             capture: Some(Arc::new(capture)),
             discord: Some(Arc::new(discord)),

@@ -25,10 +25,10 @@
 //! |---|---|---|---|
 //! | `diagnostics` | [`Diagnostics`](services::Diagnostics) | What is missing, and how to fix it | every page |
 //! | `notify` | [`Notifier`](services::Notifier) | Toasts and notifications of the system | every page |
-//! | `shortcuts` | [`Shortcuts`](services::Shortcuts) | Global shortcuts, their recording and their state | Shortcuts, Macros, Soundpad, settings |
+//! | `shortcuts` | [`Shortcuts`](services::Shortcuts) | Global shortcuts, their recording and their state | Shortcuts, Macros, Soundboard, settings |
 //! | `routing` | [`Routing`](services::Routing) | Virtual devices, routes of applications, the graph of who plays where, the microphone switch | Mixer |
-//! | `audio` | [`Audio`](services::Audio) | The mixer, effect chains, meters, spectra, taps | Mixer; Soundpad for its channels |
-//! | `soundpad` | [`Soundpad`](services::Soundpad) | The sound library and its voices | Soundpad |
+//! | `audio` | [`Audio`](services::Audio) | The mixer, effect chains, meters, spectra, taps | Mixer; Soundboard for its channels |
+//! | `soundboard` | [`Soundboard`](services::Soundboard) | The sound library and its voices | Soundboard |
 //! | `media` | [`Media`](services::Media) | Live pictures and sounds by source id, Discord calls | Recorder |
 //! | `recorder` | [`Recorder`](services::Recorder) | Scenes, recording, replay | Recorder |
 //! | `camera` | [`VirtualCamera`](services::VirtualCamera) | The virtual camera | Recorder |

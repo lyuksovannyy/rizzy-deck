@@ -52,7 +52,7 @@ deck-palette = { path = "../deck-palette" }
 deck-radial = { path = "../deck-radial" }
 deck-recorder = { path = "../deck-recorder" }
 deck-routing = { path = "../deck-routing" }
-deck-soundpad = { path = "../deck-soundpad" }
+deck-soundboard = { path = "../deck-soundboard" }
 deck-sunbird = { path = "../deck-sunbird" }
 deck-vcam = { path = "../deck-vcam" }
 gpui-kit.workspace = true

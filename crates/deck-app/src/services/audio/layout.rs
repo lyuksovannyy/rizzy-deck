@@ -5,15 +5,16 @@ use deck_audio::{
     MixerConfig, MixerHandle, SourceConfig,
 };
 use deck_core::color::Rgb;
+use deck_core::renamed;
 use deck_routing::{DEFAULT_NAMESPACE, DeckDevice, Graph, NodeId, RoutingConfig};
-use deck_soundpad::Target;
+use deck_soundboard::Target;
 use std::collections::BTreeMap;
 
-/// The key of the channel in which the soundpad plays into a mix.
-pub(super) const fn soundpad_key(target: Target) -> &'static str {
+/// The key of the channel in which the soundboard plays into a mix.
+pub(super) const fn soundboard_key(target: Target) -> &'static str {
     match target {
-        Target::Monitor => "soundpad.monitor",
-        Target::Microphone => "soundpad.stream",
+        Target::Monitor => "soundboard.monitor",
+        Target::Microphone => "soundboard.stream",
     }
 }
 
@@ -204,7 +205,36 @@ pub(super) fn furnish_desktop(mixer: &MixerHandle) -> Result<(), AudioError> {
     mixer.add_channel(desktop).map(|_| ())
 }
 
-/// Adds what every mixer has: a microphone in a new one, and the two channels of the soundpad.
+/// Gives the channels of a mixer from before the [rename](renamed) their keys and names of today,
+/// and returns whether there were any. Names that the user gave stay.
+pub(super) fn rename_channels(config: &mut MixerConfig) -> bool {
+    let key_of = |channel: &ChannelConfig| match &channel.source {
+        SourceConfig::Push { key } => Some(key.clone()),
+        _ => None,
+    };
+    let taken: Vec<String> = config.channels.iter().filter_map(key_of).collect();
+    let mut found = false;
+    config.channels.retain_mut(|channel| {
+        let SourceConfig::Push { key } = &mut channel.source else {
+            return true;
+        };
+        let new = renamed::current(key).into_owned();
+        if new == *key {
+            return true;
+        }
+        found = true;
+        // An older version ran in between and made its own besides the ones of the user.
+        if taken.contains(&new) {
+            return false;
+        }
+        *key = new;
+        channel.name = renamed::current_title(&channel.name).to_owned();
+        true
+    });
+    found
+}
+
+/// Adds what every mixer has: a microphone in a new one, and the two channels of the soundboard.
 pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioError> {
     if is_new {
         let mut microphone = ChannelConfig::new("Microphone", SourceConfig::default_input());
@@ -212,10 +242,10 @@ pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioErro
         mixer.add_channel(microphone)?;
     }
     for (target, name) in [
-        (Target::Monitor, "Soundpad (Monitor)"),
-        (Target::Microphone, "Soundpad (Stream)"),
+        (Target::Monitor, "Soundboard (Monitor)"),
+        (Target::Microphone, "Soundboard (Stream)"),
     ] {
-        let key = soundpad_key(target);
+        let key = soundboard_key(target);
         if mixer.channel_for_key(key).is_some() {
             continue;
         }
@@ -530,7 +560,7 @@ mod tests {
         let config = mixer.config();
         let sent = config.channels.iter().filter(|c| c.to_microphone);
         let sent: Vec<&str> = sent.map(|c| c.name.as_str()).collect();
-        assert_eq!(sent, ["Microphone", "Soundpad (Stream)"]);
+        assert_eq!(sent, ["Microphone", "Soundboard (Stream)"]);
         let call = config.channel(known["voice-chat"]).unwrap();
         assert!(!call.stream.muted, "the audience hears the call");
     }
@@ -706,14 +736,54 @@ mod tests {
     }
 
     #[test]
-    fn the_soundpad_plays_into_one_mix_per_channel() {
+    fn channels_with_the_old_name_keep_everything_else() {
+        let mut stream =
+            ChannelConfig::new("Soundpad (Stream)", SourceConfig::push("soundpad.stream"));
+        stream.id = ChannelId(7);
+        stream.stream.gain_db = -12.0;
+        stream.muted = true;
+        let mut monitor = ChannelConfig::new("Horns", SourceConfig::push("soundpad.monitor"));
+        monitor.id = ChannelId(4);
+        let mut discord = ChannelConfig::new("Ann", SourceConfig::push("discord:20"));
+        discord.id = ChannelId(9);
+        let mut config = MixerConfig {
+            channels: vec![stream.clone(), monitor.clone(), discord.clone()],
+            ..MixerConfig::default()
+        };
+        assert!(rename_channels(&mut config));
+        let expected = [
+            ChannelConfig {
+                name: "Soundboard (Stream)".into(),
+                source: SourceConfig::push("soundboard.stream"),
+                ..stream.clone()
+            },
+            ChannelConfig {
+                source: SourceConfig::push("soundboard.monitor"),
+                ..monitor
+            },
+            discord,
+        ];
+        assert_eq!(config.channels, expected);
+        assert!(!rename_channels(&mut config));
+
+        // Those that an older version added since do not double the ones there are.
+        config.channels.push(ChannelConfig {
+            id: ChannelId(10),
+            ..stream
+        });
+        assert!(rename_channels(&mut config));
+        assert_eq!(config.channels, expected);
+    }
+
+    #[test]
+    fn the_soundboard_plays_into_one_mix_per_channel() {
         let offline = offline();
         let mixer = offline.handle();
         furnish(&mixer, true).unwrap();
-        let id = mixer.channel_for_key("soundpad.stream").unwrap();
+        let id = mixer.channel_for_key("soundboard.stream").unwrap();
         let channel = mixer.channel(id).unwrap();
         assert!(channel.monitor.muted && !channel.stream.muted);
-        let id = mixer.channel_for_key("soundpad.monitor").unwrap();
+        let id = mixer.channel_for_key("soundboard.monitor").unwrap();
         let channel = mixer.channel(id).unwrap();
         assert!(!channel.monitor.muted && channel.stream.muted);
     }

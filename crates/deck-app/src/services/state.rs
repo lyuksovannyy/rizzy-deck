@@ -41,7 +41,7 @@ services! {
     /// Virtual audio devices and the routing of applications.
     Routing = "Virtual audio devices",
     /// The sound library and its player.
-    Soundpad = "Soundpad",
+    Soundboard = "Soundboard",
     /// The macro engine and its library.
     Macros = "Macros",
     /// Radial menus.

@@ -166,9 +166,9 @@ impl StripState {
         !self.is_muted(mix) && !self.silenced[mix as usize]
     }
 
-    /// Whether the channel belongs to the soundpad, which would make it again.
-    pub fn is_soundpad(&self) -> bool {
-        matches!(&self.config.source, SourceConfig::Push { key } if key.starts_with("soundpad."))
+    /// Whether the channel belongs to the soundboard, which would make it again.
+    pub fn is_soundboard(&self) -> bool {
+        matches!(&self.config.source, SourceConfig::Push { key } if key.starts_with("soundboard."))
     }
 
     /// Whether the user chooses the device.
@@ -388,7 +388,7 @@ impl Strip {
 
     /// Asks whether to remove the channel, and does.
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.is_soundpad() {
+        if self.state.is_soundboard() {
             return;
         }
         let this = cx.weak_entity();
@@ -734,8 +734,8 @@ impl Strip {
             |this, _, cx| this.move_by(1, cx),
         ))
         .separator()
-        .map(|menu| match state.is_soundpad() {
-            true => menu.label("Belongs to the soundpad"),
+        .map(|menu| match state.is_soundboard() {
+            true => menu.label("Belongs to the soundboard"),
             false => menu.item(does(
                 this,
                 PopupMenuItem::new("Remove\u{2026}").danger(),
@@ -1181,7 +1181,7 @@ pub fn source_name(
     }
     match &config.source {
         SourceConfig::None => "No source".into(),
-        SourceConfig::Push { key } if key.starts_with("soundpad.") => "Soundpad".into(),
+        SourceConfig::Push { key } if key.starts_with("soundboard.") => "Soundboard".into(),
         SourceConfig::Push { key } if key.starts_with("discord") => "Discord".into(),
         SourceConfig::Push { .. } => "Rizzy Deck".into(),
         SourceConfig::Tone { .. } => "Test tone".into(),

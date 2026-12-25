@@ -526,7 +526,7 @@ impl Channels {
     fn is_bare(&self, cx: &App) -> bool {
         self.strips
             .iter()
-            .all(|strip| strip.read(cx).state().is_soundpad())
+            .all(|strip| strip.read(cx).state().is_soundboard())
     }
 
     fn render_bare(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -96,7 +96,7 @@ impl TrackKind {
             SourceKind::DiscordUserAudio => Self::UserAudio,
             SourceKind::SystemAudio
             | SourceKind::AppAudio
-            | SourceKind::Soundpad
+            | SourceKind::Soundboard
             | SourceKind::Mix => Self::StreamAudio,
             SourceKind::Display
             | SourceKind::Window

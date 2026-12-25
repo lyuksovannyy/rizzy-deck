@@ -9,7 +9,7 @@ use std::ffi::OsString;
 
 /// What `--help` prints.
 pub const HELP: &str = "\
-rizzy-deck: command palette, macros, soundpad, mixer and recorder
+rizzy-deck: command palette, macros, soundboard, mixer and recorder
 
 Usage: rizzy-deck [--minimized]
        rizzy-deck <command>

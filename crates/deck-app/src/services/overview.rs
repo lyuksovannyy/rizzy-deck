@@ -131,8 +131,8 @@ impl Services {
                     )),
                 }
             }
-            ServiceId::Soundpad => {
-                self.soundpad.pad()?;
+            ServiceId::Soundboard => {
+                self.soundboard.pad()?;
                 working("Sounds can be played.")
             }
             ServiceId::Capture => {

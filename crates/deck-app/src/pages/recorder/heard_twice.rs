@@ -79,7 +79,7 @@ impl Program {
             );
         } else if self.has_desktop && self.has_stream && self.desktop_has_mixer {
             warnings.push(
-                "What is in both the Stream Mix and the Desktop Audio, such as the soundpad, is \
+                "What is in both the Stream Mix and the Desktop Audio, such as the soundboard, is \
                  heard twice in the video."
                     .to_owned(),
             );
@@ -174,7 +174,7 @@ mod tests {
     fn a_desktop_with_the_mixer_in_it_is_told_apart() {
         for (mix, part) in [
             ("mixer:monitor", "The Monitor Mix is part"),
-            ("mixer:stream", "such as the soundpad"),
+            ("mixer:stream", "such as the soundboard"),
         ] {
             let twice = Program {
                 desktop_has_mixer: true,

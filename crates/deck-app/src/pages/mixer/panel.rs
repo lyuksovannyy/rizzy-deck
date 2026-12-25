@@ -11,7 +11,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, SectionHeader, Segmented};
 use deck_dsp::effects::convolver::MAX_IMPULSE_SECONDS;
 use deck_dsp::{EffectConfig, ImpulseResponse, MAX_BANDS, NodeId, ParamKind, ParamSpec};
-use deck_soundpad::SoundReader;
+use deck_soundboard::SoundReader;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};

@@ -95,9 +95,9 @@ const FEATURES: [Feature; 8] = [
     },
     Feature {
         id: "mixer",
-        title: "Mixer and soundpad",
+        title: "Mixer and soundboard",
         text: "Mix sound, change your voice and play sounds.",
-        services: &[ServiceId::Audio, ServiceId::Soundpad],
+        services: &[ServiceId::Audio, ServiceId::Soundboard],
     },
     Feature {
         id: "microphone",

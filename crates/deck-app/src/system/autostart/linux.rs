@@ -32,7 +32,7 @@ fn desktop_entry(executable: &Path) -> io::Result<String> {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Rizzy Deck\n\
-         Comment=Command palette, macros, soundpad, mixer and recorder\n\
+         Comment=Command palette, macros, soundboard, mixer and recorder\n\
          Exec={}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n",

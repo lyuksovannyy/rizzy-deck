@@ -38,7 +38,7 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Shortcuts => Place::Page("shortcuts"),
         ServiceId::Audio => Place::Page("mixer"),
         ServiceId::Routing => Place::Settings(deck_routing::RoutingConfig::NAME),
-        ServiceId::Soundpad => Place::Page("soundpad"),
+        ServiceId::Soundboard => Place::Page("soundboard"),
         ServiceId::Capture | ServiceId::VirtualCamera | ServiceId::Recorder => {
             Place::Page("recorder")
         }
@@ -618,7 +618,7 @@ mod tests {
     fn every_service_has_a_place_that_exists() {
         let known = [
             ServiceId::Audio,
-            ServiceId::Soundpad,
+            ServiceId::Soundboard,
             ServiceId::Capture,
             ServiceId::Recorder,
             ServiceId::VirtualCamera,

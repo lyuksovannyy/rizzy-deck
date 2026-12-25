@@ -180,7 +180,7 @@ impl Headless {
         let settings = self.services.settings.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
         Backends {
-            soundpad: true,
+            soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::NullBackend)))),
             capture: Some(Arc::new(move || Ok(Arc::new(screens.clone())))),
             // Never the Sunbird of the user.
