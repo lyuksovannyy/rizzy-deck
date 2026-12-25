@@ -354,7 +354,7 @@ impl RecorderPage {
             div()
                 .id("recording-details")
                 .role(Role::Group)
-                .aria_label(title.clone())
+                .aria_label(format!("Details of {title}"))
                 .test_support()
                 .flex()
                 .flex_col()

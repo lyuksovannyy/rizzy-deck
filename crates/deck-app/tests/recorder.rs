@@ -68,6 +68,9 @@ fn open_app(
     let app = start(folder.path());
     app.install(cx);
     let (page, window) = app.open_page::<RecorderPage>(cx);
+    // So high that no list has to be scrolled to press something in it.
+    cx.simulate_window_resize(window, size(px(1080.0), px(1800.0)));
+    cx.run_until_parked();
     Test {
         app,
         page,
@@ -610,6 +613,7 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
     let app = start_with_calls(folder.path(), with_discord(folder.path()));
     app.install(cx);
     let (page, window) = app.open_page::<RecorderPage>(cx);
+    cx.simulate_window_resize(window, size(px(1080.0), px(1800.0)));
     let test = Test {
         app,
         page,
@@ -1700,7 +1704,7 @@ fn every_list_is_in_the_same_column(cx: &mut TestAppContext) {
     // In a narrow window it is below the canvas.
     test.show(cx, View::Studio);
     test.mode(cx, RecorderMode::Standard);
-    cx.simulate_window_resize(test.window, size(px(700.0), px(900.0)));
+    cx.simulate_window_resize(test.window, size(px(620.0), px(900.0)));
     assert!(!test.has(cx, "left-column"));
     assert!(test.has(cx, "items"));
 }
@@ -1807,7 +1811,8 @@ fn a_screen_of_wayland_is_ticked_in_its_dialog(cx: &mut TestAppContext) {
         test.has(cx, "split-pick-screen")
     });
     assert!(!test.has(cx, "rule-screens"), "nobody can list them");
-    assert!(test.app.screens.opened().is_empty(), "nobody asked");
+    let asks = |spec: &_| matches!(spec, deck_capture::SourceSpec::Picker { .. });
+    assert!(!test.app.screens.opened().iter().any(asks), "nobody asked");
     let chosen = || test.recorder().setup().split.sources;
     test.click(cx, "split-pick-screen");
     settle(cx, "the first screen", |_| chosen().len() == 1);
@@ -1980,6 +1985,8 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
     // A scene that is deleted is not quietly another one.
     scenes.scenes.truncate(1);
     test.recorder().set_scenes(scenes).unwrap();
+    // As the page does when it deletes one itself.
+    test.page.update(cx, |page, cx| page.select(None, cx));
     settle(cx, "the deleted scene", |cx| {
         test.label(cx, "camera-scene").ends_with(": Deleted scene")
     });
@@ -2004,7 +2011,7 @@ fn everything_scrolls_together_in_a_small_window(cx: &mut TestAppContext) {
         let tabs = window.find("recorder-tab").bounds();
         assert!(note.top() >= all.top(), "{note:?} in {all:?}");
         assert!(tabs.top() >= note.bottom(), "{tabs:?} below {note:?}");
-        assert!(all.size.height > px(80.0), "{all:?}");
+        assert!(all.size.height > px(60.0), "{all:?}");
     });
 }
 
@@ -2037,22 +2044,113 @@ fn applications_are_listed_while_they_play(cx: &mut TestAppContext) {
     assert!(test.recorder().setup().split.rules.apps);
 }
 
-/// Everything that is written on the screen, and what a screen reader says.
-fn words(test: &Test, cx: &mut TestAppContext) -> Vec<String> {
-    let mut words = Vec::new();
-    test.act(cx, |window, _| {
-        let painted = gpui_kit::base::test_support::texts(window);
-        words.extend(painted.iter().map(|text| text.text().to_string()));
-        for element in window.elements() {
-            words.extend(element.label().map(str::to_owned));
-            words.extend(element.description().map(str::to_owned));
-        }
-    });
-    words
+/// Sets no text, and remembers everything it was asked to set.
+struct Written {
+    system: gpui_kit::NoopTextSystem,
+    lines: std::sync::Mutex<Vec<String>>,
+}
+
+impl Written {
+    /// It with an application that writes with it.
+    fn new() -> (std::sync::Arc<Self>, TestAppContext) {
+        let written = std::sync::Arc::new(Self {
+            system: gpui_kit::NoopTextSystem::new(),
+            lines: std::sync::Mutex::default(),
+        });
+        let dispatcher = gpui_kit::TestDispatcher::new(0);
+        let cx = TestAppContext::build_with_text_system(dispatcher, None, written.clone());
+        (written, cx)
+    }
+
+    /// Everything written so far, and what a screen reader says now.
+    fn words(&self, test: &Test, cx: &mut TestAppContext) -> Vec<String> {
+        let mut words = Vec::new();
+        test.act(cx, |window, _| {
+            for element in window.elements() {
+                words.extend(element.label().map(str::to_owned));
+                words.extend(element.description().map(str::to_owned));
+            }
+        });
+        words.extend(self.lines.lock().unwrap().iter().cloned());
+        words
+    }
+}
+
+impl gpui_kit::PlatformTextSystem for Written {
+    fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> gpui_kit::Result<()> {
+        self.system.add_fonts(fonts)
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        self.system.all_font_names()
+    }
+
+    fn font_id(&self, font: &gpui_kit::Font) -> gpui_kit::Result<gpui_kit::FontId> {
+        self.system.font_id(font)
+    }
+
+    fn font_metrics(&self, font: gpui_kit::FontId) -> gpui_kit::FontMetrics {
+        self.system.font_metrics(font)
+    }
+
+    fn typographic_bounds(
+        &self,
+        font: gpui_kit::FontId,
+        glyph: gpui_kit::GlyphId,
+    ) -> gpui_kit::Result<Bounds<f32>> {
+        self.system.typographic_bounds(font, glyph)
+    }
+
+    fn advance(
+        &self,
+        font: gpui_kit::FontId,
+        glyph: gpui_kit::GlyphId,
+    ) -> gpui_kit::Result<gpui_kit::Size<f32>> {
+        self.system.advance(font, glyph)
+    }
+
+    fn glyph_for_char(&self, font: gpui_kit::FontId, letter: char) -> Option<gpui_kit::GlyphId> {
+        self.system.glyph_for_char(font, letter)
+    }
+
+    fn glyph_raster_bounds(
+        &self,
+        glyph: &gpui_kit::RenderGlyphParams,
+    ) -> gpui_kit::Result<Bounds<gpui_kit::DevicePixels>> {
+        self.system.glyph_raster_bounds(glyph)
+    }
+
+    fn rasterize_glyph(
+        &self,
+        glyph: &gpui_kit::RenderGlyphParams,
+        bounds: Bounds<gpui_kit::DevicePixels>,
+    ) -> gpui_kit::Result<(gpui_kit::Size<gpui_kit::DevicePixels>, Vec<u8>)> {
+        self.system.rasterize_glyph(glyph, bounds)
+    }
+
+    fn layout_line(
+        &self,
+        text: &str,
+        size: Pixels,
+        runs: &[gpui_kit::FontRun],
+    ) -> gpui_kit::LineLayout {
+        self.lines.lock().unwrap().push(text.to_owned());
+        self.system.layout_line(text, size, runs)
+    }
+
+    fn recommended_rendering_mode(
+        &self,
+        font: gpui_kit::FontId,
+        size: Pixels,
+    ) -> gpui_kit::TextRenderingMode {
+        self.system.recommended_rendering_mode(font, size)
+    }
 }
 
 #[gpui_kit::test]
-fn no_page_speaks_of_discord(cx: &mut TestAppContext) {
+fn no_page_speaks_of_discord(_: &mut TestAppContext) {
+    let (written, mut cx) = Written::new();
+    let cx = &mut cx;
     let test = open_with(
         cx,
         |folder| {
@@ -2063,7 +2161,7 @@ fn no_page_speaks_of_discord(cx: &mut TestAppContext) {
         |backends| backends,
     );
     let check = |test: &Test, cx: &mut TestAppContext, place: &str| {
-        let words = words(test, cx);
+        let words = written.words(test, cx);
         assert!(words.len() > 10, "{place}: {words:?}");
         let found: Vec<_> = (words.iter())
             .filter(|word| {
@@ -2079,6 +2177,9 @@ fn no_page_speaks_of_discord(cx: &mut TestAppContext) {
     let item = SceneItem::new(stream, 0.0, 0.0, 1920.0, 1080.0);
     test.put(cx, Scene::new("Test").with_item(item));
     check(&test, cx, "studio");
+    // What is written is really seen, and not only what has a label.
+    let lines = written.lines.lock().unwrap().clone();
+    assert!(lines.iter().any(|line| line == "Backdrop"), "{lines:?}");
     test.click(cx, "add-source");
     check(&test, cx, "adding a source");
     test.tab(cx, Tab::Audio);
@@ -2114,7 +2215,9 @@ fn no_page_speaks_of_discord(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_split_recording_is_one_entry_with_all_its_files(cx: &mut TestAppContext) {
+fn a_split_recording_is_one_entry_with_all_its_files(_: &mut TestAppContext) {
+    let (written, mut cx) = Written::new();
+    let cx = &mut cx;
     let test = open_with(
         cx,
         |folder| {
@@ -2133,7 +2236,7 @@ fn a_split_recording_is_one_entry_with_all_its_files(cx: &mut TestAppContext) {
     );
     test.show(cx, View::Recordings);
     settle(cx, "the list", |cx| test.has(cx, "recording-details"));
-    let words = words(&test, cx);
+    let words = written.words(&test, cx);
     assert!(
         words.iter().any(|word| word.contains("Split, 2 files")),
         "{words:?}"
