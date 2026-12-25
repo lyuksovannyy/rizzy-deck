@@ -1,8 +1,9 @@
 //! KWin. It runs scripts, and a script knows where the pointer is and can call D-Bus. So a script
-//! of one line is loaded for each question, as KWin cannot call a script that is already running.
+//! of a few lines is loaded for each question, as KWin cannot call a script that is already running.
 
-use super::linux::{ANSWER_WITHIN, parse_position};
-use crate::geometry::Point;
+use super::linux::ANSWER_WITHIN;
+use super::{Located, Screen};
+use crate::geometry::{Point, Rect};
 use deck_core::flume::{self, Receiver, Sender};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -63,7 +64,7 @@ impl Kwin {
         })
     }
 
-    pub fn locate(&self) -> zbus::Result<Point> {
+    pub fn locate(&self) -> zbus::Result<Located> {
         self.answers.drain();
         let mut spares = Vec::new();
         let loaded = self.load(&mut spares);
@@ -84,7 +85,7 @@ impl Kwin {
             self.unload(&spare)?;
         }
         let answer = answer?;
-        parse_position(&answer)
+        parse_answer(&answer)
             .ok_or_else(|| zbus::Error::Failure(format!("{answer:?} is no position")))
     }
 
@@ -153,10 +154,34 @@ impl Drop for Kwin {
 }
 
 fn script_for(service: &str) -> String {
+    // `screenAt` is new in Plasma 6.
     format!(
-        "callDBus({service:?}, {OBJECT:?}, \"org.rizzydeck.PointerLocator\", \"Pointer\", \
-         workspace.cursorPos.x + \",\" + workspace.cursorPos.y);\n"
+        "const at = workspace.cursorPos;\n\
+         const screen = workspace.screenAt ? workspace.screenAt(at) : null;\n\
+         const answer = [at.x, at.y];\n\
+         if (screen) {{\n\
+         const area = screen.geometry;\n\
+         answer.push(area.x, area.y, area.width, area.height, screen.name);\n\
+         }}\n\
+         callDBus({service:?}, {OBJECT:?}, \"org.rizzydeck.PointerLocator\", \"Pointer\", \
+         answer.join(\",\"));\n"
     )
+}
+
+/// "1920,540" or "1920,540,0,0,2560,1440,DP-1"
+fn parse_answer(text: &str) -> Option<Located> {
+    let mut parts = text.splitn(7, ',');
+    let mut number = || -> Option<f64> {
+        let number: f64 = parts.next()?.trim().parse().ok()?;
+        number.is_finite().then_some(number)
+    };
+    let pointer = Point::new(number()?, number()?);
+    let bounds = (|| Some(Rect::new(number()?, number()?, number()?, number()?)))();
+    let screen = bounds.and_then(|bounds| {
+        let name = parts.next()?.to_owned();
+        Some(Screen { name, bounds })
+    });
+    Some(Located { pointer, screen })
 }
 
 fn script_numbers(introspection: &str) -> Vec<i32> {
@@ -173,12 +198,30 @@ mod tests {
 
     #[test]
     fn the_script_calls_back() {
-        assert_eq!(
-            script_for(":1.42"),
+        let script = script_for(":1.42");
+        assert!(script.contains("workspace.cursorPos"));
+        assert!(script.ends_with(
             "callDBus(\":1.42\", \"/org/rizzydeck/PointerLocator\", \
-             \"org.rizzydeck.PointerLocator\", \"Pointer\", \
-             workspace.cursorPos.x + \",\" + workspace.cursorPos.y);\n"
+             \"org.rizzydeck.PointerLocator\", \"Pointer\", answer.join(\",\"));\n"
+        ));
+    }
+
+    #[test]
+    fn the_answer_may_name_the_screen() {
+        let pointer = Point::new(-12.5, 40.0);
+        assert_eq!(parse_answer("-12.5,40"), Some(Located::new(pointer)));
+        assert_eq!(
+            parse_answer("-12.5,40,-1280,0,1280,720,DP-4"),
+            Some(Located {
+                pointer,
+                screen: Some(Screen {
+                    name: "DP-4".into(),
+                    bounds: Rect::new(-1280.0, 0.0, 1280.0, 720.0),
+                }),
+            })
         );
+        assert_eq!(parse_answer("undefined,undefined"), None);
+        assert_eq!(parse_answer(""), None);
     }
 
     #[test]

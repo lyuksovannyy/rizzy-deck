@@ -8,6 +8,7 @@
 //! user asks for it, or when an item is added to a page without a hole.
 
 use crate::geometry::Ring;
+use crate::settings::OpenAt;
 use deck_core::prelude::{Invocation, Rgb, Shortcut};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -330,7 +331,9 @@ pub enum Paging {
 pub struct Appearance {
     /// From the centre to the middle of the items.
     pub radius: f64,
-    /// The radius in which nothing is selected.
+    /// The radius in which nothing is selected. Not in the file: it is the same for all menus, and
+    /// [`RadialSettings::prepare`](crate::RadialSettings::prepare) puts it here.
+    #[serde(skip)]
     pub dead_zone: f64,
     /// The diameter of an item.
     pub item_size: f64,
@@ -360,6 +363,17 @@ impl Appearance {
     pub const DEAD_ZONE: RangeInclusive<f64> = 8.0..=200.0;
     /// What [`item_size`](Self::item_size) can be.
     pub const ITEM_SIZE: RangeInclusive<f64> = 24.0..=160.0;
+
+    /// Everything larger or smaller.
+    #[must_use]
+    pub fn scaled(self, by: f64) -> Self {
+        Self {
+            radius: self.radius * by,
+            dead_zone: self.dead_zone * by,
+            item_size: self.item_size * by,
+            ..self
+        }
+    }
 
     /// The nearest usable values.
     #[must_use]
@@ -417,6 +431,9 @@ pub struct RadialMenu {
     /// What the centre runs. Without an action it cancels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub center: Option<Invocation>,
+    /// Where it opens, instead of [`RadialSettings::open_at`](crate::RadialSettings::open_at).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_at: Option<OpenAt>,
     /// How it looks.
     #[serde(default)]
     pub appearance: Appearance,
@@ -436,6 +453,7 @@ impl RadialMenu {
             start_page: StartPage::default(),
             paging: Paging::default(),
             center: None,
+            open_at: None,
             appearance: Appearance::default(),
         }
     }

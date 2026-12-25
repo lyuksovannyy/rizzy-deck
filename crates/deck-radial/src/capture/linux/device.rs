@@ -50,6 +50,8 @@ pub enum Kind {
     Mouse,
     /// It points, but stays with the desktop. The text is the reason.
     Other(&'static str),
+    /// The same for one that is touched.
+    Touch(&'static str),
     /// It does not point, or is one of ours.
     Unrelated,
 }
@@ -77,13 +79,13 @@ pub fn classify(name: &str, keys: &Codes, relative: &Codes, absolute: &Codes) ->
     let is_absolute = absolute.has(ABS_X) || absolute.has(ABS_MT_POSITION_X);
     if is_absolute && !types {
         if keys.has(BTN_TOOL_PEN) {
-            return Kind::Other("a tablet points at the menu itself");
+            return Kind::Touch("a tablet points at the menu itself");
         }
         if keys.has(BTN_TOOL_FINGER) {
-            return Kind::Other("touchpads are left to the desktop");
+            return Kind::Touch("touchpads are left to the desktop");
         }
         if keys.has(BTN_TOUCH) || keys.has(BTN_LEFT) {
-            return Kind::Other("it points at the menu itself");
+            return Kind::Touch("it points at the menu itself");
         }
     }
     Kind::Unrelated
@@ -168,9 +170,9 @@ mod tests {
         );
         assert_eq!(keyboard, Kind::Unrelated);
         let touchpad = kind("Touchpad", "e520 10000 0 0 0 0", "0", "2e0800000000003");
-        assert!(matches!(touchpad, Kind::Other(reason) if reason.contains("touchpad")));
+        assert!(matches!(touchpad, Kind::Touch(reason) if reason.contains("touchpad")));
         let tablet = kind("Pen", "1c03 0 0 0 0 0", "0", "1000003");
-        assert!(matches!(tablet, Kind::Other(reason) if reason.contains("tablet")));
+        assert!(matches!(tablet, Kind::Touch(reason) if reason.contains("tablet")));
         // The microphone jack of a sound card has nothing at all.
         assert_eq!(kind("Rear Mic", "", "", ""), Kind::Unrelated);
         for ours in ["Rizzy Deck Pointer (Naga)", "rizzy-deck virtual mouse"] {

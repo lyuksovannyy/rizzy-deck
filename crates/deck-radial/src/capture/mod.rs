@@ -89,6 +89,9 @@ pub struct SkippedDevice {
     pub name: String,
     /// Why, as a part of a sentence.
     pub reason: String,
+    /// Whether it is a touchpad, a tablet or a touch screen, which the user may well point with.
+    /// Keyboards that call themselves a mouse as well are not.
+    pub is_touch: bool,
 }
 
 /// How well the application underneath is shielded.
@@ -407,10 +410,12 @@ mod tests {
             SkippedDevice {
                 name: "Pad".into(),
                 reason: "a touchpad".into(),
+                is_touch: false,
             },
             SkippedDevice {
                 name: "Pen".into(),
                 reason: "a tablet".into(),
+                is_touch: false,
             },
         ]);
         assert_eq!(

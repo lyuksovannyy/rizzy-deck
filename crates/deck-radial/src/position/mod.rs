@@ -19,13 +19,44 @@
 //!
 //! The coordinates are those of the whole desktop: logical pixels on Wayland and macOS, physical
 //! ones on X11 and on Windows for a process that is aware of the DPI, as this app is.
+//!
+//! KDE Plasma and Hyprland also say which screen that is. A Wayland program only knows its screens
+//! by name for sure: it is told their sizes in more than one unit and does not have to add up.
 
-use crate::geometry::Point;
+use crate::geometry::{Point, Rect};
 
 #[cfg(target_os = "linux")]
 mod kwin;
 #[cfg(target_os = "linux")]
 mod linux;
+
+/// A display, as the desktop describes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    /// The name of the output, such as "DP-1".
+    pub name: String,
+    /// What it shows of the desktop, in the coordinates of [`Located::pointer`].
+    pub bounds: Rect,
+}
+
+/// An answer of the [`PointerLocator`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Located {
+    /// Where the pointer is on the desktop.
+    pub pointer: Point,
+    /// The display it is on, if the system said so as well.
+    pub screen: Option<Screen>,
+}
+
+impl Located {
+    /// A position without a screen.
+    pub const fn new(pointer: Point) -> Self {
+        Self {
+            pointer,
+            screen: None,
+        }
+    }
+}
 
 /// Asks the system for the pointer. Keep one: some systems need a connection.
 pub struct PointerLocator {
@@ -52,13 +83,13 @@ impl PointerLocator {
 
     /// Where the pointer is, or `None` if that cannot be known. Takes some milliseconds on Linux,
     /// and never longer than a quarter of a second or so.
-    pub fn locate(&mut self) -> Option<Point> {
+    pub fn locate(&mut self) -> Option<Located> {
         #[cfg(target_os = "linux")]
         return self.source.locate();
         #[cfg(windows)]
-        return crate::capture::windows::cursor();
+        return crate::capture::windows::cursor().map(Located::new);
         #[cfg(target_os = "macos")]
-        return crate::capture::macos::cursor();
+        return crate::capture::macos::cursor().map(Located::new);
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         None
     }

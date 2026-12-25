@@ -765,7 +765,7 @@ fn mice_can_come_and_go() {
 #[test]
 fn only_mice_are_touched() {
     let mut bench = Bench::with(CaptureMode::WhileOpen, |kernel, _| {
-        kernel.plug_kind("Pad", Kind::Other("touchpads are left to the desktop"));
+        kernel.plug_kind("Pad", Kind::Touch("touchpads are left to the desktop"));
         kernel.plug_kind("Combo", Kind::Other("it is a keyboard as well"));
         let taken = kernel.plug("Taken");
         kernel.with(taken, |mouse| mouse.grabbed_by = Some(u32::MAX));

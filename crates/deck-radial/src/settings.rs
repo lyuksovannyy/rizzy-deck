@@ -2,10 +2,12 @@
 
 use crate::capture::CaptureOptions;
 use crate::geometry::{Point, Rect};
+use crate::model::{Appearance, RadialMenu};
 use crate::session::SessionOptions;
 use deck_core::prelude::{Section, SettingDescriptor};
 use deck_core::settings::SettingKind;
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 /// When rizzy-deck stands between the mouse and the desktop. Only matters on Linux; the
@@ -76,6 +78,11 @@ pub struct RadialSettings {
     pub enabled: bool,
     /// Where menus open.
     pub open_at: OpenAt,
+    /// How large the ring is drawn. Multiplies the size of every menu.
+    pub size: f64,
+    /// How far the pointer must be from the centre to pick something, before
+    /// [`size`](Self::size).
+    pub dead_zone: f64,
     /// How the pointer is kept from the application underneath.
     pub capture: CaptureMode,
     /// Multiplies the motion of a captured mouse.
@@ -91,6 +98,8 @@ impl Default for RadialSettings {
         Self {
             enabled: true,
             open_at: OpenAt::default(),
+            size: 1.0,
+            dead_zone: Appearance::default().dead_zone,
             capture: CaptureMode::default(),
             pointer_speed: 1.0,
             min_hold_ms: 100,
@@ -100,9 +109,40 @@ impl Default for RadialSettings {
 }
 
 impl RadialSettings {
+    /// What [`size`](Self::size) can be.
+    pub const SIZE: RangeInclusive<f64> = 0.6..=2.0;
+
     fn max_open(&self) -> Duration {
         // The capture has a limit of its own, and must outlast the menu.
         Duration::from_secs(self.max_open_seconds.clamp(2, 55).into())
+    }
+
+    /// The menu as it is shown on a screen where the app's other text and controls are drawn
+    /// `ui_scale` times their normal size.
+    #[must_use]
+    pub fn prepare(&self, menu: &RadialMenu, ui_scale: f64) -> RadialMenu {
+        let within = |value: f64, low, high| {
+            if value.is_finite() {
+                value.clamp(low, high)
+            } else {
+                1.0
+            }
+        };
+        let appearance = Appearance {
+            dead_zone: self.dead_zone,
+            ..menu.appearance
+        };
+        let scale = within(self.size, *Self::SIZE.start(), *Self::SIZE.end());
+        RadialMenu {
+            // Sanitized before it is scaled, as the limits are for the size the user sees.
+            appearance: (appearance.sanitized()).scaled(scale * within(ui_scale, 0.25, 4.0)),
+            ..menu.clone()
+        }
+    }
+
+    /// Where a menu opens.
+    pub fn open_at(&self, menu: &RadialMenu) -> OpenAt {
+        menu.open_at.unwrap_or(self.open_at)
     }
 
     /// For [`RadialSession`](crate::RadialSession)s.
@@ -156,6 +196,20 @@ impl Section for RadialSettings {
                  middle of the screen.",
             )
             .with_keywords(["position", "cursor", "mouse"]),
+            new(
+                "size",
+                "Size of radial menus",
+                SettingKind::number_in(0.6, 2.0, 0.05, "x"),
+                "Each menu can also have a size of its own.",
+            )
+            .with_keywords(["scale", "radius", "larger"]),
+            new(
+                "dead_zone",
+                "Dead zone of radial menus",
+                SettingKind::number_in(8.0, 100.0, 1.0, "px"),
+                "How far the pointer must be from the middle to pick something.",
+            )
+            .with_keywords(["center", "radius", "accident"]),
             new(
                 "capture",
                 "Keep the mouse from other apps",
@@ -216,6 +270,27 @@ mod tests {
         let settings = store.get::<RadialSettings>();
         assert_eq!(settings.capture, CaptureMode::Off);
         assert_eq!(settings.open_at, OpenAt::LastPosition);
+    }
+
+    #[test]
+    fn a_menu_is_prepared_with_the_settings() {
+        let mut menu = RadialMenu::new("m");
+        let settings = RadialSettings {
+            size: 1.5,
+            dead_zone: 20.0,
+            ..RadialSettings::default()
+        };
+        let shown = settings.prepare(&menu, 2.0).appearance;
+        assert_eq!((shown.radius, shown.dead_zone), (132.0 * 3.0, 60.0));
+        assert_eq!(settings.open_at(&menu), OpenAt::Pointer);
+        menu.open_at = Some(OpenAt::ScreenCenter);
+        assert_eq!(settings.open_at(&menu), OpenAt::ScreenCenter);
+        let broken = RadialSettings {
+            size: f64::NAN,
+            dead_zone: f64::INFINITY,
+            ..settings
+        };
+        assert_eq!(broken.prepare(&menu, f64::NAN).appearance, menu.appearance);
     }
 
     #[test]

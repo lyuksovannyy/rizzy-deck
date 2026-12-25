@@ -235,13 +235,16 @@ impl Worker {
         self.is_denied = false;
         for device in found {
             let mut skip = |reason: String| {
-                let name = device.name.clone();
-                let skipped = SkippedDevice { name, reason };
+                let skipped = SkippedDevice {
+                    name: device.name.clone(),
+                    reason,
+                    is_touch: matches!(device.kind, Kind::Touch(_)),
+                };
                 self.skipped.insert(device.path.clone(), skipped);
             };
             match device.kind {
                 Kind::Mouse => {}
-                Kind::Other(reason) => {
+                Kind::Other(reason) | Kind::Touch(reason) => {
                     skip(reason.to_owned());
                     continue;
                 }
@@ -289,9 +292,17 @@ impl Worker {
         for index in failed.into_iter().rev() {
             let mouse = self.mice.remove(index);
             let reason = "another program has it, or it is gone".to_owned();
-            let name = mouse.name.clone();
-            (self.skipped).insert(mouse.path.clone(), SkippedDevice { name, reason });
+            self.skip_mouse(&mouse, reason);
         }
+    }
+
+    fn skip_mouse(&mut self, mouse: &Mouse, reason: String) {
+        let skipped = SkippedDevice {
+            name: mouse.name.clone(),
+            reason,
+            is_touch: false,
+        };
+        self.skipped.insert(mouse.path.clone(), skipped);
     }
 
     fn hold(&mut self, until: Instant) -> Result<CaptureReport, CaptureError> {
@@ -300,8 +311,7 @@ impl Worker {
             match mouse.hold() {
                 Ok(()) => kept.push(mouse),
                 Err(error) => {
-                    let (name, reason) = (mouse.name.clone(), refused(&error));
-                    (self.skipped).insert(mouse.path.clone(), SkippedDevice { name, reason });
+                    self.skip_mouse(&mouse, refused(&error));
                 }
             }
         }

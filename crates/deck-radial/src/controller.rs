@@ -98,10 +98,13 @@ impl RadialController {
         self.report.as_ref()
     }
 
-    /// Whether the overlay window has to report the mouse itself.
+    /// Whether the overlay window has to report the pointer itself: nothing is captured, or there
+    /// is a touchpad that is not.
     pub fn needs_overlay_pointer(&self) -> bool {
-        let level = self.report.as_ref().map(|report| report.level);
-        level == Some(CaptureLevel::OverlayOnly)
+        self.report.as_ref().is_some_and(|report| {
+            report.level == CaptureLevel::OverlayOnly
+                || report.skipped.iter().any(|device| device.is_touch)
+        })
     }
 
     /// The shortcut of a menu went down: opens the menu, or tells it so if it is open. Another

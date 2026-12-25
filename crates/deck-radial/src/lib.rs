@@ -39,6 +39,6 @@ pub use model::{
     Activation, Appearance, Icon, ItemId, MAX_SLOTS, MenuId, PageId, Paging, RadialItem,
     RadialMenu, RadialPage, Slots, StartPage,
 };
-pub use position::PointerLocator;
+pub use position::{Located, PointerLocator, Screen};
 pub use session::{CloseReason, Effect, RadialSession, SessionEvent, SessionOptions};
 pub use settings::{CaptureMode, OpenAt, OpenPosition, RadialSettings};
