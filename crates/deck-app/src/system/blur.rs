@@ -279,6 +279,21 @@ mod tests {
         assert_eq!(blurred(shape, true), [[0, 0, 300, 200]]);
     }
 
+    /// Fullscreen, or with the compositor's own decoration: the surface is all of the content.
+    #[test]
+    fn without_a_frame_of_its_own_all_of_the_window_is_blurred() {
+        let shape = Shape {
+            origin: (0, 0),
+            size: (1800, 1200),
+            radii: [0; 4],
+            is_layer: false,
+        };
+        for from_frame in [true, false] {
+            let region = shape.region(Compositor { from_frame });
+            assert_eq!(region, [[0, 0, 1800, 1200]]);
+        }
+    }
+
     #[test]
     fn a_layer_includes_its_shadow() {
         let shape = Shape {

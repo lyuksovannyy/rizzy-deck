@@ -110,7 +110,9 @@ impl Frame {
         let Some(compositor) = cx.try_global::<OwnBlur>().map(|own| own.0) else {
             return;
         };
-        if !cx.tokens().glass || !is_drawn(window) {
+        // Also if the compositor draws the frame, or none in fullscreen: then the shape is the whole
+        // surface, without margins and round corners.
+        if !cx.tokens().glass {
             self.blur = None;
             return;
         }
