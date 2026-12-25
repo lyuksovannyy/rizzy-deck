@@ -20,6 +20,30 @@ const SEGMENT_MS: u64 = KEY_INTERVAL as u64 * 1000;
 /// Key frames may come this much before the multiple of the interval, because of rounded times.
 const SLACK_MS: u64 = 5;
 
+/// How far back a buffer reaches. Clones share it, so that it can change while the buffer runs.
+#[derive(Debug, Clone)]
+pub(crate) struct Keep(Arc<AtomicU64>);
+
+impl From<Duration> for Keep {
+    fn from(length: Duration) -> Self {
+        Self(Arc::new(AtomicU64::new(length.as_millis() as u64)))
+    }
+}
+
+impl Keep {
+    pub fn length(&self) -> Duration {
+        Duration::from_millis(self.ms())
+    }
+
+    pub fn set(&self, length: Duration) {
+        self.0.store(length.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// Where segments are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Storage {
@@ -90,7 +114,7 @@ struct State {
 
 /// The last seconds of one track.
 pub(crate) struct Ring {
-    keep_ms: u64,
+    keep: Keep,
     has_video: bool,
     storage: Storage,
     state: Mutex<State>,
@@ -106,12 +130,12 @@ pub(crate) struct Snapshot {
 }
 
 impl Ring {
-    pub fn new(keep: Duration, has_video: bool, storage: Storage) -> io::Result<Self> {
+    pub fn new(keep: impl Into<Keep>, has_video: bool, storage: Storage) -> io::Result<Self> {
         if let Storage::Folder(folder) = &storage {
             fs::create_dir_all(folder)?;
         }
         Ok(Self {
-            keep_ms: keep.as_millis() as u64,
+            keep: keep.into(),
             has_video,
             storage,
             state: Mutex::default(),
@@ -185,7 +209,7 @@ impl Ring {
         }));
         // The second segment has to reach far enough back for the first to be useless, with a
         // whole segment to spare as replays begin at a multiple of the interval.
-        let Some(needed) = state.end_ms.checked_sub(self.keep_ms + SEGMENT_MS) else {
+        let Some(needed) = state.end_ms.checked_sub(self.keep.ms() + SEGMENT_MS) else {
             return;
         };
         while state.segments.get(1).is_some_and(|s| s.start_ms <= needed)
@@ -231,7 +255,7 @@ impl Ring {
         let start = first.unwrap_or(state.open.start_ms);
         let held = match state.open.entries.is_empty() && first.is_none() {
             true => 0,
-            false => state.end_ms.saturating_sub(start).min(self.keep_ms),
+            false => state.end_ms.saturating_sub(start).min(self.keep.ms()),
         };
         let bytes: u64 = state.segments.iter().map(|segment| segment.len()).sum();
         let bytes = bytes + state.open.data.len() as u64;
@@ -405,6 +429,31 @@ mod tests {
             assert_eq!(packets.iter().map(|p| p.at_ms).max(), Some(end - cutoff));
         }
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_running_ring_can_reach_further_back() {
+        let keep = Keep::from(Duration::from_secs(4));
+        let ring = Ring::new(keep.clone(), true, Storage::Memory).unwrap();
+        fill(&ring, 20);
+        assert!(ring.buffered().0 <= Duration::from_secs(4));
+        let start = ring.start_ms().unwrap();
+        keep.set(Duration::from_secs(60));
+        let packet = |second: u64| {
+            Item::Packet(Packet {
+                track: 1,
+                at_ms: second * 1000,
+                key: true,
+                data: vec![1; 10],
+            })
+        };
+        (20..40)
+            .step_by(2)
+            .for_each(|second| ring.push(packet(second)));
+        assert_eq!(ring.start_ms(), Some(start), "nothing was dropped");
+        keep.set(Duration::from_secs(4));
+        ring.push(packet(40));
+        assert!(ring.start_ms().unwrap() > 30_000);
     }
 
     #[test]

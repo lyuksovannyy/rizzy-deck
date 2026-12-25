@@ -157,7 +157,7 @@ pub use events::{Phase, RecorderEvent, RecorderState, ReplayState};
 pub use ffmpeg::Ffmpeg;
 pub use hub::SourceStatus;
 pub use manifest::*;
-pub use naming::{NameContext, expand_template, sanitize};
+pub use naming::{NameContext, expand_template, local_time, sanitize};
 pub use pacing::{Clock, FrameRate, Pacer, SystemClock, Tick};
 pub use program::PreviewOptions;
 pub use recorder::{Recorder, RecorderHandle, Reply, SavedRecording, StartOptions};
