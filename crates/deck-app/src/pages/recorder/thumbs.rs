@@ -194,8 +194,7 @@ mod tests {
     fn a_large_picture_gets_small() {
         for (width, height) in [(3440, 1440), (100, 60), (1080, 1920), (401, 3)] {
             let data = vec![0; (width * height * 4) as usize];
-            let frame =
-                VideoFrame::packed(width, height, PixelFormat::Bgra8, data, Duration::ZERO);
+            let frame = VideoFrame::packed(width, height, PixelFormat::Bgra8, data, Duration::ZERO);
             let picture = small(&frame.unwrap()).unwrap();
             let size = picture.size(0);
             let side = size.width.0.max(size.height.0) as u32;

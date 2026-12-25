@@ -7,14 +7,15 @@
 //! ```
 
 #[path = "../tests/support/recorder.rs"]
+#[allow(dead_code, reason = "only the tests have a call")]
 mod support;
 
 use deck_capture::{CaptureError, CaptureSource};
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
 use deck_core::media::SourceInfo;
-use deck_core::settings::{Appearance, Theme};
 use deck_core::serde_json::{self, Value};
+use deck_core::settings::{Appearance, Theme};
 use deck_macos::Permission;
 use deck_recorder::MANIFEST_FILE;
 use deck_recorder::{
@@ -25,8 +26,8 @@ use deck_recorder::{
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, MouseButton, Pixels,
-    ScrollDelta, Size, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, MouseButton,
+    Pixels, ScrollDelta, Size, point, px, size,
 };
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
@@ -128,7 +129,9 @@ fn main() -> Result<()> {
     ] {
         recorder.set_scenes(SceneCollection::of(shaped(width, height, folder.path())))?;
         shots.take(name, WINDOW, |page, cx| {
-            let id = page.scene().and_then(|scene| Some(scene.items.last()?.id.clone()));
+            let id = page
+                .scene()
+                .and_then(|scene| Some(scene.items.last()?.id.clone()));
             page.select(id, cx);
         })?;
     }
@@ -404,8 +407,20 @@ fn desktop() -> Vec<CaptureSource> {
     };
     let screen = |id: &str| Display { id: id.into() };
     vec![
-        source("display:test", "Left Screen", "DP-1", screen("test"), (2560, 1440)),
-        source("display:right", "Right Screen", "DP-2", screen("right"), (1920, 1080)),
+        source(
+            "display:test",
+            "Left Screen",
+            "DP-1",
+            screen("test"),
+            (2560, 1440),
+        ),
+        source(
+            "display:right",
+            "Right Screen",
+            "DP-2",
+            screen("right"),
+            (1920, 1080),
+        ),
         window("1", "Firefox", "Release notes", (1600, 1000)),
         window("2", "Firefox", "Weather", (1280, 900)),
         window("3", "Celeste", "Celeste", (1920, 1080)),
@@ -438,7 +453,11 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
         sources: vec![
             IsoSource::video("Left Screen", screen.clone()),
             IsoSource::video("Desk Camera", camera.clone()),
-            IsoSource::audio("Microphone Mix", "mixer:mic", deck_core::media::SourceKind::Microphone),
+            IsoSource::audio(
+                "Microphone Mix",
+                "mixer:mic",
+                deck_core::media::SourceKind::Microphone,
+            ),
         ],
         rules: SplitRules {
             windows_of: vec!["Firefox".into()],
@@ -475,15 +494,45 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
         ..TrackState::default()
     };
     let recording_ = TrackHealth::Recording;
-    let mut left = track("Left Screen", TrackKind::StreamVideo, video(&screen), recording_, 1_310_000_000);
+    let mut left = track(
+        "Left Screen",
+        TrackKind::StreamVideo,
+        video(&screen),
+        recording_,
+        1_310_000_000,
+    );
     left.frames = Some(frames(59.98, 0, None));
-    let mut desk = track("Desk Camera", TrackKind::CameraVideo, video(&camera), recording_, 402_000_000);
+    let mut desk = track(
+        "Desk Camera",
+        TrackKind::CameraVideo,
+        video(&camera),
+        recording_,
+        402_000_000,
+    );
     desk.frames = Some(frames(48.3, 1204, Some(Shortfall::Encoder)));
-    let mut notes = track("Release notes", TrackKind::StreamVideo, video(&window), TrackHealth::Interrupted, 91_000_000);
+    let mut notes = track(
+        "Release notes",
+        TrackKind::StreamVideo,
+        video(&window),
+        TrackHealth::Interrupted,
+        91_000_000,
+    );
     notes.problem = Some("the window was closed".into());
     let sound = |id: &str| TrackSource::Audio { id: id.into() };
-    let microphone = track("Microphone Mix", TrackKind::LocalMic, sound("mixer:mic"), recording_, 61_000_000);
-    let mut spotify = track("Spotify", TrackKind::StreamAudio, sound("mixer:app:Spotify"), TrackHealth::Waiting, 0);
+    let microphone = track(
+        "Microphone Mix",
+        TrackKind::LocalMic,
+        sound("mixer:mic"),
+        recording_,
+        61_000_000,
+    );
+    let mut spotify = track(
+        "Spotify",
+        TrackKind::StreamAudio,
+        sound("mixer:app:Spotify"),
+        TrackHealth::Waiting,
+        0,
+    );
     spotify.problem = Some("Spotify plays nothing".into());
     let state = RecorderState {
         mode: RecorderMode::Split,
@@ -494,9 +543,13 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
     };
     shots.look(Theme::Dark, Accent::Purple, 1.0)?;
     let show = state.clone();
-    shots.take("recorder-split-recording", WINDOW, |page, cx| page.pretend(show, cx))?;
+    shots.take("recorder-split-recording", WINDOW, |page, cx| {
+        page.pretend(show, cx)
+    })?;
     shots.look(Theme::Dark, Accent::Green, 2.0)?;
-    shots.take("recorder-split-narrow", SMALLEST, |page, cx| page.pretend(state, cx))?;
+    shots.take("recorder-split-narrow", SMALLEST, |page, cx| {
+        page.pretend(state, cx)
+    })?;
     shots.look(Theme::Dark, Accent::Green, 1.0)?;
     recorder.set_setup(normal);
     Ok(())
@@ -539,7 +592,13 @@ fn shaped(width: u32, height: u32, folder: &Path) -> Scene {
     let wide = down * 16.0 / 9.0;
     let mut game = SceneItem::new(game, (across - wide) / 2.0, 0.0, wide, down);
     game.name = "Game capture".into();
-    let mut camera = SceneItem::new(camera, across * 0.55, down * 0.7, across * 0.6, across * 0.3375);
+    let mut camera = SceneItem::new(
+        camera,
+        across * 0.55,
+        down * 0.7,
+        across * 0.6,
+        across * 0.3375,
+    );
     camera.name = "Camera".into();
     let mut scene = Scene::new("Clip").with_item(game).with_item(camera);
     scene.canvas = CanvasSize::new(width, height);
