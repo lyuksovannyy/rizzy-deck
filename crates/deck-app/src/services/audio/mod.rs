@@ -33,6 +33,7 @@
 mod chain;
 mod commands;
 mod layout;
+mod own;
 
 pub use chain::ChainTarget;
 
@@ -56,6 +57,7 @@ use deck_dsp::{ChainHandle, ProcessSpec, SpectrumAnalyzer};
 use deck_routing::{DeckDevice, DeviceRef, Direction, RouterEvent, RoutingConfig};
 use deck_soundpad::{Player, Target};
 use layout::FeedbackGuard;
+use own::{Guarded, OwnInputs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -200,6 +202,8 @@ struct Inner {
     player: Mutex<Option<Player>>,
     /// The names of the deck's own devices.
     own: Mutex<Vec<String>>,
+    /// What the mixer may record as the default input.
+    inputs: Arc<OwnInputs>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     routing: Routing,
@@ -254,6 +258,7 @@ impl Audio {
             known: Mutex::default(),
             player: Mutex::default(),
             own: Mutex::default(),
+            inputs: Arc::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             routing: routing.clone(),
@@ -336,7 +341,6 @@ impl Audio {
             restart_at: None,
             is_metering: true,
             guard: FeedbackGuard::default(),
-            last_defaults: [None, None],
         };
         keeper.follow_settings();
         let (quit, ended) = flume::bounded::<()>(0);
@@ -933,8 +937,6 @@ struct Keeper {
     /// Whether the engine measures levels.
     is_metering: bool,
     guard: FeedbackGuard,
-    /// The default input and output that were not ours.
-    last_defaults: [Option<DeviceId>; 2],
 }
 
 impl Keeper {
@@ -980,10 +982,17 @@ impl Keeper {
                 Ok(Next::Settings(section)) if section == AudioSettings::NAME => {
                     self.follow_settings();
                 }
-                Ok(Next::Settings(section)) if section == RoutingConfig::NAME => self.arrange(),
+                Ok(Next::Settings(section)) if section == RoutingConfig::NAME => {
+                    self.follow_microphone();
+                    self.arrange();
+                }
                 Ok(Next::Routing(
                     RouterEvent::DeviceCreated(..) | RouterEvent::DeviceRemoved(_),
-                )) => self.arrange(),
+                )) => {
+                    self.follow_microphone();
+                    self.arrange();
+                }
+                Ok(Next::Routing(RouterEvent::SystemMicrophone(_))) => self.follow_microphone(),
                 Ok(Next::Graph) => self.look_for_listeners(),
                 Ok(_) | Err(_) => {}
             }
@@ -1032,7 +1041,9 @@ impl Keeper {
         let inner = &self.service.0;
         let is_restart = self.restart_at.take().is_some();
         inner.slot.starting();
+        self.follow_microphone();
         let engine = (self.open)().and_then(|backend| {
+            let backend = Box::new(Guarded::new(backend, inner.inputs.clone()));
             let engine = AudioEngine::start_with(EngineConfig::default(), backend);
             let engine = engine.map_err(AudioServiceError::from);
             let ready = engine.and_then(|engine| {
@@ -1190,8 +1201,7 @@ impl Keeper {
             }
             result
         };
-        let result = result
-            .and_then(|()| (self.guard).follow(&mixer, &devices, ours, &mut self.last_defaults));
+        let result = result.and_then(|()| (self.guard).follow(&mixer, &devices, ours));
         match result {
             Ok(()) => inner.diagnostics.clear(ServiceId::Audio, "layout"),
             Err(error) => {
@@ -1202,6 +1212,40 @@ impl Keeper {
         }
         self.check_server(&devices);
         self.look_for_listeners();
+        self.tell_feed();
+    }
+
+    /// Tells the guard of the inputs which devices are the deck's own, and which microphone the
+    /// deck's stands for.
+    fn follow_microphone(&self) {
+        let inner = &self.service.0;
+        let own = self.service.own_names(&inner.settings.get());
+        let resolve = |direction| inner.routing.resolve(&DeviceRef::Microphone, direction);
+        let sides = [Direction::Playback, Direction::Recording].map(resolve);
+        let sides = sides.into_iter().flatten().map(|node| node.name);
+        let inherited = inner.routing.system_microphone().inherited;
+        inner.inputs.set(own, sides.collect(), inherited);
+    }
+
+    /// Tells the routing whether anything would be heard in the deck's microphone, without which it
+    /// must not become the microphone of the system.
+    fn tell_feed(&self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let mixer = engine.handle();
+        let inner = &self.service.0;
+        let feed = (inner.routing).resolve(&DeviceRef::Microphone, Direction::Playback);
+        let devices = mixer.devices();
+        let mut outputs = devices.of(deck_audio::Direction::Output);
+        let feed = feed.and_then(|feed| outputs.find(|device| device.id.name() == feed.name));
+        // Neither yes nor no while the device is being made.
+        let plays = feed.map(|feed| {
+            mixer.config().mix(MixId::Microphone).device == DeviceSelection::Id(feed.id.clone())
+        });
+        if let Some(plays) = plays {
+            inner.routing.follow_feed(plays);
+        }
     }
 
     /// On Linux the deck's own devices are in the sound server. The mixer falls back to the hardware
@@ -1309,6 +1353,7 @@ impl Keeper {
         let outputs = |config: &MixerConfig| MixId::ALL.map(|mix| config.mix(mix).device.clone());
         if outputs(&config) != outputs(&self.config) {
             self.look_for_listeners();
+            self.tell_feed();
         }
         *lock(&self.service.0.known) = Some(config.clone());
         self.commands.sync(&config);

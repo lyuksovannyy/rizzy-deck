@@ -8,6 +8,10 @@
 //! The devices exist while the mixer runs. Without it nobody would hear an application that plays
 //! into a channel, so the applications go back to the real output for as long as it is off.
 //!
+//! The microphone is also the default input of the system while the mixer plays into it, so that a
+//! call hears the deck without being told ([`Routing::system_microphone`]). The real microphone that
+//! was the default is what the mixer records then; `audio/own.rs` sees to that.
+//!
 //! The devices are removed when the application quits. After a crash the next start removes them.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
@@ -20,7 +24,8 @@ use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
-    Node, Router, RouterEvent, RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
+    MicrophoneState, Node, Router, RouterEvent, RouterOptions, RoutingBackend, RoutingConfig,
+    RoutingError, SystemMicrophone,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,6 +58,9 @@ pub struct Routing {
 struct Demand {
     /// The mixer runs, so somebody records the channels.
     mixer: bool,
+    /// Whether the mixer plays its microphone mix into the deck's microphone. `None` while that is
+    /// not known.
+    feed: Option<bool>,
     /// How many [`DesktopCopy`] there are.
     desktop: usize,
 }
@@ -93,6 +101,8 @@ impl Routing {
         let mut config: RoutingConfig = self.settings.get();
         config.enabled &= demand.mixer;
         config.desktop_device = demand.desktop > 0;
+        // A call would hear nothing at all.
+        config.system_microphone &= demand.feed == Some(true);
         config
     }
 
@@ -112,7 +122,72 @@ impl Routing {
 
     /// Creates the devices when the mixer runs, and removes them when it does not.
     pub(super) fn follow_mixer(&self, runs: bool) {
-        self.demand(|demand| demand.mixer = runs);
+        self.demand(|demand| {
+            demand.mixer = runs;
+            if !runs {
+                demand.feed = None;
+            }
+        });
+    }
+
+    /// Makes the deck's microphone that of the system when the mixer `plays` into it.
+    pub(super) fn follow_feed(&self, plays: bool) {
+        self.demand(|demand| demand.feed = Some(plays));
+    }
+
+    /// Whether the deck's microphone is the one of the system, which real one it stands for, and if
+    /// it is not the system's, why. Returns at once. [`RouterEvent::SystemMicrophone`] and a change
+    /// of the settings say when to ask again.
+    pub fn system_microphone(&self) -> SystemMicrophone {
+        let config: RoutingConfig = self.settings.get();
+        let new = |state| SystemMicrophone {
+            state,
+            ..SystemMicrophone::default()
+        };
+        let failed = |why: &str| new(MicrophoneState::Failed(why.to_owned()));
+        if !config.system_microphone {
+            return new(MicrophoneState::Off);
+        }
+        if !config.enabled {
+            return failed("the virtual audio devices are switched off in the settings");
+        }
+        if config.default_source.is_some() && !config.takes_microphone() {
+            return failed("another default input is chosen in the settings of the audio devices");
+        }
+        let feed = lock(&self.demand).feed;
+        match self.with_router(Router::system_microphone) {
+            Err(error) => failed(&error.to_string()),
+            Ok(_) if feed == Some(false) => failed(
+                "the microphone mix plays into another output. Choose Rizzy Deck Microphone Feed as \
+                 its output",
+            ),
+            // Not told to do it yet.
+            Ok(found) if found.state == MicrophoneState::Off => match config.microphone_device {
+                true => new(MicrophoneState::Waiting),
+                false => failed("the virtual microphone is switched off in the settings"),
+            },
+            Ok(found) => found,
+        }
+    }
+
+    /// Notes the microphone that stays in use when the system is not to be followed, so that the
+    /// next run uses it as well.
+    fn keep_microphone(&self) {
+        let config: RoutingConfig = self.settings.get();
+        let inherited = self.system_microphone().inherited;
+        let wanted = match (config.follow_system_microphone, &config.fixed_microphone) {
+            (true, _) => None,
+            (false, Some(fixed)) => Some(fixed.clone()),
+            (false, None) => inherited.map(|microphone| microphone.name),
+        };
+        if wanted != config.fixed_microphone {
+            let result = self.settings.update::<RoutingConfig>(|config| {
+                config.fixed_microphone = wanted;
+            });
+            if let Err(error) = result {
+                log::warn!("the microphone is not kept for the next start: {error}");
+            }
+        }
     }
 
     /// Whether what plays outside of the mixer can be told from what the mixer plays.
@@ -234,6 +309,7 @@ impl Routing {
                             let key = format!("failed:{action}");
                             self.diagnostics.clear(ServiceId::Routing, &key);
                         }
+                        RouterEvent::SystemMicrophone(_) => self.keep_microphone(),
                         _ => {}
                     }
                     self.events.publish(event);
@@ -242,7 +318,10 @@ impl Routing {
                     for _ in graph.try_iter() {}
                     self.graph_changes.publish(());
                 }
-                Next::Settings(section) if section == RoutingConfig::NAME => self.demand(|_| {}),
+                Next::Settings(section) if section == RoutingConfig::NAME => {
+                    self.demand(|_| {});
+                    self.keep_microphone();
+                }
                 Next::Settings(_) => {}
                 Next::End => break,
             }
