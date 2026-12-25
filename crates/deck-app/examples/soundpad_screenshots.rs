@@ -11,9 +11,10 @@ use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_soundpad::{PlayMode, Sound, SoundIcon, SoundId, Soundpad};
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, px, size,
+    AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, MouseButton, Pixels,
+    SharedString, Size, point, px, size,
 };
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::{self, Page as _, soundpad::SoundpadPage};
@@ -90,8 +91,8 @@ const STREAM: [Pad; 14] = [
 ];
 const GAMES: [Pad; 3] = [
     ("Victory horns", "🎺", "", 6.0, "", PlayMode::Toggle),
-    ("Respawn", "👻", "", 1.2, "", PlayMode::Overlap),
-    ("Horn section", "", "", 3.0, "", PlayMode::Overlap),
+    ("Respawn", "👻", "#ffffff", 1.2, "", PlayMode::Overlap),
+    ("Horn section", "", "#000000", 3.0, "", PlayMode::Overlap),
 ];
 
 fn main() -> Done {
@@ -184,7 +185,40 @@ fn empty_and_full(out: &Path) -> Done {
 
     shot.press(cx, &["escape", "escape", mod_key!("f"), "h", "o", "r", "n"])?;
     shot.save(cx, out, "soundpad-search")?;
+    shot.press(cx, &["escape", mod_key!("f"), "f", "a", "i", "l"])?;
+    shot.save(cx, out, "soundpad-tag-search")?;
     shot.press(cx, &["escape"])?;
+
+    // More pads in a row than there is room for, with keys of any length.
+    let stream = pad.library(|library| library.current_board().id.clone());
+    pad.edit_library(|library| library.update_board(&stream, |board| board.columns = Some(8)))?;
+    pad.trigger(&find("Quack")?)?;
+    pad.trigger(&find("Rain")?)?;
+    app.services
+        .settings
+        .set_value("soundpad.microphone_volume", 0.6)?;
+    std::thread::sleep(Duration::from_millis(600));
+    let (from, to) = (find("Sad trombone")?, find("Door bell")?);
+    cx.update_window(shot.window, |_, window, cx| {
+        window.render_frame(cx);
+        let from = window.find(SharedString::from(format!("sound-{from}")));
+        let to = window.find(SharedString::from(format!("sound-{to}")));
+        let to = to.bounds().origin + point(px(8.0), px(20.0));
+        window.pointer_down(from.bounds().center(), MouseButton::Left, cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+    })?;
+    shot.save(cx, out, "soundpad-dense")?;
+    cx.update_window(shot.window, |_, window, cx| {
+        window.pointer_up(point(px(700.0), px(600.0)), MouseButton::Left, cx);
+    })?;
+    pad.stop_all();
+    pad.edit_library(|library| library.update_board(&stream, |board| board.columns = None))?;
+
+    app.services.settings.set_value("audio.enabled", false)?;
+    shot.save(cx, out, "soundpad-mixer-off")?;
+    app.services.settings.set_value("audio.enabled", true)?;
+    shot.wait(cx)?;
 
     let bad = folder.path().join("files/Voice memo.mp3");
     std::fs::write(&bad, "this is not a sound")?;
@@ -213,6 +247,9 @@ fn empty_and_full(out: &Path) -> Done {
             page.open_details(&trombone, window, cx);
         })?;
     shot.save(cx, out, "soundpad-details")?;
+    shot.click(cx, "emoji-button")?;
+    shot.press(cx, &["tab", "tab", "tab", "down", "right"])?;
+    shot.save(cx, out, "soundpad-emoji")?;
     shot.close(cx)?;
 
     // The smallest window, and the largest interface in it.
@@ -221,6 +258,9 @@ fn empty_and_full(out: &Path) -> Done {
     pad.trigger(&find("Applause")?)?;
     std::thread::sleep(Duration::from_millis(900));
     shot.save(cx, out, "soundpad-narrow")?;
+    shot.click(cx, "volumes-button")?;
+    shot.save(cx, out, "soundpad-narrow-volumes")?;
+    shot.press(cx, &["escape"])?;
     shot.page
         .update_in_window(cx, shot.window, |page, window, cx| {
             page.open_details(&trombone, window, cx);
@@ -285,7 +325,10 @@ impl Shot {
             cx.new(|cx| Root::new(view, window, cx))
         })?;
         let window = AnyWindowHandle::from(window);
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        })?;
         let main = main.ok_or("the window has no view")?;
         let page = cx.update(|cx| main.read(cx).current_view());
         let page = page.ok_or("no page is open")?.downcast::<SoundpadPage>();
@@ -307,14 +350,19 @@ impl Shot {
         Ok(())
     }
 
-    fn save(&mut self, cx: &mut HeadlessAppContext, out: &Path, name: &str) -> Done {
-        // Lets threads answer, and short motions end.
+    /// Lets threads answer, and short motions end.
+    fn wait(&mut self, cx: &mut HeadlessAppContext) -> Done {
         for _ in 0..15 {
             std::thread::sleep(Duration::from_millis(20));
             cx.advance_clock(Duration::from_millis(20));
             cx.run_until_parked();
             cx.update_window(self.window, |_, window, cx| window.render_frame(cx))?;
         }
+        Ok(())
+    }
+
+    fn save(&mut self, cx: &mut HeadlessAppContext, out: &Path, name: &str) -> Done {
+        self.wait(cx)?;
         let image = cx.capture_screenshot(self.window)?;
         image.save(out.join(format!("{name}.png")))?;
         println!("{name}");

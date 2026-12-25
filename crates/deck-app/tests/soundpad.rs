@@ -9,7 +9,8 @@ use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, MouseButton,
-    PlatformInput, SharedString, TestAppContext, Window,
+    MouseDownEvent, MouseUpEvent, PlatformInput, SharedString, TestAppContext, VisualTestContext,
+    Window,
 };
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::soundpad::SoundpadPage;
@@ -74,7 +75,8 @@ impl<'a> Test<'a> {
             app,
             folder,
         };
-        test.act(|_, _| {});
+        // Only an active window tells of what gets and loses the keyboard.
+        test.act(|window, _| window.activate_window());
         test
     }
 
@@ -638,12 +640,33 @@ fn volumes_are_kept_and_follow_the_settings(cx: &mut TestAppContext) {
     let volume = |settings: &SettingsStore| settings.get::<SoundpadSettings>().microphone_volume;
     test.act(|window, cx| {
         let row = window.find("What others hear").bounds();
-        // The slider begins behind the icon.
-        let place = gpui_kit::point(row.left() + gpui_kit::px(34.0), row.center().y);
+        // The slider begins behind the name, and ends the row.
+        let place = gpui_kit::point(row.right() - gpui_kit::px(110.0), row.center().y);
         window.drag(place, place, cx);
     });
     let quieter = volume(&settings);
-    assert!(quieter < 0.5, "{quieter}");
+    assert!(quieter < 0.9, "{quieter}");
+    // A double click leads back to 100 %.
+    test.act(|window, cx| {
+        let position = window.find("What others hear").bounds().center();
+        for event in [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 2,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 2,
+                ..Default::default()
+            }),
+        ] {
+            window.dispatch_event(event, cx);
+        }
+    });
+    assert_eq!(volume(&settings), 1.0);
 }
 
 #[gpui_kit::test]
@@ -678,4 +701,318 @@ fn a_broken_library_is_explained(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert!(text.unwrap().contains("library.json"));
+    let requests = app.requests.clone();
+    cx.update_window(window, |_, window, cx| {
+        window.click("show-list", cx);
+        window.click("restart", cx);
+        // Before the application itself takes it.
+        assert!(
+            requests
+                .try_iter()
+                .any(|request| matches!(request, Request::Restart))
+        );
+    })
+    .unwrap();
+    let opened = app.opened.clone();
+    settle(cx, "showing the file", |_| {
+        opened
+            .list()
+            .iter()
+            .any(|path| path.ends_with("library.json"))
+    });
+}
+
+#[gpui_kit::test]
+fn no_held_pad_is_forgotten(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["A", "B"]);
+    test.set_mode("A", PlayMode::Hold);
+    test.set_mode("B", PlayMode::Hold);
+    let is_silent = |pad: &Soundpad| pad.player().voices().is_empty();
+
+    // The keyboard goes to the tabs while the key is down.
+    test.act(|window, cx| window.key_down("space", false, cx));
+    assert_eq!(test.voices(), 1);
+    test.press(&["up"]);
+    test.act(|window, cx| window.key_up("space", cx));
+    test.wait("silence after leaving the grid", is_silent);
+
+    // Two keys hold two pads, and neither is at its pad when it goes up.
+    test.press(&["down", "home"]);
+    test.act(|window, cx| window.key_down("space", false, cx));
+    test.press(&["right"]);
+    test.act(|window, cx| window.key_down("enter", false, cx));
+    test.wait("both", |pad| pad.player().voices().len() == 2);
+    test.act(|window, cx| window.key_up("space", cx));
+    let b = test.id("B");
+    test.wait("only the second", |pad| {
+        let voices = pad.player().voices();
+        voices.len() == 1 && voices[0].sound == b
+    });
+    test.act(|window, cx| window.key_up("enter", cx));
+    test.wait("silence", is_silent);
+}
+
+#[gpui_kit::test]
+fn a_pad_can_be_held_again_after_stopping_everything(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["A"]);
+    test.set_mode("A", PlayMode::Hold);
+    test.act(|window, cx| window.key_down("space", false, cx));
+    assert_eq!(test.voices(), 1);
+    test.wait_for_page("playing", |page| page.playing_count() == 1);
+    test.press(&["escape"]);
+    test.wait("silence", |pad| pad.player().voices().is_empty());
+    test.act(|window, cx| window.key_up("space", cx));
+    test.act(|window, cx| window.key_down("space", false, cx));
+    test.wait("playing again", |pad| pad.player().voices().len() == 1);
+}
+
+#[gpui_kit::test]
+fn quick_changes_are_not_lost_to_older_news(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn", "Bell"]);
+    test.press(&["e"]);
+    test.wait_to_see("trim-start");
+    test.click("trim-start");
+    let before = test.sound("Horn").trim_start;
+    let bell = test.id("Bell");
+    for round in 0..20_u32 {
+        let pad = test.pad.clone();
+        let bell = bell.clone();
+        test.cx
+            .update_window(test.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("right", cx);
+                // Tells the page of a library without the change that still waits.
+                pad.edit_library(|library| {
+                    library.update_sound(&bell, |sound| sound.name = format!("Bell {round}"))
+                })
+                .unwrap();
+            })
+            .unwrap();
+        for _ in 0..round % 6 {
+            test.cx.executor().tick();
+        }
+    }
+    test.act(|_, _| {});
+    let moved = test.sound("Horn").trim_start - before;
+    assert_eq!(moved, Duration::from_millis(200));
+}
+
+#[gpui_kit::test]
+fn a_typed_board_name_is_kept(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn"]);
+    test.click("add-board");
+    test.wait_to_see("board-name");
+    test.type_text("Games");
+    test.press(&[mod_key!("n")]);
+    test.wait("the third board", |pad| pad.boards().len() == 3);
+    assert_eq!(test.boards()[..2], ["Sounds", "Games"]);
+
+    test.wait_to_see("board-name");
+    test.type_text("Stream");
+    let Test {
+        page,
+        pad,
+        window,
+        cx,
+        ..
+    } = test;
+    drop(page);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    settle(cx, "the name", |_| {
+        pad.boards().iter().any(|board| board.name == "Stream")
+    });
+}
+
+#[gpui_kit::test]
+fn files_that_leave_are_forgotten(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["A", "B"]);
+    let file = write(&test.files(), "One.wav", 0.5);
+    let position = gpui_kit::point(gpui_kit::px(600.0), gpui_kit::px(400.0));
+    let send = |test: &mut Test, event: FileDropEvent| {
+        test.act(|window, cx| {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        });
+    };
+    let paths = ExternalPaths([file].into_iter().collect());
+    send(&mut test, FileDropEvent::Entered { position, paths });
+    send(&mut test, FileDropEvent::Pending { position });
+    assert!(test.shows("drop-files"));
+    send(&mut test, FileDropEvent::Exited);
+    assert!(!test.shows("drop-files"));
+
+    // Nor are they there when a pad is dragged.
+    let (a, b) = (test.pad_of("A"), test.pad_of("B"));
+    test.act(|window, cx| {
+        let from = window.find(a).bounds().center();
+        let to = window.find(b).bounds().center();
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(from + (to - from) * 0.5, Some(MouseButton::Left), cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+    });
+    assert!(!test.shows("drop-files"));
+}
+
+#[gpui_kit::test]
+fn an_import_is_finished_after_the_window_is_closed(cx: &mut TestAppContext) {
+    let test = Test::new(cx);
+    let one = write(&test.files(), "One.wav", 5.0);
+    let two = write(&test.files(), "Two.wav", 5.0);
+    let page = test.page.clone();
+    test.cx
+        .update_window(test.window, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.import(vec![one], cx);
+                page.import(vec![two], cx);
+            });
+            window.remove_window();
+        })
+        .unwrap();
+    let Test {
+        page: view, pad, ..
+    } = test;
+    drop((page, view));
+    settle(cx, "both imports", |_| {
+        pad.library(|library| library.sounds().count()) == 2
+    });
+}
+
+#[gpui_kit::test]
+fn the_keyboard_never_leaves_what_is_seen_of_the_panel(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn"]);
+    // The tabs and the grid are places of their own for Tab.
+    for id in ["boards", "sounds"] {
+        let mut there = false;
+        for _ in 0..40 {
+            test.press(&["tab"]);
+            test.act(|window, _| there = window.find(id).focused() == Some(true));
+            if there {
+                break;
+            }
+        }
+        assert!(there, "Tab does not lead to {id}");
+    }
+    let window = test.window;
+    VisualTestContext::from_window(window, test.cx)
+        .simulate_resize(gpui_kit::size(gpui_kit::px(1080.0), gpui_kit::px(560.0)));
+    test.press(&["e"]);
+    test.wait_to_see("trim-start");
+    let mut reached = Vec::new();
+    for _ in 0..60 {
+        test.press(&["tab"]);
+        test.act(|window, _| {
+            let panel = window.find("sound-details").bounds();
+            for id in ["trim-end-time", "preview", "loop", "color", "tag-field"] {
+                let control = window.find(id);
+                if control.focused() == Some(true) {
+                    let bounds = control.bounds();
+                    assert!(
+                        bounds.top() >= panel.top() && bounds.bottom() <= panel.bottom(),
+                        "{id} is at {bounds:?}, the panel at {panel:?}"
+                    );
+                    reached.push(id);
+                }
+            }
+        });
+        if reached.last() == Some(&"tag-field") {
+            break;
+        }
+    }
+    assert_eq!(
+        reached,
+        ["trim-end-time", "preview", "loop", "color", "tag-field"]
+    );
+}
+
+#[gpui_kit::test]
+fn a_mixer_that_is_off_is_not_called_audible(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn"]);
+    let settings = test.app.services.settings.clone();
+    settings.set_value("audio.enabled", false).unwrap();
+    test.wait_to_see("no-mixer");
+    let mut status = None;
+    test.act(|window, _| {
+        status = (window.find("microphone-status").label()).map(str::to_owned);
+        assert!(window.try_find("microphone-why").is_none());
+    });
+    assert!(status.unwrap().starts_with("Nobody hears sounds"));
+    test.click("way-out");
+    let window = test.window;
+    settle(test.cx, "the mixer", |cx| {
+        let gone = cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("no-mixer").is_none()
+        });
+        gone.unwrap()
+    });
+}
+
+#[gpui_kit::test]
+fn times_are_typed(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn"]);
+    test.press(&["e"]);
+    test.wait_to_see("trim-start");
+    let type_time = |test: &mut Test, id: &'static str, text: &str| {
+        test.click(id);
+        test.press(&[mod_key!("a")]);
+        test.type_text(text);
+        test.press(&["enter"]);
+    };
+    type_time(&mut test, "trim-start-time", "1.5");
+    type_time(&mut test, "trim-end-time", "0:04");
+    // None of these is a time.
+    type_time(&mut test, "trim-start-time", "soon");
+    type_time(&mut test, "fade-in-time", "0.25");
+    let sound = test.sound("Horn");
+    assert_eq!(sound.trim_start, Duration::from_millis(1500));
+    assert_eq!(sound.trim_end, Some(Duration::from_secs(4)));
+    assert_eq!(sound.fade_in, Duration::from_millis(250));
+}
+
+#[gpui_kit::test]
+fn an_emoji_is_chosen_by_keyboard(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Horn"]);
+    test.press(&["e"]);
+    test.click("emoji-button");
+    for _ in 0..6 {
+        test.press(&["tab"]);
+        let mut there = false;
+        test.act(|window, _| {
+            there = window.find("emoji-grid").focused() == Some(true);
+        });
+        if there {
+            break;
+        }
+    }
+    test.press(&["down", "right", "enter"]);
+    test.wait("the emoji", |pad| {
+        pad.library(|library| library.current_board().sounds[0].icon.is_some())
+    });
+    assert!(!test.shows("emoji-grid"));
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_can_play_held_pads_and_trim(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Drums"]);
+    test.set_mode("Drums", PlayMode::Hold);
+    test.press(&["e"]);
+    test.wait_to_see("trim-start");
+    let window = test.window;
+    VisualTestContext::from_window(window, test.cx).simulate_accessibility_activation();
+    let mut tree = None;
+    test.act(|window, _| tree = window.debug_a11y_tree_json());
+    let tree = tree.unwrap();
+    let actions = |id: &str| {
+        // From its name in the tree to the end of its list of actions.
+        let (_, node) = tree.split_once(&format!("Name(\\\"{id}\\\")")).unwrap();
+        let (_, actions) = node.split_once("\"on_action\": [").unwrap();
+        actions.split_once(']').unwrap().0.to_owned()
+    };
+    assert!(actions(&test.pad_of("Drums")).contains("Click"));
+    for handle in ["trim-start", "fade-in", "fade-out", "trim-end"] {
+        let actions = actions(handle);
+        for action in ["Increment", "Decrement", "SetValue"] {
+            assert!(actions.contains(action), "{handle}: {actions}");
+        }
+    }
 }
