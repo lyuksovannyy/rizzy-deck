@@ -10,7 +10,7 @@
 use deck_core::accent::Accent;
 use deck_core::command::Invocation;
 use deck_core::keys::{Key, Modifiers, MouseButton};
-use deck_core::settings::Appearance;
+use deck_core::settings::{Appearance, Theme};
 use deck_core::shortcut::Trigger;
 use deck_macros::{
     Action, ActionPath, AppFilter, Macro, MacroId, MoveTarget, PathSegment, Phase, RepeatCount,
@@ -33,6 +33,7 @@ type Failure = Box<dyn Error>;
 
 const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
 const TALL: Size<Pixels> = size(px(1080.0), px(1040.0));
+const NARROW_TALL: Size<Pixels> = size(px(820.0), px(1600.0));
 /// The smallest window, which at the largest interface scale leaves the page 350 design pixels.
 const SMALLEST: Size<Pixels> = size(px(820.0), px(520.0));
 
@@ -72,6 +73,36 @@ fn main() -> Result<(), Failure> {
             });
         }
     })?;
+    stage.shoot("macros-key", TALL, |page, window, cx| {
+        open(page, "keys", window, cx);
+        if let Some(editor) = page.read(cx).editor().cloned() {
+            editor.update(cx, |editor, cx| {
+                editor.select(Some(ActionPath::top(Phase::Press, 0)), true, window, cx);
+            });
+        }
+    })?;
+    stage.shoot("macros-trigger", TALL, |page, window, cx| {
+        open(page, "burst", window, cx);
+        window.render_frame(cx);
+        window.click("trigger-summary", cx);
+    })?;
+    let shown = stage.open(WINDOW)?;
+    stage.act(&shown, |page, window, cx| {
+        open(page, "hello", window, cx);
+        window.render_frame(cx);
+        window.click("macro-name", cx);
+    })?;
+    // Tab shows where the keyboard is.
+    stage.act(&shown, |_, window, cx| window.press("shift-tab", cx))?;
+    stage.act(&shown, |_, window, cx| window.press("tab", cx))?;
+    stage.save(shown, "macros-name")?;
+    let shown = stage.open(WINDOW)?;
+    stage.act(&shown, |page, window, cx| {
+        open(page, "hello", window, cx);
+        window.render_frame(cx);
+        window.click("keys-hint", cx);
+    })?;
+    stage.save(shown, "macros-keys-list")?;
     stage.record("macros-record")?;
     stage.wear(Appearance {
         accent: Accent::Orange,
@@ -79,6 +110,14 @@ fn main() -> Result<(), Failure> {
         ..Default::default()
     })?;
     stage.running("macros-orange")?;
+    stage.wear(Appearance {
+        theme: Theme::Light,
+        glass: false,
+        ..Default::default()
+    })?;
+    stage.shoot("macros-light", WINDOW, |page, window, cx| {
+        select(page, "burst", 1, window, cx);
+    })?;
     stage.wear(Appearance {
         glass: false,
         ui_scale: 2.0,
@@ -88,10 +127,39 @@ fn main() -> Result<(), Failure> {
     stage.shoot("macros-narrow-editor", SMALLEST, |page, window, cx| {
         open(page, "burst", window, cx);
     })?;
+    stage.shoot("macros-narrow-keys", SMALLEST, |page, window, cx| {
+        open(page, "burst", window, cx);
+        window.render_frame(cx);
+        window.click("keys-hint", cx);
+    })?;
+    stage.shoot("macros-narrow-form", NARROW_TALL, |page, window, cx| {
+        open(page, "keys", window, cx);
+        if let Some(editor) = page.read(cx).editor().cloned() {
+            editor.update(cx, |editor, cx| {
+                editor.select(Some(ActionPath::top(Phase::Press, 0)), true, window, cx);
+            });
+        }
+    })?;
+    stage.wear(Appearance {
+        glass: false,
+        ..Default::default()
+    })?;
+    for makro in more() {
+        stage.app.services.macros.save(makro)?;
+    }
+    stage.wait();
+    stage.shoot("macros-many", WINDOW, |page, window, cx| {
+        open(page, "m04", window, cx);
+    })?;
     drop(stage);
 
     // A file where the folder with the macros should be.
-    let mut stage = Stage::new(&out, |folder| {
+    // A plain name, because the page shows it.
+    let plain = tempfile::Builder::new()
+        .prefix("rizzy-deck")
+        .rand_bytes(0)
+        .tempdir()?;
+    let mut stage = Stage::at(plain, &out, |folder| {
         let place = folder.join("data").join("macros");
         std::fs::create_dir_all(place.parent().ok_or("no folder")?)?;
         Ok(std::fs::write(place, "in the way")?)
@@ -216,7 +284,65 @@ fn library() -> Vec<Macro> {
         },
     ];
     mute.enabled = false;
-    vec![burst, talk, hello, mute]
+
+    let mut keys = makro("keys", "Copy and paste", "F14", once);
+    let modifiers = Modifiers::CTRL;
+    keys.press = vec![
+        Action::KeyTap {
+            key: Key::C,
+            modifiers,
+            hold_ms: None,
+        },
+        wait(120, None),
+        Action::KeyTap {
+            key: Key::V,
+            modifiers,
+            hold_ms: None,
+        },
+    ];
+    vec![burst, talk, hello, mute, keys]
+}
+
+/// Enough macros to scroll, with a long name and many keys among them.
+fn more() -> Vec<Macro> {
+    let names = [
+        "Accept the next trade",
+        "Boss timer",
+        "Clear the chat",
+        "Deafen on Discord",
+        "Every window on the left monitor, then the browser",
+        "Fish until stopped",
+        "Go to the office scene",
+        "Heal the party",
+        "Inventory",
+        "Jump and shoot",
+        "Kick off the stream",
+        "Lights",
+        "Mark this moment",
+    ];
+    let named = |(index, name): (usize, &str)| {
+        let mut makro = Macro::new(name);
+        makro.id = MacroId::new(format!("m{index:02}"));
+        let keys = match index {
+            4 => "Ctrl+Alt+Shift+Meta+F12".to_owned(),
+            2 => String::new(),
+            _ => format!("Alt+F{}", index + 1),
+        };
+        makro.trigger.shortcut = keys.parse().ok();
+        if index == 5 {
+            makro.trigger.mode = TriggerMode::Toggle;
+        }
+        if index == 4 {
+            makro.target_apps.allow = vec!["firefox".into(), "code".into()];
+        }
+        makro.enabled = index != 7;
+        makro.press = vec![Action::Delay {
+            ms: 50,
+            max_ms: None,
+        }];
+        makro
+    };
+    names.into_iter().enumerate().map(named).collect()
 }
 
 struct Stage {
@@ -231,7 +357,14 @@ impl Stage {
         out: &Path,
         prepare: impl FnOnce(&Path) -> Result<(), Failure>,
     ) -> Result<Self, Failure> {
-        let folder = tempfile::tempdir()?;
+        Self::at(tempfile::tempdir()?, out, prepare)
+    }
+
+    fn at(
+        folder: tempfile::TempDir,
+        out: &Path,
+        prepare: impl FnOnce(&Path) -> Result<(), Failure>,
+    ) -> Result<Self, Failure> {
         prepare(folder.path())?;
         let mut app = Headless::prepare(folder.path())?;
         app.services.settings.set(&Appearance {
