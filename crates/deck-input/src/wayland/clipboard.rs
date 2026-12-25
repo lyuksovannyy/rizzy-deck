@@ -400,6 +400,28 @@ pub(crate) fn check() -> Result<()> {
     Clipboard::open().map(drop)
 }
 
+/// Copies the text. It stays on the clipboard until something else is copied or this process ends;
+/// see the [module](self) documentation.
+pub(crate) fn copy(text: &str) -> Result<()> {
+    let mut clipboard = Clipboard::open()?;
+    clipboard.set(text_content(text));
+    // An error of the compositor shows here.
+    let state = &mut clipboard.state;
+    clipboard.queue.roundtrip(state).map_err(error)?;
+    std::thread::Builder::new()
+        .name("deck-clipboard".into())
+        .spawn(move || clipboard.serve())
+        .map_err(|error| InputError::os("starting a thread for the clipboard", error))?;
+    Ok(())
+}
+
+fn text_content(text: &str) -> Vec<(String, Vec<u8>)> {
+    TEXT_TYPES
+        .iter()
+        .map(|mime| (mime.to_string(), text.into()))
+        .collect()
+}
+
 /// Pastes the text into the focused application. `press` presses the paste shortcut.
 pub(crate) fn paste(
     text: &str,
@@ -408,10 +430,7 @@ pub(crate) fn paste(
 ) -> Result<()> {
     let mut clipboard = Clipboard::open()?;
     let old = clipboard.save()?;
-    let mut content: Vec<(String, Vec<u8>)> = TEXT_TYPES
-        .iter()
-        .map(|mime| (mime.to_string(), text.into()))
-        .collect();
+    let mut content = text_content(text);
     content.push((SECRET.0.into(), SECRET.1.into()));
     clipboard.set(content);
     clipboard.dispatch(Some(Instant::now() + MANAGER_PAUSE), |_| false)?;
@@ -464,6 +483,16 @@ pub(crate) fn paste(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replaces the clipboard of the session.
+    #[test]
+    #[ignore = "needs a Wayland session with data control"]
+    fn copies_without_a_window() {
+        copy("copied by a test").unwrap();
+        let saved = Clipboard::open().unwrap().save().unwrap();
+        let text = saved.iter().find(|(mime, _)| mime == "text/plain");
+        assert_eq!(text.unwrap().1, b"copied by a test");
+    }
 
     #[test]
     fn pipes_are_read_to_the_end_or_the_limit() {

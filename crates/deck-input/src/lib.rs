@@ -77,3 +77,24 @@ pub use simulate::{
     TextMethod, TextOptions, open as open_simulator,
 };
 pub use window::{FocusedWindow, WindowEvents, WindowWatcher, open as open_watcher};
+
+/// Copies text from a process that has no focused window, which Wayland refuses to an ordinary
+/// client. Uses the data control protocol; the text stays until something else is copied or this
+/// process ends. Blocks for a moment.
+///
+/// # Errors
+///
+/// [`InputError::Unsupported`] outside of a Wayland session, where every process may use the
+/// clipboard in the usual way of the GUI toolkit, and on compositors without data control (GNOME).
+pub fn copy_without_focus(text: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if session::Session::from_env().wayland {
+        return wayland::clipboard::copy(text);
+    }
+    let _ = text;
+    Err(deck_core::platform::PlatformError::unsupported(
+        "Data control",
+        "it belongs to Wayland; use the clipboard of the GUI toolkit",
+    )
+    .into())
+}
