@@ -1,0 +1,524 @@
+//! The window around an open ring.
+//!
+//! It never gets the keyboard: the focused application, often a game, keeps every key that is
+//! down, and the shortcut that opened the menu is let go of there as well. It comes in two sizes:
+//!
+//! - While the mouse is captured, as large as the ring and transparent to the pointer. The window
+//!   underneath does not even notice that something is above it.
+//! - Otherwise, as large as the screen. It then takes the motion, the wheel and the clicks that
+//!   would go to the window underneath. A game that has locked the pointer still sees its motion.
+//!
+//! | System | How |
+//! |---|---|
+//! | Wayland with layers (KDE Plasma, Hyprland, Sway, COSMIC) | a layer above everything, full screen windows included, without the keyboard and with an empty input region |
+//! | Wayland without (GNOME) | a normal window, which the desktop places and may focus |
+//! | X11, Windows, macOS | a popup that is not activated. Clicks do not pass through it. Not run on these yet |
+
+use super::ring::{self, Look, Motion};
+use crate::bridge;
+use crate::services::Services;
+use crate::services::radial::{OpenMenu, Placement, RadialNews};
+use crate::shell::APP_ID;
+use crate::theme::Tokens;
+use deck_core::keys::MouseButton as DeckButton;
+use deck_radial::geometry::keep_on_screen;
+use deck_radial::{Rect, SessionEvent};
+use gpui_kit::*;
+use std::time::Duration;
+
+/// How long a ring takes to appear, and a page to come in.
+const APPEAR: Duration = Duration::from_millis(140);
+/// What a notch of the wheel is in GPUI's lines.
+const LINES: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
+/// How far a touchpad scrolls for one page, in pixels.
+const PAGE: f32 = 60.0;
+
+/// The open overlay.
+#[derive(Default)]
+struct Overlay(Slot);
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Closed,
+    /// The window is on its way, and what happened to the menu since.
+    Opening(u64, Vec<RadialNews>),
+    Open(WindowHandle<OverlayView>),
+}
+
+impl Global for Overlay {}
+
+/// Shows and closes the overlay as the service says.
+pub(super) fn install(cx: &mut App) {
+    cx.set_global(Overlay::default());
+    let news = Services::global(cx).radial.news();
+    bridge::deliver_to_app(news, cx, |news, cx| {
+        for news in news {
+            follow(news, cx);
+        }
+    })
+    .detach();
+}
+
+fn follow(news: RadialNews, cx: &mut App) {
+    match news {
+        RadialNews::Opened(menu) => open(*menu, cx),
+        RadialNews::Closed(_) => close(cx),
+        change => match &mut cx.global_mut::<Overlay>().0 {
+            Slot::Closed => {}
+            Slot::Opening(_, missed) => missed.push(change),
+            Slot::Open(window) => {
+                // Fails when the desktop closed the window first.
+                let _ = window
+                    .clone()
+                    .update(cx, |view, _, cx| view.follow(&change, cx));
+            }
+        },
+    }
+}
+
+fn close(cx: &mut App) {
+    if let Slot::Open(window) = std::mem::take(&mut cx.global_mut::<Overlay>().0) {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+fn open(menu: OpenMenu, cx: &mut App) {
+    close(cx);
+    let session = menu.session;
+    cx.global_mut::<Overlay>().0 = Slot::Opening(session, Vec::new());
+    cx.spawn(async move |cx| {
+        for frame in cx.update(|cx| frames(&menu, cx)) {
+            let opened = cx.update(|cx| open_window(&menu, &frame, cx)).await;
+            let window = match opened {
+                Ok(window) => window,
+                Err(error) => {
+                    log::warn!("a radial menu did not open as {:?}: {error:#}", frame.kind);
+                    continue;
+                }
+            };
+            cx.update(|cx| {
+                let slot = &mut cx.global_mut::<Overlay>().0;
+                match slot {
+                    Slot::Opening(current, missed) if *current == session => {
+                        let missed = std::mem::take(missed);
+                        *slot = Slot::Open(window);
+                        for news in missed {
+                            follow(news, cx);
+                        }
+                    }
+                    // Closed meanwhile, or another menu opened.
+                    _ => {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+            });
+            return;
+        }
+        cx.update(|cx| {
+            let slot = &mut cx.global_mut::<Overlay>().0;
+            if matches!(slot, Slot::Opening(current, _) if *current == session) {
+                *slot = Slot::Closed;
+                // Nobody should pick from a menu that cannot be seen.
+                let services = Services::global(cx);
+                let _ = services.radial.cancel();
+                (services.notify).error("The radial menu did not open", "no window could be made");
+            }
+        });
+    })
+    .detach();
+}
+
+/// A window to try.
+struct Frame {
+    kind: WindowKind,
+    display: Option<DisplayId>,
+    bounds: Bounds<Pixels>,
+    /// The middle of the ring in the window. `None` is the middle of the window.
+    center: Option<gpui_kit::Point<Pixels>>,
+    is_click_through: bool,
+}
+
+/// The middle of the ring on the screen, seen from its corner, so that all of the ring is on it.
+fn center_on(placement: &Placement, area: Rect, reach: f64) -> gpui_kit::Point<Pixels> {
+    let wanted = placement.center.unwrap_or(area.center());
+    let center = keep_on_screen(wanted, reach, area);
+    point(
+        px((center.x - area.x) as f32),
+        px((center.y - area.y) as f32),
+    )
+}
+
+/// What to try, best first.
+fn frames(menu: &OpenMenu, cx: &App) -> Vec<Frame> {
+    let reach = ring::reach(&menu.menu.appearance);
+    #[cfg(target_os = "linux")]
+    if cx.compositor_name() == "Wayland" {
+        return wayland_frames(menu, reach, cx);
+    }
+    vec![popup_frame(menu, reach, cx)]
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_frames(menu: &OpenMenu, reach: f64, cx: &App) -> Vec<Frame> {
+    use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+
+    // By name: what GPUI says about the place and the size of a Wayland display is wrong as soon
+    // as one is scaled (gpui-fast-linux 0.1.24). The names are how it makes the ids.
+    let screen = menu.placement.screen.as_ref().and_then(|screen| {
+        let wanted = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, screen.name.as_bytes());
+        let displays = cx.displays();
+        let display = (displays.iter()).find(|display| display.uuid().ok() == Some(wanted))?;
+        Some((display.id(), screen.bounds))
+    });
+    let layer = |anchor, margin| {
+        WindowKind::LayerShell(LayerShellOptions {
+            namespace: format!("{APP_ID}-radial"),
+            layer: Layer::Overlay,
+            anchor,
+            margin,
+            // Over panels as well.
+            exclusive_zone: Some(px(-1.0)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..Default::default()
+        })
+    };
+    let side = px(2.0 * reach as f32);
+    let square = Bounds::new(Point::default(), size(side, side));
+    let center = screen.map(|(_, area)| center_on(&menu.placement, area, reach));
+    let display = screen.map(|(id, _)| id);
+    let best = if menu.needs_pointer {
+        // Anchored to every edge, the desktop makes it as large as the screen.
+        let area = screen.map_or(square.size, |(_, area)| {
+            size(px(area.width as f32), px(area.height as f32))
+        });
+        Frame {
+            kind: layer(Anchor::all(), None),
+            display,
+            bounds: Bounds::new(Point::default(), area),
+            center,
+            is_click_through: false,
+        }
+    } else {
+        // Anchored nowhere is centered.
+        let (anchor, margin) = match center {
+            Some(center) => {
+                let margin = (
+                    center.y - side / 2.0,
+                    px(0.0),
+                    px(0.0),
+                    center.x - side / 2.0,
+                );
+                (Anchor::TOP | Anchor::LEFT, Some(margin))
+            }
+            None => (Anchor::empty(), None),
+        };
+        Frame {
+            kind: layer(anchor, margin),
+            display,
+            bounds: square,
+            center: None,
+            is_click_through: true,
+        }
+    };
+    let normal = Frame {
+        kind: WindowKind::Normal,
+        display: None,
+        bounds: square,
+        center: None,
+        is_click_through: !menu.needs_pointer,
+    };
+    vec![best, normal]
+}
+
+/// A popup as large as the ring, or as the screen.
+fn popup_frame(menu: &OpenMenu, reach: f64, cx: &App) -> Frame {
+    let wanted = menu.placement.center.map(|at| {
+        let scale = crate::system::native_window::desktop_scale(at.x, at.y);
+        deck_radial::Point::new(at.x / scale, at.y / scale)
+    });
+    let area_of = |display: &dyn PlatformDisplay| {
+        let bounds = display.bounds();
+        Rect::new(
+            bounds.origin.x.into(),
+            bounds.origin.y.into(),
+            bounds.size.width.into(),
+            bounds.size.height.into(),
+        )
+    };
+    let displays = cx.displays();
+    let display = wanted
+        .and_then(|at| {
+            let is_there = |display: &&std::rc::Rc<dyn PlatformDisplay>| {
+                area_of(display.as_ref()).contains(at)
+            };
+            displays.iter().find(is_there).cloned()
+        })
+        .or_else(|| cx.primary_display())
+        .or_else(|| displays.first().cloned());
+    let side = 2.0 * reach;
+    let area = (display.as_ref()).map_or(Rect::new(0.0, 0.0, side, side), |display| {
+        area_of(display.as_ref())
+    });
+    let placement = Placement {
+        center: wanted,
+        screen: None,
+    };
+    let center = center_on(&placement, area, reach);
+    let corner = point(px(area.x as f32), px(area.y as f32));
+    let half = px(reach as f32);
+    let (bounds, center) = if menu.needs_pointer {
+        let room = size(px(area.width as f32), px(area.height as f32));
+        (Bounds::new(corner, room), Some(center))
+    } else {
+        let start = corner + center - point(half, half);
+        (Bounds::new(start, size(half * 2.0, half * 2.0)), None)
+    };
+    Frame {
+        kind: WindowKind::PopUp,
+        display: display.map(|display| display.id()),
+        bounds,
+        center,
+        is_click_through: !menu.needs_pointer,
+    }
+}
+
+fn open_window(
+    menu: &OpenMenu,
+    frame: &Frame,
+    cx: &mut App,
+) -> Task<Result<WindowHandle<OverlayView>>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(frame.bounds)),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: frame.kind.clone(),
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        display_id: frame.display,
+        window_background: WindowBackgroundAppearance::Transparent,
+        app_id: Some(APP_ID.to_owned()),
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    };
+    let view = OverlayView::of(menu, frame.center);
+    let is_click_through = frame.is_click_through;
+    cx.open_window(options, move |window, cx| {
+        window.set_window_title("rizzy-deck radial menu");
+        if is_click_through {
+            window.set_input_region(Some(&[]));
+        }
+        crate::system::native_window::never_activate(window, is_click_through);
+        cx.new(|cx| {
+            // A change of the theme blurs the background of every window, and this one is mostly
+            // empty.
+            cx.observe_global_in::<Tokens>(window, |_, window, _| {
+                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            })
+            .detach();
+            view
+        })
+    })
+}
+
+/// What is in the window.
+pub struct OverlayView {
+    session: u64,
+    look: Look,
+    /// Counts the pages that came in, and says from where the last one did.
+    turns: usize,
+    direction: i8,
+    center: Option<gpui_kit::Point<Pixels>>,
+    needs_pointer: bool,
+}
+
+impl OverlayView {
+    /// The ring of `menu`, with its middle at `center` of the window or in the middle of it.
+    pub fn of(menu: &OpenMenu, center: Option<gpui_kit::Point<Pixels>>) -> Self {
+        Self {
+            session: menu.session,
+            look: Look {
+                menu: menu.menu.clone(),
+                page: menu.page,
+                highlighted: menu.highlighted,
+                selected: None,
+                hovered: None,
+                is_editor: false,
+            },
+            turns: 0,
+            direction: 0,
+            center,
+            needs_pointer: menu.needs_pointer,
+        }
+    }
+
+    /// The page that is shown, and the highlighted slot.
+    pub fn state(&self) -> (usize, Option<usize>) {
+        (self.look.page, self.look.highlighted)
+    }
+
+    fn follow(&mut self, news: &RadialNews, cx: &mut Context<Self>) {
+        match news {
+            RadialNews::Highlight(slot) => self.look.highlighted = *slot,
+            RadialNews::Page { index, direction } => {
+                self.look.page = *index;
+                self.look.highlighted = None;
+                self.direction = *direction;
+                self.turns += 1;
+            }
+            RadialNews::Opened(_) | RadialNews::Closed(_) => return,
+        }
+        cx.notify();
+    }
+
+    fn center(&self, window: &Window) -> gpui_kit::Point<Pixels> {
+        self.center.unwrap_or_else(|| {
+            let size = window.viewport_size();
+            point(size.width / 2.0, size.height / 2.0)
+        })
+    }
+
+    fn report(&self, event: SessionEvent, cx: &App) {
+        Services::global(cx).radial.report(self.session, event);
+    }
+
+    fn listen(&self, root: Stateful<Div>, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let center = self.center(window);
+        let button = |button: MouseButton, event: fn(DeckButton) -> SessionEvent| {
+            let ours = match button {
+                MouseButton::Left => DeckButton::Left,
+                _ => DeckButton::Right,
+            };
+            event(ours)
+        };
+        let mut root = root
+            .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                let at = event.position - center;
+                let at = deck_radial::Point::new(at.x.into(), at.y.into());
+                view.report(SessionEvent::PointerAt(at), cx);
+            }))
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
+                let notches = notches(&event.delta);
+                view.report(SessionEvent::Scrolled(notches), cx);
+            }));
+        for which in [MouseButton::Left, MouseButton::Right] {
+            let pressed = button(which, SessionEvent::ButtonPressed);
+            let released = button(which, SessionEvent::ButtonReleased);
+            root = root
+                .on_mouse_down(
+                    which,
+                    cx.listener(move |view, _, _, cx| view.report(pressed, cx)),
+                )
+                .on_mouse_up(
+                    which,
+                    cx.listener(move |view, _, _, cx| view.report(released, cx)),
+                );
+        }
+        root
+    }
+}
+
+/// How many pages to turn. GPUI counts upwards, menus downwards.
+fn notches(delta: &ScrollDelta) -> f64 {
+    let (x, y) = match delta {
+        ScrollDelta::Pages(pages) => (pages.x, pages.y),
+        ScrollDelta::Lines(lines) => (lines.x / LINES, lines.y / LINES),
+        ScrollDelta::Pixels(pixels) => (f32::from(pixels.x) / PAGE, f32::from(pixels.y) / PAGE),
+    };
+    let larger = if y.abs() >= x.abs() { y } else { x };
+    -f64::from(larger)
+}
+
+impl Render for OverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (look, direction) = (self.look.clone(), self.direction);
+        let half = px(ring::reach(&look.menu.appearance) as f32);
+        let corner = self.center(window) - point(half, half);
+        let place = div()
+            .absolute()
+            .left(corner.x)
+            .top(corner.y)
+            .size(half * 2.0);
+        let is_first = self.turns == 0;
+        let motion = move |progress: f32| {
+            if is_first {
+                Motion {
+                    appear: progress,
+                    ..Motion::default()
+                }
+            } else {
+                Motion {
+                    turn: progress,
+                    direction,
+                    ..Motion::default()
+                }
+            }
+        };
+        let place = if cx.reduce_motion() {
+            place
+                .child(ring::ring(&look, Motion::default(), cx))
+                .into_any_element()
+        } else {
+            let animation = Animation::new(APPEAR).with_easing(ease_out_quint());
+            let id = ElementId::NamedInteger("ring".into(), self.turns as u64);
+            place
+                .with_animation(id, animation, move |place, progress| {
+                    place.child(Animated {
+                        look: look.clone(),
+                        motion: motion(progress),
+                    })
+                })
+                .into_any_element()
+        };
+        let root = div().id("radial").size_full().relative().child(place);
+        if self.needs_pointer {
+            self.listen(root, window, cx)
+        } else {
+            root
+        }
+    }
+}
+
+/// A ring at one moment of its animation.
+#[derive(IntoElement)]
+struct Animated {
+    look: Look,
+    motion: Motion,
+}
+
+impl RenderOnce for Animated {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        ring::ring(&self.look, self.motion, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LINES, PAGE, center_on, notches};
+    use crate::services::radial::Placement;
+    use deck_radial::Rect;
+    use gpui_kit::{ScrollDelta, point, px};
+
+    #[test]
+    fn the_whole_ring_stays_on_its_screen() {
+        let area = Rect::new(2160.0, 0.0, 1280.0, 720.0);
+        let at = |x, y| Placement {
+            center: Some(deck_radial::Point::new(x, y)),
+            screen: None,
+        };
+        let middle = |placement| center_on(&placement, area, 200.0);
+        assert_eq!(middle(at(2800.0, 300.0)), point(px(640.0), px(300.0)));
+        assert_eq!(middle(at(2161.0, 719.0)), point(px(200.0), px(520.0)));
+        assert_eq!(middle(Placement::default()), point(px(640.0), px(360.0)));
+    }
+
+    #[test]
+    fn one_notch_turns_one_page() {
+        let down = ScrollDelta::Lines(point(0.0, -LINES));
+        assert_eq!(notches(&down), 1.0);
+        let swipe = ScrollDelta::Pixels(point(px(PAGE), px(10.0)));
+        assert_eq!(notches(&swipe), -1.0);
+    }
+}

@@ -212,6 +212,8 @@ fn quit(cx: &mut App) {
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
     palette_window::hide(cx);
     main_window::hide(cx);
+    // Fails when it does not run, and then no menu is open.
+    let _ = Services::global(cx).radial.cancel();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(QUIT_DELAY).await;
         cx.update(|cx| cx.quit());

@@ -602,7 +602,7 @@ impl Worker {
         let is_needed = self.settings.enabled && !library.menus.is_empty();
         let options = is_needed.then(|| self.settings.capture_options());
         if options != self.capture_options {
-            let capture: Box<dyn PointerCapture> = match options.clone() {
+            let capture: Box<dyn PointerCapture> = match options {
                 Some(options) => (self.open_capture)(options),
                 None => Box::new(NoCapture),
             };
