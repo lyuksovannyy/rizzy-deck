@@ -1,10 +1,12 @@
 //! The services together, over back ends that touch no device.
 
 use deck_audio::{ChannelConfig, ChannelId, DeviceId, DeviceSelection, MixerConfig, SourceConfig};
+use deck_capture::PickTarget;
 use deck_core::command::{Command, CommandError, Invocation};
 use deck_core::flume::unbounded;
 use deck_core::paths::Paths;
 use deck_core::shortcut::Shortcut;
+use deck_recorder::{FrameRate, RecorderMode, TrackKind};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, AssetSource as _, TestAppContext};
@@ -15,8 +17,8 @@ use rizzy_deck::palette::{
 };
 use rizzy_deck::services::headless::{FakeKeys, Headless, settle};
 use rizzy_deck::services::{
-    AudioNews, AudioSettings, Backends, BindingHealth, ChainTarget, Factory, GlobalKeys,
-    OnConflict, Request, ServiceError, ServiceId, Services, Severity,
+    AudioNews, AudioSettings, Backends, BindingHealth, ChainTarget, Factory, GlobalKeys, Media,
+    OnConflict, Request, ServiceError, ServiceId, Services, Severity, split_source,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -921,4 +923,159 @@ fn commands_that_need_arguments_take_no_shortcut() {
         // The palette and the command line still can.
         assert!(services.commands.get(command.id.as_str()).is_some());
     }
+}
+
+/// A Discord that would answer, and how often it was asked for.
+fn with_discord(app: &Headless) -> (Backends, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let backends = Backends {
+        discord: Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(ServiceError::unavailable(ServiceId::Discord, "a test"))
+        })),
+        ..app.backends()
+    };
+    (backends, asked)
+}
+
+#[test]
+fn nothing_of_discord_is_there_unless_it_is_switched_on() {
+    let folder = tempfile::tempdir().unwrap();
+    let speaks_of_it = |text: &str| {
+        let text = text.to_lowercase();
+        text.contains("discord") || text.contains("sunbird")
+    };
+    for is_on in [false, true] {
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        if is_on {
+            app.offer_discord().unwrap();
+        }
+        let (backends, asked) = with_discord(&app);
+        app.run(backends).unwrap();
+        let services = &app.services;
+        let discord = services.media.discord();
+        assert_eq!(discord.is_offered(), is_on);
+        assert_eq!(asked.load(Ordering::Relaxed), usize::from(is_on));
+        let off = ServiceError::Off(ServiceId::Discord);
+        assert_eq!(discord.status() == Err(off), !is_on);
+
+        let settings = services.settings.all_descriptors();
+        // The switch itself is nowhere, on or off.
+        assert!(!settings.iter().any(|it| it.section == "experimental"));
+        let mut texts: Vec<String> = settings
+            .into_iter()
+            .flat_map(|it| [it.id, it.title, it.description, it.keywords.join(" ")])
+            .collect();
+        for command in services.commands.list() {
+            texts.extend([command.id.to_string(), command.title, command.subtitle]);
+            texts.extend(command.keywords);
+        }
+        for report in services.overview() {
+            texts.extend([report.service.title().to_owned(), report.detail]);
+        }
+        for problem in services.diagnostics.list() {
+            texts.extend([problem.service.title().to_owned(), problem.problem]);
+        }
+        let found: Vec<_> = texts.iter().filter(|text| speaks_of_it(text)).collect();
+        assert_eq!(!found.is_empty(), is_on, "{found:?}");
+    }
+}
+
+#[test]
+fn split_mode_and_its_sources_are_remembered() {
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let app = Headless::start(folder.path()).unwrap();
+        let media = &app.services.media;
+        soon("the list", || {
+            let sources = media.sources();
+            sources
+                .iter()
+                .any(|source| source.info.id.as_str() == "camera:test")
+        });
+        let recorder = app.services.recorder.handle().unwrap();
+        let mut setup = recorder.setup();
+        assert_eq!(setup.mode, RecorderMode::Standard);
+        setup.mode = RecorderMode::Split;
+        setup.split.fps = FrameRate::whole(120);
+        setup.split.sources = ["display:test", "window:test", "camera:test"]
+            .into_iter()
+            .map(|id| {
+                let sources = media.sources();
+                let source = sources.iter().find(|source| source.info.id.as_str() == id);
+                split_source(source.unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(setup.split.sources.len(), 3);
+        recorder.set_setup(setup);
+        soon("the change", || {
+            recorder.setup().mode == RecorderMode::Split
+        });
+    }
+    let app = Headless::start(folder.path()).unwrap();
+    let setup = app.services.recorder.handle().unwrap().setup();
+    assert_eq!(setup.mode, RecorderMode::Split);
+    assert_eq!(setup.split.fps, FrameRate::whole(120));
+    let kinds: Vec<_> = setup.split.sources.iter().map(|it| it.kind()).collect();
+    let expected = [
+        TrackKind::StreamVideo,
+        TrackKind::StreamVideo,
+        TrackKind::CameraVideo,
+    ];
+    assert_eq!(kinds, expected);
+}
+
+#[test]
+fn screens_give_as_many_pictures_as_are_recorded() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let recorder = app.services.recorder.handle().unwrap();
+    let media = &app.services.media;
+    soon("the list", || {
+        let sources = media.sources();
+        sources
+            .iter()
+            .any(|source| source.info.id.as_str() == "display:test")
+    });
+    let screen = media.open_video(&"display:test".into()).unwrap();
+    screen
+        .items()
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap();
+    assert_eq!(app.screens.rates(), [60.0]);
+    // The desktop is asked for some to spare.
+    let picker = Media::new_picker_id(PickTarget::Display);
+    let picked = media.open_video(&picker).unwrap();
+    picked
+        .items()
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap();
+    assert_eq!(app.screens.rates(), [60.0, 75.0]);
+
+    let mut setup = recorder.setup();
+    setup.mode = RecorderMode::Split;
+    setup.split.fps = FrameRate::whole(120);
+    recorder.set_setup(setup.clone());
+    // Both are open, and opened anew without whoever has them noticing.
+    soon("the higher rate", || {
+        let mut rates = app.screens.rates();
+        rates.sort_by(f64::total_cmp);
+        rates == [60.0, 75.0, 120.0, 200.0]
+    });
+    for stream in [&screen, &picked] {
+        while stream.items().try_recv().is_ok() {}
+        stream
+            .items()
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+    }
+    // Fewer are no reason to interrupt anything.
+    setup.mode = RecorderMode::Standard;
+    recorder.set_setup(setup);
+    soon("the change", || {
+        recorder.setup().mode == RecorderMode::Standard
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(app.screens.rates().len(), 4);
 }

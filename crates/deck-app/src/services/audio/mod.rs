@@ -100,7 +100,7 @@ impl Section for AudioSettings {
                     "Off closes every audio device, the microphone included, and removes its \
                      own devices. Applications that played into a channel play on the real output \
                      again. The soundpad and the virtual microphone are silent, and recordings \
-                     have no sound, except for voices of a Discord call.",
+                     have no sound.",
                 )
                 .with_keywords(["microphone", "sound", "engine", "recording"]),
         ]

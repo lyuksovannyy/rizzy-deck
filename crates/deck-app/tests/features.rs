@@ -1,12 +1,14 @@
 //! What pages build on: the seams for them, and the stand-ins for devices.
 
 use deck_capture::{PickTarget, SourceSpec};
+use deck_core::color::Rgb;
 use deck_core::flume::Receiver;
 use deck_core::keys::Key;
 use deck_core::media::{SourceId, SourceInfo};
 use deck_core::shortcut::Shortcut;
 use deck_input::SimulatedEvent;
 use deck_macros::{Action, Macro};
+use deck_recorder::Scene;
 use deck_routing::Direction;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
@@ -24,8 +26,8 @@ use rizzy_deck::pages::{Page, PageEntry};
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{
-    Backends, BindingId, CameraError, CameraSettings, MediaError, Request, ServiceError, ServiceId,
-    VideoSource,
+    Backends, BindingId, CameraError, CameraScene, CameraSettings, MediaError, Request,
+    ServiceError, ServiceId, VideoSource,
 };
 use rizzy_deck::shell::MainWindow;
 use rizzy_deck::ui::{ShortcutField, ShortcutFieldEvent};
@@ -219,6 +221,53 @@ fn a_virtual_camera_that_is_on_follows_its_settings() {
     width(640);
     std::thread::sleep(std::time::Duration::from_millis(1200));
     assert!(!camera.is_on() && !app.camera.is_open());
+}
+
+#[test]
+fn the_virtual_camera_can_show_a_scene_of_its_own() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let camera = &app.services.camera;
+    let recorder = app.services.recorder.handle().unwrap();
+    let mut scenes = recorder.scenes();
+    let mut add = |name: &str, color: [u8; 3]| {
+        let mut scene = Scene::new(name);
+        let [red, green, blue] = color;
+        scene.background = Rgb::new(red, green, blue);
+        scenes.scenes.push(scene.clone());
+        scene.id
+    };
+    let (red, blue) = (add("Red", [255, 0, 0]), add("Blue", [0, 0, 255]));
+    scenes.active = red.clone();
+    recorder.set_scenes(scenes.clone()).unwrap();
+
+    // Blue, green and red of a pixel in the middle.
+    let shows = |wanted: [bool; 3]| {
+        app.camera.last_frame().is_some_and(|frame| {
+            let middle = frame.data().len() / 8 * 4;
+            let pixel = &frame.data()[middle..middle + 3];
+            pixel.iter().map(|value| *value > 128).eq(wanted)
+        })
+    };
+    let (is_red, is_blue) = ([false, false, true], [true, false, false]);
+    assert_eq!(camera.scene(), CameraScene::Active);
+    camera.start().unwrap();
+    soon("the scene that is on", || shows(is_red));
+    let config = app.camera.config();
+    camera.set_scene(Some(&blue)).unwrap();
+    assert_eq!(camera.scene(), CameraScene::Own(blue.clone()));
+    soon("the other scene", || shows(is_blue));
+    // Whatever is on in the recorder.
+    assert_eq!(recorder.scenes().active, red);
+
+    // One that is gone is not a black picture.
+    scenes.scenes.retain(|scene| scene.id != blue);
+    recorder.set_scenes(scenes).unwrap();
+    soon("the scene that is left", || shows(is_red));
+    assert_eq!(camera.scene(), CameraScene::Missing(blue.clone()));
+    camera.set_scene(None).unwrap();
+    assert_eq!(camera.scene(), CameraScene::Active);
+    assert!(camera.is_on() && app.camera.config() == config);
 }
 
 #[test]

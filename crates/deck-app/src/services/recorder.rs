@@ -14,9 +14,9 @@ use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
-    BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent, RecorderHandle,
-    RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider, SourceSpec,
-    UnreadableFile,
+    BuiltinSources, Ffmpeg, IsoMedia, Recorder as Engine, RecorderError, RecorderEvent,
+    RecorderHandle, RecorderMode, RecorderSettings, RecordingSetup, Scene, SceneCollection,
+    SceneItem, Shortfall, SourceProvider, SourceSpec, UnreadableFile,
 };
 use std::borrow::Cow;
 use std::path::Path;
@@ -93,6 +93,8 @@ impl Recorder {
         let this = self.clone();
         let notifier = notifier.clone();
         let worker_handle = handle.clone();
+        let media = media.clone();
+        follow_rate(&handle, &media, &self.settings);
         let worker = std::thread::Builder::new()
             .name("recorder events".into())
             .spawn(move || {
@@ -111,12 +113,19 @@ impl Recorder {
                         .wait();
                     match next {
                         Next::Event(event) => {
+                            if matches!(event, RecorderEvent::State(_)) {
+                                follow_rate(&worker_handle, &media, &this.settings);
+                            }
+                            if !media.discord().is_offered() && is_about_discord(&event) {
+                                continue;
+                            }
                             if let Some(notice) = news(&event) {
                                 notifier.show(notice);
                             }
                         }
                         Next::Settings(section) if section == RecorderSettings::NAME => {
                             worker_handle.set_settings(this.settings.get());
+                            follow_rate(&worker_handle, &media, &this.settings);
                             this.check_ffmpeg();
                         }
                         Next::Settings(_) => {}
@@ -192,8 +201,93 @@ impl Recorder {
     /// Everything there may be used, except for `register_commands`, `set_settings` (change the
     /// "recorder" section of the settings), `set_call` and `set_participants`, which are taken
     /// care of.
+    ///
+    /// # For a page
+    ///
+    /// - The mode and what each records are in [`RecorderHandle::setup`]: `mode`, and for split mode
+    ///   `split.sources` and `split.fps`. Change them with [`RecorderHandle::set_setup`], which also
+    ///   saves them. [`super::Media::sources`] has what can be chosen, and [`split_source`] makes the
+    ///   entry for it.
+    /// - [`RecorderHandle::state`] and [`RecorderEvent::State`] say how a recording is doing: `mode`,
+    ///   `tracks` with the health of every file, and `frames` with the measured frame rate and what is
+    ///   too slow.
     pub fn handle(&self) -> Result<RecorderHandle, ServiceError> {
         self.slot.get()
+    }
+}
+
+/// The highest frame rate anything is recorded with.
+fn recorded_rate(
+    setup: &RecordingSetup,
+    scene: Option<&Scene>,
+    settings: &RecorderSettings,
+) -> u32 {
+    let own = |sources: &[deck_recorder::IsoSource]| {
+        let rates = sources.iter().filter_map(|source| match &source.media {
+            IsoMedia::Video { fps, .. } => *fps,
+            IsoMedia::Audio { .. } => None,
+        });
+        rates.map(|rate| rate.as_f64()).fold(0.0, f64::max)
+    };
+    let rate = match setup.mode {
+        RecorderMode::Split => own(&setup.split.sources).max(setup.split.fps.as_f64()),
+        RecorderMode::Standard => {
+            let single = match settings.record_sources {
+                true => own(&setup.sources).max(f64::from(settings.source_fps)),
+                false => 0.0,
+            };
+            single.max(scene.map_or(0.0, |scene| scene.fps.as_f64()))
+        }
+    };
+    rate.ceil() as u32
+}
+
+/// Has the screens and cameras deliver as many pictures as are recorded. Not while something is
+/// recorded already: opening them anew takes a moment, in which the picture stands still.
+fn follow_rate(recorder: &RecorderHandle, media: &Media, settings: &SettingsStore) {
+    if recorder.is_recording() {
+        return;
+    }
+    let scenes = recorder.scenes();
+    let rate = recorded_rate(&recorder.setup(), scenes.active_scene(), &settings.get());
+    media.set_recorded_rate(rate);
+}
+
+/// What split mode records of a source that was chosen from [`super::Media::sources`]. `None` for
+/// something that is neither a picture nor a sound.
+pub fn split_source(source: &super::MediaSource) -> Option<deck_recorder::IsoSource> {
+    use deck_core::media::SourceKind;
+    use deck_recorder::IsoSource;
+    let (id, name) = (source.info.id.clone(), source.info.name.clone());
+    let spec = match source.info.kind {
+        // On Wayland every use has a choice of its own.
+        SourceKind::Display if Media::is_picker(&id) => SourceSpec::Display {
+            id: Media::new_picker_id(PickTarget::Display),
+        },
+        SourceKind::Window if Media::is_picker(&id) => SourceSpec::Window {
+            id: Media::new_picker_id(PickTarget::Window),
+            title: String::new(),
+        },
+        SourceKind::Display => SourceSpec::Display { id },
+        SourceKind::Window => SourceSpec::Window {
+            id,
+            title: name.clone(),
+        },
+        SourceKind::Camera => SourceSpec::Camera { id },
+        kind if source.audio => return Some(IsoSource::audio(name, id, kind)),
+        _ => return None,
+    };
+    Some(IsoSource::video(name, spec))
+}
+
+/// Whether this is about a source of a call, from a scene that was made while they were offered.
+fn is_about_discord(event: &RecorderEvent) -> bool {
+    match event {
+        RecorderEvent::SourceFailed { source, .. } | RecorderEvent::SourceEnded { source, .. } => {
+            let source = source.to_lowercase();
+            source.starts_with("discord camera of") || source.starts_with("discord stream of")
+        }
+        _ => false,
     }
 }
 
@@ -338,6 +432,33 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
             let reason = capitalized(reason.trim_end_matches('.'));
             let title = format!("The encoder of {what} stopped");
             Notice::new(Level::Warning, title, format!("{on} {reason}."))
+        }
+        RecorderEvent::RateMissed {
+            track,
+            reason,
+            measured,
+            wanted,
+        } => {
+            let title = format!("The recording has {measured:.0} of {wanted:.0} frames per second");
+            let help = match reason {
+                Shortfall::Encoder => {
+                    "Choose another encoder, a lower quality or a smaller picture."
+                }
+                _ => "Choose a smaller picture or a lower frame rate.",
+            };
+            let text = format!("{track}: {reason}. {help}");
+            Notice::new(Level::Warning, title, text).with_tag("frame rate")
+        }
+        RecorderEvent::HardwareFull {
+            track,
+            full,
+            instead,
+        } => {
+            let text = format!(
+                "It takes no more videos with {full} at the same time, so \u{201c}{track}\u{201d} \
+                 is encoded with {instead}. That needs a good part of the processor."
+            );
+            Notice::new(Level::Warning, "The graphics card is full", text).with_tag("hardware")
         }
         RecorderEvent::ReplayShortened { length, bytes } => {
             let text = format!(

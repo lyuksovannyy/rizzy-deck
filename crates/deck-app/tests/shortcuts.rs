@@ -439,7 +439,9 @@ fn every_service_is_listed_with_its_state(cx: &mut TestAppContext) {
     assert!(ServiceId::ALL.contains(&ServiceId::Radial));
     for &service in ServiceId::ALL {
         let is_listed = shows(cx, window, &format!("service-{service:?}"));
-        assert_eq!(is_listed, !with_problems.contains(&service), "{service:?}");
+        // Nobody hears of Discord.
+        let is_expected = !with_problems.contains(&service) && service != ServiceId::Discord;
+        assert_eq!(is_listed, is_expected, "{service:?}");
     }
     let macros = label_of(cx, window, "service-Macros");
     assert!(macros.starts_with("Macros: Working."), "{macros}");
@@ -541,7 +543,8 @@ fn the_welcome_says_what_works_and_leads_to_the_rest(cx: &mut TestAppContext) {
             .advance_clock(std::time::Duration::from_millis(100));
         label_of(cx, window, "feature-macros") == "Macros: Ready"
     });
-    // Eight features, each with a state.
+    // Seven features, each with a state. Nobody hears of Discord.
+    assert!(!shows(cx, window, "feature-discord"));
     for id in [
         "recording",
         "camera",
@@ -550,7 +553,6 @@ fn the_welcome_says_what_works_and_leads_to_the_rest(cx: &mut TestAppContext) {
         "macros",
         "radial",
         "ai",
-        "discord",
     ] {
         let label = label_of(cx, window, &format!("feature-{id}"));
         assert!(!label.is_empty() && !label.contains("Checking"), "{label}");

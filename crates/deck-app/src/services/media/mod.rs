@@ -42,7 +42,7 @@ use deck_vcam::CameraDevice;
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -55,7 +55,8 @@ const AUDIO_QUEUE: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaptureSettings {
-    /// The most pictures per second to take from a screen, window or camera.
+    /// The pictures per second to take from a screen, window or camera at most. What is recorded with
+    /// more gets more.
     pub frame_rate: u32,
     /// Whether the mouse pointer is in the picture of a screen.
     pub cursor: bool,
@@ -82,14 +83,32 @@ impl Section for CaptureSettings {
                 SettingKind::number_in(1.0, 240.0, 1.0, "fps"),
             )
             .with_description(
-                "The most pictures per second to take from a screen, window or camera. Applies \
-                 to sources opened from now on.",
+                "The pictures per second to take from a screen, window or camera. A scene with a \
+                 higher frame rate gets as many as it has. Applies to sources opened from now on.",
             )
             .with_keywords(["fps", "screen"]),
             new("cursor", "Show the mouse pointer", SettingKind::Toggle)
                 .with_description("In the picture of screens and windows.")
                 .with_keywords(["cursor", "screen"]),
         ]
+    }
+}
+
+/// The pictures per second to ask a capture for, if `wanted` are recorded.
+///
+/// A screen that the desktop sends is asked for more. The desktop sends a picture only when it draws
+/// one itself, and holds it back if the last was sent less than the asked time ago. So the rate that
+/// comes is that of the screen divided by a whole number, and never more than was asked for: asking a
+/// screen of 180 Hz for 60 gives 60 or 45, depending on microseconds, and asking for 120 gives 90. With
+/// some to spare it is 60 and 180. The recorder takes the picture that is on at the time of a frame, so
+/// too many do no harm.
+fn asked_rate(spec: &CaptureSpec, wanted: u32) -> FrameRate {
+    let wanted = wanted.clamp(1, 1000);
+    match spec {
+        // Few screens are faster than twice this, so what is between has to be reached.
+        CaptureSpec::Picker { .. } if wanted > 60 => FrameRate::new((wanted * 5).div_ceil(3), 1),
+        CaptureSpec::Picker { .. } => FrameRate::new(wanted * 5, 4),
+        _ => FrameRate::new(wanted, 1),
     }
 }
 
@@ -238,6 +257,8 @@ struct Inner {
     own_camera: Mutex<Option<CameraDevice>>,
     /// The system does not let this program see the screen.
     screens_denied: AtomicBool,
+    /// The highest frame rate somebody records with.
+    recorded_rate: AtomicU32,
     videos: Hub<VideoSource, VideoFrame>,
     sounds: Hub<SourceId, AudioChunk>,
     discord: Discord,
@@ -268,6 +289,7 @@ impl Media {
             listing_runs: AtomicBool::new(false),
             own_camera: Mutex::default(),
             screens_denied: AtomicBool::new(false),
+            recorded_rate: AtomicU32::new(0),
             videos: Hub::new(VIDEO_QUEUE, true),
             sounds: Hub::new(AUDIO_QUEUE, false),
             discord: Discord::new(settings, diagnostics, states),
@@ -322,7 +344,8 @@ impl Media {
         *lock(&self.0.plugin) = Some(kit);
     }
 
-    /// Installs the plugin that passes on Discord calls. `None` where there is no place for it.
+    /// Installs the plugin that passes on Discord calls. `None` where there is no place for it, and
+    /// while Discord sources are off, see [`super::ExperimentalSettings`].
     pub fn plugin(&self) -> Option<PluginKit> {
         lock(&self.0.plugin).clone()
     }
@@ -537,7 +560,9 @@ impl Media {
 
     fn find_video(&self, id: &SourceId) -> Result<VideoSource, MediaError> {
         if let Some((_, kind)) = parse_source_id(id.as_str()) {
-            return if kind.has_video() {
+            return if !self.0.discord.is_offered() {
+                Err(not_offered())
+            } else if kind.has_video() {
                 Ok(VideoSource::Discord(id.clone()))
             } else {
                 Err(MediaError::NotFound(id.clone()))
@@ -563,6 +588,37 @@ impl Media {
             .ok_or_else(|| MediaError::NotFound(id.clone()))
     }
 
+    /// The pictures per second to take from a capture.
+    fn capture_rate(&self) -> u32 {
+        let settings: CaptureSettings = self.0.settings.get();
+        let recorded = self.0.recorded_rate.load(Ordering::Acquire);
+        settings.frame_rate.max(recorded).max(1)
+    }
+
+    /// Says with how many frames per second is recorded at most, so that screens, windows and cameras
+    /// give as many. Those that are open and give fewer are opened anew.
+    pub(super) fn set_recorded_rate(&self, rate: u32) {
+        let before = self.capture_rate();
+        self.0.recorded_rate.store(rate, Ordering::Release);
+        if self.capture_rate() > before {
+            log::info!("screens and cameras are opened anew for {rate} pictures per second");
+            let is_live = |source: &VideoSource| match source {
+                VideoSource::Capture(CaptureSpec::Picker { key, .. }) => {
+                    // Never one for which the desktop would ask the user again.
+                    (self.0.capture.get()).is_ok_and(|capture| capture.remembers(key))
+                }
+                VideoSource::Capture(spec) => matches!(
+                    spec,
+                    CaptureSpec::Display { .. }
+                        | CaptureSpec::Window { .. }
+                        | CaptureSpec::Camera { .. }
+                ),
+                _ => false,
+            };
+            self.0.videos.renew(is_live);
+        }
+    }
+
     /// Opens a picture that is described, such as an image file or a test pattern. Blocks.
     pub fn open_video_source(&self, source: VideoSource) -> Result<Stream<VideoFrame>, MediaError> {
         let this = self.clone();
@@ -575,7 +631,7 @@ impl Media {
                 }
                 let settings: CaptureSettings = this.0.settings.get();
                 let options = CaptureOptions {
-                    frame_rate: FrameRate::new(settings.frame_rate.max(1), 1),
+                    frame_rate: asked_rate(spec, this.capture_rate()),
                     cursor: settings.cursor,
                     ..CaptureOptions::default()
                 };
@@ -583,6 +639,7 @@ impl Media {
                 let items = stream.frames().clone();
                 let stream = Arc::new(stream);
                 let ended = stream.clone();
+                let (this, wanted) = (this.clone(), wanted.clone());
                 Ok(Opened {
                     items,
                     // Asked once, before anybody hears of the end.
@@ -627,9 +684,12 @@ impl Media {
                 guard = tap.guard;
                 tap.chunks
             } else if parse_source_id(wanted.as_str()).is_some_and(|(_, kind)| kind.has_audio()) {
+                if !this.0.discord.is_offered() {
+                    return Err(not_offered());
+                }
                 this.0.discord.open_audio(&wanted)?
             } else {
-                return Err(MediaError::NotFound(wanted));
+                return Err(MediaError::NotFound(wanted.clone()));
             };
             Ok(Opened {
                 items,
@@ -683,6 +743,11 @@ impl Media {
                 })),
                 other => Err(other),
             }),
+            SourceSpec::DiscordCamera { .. } | SourceSpec::DiscordStream { .. }
+                if !self.0.discord.is_offered() =>
+            {
+                Err(not_offered())
+            }
             SourceSpec::DiscordCamera { user_id } => discord(user_id, SourceType::Camera),
             SourceSpec::DiscordStream { user_id } => discord(user_id, SourceType::Stream),
             other => Err(MediaError::Failed(format!(
@@ -691,6 +756,11 @@ impl Media {
             ))),
         }
     }
+}
+
+/// A source of a call in a scene that was made while [`super::ExperimentalSettings::discord`] was on.
+fn not_offered() -> MediaError {
+    MediaError::Failed("This source is not available in this version.".into())
 }
 
 /// Whether this opens the device that the virtual camera writes to.
@@ -788,6 +858,28 @@ mod tests {
         assert_eq!(picker(&"portal:display".into()), Some(PickTarget::Display));
         assert_eq!(picker(&"portal:camera".into()), None);
         assert_eq!(picker(&"portal:displays".into()), None);
+    }
+
+    #[test]
+    fn a_desktop_is_asked_for_some_to_spare() {
+        let picker = CaptureSpec::Picker {
+            target: PickTarget::Display,
+            key: "portal:display:1".into(),
+        };
+        let camera = CaptureSpec::Camera { id: "cam".into() };
+        assert_eq!(asked_rate(&camera, 60).fps(), 60.0);
+        // What a desktop makes of it: a multiple of the time between two of its own pictures.
+        let sent = |screen: f64, wanted: u32| {
+            let steps = (screen / asked_rate(&picker, wanted).fps() - 0.01).ceil();
+            screen / steps.max(1.0)
+        };
+        for screen in [60.0, 75.0, 120.0, 144.0, 180.0, 240.0, 360.0] {
+            assert!(sent(screen, 60) >= 60.0, "{screen}");
+            assert!(sent(screen, 30) >= 30.0, "{screen}");
+        }
+        for screen in [120.0, 144.0, 165.0, 180.0, 240.0, 360.0] {
+            assert!(sent(screen, 120) >= 120.0, "{screen}");
+        }
     }
 
     #[test]

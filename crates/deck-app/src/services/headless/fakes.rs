@@ -62,6 +62,8 @@ struct Screens {
     problems: Vec<CaptureError>,
     refused: Option<CaptureError>,
     opened: Vec<SourceSpec>,
+    /// The pictures per second that were asked for with each.
+    rates: Vec<f64>,
     /// The ends of what was opened.
     enders: Vec<(SourceSpec, StreamEnder)>,
     forgotten: Vec<String>,
@@ -86,6 +88,7 @@ impl FakeScreens {
                 problems: Vec::new(),
                 refused: None,
                 opened: Vec::new(),
+                rates: Vec::new(),
                 enders: Vec::new(),
                 forgotten: Vec::new(),
                 chosen: BTreeSet::new(),
@@ -112,6 +115,11 @@ impl FakeScreens {
     /// What was opened so far, in order.
     pub fn opened(&self) -> Vec<SourceSpec> {
         lock(&self.state).opened.clone()
+    }
+
+    /// The pictures per second that were asked for with each of [`Self::opened`].
+    pub fn rates(&self) -> Vec<f64> {
+        lock(&self.state).rates.clone()
     }
 
     /// Ends every open stream of a source, as when its window is closed or its camera unplugged.
@@ -172,6 +180,7 @@ impl CaptureBackend for FakeScreens {
             let listed = state.sources.iter().find(|source| source.spec == *spec);
             let size = listed.map(|source| source.size.unwrap_or(Size::new(320, 180)));
             state.opened.push(spec.clone());
+            state.rates.push(options.frame_rate.fps());
             if let SourceSpec::Picker { key, .. } = spec {
                 state.chosen.insert(key.clone());
             }

@@ -18,6 +18,7 @@ use deck_recorder::{
 use deck_sunbird::protocol::{Call, CallKind, Participant, SourceType, TapStatus, source_id};
 use deck_sunbird::{DiscordSource, Event, Receiver as Link, Status, SunbirdSettings};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The Discord side of the media hub. Clones share it; any thread may use it, and nothing blocks.
@@ -33,6 +34,8 @@ struct Inner {
     events: Bus<Event>,
     /// Hears who is in the call and what can be recorded of them.
     recorder: Mutex<Option<RecorderHandle>>,
+    /// Whether the application has this at all.
+    offered: AtomicBool,
 }
 
 impl Discord {
@@ -47,7 +50,18 @@ impl Discord {
             diagnostics: diagnostics.clone(),
             events: Bus::with_capacity(1024),
             recorder: Mutex::default(),
+            offered: AtomicBool::new(false),
         }))
+    }
+
+    /// Whether calls can be recorded: [`super::super::ExperimentalSettings::discord`] as it was at the
+    /// start. If not, nothing of Discord is to be shown.
+    pub fn is_offered(&self) -> bool {
+        self.0.offered.load(Ordering::Acquire)
+    }
+
+    pub(in crate::services) fn offer(&self) {
+        self.0.offered.store(true, Ordering::Release);
     }
 
     pub(in crate::services) fn start(&self, open: &Factory<Link>, lifecycle: &Lifecycle) {
@@ -158,6 +172,7 @@ impl Discord {
     }
 
     pub(in crate::services) fn set_recorder(&self, recorder: RecorderHandle) {
+        recorder.set_calls(self.is_offered());
         *lock(&self.0.recorder) = Some(recorder);
         self.tell_recorder();
     }

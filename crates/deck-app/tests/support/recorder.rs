@@ -13,10 +13,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Services with this change of their back ends. The recordings of Discord calls come from
+/// Services with this change of their back ends, and with Discord sources. The recordings of Discord calls come from
 /// "calls" in the folder, never from the user's own library.
 pub fn start(folder: &Path, change: impl FnOnce(Backends) -> Backends) -> Headless {
     let mut app = Headless::prepare(folder).unwrap();
+    app.offer_discord().unwrap();
     let calls = folder.join("calls").display().to_string();
     app.services.settings.register::<SunbirdSettings>();
     app.services

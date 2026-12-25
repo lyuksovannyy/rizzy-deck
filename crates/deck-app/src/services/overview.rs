@@ -58,10 +58,14 @@ fn needs(detail: &str) -> State {
 }
 
 impl Services {
-    /// How every service is doing, in the order of [`ServiceId::ALL`]. It asks the system, so do
-    /// not call it on the main thread.
+    /// How every service is doing, in the order of [`ServiceId::ALL`], without those that are not
+    /// offered. It asks the system, so do not call it on the main thread.
     pub fn overview(&self) -> Vec<ServiceReport> {
+        let is_offered = |service: &&ServiceId| {
+            **service != ServiceId::Discord || self.media.discord().is_offered()
+        };
         (ServiceId::ALL.iter())
+            .filter(is_offered)
             .map(|service| self.report(*service))
             .collect()
     }
@@ -253,6 +257,13 @@ mod tests {
         let error = ServiceError::unavailable(ServiceId::Routing, "PipeWire does not run");
         services.diagnostics.report_failure(&error);
         assert_eq!(of(ServiceId::Routing), Condition::NeedsSetup);
-        assert_eq!(services.overview().len(), ServiceId::ALL.len());
+        // Nobody hears of Discord.
+        let overview = services.overview();
+        assert_eq!(overview.len(), ServiceId::ALL.len() - 1);
+        assert!(
+            overview
+                .iter()
+                .all(|report| report.service != ServiceId::Discord)
+        );
     }
 }

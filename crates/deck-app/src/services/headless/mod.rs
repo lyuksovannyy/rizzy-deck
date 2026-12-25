@@ -52,8 +52,9 @@
 //!
 //! The virtual audio devices, Discord and the focused window are off, and their handles return
 //! [`ServiceError::Off`](super::ServiceError::Off). For the first there is [`FakeSound`]. For a
-//! Discord call, let [`deck_sunbird::sender::Server`] listen at an address in the folder of the
-//! test, and give [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
+//! Discord call, switch Discord sources on with [`Headless::offer_discord`], let
+//! [`deck_sunbird::sender::Server`] listen at an address in the folder of the test, and give
+//! [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
 //! [`ReceiverConfig::endpoint`](deck_sunbird::ReceiverConfig::endpoint) is that address.
 
 mod fakes;
@@ -67,7 +68,7 @@ pub use radial::FakeRadial;
 pub use window::settle;
 
 use super::state::lock;
-use super::{Backends, GlobalKeys, PluginKit, Request, Services};
+use super::{Backends, ExperimentalSettings, GlobalKeys, PluginKit, Request, Services};
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
@@ -170,6 +171,13 @@ impl Headless {
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
         })
+    }
+
+    /// Switches Discord sources on, which are off for the user so far. Before [`Self::run`].
+    pub fn offer_discord(&self) -> Result<(), HeadlessError> {
+        let settings = &self.services.settings;
+        settings.update::<ExperimentalSettings>(|experimental| experimental.discord = true)?;
+        Ok(())
     }
 
     /// The back ends that stand in for the real ones.

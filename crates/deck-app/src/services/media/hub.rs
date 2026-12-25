@@ -26,6 +26,8 @@ enum Phase {
 
 struct State<T> {
     phase: Phase,
+    /// It is to be closed and opened anew.
+    renew: bool,
     /// The source is closed and the place in the hub free again.
     gone: bool,
     subscribers: Vec<(u64, LossySender<T>)>,
@@ -37,7 +39,7 @@ struct State<T> {
 struct Feed<T> {
     state: Mutex<State<T>>,
     changed: Condvar,
-    /// Makes the pump look at the subscribers.
+    /// Makes the pump look at the subscribers, and at `renew`.
     wake: Sender<()>,
 }
 
@@ -91,7 +93,7 @@ where
     pub fn subscribe(
         &self,
         key: K,
-        open: impl FnOnce() -> Result<Opened<T>, MediaError> + Send + 'static,
+        open: impl Fn() -> Result<Opened<T>, MediaError> + Send + 'static,
     ) -> Result<Stream<T>, MediaError> {
         let (sender, items) = lossy_channel(self.capacity);
         let (feed, id) = loop {
@@ -159,12 +161,13 @@ where
     fn start(
         &self,
         key: &K,
-        open: impl FnOnce() -> Result<Opened<T>, MediaError> + Send + 'static,
+        open: impl Fn() -> Result<Opened<T>, MediaError> + Send + 'static,
     ) -> Result<Arc<Feed<T>>, MediaError> {
         let (wake, woken) = flume::bounded(1);
         let feed = Arc::new(Feed {
             state: Mutex::new(State {
                 phase: Phase::Opening,
+                renew: false,
                 gone: false,
                 subscribers: Vec::new(),
                 next: 0,
@@ -185,6 +188,16 @@ where
         Ok(feed)
     }
 
+    /// Opens those sources that are open anew, for options that count only then. Whoever has one
+    /// notices nothing but a short stillness.
+    pub fn renew(&self, which: impl Fn(&K) -> bool) {
+        let feeds = lock(&self.feeds);
+        for (_, feed) in feeds.iter().filter(|(key, _)| which(key)) {
+            lock(&feed.state).renew = true;
+            let _ = feed.wake.try_send(());
+        }
+    }
+
     /// How many sources are open.
     pub fn len(&self) -> usize {
         lock(&self.feeds).len()
@@ -199,13 +212,13 @@ struct Pump<K: Eq + Hash, T> {
 }
 
 impl<K: Eq + Hash, T: Clone + Send> Pump<K, T> {
-    fn run(self, open: impl FnOnce() -> Result<Opened<T>, MediaError>, woken: &Receiver<()>) {
+    fn run(self, open: impl Fn() -> Result<Opened<T>, MediaError>, woken: &Receiver<()>) {
         enum Next<T> {
             Item(T),
             Look,
             End,
         }
-        let opened = match open() {
+        let mut opened = match open() {
             Ok(opened) => opened,
             Err(error) => {
                 self.end(Some(error));
@@ -228,11 +241,24 @@ impl<K: Eq + Hash, T: Clone + Send> Pump<K, T> {
                 }
                 Next::Look => {
                     // The hub first, as in `subscribe`, so that nobody joins in between.
-                    let _feeds = lock(&self.feeds);
+                    let feeds = lock(&self.feeds);
                     let mut state = lock(&self.feed.state);
                     if state.subscribers.is_empty() {
                         state.phase = Phase::Ended(None);
                         break;
+                    }
+                    if std::mem::take(&mut state.renew) {
+                        drop((state, feeds));
+                        // Closed first, because a device may not open twice. Everybody keeps the last
+                        // picture until then.
+                        drop(opened);
+                        opened = match open() {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                self.end(Some(error));
+                                return;
+                            }
+                        };
                     }
                 }
                 Next::End => {
@@ -331,15 +357,15 @@ mod tests {
         fn open(
             &self,
             items: Receiver<u32>,
-        ) -> impl FnOnce() -> Result<Opened<u32>, MediaError> + Send + 'static {
+        ) -> impl Fn() -> Result<Opened<u32>, MediaError> + Send + 'static {
             let (open, opened) = (self.open.clone(), self.opened.clone());
             move || {
                 assert_eq!(open.fetch_add(1, Ordering::SeqCst), 0, "opened twice");
                 opened.fetch_add(1, Ordering::SeqCst);
                 Ok(Opened {
-                    items,
+                    items: items.clone(),
                     error: Box::new(|| Some(MediaError::Failed("unplugged".into()))),
-                    _guard: Box::new(Closing(open)),
+                    _guard: Box::new(Closing(open.clone())),
                 })
             }
         }
@@ -381,6 +407,27 @@ mod tests {
         drop(hub.subscribe("cam", device.open(items)).unwrap());
         assert_eq!(device.opened.load(Ordering::SeqCst), opened + 1);
         settle(&hub);
+        assert_eq!(device.open.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_source_is_opened_anew_without_a_break() {
+        let hub = Hub::new(4, true);
+        let device = Device::default();
+        let (send, items) = flume::unbounded();
+        let stream = hub.subscribe("cam", device.open(items)).unwrap();
+        hub.renew(|key| *key == "other");
+        hub.renew(|key| *key == "cam");
+        let until = Instant::now() + PATIENCE;
+        while device.opened.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < until, "it was not opened anew");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        send.send(1).unwrap();
+        assert_eq!(stream.items().recv_timeout(PATIENCE), Ok(1));
+        drop(stream);
+        settle(&hub);
+        assert_eq!(device.opened.load(Ordering::SeqCst), 2);
         assert_eq!(device.open.load(Ordering::SeqCst), 0);
     }
 
