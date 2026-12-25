@@ -52,6 +52,59 @@ pub(crate) enum Storage {
     Folder(PathBuf),
 }
 
+/// What one buffer takes of the memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// How much time it covers.
+    pub span_ms: u64,
+    pub bytes: u64,
+    /// For a buffer whose source was removed: the shortest length of the replay, in milliseconds, with
+    /// which it still has to stay. It stays whole until then.
+    pub stays_from_ms: Option<u64>,
+}
+
+impl Held {
+    /// How many of its bytes stay if replays are this long.
+    fn bytes_with(&self, length_ms: u64) -> u64 {
+        // A segment to spare, and the one that is still being filled.
+        let needed = length_ms + 2 * SEGMENT_MS;
+        match self.stays_from_ms {
+            Some(from) if length_ms < from => 0,
+            None if needed < self.span_ms => {
+                (u128::from(self.bytes) * u128::from(needed) / u128::from(self.span_ms)) as u64
+            }
+            _ => self.bytes,
+        }
+    }
+}
+
+/// How long replays can be with these buffers, if they are to be shorter than `length`: together they
+/// take more than `limit` bytes, and will not get back below it by themselves. A little shorter than
+/// would just fit, as pictures differ.
+pub(crate) fn length_that_fits(held: &[Held], length: Duration, limit: u64) -> Option<Duration> {
+    const SHORTEST_MS: u64 = 5000;
+    let total = |bytes: &dyn Fn(&Held) -> u64| held.iter().map(bytes).sum::<u64>();
+    if total(&|held| held.bytes) <= limit {
+        return None;
+    }
+    let wanted = limit / 5 * 4;
+    let fits = |length_ms| total(&|held| held.bytes_with(length_ms)) <= wanted;
+    let length_ms = length.as_millis() as u64;
+    if length_ms <= SHORTEST_MS || fits(length_ms) {
+        return None;
+    }
+    // The longer they are, the more stays.
+    let (mut short, mut long) = (SHORTEST_MS, length_ms);
+    while long - short > 1 {
+        let middle = short + (long - short) / 2;
+        match fits(middle) {
+            true => short = middle,
+            false => long = middle,
+        }
+    }
+    Some(Duration::from_millis(short))
+}
+
 struct Entry {
     track: u8,
     at_ms: u64,
@@ -262,6 +315,17 @@ impl Ring {
         (Duration::from_millis(held), bytes)
     }
 
+    /// All that is in it, also what is older than it has to keep.
+    pub fn held(&self) -> Held {
+        let start_ms = self.start_ms();
+        let end_ms = self.end_ms();
+        Held {
+            span_ms: start_ms.map_or(0, |start| end_ms.saturating_sub(start)),
+            bytes: self.buffered().1,
+            stays_from_ms: None,
+        }
+    }
+
     /// The last key frame time at or before a time.
     pub const fn key_ms(at_ms: u64) -> u64 {
         at_ms / SEGMENT_MS * SEGMENT_MS
@@ -326,6 +390,15 @@ impl Snapshot {
     /// Writes the same into anything else.
     pub fn write_to<W: Write>(&self, out: W) -> io::Result<W> {
         let mut out = ClusterWriter::new(BufWriter::new(out), &self.tracks)?;
+        // Pictures are in the order in which they are decoded. Later ones stay only if one that is
+        // needed follows them, as it may depend on them.
+        let mut pictures = 0;
+        let needed = (self.entries())
+            .filter(|entry| self.is_picture(entry))
+            .enumerate()
+            .filter(|(_, entry)| entry.at_ms <= self.end_ms)
+            .last()
+            .map_or(0, |(index, _)| index + 1);
         for segment in &self.segments {
             let read;
             let data: &[u8] = match &segment.data {
@@ -338,13 +411,16 @@ impl Snapshot {
             let is_before = segment.start_ms + SLACK_MS < self.cutoff_ms;
             for entry in &segment.entries {
                 // Sound that belongs to the frames before the first key frame, or after the end.
-                // Frames after it stay, as earlier ones may depend on them.
-                let is_picture = self.has_video && entry.track == 1;
+                let is_picture = self.is_picture(entry);
+                pictures += usize::from(is_picture);
                 let early = match is_before {
                     true => is_picture || entry.at_ms < self.cutoff_ms,
                     false => entry.at_ms + SLACK_MS < self.cutoff_ms,
                 };
-                let late = !is_picture && entry.at_ms > self.end_ms;
+                let late = match is_picture {
+                    true => pictures > needed,
+                    false => entry.at_ms > self.end_ms,
+                };
                 if early || late {
                     continue;
                 }
@@ -358,10 +434,17 @@ impl Snapshot {
         out.finish()?.into_inner().map_err(io::Error::from)
     }
 
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.segments.iter().flat_map(|segment| &segment.entries)
+    }
+
+    fn is_picture(&self, entry: &Entry) -> bool {
+        self.has_video && entry.track == 1
+    }
+
     /// When its first packet comes, in milliseconds after the cutoff.
     pub fn first_ms(&self) -> u64 {
-        let entries = self.segments.iter().flat_map(|segment| &segment.entries);
-        entries
+        self.entries()
             .map(|entry| entry.at_ms)
             .find(|at_ms| at_ms + SLACK_MS >= self.cutoff_ms)
             .map_or(0, |at_ms| at_ms.saturating_sub(self.cutoff_ms))
@@ -456,6 +539,74 @@ mod tests {
         assert!(ring.start_ms().unwrap() > 30_000);
     }
 
+    const fn held(seconds: u64, bytes: u64) -> Held {
+        Held {
+            span_ms: seconds * 1000,
+            bytes,
+            stays_from_ms: None,
+        }
+    }
+
+    /// The length in seconds that replays of ten minutes get with a limit of 8000 bytes.
+    fn fitting(held: &[Held]) -> Option<u64> {
+        let length = length_that_fits(held, Duration::from_secs(600), 8000);
+        length.map(|length| length.as_secs())
+    }
+
+    #[test]
+    fn buffers_are_shortened_to_what_the_memory_takes() {
+        assert_eq!(fitting(&[]), None);
+        assert_eq!(fitting(&[held(600, 8000)]), None);
+        assert_eq!(fitting(&[held(600, 16_000)]), Some(236));
+        assert_eq!(fitting(&[held(300, 6000), held(300, 6000)]), Some(156));
+        assert_eq!(fitting(&[held(600, 1 << 50)]), Some(5), "not to nothing");
+        assert_eq!(fitting(&[held(0, 9000)]), Some(5));
+        let short = Duration::from_secs(4);
+        assert_eq!(length_that_fits(&[held(600, 9000)], short, 8000), None);
+    }
+
+    #[test]
+    fn a_source_that_has_just_joined_does_not_cost_the_whole_buffer() {
+        let program = held(600, 8100);
+        let alone = fitting(&[program]).unwrap();
+        let joined = fitting(&[program, held(10, 100)]).unwrap();
+        assert!((450..=480).contains(&alone), "{alone}");
+        assert!((alone - 10..=alone).contains(&joined), "{joined}");
+        assert_eq!(fitting(&[program, held(0, 0)]), Some(alone));
+    }
+
+    #[test]
+    fn what_goes_by_itself_is_not_shortened_again() {
+        // The old segments go only when the next one is complete.
+        let program = held(600, 16_000);
+        let length = length_that_fits(&[program], Duration::from_secs(600), 8000).unwrap();
+        assert_eq!(length_that_fits(&[program], length, 8000), None);
+
+        // A removed source stays as a whole until no replay reaches back to it.
+        let removed = |from: u64| Held {
+            stays_from_ms: Some(from * 1000),
+            ..held(600, 5000)
+        };
+        let fitting = |removed| fitting(&[held(600, 6000), removed]);
+        assert_eq!(fitting(removed(400)), Some(399));
+        assert_eq!(
+            fitting(removed(50)),
+            Some(136),
+            "shortening the other is enough"
+        );
+        assert_eq!(fitting(removed(601)), None, "it goes now");
+    }
+
+    #[test]
+    fn a_ring_tells_what_it_takes() {
+        let ring = Ring::new(Duration::from_secs(10), true, Storage::Memory).unwrap();
+        assert_eq!(ring.held(), held(0, 0));
+        fill(&ring, 61);
+        let Held { span_ms, bytes, .. } = ring.held();
+        assert!((10_000..=15_000).contains(&span_ms), "{span_ms}");
+        assert_eq!(bytes, ring.buffered().1);
+    }
+
     #[test]
     fn a_young_ring_gives_what_it_has() {
         let ring = Ring::new(Duration::from_secs(30), true, Storage::Memory).unwrap();
@@ -503,6 +654,36 @@ mod tests {
         let packets = read(&path);
         let count = |track| packets.iter().filter(|p| p.track == track).count();
         assert_eq!((count(1), count(2)), (4, 51));
+    }
+
+    #[test]
+    fn a_replay_ends_when_it_was_asked_for() {
+        let ring = Ring::new(Duration::from_secs(30), true, Storage::Memory).unwrap();
+        ring.push(Item::Tracks(Vec::new()));
+        // The encoder goes on while the replay is put together. 1066 depends on 1100, which comes
+        // first.
+        let times = [0, 1000, 1033, 1100, 1066, 1133, 1166, 1200];
+        for at_ms in times {
+            for track in [1, 2] {
+                ring.push(Item::Packet(Packet {
+                    track,
+                    at_ms,
+                    key: at_ms == 0,
+                    data: vec![1],
+                }));
+            }
+        }
+        let written = ring.snapshot(0, 1070).unwrap();
+        let written = written.write_to(Vec::new()).unwrap();
+        let mut demuxer = Demuxer::new(&written[..]);
+        let mut found = [Vec::new(), Vec::new()];
+        while let Some(item) = demuxer.next().unwrap() {
+            if let Item::Packet(packet) = item {
+                found[usize::from(packet.track) - 1].push(packet.at_ms);
+            }
+        }
+        assert_eq!(found[0], [0, 1000, 1033, 1100, 1066]);
+        assert_eq!(found[1], [0, 1000, 1033, 1066]);
     }
 
     #[test]

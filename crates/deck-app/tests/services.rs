@@ -5,8 +5,9 @@ use deck_core::flume::unbounded;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{App, AppContext as _, TestAppContext};
+use gpui_kit::{App, AppContext as _, AssetSource as _, TestAppContext};
 use rizzy_deck::app;
+use rizzy_deck::assets::{Assets, icon_path};
 use rizzy_deck::palette::{
     EngineModel, Finish, Outcome, PaletteModel, PaletteView, Results, RowKind,
 };
@@ -753,4 +754,36 @@ fn quitting_does_not_wait_for_sounds_that_end_later() {
     assert!(stopped.iter().all(|service| service.in_time), "{stopped:?}");
     assert!(took < Duration::from_secs(3), "it took {took:?}");
     drop(sound);
+}
+
+/// Every command of a running application, those of the pages and services included.
+#[gpui_kit::test]
+fn commands_have_icons_and_titles_in_one_style(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    install(cx, &app);
+    let commands = app.services.commands.list();
+    for id in ["recorder.start", "soundpad.stop_all", "vcam.toggle"] {
+        assert!(
+            commands.iter().any(|command| command.id.as_str() == id),
+            "no {id}"
+        );
+    }
+    for command in commands {
+        let (id, title) = (&command.id, &command.title);
+        let small = [
+            "a", "an", "and", "by", "from", "in", "of", "on", "or", "the", "to",
+        ];
+        for (index, word) in title.split(' ').enumerate() {
+            let is_small = index > 0 && small.contains(&word);
+            let starts = word
+                .chars()
+                .next()
+                .is_some_and(|first| !first.is_lowercase());
+            assert!(is_small || starts, "{id}: {title}");
+        }
+        let icon = command.icon.unwrap_or_else(|| panic!("{id} has no icon"));
+        let path = icon_path(&icon);
+        assert!(Assets.load(&path).unwrap().is_some(), "{id}: no {icon}");
+    }
 }

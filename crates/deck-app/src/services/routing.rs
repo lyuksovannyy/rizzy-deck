@@ -114,12 +114,17 @@ impl Routing {
         self.demand(|demand| demand.mixer = runs);
     }
 
+    /// Whether what plays outside of the mixer can be told from what the mixer plays.
+    pub(super) fn can_copy_desktop(&self) -> bool {
+        let is_enabled = self.settings.get::<RoutingConfig>().enabled;
+        let capabilities = self.with_router(|router| router.backend().capabilities());
+        is_enabled && capabilities.is_ok_and(|able| able.port_links && able.virtual_sinks)
+    }
+
     /// Asks for the copy of what plays outside of the mixer. `None` where the system cannot send a
     /// sound to two outputs, or where the devices are switched off.
     pub(super) fn copy_desktop(&self) -> Option<DesktopCopy> {
-        let router = self.slot.get().ok()?;
-        let capabilities = router.backend().capabilities();
-        if !(capabilities.port_links && capabilities.virtual_sinks) {
+        if !self.can_copy_desktop() {
             return None;
         }
         let mut name = None;

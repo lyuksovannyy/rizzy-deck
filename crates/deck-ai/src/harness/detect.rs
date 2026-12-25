@@ -54,8 +54,7 @@ impl std::fmt::Debug for Detector {
 impl Detector {
     /// Search `PATH` and the usual places.
     pub fn new() -> Self {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let mut dirs = deck_core::executables::directories();
         dirs.extend(usual_dirs());
         Self::with_dirs(dirs)
     }
@@ -248,9 +247,7 @@ fn newest_nvm_node(home: &Path) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn executable(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).ok()?;
-    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then(|| path.to_owned())
+    deck_core::executables::is_program(path).then(|| path.to_owned())
 }
 
 /// npm installs `tool` (a script for Unix shells) next to `tool.cmd`, so the extension decides.

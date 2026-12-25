@@ -24,17 +24,22 @@ name = "radial_screenshots"
 [features]
 # Extensions written in TypeScript. On by default: without it every extension a user installs is
 # listed as broken, and only the built-in ones work. It needs libclang at build time (QuickJS
-# bindings), which a Linux build needs anyway for PipeWire. Build with --no-default-features to
-# leave it out.
-default = ["tsx"]
+# bindings).
+#
+# Capturing the screen on Wayland and cameras of the desktop portal on Linux. On by default, too: a
+# Wayland session cannot be recorded without it. It needs libclang and the headers of PipeWire.
+#
+# With --no-default-features a build needs no libclang on any system.
+default = ["tsx", "pipewire"]
 tsx = ["deck-ext/tsx"]
+pipewire = ["deck-capture/pipewire"]
 # Helpers for tests that open windows; see `services::headless`. Never in a build for users.
 test-support = ["gpui-kit/test-support"]
 
 [dependencies]
 deck-ai = { path = "../deck-ai" }
 deck-audio = { path = "../deck-audio" }
-deck-capture = { path = "../deck-capture" }
+deck-capture = { path = "../deck-capture", default-features = false }
 deck-core = { path = "../deck-core" }
 deck-dsp = { path = "../deck-dsp" }
 deck-ext = { path = "../deck-ext" }
@@ -61,6 +66,8 @@ raw-window-handle = "0.6"
 # With `ring`, like deck-palette.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
+# Sunbird loads the library of the plugin by its hash.
+sha2 = "0.11"
 thiserror = "2.0"
 # Avatars from Discord's server.
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
@@ -95,5 +102,5 @@ objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 serde_json = "1"
 gpui-kit = { workspace = true, features = ["test-support"] }
 # Turns the feature on for the tests in tests/ and the examples.
-rizzy-deck = { path = ".", features = ["test-support"] }
+rizzy-deck = { path = ".", default-features = false, features = ["test-support"] }
 tempfile = "3.27"

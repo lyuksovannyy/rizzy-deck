@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 deck-core = { path = "../deck-core" }
+deck-process = { path = "../deck-process" }
 flume = "0.12"
 httpdate = "1.0"
 log = "0.4"
@@ -20,15 +21,3 @@ thiserror = "2.0"
 # library that needs CMake, so the smaller `ring` is chosen here and passed to ureq in `http.rs`.
 ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_JobObjects",
-    "Win32_System_Threading",
-] }

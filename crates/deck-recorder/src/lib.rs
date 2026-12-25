@@ -71,6 +71,9 @@
 //! - **Sources** are opened once however many use them, and again when they fail, after a growing
 //!   time. One that was refused ([`SourceError::Denied`]) waits for
 //!   [`RecorderHandle::retry_source`].
+//! - **Growing sources.** A file of a single source has the size of its first picture. If the source
+//!   gets larger for good, it goes on in another file with the new size, `camera 2.mkv`, which is
+//!   listed in the manifest with its own time.
 //! - **Size and frame rate** of the program are fixed while it is recorded. The replay buffer starts
 //!   again when the scene gets others; a recording keeps its own
 //!   ([`RecorderEvent::FormatDeferred`]).
@@ -82,7 +85,10 @@
 //! - **Crashes.** Files are written as Matroska with a cluster per second, playable up to where
 //!   they end; MP4 is made from it at the end without encoding again. If rizzy-deck dies, ffmpeg
 //!   sees its input end and completes the file. If ffmpeg dies, the track goes on in another file
-//!   with the next encoder ([`RecorderEvent::EncoderReplaced`]).
+//!   with the next encoder ([`RecorderEvent::EncoderReplaced`]). The frames that were lost with it
+//!   count as [dropped](RecorderState::dropped_frames).
+//! - **Memory.** A replay buffer in memory is shortened when it takes more than a quarter of what
+//!   the computer has ([`RecorderEvent::ReplayShortened`]).
 //! - **Encoders** are only offered after a test encode ([`EncoderCatalog`]).
 //!
 //! # Speed
@@ -122,6 +128,7 @@
 
 mod audio;
 mod builtin;
+pub mod commands;
 mod compositor;
 mod disk;
 mod early;
@@ -160,11 +167,11 @@ pub use manifest::*;
 pub use naming::{NameContext, expand_template, local_time, sanitize};
 pub use pacing::{Clock, FrameRate, Pacer, SystemClock, Tick};
 pub use program::PreviewOptions;
-pub use recorder::{Recorder, RecorderHandle, Reply, SavedRecording, StartOptions};
+pub use recorder::{Recorder, RecorderHandle, Reply, SavedRecording, StartOptions, UnreadableFile};
 pub use scene::*;
 pub use settings::{Container, RecorderSettings, ReplayStorage};
-pub use setup::{AudioTrackSpec, IsoMedia, IsoSource, RecordingSetup};
-pub use source::{AudioStream, NoSources, SourceGuard, SourceProvider, VideoStream};
+pub use setup::{AudioTrackSpec, CallRule, IsoMedia, IsoSource, RecordingSetup};
+pub use source::{AudioStream, NoSources, SourceEnd, SourceGuard, SourceProvider, VideoStream};
 pub use timeline::Timeline;
 
 /// The conversion for the encoders, public only to be measured by the example.

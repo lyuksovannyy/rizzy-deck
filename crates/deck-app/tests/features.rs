@@ -24,7 +24,8 @@ use rizzy_deck::pages::{Page, PageEntry};
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
 use rizzy_deck::services::{
-    Backends, BindingId, CameraError, MediaError, Request, ServiceError, ServiceId, VideoSource,
+    Backends, BindingId, CameraError, CameraSettings, MediaError, Request, ServiceError, ServiceId,
+    VideoSource,
 };
 use rizzy_deck::shell::MainWindow;
 use rizzy_deck::ui::{ShortcutField, ShortcutFieldEvent};
@@ -125,7 +126,7 @@ fn the_virtual_camera_is_off_until_the_service_runs_and_then_a_pretended_one() {
         size: deck_capture::Size::new(64, 32),
     });
     let pattern = app.services.media.open_video_source(pattern).unwrap();
-    let (frames, open) = pattern.into_parts();
+    let (frames, _, open) = pattern.into_parts();
     camera.start_with(frames).unwrap();
     soon("the other picture", || {
         let frame = app.camera.last_frame();
@@ -182,6 +183,42 @@ fn the_virtual_camera_is_off_until_the_service_runs_and_then_a_pretended_one() {
         camera.start(),
         Err(CameraError::Service(ServiceError::Stopped(_)))
     ));
+}
+
+#[test]
+fn a_virtual_camera_that_is_on_follows_its_settings() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let (camera, settings) = (&app.services.camera, &app.services.settings);
+    let width = |width: u32| {
+        settings
+            .update::<CameraSettings>(|settings| settings.width = width)
+            .unwrap();
+    };
+    camera.start().unwrap();
+    // Typed in steps, of which only the last counts.
+    for step in [1, 12, 128, 1280] {
+        width(step.max(16));
+    }
+    soon("the new width", || {
+        app.camera
+            .config()
+            .is_some_and(|config| config.width == 1280)
+    });
+    assert!(camera.is_on());
+    // Nothing about the picture: it goes on as it is.
+    soon("a picture", || app.camera.frames() > 0);
+    let frames = app.camera.frames();
+    settings
+        .update::<CameraSettings>(|settings| settings.start_on_launch = true)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(app.camera.frames() >= frames);
+    // One that is off stays off.
+    camera.stop();
+    width(640);
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(!camera.is_on() && !app.camera.is_open());
 }
 
 #[test]

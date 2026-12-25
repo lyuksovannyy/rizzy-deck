@@ -87,7 +87,7 @@ pub(super) fn run(
         let end = end.clone();
         move |closed| {
             if closed {
-                end_with(&end, CaptureError::Ended("sharing was stopped".into()));
+                end_with(&end, CaptureError::Stopped);
             }
         }
     });

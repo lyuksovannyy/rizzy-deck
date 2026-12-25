@@ -10,7 +10,7 @@ use crate::services::{Media, ServiceId, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_width, radius, text, u};
 use crate::ui::{Keycaps, Segmented, Weight, icon, page_action, percent};
-use deck_recorder::{Phase, SceneId, SourceError};
+use deck_recorder::{CallRule, Phase, SceneId, SourceError};
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
@@ -256,23 +256,13 @@ impl RecorderPage {
         };
         let quiet = tokens.text_secondary;
         if state.phase == Phase::Idle {
-            let files = self.setup.sources.len();
-            let apart = self.settings.record_sources;
-            let what = match (self.settings.record_program, apart) {
-                (true, false) => "Records the scene as one video".to_owned(),
-                (true, true) if files > 0 => {
-                    format!("Records the scene and {}", count(files, "separate file"))
-                }
-                (true, true) => {
-                    "Records the scene. No separate files are chosen under Output".to_owned()
-                }
-                (false, true) if files > 0 => {
-                    format!("Records {}", count(files, "separate file"))
-                }
-                (false, true) => "No separate files are chosen under Output".to_owned(),
-                (false, false) => "Nothing is set to be recorded".to_owned(),
-            };
-            let is_problem = !self.settings.record_program && (!apart || files == 0);
+            let apart = (self.settings.record_sources).then(|| {
+                (
+                    self.setup.sources.len(),
+                    self.setup.call != CallRule::NOBODY,
+                )
+            });
+            let (what, is_problem) = plan(self.settings.record_program, apart);
             add(what, quiet, is_problem);
         } else {
             let phase = match state.phase {
@@ -281,6 +271,9 @@ impl RecorderPage {
                 Phase::Recording | Phase::Idle => clock(state.elapsed),
             };
             add(phase, tokens.text, true);
+            if state.waits_for_call {
+                add("Waiting for a call".into(), quiet, true);
+            }
             let dropped = state.dropped_frames;
             if dropped > 0 {
                 let frames = count(dropped.try_into().unwrap_or(usize::MAX), "frame");
@@ -1077,4 +1070,50 @@ fn scene_menu(
         .danger()
         .disabled(count < 2),
     )
+}
+
+/// What the next recording will have, and whether that is nothing. `apart` is how many separate files
+/// are chosen and whether everyone in a call gets some, if there are to be any.
+fn plan(has_program: bool, apart: Option<(usize, bool)>) -> (String, bool) {
+    let files = apart.map(|(files, has_call)| {
+        let chosen = (files > 0).then(|| count(files, "separate file"));
+        let call = has_call.then(|| "everyone in a call".to_owned());
+        chosen.into_iter().chain(call).collect::<Vec<_>>()
+    });
+    let what = match (has_program, files.as_deref()) {
+        (true, None) => "Records the scene as one video".to_owned(),
+        (true, Some([])) => {
+            "Records the scene. No separate files are chosen under Output".to_owned()
+        }
+        (true, Some([one])) => format!("Records the scene and {one}"),
+        (true, Some(files)) => format!("Records the scene, {}", files.join(" and ")),
+        (false, None) => "Nothing is set to be recorded".to_owned(),
+        (false, Some([])) => "No separate files are chosen under Output".to_owned(),
+        (false, Some(files)) => format!("Records {}", files.join(" and ")),
+    };
+    (
+        what,
+        !has_program && files.is_none_or(|files| files.is_empty()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_plan_names_what_is_recorded() {
+        let text = |program, apart| super::plan(program, apart).0;
+        assert_eq!(text(true, None), "Records the scene as one video");
+        assert_eq!(
+            text(true, Some((0, true))),
+            "Records the scene and everyone in a call"
+        );
+        assert_eq!(
+            text(true, Some((1, true))),
+            "Records the scene, 1 separate file and everyone in a call"
+        );
+        assert_eq!(text(false, Some((2, false))), "Records 2 separate files");
+        assert!(!super::plan(false, Some((0, true))).1);
+        assert!(super::plan(false, Some((0, false))).1);
+        assert!(super::plan(false, None).1);
+    }
 }

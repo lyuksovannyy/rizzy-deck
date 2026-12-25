@@ -457,31 +457,43 @@ impl RecorderPage {
             })
             .collect();
         let length = clock(Duration::from_millis(session.manifest.duration_ms));
-        let program = session.manifest.program.iter().map(|program| {
-            let size = session.size(&program.file).unwrap_or_default();
-            let about = format!(
-                "{} \u{d7} {}, {length}, {}",
-                program.width,
-                program.height,
-                bytes(size)
-            );
-            (
-                "clapperboard",
-                "Whole scene".to_owned(),
-                about,
-                program.file.clone(),
-            )
+        // More than one if an encoder had to be replaced.
+        let program = session.manifest.program.iter().flat_map(|program| {
+            let files = std::iter::once(&program.file).chain(&program.more_files);
+            files.enumerate().map(|(index, file)| {
+                let size = bytes(session.size(file).unwrap_or_default());
+                let shape = format!("{} \u{d7} {}", program.width, program.height);
+                let (title, about) = match index {
+                    0 if program.more_files.is_empty() => (
+                        "Whole scene".to_owned(),
+                        format!("{shape}, {length}, {size}"),
+                    ),
+                    n => (
+                        format!("Whole scene, part {}", n + 1),
+                        format!("{shape}, {size}"),
+                    ),
+                };
+                ("clapperboard", title, about, file.clone())
+            })
         });
-        let tracks = session.manifest.tracks.iter().map(|track| {
-            let (icon, kind) = track_kind(track.kind);
-            let length = clock(Duration::from_millis(track.duration_ms));
-            (
-                icon,
-                track.label.clone(),
-                format!("{kind}, {length}, {}", bytes(track.bytes)),
-                track.file.clone(),
-            )
-        });
+        let is_program = |file: &String| {
+            let mut programs = session.manifest.program.iter();
+            programs.any(|program| program.file == *file || program.more_files.contains(file))
+        };
+        // The program is a track, too, for programs that know nothing else.
+        let tracks = session.manifest.tracks.iter();
+        let tracks = tracks
+            .filter(|track| !is_program(&track.file))
+            .map(|track| {
+                let (icon, kind) = track_kind(track.kind);
+                let length = clock(Duration::from_millis(track.duration_ms));
+                (
+                    icon,
+                    track.label.clone(),
+                    format!("{kind}, {length}, {}", bytes(track.bytes)),
+                    track.file.clone(),
+                )
+            });
         let files: Vec<AnyElement> = program
             .chain(tracks)
             .enumerate()

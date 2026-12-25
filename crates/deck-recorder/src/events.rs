@@ -40,11 +40,13 @@ pub struct ReplayState {
 pub struct RecorderState {
     /// What it is doing.
     pub phase: Phase,
+    /// Whether the recording has nothing yet: it waits for somebody in a call.
+    pub waits_for_call: bool,
     /// The length of the recording so far, without pauses.
     pub elapsed: Duration,
     /// The size of its files.
     pub bytes_written: u64,
-    /// Frames missing in the recording because this computer was too slow.
+    /// Frames missing in the recording because this computer was too slow or an encoder failed.
     pub dropped_frames: u64,
     /// The part of the pictures of the last four seconds that the slowest encoder took in time: 1
     /// keeps up, less means that it falls behind or that frames are dropped. Absent for the first
@@ -89,6 +91,8 @@ pub enum RecorderEvent {
         folder: PathBuf,
         /// The program recording, if there is one.
         program: Option<PathBuf>,
+        /// Files the program goes on in, if its encoder had to be replaced.
+        more_files: Vec<PathBuf>,
     },
     /// A replay was saved.
     ReplaySaved {
@@ -114,7 +118,15 @@ pub enum RecorderEvent {
         /// Its frame rate.
         fps: FrameRate,
     },
-    /// A source cannot be opened. It is tried again as long as it is in use, except after
+    /// A source that delivered something has ended, such as a closed window or an unplugged camera.
+    /// It is shown black, or is silent, and is opened again as soon as it is back.
+    SourceEnded {
+        /// The source in a few words.
+        source: String,
+        /// Why, if that is known.
+        reason: Option<String>,
+    },
+    /// A source cannot be opened, or the permission for it was taken back while it ran. It is tried again as long as it is in use, except after
     /// [`SourceError::Denied`] and [`SourceError::Unsupported`].
     SourceFailed {
         /// The source in a few words.
@@ -122,12 +134,24 @@ pub enum RecorderEvent {
         /// The reason.
         error: SourceError,
     },
-    /// An encoder stopped working and was replaced.
+    /// An encoder stopped working and was replaced. A recording goes on in another file, and what
+    /// the encoder had not written yet is lost.
     EncoderReplaced {
-        /// What it was recording.
+        /// What it was recording: the file without its extension.
         track: String,
         /// The reason.
         reason: String,
+        /// The name of the file it goes on in. Absent for instant replay.
+        file: Option<String>,
+        /// What encodes the pictures now, such as "NVENC H.264". Absent for sound.
+        encoder: Option<String>,
+    },
+    /// The replay buffer took too much memory and holds less from now on than the settings say.
+    ReplayShortened {
+        /// Its new length.
+        length: Duration,
+        /// What it took.
+        bytes: u64,
     },
     /// There is little space left; the recording stops when it falls below the limit.
     LowDiskSpace {

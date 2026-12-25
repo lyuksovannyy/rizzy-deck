@@ -25,7 +25,7 @@ use crate::naming::{date, ensure_id_folder, sanitize, unix_ms};
 use crate::pacing::FrameRate;
 use crate::pipeline::{AudioPart, SOUND_DELAY, file_argument};
 use crate::program::{Format, FormatLock, Program, ProgramFrame};
-use crate::ring::{Keep, Ring, Storage};
+use crate::ring::{Held, Keep, Ring, Storage};
 use crate::scene::CanvasSize;
 use crate::settings::{Container, RecorderSettings};
 use crate::setup::{AudioTrackSpec, IsoMedia, IsoSource};
@@ -48,10 +48,19 @@ const WARM_UP: Duration = Duration::from_millis(1500);
 /// The sound of a picture source is kept back this long for its first picture, whose size the
 /// encoder has to know. Then it is recorded by itself until there is one; see `early.rs`.
 const WAIT_FOR_SIZE: Duration = Duration::from_secs(4);
+/// A source that gets this much larger, in pixels, is recorded into a new file.
+const GROWTH: f64 = 1.2;
+/// That is, once it has kept its new size for this long: windows are dragged, and streams grow in
+/// steps.
+const SETTLED: Duration = Duration::from_secs(1);
+/// Files one source can be spread over because of its size.
+const MAX_SIZES: usize = 6;
 /// Never go back further than the sources remember.
 const MAX_BACKLOG: u64 = 11 * SAMPLE_RATE as u64;
 /// Samples handled at once: a fifth of a second.
 const BLOCK: u64 = SAMPLE_RATE as u64 / 5;
+/// Replays begin at the key frame before, so this much more than their length is kept.
+const REPLAY_SLACK: Duration = Duration::from_secs(4);
 /// The name of the program file without extension.
 const PROGRAM_STEM: &str = "program";
 /// The name of the file with all voices, as the call recorder calls it.
@@ -75,11 +84,14 @@ pub(crate) struct SessionPlan {
     pub catalog: EncoderCatalog,
     pub hub: SourceHub,
     pub events: Events,
-    pub call: CallInfo,
     /// Whether to record the program.
     pub program: bool,
     pub audio: Vec<AudioTrackSpec>,
     pub sources: Vec<IsoSource>,
+    /// The call it begins in.
+    pub call: Option<CallInfo>,
+    /// Whether more may come later, so that it can start without any.
+    pub expects_sources: bool,
     /// The frame rate of the scene.
     pub rate: FrameRate,
 }
@@ -94,8 +106,8 @@ struct Entry {
     id: String,
     /// What it records, for a single source.
     iso: Option<IsoSource>,
-    /// The time in the session at which its source was taken out of the setup. Only in buffers:
-    /// there it stays for as long as a replay can reach back.
+    /// The time in the session at which another entry took over, or, only in buffers, its source was
+    /// taken out of the setup. In a buffer it stays for as long as a replay can reach back.
     removed: Mutex<Option<Duration>>,
     /// `None` for the program and the mix of all voices.
     kind: Option<TrackKind>,
@@ -199,6 +211,8 @@ struct Feed {
 /// What the threads of a session share.
 struct Core {
     plan: SessionPlan,
+    /// The call it is about, which may have begun after it.
+    call: Mutex<Option<CallInfo>>,
     timeline: Mutex<Timeline>,
     entries: Mutex<Vec<Arc<Entry>>>,
     feeds: Mutex<Vec<Feed>>,
@@ -243,6 +257,18 @@ pub(crate) struct Stats {
 pub(crate) struct Saved {
     pub folder: PathBuf,
     pub program: Option<PathBuf>,
+    /// Files the program goes on in.
+    pub more_files: Vec<PathBuf>,
+}
+
+/// One of the files of an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Part {
+    /// Relative to the folder.
+    file: PathBuf,
+    /// When it takes over from the one before, in milliseconds of the session. It is black and
+    /// silent until then.
+    from_ms: u64,
 }
 
 impl Core {
@@ -439,6 +465,79 @@ impl Core {
         Ok(())
     }
 
+    /// Records a source from now on in another file with a larger picture. The one it had is
+    /// completed. `None` if its source was taken out meanwhile.
+    fn grow(
+        self: &Arc<Self>,
+        old: &Arc<Entry>,
+        size: CanvasSize,
+        rate: FrameRate,
+        at: Duration,
+    ) -> Result<Option<Arc<Entry>>, RecorderError> {
+        let stem = old.iso.as_ref().map_or_else(
+            || old.stem.clone(),
+            |iso| old.stem.with_file_name(iso.kind().file_stem()),
+        );
+        let stem = self.unique(stem);
+        let entry = Arc::new(Entry {
+            id: stem.to_string_lossy().replace('\\', "/"),
+            iso: old.iso.clone(),
+            removed: Mutex::default(),
+            kind: old.kind,
+            label: old.label.clone(),
+            user_id: old.user_id.clone(),
+            source: old.source.clone(),
+            stem,
+            streams: old.streams.clone(),
+            track: Mutex::default(),
+            ring: Mutex::default(),
+            size: Mutex::default(),
+            seen: Mutex::default(),
+            speech: Mutex::default(),
+        });
+        self.start_track(&entry, Some((size, rate)), at)?;
+        {
+            // In the order of `forget_removed`.
+            let mut entries = self.entries.lock();
+            let mut removed = old.removed.lock();
+            if removed.is_some() {
+                drop((removed, entries));
+                entry.close();
+                return Ok(None);
+            }
+            *removed = Some(at);
+            entries.push(entry.clone());
+        }
+        // Its sound goes on where it was, which is a little behind the pictures.
+        for feed in self.feeds.lock().iter_mut() {
+            if Arc::ptr_eq(&feed.entry, old) {
+                feed.entry = entry.clone();
+            }
+        }
+        if let Destination::Rings { .. } = &self.plan.destination {
+            old.close();
+        } else if let Some(closing) = old.track.lock().as_mut().map(Track::close) {
+            let (events, name) = (self.plan.events.clone(), old.stem.display().to_string());
+            let finish = move || {
+                if let Err(reason) = closing.finish() {
+                    events.publish(RecorderEvent::Failed {
+                        what: format!("recording {name}"),
+                        reason,
+                    });
+                }
+            };
+            self.early.lock().push(spawn("deck-ffmpeg-end", finish)?);
+        }
+        log::info!(
+            "{} is now {}x{} and goes on in {}",
+            old.stem.display(),
+            size.width,
+            size.height,
+            entry.stem.display()
+        );
+        Ok(Some(entry))
+    }
+
     fn push_video(&self, entry: &Entry, at: Duration, picture: Bytes) {
         if let Some(track) = &*entry.track.lock() {
             track.push_video(at, picture);
@@ -452,8 +551,7 @@ impl Core {
         };
         let is_old = |entry: &Entry| {
             let removed = *entry.removed.lock();
-            // Replays begin at the key frame before.
-            removed.is_some_and(|at| at + length.length() + Duration::from_secs(4) < now)
+            removed.is_some_and(|at| at + length.length() + REPLAY_SLACK < now)
         };
         self.entries.lock().retain(|entry| {
             let old = is_old(entry);
@@ -550,7 +648,7 @@ fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<JoinHandle<(
 impl Session {
     pub fn start(plan: SessionPlan, program: &Program) -> Result<Self, RecorderError> {
         let with_program = plan.program;
-        if !with_program && plan.sources.is_empty() {
+        if !with_program && plan.sources.is_empty() && !plan.expects_sources {
             return Err(RecorderError::NothingToRecord);
         }
         // Everything is opened first and then waited for once.
@@ -599,6 +697,7 @@ impl Session {
             skipped: AtomicU64::new(0),
             program_done: AtomicBool::new(!with_program),
             names: Mutex::default(),
+            call: Mutex::new(plan.call.clone()),
             plan,
         });
         let session = Self {
@@ -715,6 +814,16 @@ impl Session {
         sources.iter().filter(is_new).filter_map(add).collect()
     }
 
+    /// Says which call it is in, for one that began before it. The first call counts.
+    pub fn join_call(&self, call: &CallInfo) {
+        self.core.call.lock().get_or_insert_with(|| call.clone());
+    }
+
+    /// Whether there was nothing to record yet, and it waits for people to come.
+    pub fn is_waiting(&self) -> bool {
+        self.core.plan.expects_sources && self.core.entries.lock().is_empty()
+    }
+
     /// Closes the source of an entry. What was recorded stays in the buffer until it is too old.
     fn remove(&self, entry: &Arc<Entry>) {
         *entry.removed.lock() = Some(self.core.elapsed());
@@ -725,6 +834,14 @@ impl Session {
         self.core.voices.lock().retain(|(id, _)| *id != entry.id);
         // The thread of a picture source does the same when it sees that it is no longer needed.
         entry.close();
+        // One that has just taken over because the picture grew.
+        let entries = self.core.entries.lock().clone();
+        let next = entries
+            .iter()
+            .find(|other| !other.is_removed() && other.iso.is_some() && other.iso == entry.iso);
+        if let Some(next) = next {
+            self.remove(next);
+        }
     }
 
     /// Records another source from now on. Its file starts with the session all the same.
@@ -793,7 +910,7 @@ impl Session {
                 }
                 let core = core.clone();
                 let run = move || {
-                    record_pictures(&core, &entry, &pictures, &sounds, rate, at);
+                    let entry = record_pictures(&core, entry, &pictures, &sounds, rate, at);
                     if entry.is_removed() {
                         // It may have been started just after the removal.
                         entry.close();
@@ -946,6 +1063,32 @@ impl Session {
         stats
     }
 
+    /// How far back a buffer reaches at most.
+    pub fn length(&self) -> Option<Duration> {
+        match &self.core.plan.destination {
+            Destination::Folder(_) => None,
+            Destination::Rings { length, .. } => Some(length.length()),
+        }
+    }
+
+    /// What every buffer takes.
+    pub fn held(&self) -> Vec<Held> {
+        let now = self.core.elapsed();
+        let entries = self.core.entries.lock();
+        let held = |entry: &Arc<Entry>| {
+            let ring = entry.ring.lock();
+            let removed = *entry.removed.lock();
+            Some(Held {
+                stays_from_ms: removed.map(|at| {
+                    let ago = now.saturating_sub(at + REPLAY_SLACK);
+                    ago.as_millis() as u64
+                }),
+                ..ring.as_ref()?.held()
+            })
+        };
+        entries.iter().filter_map(held).collect()
+    }
+
     pub fn folder(&self) -> Option<&Path> {
         match &self.core.plan.destination {
             Destination::Folder(folder) => Some(folder),
@@ -965,15 +1108,22 @@ impl Session {
     }
 
     /// The files of every entry, relative to the folder.
-    fn files(&self, folder: &Path) -> Vec<(Arc<Entry>, Vec<PathBuf>)> {
+    fn files(&self, folder: &Path) -> Vec<(Arc<Entry>, Vec<Part>)> {
         let entries = self.core.entries.lock().clone();
         let files = |entry: &Arc<Entry>| {
             let track = entry.track.lock();
-            let files = track.as_ref().map_or(&[][..], Track::files);
-            files
-                .iter()
-                .filter_map(|file| file.strip_prefix(folder).ok())
-                .map(Path::to_owned)
+            let Some(track) = track.as_ref() else {
+                return Vec::new();
+            };
+            let parts = track.files().iter().zip(track.begins()).enumerate();
+            parts
+                .filter_map(|(n, (file, begin))| {
+                    Some(Part {
+                        file: file.strip_prefix(folder).ok()?.to_owned(),
+                        // Nothing came before the first one, however late it is.
+                        from_ms: if n == 0 { 0 } else { begin.as_millis() as u64 },
+                    })
+                })
                 .collect()
         };
         entries
@@ -989,7 +1139,7 @@ impl Session {
     fn manifest(
         &self,
         kind: &str,
-        files: &[(Arc<Entry>, Vec<PathBuf>)],
+        files: &[(Arc<Entry>, Vec<Part>)],
         from: u64,
         length: u64,
         roster: &Roster,
@@ -1001,13 +1151,17 @@ impl Session {
                 .and_then(|folder| folder.join(file).metadata().ok());
             size.map_or(0, |meta| meta.len())
         };
-        let name = |file: &PathBuf| {
-            let parts: Vec<_> = file.iter().map(|part| part.to_string_lossy()).collect();
+        let name = |part: &Part| {
+            let parts: Vec<_> = part
+                .file
+                .iter()
+                .map(|part| part.to_string_lossy())
+                .collect();
             parts.join("/")
         };
         let mut manifest = Manifest {
             kind: kind.to_owned(),
-            call: self.core.plan.call.clone(),
+            call: self.core.call.lock().clone().unwrap_or_default(),
             date: date(self.created_ms),
             created_unix_ms: self.created_ms,
             duration_ms: length,
@@ -1019,6 +1173,7 @@ impl Session {
             complete,
         };
         let mut activities = Vec::new();
+        let mut program_parts = &[][..];
         for (entry, files) in files {
             let Some(first) = files.first() else {
                 continue;
@@ -1027,6 +1182,7 @@ impl Session {
                 if entry.id == VOICES_STEM {
                     manifest.full_audio = Some(name(first));
                 } else {
+                    program_parts = files;
                     let size = entry.size.lock().unwrap_or(CanvasSize::new(0, 0));
                     manifest.program = Some(ProgramFile {
                         file: name(first),
@@ -1044,6 +1200,7 @@ impl Session {
             let start = seen.first().map_or(0, |span| cut(span.0));
             let end = seen.last().map_or(length, |span| cut(span.1));
             for (n, file) in files.iter().enumerate() {
+                let (start, end) = part_span(files, n, (from, length), (start, end));
                 manifest.tracks.push(ManifestTrack {
                     id: match n {
                         0 => entry.id.clone(),
@@ -1062,23 +1219,30 @@ impl Session {
             }
             activities.push(activity);
         }
-        if manifest.tracks.is_empty()
-            && let Some(program) = &manifest.program
-        {
+        if manifest.tracks.is_empty() {
             // A program that opens only `tracks` has something to play, too. Otherwise the program
             // would only double the sound of the single sources.
-            manifest.tracks.push(ManifestTrack {
-                id: PROGRAM_STEM.to_owned(),
-                kind: TrackKind::StreamVideo,
-                label: "Program".to_owned(),
-                user_id: None,
-                file: program.file.clone(),
-                start_offset_ms: 0,
-                duration_ms: length,
-                bytes: size_of(&program.file),
-                marks: Vec::new(),
-                source: None,
-            });
+            for (n, file) in program_parts.iter().enumerate() {
+                let (start, end) = part_span(program_parts, n, (from, length), (0, length));
+                manifest.tracks.push(ManifestTrack {
+                    id: match n {
+                        0 => PROGRAM_STEM.to_owned(),
+                        n => format!("{PROGRAM_STEM}#{}", n + 1),
+                    },
+                    kind: TrackKind::StreamVideo,
+                    label: match n {
+                        0 => "Program".to_owned(),
+                        n => format!("Program, part {}", n + 1),
+                    },
+                    user_id: None,
+                    file: name(file),
+                    start_offset_ms: start,
+                    duration_ms: end - start,
+                    bytes: size_of(&name(file)),
+                    marks: Vec::new(),
+                    source: None,
+                });
+            }
         }
         let marks: Vec<Mark> = self
             .core
@@ -1109,6 +1273,7 @@ impl Session {
         for thread in self.threads.lock().drain(..) {
             let _ = thread.join();
         }
+        self.save_waiting_sound();
         let Some(folder) = self.folder().map(Path::to_owned) else {
             return Err(RecorderError::NotRecording);
         };
@@ -1135,8 +1300,8 @@ impl Session {
         let mut files = self.files(&folder);
         for (entry, files) in &mut files {
             let silent = !self.has_sound_since(entry, 0);
-            files.retain(|file| {
-                let path = folder.join(file);
+            files.retain(|part| {
+                let path = folder.join(&part.file);
                 let keep = !silent && path.metadata().is_ok_and(|meta| meta.len() > 0);
                 if !keep {
                     log::info!("{} is empty", path.display());
@@ -1155,7 +1320,7 @@ impl Session {
             if !is_program && !unsorted {
                 continue;
             }
-            for file in files {
+            for Part { file, .. } in files {
                 let chapters = chapters(&user_marks, length).filter(|_| is_program);
                 let container = match is_program {
                     true => self.core.plan.settings.container,
@@ -1184,15 +1349,44 @@ impl Session {
             let _ = fs::remove_dir(&folder);
             return Err(RecorderError::Ffmpeg {
                 what: "recording".to_owned(),
-                message: "no source delivered anything".to_owned(),
+                message: match entries.is_empty() {
+                    true => "nobody was in a call while it ran".to_owned(),
+                    false => "no source delivered anything".to_owned(),
+                },
             });
         }
         let manifest = self.manifest("recording", &files, 0, length, roster, true);
         manifest.save(&folder)?;
-        Ok(Saved {
-            program: manifest.program.map(|program| folder.join(program.file)),
-            folder,
-        })
+        Ok(Saved::new(folder, manifest.program))
+    }
+
+    /// Records the sound of sources that were still waiting for their first picture when the
+    /// recording ended. It is all in the history of its source.
+    fn save_waiting_sound(&self) {
+        let core = &self.core;
+        let waiting: Vec<Arc<Entry>> = {
+            let feeds = core.feeds.lock();
+            let is_waiting = |feed: &&Feed| {
+                feed.entry.track.lock().is_none()
+                    && !feed.entry.is_removed()
+                    && matches!(&feed.inputs, Inputs::Fixed(sounds)
+                        if sounds.iter().any(|sound| sound.was_heard()))
+            };
+            let waiting = feeds.iter().filter(is_waiting);
+            waiting.map(|feed| feed.entry.clone()).collect()
+        };
+        let end = core.elapsed();
+        for entry in &waiting {
+            if let Err(error) = core.start_track(entry, None, end) {
+                core.plan.events.publish(RecorderEvent::Failed {
+                    what: format!("recording {}", entry.stem.display()),
+                    reason: error.to_string(),
+                });
+            }
+        }
+        if !waiting.is_empty() {
+            core.pump(sample_at(end));
+        }
     }
 
     /// Whether a file with only sound is worth keeping: something was heard after `from_ms`. Always
@@ -1271,7 +1465,7 @@ impl Session {
             // A buffer that is still filling up.
             cutoff = cutoff.max(earliest);
         }
-        let mut files: Vec<(Arc<Entry>, Vec<PathBuf>)> = Vec::new();
+        let mut files: Vec<(Arc<Entry>, Vec<Part>)> = Vec::new();
         for (entry, ring) in rings {
             if !self.has_sound_since(&entry, cutoff) {
                 continue;
@@ -1291,7 +1485,11 @@ impl Session {
                 .map_err(RecorderError::io(format!("cannot write {}", raw.display())))?;
             let first_ms = snapshot.first_ms();
             let saved = self.complete_replay(&entry, &raw, folder, first_ms, (cutoff, end_ms))?;
-            files.push((entry, vec![saved]));
+            let part = Part {
+                file: saved,
+                from_ms: 0,
+            };
+            files.push((entry, vec![part]));
         }
         if files.is_empty() {
             return Err(RecorderError::ReplayEmpty);
@@ -1305,10 +1503,7 @@ impl Session {
             track.bytes = size.unwrap_or(0);
         }
         manifest.save(folder)?;
-        Ok(Saved {
-            program: manifest.program.map(|program| folder.join(program.file)),
-            folder: folder.to_owned(),
-        })
+        Ok(Saved::new(folder.to_owned(), manifest.program))
     }
 
     /// The start of the program's buffer, or of the fullest one.
@@ -1369,6 +1564,35 @@ impl Drop for Session {
             let _ = thread.join();
         }
     }
+}
+
+impl Saved {
+    fn new(folder: PathBuf, program: Option<ProgramFile>) -> Self {
+        let mut files = program.into_iter().flat_map(|program| {
+            let files = std::iter::once(program.file).chain(program.more_files);
+            files.map(|file| folder.join(file)).collect::<Vec<_>>()
+        });
+        Self {
+            program: files.next(),
+            more_files: files.collect(),
+            folder,
+        }
+    }
+}
+
+/// The part of `activity` that is in the `n`th file. Both are in milliseconds after `from`, where
+/// the manifest begins, which describes `length` of them.
+fn part_span(
+    parts: &[Part],
+    n: usize,
+    (from, length): (u64, u64),
+    activity: (u64, u64),
+) -> (u64, u64) {
+    let cut = |part: &Part| part.from_ms.clamp(from, from + length) - from;
+    let begin = parts.get(n).map_or(0, cut);
+    let end = parts.get(n + 1).map_or(length, cut);
+    let start = activity.0.max(begin);
+    (start, activity.1.min(end).max(start))
 }
 
 /// The filter that puts silence before the sound of a replay that begins this late. `aresample` can
@@ -1504,31 +1728,65 @@ fn pump_audio(core: &Core) {
         if last {
             return;
         }
-        if checked.elapsed() > Duration::from_millis(500) {
-            checked = Instant::now();
-            let at = core.elapsed();
-            let entries = core.entries.lock().clone();
-            for entry in entries {
-                if let Some(track) = &mut *entry.track.lock() {
-                    track.check(at);
-                }
+        // One that has ended is replaced at once, as everything until then is lost. Asking all of them
+        // how they are is only needed for those that hang.
+        let is_due = checked.elapsed() > Duration::from_millis(500);
+        let entries = core.entries.lock().clone();
+        for entry in entries {
+            if let Some(track) = &mut *entry.track.lock()
+                && (is_due || track.is_ending())
+            {
+                track.check(core.elapsed());
             }
-            core.forget_removed(at);
+        }
+        if is_due {
+            checked = Instant::now();
+            core.forget_removed(core.elapsed());
         }
         thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// Samples one source of pictures at a constant frame rate until the end of the timeline.
+/// Notices when the pictures of a source have become larger for good.
+#[derive(Debug, Default)]
+struct Growth {
+    /// A size, and since when it is that.
+    candidate: Option<(CanvasSize, Duration)>,
+}
+
+impl Growth {
+    /// The size to record from now on, if it is another than `size`.
+    fn see(&mut self, size: CanvasSize, own: CanvasSize, at: Duration) -> Option<CanvasSize> {
+        let pixels = |size: CanvasSize| f64::from(size.width) * f64::from(size.height);
+        if pixels(own) < pixels(size) * GROWTH {
+            self.candidate = None;
+            return None;
+        }
+        match self.candidate {
+            Some((candidate, since)) if candidate == own => {
+                (at.saturating_sub(since) >= SETTLED).then_some(own)
+            }
+            _ => {
+                self.candidate = Some((own, at));
+                None
+            }
+        }
+    }
+}
+
+/// Samples one source of pictures at a constant frame rate until the end of the timeline. Returns
+/// the entry it recorded last.
 fn record_pictures(
     core: &Arc<Core>,
-    entry: &Arc<Entry>,
+    mut entry: Arc<Entry>,
     source: &VideoSource,
     sounds: &[Arc<AudioSource>],
     rate: FrameRate,
     since: Duration,
-) {
+) -> Arc<Entry> {
     let mut converter = Converter::default();
+    let mut growth = Growth::default();
+    let mut sizes = 1;
     let mut index = rate.nearest(since);
     let mut size: Option<CanvasSize> = None;
     let mut only_sound = false;
@@ -1542,7 +1800,7 @@ fn record_pictures(
         };
         let Some(media) = media else {
             if stopped {
-                return;
+                return entry;
             }
             thread::sleep(Duration::from_millis(5));
             continue;
@@ -1567,6 +1825,25 @@ fn record_pictures(
         if frame.is_some() {
             entry.note(start_ms, rate.time_of(index).as_millis() as u64);
         }
+        let grown = size.zip(frame.as_ref()).and_then(|(size, frame)| {
+            let own = CanvasSize::new(frame.width(), frame.height()).even();
+            growth.see(size, own, out).filter(|_| sizes < MAX_SIZES)
+        });
+        if let Some(grown) = grown {
+            sizes += 1;
+            growth = Growth::default();
+            match core.grow(&entry, grown, rate, out) {
+                Ok(Some(next)) => {
+                    entry = next;
+                    size = Some(grown);
+                    converter = Converter::default();
+                    entry.note(start_ms, rate.time_of(index).as_millis() as u64);
+                }
+                Ok(None) => return entry,
+                // It goes on as it was, with smaller pictures.
+                Err(error) => log::warn!("{} keeps its size: {error}", entry.stem.display()),
+            }
+        }
         let size = match size {
             Some(size) => size,
             None => {
@@ -1581,12 +1858,12 @@ fn record_pictures(
                 if known.is_none() && !sound_waits {
                     continue;
                 }
-                if let Err(error) = core.start_track(entry, known.map(|size| (size, rate)), out) {
+                if let Err(error) = core.start_track(&entry, known.map(|size| (size, rate)), out) {
                     core.plan.events.publish(RecorderEvent::Failed {
                         what: format!("recording {}", entry.stem.display()),
                         reason: error.to_string(),
                     });
-                    return;
+                    return entry;
                 }
                 let Some(known) = known else {
                     only_sound = true;
@@ -1595,8 +1872,9 @@ fn record_pictures(
                 *size.insert(known)
             }
         };
-        core.push_video(entry, out, converter.convert(frame, size, rate));
+        core.push_video(&entry, out, converter.convert(frame, size, rate));
     }
+    entry
 }
 
 /// Turns the frames of a source into NV12 of a fixed size.
@@ -1626,9 +1904,11 @@ impl Converter {
             return picture.clone();
         }
         let own_size = CanvasSize::new(frame.width(), frame.height());
-        let picture = if own_size == size && frame.format() == PixelFormat::Nv12 {
-            // Only padding between rows has to go.
-            let packed = frame.stride() == size.width as usize;
+        let is_yuv = matches!(frame.format(), PixelFormat::Nv12 | PixelFormat::I420);
+        let picture = if own_size == size && is_yuv {
+            // Only padding between rows has to go, or the planes of the colors have to be woven.
+            let packed =
+                frame.format() == PixelFormat::Nv12 && frame.stride() == size.width as usize;
             if packed && frame.data().len() == size.width as usize * size.height as usize * 3 / 2 {
                 frame.data().clone()
             } else {
@@ -1649,5 +1929,68 @@ impl Converter {
         };
         self.last = Some((frame, picture.clone()));
         picture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_grows_only_when_its_size_has_settled() {
+        let mut growth = Growth::default();
+        let small = CanvasSize::new(320, 180);
+        let large = CanvasSize::new(1280, 720);
+        let ms = Duration::from_millis;
+        let mut see = |size, at| growth.see(small, size, ms(at));
+        assert_eq!(see(small, 0), None);
+        // A window that is being dragged.
+        assert_eq!(see(CanvasSize::new(640, 360), 100), None);
+        assert_eq!(see(CanvasSize::new(800, 450), 900), None);
+        assert_eq!(see(large, 1000), None);
+        assert_eq!(see(large, 1900), None);
+        // It was only for a moment.
+        assert_eq!(see(small, 1950), None);
+        assert_eq!(see(large, 2000), None);
+        assert_eq!(see(large, 3000), Some(large));
+        // Not worth a file.
+        assert_eq!(see(CanvasSize::new(330, 186), 9000), None);
+        assert_eq!(see(CanvasSize::new(330, 186), 19_000), None);
+    }
+
+    #[test]
+    fn every_file_of_a_track_has_its_own_time() {
+        let part = |from_ms| Part {
+            file: PathBuf::new(),
+            from_ms,
+        };
+        let parts = [part(0), part(3000), part(5000)];
+        let span = |n, activity| part_span(&parts, n, (0, 7000), activity);
+        assert_eq!(span(0, (0, 7000)), (0, 3000));
+        assert_eq!(span(1, (0, 7000)), (3000, 5000));
+        assert_eq!(span(2, (0, 7000)), (5000, 7000));
+        // It was on only during the second one.
+        assert_eq!(span(0, (3500, 4000)), (3500, 3500));
+        assert_eq!(span(1, (3500, 4000)), (3500, 4000));
+        assert_eq!(part_span(&[part(0)], 0, (2000, 1000), (10, 900)), (10, 900));
+    }
+
+    #[test]
+    fn pictures_of_the_right_size_are_only_repacked() {
+        let (width, height) = (4u32, 4u32);
+        let data: Vec<u8> = (0..24).map(|n| n * 9).collect();
+        let frame = VideoFrame::packed(
+            width,
+            height,
+            PixelFormat::I420,
+            data.clone(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let size = CanvasSize::new(width, height);
+        let picture = Converter::default().convert(Some(frame), size, FrameRate::FPS_30);
+        assert_eq!(picture[..16], data[..16], "the brightness is not touched");
+        let woven: Vec<u8> = (0..4).flat_map(|n| [data[16 + n], data[20 + n]]).collect();
+        assert_eq!(picture[16..], woven[..]);
     }
 }

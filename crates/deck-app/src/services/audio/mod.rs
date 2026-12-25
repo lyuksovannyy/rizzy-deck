@@ -629,6 +629,12 @@ impl Audio {
         (!has_it).then(|| SourceId::new(DESKTOP))
     }
 
+    /// Whether [`DESKTOP`] has what the mixer plays in it, too, because this system cannot tell them
+    /// apart. Recorded besides a mix, the soundpad would then be heard twice.
+    pub fn desktop_has_mixer(&self) -> bool {
+        !self.0.routing.can_copy_desktop()
+    }
+
     /// The names under which the deck's own devices may appear in a list of devices.
     fn own_names(&self, config: &RoutingConfig) -> Vec<String> {
         let mut own: Vec<String> = config

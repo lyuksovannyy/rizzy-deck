@@ -62,7 +62,8 @@ pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
 pub use media::{
     CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
-    MediaSource, Stream, Subscription, VideoSource,
+    MediaSource, PluginError, PluginKit, PluginLibrary, PluginState, Stream, Subscription,
+    VideoSource, person, sources_of,
 };
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
@@ -301,6 +302,7 @@ impl Services {
             audio,
             capture,
             discord,
+            plugin,
             recorder,
             camera,
             input,
@@ -336,6 +338,9 @@ impl Services {
             self.step(ServiceId::Audio, move |all| {
                 (all.audio).start(&open, &all.commands, &all.notify, &all.lifecycle);
             });
+        }
+        if let Some(kit) = plugin {
+            self.media.set_plugin(kit);
         }
         if let Some(open) = discord {
             self.step(ServiceId::Discord, move |all| {

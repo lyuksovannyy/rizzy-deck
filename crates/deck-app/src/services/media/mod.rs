@@ -1,8 +1,8 @@
 //! Every live picture and sound of the application, by [`SourceId`].
 //!
 //! Displays, windows and cameras come from `deck-capture`, voices, streams and cameras of a call
-//! from Discord, mixes and channels from the mixer. A source is opened for the first who wants it
-//! and shared; it is closed when the last [`Stream`] of it is dropped.
+//! from Discord, and mixes, channels and the sound of the desktop from the mixer. A source is opened
+//! for the first who wants it and shared; it is closed when the last [`Stream`] of it is dropped.
 //!
 //! [`DeckSources`] gives the recorder the same sources, so that a preview, a recording and the
 //! virtual camera never open a camera twice.
@@ -16,13 +16,15 @@
 
 mod discord;
 mod hub;
+mod plugin;
 
-pub use discord::Discord;
+pub use discord::{Discord, person, sources_of};
 pub use hub::{Stream, Subscription};
+pub use plugin::{PluginError, PluginKit, PluginLibrary, PluginState};
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
-use super::{Audio, AudioServiceError, Factory, Lifecycle, STOP_LIMIT};
+use super::{Audio, AudioServiceError, DESKTOP, Factory, Lifecycle, STOP_LIMIT};
 use deck_capture::{
     Capture, CaptureError, CaptureOptions, CaptureStream, FrameRate, PickTarget, SourceListing,
     SourceSpec as CaptureSpec,
@@ -31,7 +33,9 @@ use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
 use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
-use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoStream};
+use deck_recorder::{
+    AudioStream, AudioTrackSpec, SourceError, SourceProvider, SourceSpec, VideoStream,
+};
 use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
 use deck_vcam::CameraDevice;
 use hub::{Hub, Opened};
@@ -192,6 +196,9 @@ struct Dialogs {
     /// How many [`DialogHold`]s there are.
     holds: usize,
     allowed: HashSet<SourceId>,
+    /// What the user stopped sharing from the desktop. It is not opened for the recorder before
+    /// somebody allows it again, whether there is a hold or not.
+    withdrawn: HashSet<SourceId>,
 }
 
 /// While one of these exists, the recorder does not open a dialog of the desktop for a source that
@@ -199,9 +206,11 @@ struct Dialogs {
 pub struct DialogHold(Arc<Inner>);
 
 impl DialogHold {
-    /// Lets the dialog for this id open from now on.
+    /// Lets the dialog for this id open from now on, also after the user stopped sharing it.
     pub fn allow(&self, id: SourceId) {
-        lock(&self.0.dialogs).allowed.insert(id);
+        let mut dialogs = lock(&self.0.dialogs);
+        dialogs.withdrawn.remove(&id);
+        dialogs.allowed.insert(id);
     }
 }
 
@@ -226,6 +235,8 @@ struct Inner {
     sounds: Hub<SourceId, AudioChunk>,
     discord: Discord,
     audio: Audio,
+    /// Installs the plugin for Discord.
+    plugin: Mutex<Option<PluginKit>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     changes: Bus<()>,
@@ -253,6 +264,7 @@ impl Media {
             sounds: Hub::new(AUDIO_QUEUE, false),
             discord: Discord::new(settings, diagnostics, states),
             audio: audio.clone(),
+            plugin: Mutex::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             changes: Bus::new(),
@@ -298,6 +310,38 @@ impl Media {
         self.0.capture.get().map(|_| ())
     }
 
+    pub(super) fn set_plugin(&self, kit: PluginKit) {
+        *lock(&self.0.plugin) = Some(kit);
+    }
+
+    /// Installs the plugin that passes on Discord calls. `None` where there is no place for it.
+    pub fn plugin(&self) -> Option<PluginKit> {
+        lock(&self.0.plugin).clone()
+    }
+
+    /// What a new recording sounds like: what the audience of the mixer hears, and what the computer
+    /// plays outside of the mixer. Where that cannot be told from what the mixer plays, it is
+    /// everything the user hears, and the microphone.
+    pub(super) fn default_tracks(&self) -> Vec<AudioTrackSpec> {
+        let audio = &self.0.audio;
+        let stream = AudioTrackSpec::new("mixer:stream", "Stream Mix");
+        let Some(desktop) = audio.desktop_source() else {
+            return vec![stream];
+        };
+        let taps = audio.tap_sources();
+        let mut named = taps.iter().filter(|tap| tap.id == desktop);
+        let name = named.next().map_or("Desktop Audio", |tap| &tap.name);
+        let desktop = AudioTrackSpec::new(desktop, name);
+        if !audio.desktop_has_mixer() {
+            return vec![stream, desktop];
+        }
+        // Not the stream mix: the soundpad and the applications in it are heard on the desktop, too.
+        let mut microphones = taps.iter().filter(|t| t.kind == SourceKind::Microphone);
+        let microphone = microphones.next();
+        let microphone = microphone.map(|tap| AudioTrackSpec::new(tap.id.clone(), &tap.name));
+        std::iter::once(desktop).chain(microphone).collect()
+    }
+
     /// The Discord call, its people and their sources.
     pub fn discord(&self) -> &Discord {
         &self.0.discord
@@ -334,19 +378,14 @@ impl Media {
                     info: source.info,
                 }),
         );
-        sources.extend(
-            self.0
-                .audio
-                .tap_sources()
-                .into_iter()
-                .map(|info| MediaSource {
-                    info,
-                    video: false,
-                    audio: true,
-                    live: true,
-                    note: String::new(),
-                }),
-        );
+        let taps = self.0.audio.tap_sources().into_iter();
+        sources.extend(taps.map(|info| MediaSource {
+            info,
+            video: false,
+            audio: true,
+            live: true,
+            note: String::new(),
+        }));
         sources
     }
 
@@ -441,6 +480,21 @@ impl Media {
         is_held && !self.remembers_choice(id)
     }
 
+    /// Whether the user stopped sharing this id from the desktop and has not chosen anew.
+    pub fn is_withdrawn(&self, id: &SourceId) -> bool {
+        lock(&self.0.dialogs).withdrawn.contains(id)
+    }
+
+    /// Remembers that the desktop took the permission for a source back.
+    fn withdraw(&self, spec: &CaptureSpec) {
+        if let CaptureSpec::Picker { key, .. } = spec {
+            let mut dialogs = lock(&self.0.dialogs);
+            let id = SourceId::from(key.as_str());
+            dialogs.allowed.remove(&id);
+            dialogs.withdrawn.insert(id);
+        }
+    }
+
     /// Whether a source was refused because of a [`DialogHold`].
     pub fn is_not_chosen(error: &SourceError) -> bool {
         matches!(error, SourceError::Denied(text) if *text == MediaError::NotChosen.to_string())
@@ -501,7 +555,16 @@ impl Media {
                 let ended = stream.clone();
                 Ok(Opened {
                     items,
-                    error: Box::new(move || ended.error().map(MediaError::Capture)),
+                    // Asked once, before anybody hears of the end.
+                    error: Box::new(move || {
+                        let error = ended.error();
+                        if error == Some(CaptureError::Stopped)
+                            && let VideoSource::Capture(spec) = &wanted
+                        {
+                            this.withdraw(spec);
+                        }
+                        error.map(MediaError::Capture)
+                    }),
                     _guard: Box::new(stream),
                 })
             }
@@ -516,7 +579,13 @@ impl Media {
         })
     }
 
-    /// Opens the sound of a voice, a Discord stream, a mix or a mixer channel. Blocks for a moment.
+    /// Whether this is what the computer plays outside of the mixer.
+    pub fn is_desktop_sound(id: &SourceId) -> bool {
+        id.as_str() == DESKTOP
+    }
+
+    /// Opens the sound of a voice, a Discord stream, a mix, a mixer channel or the desktop. Blocks
+    /// for a moment.
     pub fn open_audio(&self, id: &SourceId) -> Result<Stream<AudioChunk>, MediaError> {
         let this = self.clone();
         let wanted = id.clone();
@@ -633,21 +702,28 @@ pub struct DeckSources(Media);
 
 impl SourceProvider for DeckSources {
     fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
-        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = spec
-            && self.0.is_held(id)
-        {
-            return Err(source_error(MediaError::NotChosen));
+        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = spec {
+            if self.0.is_withdrawn(id) {
+                return Err(source_error(CaptureError::Stopped.into()));
+            }
+            if self.0.is_held(id) {
+                return Err(source_error(MediaError::NotChosen));
+            }
         }
         let source = self.0.resolve(spec).map_err(source_error)?;
         let stream = self.0.open_video_source(source).map_err(source_error)?;
-        let (frames, open) = stream.into_parts();
-        Ok(VideoStream::new(frames).with_guard(open))
+        let (frames, ended, open) = stream.into_parts();
+        Ok(VideoStream::new(frames)
+            .with_end(move || ended().map(source_error))
+            .with_guard(open))
     }
 
     fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
         let stream = self.0.open_audio(id).map_err(source_error)?;
-        let (chunks, open) = stream.into_parts();
-        Ok(AudioStream::new(chunks).with_guard(open))
+        let (chunks, ended, open) = stream.into_parts();
+        Ok(AudioStream::new(chunks)
+            .with_end(move || ended().map(source_error))
+            .with_guard(open))
     }
 }
 
@@ -658,7 +734,9 @@ fn source_error(error: MediaError) -> SourceError {
         MediaError::NotFound(_) | MediaError::Capture(CaptureError::NotFound(_)) => {
             SourceError::NotFound(text)
         }
-        MediaError::Capture(CaptureError::PermissionDenied { .. } | CaptureError::Cancelled)
+        MediaError::Capture(
+            CaptureError::PermissionDenied { .. } | CaptureError::Cancelled | CaptureError::Stopped,
+        )
         | MediaError::NotChosen => SourceError::Denied(text),
         MediaError::Capture(
             CaptureError::Unsupported(_)

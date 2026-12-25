@@ -24,10 +24,11 @@
 //! properly.
 
 use crate::error::{RecorderError, ffmpeg_install_hint};
+use deck_core::executables;
 use deck_core::platform::Platform;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -72,8 +73,8 @@ pub(crate) fn last_words<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) ->
 }
 
 impl Ffmpeg {
-    /// Uses the program at `path` if given, or else looks for `ffmpeg` in the `PATH`, beside this
-    /// program, and where package managers put it. One older than 5.1 is only an answer if there is
+    /// Uses the program at `path` if given, or else looks for `ffmpeg` in the `PATH`, where
+    /// package managers put it, and beside this program. One older than 5.1 is only an answer if there is
     /// no other, and then a [`RecorderError::FfmpegTooOld`].
     pub fn locate(path: Option<&Path>) -> Result<Self, RecorderError> {
         if let Some(path) = path.filter(|path| !path.as_os_str().is_empty()) {
@@ -86,24 +87,13 @@ impl Ffmpeg {
                 })
             });
         }
-        let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
         let beside = std::env::current_exe()
             .ok()
             .and_then(|exe| Some(exe.parent()?.to_owned()));
-        // Programs started from the macOS Finder do not get the PATH of the shell.
-        let usual: &[&str] = if cfg!(target_os = "macos") {
-            &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
-        } else {
-            &[]
-        };
+        let mut directories = executables::directories();
+        directories.extend(beside);
         let mut too_old = None;
-        let found = std::env::var_os("PATH")
-            .iter()
-            .flat_map(std::env::split_paths)
-            .chain(beside)
-            .chain(usual.iter().map(PathBuf::from))
-            .map(|dir| dir.join(&name))
-            .filter(|path| path.is_file())
+        let found = executables::all_in("ffmpeg", &directories)
             .filter_map(|path| Self::check(&path))
             .find_map(|checked| match checked {
                 Ok(ffmpeg) => Some(ffmpeg),

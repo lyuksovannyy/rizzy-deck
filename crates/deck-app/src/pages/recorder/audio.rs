@@ -4,6 +4,7 @@ use super::meters::{MeterView, VALUE};
 use super::text::{MAX_DB, MIN_DB, decibels, from_db, to_db};
 use super::widgets::{Titled as _, hint, icon_button, line, reveal};
 use super::{RecorderPage, Tab, View};
+use crate::services::Media;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, icon};
 use deck_core::media::SourceId;
@@ -16,6 +17,10 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
+
+fn is_stream_mix(track: &AudioTrackSpec) -> bool {
+    track.source_id.as_str() == "mixer:stream"
+}
 
 /// The widgets of the panel that keep a state of their own.
 #[derive(Default)]
@@ -133,8 +138,25 @@ impl RecorderPage {
         }
         if rows.is_empty() {
             rows.push(hint(
-                "The recording has no sound. Add a mix, a channel of the mixer, or a voice of a \
-                 call.",
+                "The recording has no sound. Add the sound of the desktop, a channel of the mixer, \
+                 or a voice of a call.",
+                cx,
+            ));
+        }
+        let heard = |track: &&AudioTrackSpec| track.in_program;
+        let mut in_program = tracks.iter().filter(heard);
+        let has_desktop = in_program.any(|track| Media::is_desktop_sound(&track.source_id))
+            && self.services.audio.desktop_has_mixer();
+        let is_mix = |track: &AudioTrackSpec| track.source_id.as_str() == "mixer:monitor";
+        if has_desktop && tracks.iter().filter(heard).any(is_mix) {
+            rows.push(hint(
+                "The Monitor Mix is part of the Desktop Audio, so it is heard twice in the video.",
+                cx,
+            ));
+        } else if has_desktop && tracks.iter().filter(heard).any(is_stream_mix) {
+            rows.push(hint(
+                "What is in both the Stream Mix and the Desktop Audio, such as the soundpad, is \
+                 heard twice in the video.",
                 cx,
             ));
         }

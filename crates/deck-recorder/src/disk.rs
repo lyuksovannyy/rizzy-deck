@@ -1,7 +1,8 @@
-//! Free space.
+//! Free space, on the disk and in memory.
 
 use crate::error::RecorderError;
 use std::path::Path;
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 /// Free bytes for this user on the disk of `path`, or of the closest folder above that exists.
 pub(crate) fn free(path: &Path) -> Option<u64> {
@@ -21,6 +22,15 @@ pub(crate) fn require(path: &Path, needed: u64) -> Result<(), RecorderError> {
         }),
         _ => Ok(()),
     }
+}
+
+/// The most bytes a replay buffer may keep in memory: a quarter of what this computer has.
+pub(crate) fn memory_for_replay() -> u64 {
+    let what = RefreshKind::new().with_memory(MemoryRefreshKind::new().with_ram());
+    let total = System::new_with_specifics(what).total_memory();
+    // Zero if it is not known.
+    let total = if total == 0 { 4 << 30 } else { total };
+    (total / 4).max(256 << 20)
 }
 
 #[cfg(test)]

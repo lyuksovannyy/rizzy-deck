@@ -90,7 +90,10 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             .unwrap_or_else(|_| Err("rizzy-deck is quitting".to_owned()))
     });
     if let Err(error) = served {
-        log::error!("other processes cannot control this one: {error}");
+        services.notify.error(
+            "Commands from outside do not work",
+            format!("{error}. Starting rizzy-deck again and \"rizzy-deck toggle-palette\" cannot reach this one; restart it to try again."),
+        );
     }
 
     if let Err(error) = signals::quit_on_signals(services.requests()) {

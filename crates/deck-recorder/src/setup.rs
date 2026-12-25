@@ -176,6 +176,55 @@ impl IsoSource {
     }
 }
 
+/// What of everybody in a call gets files of its own without being selected, also of people who come
+/// later. On by default; what is recorded at all is up to
+/// [`RecorderSettings::record_sources`](crate::RecorderSettings::record_sources).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallRule {
+    /// Their voices, and the microphone of the user of this computer.
+    #[serde(default)]
+    pub voices: bool,
+    /// Their streams.
+    #[serde(default)]
+    pub streams: bool,
+    /// Their cameras.
+    #[serde(default)]
+    pub cameras: bool,
+}
+
+impl Default for CallRule {
+    fn default() -> Self {
+        Self {
+            voices: true,
+            streams: true,
+            cameras: true,
+        }
+    }
+}
+
+impl CallRule {
+    /// Nobody is recorded without being selected.
+    pub const NOBODY: Self = Self {
+        voices: false,
+        streams: false,
+        cameras: false,
+    };
+
+    /// Whether it adds anything.
+    pub const fn is_any(&self) -> bool {
+        self.voices || self.streams || self.cameras
+    }
+
+    /// Whether it adds this source of somebody in the call.
+    pub fn covers(&self, source: &IsoSource) -> bool {
+        match source.kind() {
+            TrackKind::UserAudio | TrackKind::LocalMic => self.voices,
+            TrackKind::StreamVideo | TrackKind::StreamAudio => self.streams,
+            TrackKind::CameraVideo => self.cameras,
+        }
+    }
+}
+
 /// The sound and the single sources to record.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -184,15 +233,43 @@ pub struct RecordingSetup {
     pub audio: Vec<AudioTrackSpec>,
     /// Sources with a file of their own.
     pub sources: Vec<IsoSource>,
+    /// Who else in a call gets one.
+    pub call: CallRule,
 }
 
 impl RecordingSetup {
     /// Loads it, or gives an empty one if there is no file yet.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RecorderError> {
-        match deck_core::fs::load_json(path) {
-            Err(error) if error.is_not_found() => Ok(Self::default()),
-            loaded => Ok(loaded?),
+        /// Of files from before there was a rule.
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(flatten)]
+            setup: RecordingSetup,
+            #[serde(default)]
+            call: Option<CallRule>,
         }
+        let Saved { mut setup, call } = match deck_core::fs::load_json(path) {
+            Err(error) if error.is_not_found() => return Ok(Self::default()),
+            loaded => loaded?,
+        };
+        // Whoever selected single people wants only these.
+        let has_people = setup.sources.iter().any(|source| source.owner.is_some());
+        setup.call = call.unwrap_or(match has_people {
+            true => CallRule::NOBODY,
+            false => CallRule::default(),
+        });
+        Ok(setup)
+    }
+
+    /// The selected sources, and those of the people in the call that the rule adds.
+    pub(crate) fn sources_with(&self, people: &[IsoSource]) -> Vec<IsoSource> {
+        let mut all = self.sources.clone();
+        for source in people.iter().filter(|source| self.call.covers(source)) {
+            if !all.iter().any(|other| other.same_media(source)) {
+                all.push(source.clone());
+            }
+        }
+        all
     }
 
     /// Saves it. A crash leaves the old file or the new one.
@@ -228,6 +305,10 @@ mod tests {
                     }),
                 IsoSource::audio("Me", "mic", SourceKind::Microphone),
             ],
+            call: CallRule {
+                voices: true,
+                ..CallRule::NOBODY
+            },
         };
         setup.save(&path).unwrap();
         assert_eq!(RecordingSetup::load(&path).unwrap(), setup);
@@ -251,5 +332,62 @@ mod tests {
         assert!(other.same_file(stream));
         assert!(!other.with_audio("more").same_media(stream));
         assert!(!setup.sources[1].same_media(stream));
+    }
+
+    fn of(name: &str) -> [IsoSource; 3] {
+        let owner = Person {
+            user_id: name.into(),
+            name: name.into(),
+            ..Person::default()
+        };
+        let user_id = || name.to_owned();
+        let voice = format!("discord:{name}:voice");
+        [
+            IsoSource::audio("Voice", voice, SourceKind::DiscordUserAudio),
+            IsoSource::video("Stream", SourceSpec::DiscordStream { user_id: user_id() }),
+            IsoSource::video("Camera", SourceSpec::DiscordCamera { user_id: user_id() }),
+        ]
+        .map(|source| source.owned_by(owner.clone()))
+    }
+
+    #[test]
+    fn a_rule_adds_everybody_in_the_call() {
+        let people = [of("ann"), of("ben")].concat();
+        let mut setup = RecordingSetup::default();
+        assert_eq!(setup.sources_with(&people), people);
+        assert!(setup.sources_with(&[]).is_empty());
+        // Whoever is selected as well has one file, and keeps it when the rule is off.
+        setup.sources = vec![people[1].clone()];
+        assert_eq!(setup.sources_with(&people).len(), 6);
+        setup.call = CallRule {
+            cameras: true,
+            ..CallRule::NOBODY
+        };
+        let names = |sources: Vec<IsoSource>| {
+            let names = sources.into_iter().map(|s| (s.label(), s.name));
+            names.collect::<Vec<_>>()
+        };
+        let own = |who: &str, what: &str| (who.to_owned(), what.to_owned());
+        let wanted = [
+            own("ann", "Stream"),
+            own("ann", "Camera"),
+            own("ben", "Camera"),
+        ];
+        assert_eq!(names(setup.sources_with(&people)), wanted);
+    }
+
+    #[test]
+    fn an_old_setup_with_selected_people_records_only_these() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.json");
+        let load = |sources: &[IsoSource]| {
+            let json = serde_json::json!({ "audio": [], "sources": sources });
+            std::fs::write(&path, json.to_string()).unwrap();
+            RecordingSetup::load(&path).unwrap()
+        };
+        assert_eq!(load(&of("ann")).call, CallRule::NOBODY);
+        assert_eq!(load(&[]).call, CallRule::default());
+        let screen = IsoSource::video("Screen", SourceSpec::Display { id: "a".into() });
+        assert!(load(&[screen]).call.is_any());
     }
 }

@@ -15,6 +15,16 @@ connect.
 
 ## Install
 
+In rizzy-deck, open Recorder, Add source. If the plugin is not connected, "Install plugin…" under Discord
+asks, and then copies it into Sunbird's folder. The program brings all of it: a release build of
+`rizzy-deck` also builds the native library and includes it.
+
+A debug build does not, unless `RIZZY_DECK_BUNDLE_PLUGIN=1` is set when it is built. It uses the library that
+`cargo build -p deck-sunbird-native` leaves beside it, or one in `../lib/rizzy-deck` (Linux) or
+`Contents/Frameworks` (macOS). `RIZZY_DECK_BUNDLE_PLUGIN=0` leaves the library out of a release build, for
+example where nothing can be linked for the target. Such a program can only say how to build the plugin, which
+needs this source code and Rust:
+
 ```sh
 sunbird-plugin/scripts/install.sh
 ```

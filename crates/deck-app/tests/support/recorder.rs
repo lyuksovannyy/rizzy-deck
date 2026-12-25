@@ -8,7 +8,7 @@ use deck_sunbird::protocol::{
 use deck_sunbird::sender::{Server, ServerConfig};
 use deck_sunbird::{Endpoint, Receiver, ReceiverConfig, SunbirdSettings};
 use rizzy_deck::services::headless::Headless;
-use rizzy_deck::services::{Backends, ServiceError, ServiceId};
+use rizzy_deck::services::{Backends, PluginKit, PluginLibrary, ServiceError, ServiceId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +36,23 @@ pub fn discord(folder: &Path) -> Server {
         plugin: "1.0".into(),
     };
     Server::start(config, || {}).unwrap()
+}
+
+/// The Sunbird of the test, and a library for the plugin if this copy of the program has one.
+#[allow(dead_code, reason = "not every user of this file has a plugin")]
+pub fn with_plugin(folder: &Path, has_library: bool) -> impl FnOnce(Backends) -> Backends + use<> {
+    let library = folder.join("plugin-library");
+    std::fs::write(&library, "a library").unwrap();
+    let home = folder.join("sunbird");
+    std::fs::create_dir_all(&home).unwrap();
+    let searching = with_discord(folder);
+    move |backends| Backends {
+        plugin: Some(PluginKit {
+            home,
+            library: has_library.then_some(PluginLibrary::File(library)),
+        }),
+        ..searching(backends)
+    }
 }
 
 /// Connects to that Discord.

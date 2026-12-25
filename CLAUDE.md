@@ -23,6 +23,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | Crate | Owns |
 |---|---|
 | `deck-core` | Paths, settings store, shortcut and key types, accent colors, fuzzy matching, commands, media frame types |
+| `deck-process` | Child processes that are stopped together with everything they start |
 | `deck-math` | Calculator: expressions, functions, number bases, unit conversion |
 | `deck-palette` | Palette engine: providers, ranking, web search engines, browsers, app launcher entries |
 | `deck-ai` | AI: HTTP APIs and local CLI harnesses (claude, codex, omp, pi, custom), streaming |
