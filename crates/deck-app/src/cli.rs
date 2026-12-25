@@ -31,6 +31,9 @@ Options:
 Environment:
   RIZZY_DECK_HOME       Keep all files below this directory, as a separate instance
   RIZZY_DECK_LOG        error, warn, info (default), debug or trace
+  RIZZY_DECK_NO_INPUT_DEVICES
+                        With 1, create no virtual keyboard or mouse, read no input device and
+                        install no input hook
 ";
 
 /// A request to the running instance.

@@ -65,6 +65,10 @@
 //! - **macOS**: nothing for keys, as long as the app runs an event loop on its main thread. The
 //!   rest needs the Input Monitoring permission; an exclusive recording needs Accessibility.
 //!
+//! With the environment variable `RIZZY_DECK_NO_INPUT_DEVICES=1`, only the portal is used: no input
+//! device is read or grabbed, no key is taken from another program and no hook is installed. The
+//! status of the other backends says so. Use it to run the app next to somebody's work.
+//!
 //! # Status
 //!
 //! - Linux ran on KDE Plasma 6.8: evdev with `/dev/uinput` devices, the portal with KDE's own
@@ -80,6 +84,7 @@
 
 #![warn(missing_docs)]
 
+mod blocked;
 mod error;
 mod hub;
 mod manager;
