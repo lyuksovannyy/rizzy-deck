@@ -60,9 +60,8 @@ fn explain(context: &str, error: &NSError) -> CaptureError {
     }
     match SCStreamErrorCode(code) {
         SCStreamErrorCode::UserDeclined => denied(),
-        SCStreamErrorCode::UserStopped => {
-            CaptureError::Ended("sharing was stopped in the menu bar".into())
-        }
+        // In the menu bar.
+        SCStreamErrorCode::UserStopped => CaptureError::Stopped,
         SCStreamErrorCode::SystemStoppedStream => {
             CaptureError::Ended("macOS stopped the capture".into())
         }
