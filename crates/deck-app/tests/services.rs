@@ -332,7 +332,7 @@ fn a_new_recording_has_the_desktop_as_its_own_track() {
     };
     let paths = Paths::with_root(folder.path());
     paths.create_all().unwrap();
-    mixer.save(&MixerConfig::file(&paths)).unwrap();
+    mixer.save(MixerConfig::file(&paths)).unwrap();
     let stream = ("mixer:stream".to_owned(), true);
     let wanted = [stream.clone(), ("mixer:channel:7".to_owned(), true)];
     assert_eq!(tracks(folder.path()), wanted);
