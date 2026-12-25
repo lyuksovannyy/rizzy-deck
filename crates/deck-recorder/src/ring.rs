@@ -326,6 +326,15 @@ impl Snapshot {
     /// Writes the same into anything else.
     pub fn write_to<W: Write>(&self, out: W) -> io::Result<W> {
         let mut out = ClusterWriter::new(BufWriter::new(out), &self.tracks)?;
+        // Pictures are in the order in which they are decoded. Later ones stay only if one that is
+        // needed follows them, as it may depend on them.
+        let mut pictures = 0;
+        let needed = (self.entries())
+            .filter(|entry| self.is_picture(entry))
+            .enumerate()
+            .filter(|(_, entry)| entry.at_ms <= self.end_ms)
+            .last()
+            .map_or(0, |(index, _)| index + 1);
         for segment in &self.segments {
             let read;
             let data: &[u8] = match &segment.data {
@@ -338,13 +347,16 @@ impl Snapshot {
             let is_before = segment.start_ms + SLACK_MS < self.cutoff_ms;
             for entry in &segment.entries {
                 // Sound that belongs to the frames before the first key frame, or after the end.
-                // Frames after it stay, as earlier ones may depend on them.
-                let is_picture = self.has_video && entry.track == 1;
+                let is_picture = self.is_picture(entry);
+                pictures += usize::from(is_picture);
                 let early = match is_before {
                     true => is_picture || entry.at_ms < self.cutoff_ms,
                     false => entry.at_ms + SLACK_MS < self.cutoff_ms,
                 };
-                let late = !is_picture && entry.at_ms > self.end_ms;
+                let late = match is_picture {
+                    true => pictures > needed,
+                    false => entry.at_ms > self.end_ms,
+                };
                 if early || late {
                     continue;
                 }
@@ -358,10 +370,17 @@ impl Snapshot {
         out.finish()?.into_inner().map_err(io::Error::from)
     }
 
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.segments.iter().flat_map(|segment| &segment.entries)
+    }
+
+    fn is_picture(&self, entry: &Entry) -> bool {
+        self.has_video && entry.track == 1
+    }
+
     /// When its first packet comes, in milliseconds after the cutoff.
     pub fn first_ms(&self) -> u64 {
-        let entries = self.segments.iter().flat_map(|segment| &segment.entries);
-        entries
+        self.entries()
             .map(|entry| entry.at_ms)
             .find(|at_ms| at_ms + SLACK_MS >= self.cutoff_ms)
             .map_or(0, |at_ms| at_ms.saturating_sub(self.cutoff_ms))
@@ -503,6 +522,36 @@ mod tests {
         let packets = read(&path);
         let count = |track| packets.iter().filter(|p| p.track == track).count();
         assert_eq!((count(1), count(2)), (4, 51));
+    }
+
+    #[test]
+    fn a_replay_ends_when_it_was_asked_for() {
+        let ring = Ring::new(Duration::from_secs(30), true, Storage::Memory).unwrap();
+        ring.push(Item::Tracks(Vec::new()));
+        // The encoder goes on while the replay is put together. 1066 depends on 1100, which comes
+        // first.
+        let times = [0, 1000, 1033, 1100, 1066, 1133, 1166, 1200];
+        for at_ms in times {
+            for track in [1, 2] {
+                ring.push(Item::Packet(Packet {
+                    track,
+                    at_ms,
+                    key: at_ms == 0,
+                    data: vec![1],
+                }));
+            }
+        }
+        let written = ring.snapshot(0, 1070).unwrap();
+        let written = written.write_to(Vec::new()).unwrap();
+        let mut demuxer = Demuxer::new(&written[..]);
+        let mut found = [Vec::new(), Vec::new()];
+        while let Some(item) = demuxer.next().unwrap() {
+            if let Item::Packet(packet) = item {
+                found[usize::from(packet.track) - 1].push(packet.at_ms);
+            }
+        }
+        assert_eq!(found[0], [0, 1000, 1033, 1100, 1066]);
+        assert_eq!(found[1], [0, 1000, 1033, 1066]);
     }
 
     #[test]
