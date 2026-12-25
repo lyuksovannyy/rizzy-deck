@@ -187,6 +187,10 @@ impl RoutingBackend for Fake {
             Direction::Playback => NodeClass::Sink,
             Direction::Recording => NodeClass::Source,
         };
+        if self.capabilities.private_sinks && !spec.name.contains(".channel.") {
+            let feature = format!("creating {:?}", spec.description);
+            return Err(RoutingError::unsupported(feature, "install a cable"));
+        }
         let node = self.add(&spec.name, class);
         self.change(|g| {
             let n = g.nodes.get_mut(&node).unwrap();
@@ -1055,4 +1059,32 @@ fn a_toggle_sees_what_the_last_poll_has_not() {
     assert_eq!(microphone.is_muted(), Ok(true));
     assert_eq!(microphone.toggle(), Ok(false));
     assert_eq!(microphone.adjust_volume(0.25), Ok(0.75));
+}
+
+/// On macOS the outputs of the channels are taps, which nobody else can record from.
+#[test]
+fn private_sinks_serve_the_channels_and_cables_the_rest() {
+    let fake = Fake::with(Capabilities {
+        virtual_sinks: true,
+        private_sinks: true,
+        move_playback: true,
+        moves_whole_process: true,
+        ..Capabilities::none()
+    });
+    let mut config = with_rules(Vec::new());
+    config.microphone_device = false;
+    config.stream_device = true;
+    let router = Router::start(fake.clone(), config, RouterOptions::default()).unwrap();
+    let unsupported = |e: &RoutingError| matches!(e, RoutingError::Unsupported(_));
+    let errors = router.reconcile();
+    assert!(errors.iter().any(unsupported), "no cable: {errors:?}");
+    let devices = router.devices();
+    let is_channel = |device: &DeckDevice| matches!(device, DeckDevice::Channel(_));
+    assert!(!devices.is_empty() && devices.keys().all(is_channel));
+
+    let cable = fake.add("BlackHole 2ch", NodeClass::Sink);
+    fake.add("BlackHole 2ch", NodeClass::Source);
+    assert_eq!(router.reconcile(), []);
+    let stream = router.resolve(&DeviceRef::Stream, Direction::Playback);
+    assert_eq!(stream.map(|node| node.id), Some(cable));
 }

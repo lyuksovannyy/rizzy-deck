@@ -82,6 +82,18 @@ pub struct DeviceInfo {
     pub format: Option<AudioFormat>,
 }
 
+impl DeviceInfo {
+    /// Whether this is the sound of other applications in a form to offer to the user. The monitors
+    /// of PulseAudio are not, one for each output of the system and of the deck, nor are the taps
+    /// behind the mixer channels on macOS.
+    pub fn is_system_sound(&self) -> bool {
+        let id = self.id.as_str();
+        self.is_loopback
+            && id.starts_with("coreaudio")
+            && !id.starts_with("coreaudio:rizzy-deck-tap/")
+    }
+}
+
 /// The devices present at one moment.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeviceList(pub Vec<DeviceInfo>);
@@ -387,6 +399,22 @@ mod tests {
             "hw:CARD=0,DEV=0"
         );
         assert_eq!(DeviceId::new("plain").name(), "plain");
+    }
+
+    #[test]
+    fn the_sound_of_applications_is_offered_where_it_makes_sense() {
+        let offered = |id| {
+            let mut device = device(id, Direction::Input, false);
+            device.is_loopback = true;
+            device.is_system_sound()
+        };
+        assert!(offered("coreaudio-tap:system"));
+        assert!(offered("coreaudio:BuiltInSpeakerDevice"));
+        assert!(!offered(
+            "coreaudio:rizzy-deck-tap/7/rizzy_deck.channel.music"
+        ));
+        assert!(!offered("pulseaudio:speakers.monitor"));
+        assert!(!device("coreaudio:mic", Direction::Input, true).is_system_sound());
     }
 
     #[test]

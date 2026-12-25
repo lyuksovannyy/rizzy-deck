@@ -204,6 +204,7 @@ impl RoutingBackend for PipeWire {
         }
         Capabilities {
             virtual_sinks: true,
+            private_sinks: false,
             virtual_sources: true,
             aggregate_devices: false,
             port_links: true,

@@ -63,6 +63,9 @@ pub struct AggregateSpec {
 pub struct Capabilities {
     /// [`create_device`](crate::RoutingBackend::create_device) can make sinks.
     pub virtual_sinks: bool,
+    /// The sinks made here exist only for this program and its mixer, so other programs cannot
+    /// record from them, and only mixer channels can be made this way (macOS).
+    pub private_sinks: bool,
     /// [`create_device`](crate::RoutingBackend::create_device) can make microphones.
     pub virtual_sources: bool,
     /// [`create_aggregate`](crate::RoutingBackend::create_aggregate) works.
@@ -96,6 +99,7 @@ impl Capabilities {
     pub fn none() -> Self {
         Self {
             virtual_sinks: false,
+            private_sinks: false,
             virtual_sources: false,
             aggregate_devices: false,
             port_links: false,

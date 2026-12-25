@@ -153,6 +153,7 @@ mod platform {
     use objc2_foundation::{NSBundle, NSString};
     use std::ffi::{CStr, c_int, c_void};
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     pub fn access(permission: Permission) -> Access {
         let known = |granted| match granted {
@@ -171,6 +172,13 @@ mod platform {
     pub fn request(permission: Permission) -> Result<(), String> {
         if let Some(key) = permission.description_key() {
             require_description(key)?;
+            // Whoever waits for the answer comes here again and again, and the question stays on
+            // the screen until it is answered.
+            static ASKED: AtomicU8 = AtomicU8::new(0);
+            let bit = 1 << permission as u8;
+            if ASKED.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+                return Ok(());
+            }
         }
         match permission {
             Permission::Microphone | Permission::Camera => {

@@ -609,7 +609,10 @@ impl Inner {
             }
             let key = device_key(&device);
             let can_create = match spec.direction {
-                Direction::Playback => capabilities.virtual_sinks,
+                Direction::Playback => {
+                    let is_channel = matches!(device, DeckDevice::Channel(_));
+                    capabilities.virtual_sinks && (is_channel || !capabilities.private_sinks)
+                }
                 Direction::Recording => capabilities.virtual_sources,
             };
             let graph = self.backend.graph();

@@ -62,9 +62,22 @@ fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
         let node = output.map_or(name, |device| device.id.name());
         return Some(DeviceId::new(format!("pulseaudio:{node}.monitor")));
     }
-    // The other side of a virtual cable has the same name, or records in loopback.
-    let input = devices.of(Direction::Input).find(|d| same(&d.name));
-    input.or(output).map(|device| device.id.clone())
+    let input = hearing(name, devices).or(output);
+    input.map(|device| device.id.clone())
+}
+
+/// The input that hears what is played into `name`, on systems without monitors.
+fn hearing<'a>(name: &str, devices: &'a DeviceList) -> Option<&'a deck_audio::DeviceInfo> {
+    let mut inputs = devices.of(Direction::Input);
+    // The outputs that the deck makes on macOS are taps, whose ids end with the name.
+    let is_tap = |device: &&deck_audio::DeviceInfo| {
+        let end = device.id.name().rsplit_once('/');
+        device.is_loopback && end.is_some_and(|(_, end)| end == name)
+    };
+    let tap = inputs.find(is_tap);
+    // The other side of a virtual cable has the same name.
+    let same = |other: &str| other.eq_ignore_ascii_case(name);
+    tap.or_else(|| devices.of(Direction::Input).find(|d| same(&d.name)))
 }
 
 /// The output that becomes the deck's microphone.
@@ -349,6 +362,27 @@ mod tests {
         assert!(!known.contains_key("game"));
         assert_eq!(mixer.config().channels.len(), 3 + config.channels.len());
         assert_eq!(mixer.channel(music).unwrap().name, "Tunes");
+    }
+
+    #[test]
+    fn a_tap_or_a_cable_is_heard_by_name() {
+        let tap = DeviceInfo {
+            name: "Rizzy Deck: Music".into(),
+            is_loopback: true,
+            ..device(
+                "coreaudio:rizzy-deck-tap/7/rizzy_deck.channel.music",
+                Direction::Input,
+                false,
+            )
+        };
+        let list = DeviceList(vec![device("BlackHole 2ch", Direction::Input, false), tap]);
+        let id = |name| hearing(name, &list).map(|device| device.id.as_str());
+        assert_eq!(
+            id("rizzy_deck.channel.music"),
+            Some("coreaudio:rizzy-deck-tap/7/rizzy_deck.channel.music")
+        );
+        assert_eq!(id("blackhole 2ch"), Some("BlackHole 2ch"));
+        assert_eq!(id("rizzy_deck.channel.game"), None);
     }
 
     #[test]

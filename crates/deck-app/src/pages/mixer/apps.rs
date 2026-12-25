@@ -936,7 +936,8 @@ impl Apps {
         };
         match device {
             DeckDevice::Microphone | DeckDevice::MicrophoneFeed => capabilities.virtual_sources,
-            _ => capabilities.virtual_sinks,
+            DeckDevice::Stream => capabilities.virtual_sinks && !capabilities.private_sinks,
+            DeckDevice::Channel(_) => capabilities.virtual_sinks,
         }
     }
 

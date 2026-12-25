@@ -204,6 +204,12 @@ impl RoutingConfig {
     }
 }
 
+/// Whether a device with this internal name is the sink of a mixer channel.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_channel_name(name: &str) -> bool {
+    name.contains(".channel.")
+}
+
 /// Keeps what is safe in the name of a node: no spaces, colons (which separate ports) or quotes.
 fn node_name_part(text: &str) -> String {
     let safe = |c: char| match c {
@@ -295,6 +301,8 @@ mod tests {
                 "rizzy_deck.microphone",
             ]
         );
+        let channels = names.iter().filter(|name| is_channel_name(name));
+        assert_eq!(channels.count(), 5);
         assert_eq!(specs[3].1.description, "Rizzy Deck: Voice Chat");
         assert_eq!(specs[7].1.description, "Rizzy Deck Microphone");
         assert_eq!(specs[7].1.direction, Direction::Recording);

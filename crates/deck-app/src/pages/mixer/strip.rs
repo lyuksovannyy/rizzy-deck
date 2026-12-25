@@ -982,8 +982,8 @@ const fn axis_of(narrow: bool) -> Axis {
     }
 }
 
-/// What a channel can record: every input that is not the echo of an output, and what is chosen
-/// now.
+/// What a channel can record: every input that is not the echo of an output, the sound of
+/// applications where the system has no such echoes, and what is chosen now.
 pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString, SourceConfig)> {
     let devices = services
         .audio
@@ -1001,7 +1001,7 @@ pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString
     list.extend(
         devices
             .of(Direction::Input)
-            .filter(|device| !device.is_loopback)
+            .filter(|device| !device.is_loopback || device.is_system_sound())
             .map(|device| {
                 let device_id = DeviceSelection::Id(device.id.clone());
                 let source = SourceConfig::Device { device: device_id };
