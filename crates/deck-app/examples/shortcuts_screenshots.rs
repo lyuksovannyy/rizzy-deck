@@ -1,0 +1,358 @@
+//! Renders the Shortcuts page, the Diagnostics view and the welcome to PNG files, without a window.
+//!
+//! ```sh
+//! cargo run -p rizzy-deck --example shortcuts_screenshots -- docs/screenshots
+//! ```
+//!
+//! The services run over the stand-ins of [`rizzy_deck::services::headless`]; what the system
+//! says about the shortcuts is that of a Wayland desktop.
+
+use deck_core::accent::Accent;
+use deck_core::command::Command;
+use deck_core::settings::{Appearance, Theme};
+use deck_hotkeys::{BackendKind, BackendStatus, BindingState, HotkeyError, HotkeyStatus};
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, Window, px, size};
+use rizzy_deck::assets::Assets;
+use rizzy_deck::pages::shortcuts::{ShortcutsPage, View, greet};
+use rizzy_deck::services::headless::Headless;
+use rizzy_deck::services::{Backends, Diagnostic, ServiceError, ServiceId};
+use rizzy_deck::shell::MainWindow;
+use rizzy_deck::{app, pages};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
+const SMALLEST: Size<Pixels> = size(px(820.0), px(1200.0));
+
+const NEEDS_GROUP: &str = "Reading keys and mouse buttons needs the \"input\" group. Run \"sudo \
+     usermod -aG input $USER\", then log out and in again. Every program you run can then read \
+     your keyboard.";
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let out = PathBuf::from(args.next().unwrap_or_else(|| "docs/screenshots".into()));
+    std::fs::create_dir_all(&out)?;
+    // One process has one application, and the states differ in what the services found.
+    let Some(run) = args.next() else {
+        let me = std::env::current_exe()?;
+        for run in ["usual", "unavailable"] {
+            let status = std::process::Command::new(&me)
+                .arg(&out)
+                .arg(run)
+                .status()?;
+            if !status.success() {
+                return Err(format!("{run} failed").into());
+            }
+        }
+        return Ok(());
+    };
+    let folder = tempfile::tempdir()?;
+    let mut headless = Headless::prepare(folder.path())?;
+    let is_usual = run == "usual";
+    let mut backends = headless.backends();
+    if !is_usual {
+        backends = Backends {
+            shortcuts: Some(Arc::new(|| {
+                let error = ServiceError::unavailable(
+                    ServiceId::Shortcuts,
+                    "the connection to the desktop failed: no session bus",
+                );
+                Err(error.with_fix(
+                    "Start rizzy-deck from your desktop, or run \"systemctl --user start dbus\" \
+                     and start it again",
+                ))
+            })),
+            ..backends
+        };
+    }
+    headless.run(backends)?;
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    let (services, requests) = (headless.services.clone(), headless.requests.clone());
+    cx.update(|cx| app::install(services, requests, cx));
+    let mut studio = Studio { cx, headless, out };
+    studio.wear(Theme::Dark, Accent::Green, 1.0)?;
+    if is_usual {
+        usual(&mut studio)
+    } else {
+        unavailable(&mut studio)
+    }
+}
+
+fn usual(studio: &mut Studio) -> Result<()> {
+    let services = studio.headless.services.clone();
+    services.commands.register(
+        Command::new("recorder.mark", "Mark this moment")
+            .with_category("Recorder")
+            .with_shortcut("Ctrl+F10".parse()?),
+        Arc::new(|_: &_| Ok(())),
+    );
+    let shortcuts = &services.shortcuts;
+    let voices = shortcuts.owner("voices");
+    voices.register("robot", "Ctrl+Alt+R".parse()?, "Robot voice")?;
+    voices.register("talk", "Mouse4".parse()?, "Push to talk")?;
+    let macros = shortcuts.owner("macros");
+    macros.register("desk", "Ctrl+Alt+D".parse()?, "Macro: Tidy the desk")?;
+    let bind = |id: &str, keys: &str| {
+        let refuse = rizzy_deck::services::OnConflict::Refuse;
+        shortcuts.bind(&id.into(), keys.parse().ok(), refuse)
+    };
+    bind("recorder.toggle", "Ctrl+F9")?;
+    bind("microphone.toggle_mute", "Ctrl+Alt+M")?;
+    bind("mixer.open", "Ctrl+Alt+X")?;
+    studio.headless.keys.report(|status| wayland(status, true));
+    let plain = |_: &Entity<ShortcutsPage>, _: &mut Window, _: &mut App| {};
+
+    for problem in services.diagnostics.list() {
+        services.diagnostics.clear(problem.service, &problem.key);
+    }
+    studio.page("shortcuts-populated", WINDOW, plain)?;
+    let unfold = |page: &Entity<ShortcutsPage>, _: &mut Window, cx: &mut App| {
+        page.update(cx, |page, cx| page.unfold(true, cx));
+    };
+    studio.page("shortcuts-system", WINDOW, unfold)?;
+    studio.page("shortcuts-bound", WINDOW, |page, _, cx| {
+        page.update(cx, |page, cx| page.show_only_bound(true, cx));
+    })?;
+    studio.page("shortcuts-empty", WINDOW, |_, window, cx| {
+        window.press(rizzy_deck::mod_key!("f"), cx);
+        window.input("coffee", cx);
+    })?;
+    studio.page("shortcuts-diagnostics-none", WINDOW, show_diagnostics)?;
+    studio.conflict("shortcuts-conflict")?;
+
+    studio.headless.keys.report(|status| {
+        wayland(status, false);
+        for binding in &mut status.bindings {
+            match binding.id.as_str() {
+                "command:palette.toggle" => binding.state = BindingState::WaitingForUser,
+                "command:recorder.toggle" => {
+                    binding.effective = "Meta+Shift+R".parse().ok();
+                    binding.effective_text = Some("Meta+Shift+R".into());
+                }
+                "command:mixer.open" => {
+                    binding.state = BindingState::Failed;
+                    binding.reason = "The desktop gave it no keys: you did not allow it, or \
+                                      something else has them. You can still set them in the \
+                                      desktop's shortcut settings, under rizzy-deck."
+                        .into();
+                }
+                _ => {}
+            }
+        }
+    });
+    report_problems(&services.diagnostics);
+    studio.page("shortcuts-health", WINDOW, |page, _, cx| {
+        page.update(cx, |page, cx| page.show_only_bound(true, cx));
+    })?;
+    studio.page("shortcuts-diagnostics", WINDOW, show_diagnostics)?;
+    studio.wear(Theme::Dark, Accent::Purple, 1.0)?;
+    studio.page("shortcuts-purple", WINDOW, unfold)?;
+    studio.wear(Theme::Light, Accent::Blue, 1.0)?;
+    studio.page("shortcuts-light", WINDOW, show_diagnostics)?;
+
+    studio.wear(Theme::Dark, Accent::Green, 2.0)?;
+    studio.page("shortcuts-narrow", SMALLEST, plain)?;
+    studio.page("shortcuts-narrow-list", SMALLEST, |page, _, cx| {
+        page.update(cx, |page, cx| {
+            page.show_only_bound(true, cx);
+            page.unfold(false, cx);
+        });
+    })?;
+    studio.page("shortcuts-narrow-diagnostics", SMALLEST, show_diagnostics)?;
+
+    studio.cx.update(greet);
+    studio.welcome("shortcuts-welcome-narrow", SMALLEST)?;
+    studio.wear(Theme::Dark, Accent::Green, 1.0)?;
+    studio.welcome("shortcuts-welcome-problems", WINDOW)?;
+    for problem in services.diagnostics.list() {
+        services.diagnostics.clear(problem.service, &problem.key);
+    }
+    studio.headless.keys.report(|status| wayland(status, true));
+    studio.welcome("shortcuts-welcome", WINDOW)
+}
+
+fn unavailable(studio: &mut Studio) -> Result<()> {
+    studio.page("shortcuts-unavailable", WINDOW, |_, _, _| {})
+}
+
+fn show_diagnostics(page: &Entity<ShortcutsPage>, _: &mut Window, cx: &mut App) {
+    page.update(cx, |page, cx| page.show(View::Diagnostics, cx));
+}
+
+/// What a Wayland desktop reports, with or without access to the input devices.
+fn wayland(status: &mut HotkeyStatus, input: bool) {
+    let backend = |backend, available, message: &str| BackendStatus {
+        backend,
+        available,
+        message: message.into(),
+    };
+    status.backends = vec![
+        backend(
+            BackendKind::Portal,
+            true,
+            "Registers keys with the desktop.",
+        ),
+        backend(BackendKind::Evdev, input, NEEDS_GROUP),
+    ];
+    status.capture_problem = (!input).then(|| NEEDS_GROUP.to_owned());
+    for binding in &mut status.bindings {
+        let is_mouse = binding.shortcut.mouse().is_some();
+        binding.consumed = !is_mouse;
+        binding.backend = Some(if is_mouse {
+            BackendKind::Evdev
+        } else {
+            BackendKind::Portal
+        });
+        if is_mouse && !input {
+            binding.state = BindingState::Failed;
+            binding.reason = "The desktop has no mouse buttons for shortcuts, and the input \
+                              devices cannot be read."
+                .into();
+        }
+    }
+}
+
+/// Problems as the back ends word them.
+fn report_problems(diagnostics: &rizzy_deck::services::Diagnostics) {
+    diagnostics.report_failure(
+        &ServiceError::unavailable(ServiceId::Input, "no permission for /dev/uinput").with_fix(
+            "Allow it for the person at this computer with: echo 'KERNEL==\"uinput\", \
+             TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/60-rizzy-deck-uinput.rules && sudo \
+             udevadm control --reload && sudo udevadm trigger --action=add /dev/uinput . Then \
+             start rizzy-deck again",
+        ),
+    );
+    diagnostics.report(Diagnostic::warning(
+        ServiceId::Recorder,
+        "ffmpeg",
+        "ffmpeg was not found. Install it with your package manager, for example `sudo pacman -S \
+         ffmpeg`, `sudo apt install ffmpeg` or `sudo dnf install ffmpeg`",
+    ));
+    diagnostics.report(
+        Diagnostic::warning(
+            ServiceId::Shortcuts,
+            "binding:command:mixer.open",
+            "Ctrl+Alt+X for \"Open Mixer\" does not work: The desktop gave it no keys",
+        )
+        .with_fix("Choose other keys, or see how the desktop handles global shortcuts."),
+    );
+}
+
+struct Studio {
+    cx: HeadlessAppContext,
+    headless: Headless,
+    out: PathBuf,
+}
+
+impl Studio {
+    fn wear(&mut self, theme: Theme, accent: Accent, ui_scale: f64) -> Result<()> {
+        self.headless.services.settings.set(&Appearance {
+            theme,
+            accent,
+            glass: false,
+            ui_scale,
+            ..Default::default()
+        })?;
+        self.settle();
+        Ok(())
+    }
+
+    /// Lets the services and the main thread come to rest.
+    fn settle(&mut self) {
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(20));
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn open(
+        &mut self,
+        size: Size<Pixels>,
+    ) -> Result<(Entity<MainWindow>, gpui_kit::AnyWindowHandle)> {
+        let entry = pages::find("shortcuts").ok_or("no such page")?;
+        let mut main = None;
+        let window = self.cx.open_window(size, |window, cx| {
+            let view = cx.new(|cx| MainWindow::new(entry, window, cx));
+            main = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })?;
+        self.settle();
+        Ok((main.ok_or("the window has no view")?, window.into()))
+    }
+
+    fn page(
+        &mut self,
+        name: &str,
+        size: Size<Pixels>,
+        prepare: impl FnOnce(&Entity<ShortcutsPage>, &mut Window, &mut App),
+    ) -> Result<()> {
+        let (main, window) = self.open(size)?;
+        self.cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let view = main.read(cx).current_view();
+            if let Some(Ok(page)) = view.map(|view| view.downcast::<ShortcutsPage>()) {
+                prepare(&page, window, cx);
+            }
+            window.render_frame(cx);
+        })?;
+        self.shoot(name, window)
+    }
+
+    fn welcome(&mut self, name: &str, size: Size<Pixels>) -> Result<()> {
+        let (_, window) = self.open(size)?;
+        self.shoot(name, window)
+    }
+
+    /// Records keys that another command has.
+    fn conflict(&mut self, name: &str) -> Result<()> {
+        let (_, window) = self.open(WINDOW)?;
+        self.cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("command-microphone.mute").click("record", cx);
+        })?;
+        for _ in 0..100 {
+            let taken: std::result::Result<_, HotkeyError> = Ok("Ctrl+Alt+M".parse()?);
+            if self.headless.keys.finish_capture(taken) {
+                break;
+            }
+            self.settle();
+        }
+        self.settle();
+        self.shoot(name, window)
+    }
+
+    fn shoot(&mut self, name: &str, window: gpui_kit::AnyWindowHandle) -> Result<()> {
+        self.settle();
+        // Animations advance with the frames.
+        for _ in 0..12 {
+            self.cx
+                .update_window(window, |_, window, cx| window.render_frame(cx))?;
+            std::thread::sleep(Duration::from_millis(16));
+            self.cx.advance_clock(Duration::from_millis(50));
+        }
+        self.save(name, window)?;
+        self.cx
+            .update_window(window, |_, window, _| window.remove_window())?;
+        self.settle();
+        Ok(())
+    }
+
+    fn save(&mut self, name: &str, window: gpui_kit::AnyWindowHandle) -> Result<()> {
+        let path: &Path = &self.out.join(format!("{name}.png"));
+        self.cx.capture_screenshot(window)?.save(path)?;
+        println!("{}", path.display());
+        Ok(())
+    }
+}
