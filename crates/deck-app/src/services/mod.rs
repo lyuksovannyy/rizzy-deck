@@ -61,10 +61,11 @@ pub use notify::{Level, Notice, Notifier};
 pub use recorder::Recorder;
 pub use routing::{Routing, RoutingServiceError};
 pub use shortcuts::{
-    BindError, BindingHealth, BindingId, BindingInfo, Capture, CaptureError, CaptureUpdate,
-    GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
+    BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
+    CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
 };
 pub use soundpad::Soundpad;
+pub(crate) use state::sentence;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
