@@ -27,6 +27,7 @@ use crate::router::{BackendState, Binding, Effective};
 use crate::types::BackendStatus;
 use crate::{BackendKind, HotkeyConfig, HotkeyError};
 use deck_core::platform::PlatformError;
+use deck_core::renamed;
 use deck_core::shortcut::Shortcut;
 use flume::{Receiver, Sender};
 use parking_lot::Mutex;
@@ -207,6 +208,17 @@ impl Known {
             _ => BTreeMap::new(),
         };
         Self { file, list }
+    }
+
+    /// The id under which the desktop knows a binding. For one that was [renamed](renamed) since,
+    /// that is the old id: under a new one the user would be asked again and lose the keys chosen
+    /// in the desktop's settings.
+    fn desktop_id(&self, id: String) -> String {
+        let is_known = |id: &String| self.list.contains_key(id);
+        match renamed::former(&id) {
+            Some(former) if !is_known(&id) && is_known(&former) => former,
+            _ => id,
+        }
     }
 
     fn change(&mut self, change: impl FnOnce(&mut BTreeMap<String, Registered>)) {
@@ -505,7 +517,10 @@ impl Worker {
         self.disconnect();
     }
 
-    fn take(&mut self, bindings: Vec<Binding>, prune: bool) {
+    fn take(&mut self, mut bindings: Vec<Binding>, prune: bool) {
+        for binding in &mut bindings {
+            binding.id = self.known.desktop_id(std::mem::take(&mut binding.id));
+        }
         let is_wanted = |id: &String| bindings.iter().any(|binding| binding.id == *id);
         let before = self.wanted.iter().map(|binding| &binding.id);
         let earlier = self.known.list.keys().filter(|_| prune);

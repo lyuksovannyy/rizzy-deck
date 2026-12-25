@@ -56,6 +56,29 @@ fn only_changes_of_the_app_are_registered_anew() {
 }
 
 #[test]
+fn renamed_bindings_keep_the_id_that_the_desktop_knows() {
+    let mut known = Known::default();
+    let id = |known: &Known, id: &str| known.desktop_id(id.to_owned());
+    let (old, new) = ("command:soundpad.stop_all", "command:soundboard.stop_all");
+    assert_eq!(id(&known, new), new, "a new installation");
+    let registered = Registered {
+        trigger: "CTRL+F1".into(),
+        description: String::new(),
+        granted: true,
+    };
+    known.list.insert(old.into(), registered.clone());
+    assert_eq!(id(&known, new), old);
+    assert_eq!(
+        id(&known, "soundboard:sound.1"),
+        "soundboard:sound.1",
+        "added since"
+    );
+    assert_eq!(id(&known, "command:a.b"), "command:a.b");
+    known.list.insert(new.into(), registered);
+    assert_eq!(id(&known, new), new);
+}
+
+#[test]
 fn desktop_entries_stay_on_their_lines() {
     let entry = crate::DesktopEntry {
         exec: "/opt/deck app\nExec=evil".into(),
@@ -472,6 +495,30 @@ fn asks_once_and_remembers() {
     app.unbind("b");
     wait_until("the removal", || !bus.desktop.lock().list.contains_key("b"));
     app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_renamed_binding_keeps_the_keys_of_the_user() {
+    let bus = Bus::start();
+    let (old, new) = ("command:soundpad.stop_all", "command:soundboard.stop_all");
+    {
+        let app = bus.app();
+        app.bind(old, "Ctrl+F9");
+        app.expect(old, BindingState::Active, Some("Ctrl+F9"));
+        bus.edit(old, "Meta+K");
+        app.expect(old, BindingState::Active, Some("Meta+K"));
+    }
+    bus.asked();
+    let app = bus.app();
+    let spec = HotkeySpec::new(new, keys("Ctrl+F9"), "Test");
+    app.hub
+        .update(true, |router, _| router.insert(spec, vec![KIND]))
+        .unwrap();
+    app.expect(new, BindingState::Active, Some("Meta+K"));
+    assert!(bus.asked().is_empty());
+    bus.press(old, true);
+    app.hears(new, HotkeyState::Pressed);
 }
 
 #[test]
