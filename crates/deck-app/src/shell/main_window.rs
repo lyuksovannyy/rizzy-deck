@@ -2,6 +2,7 @@
 
 use super::{APP_ID, Shell, Slot};
 use crate::mod_key;
+use crate::pages::shortcuts::{self, Indicator, Welcome, WelcomeDone};
 use crate::pages::{self, FOOTER_PAGES, OpenedPage, PageEntry};
 use crate::services::{Request, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
@@ -74,15 +75,23 @@ pub struct MainWindow {
     /// The pages that were opened. They stay, so that going back finds them as they were.
     views: HashMap<&'static str, OpenedPage>,
     focus: FocusHandle,
+    /// Leads to the diagnostics when something is wrong.
+    problems: Entity<Indicator>,
+    /// In place of the page until the user closes it, which any page that opens does, too.
+    welcome: Option<Entity<Welcome>>,
 }
 
 impl MainWindow {
     /// The window's view, at a page.
     pub fn new(page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let problems = cx.new(Indicator::new);
+        cx.observe(&problems, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             page: page.id,
             views: HashMap::new(),
             focus: cx.focus_handle(),
+            problems,
+            welcome: None,
         };
         let mut least = min_size(cx);
         cx.observe_global_in::<Theme>(window, move |_, window, cx| {
@@ -99,12 +108,34 @@ impl MainWindow {
             }
         })
         .detach();
-        this.open(page, window, cx);
+        if shortcuts::welcome_is_due(cx) {
+            this.greet(page, window, cx);
+        } else {
+            this.open(page, window, cx);
+        }
         this
+    }
+
+    /// Shows the welcome, and the page after it.
+    fn greet(&mut self, page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let welcome = cx.new(|cx| Welcome::new(page.title, window, cx));
+        welcome.read(cx).initial_focus().focus(window, cx);
+        cx.subscribe_in(
+            &welcome,
+            window,
+            move |this, _, _: &WelcomeDone, window, cx| {
+                this.open(page, window, cx);
+            },
+        )
+        .detach();
+        self.welcome = Some(welcome);
     }
 
     /// Shows a page.
     pub fn open(&mut self, page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.take().is_some() {
+            shortcuts::close_welcome(cx);
+        }
         let last = std::mem::replace(&mut self.page, page.id);
         let is_new = !self.views.contains_key(page.id);
         if last != page.id
@@ -194,7 +225,7 @@ impl MainWindow {
                 .compact(compact)
                 .role(Role::Tab)
                 .tab_stop()
-                .selected(page.id == self.page)
+                .selected(page.id == self.page && self.welcome.is_none())
                 .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx)))
         };
         let (top, bottom) = pages::all().split_at(pages::all().len() - FOOTER_PAGES);
@@ -213,6 +244,7 @@ impl MainWindow {
             .child(div().flex_none().pb(u(8.0)).child(search))
             .children(top.iter().map(row))
             .child(div().flex_1())
+            .children(self.problems.read(cx).row(compact, cx))
             .children(bottom.iter().map(row))
     }
 }
@@ -251,7 +283,10 @@ impl Render for MainWindow {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .children(self.current_view()),
+                            .map(|this| match &self.welcome {
+                                Some(welcome) => this.child(welcome.clone()),
+                                None => this.children(self.current_view()),
+                            }),
                     ),
             )
     }
