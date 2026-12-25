@@ -139,6 +139,11 @@ impl<'a> Studio<'a> {
             self.cx
                 .update_window(window, |_, window, cx| window.render_frame(cx))?;
         }
+        self.save(window, name)
+    }
+
+    /// Saves what is on the screen now.
+    fn save(&mut self, window: AnyWindowHandle, name: &str) -> Result {
         let image = self.cx.capture_screenshot(window)?;
         image.save(self.out.join(format!("extensions-{name}.png")))?;
         Ok(())
@@ -193,6 +198,9 @@ fn populated(out: &Path) -> Result {
     studio.shoot(window, "installed")?;
     studio.act(window, |window, cx| window.click("uninstall", cx))?;
     studio.shoot(window, "uninstall")?;
+    studio.wear(Theme::Light, Accent::Yellow, 1.0)?;
+    studio.shoot(window, "uninstall-light")?;
+    studio.wear(Theme::Dark, Accent::Green, 1.0)?;
     studio.act(window, |window, cx| window.press("escape", cx))?;
     select(&mut studio, "extension-timers")?;
     studio.shoot(window, "settings")?;
@@ -202,6 +210,27 @@ fn populated(out: &Path) -> Result {
     studio.shoot(window, "needs-approval")?;
     studio.act(window, |window, cx| window.click("review", cx))?;
     studio.shoot(window, "review")?;
+    studio.wear(Theme::Light, Accent::Yellow, 1.0)?;
+    studio.shoot(window, "review-light")?;
+    studio.wear(Theme::Dark, Accent::Green, 1.0)?;
+    studio.act(window, |window, cx| window.press("escape", cx))?;
+    let nothing = sources.join("holiday-photos");
+    std::fs::create_dir_all(&nothing)?;
+    // Not the folder of whoever runs this.
+    let inspected = page.clone();
+    studio.act(window, move |window, cx| {
+        inspected.update(cx, |page, cx| page.inspect_folder(nothing, window, cx));
+    })?;
+    studio.shoot(window, "not-installed")?;
+    studio.act(window, |window, cx| {
+        window.click("dismiss-not-installed", cx)
+    })?;
+
+    let (inspected, timers) = (page.clone(), sources.join("timers"));
+    studio.act(window, move |window, cx| {
+        inspected.update(cx, |page, cx| page.inspect_folder(timers, window, cx));
+    })?;
+    studio.shoot(window, "replace")?;
     studio.act(window, |window, cx| window.press("escape", cx))?;
 
     // It throws until it is stopped.
@@ -219,6 +248,10 @@ fn populated(out: &Path) -> Result {
         })?;
         studio.shoot(window, name)?;
     }
+    host.disable("weather")?;
+    studio.wait();
+    studio.shoot(window, "page-off")?;
+    host.enable("weather")?;
     studio.act(window, |window, cx| window.press("alt-left", cx))?;
     select(&mut studio, "developer")?;
     studio.shoot(window, "developer")?;
@@ -237,15 +270,78 @@ fn populated(out: &Path) -> Result {
         page.update(cx, |page, cx| page.inspect_folder(folder, window, cx));
     })?;
     studio.shoot(window, "narrow-review")?;
+    // A frame before the installation runs.
+    studio.cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("accept", cx);
+        window.render_frame(cx);
+    })?;
+    studio.save(window, "narrow-installing")?;
+    studio.wait();
+    studio.act(window, |window, cx| window.click("open-main", cx))?;
+    studio.act(window, |window, cx| window.press("alt-left", cx))?;
+    studio.close(window)?;
+
+    // Names and lists longer than their places.
+    let name = "A Remarkably Long Extension Name That Will Not Fit";
+    for index in 0..12 {
+        let id = format!("station-{index:02}");
+        let title = format!("Station {index:02}");
+        let (name, version) = match index {
+            3 => (name, "10.12.133-beta.12"),
+            _ => (title.as_str(), "1.0.0"),
+        };
+        add_sample(
+            &host,
+            &sources,
+            &id,
+            r#"import { mount, Text } from "nsh"; mount(() => <Text>Hello</Text>);"#,
+            json!({
+                "manifest_version": 1, "id": id, "name": name, "version": version,
+                "author": "Jonas", "description": "One more station.", "icon": "radio",
+                "entry": "App.tsx", "pages": [{ "id": "main", "title": "Departures" }]
+            }),
+        )?;
+        host.enable(&id)?;
+    }
+    let (page, window) = studio.page(WINDOW)?;
+    studio.act(window, |window, cx| {
+        window.click("extension-station-03", cx);
+    })?;
+    for _ in 0..9 {
+        studio.act(window, |window, cx| window.press("down", cx))?;
+    }
+    studio.shoot(window, "long-list")?;
+    studio.close(window)?;
+    drop(page);
+    let (page, window) = studio.page(NARROW)?;
+    studio.act(window, move |window, cx| {
+        page.update(cx, |page, cx| {
+            page.open(Target::page("station-03", "main"), window, cx)
+        });
+    })?;
+    studio.shoot(window, "narrow-long-name")?;
     studio.close(window)?;
 
     // The largest interface in the window it opens with.
     studio.wear(Theme::Dark, Accent::Green, 1.5)?;
-    let (_, window) = studio.page(WINDOW)?;
+    let (page, window) = studio.page(WINDOW)?;
     studio.act(window, |window, cx| window.press("enter", cx))?;
     studio.shoot(window, "scale-150")?;
     studio.act(window, |window, cx| window.click("open-main", cx))?;
     studio.shoot(window, "scale-150-page")?;
+    for (id, name) in [
+        ("main", "scale-150-page-warning"),
+        ("map", "scale-150-page-error"),
+    ] {
+        let page = page.clone();
+        studio.act(window, move |window, cx| {
+            page.update(cx, |page, cx| {
+                page.open(Target::page("weather", id), window, cx)
+            });
+        })?;
+        studio.shoot(window, name)?;
+    }
     studio.close(window)?;
     studio.wear(Theme::Dark, Accent::Green, 1.0)?;
 
@@ -304,17 +400,25 @@ fn unavailable(out: &Path) -> Result {
     studio.close(window)
 }
 
+fn add_sample(
+    host: &ExtensionHost,
+    sources: &Path,
+    id: &str,
+    code: &str,
+    manifest: Value,
+) -> Result {
+    let folder = sources.join(id);
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(folder.join("manifest.json"), manifest.to_string())?;
+    std::fs::write(folder.join("App.tsx"), code)?;
+    host.install(&folder, true)?;
+    Ok(())
+}
+
 /// One extension for each state.
 fn install_samples(host: &ExtensionHost, sources: &Path) -> Result {
     let hello = r#"import { mount, Text } from "nsh"; mount(() => <Text>Hello</Text>);"#;
-    let add = |id: &str, code: &str, manifest: Value| -> Result {
-        let folder = sources.join(id);
-        std::fs::create_dir_all(&folder)?;
-        std::fs::write(folder.join("manifest.json"), manifest.to_string())?;
-        std::fs::write(folder.join("App.tsx"), code)?;
-        host.install(&folder, true)?;
-        Ok(())
-    };
+    let add = |id: &str, code: &str, manifest: Value| add_sample(host, sources, id, code, manifest);
     add(
         "timers",
         hello,
@@ -322,7 +426,7 @@ fn install_samples(host: &ExtensionHost, sources: &Path) -> Result {
             "manifest_version": 1, "id": "timers", "name": "Timers", "version": "2.3.1",
             "author": "Ana Ruiz", "description": "Countdowns that tell you when time is up.",
             "icon": "timer", "entry": "App.tsx",
-            "capabilities": { "notifications": true, "commands": ["soundpad.stop-all"] },
+            "capabilities": { "notifications": true, "commands": ["macros.stop_all", "microphone.toggle_mute"] },
             "pages": [{ "id": "main", "title": "Timers", "icon": "timer" }],
             "commands": [{ "id": "start", "title": "Start a Timer", "icon": "play",
                            "shortcut": "Ctrl+Alt+T" }],

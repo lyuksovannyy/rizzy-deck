@@ -1,20 +1,23 @@
 //! What is selected in the list: an extension with everything it adds and may do.
 
-use super::list::{known_icon, picture};
+use super::list::{is_icon, picture};
 use super::settings::SettingsView;
-use super::{Choice, ExtensionsPage, Listed, button, button_text, can_toggle};
-use crate::services::{Request, Services};
+use super::{
+    Choice, ExtensionsPage, LIST_CONTEXT, Listed, OpenSelected, button, button_text, can_toggle,
+};
+use crate::services::{Request, Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, u};
 use crate::ui::{ICON_GAP, Keycaps, ROW_INSET, SectionHeader, icon};
 use deck_core::command::{CommandId, Invocation};
 use deck_ext::api::PaletteRow;
 use deck_ext::manifest::{CommandAction, CommandSpec, PaletteItem, RowAction};
-use deck_ext::{ExtensionRow, ExtensionState, Manifest, Target};
+use deck_ext::{Capabilities, ExtensionRow, ExtensionState, Manifest, Target};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -46,8 +49,6 @@ impl Note {
             .role(Role::Alert)
             .aria_label(format!("{} {}", self.title, self.text))
             .test_support()
-            .mx(u(ROW_INSET))
-            .my(u(8.0))
             .px(u(12.0))
             .py(u(8.0))
             .flex()
@@ -76,10 +77,18 @@ impl Note {
     }
 }
 
-/// A line about something the extension adds, with what can be done with it at the end.
+/// Whether the rows of a section show icons: only when one of them has an icon other than the
+/// extension's, which is above them all already.
+fn has_icons<'a>(manifest: &Manifest, icons: impl IntoIterator<Item = Option<&'a str>>) -> bool {
+    let mut own = icons.into_iter().flatten();
+    own.any(|name| manifest.icon.as_deref() != Some(name) && is_icon(name))
+}
+
+/// A line about something the extension adds, with what can be done with it at the end. `picture`
+/// is the icon, or `None` in a section [without icons](has_icons).
 fn contribution(
     id: String,
-    icon_name: Option<&str>,
+    picture: Option<Option<&str>>,
     title: &str,
     subtitle: &str,
     trailing: impl IntoElement,
@@ -94,7 +103,11 @@ fn contribution(
         .items_center()
         .gap(u(ICON_GAP))
         .px(u(ROW_INSET))
-        .child(icon(&known_icon(icon_name), 16.0, tokens.text_secondary))
+        .children(picture.map(|name| match name.filter(|name| is_icon(name)) {
+            Some(name) => icon(name, 16.0, tokens.text_secondary).into_any_element(),
+            // As wide, so that the titles stay in line.
+            None => div().size(u(16.0)).flex_none().into_any_element(),
+        }))
         .child(
             // One line high: a subtitle without room wraps to the second, out of sight.
             div()
@@ -149,15 +162,30 @@ pub(super) fn lines(lines: impl IntoIterator<Item = SharedString>, color: Hsla) 
         .into_any_element()
 }
 
+/// What these capabilities allow, with commands by their titles.
+pub(super) fn abilities(capabilities: &Capabilities, cx: &App) -> Vec<SharedString> {
+    let commands = &Services::global(cx).commands;
+    let name = |pattern: &str| match pattern.strip_suffix(".*") {
+        None => commands.get(pattern).map(|command| command.title),
+        Some(prefix) => {
+            let all = commands.list();
+            let mut groups = all
+                .iter()
+                .filter(|command| command.id.is_under(prefix))
+                .map(|command| command.category.as_str());
+            let group = groups.next().filter(|group| !group.is_empty())?;
+            // One name has to say it all.
+            groups.all(|other| other == group).then(|| group.to_owned())
+        }
+    };
+    let described = capabilities.describe_with(name).into_iter();
+    described.map(Into::into).collect()
+}
+
 /// What the extension may do, in plain words.
 pub(super) fn permissions(manifest: &Manifest, cx: &App) -> AnyElement {
     let tokens = cx.tokens();
-    let mut may: Vec<SharedString> = manifest
-        .capabilities
-        .describe()
-        .into_iter()
-        .map(Into::into)
-        .collect();
+    let mut may = abilities(&manifest.capabilities, cx);
     let color = if may.is_empty() {
         may.push("Nothing outside its own pages and settings.".into());
         tokens.text_secondary
@@ -176,13 +204,29 @@ pub(super) fn byline(manifest: &Manifest) -> String {
     }
 }
 
-/// "#, rgb( or hsl(".
+/// The prefixes in quotes: "#", "rgb(" or "hsl(".
 fn any_of(prefixes: &[String]) -> String {
-    match prefixes {
+    let quoted: Vec<_> = prefixes
+        .iter()
+        .map(|prefix| format!("\u{201c}{prefix}\u{201d}"))
+        .collect();
+    match quoted.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
     }
+}
+
+/// The last error of an extension as a sentence, and whether there were too many before it.
+fn last_error(error: &str) -> (String, bool) {
+    // How the host says that it stopped the extension for good reason.
+    let last = error
+        .split_once("too many errors; the last:")
+        .map(|(_, last)| last);
+    let first = last.unwrap_or(error).trim().lines().next();
+    let text = first.unwrap_or_default();
+    let text = text.strip_prefix("Error:").unwrap_or(text);
+    (sentence(text), last.is_some())
 }
 
 /// What choosing a palette row does, as a button says it.
@@ -211,13 +255,12 @@ impl ExtensionsPage {
             match listed {
                 Some(listed) => self.render_extension_detail(&listed, window, cx),
                 None if selected == Choice::Developer => self.render_developer(cx),
-                // It is being installed.
-                None => Vec::new(),
+                None => self.render_installing(cx).into_iter().collect(),
             }
         };
         let tokens = cx.tokens();
         let back = (stacked && self.review.is_none()).then(|| {
-            div().flex().px(u(4.0)).pb(u(4.0)).child(
+            div().flex().px(u(4.0)).pb(u(12.0)).child(
                 Button::new("back")
                     .ghost()
                     .small()
@@ -252,6 +295,50 @@ impl ExtensionsPage {
             .into_any_element()
     }
 
+    /// What is being installed, while it is not in the list.
+    fn render_installing(&self, cx: &App) -> Option<AnyElement> {
+        let (id, name) = self.installing.as_ref()?;
+        if self.selected.extension() != Some(id) {
+            return None;
+        }
+        let tokens = cx.tokens();
+        let head = div()
+            .id("installing")
+            .role(Role::Status)
+            .aria_label(format!("Installing {name}"))
+            .test_support()
+            .px(u(ROW_INSET))
+            .flex()
+            .items_center()
+            .gap(u(ICON_GAP))
+            .child(
+                div()
+                    .size(u(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new().color(tokens.text_secondary)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(tokens.text_tertiary)
+                            .child("Installing\u{2026}"),
+                    ),
+            );
+        Some(head.into_any_element())
+    }
+
     /// What went wrong with what is shown.
     pub(super) fn render_problem(&self, cx: &App) -> Option<AnyElement> {
         let (choice, text) = self.problem.as_ref()?;
@@ -277,8 +364,6 @@ impl ExtensionsPage {
         let id = listed.info.id.clone();
         let enabled = listed.info.state == ExtensionState::Enabled;
         let mut rows = vec![self.render_head(listed, cx)];
-        rows.extend(self.render_problem(cx));
-        rows.extend(self.render_state(listed, cx));
         let Some(manifest) = listed.info.manifest.clone() else {
             return rows;
         };
@@ -286,18 +371,23 @@ impl ExtensionsPage {
         if !manifest.pages.is_empty() {
             rows.push(section("Pages"));
         }
-        for page in &manifest.pages {
+        let icons = has_icons(&manifest, manifest.pages.iter().map(|p| p.icon.as_deref()));
+        for (index, page) in manifest.pages.iter().enumerate() {
             let target = Target::page(&id, &page.id);
             let open = button(SharedString::from(format!("open-{}", page.id)), "Open")
                 .accessibility_label(format!("Open {}", page.title))
                 .disabled(!enabled)
+                .when(index == 0, |this| {
+                    let what = "Open the page, from the list";
+                    this.tooltip_with_action(what, &OpenSelected, Some(LIST_CONTEXT))
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open(target.clone(), window, cx);
                 }));
             let row = format!("page-{}", page.id);
             rows.push(contribution(
                 row,
-                page.icon.as_deref(),
+                icons.then_some(page.icon.as_deref()),
                 &page.title,
                 "",
                 open,
@@ -308,8 +398,12 @@ impl ExtensionsPage {
         if !manifest.commands.is_empty() {
             rows.push(section("Commands"));
         }
+        let icons = has_icons(
+            &manifest,
+            manifest.commands.iter().map(|c| c.icon.as_deref()),
+        );
         for command in &manifest.commands {
-            rows.push(self.render_command(&manifest, command, enabled, cx));
+            rows.push(self.render_command(&manifest, command, icons, enabled, cx));
         }
         if !manifest.settings.is_empty() {
             rows.push(section("Settings"));
@@ -330,11 +424,15 @@ impl ExtensionsPage {
     }
 
     fn render_head(&self, listed: &Listed, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = cx.tokens();
         let info = &listed.info;
         let id = info.id.clone();
         let name = SharedString::from(info.name().to_owned());
-        let busy = self.busy.contains(&Choice::Extension(id.clone()));
+        let choice = Choice::Extension(id.clone());
+        let busy = self.busy.contains(&choice);
+        let slow = self.slow.contains(&choice);
+        let notes = [self.render_problem(cx), self.render_state(listed, cx)];
+        let tokens = cx.tokens();
+        let on = info.state == ExtensionState::Enabled;
         let (manifest, builtin) = (info.manifest.as_deref(), info.is_builtin());
         let mut about =
             manifest.map_or_else(|| format!("In the folder \u{201c}{id}\u{201d}"), byline);
@@ -344,7 +442,12 @@ impl ExtensionsPage {
         let toggle = {
             let id = id.clone();
             Switch::new("enabled")
-                .checked(info.state == ExtensionState::Enabled)
+                .checked(on)
+                .tooltip(if on {
+                    "Turn off. In the list, press Space"
+                } else {
+                    "Turn on. In the list, press Space"
+                })
                 .disabled(busy || !can_toggle(&info.state))
                 .accessibility_label(format!("Enable {name}"))
                 .on_change(cx.listener(move |this, on: &bool, window, cx| {
@@ -396,6 +499,15 @@ impl ExtensionsPage {
                                     .child(about),
                             ),
                     )
+                    .children(slow.then(|| {
+                        div()
+                            .id("busy")
+                            .role(Role::Status)
+                            .aria_label("Working")
+                            .test_support()
+                            .flex_none()
+                            .child(Spinner::new().color(tokens.text_secondary))
+                    }))
                     .child(toggle),
             )
             .children(
@@ -407,6 +519,7 @@ impl ExtensionsPage {
                             .child(manifest.description.clone())
                     }),
             )
+            .children(notes.into_iter().flatten())
             .child(
                 div()
                     .flex()
@@ -426,7 +539,7 @@ impl ExtensionsPage {
         let note = match &listed.info.state {
             ExtensionState::Broken(reason) => {
                 let lines: Vec<_> = reason.lines().take(REASON_LINES).collect();
-                let mut text = crate::services::sentence(&lines.join("\n"));
+                let mut text = sentence(&lines.join("\n"));
                 if listed.info.manifest.is_none() {
                     text.push_str(" Correct the file, then choose Reload.");
                 }
@@ -455,22 +568,38 @@ impl ExtensionsPage {
             }
             ExtensionState::Enabled => {
                 let error = health.last_error.as_ref()?;
-                let error = crate::services::sentence(error.lines().next().unwrap_or_default());
-                let (id, title, text) = if health.rests_for.is_some() {
-                    let text = format!(
-                        "{error} It rests for a few seconds before it may run in the background again."
-                    );
-                    ("resting", "Resting after an error", text)
-                } else {
-                    ("failed", "An error in the background", error)
+                let (error, repeated) = last_error(error);
+                let rests = health.rests_for.is_some();
+                let title = match (rests, repeated) {
+                    (true, true) => "Paused after repeated errors",
+                    (true, false) => "Paused after an error",
+                    (false, _) => "An error in the background",
                 };
+                let text = if rests {
+                    format!("Last error: {error} It can run again in a few seconds.")
+                } else {
+                    error
+                };
+                let id = listed.info.id.clone();
+                // While it is paused, that is still going on.
+                let dismiss = (!rests).then(|| {
+                    button("dismiss-error", "Dismiss")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Ok(host) = Services::global(cx).extensions.host() {
+                                host.dismiss_error(&id);
+                            }
+                            this.refresh(cx);
+                            this.focus_content(window, cx);
+                        }))
+                        .into_any_element()
+                });
                 Note {
-                    id,
+                    id: if rests { "paused" } else { "failed" },
                     icon: "circle-alert",
                     color: tokens.danger,
                     title: title.into(),
                     text: text.into(),
-                    action: None,
+                    action: dismiss,
                 }
             }
             ExtensionState::Disabled => return None,
@@ -491,6 +620,7 @@ impl ExtensionsPage {
             return;
         }
         rows.push(section("In the palette"));
+        let icons = has_icons(manifest, palette.items.iter().map(|i| i.icon.as_deref()));
         for item in &palette.items {
             let (owner, chosen) = (manifest.clone(), item.clone());
             let run = button(
@@ -503,7 +633,7 @@ impl ExtensionsPage {
                 this.activate(&owner, &chosen, cx);
             }));
             let id = format!("palette-{}", item.id);
-            let icon = item.icon.as_deref();
+            let icon = icons.then_some(item.icon.as_deref());
             rows.push(contribution(id, icon, &item.title, &item.subtitle, run, cx));
         }
         if asks {
@@ -511,7 +641,7 @@ impl ExtensionsPage {
                 "Answers whatever you type in the palette.".to_owned()
             } else {
                 format!(
-                    "Answers what you type in the palette after {}",
+                    "Answers what you type in the palette after {}.",
                     any_of(&palette.prefixes)
                 )
             };
@@ -537,12 +667,7 @@ impl ExtensionsPage {
             .extensions
             .run(&row)
             .err()
-            .map(|error| {
-                (
-                    self.selected.clone(),
-                    crate::services::sentence(&error).into(),
-                )
-            });
+            .map(|error| (self.selected.clone(), sentence(&error).into()));
         cx.notify();
     }
 
@@ -550,6 +675,7 @@ impl ExtensionsPage {
         &self,
         manifest: &Manifest,
         command: &CommandSpec,
+        icons: bool,
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -577,7 +703,7 @@ impl ExtensionsPage {
             .child(run);
         contribution(
             format!("command-{}", command.id),
-            command.icon.as_deref(),
+            icons.then_some(command.icon.as_deref()),
             &command.title,
             &command.subtitle,
             trailing,
@@ -643,7 +769,26 @@ mod tests {
     fn prefixes_read_like_a_sentence() {
         let list =
             |items: &[&str]| any_of(&items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
-        assert_eq!(list(&["#", "rgb(", "hsl("]), "#, rgb( or hsl(");
-        assert_eq!(list(&["#"]), "#");
+        assert_eq!(
+            list(&["#", "rgb(", "hsl("]),
+            "\u{201c}#\u{201d}, \u{201c}rgb(\u{201d} or \u{201c}hsl(\u{201d}"
+        );
+        assert_eq!(list(&["#"]), "\u{201c}#\u{201d}");
+    }
+
+    #[test]
+    fn errors_are_told_without_the_words_of_the_engine() {
+        let stopped = "stopped after too many errors; the last: Error: no answer\n  at App.tsx:1";
+        assert_eq!(last_error(stopped), ("No answer.".to_owned(), true));
+        assert_eq!(last_error("it broke"), ("It broke.".to_owned(), false));
+    }
+
+    #[test]
+    fn icons_are_shown_when_they_tell_something() {
+        let manifest = Manifest::parse(deck_ext::color_tools::BUILT_IN.manifest).unwrap();
+        let own = manifest.icon.as_deref();
+        assert!(!has_icons(&manifest, [own, None]));
+        assert!(!has_icons(&manifest, [Some("no-such-icon")]));
+        assert!(has_icons(&manifest, [own, Some("map")]));
     }
 }

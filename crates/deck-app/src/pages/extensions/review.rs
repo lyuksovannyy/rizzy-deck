@@ -1,14 +1,15 @@
 //! What an extension may do, shown before it is enabled.
 
-use super::detail::{Note, byline, lines, permissions, section};
-use super::{Asked, Choice, ExtensionsPage, button};
+use super::detail::{Note, abilities, byline, lines, permissions, section};
+use super::{Asked, CONTEXT, Choice, ExtensionsPage, Failure, InstallFolder, button, button_text};
 use crate::services::{Services, sentence};
 use crate::theme::{ActiveTokens as _, u};
-use crate::ui::ROW_INSET;
+use crate::ui::{ICON_GAP, ROW_INSET, icon};
 use deck_ext::manifest::MANIFEST_FILE;
-use deck_ext::{ExtensionHost, Manifest, runs_scripts};
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::ButtonVariants as _;
+use deck_ext::{Capabilities, ExtensionHost, Manifest, runs_scripts};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,21 +31,36 @@ enum Origin {
 pub(super) struct Review {
     manifest: Arc<Manifest>,
     origin: Origin,
+    /// What an earlier version was allowed.
+    approved: Option<Capabilities>,
     pub focus: FocusHandle,
 }
 
 impl Review {
-    pub(super) fn to_enable(manifest: Arc<Manifest>, cx: &App) -> Self {
+    pub(super) fn to_enable(
+        manifest: Arc<Manifest>,
+        approved: Option<Capabilities>,
+        cx: &App,
+    ) -> Self {
         Self {
             manifest,
+            approved,
             origin: Origin::Installed,
             focus: cx.focus_handle(),
         }
     }
 }
 
-/// Reads the manifest in `folder`, and finds out which installed version it would replace.
-fn inspect(host: &ExtensionHost, folder: &Path) -> Result<(Manifest, Option<String>), String> {
+/// What was found in a folder.
+struct Inspected {
+    manifest: Manifest,
+    /// The installed version that it would replace.
+    replaces: Option<String>,
+    approved: Option<Capabilities>,
+}
+
+/// Reads the manifest in `folder`, and finds out what is installed of it.
+fn inspect(host: &ExtensionHost, folder: &Path) -> Result<Inspected, String> {
     if !folder.join(MANIFEST_FILE).is_file() {
         return Err(format!(
             "There is no {MANIFEST_FILE} in {}. Choose the folder that has it.",
@@ -65,11 +81,16 @@ fn inspect(host: &ExtensionHost, folder: &Path) -> Result<(Manifest, Option<Stri
             manifest.id
         ));
     }
+    let approved = old.as_ref().and_then(|old| old.approved.clone());
     let replaces = old.map(|old| {
         old.manifest
             .map_or_else(|| "that cannot run".to_owned(), |m| m.version.clone())
     });
-    Ok((manifest, replaces))
+    Ok(Inspected {
+        manifest,
+        replaces,
+        approved,
+    })
 }
 
 /// Installs or enables what was reviewed, and nothing else: the files may have changed since.
@@ -78,18 +99,19 @@ fn carry_out(
     reviewed: &Manifest,
     origin: &Origin,
     enable: bool,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let name = &reviewed.name;
     if let Origin::Folder { folder, replaces } = origin {
         let changed = Manifest::load(folder).ok().as_ref() != Some(reviewed);
         if changed {
-            return Err(format!(
-                "{name} was not installed, because its {MANIFEST_FILE} changed in the meantime. \
-                 Choose the folder again."
-            ));
+            return Err(Failure::NotInstalled(format!(
+                "The {MANIFEST_FILE} of {name} changed in the meantime. Choose the folder again to \
+                 see what it asks for now."
+            )));
         }
-        host.install(folder, replaces.is_some())
-            .map_err(|error| format!("{name} could not be installed: {error}"))?;
+        host.install(folder, replaces.is_some()).map_err(|error| {
+            Failure::NotInstalled(format!("{name} could not be installed: {error}"))
+        })?;
     }
     if !enable {
         return Ok(());
@@ -99,10 +121,11 @@ fn carry_out(
         return Err(format!(
             "{name} was not enabled, because its {MANIFEST_FILE} changed in the meantime. \
              Enable it to see what it asks for now."
-        ));
+        )
+        .into());
     }
     host.enable(&reviewed.id)
-        .map_err(|error| format!("{name} could not be enabled: {error}"))
+        .map_err(|error| format!("{name} could not be enabled: {error}").into())
 }
 
 /// "2 pages, 1 command and 3 settings".
@@ -141,6 +164,9 @@ impl ExtensionsPage {
         cx: &mut Context<Self>,
     ) {
         self.problem = None;
+        self.not_installed = None;
+        // It would be in front.
+        self.surface = None;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
         review.focus.focus(window, cx);
         self.review = Some(review);
@@ -181,7 +207,7 @@ impl ExtensionsPage {
                 Ok(Err(error)) => {
                     log::warn!("no file dialog: {error}");
                     let text = "The file dialog could not be opened. Copy the folder into the \
-                                extensions folder instead, then choose Look again.";
+                                extensions folder instead, then choose Reload list.";
                     this.selected = Choice::Developer;
                     this.write_sdk(cx);
                     this.fail_install(text.into(), cx);
@@ -205,10 +231,12 @@ impl ExtensionsPage {
             let found = found.await;
             // Fails when the window was closed in the meantime.
             let _ = this.update_in(cx, |this, window, cx| match found {
-                Ok((manifest, replaces)) => {
+                Ok(found) => {
+                    let replaces = found.replaces;
                     let review = Review {
-                        manifest: Arc::new(manifest),
+                        manifest: Arc::new(found.manifest),
                         origin: Origin::Folder { folder, replaces },
+                        approved: found.approved,
                         focus: cx.focus_handle(),
                     };
                     this.start_review(review, window, cx);
@@ -219,13 +247,85 @@ impl ExtensionsPage {
         .detach();
     }
 
-    fn fail_install(&mut self, error: String, cx: &mut Context<Self>) {
-        log::warn!("{error}");
+    /// Says over the whole page why nothing was installed.
+    pub(super) fn fail_install(&mut self, error: String, cx: &mut Context<Self>) {
+        log::warn!("nothing was installed: {error}");
         self.review = None;
-        self.detail_open = true;
-        self.problem = Some((self.selected.clone(), sentence(&error).into()));
-        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        // It would be in front.
+        self.surface = None;
+        self.not_installed = Some(sentence(&error).into());
+        self.refocus = true;
         cx.notify();
+    }
+
+    /// The strip below the header that tells why nothing was installed.
+    pub(super) fn render_not_installed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let error = self.not_installed.clone()?;
+        let tokens = cx.tokens();
+        let title = "Nothing was installed";
+        let strip = div()
+            .id("not-installed")
+            .role(Role::Alert)
+            .aria_label(format!("{title}. {error}"))
+            .test_support()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_x(u(16.0))
+            .gap_y(u(8.0))
+            .px(u(20.0))
+            .py(u(12.0))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(u(240.0))
+                    .flex()
+                    .items_start()
+                    .gap(u(ICON_GAP))
+                    .child(div().h(u(20.0)).flex().items_center().child(icon(
+                        "circle-alert",
+                        16.0,
+                        tokens.danger,
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(title)
+                            .child(div().text_color(tokens.text_secondary).child(error)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(u(8.0))
+                    .child(
+                        button("choose-another", "Choose another folder\u{2026}")
+                            .tooltip_with_action(
+                                "Choose another folder",
+                                &InstallFolder,
+                                Some(CONTEXT),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ask_folder(window, cx);
+                            })),
+                    )
+                    .child(
+                        button("dismiss-not-installed", "Dismiss").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.not_installed = None;
+                                this.focus_content(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        Some(strip.into_any_element())
     }
 
     fn accept(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,9 +333,18 @@ impl ExtensionsPage {
             return;
         };
         let id = review.manifest.id.clone();
+        if self.busy.contains(&Choice::Extension(id.clone())) {
+            self.review = Some(review);
+            return;
+        }
+        if matches!(review.origin, Origin::Folder { .. }) {
+            self.installing = Some((id.clone(), review.manifest.name.clone().into()));
+        }
         self.selected = Choice::Extension(id.clone());
         self.detail_open = true;
+        self.reveal = true;
         self.focus.focus(window, cx);
+        self.focus_content(window, cx);
         self.work_for(Choice::Extension(id), cx, move |host| {
             carry_out(host, &review.manifest, &review.origin, enable)
         });
@@ -259,6 +368,11 @@ impl ExtensionsPage {
                     Some(_) => "Replace and enable",
                     None => "Install and enable",
                 },
+            ),
+            Origin::Installed if review.approved.is_some() => (
+                format!("Allow {name} {} to do more?", manifest.version),
+                None,
+                "Allow and enable",
             ),
             Origin::Installed => (format!("Enable {name}?"), None, "Enable"),
         };
@@ -288,15 +402,16 @@ impl ExtensionsPage {
                 .into_any_element(),
         ];
         let note = |id, icon, color, title: SharedString, text: SharedString| {
-            Note {
+            let note = Note {
                 id,
                 icon,
                 color,
                 title,
                 text,
                 action: None,
-            }
-            .render(cx)
+            };
+            let note = div().px(u(ROW_INSET)).pt(u(12.0)).child(note.render(cx));
+            note.into_any_element()
         };
         if !runs_scripts() {
             rows.push(note(
@@ -319,8 +434,36 @@ impl ExtensionsPage {
                 "Its settings and what it saved stay.".into(),
             ));
         }
-        rows.push(section("It may"));
-        rows.push(permissions(manifest, cx));
+        match &review.approved {
+            Some(approved) => {
+                let capabilities = &manifest.capabilities;
+                let new = capabilities.beyond(approved);
+                // The rest: what is asked for and not new.
+                let old = capabilities.beyond(&new);
+                let sections = [
+                    ("New in this version", abilities(&new, cx), tokens.text),
+                    (
+                        "Already allowed",
+                        abilities(&old, cx),
+                        tokens.text_secondary,
+                    ),
+                ];
+                for (title, may, color) in sections {
+                    if !may.is_empty() {
+                        rows.push(section(title));
+                        rows.push(lines(may, color));
+                    }
+                }
+                if *capabilities == Capabilities::default() {
+                    rows.push(section("It may"));
+                    rows.push(permissions(manifest, cx));
+                }
+            }
+            None => {
+                rows.push(section("It may"));
+                rows.push(permissions(manifest, cx));
+            }
+        }
         rows.push(lines(
             [
                 "It cannot do anything else: not read your files, start programs or go online \
@@ -342,8 +485,12 @@ impl ExtensionsPage {
                 .flex_wrap()
                 .gap(u(8.0))
                 .child(
-                    button("accept", accept)
+                    // Filled, unlike the others.
+                    Button::new("accept")
                         .primary()
+                        .small()
+                        .accessibility_label(accept)
+                        .child(button_text(accept.into()))
                         .disabled(!runs_scripts())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.accept(true, window, cx);

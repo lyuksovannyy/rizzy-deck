@@ -11,7 +11,8 @@ use deck_core::paths::Paths;
 use deck_ext::api::PaletteRow;
 use deck_ext::manifest::{CommandAction, Manifest, RowAction};
 use deck_ext::{
-    BuiltIn, ExtensionHost, ExtensionRow, ExtensionState, HostEvent, HostTheme, SurfaceKind, Target,
+    BuiltIn, ExtError, ExtensionHost, ExtensionRow, ExtensionState, HostEvent, HostTheme,
+    SurfaceKind, Target,
 };
 use deck_palette::matching::Field;
 use deck_palette::open::Opener;
@@ -83,10 +84,7 @@ impl Extensions {
         let host = match ExtensionHost::new(paths, commands.clone(), builtins) {
             Ok(host) => host,
             Err(error) => {
-                let folder = paths.data_dir.display();
-                let error = ServiceError::unavailable(ServiceId::Extensions, error).with_fix(
-                    format!("Make sure that {folder} is a folder you can write to, then start rizzy-deck again"),
-                );
+                let error = explain(paths, &error);
                 self.0.diagnostics.report_failure(&error);
                 self.0.slot.failed(error);
                 return;
@@ -128,7 +126,11 @@ impl Extensions {
             });
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Extensions, STOP_LIMIT, move || {
-            // Views may hold the host for a moment longer; their extensions end with them.
+            // Views may hold the host for a moment longer; their extensions end with them. What
+            // the user changed must not depend on that.
+            if let Ok(host) = this.host() {
+                host.save_settings();
+            }
             this.0.slot.stop();
             drop(quit);
             if let Ok(worker) = worker
@@ -263,6 +265,26 @@ impl Extensions {
 
     pub(super) fn palette_rows(&self) -> Arc<dyn StreamProvider> {
         Arc::new(Rows(Arc::downgrade(&self.0)))
+    }
+}
+
+/// Why there is no host, and what helps.
+fn explain(paths: &Paths, error: &ExtError) -> ServiceError {
+    // A file with the name of a folder cannot be told from the error on every system.
+    let in_the_way = ["extensions", "extension-data"].into_iter().find(|name| {
+        let path = paths.data_dir.join(name);
+        path.symlink_metadata().is_ok() && !path.is_dir()
+    });
+    let folder = paths.data_dir.display();
+    match in_the_way {
+        Some(name) => ServiceError::unavailable(
+            ServiceId::Extensions,
+            format!("A file named {name} in {folder} is where the {name} folder should be"),
+        )
+        .with_fix("Move or delete it, then start rizzy-deck again"),
+        None => ServiceError::unavailable(ServiceId::Extensions, error).with_fix(format!(
+            "Make sure that {folder} is a folder you can write to, then start rizzy-deck again"
+        )),
     }
 }
 

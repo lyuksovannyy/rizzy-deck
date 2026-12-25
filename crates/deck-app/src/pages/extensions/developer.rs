@@ -5,11 +5,12 @@ use super::{Choice, ExtensionsPage, button};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, u};
 use crate::ui::ROW_INSET;
-use deck_core::fs::{FsError, write_atomic};
+use deck_core::fs::{FsError, load_json, save_json, write_atomic};
 use deck_ext::runs_scripts;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::*;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Why this build runs only the extensions that are part of it.
@@ -38,14 +39,49 @@ const FILES: [(&str, &str); 3] = [
     ),
 ];
 
-/// Writes the files that are not there yet, or are of another version.
+/// Remembers what was written, by the names of [`FILES`]: a file that has another hash now was
+/// edited.
+const WRITTEN: &str = ".written.json";
+
+/// FNV-1a, which is the same in every version of the application.
+fn hash(contents: &str) -> String {
+    let hash = contents
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
+/// Writes the files that are not there yet, or are of another version. The declarations are the
+/// application's; the example belongs to the user as soon as one of its files was edited, and then
+/// none of them is replaced.
 fn write_files(dir: &Path) -> Result<(), FsError> {
+    let record = dir.join(WRITTEN);
+    let mut written: BTreeMap<String, String> = load_json(&record).unwrap_or_default();
+    let before = written.clone();
+    let current = |name: &str| std::fs::read_to_string(dir.join(name));
+    let edited = FILES.iter().any(|(name, contents)| {
+        *name != TYPES
+            && current(name).is_ok_and(|text| {
+                text != *contents && written.get(*name).is_none_or(|old| *old != hash(&text))
+            })
+    });
     for (name, contents) in FILES {
         let path = dir.join(name);
-        if std::fs::read_to_string(&path).is_ok_and(|old| old == contents) {
+        if current(name).is_ok_and(|text| text == contents) {
+            written.insert(name.to_owned(), hash(contents));
+            continue;
+        }
+        // One that cannot be read as a text was not written here, either.
+        if name != TYPES && edited && path.exists() {
             continue;
         }
         write_atomic(&path, contents)?;
+        written.insert(name.to_owned(), hash(contents));
+    }
+    if written != before {
+        save_json(&record, &written)?;
     }
     Ok(())
 }
@@ -97,20 +133,26 @@ impl ExtensionsPage {
                 ))
                 .into_any_element(),
         ];
-        rows.extend(self.render_problem(cx));
+        rows.extend(self.render_problem(cx).map(|note| {
+            let note = div().px(u(ROW_INSET)).pt(u(12.0)).child(note);
+            note.into_any_element()
+        }));
         if let Some(Err(error)) = &self.sdk {
             rows.push(lines([error.clone()], tokens.danger));
         }
 
-        rows.push(section("TypeScript and JavaScript"));
-        rows.push(if runs_scripts() {
-            lines(["This rizzy-deck runs them.".into()], tokens.text)
-        } else {
-            lines(
-                ["This rizzy-deck cannot run them.".into(), NO_SCRIPTS.into()],
+        let scripts = "TypeScript and JavaScript";
+        // First when it is in the way of everything else, and last when it only puts at ease.
+        if !runs_scripts() {
+            rows.push(section(scripts));
+            rows.push(lines(
+                [
+                    "TSX and JavaScript extensions do not run in this build.".into(),
+                    NO_SCRIPTS.into(),
+                ],
                 tokens.text_secondary,
-            )
-        });
+            ));
+        }
 
         rows.push(section("Extensions folder"));
         let host = services.extensions.host();
@@ -118,7 +160,7 @@ impl ExtensionsPage {
             let open = folder.clone();
             rows.push(place(
                 "folder",
-                "Put a folder here, or a link to one, and it is in the list.",
+                "Put the folder of an extension here, or a link to it, then reload the list.",
                 &folder,
                 vec![
                     button("open-extensions", "Open folder")
@@ -126,7 +168,7 @@ impl ExtensionsPage {
                             this.open_path(open.clone(), false, cx);
                         }))
                         .into_any_element(),
-                    button("look-again", "Look again")
+                    button("reload-list", "Reload list")
                         .disabled(self.busy.contains(&Choice::Developer))
                         .on_click(cx.listener(|this, _, _, cx| this.reload_all(cx)))
                         .into_any_element(),
@@ -180,6 +222,13 @@ impl ExtensionsPage {
             ],
             cx,
         ));
+        if runs_scripts() {
+            rows.push(section(scripts));
+            rows.push(lines(
+                ["TSX and JavaScript extensions work in this build.".into()],
+                cx.tokens().text,
+            ));
+        }
         rows
     }
 }
@@ -230,10 +279,48 @@ mod tests {
         write_files(folder.path()).unwrap();
         let manifest = Manifest::load(&folder.path().join(EXAMPLE)).unwrap();
         assert_eq!(manifest.id, EXAMPLE);
-        // An old version is replaced.
+        // The declarations are replaced whatever is in them.
         let types = folder.path().join(TYPES);
         std::fs::write(&types, "old").unwrap();
         write_files(folder.path()).unwrap();
         assert_ne!(std::fs::read_to_string(types).unwrap(), "old");
+    }
+
+    #[test]
+    fn an_example_that_was_edited_is_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let read = |name: &str| std::fs::read_to_string(folder.path().join(name)).unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(folder.path().join(name), text).unwrap();
+        };
+        let (manifest, app) = ("color-tools-tsx/manifest.json", "color-tools-tsx/App.tsx");
+        write_files(folder.path()).unwrap();
+
+        // An older version that nobody touched.
+        write(app, "older");
+        let mut written: BTreeMap<String, String> = load_json(folder.path().join(WRITTEN)).unwrap();
+        written.insert(app.to_owned(), hash("older"));
+        save_json(folder.path().join(WRITTEN), &written).unwrap();
+        write_files(folder.path()).unwrap();
+        assert_ne!(read(app), "older");
+
+        // The files fit each other, so an edit of one keeps both.
+        write(app, "// my work");
+        write(manifest, "older");
+        written = load_json(folder.path().join(WRITTEN)).unwrap();
+        written.insert(manifest.to_owned(), hash("older"));
+        save_json(folder.path().join(WRITTEN), &written).unwrap();
+        write_files(folder.path()).unwrap();
+        assert_eq!(
+            (read(app).as_str(), read(manifest).as_str()),
+            ("// my work", "older")
+        );
+
+        // From a version that kept no record.
+        std::fs::remove_file(folder.path().join(WRITTEN)).unwrap();
+        std::fs::remove_file(folder.path().join(manifest)).unwrap();
+        write_files(folder.path()).unwrap();
+        assert_eq!(read(app), "// my work");
+        assert_ne!(read(manifest), "older", "what is missing is written");
     }
 }

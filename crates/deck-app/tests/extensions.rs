@@ -67,6 +67,15 @@ impl Fixture {
         look(cx, self.window, |window, _| window.try_find(id).is_some())
     }
 
+    /// Whether this row of the list is selected and has the keyboard.
+    fn is_on(&self, cx: &mut TestAppContext, row: &'static str) -> bool {
+        look(cx, self.window, |window, _| {
+            window
+                .try_find(row)
+                .is_some_and(|row| row.focused() == Some(true) && row.selected() == Some(true))
+        })
+    }
+
     /// The word for the state in the row of an extension.
     fn word(&self, cx: &mut TestAppContext, row: &'static str) -> Option<String> {
         look(cx, self.window, |window, _| {
@@ -172,14 +181,16 @@ fn settings_go_to_the_host_and_follow_it(cx: &mut TestAppContext) {
         .set_setting("color-tools", "uppercase", Some(json!(true)))
         .unwrap();
     settle(cx, "the switch", |cx| checked(cx) == Some(true));
-    // Written where the next start reads it.
+    // Written where the next start reads it, in a moment.
     let stored = f
         .app
         .services
         .paths
         .data_dir
         .join("extension-data/color-tools/settings.json");
-    assert!(std::fs::read_to_string(stored).unwrap().contains("true"));
+    settle(cx, "the file", |_| {
+        std::fs::read_to_string(&stored).is_ok_and(|text| text.contains("true"))
+    });
 }
 
 #[gpui_kit::test]
@@ -250,7 +261,136 @@ fn what_changed_after_the_review_is_not_enabled(cx: &mut TestAppContext) {
             .is_some_and(|text| text.contains("changed in the meantime"))
     });
     assert_eq!(f.state("sly"), None);
-    assert!(f.has(cx, "problem"), "the page says so");
+    assert!(f.has(cx, "not-installed"), "the page says so");
+    assert!(!f.has(cx, "problem"), "and not of another extension");
+    // Its row never came, so the keyboard is on the one that is selected now.
+    assert!(f.is_on(cx, "extension-color-tools"));
+    f.press(cx, "down");
+    assert!(f.is_on(cx, "developer"));
+    f.press(cx, "ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+}
+
+#[gpui_kit::test]
+fn an_update_shows_what_is_new_in_it(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    let folder = f.extension("demo", json!({ "capabilities": { "notifications": true } }));
+    f.host().install(&folder, false).unwrap();
+    f.host().enable("demo").unwrap();
+    let approved = |f: &Fixture| f.host().extension("demo").unwrap().approved;
+    assert!(approved(&f).unwrap().notifications);
+    f.extension(
+        "demo",
+        json!({ "version": "2.0.0", "capabilities": { "notifications": true, "clipboard": true } }),
+    );
+    f.host().install(&folder, true).unwrap();
+    let info = f.host().extension("demo").unwrap();
+    assert_eq!(info.state, ExtensionState::NeedsApproval);
+    let new = (info.manifest.unwrap().capabilities).beyond(&info.approved.unwrap());
+    assert!(new.clipboard && !new.notifications);
+    settle(cx, "the row", |cx| f.has(cx, "extension-demo"));
+    f.click(cx, "extension-demo");
+    f.click(cx, "review");
+    let label = look(cx, f.window, |window, _| {
+        window.find("accept").label().map(|label| label.to_string())
+    });
+    assert_eq!(label.as_deref(), Some("Allow and enable"));
+}
+
+#[gpui_kit::test]
+fn a_failed_installation_is_told_over_the_page_until_it_is_dismissed(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    f.inspect(f.folder.path().join("nothing-here"), cx);
+    settle(cx, "the refusal", |cx| f.has(cx, "not-installed"));
+    assert!(!f.has(cx, "problem"), "the selected extension is fine");
+    f.click(cx, "choose-another");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    f.click(cx, "dismiss-not-installed");
+    assert!(!f.has(cx, "not-installed"));
+    assert!(f.is_on(cx, "extension-color-tools"));
+
+    // A command has to say which folder it means.
+    let install = |folder: &str| {
+        f.app
+            .services
+            .commands
+            .invoke(&deck_core::command::Invocation::with_args(
+                "extensions.install",
+                json!({ "folder": folder }),
+            ))
+    };
+    let error = install(".").unwrap_err().to_string();
+    assert!(error.contains("absolute"), "{error}");
+}
+
+#[gpui_kit::test]
+fn an_installation_shows_what_it_installs(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    let folder = f.extension("demo", json!({}));
+    f.inspect(folder, cx);
+    settle(cx, "the review", |cx| f.has(cx, "accept"));
+    // The work waits until this frame is drawn.
+    let shown = look(cx, f.window, |window, cx| {
+        window.click("accept", cx);
+        window.render_frame(cx);
+        window.try_find("installing").is_some()
+    });
+    assert!(shown);
+    settle(cx, "the row", |cx| f.is_on(cx, "extension-demo"));
+    assert!(!f.has(cx, "installing"));
+}
+
+/// Makes a folder in the list whose manifest cannot be read before the returned file is written.
+#[cfg(unix)]
+fn slow_extension(f: &Fixture) -> PathBuf {
+    let dir = f.host().directory().join("slow");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pipe = dir.join("manifest.json");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    pipe
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_slow_folder_does_not_stop_the_window(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let f = Fixture::open(cx);
+    f.click(cx, "developer");
+    let pipe = slow_extension(&f);
+    let start = Instant::now();
+    f.app
+        .services
+        .request(Request::Invoke(deck_core::command::Invocation::new(
+            "extensions.reload",
+        )));
+    cx.run_until_parked();
+    // The thread of the command has the store by now.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(f.has(cx, "reload-list"), "the section is drawn");
+    f.press(cx, "home");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(f.host().extension("slow").is_none(), "it still reads");
+    std::fs::write(pipe, "{").unwrap();
+    settle(cx, "the list", |cx| f.has(cx, "extension-slow"));
+}
+
+#[gpui_kit::test]
+fn an_installation_does_not_stay_behind_a_page(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    let folder = f.extension("demo", json!({}));
+    f.click(cx, "open-main");
+    f.press(cx, "ctrl-o");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(move |_| Some(vec![folder]));
+    settle(cx, "the review", |cx| f.has(cx, "accept"));
+    f.press(cx, "escape");
+
+    f.click(cx, "open-main");
+    f.inspect(f.folder.path().to_owned(), cx);
+    settle(cx, "the refusal", |cx| f.has(cx, "not-installed"));
+    assert!(f.has(cx, "extension-color-tools"));
 }
 
 #[gpui_kit::test]
@@ -329,6 +469,12 @@ fn uninstalling_keeps_or_deletes_the_data(cx: &mut TestAppContext) {
         }
         f.click(cx, "ok");
         settle(cx, "the removal", |cx| !f.has(cx, "extension-demo"));
+        // The button that had the keyboard is gone with it.
+        settle(cx, "the keyboard", |cx| {
+            f.is_on(cx, "extension-color-tools")
+        });
+        f.press(cx, "down");
+        assert!(f.is_on(cx, "developer"));
         assert_eq!(f.state("demo"), None);
         assert_eq!(data.join("settings.json").exists(), !delete);
         assert_eq!(f.problem(cx), None);
@@ -340,12 +486,7 @@ fn uninstalling_keeps_or_deletes_the_data(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_list_works_from_the_keyboard(cx: &mut TestAppContext) {
     let f = Fixture::open(cx);
-    let selected = |cx: &mut TestAppContext, id: &'static str| {
-        look(cx, f.window, |window, _| {
-            let row = window.find(id);
-            row.focused() == Some(true) && row.selected() == Some(true)
-        })
-    };
+    let selected = |cx: &mut TestAppContext, id: &'static str| f.is_on(cx, id);
     assert!(selected(cx, "extension-color-tools"));
     f.press(cx, "down");
     assert!(selected(cx, "developer"));
@@ -363,6 +504,137 @@ fn the_list_works_from_the_keyboard(cx: &mut TestAppContext) {
     });
     f.click(cx, "install-example");
     settle(cx, "the review", |cx| f.has(cx, "accept"));
+}
+
+#[gpui_kit::test]
+fn enter_opens_and_space_switches_from_the_list(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    f.press(cx, "space");
+    settle(cx, "turning it off", |cx| {
+        f.word(cx, "extension-color-tools").as_deref() == Some("Off")
+    });
+    assert!(f.is_on(cx, "extension-color-tools"), "the keyboard stays");
+    // There is no page to open while it is off.
+    f.press(cx, "enter");
+    let focused = look(cx, f.window, |window, _| window.find("enabled").focused());
+    assert_eq!(focused, Some(true));
+    f.click(cx, "extension-color-tools");
+    f.press(cx, "home");
+    f.press(cx, "space");
+    settle(cx, "turning it on", |cx| {
+        f.word(cx, "extension-color-tools").as_deref() == Some("On")
+    });
+    f.press(cx, "enter");
+    assert!(f.page.read_with(cx, |page, _| page.surface().is_some()));
+}
+
+#[gpui_kit::test]
+fn the_list_scrolls_to_the_selected_row(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    cx.simulate_window_resize(f.window, size(px(1080.0), px(720.0)));
+    for index in 0..20 {
+        let id = format!("extra-{index:02}");
+        write_extension(&f.host().directory().join(&id), &id, json!({}));
+    }
+    f.host().reload().unwrap();
+    settle(cx, "the rows", |cx| f.has(cx, "extension-extra-19"));
+    let inside = |cx: &mut TestAppContext, row: &'static str| {
+        look(cx, f.window, |window, _| {
+            let list = window.find("extensions-list").bounds();
+            let row = window.find(row).bounds();
+            row.top() >= list.top() && row.bottom() <= list.bottom()
+        })
+    };
+    assert!(!inside(cx, "extension-extra-19"), "there are too many");
+    f.press(cx, "end");
+    assert!(f.is_on(cx, "developer"));
+    let (developer, frame) = look(cx, f.window, |window, _| {
+        (window.find("developer").bounds(), window.viewport_size())
+    });
+    assert!(developer.bottom() <= frame.height, "it is always in sight");
+    f.press(cx, "up");
+    assert!(f.is_on(cx, "extension-extra-19"));
+    assert!(inside(cx, "extension-extra-19"));
+    f.press(cx, "home");
+    assert!(inside(cx, "extension-color-tools"));
+}
+
+#[gpui_kit::test]
+fn the_title_of_a_page_wins_over_the_name_of_its_extension(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    let name = "A Remarkably Long Extension Name That Will Not Fit";
+    let folder = f.extension("long", json!({ "name": name }));
+    f.host().install(&folder, false).unwrap();
+    f.host().enable("long").unwrap();
+    settle(cx, "the row", |cx| f.has(cx, "extension-long"));
+    f.click(cx, "extension-long");
+    f.click(cx, "open-main");
+    cx.simulate_window_resize(f.window, size(px(406.0), px(720.0)));
+    let (title, owner, reload) = look(cx, f.window, |window, _| {
+        let bounds = |id: &'static str| window.find(id).bounds();
+        (
+            bounds("page-title"),
+            bounds("page-owner"),
+            bounds("reload-page"),
+        )
+    });
+    assert!(title.size.width > px(20.0), "{title:?}");
+    assert!(owner.right() <= reload.left(), "{owner:?} {reload:?}");
+}
+
+#[gpui_kit::test]
+fn a_page_of_an_extension_that_is_off_leads_to_its_switch(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    f.click(cx, "open-main");
+    f.host().disable("color-tools").unwrap();
+    settle(cx, "the message", |cx| f.has(cx, "manage"));
+    assert!(!f.has(cx, "reload"), "that would not help");
+    f.click(cx, "manage");
+    assert!(f.page.read_with(cx, |page, _| page.surface().is_none()));
+    assert!(f.has(cx, "enabled"));
+}
+
+#[gpui_kit::test]
+fn an_edited_example_survives_a_visit(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    let example = f
+        .app
+        .services
+        .paths
+        .data_dir
+        .join("extension-sdk/color-tools-tsx/App.tsx");
+    std::fs::create_dir_all(example.parent().unwrap()).unwrap();
+    std::fs::write(&example, "// my work").unwrap();
+    f.click(cx, "developer");
+    settle(cx, "the files", |cx| {
+        look(cx, f.window, |window, _| {
+            window.find("install-example").disabled() != Some(true)
+        })
+    });
+    assert_eq!(std::fs::read_to_string(&example).unwrap(), "// my work");
+}
+
+/// A picture of one pixel, in the simplest format there is.
+fn picture() -> &'static str {
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path d="M0 0h1v1H0z"/></svg>"#
+}
+
+#[gpui_kit::test]
+fn the_picture_of_an_extension_is_read_again_after_an_update(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx);
+    let folder = f.extension("demo", json!({ "icon": "icon.svg" }));
+    std::fs::write(folder.join("icon.svg"), picture()).unwrap();
+    f.host().install(&folder, false).unwrap();
+    settle(cx, "the row", |cx| f.has(cx, "extension-demo"));
+    let path = f.host().extension("demo").unwrap().icon_path().unwrap();
+    // Off the screen, so that nothing loads it again.
+    f.click(cx, "open-main");
+    let image = gpui_kit::ImageSource::from(path);
+    assert!(cx.update(|cx| image.is_asset_cached(cx)));
+    f.host().install(&folder, true).unwrap();
+    settle(cx, "the update", |cx| {
+        cx.update(|cx| !image.is_asset_cached(cx))
+    });
 }
 
 #[gpui_kit::test]
@@ -394,16 +666,12 @@ fn a_service_that_failed_says_what_to_do(cx: &mut TestAppContext) {
         .services
         .diagnostics
         .of(rizzy_deck::services::ServiceId::Extensions);
-    assert!(
-        problems[0]
-            .fix
-            .as_ref()
-            .unwrap()
-            .contains("start rizzy-deck again")
-    );
+    let fix = problems[0].fix.as_ref().unwrap();
+    assert!(fix.contains("Move or delete it"), "{fix}");
     let f = Fixture::with(app, folder, cx);
     assert!(!f.has(cx, "install"));
     assert!(!f.has(cx, "developer"));
+    assert!(f.has(cx, "open-data"));
 }
 
 #[gpui_kit::test]

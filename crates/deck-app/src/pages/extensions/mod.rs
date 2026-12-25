@@ -13,7 +13,7 @@ mod settings;
 use super::Page;
 use crate::bridge;
 use crate::mod_key;
-use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
+use crate::services::{Request, ServiceError, ServiceId, Services, sentence, spawn};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, PageScaffold, icon, step};
@@ -22,8 +22,9 @@ use deck_core::flume;
 use deck_ext::{
     ExtError, ExtensionHost, ExtensionInfo, ExtensionState, ExtensionSurface, Health, Target,
 };
-use gpui_kit::component::Sizable as _;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use review::Review;
@@ -38,6 +39,8 @@ use std::time::Duration;
 /// instead of standing side by side.
 const STACKED_BELOW: f32 = 640.0;
 const LIST_WIDTH: f32 = 280.0;
+/// What takes longer than this shows that it goes on; for less, that would only flash.
+const PATIENCE: Duration = Duration::from_millis(150);
 
 /// Installs an extension. Takes `{"folder": "/path"}`, or asks for the folder. Nothing is installed
 /// before the user has seen what the extension may do.
@@ -46,6 +49,8 @@ pub const INSTALL: &str = "extensions.install";
 pub const RELOAD: &str = "extensions.reload";
 
 const CONTEXT: &str = "Extensions";
+/// The context of the list, whose rows have keys of their own.
+const LIST_CONTEXT: &str = "ExtensionsList";
 /// Also in the context while Escape goes back. It does not on a page of an extension, which may
 /// want the key itself.
 const BACK_CONTEXT: &str = "ExtensionsBack";
@@ -59,6 +64,11 @@ actions!(
         Reload,
         /// Asks for a folder with an extension to install.
         InstallFolder,
+        /// Opens the first page of the extension that is selected in the list, or goes to its
+        /// detail when it has none or is off.
+        OpenSelected,
+        /// Turns the extension that is selected in the list on or off.
+        ToggleSelected,
     ]
 );
 
@@ -100,6 +110,20 @@ struct Listed {
     health: Health,
 }
 
+/// Why something that was asked for did not happen, and where the page says so.
+enum Failure {
+    /// With what it was done to.
+    There(String),
+    /// Over the whole page: nothing in the list has to do with it.
+    NotInstalled(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::There(error)
+    }
+}
+
 /// The page's view.
 pub struct ExtensionsPage {
     focus: FocusHandle,
@@ -114,11 +138,22 @@ pub struct ExtensionsPage {
     settings: Option<SettingsView>,
     /// What something is done to on another thread.
     busy: Vec<Choice>,
+    /// Those of `busy` for which that takes long enough to show it.
+    slow: Vec<Choice>,
+    /// The id and the name of what is being installed.
+    installing: Option<(String, SharedString)>,
     /// What went wrong last, and with what.
     problem: Option<(Choice, SharedString)>,
+    /// Why nothing was installed the last time, until that is dismissed.
+    not_installed: Option<SharedString>,
     /// Whether the files for authors are written.
     sdk: Option<Result<(), SharedString>>,
     scroll: ScrollHandle,
+    list_scroll: ScrollHandle,
+    /// Whether the list has to scroll to the row that is selected.
+    reveal: bool,
+    /// Whether what had the keyboard may be gone.
+    refocus: bool,
     /// Hears of the host's changes, while there is one.
     following: Option<[Task<()>; 2]>,
     /// Looks again when an extension has rested.
@@ -138,6 +173,8 @@ impl Page for ExtensionsPage {
             KeyBinding::new("alt-left", Back, context),
             KeyBinding::new(mod_key!("r"), Reload, context),
             KeyBinding::new(mod_key!("o"), InstallFolder, context),
+            KeyBinding::new("enter", OpenSelected, Some(LIST_CONTEXT)),
+            KeyBinding::new("space", ToggleSelected, Some(LIST_CONTEXT)),
         ]);
         register_commands(cx);
     }
@@ -180,9 +217,15 @@ impl Page for ExtensionsPage {
             surface: None,
             settings: None,
             busy: Vec::new(),
+            slow: Vec::new(),
+            installing: None,
             problem: None,
+            not_installed: None,
             sdk: None,
             scroll: ScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
+            reveal: false,
+            refocus: false,
             following: None,
             rest: None,
         };
@@ -212,6 +255,10 @@ fn register_commands(cx: &App) {
             } else {
                 invocation.parse_args()?
             };
+            // Relative to what? Whoever types the command is in another folder than this process.
+            if args.folder.as_ref().is_some_and(|f| !f.is_absolute()) {
+                return Err(invocation.invalid_args("folder must be an absolute path"));
+            }
             // Both fail only while quitting.
             let _ = asked.send(args);
             let _ = requests.send(Request::OpenPage(ExtensionsPage::ID.into()));
@@ -222,7 +269,7 @@ fn register_commands(cx: &App) {
         cx.set_global(Asked(asks.pop()));
     })
     .detach();
-    let extensions = services.extensions.clone();
+    let (extensions, notify) = (services.extensions.clone(), services.notify.clone());
     services.commands.register(
         Command::new(RELOAD, "Reload Extensions")
             .with_category(ExtensionsPage::TITLE)
@@ -230,7 +277,14 @@ fn register_commands(cx: &App) {
             .with_keywords(["refresh", "plugins"]),
         Arc::new(move |_: &Invocation| {
             let host = extensions.host().map_err(CommandError::failed)?;
-            host.reload().map_err(CommandError::failed)
+            let notify = notify.clone();
+            // Commands run on the main thread, and this waits for the disk and for whatever else is
+            // done to extensions.
+            spawn("reload extensions", move || {
+                if let Err(error) = host.reload() {
+                    notify.error("Extensions were not reloaded", error);
+                }
+            })
         }),
     );
 }
@@ -243,7 +297,8 @@ impl ExtensionsPage {
 
     /// What went wrong last, as the page says it.
     pub fn problem(&self) -> Option<SharedString> {
-        self.problem.as_ref().map(|(_, text)| text.clone())
+        let problem = self.problem.as_ref().map(|(_, text)| text);
+        self.not_installed.as_ref().or(problem).cloned()
     }
 
     fn extensions(&self) -> &[Listed] {
@@ -271,6 +326,7 @@ impl ExtensionsPage {
             self.following = Some([
                 bridge::deliver(host.changes(), cx, |this: &mut Self, _, cx| {
                     this.refresh(cx);
+                    this.forget_pictures(cx);
                 }),
                 bridge::deliver(host.activity(), cx, |this: &mut Self, _, cx| {
                     if let Some(settings) = &this.settings {
@@ -295,6 +351,8 @@ impl ExtensionsPage {
         if self.listed.is_ok() && (had_none || self.selected.extension().is_some_and(is_gone)) {
             self.selected = (self.choices().into_iter().next()).unwrap_or(Choice::Developer);
             self.detail_open = false;
+            self.reveal = true;
+            self.refocus = true;
             if self.selected == Choice::Developer {
                 self.write_sdk(cx);
             }
@@ -313,8 +371,9 @@ impl ExtensionsPage {
     }
 
     fn choose(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        self.problem = None;
+        self.reveal = true;
         if self.selected != choice {
-            self.problem = None;
             self.scroll.set_offset(point(px(0.0), px(0.0)));
         }
         if choice == Choice::Developer {
@@ -353,7 +412,47 @@ impl ExtensionsPage {
             review.focus.focus(window, cx);
         } else if self.listed.is_ok() && !(Self::is_stacked(window) && self.detail_open) {
             let selected = self.selected.clone();
-            self.row_focus(&selected, cx).focus(window, cx);
+            // One that is being installed has no row yet, and a handle that is not drawn would take
+            // the keyboard out of the page.
+            let handle = if self.choices().contains(&selected) {
+                self.row_focus(&selected, cx)
+            } else {
+                self.focus.clone()
+            };
+            handle.focus(window, cx);
+        }
+    }
+
+    /// Does what Enter does on a row of the list.
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::is_stacked(window) {
+            self.detail_open = true;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let listed = self.selected.extension().and_then(|id| self.find(id));
+        let page = listed
+            .filter(|listed| listed.info.state == ExtensionState::Enabled)
+            .and_then(|listed| {
+                let page = listed.info.manifest.as_ref()?.pages.first()?;
+                Some(Target::page(&listed.info.id, &page.id))
+            });
+        match page {
+            Some(page) => self.open(page, window, cx),
+            // Into the detail, which starts with the switch.
+            None => window.focus_next(cx),
+        }
+    }
+
+    fn toggle_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = self.selected.extension().and_then(|id| self.find(id));
+        let Some(info) = listed.map(|listed| listed.info.clone()) else {
+            return;
+        };
+        if can_toggle(&info.state) && !self.busy.contains(&self.selected) {
+            let on = info.state != ExtensionState::Enabled;
+            self.set_enabled(&info.id, on, window, cx);
         }
     }
 
@@ -395,14 +494,56 @@ impl ExtensionsPage {
         self.review = None;
         if self.find(&target.extension).is_some() {
             self.selected = Choice::Extension(target.extension.clone());
+            self.reveal = true;
         }
         let same = |surface: &Entity<ExtensionSurface>| *surface.read(cx).target() == target;
         if !self.surface.as_ref().is_some_and(same) {
-            self.surface = Some(cx.new(|cx| ExtensionSurface::new(host, target, window, cx)));
+            let page = cx.weak_entity();
+            let manage = move |window: &mut Window, cx: &mut App| {
+                // Fails when the window is closing.
+                let _ = page.update(cx, |page, cx| {
+                    page.detail_open = true;
+                    page.back(window, cx);
+                });
+            };
+            self.surface = Some(
+                cx.new(|cx| ExtensionSurface::new(host, target, window, cx).on_manage(manage)),
+            );
         }
         // The page may be on its way to the screen, whose focus it gets then; see `new`.
         self.focus_content(window, cx);
         cx.notify();
+    }
+
+    /// Moves the keyboard to what is selected now, if it may have been with something that is gone.
+    /// A dialog keeps it until it is closed.
+    fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.refocus || window.has_active_dialog(cx) {
+            return;
+        }
+        self.refocus = false;
+        let elsewhere = window
+            .focused(cx)
+            .is_some_and(|focused| focused.is_rendered(window));
+        if elsewhere && !self.focus.contains_focused(window, cx) {
+            return;
+        }
+        // Not while drawing.
+        cx.defer_in(window, |this, window, cx| {
+            if this.surface.is_none() && this.review.is_none() {
+                this.focus_content(window, cx);
+            }
+        });
+    }
+
+    /// Makes the pictures of extensions be read again: another version has its own at the same
+    /// path.
+    fn forget_pictures(&self, cx: &mut App) {
+        for listed in self.extensions() {
+            if let Some(path) = listed.info.icon_path() {
+                ImageSource::from(path).remove_asset(cx);
+            }
+        }
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -435,7 +576,7 @@ impl ExtensionsPage {
     fn reload_all(&mut self, cx: &mut Context<Self>) {
         self.work_for(Choice::Developer, cx, |host| {
             host.reload()
-                .map_err(|error| format!("The folder could not be read: {error}"))
+                .map_err(|error| format!("The folder could not be read: {error}").into())
         });
     }
 
@@ -452,7 +593,7 @@ impl ExtensionsPage {
             .find(id)
             .map_or_else(|| id.to_owned(), |listed| listed.info.name().to_owned());
         self.work_for(Choice::Extension(id.to_owned()), cx, move |host| {
-            job(host).map_err(|error| format!("{name} could not be {done}: {error}"))
+            job(host).map_err(|error| format!("{name} could not be {done}: {error}").into())
         });
     }
 
@@ -460,7 +601,7 @@ impl ExtensionsPage {
         &mut self,
         choice: Choice,
         cx: &mut Context<Self>,
-        job: impl FnOnce(&ExtensionHost) -> Result<(), String> + Send + 'static,
+        job: impl FnOnce(&ExtensionHost) -> Result<(), Failure> + Send + 'static,
     ) {
         if self.busy.contains(&choice) {
             return;
@@ -472,18 +613,37 @@ impl ExtensionsPage {
             let host = extensions.host().map_err(|error| error.to_string())?;
             job(&host)
         });
+        let waiting = choice.clone();
+        let patience = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            // Fails when the window was closed, and then nobody waits.
+            let _ = this.update(cx, |this, cx| {
+                this.slow.push(waiting);
+                cx.notify();
+            });
+        });
         cx.spawn(async move |this, cx| {
             let result = result.await;
+            drop(patience);
             // Fails when the window was closed: the list shows what came of it the next time.
             let _ = this.update(cx, |this, cx| {
                 this.busy.retain(|busy| *busy != choice);
+                this.slow.retain(|slow| *slow != choice);
+                if this.installing.take().is_some() {
+                    // The keyboard waited for its row.
+                    this.refocus = true;
+                }
                 let shown = this.selected == choice;
                 this.refresh(cx);
-                if let Err(error) = result {
-                    log::warn!("{error}");
-                    // Tell it even when there is nothing of the extension to select.
-                    let choice = if shown { this.selected.clone() } else { choice };
-                    this.problem = Some((choice, sentence(&error).into()));
+                match result {
+                    Ok(()) => this.not_installed = None,
+                    Err(Failure::There(error)) => {
+                        log::warn!("{error}");
+                        // Tell it even when there is nothing of the extension to select.
+                        let choice = if shown { this.selected.clone() } else { choice };
+                        this.problem = Some((choice, sentence(&error).into()));
+                    }
+                    Err(Failure::NotInstalled(error)) => this.fail_install(error, cx),
                 }
             });
         })
@@ -502,7 +662,8 @@ impl ExtensionsPage {
         } else if info.is_builtin() {
             self.work(id, "enabled", cx, move |host| host.enable(&named));
         } else if let Some(manifest) = info.manifest {
-            self.start_review(Review::to_enable(manifest, cx), window, cx);
+            let review = Review::to_enable(manifest, info.approved, cx);
+            self.start_review(review, window, cx);
         }
     }
 
@@ -519,13 +680,21 @@ impl ExtensionsPage {
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Err(error) = opened.await {
-                // Fails when the window was closed, and with it whoever wanted to see the folder.
-                let _ = this.update(cx, |this, cx| {
-                    this.problem = Some((choice, sentence(&error.to_string()).into()));
-                    cx.notify();
-                });
-            }
+            let opened = opened.await;
+            // Fails when the window was closed, and with it whoever wanted to see the folder.
+            let _ = this.update(cx, |this, cx| {
+                match opened {
+                    Ok(()) => this.problem = None,
+                    Err(error) if this.listed.is_ok() => {
+                        this.problem = Some((choice, sentence(&error.to_string()).into()));
+                    }
+                    Err(error) => {
+                        let notify = &Services::global(cx).notify;
+                        notify.error("The folder was not opened", error);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -565,14 +734,24 @@ impl ExtensionsPage {
                             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
                     .child(
+                        // One line high: the owner wraps out of sight where there is no room for
+                        // it beside the title.
                         div()
                             .flex_1()
                             .min_w_0()
+                            .h(u(24.0))
+                            .line_height(u(24.0))
+                            .overflow_hidden()
                             .flex()
-                            .items_baseline()
-                            .gap(u(8.0))
+                            .flex_wrap()
+                            .content_start()
+                            .gap_x(u(8.0))
                             .child(
                                 div()
+                                    .id("page-title")
+                                    .test_support()
+                                    .flex_none()
+                                    .max_w_full()
                                     .truncate()
                                     .text_size(u(text::TITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -580,7 +759,13 @@ impl ExtensionsPage {
                             )
                             .children(owner.map(|owner| {
                                 div()
-                                    .flex_none()
+                                    .id("page-owner")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w(u(64.0))
+                                    // On the baseline of the title.
+                                    .pt(u(1.0))
+                                    .truncate()
                                     .text_color(tokens.text_tertiary)
                                     .child(owner)
                             })),
@@ -643,7 +828,7 @@ fn unavailable(error: &ServiceError) -> EmptyState {
             "triangle-alert",
             "Extensions do not work",
             match fix {
-                Some(fix) => format!("{problem} {fix}"),
+                Some(fix) => format!("{problem}\n{fix}"),
                 None => problem.clone(),
             },
         ),
@@ -675,14 +860,31 @@ fn button_text(label: SharedString) -> impl IntoElement {
 
 impl Render for ExtensionsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_focus(window, cx);
         let text_color = cx.tokens().text;
         let content = if let Some(surface) = self.surface.clone() {
             self.render_surface(&surface, cx).into_any_element()
         } else {
             let content = match &self.listed {
                 Ok(_) => self.render_list_and_detail(window, cx),
+                Err(error @ ServiceError::Unavailable { .. }) => {
+                    let data = Services::global(cx).paths.data_dir.clone();
+                    unavailable(error)
+                        .action(
+                            button("open-data", "Open data folder").on_click(cx.listener(
+                                move |this, _, _, cx| this.open_path(data.clone(), false, cx),
+                            )),
+                        )
+                        .into_any_element()
+                }
                 Err(error) => unavailable(error).into_any_element(),
             };
+            let content = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(self.render_not_installed(cx))
+                .child(div().flex_1().min_h_0().child(content));
             PageScaffold::new(Self::TITLE)
                 .when(self.listed.is_ok(), |this| {
                     this.action(
