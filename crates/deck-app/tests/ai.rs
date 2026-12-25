@@ -585,6 +585,25 @@ fn a_long_answer_costs_only_what_is_in_sight(cx: &mut TestAppContext) {
     );
 }
 
+/// The last words and the end of the answer arrive together.
+#[gpui_kit::test]
+fn the_last_words_are_shown(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    fixture.ask(cx, "slow");
+    fixture.until(cx, "the first words", |s| s.live_text().is_some());
+    fixture.answered(cx, 2);
+    let thread = fixture
+        .page
+        .read_with(cx, |page, _| page.thread_view().clone());
+    settle(cx, "the whole answer", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.update_window(fixture.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let shown = thread.read_with(cx, |thread, cx| thread.shown_text(1, cx));
+        shown.is_some_and(|shown| shown.trim() == "The beginning, and the end.")
+    });
+}
+
 #[gpui_kit::test]
 fn a_problem_of_the_service_is_shown(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();

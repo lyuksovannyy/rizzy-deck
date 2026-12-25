@@ -29,6 +29,14 @@ case "$question" in
     say "This is the start of a"
     exec sleep 60
     ;;
+*slow*)
+    message m1
+    begin text
+    say "The beginning, "
+    sleep 0.5
+    say "and the end."
+    finish
+    ;;
 *silent*)
     exec sleep 60
     ;;

@@ -75,6 +75,12 @@ impl ThreadView {
         self.built
     }
 
+    /// The text of an answer as it is on the screen, if its row was drawn.
+    pub fn shown_text(&self, row: usize, cx: &App) -> Option<String> {
+        let text = self.texts.get(&row)?.read(cx).rendered_text();
+        Some(text.as_str().to_owned())
+    }
+
     /// Whether the end of the thread is out of sight because the user scrolled up.
     pub fn is_scrolled_up(&self, cx: &App) -> bool {
         self.scroller.read(cx).is_scrolled_up()
@@ -130,10 +136,10 @@ impl ThreadView {
                 });
                 cx.notify();
             }
-            SessionEvent::Text(delta) => match self.texts.get(&live) {
-                Some(text) => text.update(cx, |text, cx| text.push_str(delta, cx)),
+            SessionEvent::Text { row, added } => match self.texts.get(row) {
+                Some(text) => text.update(cx, |text, cx| text.push_str(added, cx)),
                 // The row changes from waiting to answering.
-                None => self.remeasure(live, cx),
+                None => self.remeasure(*row, cx),
             },
             SessionEvent::Thinking | SessionEvent::Tools => self.remeasure(live, cx),
             SessionEvent::Details => {}

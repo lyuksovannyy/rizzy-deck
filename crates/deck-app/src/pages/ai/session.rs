@@ -84,9 +84,15 @@ pub enum SessionEvent {
         /// How many rows, from the start, have the same text as before.
         keep: usize,
     },
-    /// The answer got longer by this.
-    Text(String),
-    /// The reasoning got longer by this.
+    /// The answer got longer. It says which row, because an answer that ended at the same moment
+    /// is one of the turns by the time somebody hears of this.
+    Text {
+        /// The row of the answer.
+        row: usize,
+        /// What was added.
+        added: String,
+    },
+    /// The reasoning got longer.
     Thinking,
     /// A tool started or ended.
     Tools,
@@ -527,7 +533,8 @@ impl Session {
             cx.emit(SessionEvent::Tools);
         }
         if !text.is_empty() {
-            cx.emit(SessionEvent::Text(text));
+            let row = self.conversation.turns.len();
+            cx.emit(SessionEvent::Text { row, added: text });
         }
         match end {
             Some(end) => {
