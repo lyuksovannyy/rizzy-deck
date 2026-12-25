@@ -43,7 +43,7 @@ pub(crate) fn open(kind: BackendKind, config: &VcamConfig) -> Result<Box<dyn Out
             config,
         )?)),
         BackendKind::PipeWire => Ok(Box::new(pipewire::Node::open(config)?)),
-        BackendKind::MediaFoundation | BackendKind::ObsCamera => {
+        BackendKind::MediaFoundation | BackendKind::MacCamera | BackendKind::ObsCamera => {
             Err(crate::backend::wrong_os(kind))
         }
     }

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Of dev.rizzy.deck.camera.systemextension. scripts/bundle-macos.sh replaces @TEAM@. A test in
+     crates/deck-vcam/src/macos/identity.rs keeps it in step with the code. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.rizzy.deck.camera</string>
+    <key>CFBundleName</key>
+    <string>Rizzy Deck Camera</string>
+    <key>CFBundleDisplayName</key>
+    <string>Rizzy Deck Camera</string>
+    <key>CFBundleExecutable</key>
+    <string>dev.rizzy.deck.camera</string>
+    <key>CFBundlePackageType</key>
+    <string>SYSX</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.2</string>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>Shows the scenes of Rizzy Deck as a camera in other applications.</string>
+    <key>CMIOExtension</key>
+    <dict>
+        <key>CMIOExtensionMachServiceName</key>
+        <string>@TEAM@.dev.rizzy.deck.camera</string>
+    </dict>
+</dict>
+</plist>

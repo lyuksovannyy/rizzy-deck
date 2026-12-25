@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Of the application when it brings its own camera: entitlements.plist and the right to install
+     the extension. macOS ends an application that has this right without a provisioning profile that
+     grants it, so it is only used together with one. scripts/bundle-macos.sh replaces @TEAM@. -->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.developer.system-extension.install</key>
+    <true/>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>@TEAM@.dev.rizzy.deck</string>
+    </array>
+</dict>
+</plist>

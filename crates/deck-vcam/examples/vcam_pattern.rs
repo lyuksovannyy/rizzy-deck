@@ -90,6 +90,7 @@ fn parse() -> Result<Option<Options>, Box<dyn Error>> {
                     "v4l2" => BackendKind::V4l2Loopback,
                     "pipewire" => BackendKind::PipeWire,
                     "mf" => BackendKind::MediaFoundation,
+                    "mac" => BackendKind::MacCamera,
                     "obs" => BackendKind::ObsCamera,
                     other => return Err(format!("no backend is called {other}\n{USAGE}").into()),
                 });
