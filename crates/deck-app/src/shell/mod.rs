@@ -150,6 +150,7 @@ fn handle(request: Request, cx: &mut App) {
         Request::Notify(notice) => notices::show(notice, cx),
         Request::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
         Request::Quit => quit(cx),
+        Request::Restart => end(cx, App::restart),
         Request::Remote(command, reply) => {
             let result = carry_out(command, cx);
             if reply.send(result).is_err() {
@@ -221,13 +222,18 @@ fn main_window_closed(cx: &mut App) {
 }
 
 fn quit(cx: &mut App) {
+    end(cx, |cx| cx.quit());
+}
+
+/// Closes the windows, and then ends the process with `how`.
+fn end(cx: &mut App, how: fn(&mut App)) {
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
     palette_window::hide(cx);
     main_window::hide(cx);
     cx.spawn(async move |cx| {
         cx.background_executor().timer(QUIT_DELAY).await;
-        cx.update(|cx| cx.quit());
+        cx.update(how);
     })
     .detach();
 }
