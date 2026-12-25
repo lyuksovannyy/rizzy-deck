@@ -24,7 +24,7 @@ use deck_core::keys::MouseButton as DeckButton;
 use deck_radial::geometry::keep_on_screen;
 use deck_radial::{Rect, SessionEvent};
 use gpui_kit::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a ring takes to appear, and a page to come in.
 const APPEAR: Duration = Duration::from_millis(140);
@@ -305,7 +305,12 @@ fn open_window(
     };
     let view = OverlayView::of(menu, frame.center);
     let is_click_through = frame.is_click_through;
+    let asked = Instant::now();
     cx.open_window(options, move |window, cx| {
+        window.on_next_frame(move |window, _| {
+            let (size, delay) = (window.viewport_size(), asked.elapsed());
+            log::debug!("the overlay was drawn after {delay:?}, {size:?} large");
+        });
         window.set_window_title("rizzy-deck radial menu");
         if is_click_through {
             window.set_input_region(Some(&[]));
@@ -472,7 +477,14 @@ impl Render for OverlayView {
                 })
                 .into_any_element()
         };
-        let root = div().id("radial").size_full().relative().child(place);
+        // The window has no root of the Kit, which would do this.
+        let theme = cx.global::<gpui_kit::component::Theme>();
+        let root = div()
+            .id("radial")
+            .size_full()
+            .relative()
+            .font_family(theme.font_family.clone())
+            .child(place);
         if self.needs_pointer {
             self.listen(root, window, cx)
         } else {
