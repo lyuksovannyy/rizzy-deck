@@ -1,12 +1,11 @@
 //! The list to pick a new effect from.
 
 use super::catalog::{category_name, description, search};
-use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, ListRow, SectionHeader, icon};
+use crate::theme::{ActiveTokens as _, u};
+use crate::ui::{EmptyState, ListRow, SearchField, SectionHeader};
 use deck_dsp::{EffectCategory, EffectKind};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::*;
 
@@ -33,7 +32,7 @@ impl EventEmitter<CatalogEvent> for CatalogView {}
 impl CatalogView {
     /// Everything there is, with the keyboard in the search field.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search effects"));
+        let query = SearchField::state("effects", window, cx);
         cx.subscribe(&query, |this: &mut Self, query, event, cx| match event {
             InputEvent::Change => {
                 this.found = search(&query.read(cx).value());
@@ -149,14 +148,7 @@ impl Render for CatalogView {
                     .py(u(8.0))
                     .border_b_1()
                     .border_color(tokens.separator)
-                    .child(
-                        Input::new(&self.query)
-                            .small()
-                            .id("search")
-                            .aria_label("Search effects")
-                            .prefix(icon("search", 14.0, tokens.text_tertiary))
-                            .text_size(u(text::BODY)),
-                    ),
+                    .child(SearchField::new("search", &self.query, "Search effects")),
             )
             .child(
                 div()

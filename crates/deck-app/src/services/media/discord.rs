@@ -148,7 +148,7 @@ impl Discord {
             let problem = Diagnostic::warning(ServiceId::Discord, "link", message.clone());
             self.0
                 .diagnostics
-                .report(problem.with_fix("Update rizzy-deck and its Sunbird plugin together."));
+                .report(problem.with_fix("Update Rizzy Deck and its Sunbird plugin together."));
         } else {
             self.0.diagnostics.clear(ServiceId::Discord, "link");
         }

@@ -9,6 +9,7 @@
 //! - `grid`: the pads, how they are played, and how they are arranged.
 //! - `details` and `waveform`: the panel in which one sound is changed.
 //! - `import`: files, folders and exported boards, from a dialog or dropped onto the page.
+//! - `keys`: the shortcuts that stop sounds and change boards.
 //! - `outputs` and `level`: the volumes, and whether others can hear anything.
 
 mod boards;
@@ -16,6 +17,7 @@ mod details;
 mod edits;
 mod grid;
 mod import;
+mod keys;
 mod level;
 mod look;
 mod outputs;
@@ -26,24 +28,29 @@ pub use details::SoundDetails;
 use super::Page;
 use crate::bridge;
 use crate::mod_key;
-use crate::services::{Notifier, Request, ServiceError, ServiceId, Services};
+use crate::services::{Notifier, ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, EmptyState, Keycaps, PageScaffold, icon};
-use boards::Renaming;
-use deck_core::fuzzy::FuzzyMatcher;
-use deck_soundpad::{
-    Board, BoardId, EndReason, PlayerEvent, Sound, SoundId, Soundpad, SoundpadSettings,
+use crate::ui::{
+    DISABLED, EmptyState, Keycaps, PageScaffold, SearchField, Unavailable, Weight, icon,
+    page_action,
 };
+use boards::Renaming;
+use deck_core::APP_NAME;
+use deck_core::command::CommandId;
+use deck_core::fuzzy::FuzzyMatcher;
+use deck_core::platform::Platform;
+use deck_soundpad::{Board, BoardId, EndReason, PlayerEvent, Sound, SoundId, Soundpad};
 use edits::{Edits, Plays, Snapshot};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use grid::{Found, HeldBy, Item};
 use import::{Import, Imports};
+use keys::BoardKeys;
 use look::{Named as _, stop_mark};
 use outputs::{Outputs, Volumes};
 use std::collections::HashMap;
@@ -118,6 +125,7 @@ pub struct SoundpadPage {
     import_news: Option<Task<()>>,
     outputs: Outputs,
     volumes: Volumes,
+    keys: BoardKeys,
     /// Pads next to each other in the grid that was drawn last.
     columns: usize,
     /// How wide each of them is, in design pixels.
@@ -151,7 +159,7 @@ impl Page for SoundpadPage {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search sounds\u{2026}"));
+        let search = SearchField::state("sounds", window, cx);
         cx.subscribe_in(&search, window, |this, search, event, window, cx| {
             match event {
                 InputEvent::Change => {
@@ -274,6 +282,7 @@ impl Page for SoundpadPage {
             import_news: None,
             outputs: Outputs::look(&services),
             volumes: Volumes::new(cx),
+            keys: BoardKeys::new(window, cx),
             columns: 1,
             pad_width: 0.0,
             focus,
@@ -652,7 +661,6 @@ impl SoundpadPage {
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let color = cx.tokens().text_tertiary;
         div()
             .flex_shrink_1()
             .w(u(200.0))
@@ -669,21 +677,21 @@ impl SoundpadPage {
                 cx.stop_propagation();
                 this.focus.focus(window, cx);
             }))
-            .child(
-                Input::new(&self.search)
-                    .id("sound-search")
-                    .aria_label("Search the sounds of every board")
-                    .cleanable(true)
-                    .text_size(u(text::BODY))
-                    .prefix(icon("search", 14.0, color)),
-            )
+            .child(SearchField::new(
+                "sound-search",
+                &self.search,
+                "Search the sounds of every board",
+            ))
     }
 
     fn render_actions(&self, narrow: bool, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let tokens = cx.tokens();
-        let settings: SoundpadSettings = Services::global(cx).settings.get();
-        let tooltip = match settings.stop_all_shortcut {
-            Some(keys) => format!("Stop every sound (Esc here, {keys} anywhere)"),
+        let keys = (Services::global(cx).shortcuts).of(&CommandId::new(keys::STOP_ALL));
+        let tooltip = match keys {
+            Some(keys) => {
+                let keys = keys.display_for(Platform::current());
+                format!("Stop every sound (Esc here, {keys} anywhere)")
+            }
             None => "Stop every sound (Esc)".to_owned(),
         };
         let silent = self.playing.is_empty();
@@ -701,24 +709,9 @@ impl SoundpadPage {
             .disabled(silent)
             .on_click(cx.listener(|this, _, _, _| this.stop_all()));
         // An empty board has the same button in its middle.
-        let is_main = !self.items.is_empty() || !self.query.is_empty();
-        let color = if is_main {
-            tokens.on_accent
-        } else {
-            tokens.text_secondary
-        };
-        let add = Button::new("add-sounds")
-            .map(|this| {
-                if is_main {
-                    this.primary()
-                } else {
-                    this.outline()
-                }
-            })
-            .icon(icon("plus", 16.0, color))
-            .when(!narrow, |this| this.named("Add sounds"))
+        let weight = Weight::beside_empty(self.items.is_empty() && self.query.is_empty());
+        let add = page_action("add-sounds", "Add sounds", Some("plus"), weight, narrow, cx)
             .tooltip("Choose files, or drop files and folders onto the page")
-            .accessibility_label("Add sounds")
             .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx)));
         [stop.into_any_element(), add.into_any_element()]
     }
@@ -748,10 +741,15 @@ impl SoundpadPage {
                 .justify_center()
                 .gap(u(8.0))
                 .child(
-                    Button::new("choose-files")
-                        .primary()
-                        .named("Choose files\u{2026}")
-                        .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx))),
+                    page_action(
+                        "choose-files",
+                        "Choose files\u{2026}",
+                        None,
+                        Weight::Main,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx))),
                 )
                 .child(
                     Button::new("choose-folder")
@@ -783,79 +781,42 @@ impl SoundpadPage {
         // The library names its file when it is the file that is wrong. It must not be moved away:
         // the soundpad would begin a new list, and delete the copies of sounds that are not in it.
         let is_list = problem.contains(LIBRARY_FILE);
-        let (title, text) = if is_list && problem.contains("newer version") {
+        let (title, text, fix) = if is_list && problem.contains("newer version") {
             (
-                "The list of your sounds is from a newer rizzy-deck",
-                "Your sounds are still there. Update rizzy-deck to use them.".to_owned(),
+                format!("The list of your sounds is from a newer {APP_NAME}"),
+                "Your sounds are still there.".to_owned(),
+                Some(format!("Update {APP_NAME} to use them.")),
             )
         } else if is_list {
             (
-                "The list of your sounds cannot be read",
-                "Your sound files are still there. Repair the list or put a backup in its place, then \
-                 restart rizzy-deck."
-                    .to_owned(),
+                "The list of your sounds cannot be read".to_owned(),
+                "Your sound files are still there.".to_owned(),
+                Some("Repair the list or put a backup in its place, then restart.".to_owned()),
             )
         } else {
-            let fix = fix.unwrap_or_else(|| "Restart rizzy-deck to try again.".into());
-            ("The soundpad did not start", format!("{problem} {fix}"))
+            let title = "The soundpad did not start".to_owned();
+            (title, problem.clone(), fix)
         };
-        let tokens = cx.tokens();
-        let buttons = div()
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .gap(u(8.0))
-            .when(is_list, |this| {
-                this.child(
-                    Button::new("show-list")
-                        .primary()
-                        .named("Show the file")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let services = Services::global(cx);
-                            let (opener, notify) =
-                                (services.finder.opener().clone(), services.notify.clone());
-                            let list = list.clone();
-                            let show = async move {
-                                if let Err(error) = opener.reveal_path(&list) {
-                                    notify.error("The file could not be shown", error);
-                                }
-                            };
-                            cx.background_executor().spawn(show).detach();
-                        })),
-                )
-            })
-            .child(
-                Button::new("restart")
-                    .outline()
-                    .named("Restart rizzy-deck")
-                    .on_click(|_, _, cx| Services::global(cx).request(Request::Restart)),
-            );
-        let state = EmptyState::new("circle-alert", title, text.clone()).action(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(u(16.0))
-                .child(buttons)
-                .when(is_list, |this| {
-                    this.child(
-                        div()
-                            .max_w(u(480.0))
-                            .text_center()
-                            .text_size(u(text::SMALL))
-                            .line_height(u(16.0))
-                            .text_color(tokens.text_tertiary)
-                            .child(problem.clone()),
-                    )
+        let show = is_list.then(|| {
+            page_action("show-list", "Show the file", None, Weight::Main, false, cx).on_click(
+                cx.listener(move |_, _, _, cx| {
+                    let services = Services::global(cx);
+                    let (opener, notify) =
+                        (services.finder.opener().clone(), services.notify.clone());
+                    let list = list.clone();
+                    let show = async move {
+                        if let Err(error) = opener.reveal_path(&list) {
+                            notify.error("The file could not be shown", error);
+                        }
+                    };
+                    cx.background_executor().spawn(show).detach();
                 }),
-        );
-        div()
-            .id("soundpad-missing")
-            .role(Role::Alert)
-            .aria_label(format!("{title}. {text} {problem}"))
-            .test_support()
-            .size_full()
-            .child(state)
+            )
+        });
+        Unavailable::new(title, text)
+            .fix(fix)
+            .when(is_list, |this| this.detail(problem))
+            .when_some(show, |this, show| this.action(show))
             .into_any_element()
     }
 
@@ -967,6 +928,7 @@ impl Render for SoundpadPage {
                 .gap(u(8.0))
                 .child(self.render_boards(searching, narrow, cx))
                 .when(hints, |this| this.child(self.render_hint(cx)))
+                .child(self.render_keys_button(cx))
                 .when(narrow, |this| this.child(self.render_volume_button(cx)));
             let [stop, add] = self.render_actions(narrow, cx);
             PageScaffold::new(Self::TITLE)

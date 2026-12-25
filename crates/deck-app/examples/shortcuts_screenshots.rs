@@ -70,7 +70,7 @@ fn main() -> Result<()> {
                     "the connection to the desktop failed: no session bus",
                 );
                 Err(error.with_fix(
-                    "Start rizzy-deck from your desktop, or run \"systemctl --user start dbus\" \
+                    "Start Rizzy Deck from your desktop, or run \"systemctl --user start dbus\" \
                      and start it again",
                 ))
             })),
@@ -163,7 +163,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
                         BackendKind::Portal,
                         "The desktop gave it no keys: you did not allow it, or something else has \
                          them. You can still set them in the desktop's shortcut settings, under \
-                         rizzy-deck.",
+                         Rizzy Deck.",
                     );
                 }
                 _ => {}
@@ -302,7 +302,7 @@ fn report_problems(diagnostics: &rizzy_deck::services::Diagnostics) {
             "Allow it for the person at this computer with: echo 'KERNEL==\"uinput\", \
              TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/60-rizzy-deck-uinput.rules && sudo \
              udevadm control --reload && sudo udevadm trigger --action=add /dev/uinput . Then \
-             start rizzy-deck again",
+             start Rizzy Deck again",
         ),
     );
     diagnostics.report(Diagnostic::warning(

@@ -86,7 +86,7 @@ impl ksni::Tray for StatusItem {
     }
 
     fn title(&self) -> String {
-        "rizzy-deck".into()
+        deck_core::APP_NAME.into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {

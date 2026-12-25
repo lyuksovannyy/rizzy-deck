@@ -33,6 +33,7 @@ use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame}
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoStream};
 use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
+use deck_vcam::CameraDevice;
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -106,6 +107,9 @@ pub enum MediaError {
     /// [`Media::hold_dialogs`].
     #[error("no screen or window is chosen yet")]
     NotChosen,
+    /// It is the camera that shows the recorder's picture.
+    #[error("this is the virtual camera of Rizzy Deck, which would show itself")]
+    OwnCamera,
     /// The source ended.
     #[error("the source ended")]
     Ended,
@@ -216,6 +220,8 @@ struct Inner {
     capture: Slot<Arc<dyn CaptureBackend>>,
     listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
     listing_runs: AtomicBool,
+    /// The virtual camera while it is on, which must not be in the picture that it shows.
+    own_camera: Mutex<Option<CameraDevice>>,
     videos: Hub<VideoSource, VideoFrame>,
     sounds: Hub<SourceId, AudioChunk>,
     discord: Discord,
@@ -242,6 +248,7 @@ impl Media {
             capture: Slot::new(ServiceId::Capture, states.clone()),
             listing: Mutex::default(),
             listing_runs: AtomicBool::new(false),
+            own_camera: Mutex::default(),
             videos: Hub::new(VIDEO_QUEUE, true),
             sounds: Hub::new(AUDIO_QUEUE, false),
             discord: Discord::new(settings, diagnostics, states),
@@ -273,14 +280,15 @@ impl Media {
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Capture, STOP_LIMIT, move || {
             this.0.capture.stop();
-            // The recorder and the virtual camera have let go of theirs before.
+            // The recorder and the virtual camera have let go of theirs before. Sounds are none of
+            // this service's: what Discord sends into the mixer is open until Discord stops.
             let until = std::time::Instant::now() + Duration::from_secs(4);
-            while this.open_count() > 0 && std::time::Instant::now() < until {
+            while this.0.videos.len() > 0 && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let left = this.open_count();
+            let left = this.0.videos.len();
             if left > 0 {
-                log::warn!("{left} sources are still open");
+                log::warn!("{left} pictures are still open");
             }
         });
     }
@@ -299,8 +307,11 @@ impl Media {
     /// call and the taps of the mixer. Cheap.
     pub fn sources(&self) -> Vec<MediaSource> {
         let listing = lock(&self.0.listing);
+        let own = lock(&self.0.own_camera).clone();
+        let is_own = |spec: &CaptureSpec| own.as_ref().is_some_and(|own| is_same(spec, own));
         let mut sources: Vec<MediaSource> = listing
             .iter()
+            .filter(|(_, spec)| !is_own(spec))
             .map(|(info, _)| MediaSource {
                 info: info.clone(),
                 video: true,
@@ -337,6 +348,13 @@ impl Media {
                 }),
         );
         sources
+    }
+
+    /// Tells which camera is the deck's own from now on. It is not among the sources, and cannot be
+    /// opened.
+    pub(super) fn set_own_camera(&self, camera: Option<CameraDevice>) {
+        *lock(&self.0.own_camera) = camera;
+        self.0.changes.publish(());
     }
 
     /// Looks for screens, windows and cameras again, in the background. [`Self::subscribe`] tells
@@ -467,6 +485,10 @@ impl Media {
         let wanted = source.clone();
         self.0.videos.subscribe(source, move || match &wanted {
             VideoSource::Capture(spec) => {
+                let own = lock(&this.0.own_camera).clone();
+                if own.is_some_and(|own| is_same(spec, &own)) {
+                    return Err(MediaError::OwnCamera);
+                }
                 let settings: CaptureSettings = this.0.settings.get();
                 let options = CaptureOptions {
                     frame_rate: FrameRate::new(settings.frame_rate.max(1), 1),
@@ -499,9 +521,12 @@ impl Media {
         let this = self.clone();
         let wanted = id.clone();
         self.0.sounds.subscribe(id.clone(), move || {
+            let mut guard = None;
             let items = if Audio::is_tap(&wanted) {
                 let tap = this.0.audio.open_tap(&wanted);
-                tap.map_err(|error| MediaError::Audio(Arc::new(error)))?
+                let tap = tap.map_err(|error| MediaError::Audio(Arc::new(error)))?;
+                guard = tap.guard;
+                tap.chunks
             } else if parse_source_id(wanted.as_str()).is_some_and(|(_, kind)| kind.has_audio()) {
                 this.0.discord.open_audio(&wanted)?
             } else {
@@ -510,7 +535,7 @@ impl Media {
             Ok(Opened {
                 items,
                 error: Box::new(|| None),
-                _guard: Box::new(()),
+                _guard: guard.unwrap_or_else(|| Box::new(())),
             })
         })
     }
@@ -567,6 +592,21 @@ impl Media {
             ))),
         }
     }
+}
+
+/// Whether this opens the device that the virtual camera writes to.
+fn is_same(spec: &CaptureSpec, own: &CameraDevice) -> bool {
+    let CaptureSpec::Camera { id } = spec else {
+        return false;
+    };
+    if own.path.as_os_str().is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(id);
+    // A camera goes by a link that keeps its name.
+    path == own.path
+        || std::fs::canonicalize(path)
+            .is_ok_and(|path| std::fs::canonicalize(&own.path).is_ok_and(|own| own == path))
 }
 
 const fn picker_name(target: PickTarget) -> &'static str {

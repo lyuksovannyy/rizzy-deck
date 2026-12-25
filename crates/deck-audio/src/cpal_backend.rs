@@ -1,9 +1,7 @@
 //! The system's audio devices, through cpal.
 //!
-//! - **Linux**: PulseAudio's protocol, spoken by a pure Rust client, which PipeWire answers too. It
-//!   shows every node by its stable name, virtual sinks and microphones included. Without a server
-//!   the ALSA devices are used, and the server is looked for again every few seconds. Run on
-//!   PipeWire; the ALSA path has only been compiled.
+//! - **Linux**: ALSA, only used while no sound server answers; see `pulse`. It has only been
+//!   compiled.
 //! - **Windows**: WASAPI in shared mode. Compiled for this OS, not run on it yet.
 //! - **macOS**: Core Audio. The microphone needs the user's consent, and until it is given the system
 //!   may deliver silence rather than an error. Not run on this OS yet.
@@ -11,11 +9,8 @@
 //! Every call into the audio system runs on a short-lived thread with a deadline, because a hung
 //! server would otherwise hang the engine with it. A call that misses the deadline is left behind;
 //! it ends by itself when the server answers or goes away.
-//!
-//! For one call that can take forever: starting a PulseAudio recording waits for the first audio, and
-//! cpal 0.18.2 offers no way to give up. As long as such an attempt is waiting, the same one is not
-//! made again, so a source that stays silent costs one thread and connection per buffer size and not
-//! one more with every retry.
+//! As long as such an attempt is waiting, the same one is not made again, so a device that never
+//! answers costs one thread per buffer size and not one more with every retry.
 
 use crate::device::{
     Backend, CaptureSink, DeviceId, DeviceInfo, DeviceList, Direction, OpenStream, PlaybackFeed,
@@ -59,43 +54,6 @@ impl CpalBackend {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// The formats a device supports, each a range of sample rates. For display: any of them works,
-    /// since streams are converted.
-    pub fn supported_formats(
-        id: &DeviceId,
-        direction: Direction,
-    ) -> Result<Vec<SupportedFormat>, AudioError> {
-        let id = id.clone();
-        bounded(LIST_TIMEOUT, "listing formats", move || {
-            let device = find(&id, direction)?;
-            let ranges: Vec<_> = match direction {
-                Direction::Input => device.supported_input_configs().map(Iterator::collect),
-                Direction::Output => device.supported_output_configs().map(Iterator::collect),
-            }
-            .map_err(convert_error)?;
-            let formats = ranges.iter().map(|range| SupportedFormat {
-                channels: range.channels(),
-                min_rate: range.min_sample_rate(),
-                max_rate: range.max_sample_rate(),
-                samples: range.sample_format().to_string(),
-            });
-            Ok(formats.collect())
-        })?
-    }
-}
-
-/// A sample layout a device supports.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SupportedFormat {
-    /// Channel count.
-    pub channels: u16,
-    /// Lowest sample rate.
-    pub min_rate: u32,
-    /// Highest sample rate.
-    pub max_rate: u32,
-    /// Sample type, such as `f32` or `i16`.
-    pub samples: String,
 }
 
 impl Backend for CpalBackend {

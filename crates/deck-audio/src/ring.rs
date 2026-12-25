@@ -12,7 +12,13 @@
 //! sawtooth. The writer notes when it last delivered, and the reader adds the audio that must have
 //! been produced since. The result is smooth no matter how reader and writer interleave, which lets
 //! the control loop be slow and inaudible. The target is the largest recent burst, plus the largest
-//! recent read, plus a safety margin that grows when a device stream runs dry.
+//! recent read, plus a safety margin. The margin grows when a device stream runs dry, and goes back
+//! to where it was once the stream has been steady for a while.
+//!
+//! # Sleep
+//!
+//! An output that has nothing to play need not run. Its reader [falls asleep](RingReader::sleep),
+//! silence is not written any more, and the first sound calls whoever has to start the device again.
 //!
 //! # Fed rings
 //!
@@ -29,8 +35,9 @@ use rubato::{
     Adjustable, Async, FixedAsync, Indexing, Resampler, Resizable, SincInterpolationParameters,
     SincInterpolationType, WindowFunction,
 };
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Most frames produced per run of the resampler, and the length of the fades around a gap.
@@ -46,6 +53,16 @@ const RELEASE: f64 = 0.000_5;
 const LEAD: usize = 2;
 /// The largest margin a stream that keeps running dry can reach.
 const MAX_MARGIN: Duration = Duration::from_millis(60);
+/// Seconds without a dropout after which a grown margin starts to shrink, at [`RELEASE`].
+const STEADY: f64 = 30.0;
+/// Seconds after the first audio in which a dropout says nothing about the ones to come: the device
+/// and the threads are still starting.
+const SETTLING: f64 = 1.0;
+/// A gap longer than this, in seconds, is not lateness but a producer that paused, such as an
+/// application that stopped playing. It is not counted, and no margin would have helped.
+const PAUSE: f64 = 0.5;
+/// What counts as silence: 100 dB below full scale.
+const SILENCE: f32 = 1e-5;
 
 /// What clocks the producer of a ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +104,47 @@ pub(crate) struct RingStats {
     /// Delay of the device in front of the writer, in microseconds: the age of the last frame of a
     /// delivery, since the wait for the rest of the delivery is part of `latency_us`.
     pub device_latency_us: AtomicU32,
+    /// Whether the reader sleeps until there is sound.
+    asleep: AtomicBool,
+    /// Wakes the reader.
+    alarm: Alarm,
+}
+
+/// What the writer calls once when there is sound for a sleeping reader. It runs in the real-time
+/// thread, so it may do no more than write to an event descriptor.
+#[derive(Default)]
+struct Alarm(OnceLock<Box<dyn Fn() + Send + Sync>>);
+
+impl fmt::Debug for Alarm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "Alarm(set)"
+        } else {
+            "Alarm"
+        })
+    }
+}
+
+/// Whether nobody would hear these samples.
+pub(crate) fn is_silent(samples: &[f32]) -> bool {
+    samples.iter().all(|sample| sample.abs() < SILENCE)
 }
 
 impl RingStats {
+    /// Whether the reader sleeps, because there was nothing to play for a while.
+    pub fn is_asleep(&self) -> bool {
+        self.asleep.load(Ordering::Relaxed)
+    }
+
+    /// Sets what wakes a sleeping reader; only the first call counts.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the Linux client pauses outputs")
+    )]
+    pub fn set_alarm(&self, alarm: impl Fn() + Send + Sync + 'static) {
+        let _ = self.alarm.0.set(Box::new(alarm));
+    }
+
     pub fn latency(&self) -> Duration {
         let ring = self.latency_us.load(Ordering::Relaxed);
         let device = self.device_latency_us.load(Ordering::Relaxed);
@@ -146,6 +201,7 @@ pub(crate) fn ring(spec: RingSpec) -> Result<(RingWriter, RingReader), AudioErro
         stats: stats.clone(),
         frame: vec![0.0; usize::from(spec.input.channels)],
         mapped: vec![0.0; width],
+        called: false,
     };
     let reader = RingReader {
         consumer,
@@ -161,7 +217,13 @@ pub(crate) fn ring(spec: RingSpec) -> Result<(RingWriter, RingReader), AudioErro
         chunk_at: CHUNK,
         pace: spec.pace,
         adaptive: spec.adaptive,
+        base_margin: spec.margin.as_secs_f64(),
         margin: spec.margin.as_secs_f64(),
+        steady: 0.0,
+        now: Duration::ZERO,
+        first: None,
+        dry: None,
+        waking: false,
         capacity,
         state: State::Filling,
         started: 0,
@@ -185,9 +247,31 @@ pub(crate) struct RingWriter {
     stats: Arc<RingStats>,
     frame: Vec<f32>,
     mapped: Vec<f32>,
+    /// Whether the sleeping reader was called already.
+    called: bool,
 }
 
 impl RingWriter {
+    /// Like [`Self::write_or_drop`], for an output that may sleep: it is not bothered with silence
+    /// then, and is woken by sound.
+    pub fn write_or_wake(&mut self, samples: &[f32], now: Duration) {
+        if !self.stats.asleep.load(Ordering::SeqCst) {
+            self.called = false;
+        } else if !self.called && is_silent(samples) {
+            return;
+        }
+        self.write_or_drop(samples, now, |sample| sample);
+        // The reader may have fallen asleep just now without seeing these samples.
+        fence(Ordering::SeqCst);
+        if !self.called
+            && self.stats.asleep.load(Ordering::SeqCst)
+            && let Some(alarm) = self.stats.alarm.0.get()
+        {
+            self.called = true;
+            alarm();
+        }
+    }
+
     /// Writes interleaved samples in the producer's format and returns how many frames fitted.
     pub fn write<T: Copy>(
         &mut self,
@@ -315,7 +399,20 @@ pub(crate) struct RingReader {
     chunk_at: usize,
     pace: Pace,
     adaptive: bool,
+    /// The margin it was made with.
+    base_margin: f64,
+    /// The margin it needs at the moment.
     margin: f64,
+    /// Seconds without a dropout.
+    steady: f64,
+    /// The time of the current read.
+    now: Duration,
+    /// When audio came through for the first time.
+    first: Option<Duration>,
+    /// Since when it is dry, if it is and was not before.
+    dry: Option<Duration>,
+    /// It slept, so what waits in the ring is the start of a sound.
+    waking: bool,
     capacity: usize,
     state: State,
     /// Output frames since the last start, up to the end of the fade that begins it.
@@ -335,6 +432,37 @@ pub(crate) struct RingReader {
 }
 
 impl RingReader {
+    /// Lets go of the silence in the ring and sleeps until there is sound, see
+    /// [`RingWriter::write_or_wake`]. Returns false if there is sound already.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the Linux client pauses outputs")
+    )]
+    pub fn sleep(&mut self) -> bool {
+        self.discard(self.fill());
+        self.state = State::Filling;
+        self.chunk_at = CHUNK;
+        self.dry = None;
+        self.restart();
+        self.stats.asleep.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if self.fill() > 0 {
+            self.wake();
+            return false;
+        }
+        true
+    }
+
+    /// Ends a [sleep](Self::sleep).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the Linux client pauses outputs")
+    )]
+    pub fn wake(&mut self) {
+        self.waking = true;
+        self.stats.asleep.store(false, Ordering::SeqCst);
+    }
+
     /// Fills `out`, interleaved in the consumer's format, and returns whether it holds audio.
     /// Without audio it is silent.
     pub fn read(&mut self, out: &mut [f32], now: Duration) -> bool {
@@ -351,6 +479,7 @@ impl RingReader {
 
     /// Fills the start of `out` and returns how many frames that is, as the other two do.
     fn read_live(&mut self, out: &mut [f32], frames: usize, now: Duration) -> usize {
+        self.now = now;
         self.regulate(frames, now);
         let mut done = 0;
         while done < frames {
@@ -472,13 +601,18 @@ impl RingReader {
             self.request.roll();
         }
 
+        let elapsed = frames as f64 / self.output_rate;
+        self.steady += elapsed;
+        if self.steady > STEADY {
+            self.margin = (self.margin - RELEASE * elapsed).max(self.base_margin);
+        }
+
         let (fill, level, since) = self.level(now);
         let burst = self.burst.get() as f64;
         // Never aim for more than the ring can hold between two bursts.
         let needed =
             (burst + self.request.get() as f64 / self.ratio + self.margin * self.input_rate)
                 .min((self.capacity as f64 - burst).max(self.capacity as f64 / 2.0));
-        let elapsed = frames as f64 / self.output_rate;
         self.target = if self.state == State::Filling {
             needed
         } else {
@@ -496,8 +630,14 @@ impl RingReader {
                 // What a producer left behind when it stopped is not worth waiting for more.
                 let stopped = since > 2.0 * burst / self.input_rate + self.margin;
                 if fill > 0 && (level >= target || stopped) {
-                    let excess = (level - target) as usize;
-                    self.discard(excess.min(fill - 1));
+                    let mut excess = level - target;
+                    if std::mem::take(&mut self.waking) && excess < MAX_EXCESS * self.input_rate {
+                        // The device took a moment to start; its first sound is played whole.
+                        excess = 0.0;
+                    }
+                    self.discard((excess as usize).min(fill - 1));
+                    self.end_gap(now);
+                    self.first.get_or_insert(now);
                     self.control.relax();
                     self.apply_ratio();
                     self.state = State::Running;
@@ -513,6 +653,21 @@ impl RingReader {
                 }
             }
             State::Flushing(_) => {}
+        }
+    }
+
+    /// Audio is back. Only now it is known whether the producer was late or had paused.
+    fn end_gap(&mut self, now: Duration) {
+        let Some(dry) = self.dry.take() else { return };
+        if now.saturating_sub(dry).as_secs_f64() > PAUSE {
+            return;
+        }
+        self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+        let is_settled =
+            (self.first).is_some_and(|first| dry.saturating_sub(first).as_secs_f64() > SETTLING);
+        if self.adaptive && is_settled {
+            self.margin = (self.margin * 1.5).min(MAX_MARGIN.as_secs_f64());
+            self.steady = 0.0;
         }
     }
 
@@ -578,10 +733,7 @@ impl RingReader {
                 self.state = State::Flushing(2 * delay);
             }
             _ if taken < needed => {
-                self.stats.underruns.fetch_add(1, Ordering::Relaxed);
-                if self.adaptive {
-                    self.margin = (self.margin * 1.5).min(MAX_MARGIN.as_secs_f64());
-                }
+                self.dry = Some(self.now);
                 fade_out = true;
                 self.state = State::Filling;
             }
@@ -903,6 +1055,108 @@ mod tests {
         assert!(*out.last().unwrap() > 0.49, "plays after");
         let jump = out.windows(2).map(|w| (w[1] - w[0]).abs());
         assert!(jump.fold(0.0, f32::max) < 0.05, "no click");
+    }
+
+    /// Runs a device ring in 5 ms steps, during some of which the producer stalls, and returns the
+    /// delay after each and the dropouts.
+    fn with_stalls(steps: u32, stalls: impl Fn(u32) -> bool) -> (Vec<Duration>, u64) {
+        let adaptive = RingSpec {
+            adaptive: true,
+            ..spec(ENGINE, ENGINE, Pace::Live)
+        };
+        let (mut writer, mut reader) = ring(adaptive).unwrap();
+        let mut block = [0.0f32; 480];
+        let mut delays = Vec::new();
+        for step in 0..steps {
+            let now = at(f64::from(step) * 0.005);
+            if !stalls(step) {
+                writer.write_or_drop(&[0.5f32; 480], now, |s| s);
+            }
+            reader.read(&mut block, now);
+            delays.push(reader.stats().latency());
+        }
+        (delays, reader.stats().underruns.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn the_delay_returns_to_normal_after_dropouts() {
+        // Six stalls of 100 ms, 2 s apart, then three minutes of peace.
+        let stall = |step: u32| (1_000..3_400).contains(&step) && step % 400 < 20;
+        let (delays, underruns) = with_stalls(40_000, stall);
+        assert_eq!(underruns, 6);
+        let normal = delays[900];
+        assert!(delays[4_000] > normal + Duration::from_millis(30));
+        let steady = delays[8_000];
+        assert!(steady > normal + Duration::from_millis(30), "not at once");
+        let last = delays[39_999];
+        assert!(
+            last < normal + Duration::from_millis(1),
+            "{normal:?} {last:?}"
+        );
+    }
+
+    #[test]
+    fn dropouts_at_the_start_and_pauses_do_not_add_delay() {
+        let normal = with_stalls(2_000, |_| false).0[1_999];
+        // Late three times within the first second.
+        let (delays, underruns) = with_stalls(2_000, |step| step < 180 && step % 60 > 40);
+        assert_eq!(underruns, 3);
+        assert!(delays[1_999].abs_diff(normal) < Duration::from_millis(1));
+        // An application that stops playing for 2 s at a time is not late.
+        let (delays, underruns) = with_stalls(4_000, |step| step > 400 && step % 800 < 400);
+        assert_eq!(underruns, 0);
+        assert!(delays[3_999].abs_diff(normal) < Duration::from_millis(1));
+    }
+
+    #[test]
+    fn an_output_sleeps_through_silence_and_plays_the_whole_first_sound() {
+        let (mut writer, mut reader) = ring(spec(ENGINE, ENGINE, Pace::Live)).unwrap();
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = calls.clone();
+        let alarm = move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        };
+        reader.stats().set_alarm(alarm);
+        let mut block = [0.0f32; 480];
+        for step in 0..100 {
+            writer.write_or_wake(&[0.0; 480], at(f64::from(step) * 0.005));
+            reader.read(&mut block, at(f64::from(step) * 0.005));
+        }
+        assert!(reader.sleep());
+        for step in 100..1_000 {
+            writer.write_or_wake(&[0.0; 480], at(f64::from(step) * 0.005));
+        }
+        assert_eq!(writer.buffered_frames(), 0, "silence is not kept");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // A rising ramp, of which the device plays the first part 40 ms late.
+        let mut heard = Vec::new();
+        for step in 0..100u32 {
+            let now = at(5.0 + f64::from(step) * 0.005);
+            let sound: Vec<f32> = (0..480)
+                .map(|i| (step * 240 + i / 2 + 1) as f32 * 1e-4 % 1.0)
+                .collect();
+            writer.write_or_wake(&sound, now);
+            if step == 8 {
+                reader.wake();
+            }
+            if step >= 8 {
+                reader.read(&mut block, now);
+                heard.extend(block.iter().step_by(2).copied());
+            }
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "called once");
+        assert_eq!(reader.stats().dropped.load(Ordering::Relaxed), 0);
+        // The first peak of the ramp is 10000 frames after its start.
+        let peak = heard.iter().position(|s| *s > 0.95).unwrap();
+        let start = heard.iter().position(|s| *s > 1e-3).unwrap();
+        assert!((9_300..9_700).contains(&(peak - start)), "{start} {peak}");
+        // Sound that comes while it falls asleep keeps it awake.
+        assert!(!{
+            writer.write_or_wake(&[0.5; 480], at(6.0));
+            reader.stats.asleep.store(true, Ordering::SeqCst);
+            reader.fill() == 0
+        });
     }
 
     #[test]

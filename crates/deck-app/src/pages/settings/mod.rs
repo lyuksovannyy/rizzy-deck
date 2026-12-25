@@ -16,10 +16,12 @@ use crate::palette::section_title;
 use crate::services::{Request, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, EmptyState, ListRow, PageScaffold, ROW_INSET, SectionHeader, icon};
+use crate::ui::{
+    DISABLED, EmptyState, ListRow, PageScaffold, ROW_INSET, SearchField, SectionHeader,
+};
 use deck_core::settings::SettingDescriptor;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -90,8 +92,7 @@ impl Page for SettingsPage {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings\u{2026}"));
+        let search = SearchField::state("settings", window, cx);
         cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.highlighted = None;
@@ -370,14 +371,8 @@ impl Render for SettingsPage {
             })
             .collect::<Vec<_>>();
 
-        let search = div().w(u(240.0)).min_w(u(120.0)).child(
-            Input::new(&self.search)
-                .id("settings-search")
-                .aria_label("Search settings")
-                .cleanable(true)
-                .text_size(u(text::BODY))
-                .prefix(icon("search", 14.0, tokens.text_tertiary)),
-        );
+        let search =
+            SearchField::new("settings-search", &self.search, "Search settings").in_header();
 
         let content = if rows.is_empty() {
             EmptyState::new(

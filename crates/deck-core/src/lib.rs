@@ -48,6 +48,10 @@ pub mod platform;
 pub mod settings;
 pub mod shortcut;
 
+/// What the application is called wherever people read its name. The program, its folders and its
+/// command line are "rizzy-deck".
+pub const APP_NAME: &str = "Rizzy Deck";
+
 /// The `bytes` that [`media::VideoFrame`] keeps its pixels in.
 pub use bytes;
 /// The `flume` this crate's channels come from, so that dependents name the same version.

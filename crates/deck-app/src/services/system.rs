@@ -117,7 +117,7 @@ impl Backends {
         Self {
             routing: Some(Arc::new(routing)),
             soundpad: true,
-            audio: Some(Arc::new(|| Ok(Box::new(deck_audio::CpalBackend::new())))),
+            audio: Some(Arc::new(|| Ok(Box::new(deck_audio::SystemBackend::new())))),
             capture: Some(Arc::new(move || {
                 Ok(Arc::new(deck_capture::Capture::new(&capture_paths)))
             })),
@@ -139,7 +139,7 @@ impl Backends {
 }
 
 fn hotkeys() -> HotkeyConfig {
-    let config = HotkeyConfig::new(DESKTOP_ID, "rizzy-deck");
+    let config = HotkeyConfig::new(DESKTOP_ID, deck_core::APP_NAME);
     if std::env::var_os(HOME_ENV).is_some() {
         // The desktop keeps one list of shortcuts per application. A separate instance would
         // replace the list of the usual one.

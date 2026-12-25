@@ -497,22 +497,27 @@ mod tests {
             };
             assert_eq!(error(limited), expected, "{limited}");
         }
-        for (failure, transient) in [
-            (r#"{"error":{"code":502,"message":"m"}}"#, true),
-            (r#"{"error":{"code":408,"message":"m"}}"#, true),
+        for (failure, status) in [
+            (r#"{"error":{"code":502,"message":"m"}}"#, Some(502)),
+            (r#"{"error":{"code":408,"message":"m"}}"#, Some(408)),
             (
                 r#"{"error":{"message":"m","metadata":{"error_type":"provider_overloaded"}}}"#,
-                true,
+                None,
             ),
-            (r#"{"error":{"code":400,"message":"m"}}"#, false),
+            (r#"{"error":{"code":400,"message":"m"}}"#, Some(400)),
             (
                 r#"{"error":{"code":429,"type":"insufficient_quota","message":"m"}}"#,
-                false,
+                Some(429),
             ),
             // Not a status.
-            (r#"{"error":{"code":7,"message":"m"}}"#, false),
+            (r#"{"error":{"code":7,"message":"m"}}"#, None),
         ] {
-            assert_eq!(error(failure).is_transient(), transient, "{failure}");
+            let found = match error(failure) {
+                AiError::Http { status, .. } => Some(status),
+                AiError::Stream { .. } => None,
+                other => panic!("{other:?} for {failure}"),
+            };
+            assert_eq!(found, status, "{failure}");
         }
     }
 

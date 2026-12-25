@@ -17,7 +17,6 @@ pub use welcome::{Welcome, WelcomeSettings, greet};
 use super::Page;
 use super::diagnostics::{from_failure, header, header_link, row};
 use crate::bridge;
-use crate::commands::PAGE_CATEGORY;
 use crate::mod_key;
 use crate::services::{
     BindingHealth, BindingId, BindingInfo, Keybindings, Level, Notice, Request, ServiceError,
@@ -25,7 +24,10 @@ use crate::services::{
 };
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, ShortcutField, icon};
+use crate::ui::{
+    EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, SearchField, ShortcutField, confirm,
+    icon,
+};
 use deck_core::command::{Command, CommandId};
 use deck_core::paths::HOME_ENV;
 use deck_core::platform::Platform;
@@ -39,7 +41,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -90,8 +92,6 @@ pub struct ShortcutsPage {
     snapshot: Option<Snapshot>,
     /// Whether the panel about the system is unfolded; until the user decides, when nothing works.
     unfolded: Option<bool>,
-    /// Asks whether to reset everything, and has the keyboard then.
-    resetting: Option<FocusHandle>,
     /// Why the desktop's settings did not open.
     remedy_error: Option<SharedString>,
     /// The rows with a field in the order shown, with their index in the scrolled list.
@@ -123,8 +123,7 @@ impl Page for ShortcutsPage {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts\u{2026}"));
+        let search = SearchField::state("shortcuts", window, cx);
         cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.scroll.set_offset(point(px(0.0), px(0.0)));
@@ -169,7 +168,6 @@ impl Page for ShortcutsPage {
             editors: HashMap::new(),
             snapshot: None,
             unfolded: None,
-            resetting: None,
             remedy_error: None,
             shown: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -360,8 +358,23 @@ impl ShortcutsPage {
         }
     }
 
+    fn ask_to_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.weak_entity();
+        confirm(
+            "Reset all shortcuts?",
+            "Every command gets its default shortcut again. Shortcuts of macros, sounds and voices \
+             stay. This cannot be undone.",
+            "Reset all",
+            window,
+            cx,
+            move |window, cx| {
+                // Fails only while the window is being closed.
+                let _ = page.update(cx, |page, cx| page.reset_all(window, cx));
+            },
+        );
+    }
+
     fn reset_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resetting = None;
         self.focus.focus(window, cx);
         let services = Services::global(cx);
         let notice = match services.shortcuts.reset_all() {
@@ -719,10 +732,7 @@ impl ShortcutsPage {
         let reset = labeled(Button::new("reset-all").ghost().small(), "Reset all")
             .disabled(!any_chosen)
             .on_click(cx.listener(|this, _, window, cx| {
-                let focus = cx.focus_handle();
-                focus.focus(window, cx);
-                this.resetting = Some(focus);
-                cx.notify();
+                this.ask_to_reset(window, cx);
             }));
         div()
             .w_full()
@@ -732,49 +742,6 @@ impl ShortcutsPage {
             .when(narrow, |this| this.justify_between())
             .child(only_bound)
             .child(reset)
-    }
-
-    fn render_reset(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let focus = self.resetting.as_ref()?;
-        let question = editor::question(
-            "reset-question",
-            "Give every command its default shortcut again? Shortcuts of macros, sounds and \
-             voices stay."
-                .into(),
-            cx,
-        )
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" {
-                cx.stop_propagation();
-                this.keep(window, cx);
-            }
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .gap(u(8.0))
-                .child(
-                    labeled(Button::new("keep").ghost().small(), "Cancel")
-                        .track_focus(focus)
-                        .on_click(cx.listener(|this, _, window, cx| this.keep(window, cx))),
-                )
-                .child(
-                    labeled(Button::new("confirm-reset").primary().small(), "Reset all").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.reset_all(window, cx);
-                        }),
-                    ),
-                ),
-        );
-        let question = question.bg(cx.tokens().raised);
-        Some(div().flex_none().px(u(8.0)).pt(u(8.0)).child(question))
-    }
-
-    fn keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resetting = None;
-        self.focus.focus(window, cx);
-        cx.notify();
     }
 }
 
@@ -798,7 +765,6 @@ fn section(id: &'static str, content: impl IntoElement, cx: &App) -> impl IntoEl
 fn category(command: &Command) -> &str {
     match command.category.as_str() {
         "" => "Other",
-        PAGE_CATEGORY => "Open a page",
         category => category,
     }
 }
@@ -884,17 +850,10 @@ fn is_narrow(window: &Window) -> bool {
 impl Render for ShortcutsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = is_narrow(window);
-        let (color, hint) = (cx.tokens().text, cx.tokens().text_tertiary);
+        let color = cx.tokens().text;
         let content = self.render_shortcuts(window, cx);
-        let search = div().w(u(240.0)).min_w(u(120.0)).child(
-            Input::new(&self.search)
-                .id("shortcuts-search")
-                .aria_label("Search shortcuts")
-                .cleanable(true)
-                .text_size(u(text::BODY))
-                .prefix(icon("search", 14.0, hint)),
-        );
-        let reset = self.render_reset(cx);
+        let search =
+            SearchField::new("shortcuts-search", &self.search, "Search shortcuts").in_header();
         let scaffold = PageScaffold::new(Self::TITLE)
             .action(search)
             .toolbar(self.render_toolbar(narrow, cx))
@@ -903,7 +862,6 @@ impl Render for ShortcutsPage {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .children(reset)
                     .child(div().flex_1().min_h_0().child(content)),
             );
         div()
@@ -927,13 +885,14 @@ impl Render for ShortcutsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_core::command::category;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
 
     #[test]
     fn finds_a_command_by_its_words_and_its_keys() {
         let command = Command::new("recorder.toggle", "Start Recording")
-            .with_category("Recorder")
+            .with_category(category::RECORDER)
             .with_keywords(["capture"]);
         let keys = "Ctrl+F9".parse().ok();
         for query in ["record", "capt", "f9", "recorder start", ""] {

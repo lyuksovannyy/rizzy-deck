@@ -2,10 +2,10 @@
 
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
-use super::widgets::{IconToggle, Typing, ask_name, confirm, note, report, value_button};
+use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
 use crate::services::{ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
-use crate::ui::icon;
+use crate::ui::{confirm, icon};
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceSelection, Direction, Endpoint, MixId, MixerHandle,
     SoloScope, SourceConfig, StreamState,
@@ -54,6 +54,7 @@ pub const fn mix_icon(mix: MixId) -> &'static str {
     match mix {
         MixId::Monitor => "headphones",
         MixId::Stream => "radio",
+        MixId::Microphone => "mic",
     }
 }
 
@@ -85,6 +86,7 @@ pub const fn mix_name(mix: MixId) -> &'static str {
     match mix {
         MixId::Monitor => "Monitor",
         MixId::Stream => "Stream",
+        MixId::Microphone => "Microphone",
     }
 }
 
@@ -143,18 +145,18 @@ pub struct StripState {
     /// The name of its source.
     pub source: SharedString,
     /// Whether the solo of another channel keeps it out of a mix, in the order of [`MixId::ALL`].
-    pub silenced: [bool; 2],
+    pub silenced: [bool; MixId::COUNT],
     /// Which mixes a solo is about.
     pub solo_scope: SoloScope,
 }
 
 impl StripState {
-    /// Whether the user muted it for this mix, alone or for both.
+    /// Whether the user keeps it out of this mix, or of all.
     fn is_muted(&self, mix: MixId) -> bool {
         self.config.muted || self.config.send(mix).muted
     }
 
-    /// Whether the user muted it for both mixes, in whatever way.
+    /// Whether the user keeps it out of every mix, in whatever way.
     pub fn is_muted_everywhere(&self) -> bool {
         MixId::ALL.into_iter().all(|mix| self.is_muted(mix))
     }
@@ -283,8 +285,9 @@ impl Strip {
         if self.state.config.muted {
             // Back into this mix, and into this one only.
             self.act(cx, |mixer, id| {
-                mixer.set_send_muted(id, mix.other(), true)?;
-                mixer.set_send_muted(id, mix, false)?;
+                for other in MixId::ALL {
+                    mixer.set_send_muted(id, other, other != mix)?;
+                }
                 mixer.set_muted(id, false)
             });
             return;
@@ -295,10 +298,13 @@ impl Strip {
 
     /// Ends every mute of a channel that is in no mix.
     fn unmute(&mut self, cx: &mut Context<Self>) {
-        let both = MixId::ALL.map(|mix| self.state.config.send(mix).muted) == [true; 2];
+        let everywhere = MixId::ALL
+            .into_iter()
+            .all(|mix| self.state.config.send(mix).muted);
         self.act(cx, |mixer, id| {
-            if both {
-                for mix in MixId::ALL {
+            if everywhere {
+                // Whether others hear it in a call is a decision of its own.
+                for mix in MixId::FADERS {
                     mixer.set_send_muted(id, mix, false)?;
                 }
             }
@@ -429,6 +435,7 @@ impl Strip {
             ("m", false, true) => self.toggle_mute(MixId::Stream, cx),
             ("s", false, false) => self.toggle_solo(cx),
             ("l", false, false) => self.toggle_link(cx),
+            ("v", false, false) => self.toggle_mute(MixId::Microphone, cx),
             ("e", false, false) => cx.emit(StripEvent::OpenEffects),
             ("f2", false, false) => self.rename(window, cx),
             ("delete", false, false) => self.remove(window, cx),
@@ -462,7 +469,7 @@ impl Strip {
         Fader::new(
             match mix {
                 MixId::Monitor => "monitor-fader",
-                MixId::Stream => "stream-fader",
+                MixId::Stream | MixId::Microphone => "stream-fader",
             },
             label,
             send.gain_db,
@@ -485,7 +492,7 @@ impl Strip {
         let level = decibels(config.send(mix).gain_db);
         let id = match mix {
             MixId::Monitor => "monitor-level",
-            MixId::Stream => "stream-level",
+            MixId::Stream | MixId::Microphone => "stream-level",
         };
         value_button(
             id,
@@ -526,12 +533,14 @@ impl Strip {
         let (id, key) = match mix {
             MixId::Monitor => ("monitor-mute", "M"),
             MixId::Stream => ("stream-mute", "Shift M"),
+            MixId::Microphone => return self.microphone_button(cx),
         };
         let label = match (mix, muted) {
             (MixId::Monitor, false) => "Mute for you",
             (MixId::Monitor, true) => "Let yourself hear it",
             (MixId::Stream, false) => "Mute for the stream",
-            (MixId::Stream, true) => "Let the stream hear it",
+            (_, true) => "Let the stream hear it",
+            (MixId::Microphone, false) => "Keep it out of the virtual microphone",
         };
         IconToggle::new(id, mute_icon(muted), label)
             .key(key)
@@ -539,6 +548,20 @@ impl Strip {
             .on_color(cx.tokens().danger)
             .tab_index(3)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(mix, cx)))
+    }
+
+    /// Whether others hear the channel through the deck's microphone.
+    fn microphone_button(&self, cx: &Context<Self>) -> IconToggle {
+        let sent = !self.state.is_muted(MixId::Microphone);
+        let label = match sent {
+            true => "In the virtual microphone. Keep it out",
+            false => "Send it to the virtual microphone, as loud as on the stream",
+        };
+        IconToggle::new("to-microphone", mix_icon(MixId::Microphone), label)
+            .key("V")
+            .on(sent)
+            .tab_index(5)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(MixId::Microphone, cx)))
     }
 
     fn link_button(&self, cx: &Context<Self>) -> IconToggle {
@@ -565,7 +588,7 @@ impl Strip {
         IconToggle::new("solo", "ear", label)
             .key("S")
             .on(solo)
-            .tab_index(5)
+            .tab_index(6)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_solo(cx)))
     }
 
@@ -573,7 +596,7 @@ impl Strip {
         IconToggle::new("effects", "audio-waveform", "Effects")
             .key("E")
             .count(self.state.effects)
-            .tab_index(6)
+            .tab_index(7)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(StripEvent::OpenEffects)))
     }
 
@@ -582,7 +605,7 @@ impl Strip {
         Button::new("channel-menu")
             .ghost()
             .xsmall()
-            .tab_index(7)
+            .tab_index(8)
             .icon(icon("ellipsis", 14.0, cx.tokens().text_secondary))
             .tooltip("More")
             .accessibility_label(format!("More for {}", self.state.config.name))
@@ -809,7 +832,9 @@ impl Strip {
         let config = &self.state.config;
         let channel_icon = config.icon.clone().unwrap_or_else(|| "audio-lines".into());
         let half = || div().flex_1().min_w_0().flex().justify_center();
-        let field = MixId::ALL.into_iter().find_map(|mix| self.level_field(mix));
+        let field = MixId::FADERS
+            .into_iter()
+            .find_map(|mix| self.level_field(mix));
         let levels = div().h(u(18.0)).flex().items_center();
         let levels = match field {
             Some(field) => levels.child(field),
@@ -885,6 +910,7 @@ impl Strip {
                     .mt(u(2.0))
                     .flex()
                     .child(half().child(self.mute_button(MixId::Monitor, cx)))
+                    .child(self.link_button(cx))
                     .child(half().child(self.mute_button(MixId::Stream, cx))),
             )
             .child(
@@ -892,7 +918,7 @@ impl Strip {
                     .mt(u(8.0))
                     .flex()
                     .justify_center()
-                    .child(self.link_button(cx))
+                    .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))
                     .child(self.effects_button(cx)),
             )
@@ -959,6 +985,7 @@ impl Strip {
                             .child(self.source_line(cx).flex_1()),
                     )
                     .child(self.link_button(cx))
+                    .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))
                     .child(self.effects_button(cx))
                     .child(self.menu_button(cx)),
@@ -982,14 +1009,10 @@ const fn axis_of(narrow: bool) -> Axis {
     }
 }
 
-/// What a channel can record: every input that is not the echo of an output, and what is chosen
-/// now.
+/// What a channel can record: every input that is neither the echo of an output nor the deck's own,
+/// and what is chosen now.
 pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString, SourceConfig)> {
-    let devices = services
-        .audio
-        .mixer()
-        .map(|mixer| mixer.devices())
-        .unwrap_or_default();
+    let devices = services.audio.foreign_devices();
     let default = match devices.default_device(Direction::Input) {
         Some(device) => format!("System default ({})", device.name),
         None => "System default".into(),
@@ -1040,6 +1063,7 @@ pub fn source_name(
                 (Some(StreamState::Running { name, .. }), _) => name.into(),
                 (_, DeviceSelection::Id(id)) => id.name().to_owned().into(),
                 (_, DeviceSelection::Default) => "Default input".into(),
+                (_, DeviceSelection::DefaultLoopback) => "Default output".into(),
                 (_, DeviceSelection::None) => "No source".into(),
             }
         }

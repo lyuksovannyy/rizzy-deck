@@ -1,0 +1,497 @@
+//! The commands of the mixer, for shortcuts, the palette and macros.
+//!
+//! | Command | Arguments | Does |
+//! |---|---|---|
+//! | `mixer.channel.<id>.toggle_mute`, `.mute`, `.unmute` | | A channel, everywhere |
+//! | `mixer.channel.<id>.toggle_mute.<mix>` | | A channel in the `monitor`, `stream` or `microphone` mix |
+//! | `mixer.channel.<id>.volume_up`, `.volume_down` | | Both faders of a channel |
+//! | `mixer.channel.<id>.toggle_solo` | | Listens to a channel alone |
+//! | `mixer.channel.<id>.toggle_effects` | | The effects of a channel |
+//! | `mixer.mix.<mix>.toggle_mute`, `.mute`, `.unmute`, `.volume_up`, `.volume_down`, `.toggle_effects` | | A whole mix |
+//! | `mixer.set_mute` | [`Place`], `muted` | Mutes, unmutes, or switches without `muted` |
+//! | `mixer.set_volume` | [`Place`], `db` | Moves a fader to a level |
+//! | `mixer.adjust_volume` | [`Place`], `db` | Moves a fader by so much |
+//! | `mixer.set_solo` | `channel`, `solo` | Listens to a channel alone, or switches without `solo` |
+//! | `mixer.set_effects` | `channel` or `mix`, `on` | The effects, or switches them without `on` |
+//!
+//! The commands of the channels follow the mixer: [`Commands::sync`] is called when it changed.
+
+use super::{Audio, AudioServiceError, ChainTarget};
+use crate::services::notify::{Level, Notice, Notifier};
+use deck_audio::gain::{MAX_DB, MIN_DB};
+use deck_audio::{ChannelId, MixId, MixerConfig, MixerHandle};
+use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// How far one press of a volume shortcut moves a fader, in decibels.
+const STEP_DB: f32 = 2.0;
+
+/// What the arguments of a command are about: a channel in one mix, a channel as a whole without
+/// `mix`, or a whole mix without `channel`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    /// The id or the name of a channel.
+    channel: Option<Name>,
+    mix: Option<MixId>,
+    muted: Option<bool>,
+    solo: Option<bool>,
+    on: Option<bool>,
+    db: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Name {
+    Id(u64),
+    Text(String),
+}
+
+/// What a command is about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Place {
+    /// All of a channel, or its part in one mix.
+    Channel(ChannelId, Option<MixId>),
+    Mix(MixId),
+}
+
+impl Place {
+    fn target(self) -> ChainTarget {
+        match self {
+            Self::Channel(id, _) => ChainTarget::Channel(id),
+            Self::Mix(mix) => ChainTarget::Mix(mix),
+        }
+    }
+}
+
+/// What a command does there. `None` is the opposite of what is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    Mute(Option<bool>),
+    Solo(Option<bool>),
+    Effects(Option<bool>),
+    Volume(f32),
+    VolumeBy(f32),
+}
+
+/// The commands that are registered.
+pub(super) struct Commands {
+    registry: CommandRegistry,
+    notifier: Notifier,
+    audio: Audio,
+    known: HashMap<CommandId, Command>,
+}
+
+impl Commands {
+    /// Registers what is there without any channel.
+    pub(super) fn new(audio: Audio, registry: &CommandRegistry, notifier: &Notifier) -> Self {
+        let commands = Self {
+            registry: registry.clone(),
+            notifier: notifier.clone(),
+            audio,
+            known: HashMap::new(),
+        };
+        commands.register_generic();
+        commands
+    }
+
+    /// Registers what is new or different, and removes what belonged to a channel that is gone.
+    pub(super) fn sync(&mut self, config: &MixerConfig) {
+        let mut stale = std::mem::take(&mut self.known);
+        for (command, place, change) in wanted(config) {
+            let id = command.id.clone();
+            if stale.remove(&id).as_ref() != Some(&command) {
+                let (audio, notifier) = (self.audio.clone(), self.notifier.clone());
+                let handler = move |_: &Invocation| run(&audio, &notifier, place, change);
+                self.registry.register(command.clone(), Arc::new(handler));
+            }
+            self.known.insert(id, command);
+        }
+        for id in stale.keys() {
+            self.registry.unregister(id.as_str());
+        }
+    }
+
+    fn register_generic(&self) {
+        type Read = fn(&Args) -> Option<Change>;
+        let add = |id: &str, title: &str, icon: &str, needs: &str, read: Read| {
+            let command = Command::new(id, title)
+                .with_category(category::MIXER)
+                .with_icon(icon)
+                .with_subtitle(format!("Needs {needs}"))
+                .with_keywords(["mixer"])
+                .with_needed_args();
+            let (audio, notifier) = (self.audio.clone(), self.notifier.clone());
+            let needs = needs.to_owned();
+            let handler = move |invocation: &Invocation| {
+                let refuse = |problem: &str| invocation.invalid_args(format!("{problem}; {needs}"));
+                let args: Args = match invocation.args.is_null() {
+                    true => Err(refuse("there are none")),
+                    false => invocation.parse_args(),
+                }?;
+                let change = read(&args).ok_or_else(|| refuse("something is missing"))?;
+                let config = audio.config().map_err(CommandError::failed)?;
+                let place = place(&args, &config).map_err(|problem| refuse(&problem))?;
+                if matches!((change, place), (Change::Solo(_), Place::Mix(_))) {
+                    return Err(refuse("a mix has no solo"));
+                }
+                run(&audio, &notifier, place, change)
+            };
+            self.registry.register(command, Arc::new(handler));
+        };
+        add(
+            "mixer.set_mute",
+            "Mute or Unmute in the Mixer",
+            "volume-x",
+            "a channel, a mix or both, such as {\"channel\": \"Music\", \"mix\": \"stream\", \"muted\": true}",
+            |args| Some(Change::Mute(args.muted)),
+        );
+        add(
+            "mixer.set_volume",
+            "Set a Volume in the Mixer",
+            "sliders-vertical",
+            "a channel, a mix or both, and a level, such as {\"channel\": \"Music\", \"db\": -12}",
+            |args| args.db.map(Change::Volume),
+        );
+        add(
+            "mixer.adjust_volume",
+            "Change a Volume in the Mixer",
+            "sliders-vertical",
+            "a channel, a mix or both, and by how much, such as {\"channel\": \"Game\", \"mix\": \"stream\", \"db\": -6}",
+            |args| args.db.map(Change::VolumeBy),
+        );
+        add(
+            "mixer.set_solo",
+            "Solo a Channel",
+            "headphones",
+            "a channel, such as {\"channel\": \"Music\", \"solo\": true}",
+            |args| Some(Change::Solo(args.solo)),
+        );
+        add(
+            "mixer.set_effects",
+            "Switch Effects in the Mixer",
+            "sparkles",
+            "a channel or a mix, such as {\"channel\": \"Microphone\", \"on\": false}",
+            |args| Some(Change::Effects(args.on)),
+        );
+    }
+}
+
+impl Drop for Commands {
+    fn drop(&mut self) {
+        for id in self.known.keys() {
+            self.registry.unregister(id.as_str());
+        }
+    }
+}
+
+fn mix_name(mix: MixId) -> &'static str {
+    match mix {
+        MixId::Monitor => "Monitor",
+        MixId::Stream => "Stream",
+        MixId::Microphone => "Microphone",
+    }
+}
+
+/// The commands that a mixer like this one has, without those that take arguments.
+fn wanted(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
+    let mut all = Vec::new();
+    let mut add = |id: String, title: String, icon: &str, place: Place, change: Change| {
+        let words: &[&str] = match change {
+            Change::Mute(_) => &["mixer", "toggle", "silence", "audio"],
+            Change::Solo(_) => &["mixer", "toggle", "listen", "audio"],
+            Change::Effects(_) => &["mixer", "toggle", "chain", "filter", "bypass"],
+            Change::Volume(_) | Change::VolumeBy(_) => {
+                &["mixer", "volume", "louder", "quieter", "fader", "level"]
+            }
+        };
+        let command = Command::new(id, title)
+            .with_category(category::MIXER)
+            .with_icon(icon)
+            // A channel may be called like something else, such as the microphone.
+            .with_subtitle(match place {
+                Place::Channel(..) => "Mixer channel",
+                Place::Mix(_) => "",
+            })
+            .with_keywords(words.iter().copied());
+        all.push((command, place, change));
+    };
+    let mut common = |id: &str, name: &str, place: Place| {
+        for (action, title, icon, change) in [
+            (
+                "toggle_mute",
+                format!("Mute or Unmute {name}"),
+                "volume-x",
+                Change::Mute(None),
+            ),
+            (
+                "mute",
+                format!("Mute {name}"),
+                "volume-x",
+                Change::Mute(Some(true)),
+            ),
+            (
+                "unmute",
+                format!("Unmute {name}"),
+                "volume-2",
+                Change::Mute(Some(false)),
+            ),
+            (
+                "volume_up",
+                format!("Turn {name} Up"),
+                "volume-2",
+                Change::VolumeBy(STEP_DB),
+            ),
+            (
+                "volume_down",
+                format!("Turn {name} Down"),
+                "volume-1",
+                Change::VolumeBy(-STEP_DB),
+            ),
+            (
+                "toggle_effects",
+                format!("Toggle Effects on {name}"),
+                "sparkles",
+                Change::Effects(None),
+            ),
+        ] {
+            add(format!("{id}.{action}"), title, icon, place, change);
+        }
+    };
+    for mix in MixId::ALL {
+        let name = mix_name(mix);
+        let id = format!("mixer.mix.{}", name.to_lowercase());
+        common(&id, &format!("the {name} Mix"), Place::Mix(mix));
+    }
+    for channel in &config.channels {
+        let id = format!("mixer.channel.{}", channel.id);
+        common(&id, &channel.name, Place::Channel(channel.id, None));
+    }
+    for channel in &config.channels {
+        let id = format!("mixer.channel.{}", channel.id);
+        let name = &channel.name;
+        for mix in MixId::ALL {
+            let mix_name = mix_name(mix);
+            add(
+                format!("{id}.toggle_mute.{}", mix_name.to_lowercase()),
+                format!("Mute or Unmute {name} in the {mix_name} Mix"),
+                "volume-x",
+                Place::Channel(channel.id, Some(mix)),
+                Change::Mute(None),
+            );
+        }
+        add(
+            format!("{id}.toggle_solo"),
+            format!("Solo {name}"),
+            "headphones",
+            Place::Channel(channel.id, None),
+            Change::Solo(None),
+        );
+    }
+    all
+}
+
+/// What the arguments are about, or what is wrong with them.
+fn place(args: &Args, config: &MixerConfig) -> Result<Place, String> {
+    let wanted = match (&args.channel, args.mix) {
+        (None, None) => return Err("neither a channel nor a mix is named".into()),
+        (None, Some(mix)) => return Ok(Place::Mix(mix)),
+        (Some(wanted), _) => wanted,
+    };
+    let is_id = |id: ChannelId| match wanted {
+        Name::Id(wanted) => id.0 == *wanted,
+        Name::Text(text) => id.to_string() == *text,
+    };
+    let is_name = |name: &str| match wanted {
+        Name::Id(_) => false,
+        Name::Text(text) => name.to_lowercase() == text.to_lowercase(),
+    };
+    let channels = &config.channels;
+    let found = (channels.iter().find(|channel| is_id(channel.id)))
+        .or_else(|| channels.iter().find(|channel| is_name(&channel.name)));
+    match (found, wanted) {
+        (Some(channel), _) => Ok(Place::Channel(channel.id, args.mix)),
+        (None, Name::Id(id)) => Err(format!("there is no channel {id}")),
+        (None, Name::Text(text)) => Err(format!("there is no channel \"{text}\"")),
+    }
+}
+
+/// Does it. A switch says what it did, since the user may not see the mixer.
+fn run(
+    audio: &Audio,
+    notifier: &Notifier,
+    place: Place,
+    change: Change,
+) -> Result<(), CommandError> {
+    let news = apply(audio, place, change).map_err(CommandError::failed)?;
+    if let Some(news) = news {
+        notifier.show(Notice::new(Level::Info, news, "").with_tag("mixer"));
+    }
+    Ok(())
+}
+
+fn apply(audio: &Audio, place: Place, change: Change) -> Result<Option<String>, AudioServiceError> {
+    let mixer = audio.mixer()?;
+    let config = mixer.config();
+    let name = match place {
+        Place::Mix(mix) => format!("{} mix", mix_name(mix)),
+        Place::Channel(id, _) => {
+            let channel = config.channel(id);
+            let channel = channel.ok_or(deck_audio::AudioError::UnknownChannel(id))?;
+            channel.name.clone()
+        }
+    };
+    let on_or_off = |on: bool| if on { "on" } else { "off" };
+    Ok(match change {
+        Change::Mute(muted) => {
+            let muted = muted.unwrap_or_else(|| !is_muted(&config, place));
+            match place {
+                Place::Mix(mix) => mixer.set_mix_muted(mix, muted)?,
+                Place::Channel(id, None) => mixer.set_muted(id, muted)?,
+                Place::Channel(id, Some(mix)) => mixer.set_send_muted(id, mix, muted)?,
+            }
+            let state = if muted { "muted" } else { "on" };
+            Some(match place {
+                Place::Channel(_, Some(mix)) => {
+                    format!("{name} {state} in the {} mix", mix_name(mix))
+                }
+                _ => format!("{name} {state}"),
+            })
+        }
+        Change::Solo(solo) => {
+            let Place::Channel(id, _) = place else {
+                return Ok(None);
+            };
+            let is_solo = config.channel(id).is_some_and(|channel| channel.solo);
+            let solo = solo.unwrap_or(!is_solo);
+            mixer.set_solo(id, solo)?;
+            Some(format!("{name} solo {}", on_or_off(solo)))
+        }
+        Change::Effects(on) => {
+            let on = audio.with_chain(place.target(), |chain| {
+                let on = on.unwrap_or(!chain.is_enabled());
+                chain.set_enabled(on);
+                on
+            })?;
+            Some(format!("{name} effects {}", on_or_off(on)))
+        }
+        Change::Volume(db) => {
+            move_fader(&mixer, &config, place, |_| db)?;
+            None
+        }
+        Change::VolumeBy(by) => {
+            move_fader(&mixer, &config, place, |db| db + by)?;
+            None
+        }
+    })
+}
+
+fn is_muted(config: &MixerConfig, place: Place) -> bool {
+    match place {
+        Place::Mix(mix) => config.mix(mix).muted,
+        Place::Channel(id, mix) => config.channel(id).is_some_and(|channel| match mix {
+            Some(mix) => channel.send(mix).muted,
+            None => channel.muted,
+        }),
+    }
+}
+
+/// Moves the fader, or both of a channel. Where they are linked, the mixer moves the second.
+fn move_fader(
+    mixer: &MixerHandle,
+    config: &MixerConfig,
+    place: Place,
+    to: impl Fn(f32) -> f32,
+) -> Result<(), deck_audio::AudioError> {
+    let to = |db| to(db).clamp(MIN_DB, MAX_DB);
+    match place {
+        Place::Mix(mix) => mixer.set_mix_fader(mix, to(config.mix(mix).gain_db)),
+        Place::Channel(id, mix) => {
+            let channel = config.channel(id);
+            let channel = channel.ok_or(deck_audio::AudioError::UnknownChannel(id))?;
+            let faders = match mix {
+                Some(mix) => vec![mix],
+                None if channel.linked => vec![MixId::Monitor],
+                None => MixId::FADERS.to_vec(),
+            };
+            for mix in faders {
+                mixer.set_fader(id, mix, to(channel.send(mix).gain_db))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_audio::{ChannelConfig, SourceConfig};
+    use deck_core::serde_json::{Value, json};
+
+    fn config() -> MixerConfig {
+        let channel = |id, name: &str| ChannelConfig {
+            id: ChannelId(id),
+            ..ChannelConfig::new(name, SourceConfig::push(name))
+        };
+        MixerConfig {
+            channels: vec![channel(3, "Music"), channel(12, "3")],
+            ..MixerConfig::default()
+        }
+    }
+
+    #[test]
+    fn every_channel_and_mix_has_its_commands() {
+        let config = config();
+        let commands = wanted(&config);
+        let titles: HashMap<_, _> = (commands.iter())
+            .map(|(command, ..)| (command.id.as_str(), command.title.as_str()))
+            .collect();
+        assert_eq!(titles.len(), commands.len());
+        for (command, ..) in &commands {
+            assert!(command.id.is_well_formed() && !command.needs_args);
+            assert_eq!(command.category, category::MIXER);
+        }
+        assert_eq!(
+            titles["mixer.channel.3.toggle_mute"],
+            "Mute or Unmute Music"
+        );
+        assert_eq!(
+            titles["mixer.channel.3.toggle_mute.stream"],
+            "Mute or Unmute Music in the Stream Mix"
+        );
+        assert_eq!(
+            titles["mixer.mix.monitor.volume_up"],
+            "Turn the Monitor Mix Up"
+        );
+    }
+
+    #[test]
+    fn arguments_name_a_channel_or_a_mix() {
+        let find = |args: Value| {
+            let args = Invocation::with_args("x", args).parse_args::<Args>();
+            place(&args.map_err(|e| e.to_string())?, &config())
+        };
+        let all = |id| Ok(Place::Channel(ChannelId(id), None));
+        assert_eq!(find(json!({"channel": "music"})), all(3));
+        // An id goes before a name.
+        assert_eq!(find(json!({"channel": "3"})), all(3));
+        assert_eq!(find(json!({"channel": 12})), all(12));
+        assert_eq!(
+            find(json!({"channel": "Music", "mix": "stream"})),
+            Ok(Place::Channel(ChannelId(3), Some(MixId::Stream)))
+        );
+        assert_eq!(
+            find(json!({"mix": "monitor"})),
+            Ok(Place::Mix(MixId::Monitor))
+        );
+        for wrong in [
+            json!({}),
+            json!({"channel": "x"}),
+            json!({"chanel": "Music"}),
+        ] {
+            assert!(find(wrong).is_err());
+        }
+    }
+}

@@ -34,7 +34,7 @@ pub enum ExtError {
     #[error("the extension \"{0}\" is already installed")]
     AlreadyInstalled(String),
     /// The extension is part of the app.
-    #[error("\"{0}\" is built into rizzy-deck and cannot be installed over or removed")]
+    #[error("\"{0}\" is built into Rizzy Deck and cannot be installed over or removed")]
     BuiltIn(String),
     /// The extension is installed but does not run.
     #[error("the extension \"{0}\" is not enabled")]
@@ -59,7 +59,7 @@ pub enum ExtError {
     },
     /// This build runs no extension code of the kind the entry is.
     #[error(
-        "this build of rizzy-deck cannot run \"{entry}\": it was built without the `tsx` feature of deck-ext"
+        "this build of Rizzy Deck cannot run \"{entry}\": it was built without the `tsx` feature of deck-ext"
     )]
     NoRuntime {
         /// The manifest's entry.
@@ -128,7 +128,7 @@ pub enum ManifestError {
     Json(String),
     /// The manifest is written for another version of the format.
     #[error(
-        "manifest_version {found} is not supported (this rizzy-deck reads version {supported})"
+        "manifest_version {found} is not supported (this Rizzy Deck reads version {supported})"
     )]
     Version {
         /// The manifest's.

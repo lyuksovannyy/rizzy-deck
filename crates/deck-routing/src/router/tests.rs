@@ -1056,3 +1056,48 @@ fn a_toggle_sees_what_the_last_poll_has_not() {
     assert_eq!(microphone.toggle(), Ok(false));
     assert_eq!(microphone.adjust_volume(0.25), Ok(0.75));
 }
+
+#[test]
+fn the_desktop_is_what_plays_outside_the_channels() {
+    let fake = Fake::new();
+    let [game, ruled, manual] =
+        ["game", "ruled", "manual"].map(|name| fake.add(name, NodeClass::PlaybackStream));
+    fake.change(|g| {
+        for (id, name) in [(game, "Game"), (ruled, "Ruled"), (manual, "Manual")] {
+            g.nodes.get_mut(&id).unwrap().app.name = name.into();
+        }
+    });
+    let music = DeviceRef::Channel("music".into());
+    let config = RoutingConfig {
+        rules: vec![RoutingRule::playback("Ruled", music.clone())],
+        ..RoutingConfig::default()
+    };
+    let router = start(&fake, config);
+    assert!(!router.devices().contains_key(&DeckDevice::Desktop));
+    assert_eq!(reconfigure(&router, |c| c.desktop_device = true), []);
+    assert_eq!(fake.device_of(game), ["speakers", "test.desktop"]);
+    assert_eq!(fake.device_of(ruled), ["test.channel.music"]);
+    assert_eq!(fake.device_of(manual), ["speakers", "test.desktop"]);
+
+    // The mixer has it from now on.
+    router.move_stream(manual, Some(&music)).unwrap();
+    assert_eq!(router.reconcile(), []);
+    assert_eq!(fake.device_of(manual), ["test.channel.music"]);
+    router.move_stream(manual, None).unwrap();
+    assert_eq!(router.reconcile(), []);
+    assert_eq!(fake.device_of(manual), ["speakers", "test.desktop"]);
+
+    // What follows a default device that is a channel is in the mixer, too.
+    let system = DeviceRef::Channel("system".into());
+    reconfigure(&router, |c| c.default_sink = Some(system));
+    fake.change(|g| settle(g, game));
+    assert_eq!(router.reconcile(), []);
+    assert_eq!(fake.device_of(game), ["test.channel.system"]);
+
+    let ended = |c: &mut RoutingConfig| {
+        c.default_sink = None;
+        c.desktop_device = false;
+    };
+    assert_eq!(reconfigure(&router, ended), []);
+    assert!(!router.devices().contains_key(&DeckDevice::Desktop));
+}

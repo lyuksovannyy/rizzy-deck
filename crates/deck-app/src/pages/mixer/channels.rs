@@ -1,21 +1,19 @@
-//! All channels next to each other, and the two mixes at the end.
+//! All channels next to each other, and the mixes at the end.
 
 use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
 use super::meter::MeterView;
 use super::strip::{self, Strip, StripEvent, StripState, active_effects, source_name, sources};
-use super::widgets::{ask_name, report, text_button};
+use super::widgets::{ask_name, report};
 use crate::bridge;
 use crate::services::{ChainTarget, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, icon};
+use crate::ui::{EmptyState, Weight, icon, page_action};
 use deck_audio::{
     ChannelConfig, ChannelId, Endpoint, Meters, MixId, MixerConfig, MixerHandle, SoloScope,
     SourceConfig,
 };
 use deck_sunbird::DiscordSource;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,7 +29,7 @@ pub struct ShowEffects(pub ChainTarget);
 pub struct Channels {
     services: Services,
     strips: Vec<Entity<Strip>>,
-    masters: [Entity<Master>; 2],
+    masters: [Entity<Master>; MixId::COUNT],
     /// Which channel gets the keyboard once it exists.
     wanted_focus: Option<ChannelId>,
     /// The strip that had the keyboard when this was drawn last.
@@ -130,6 +128,7 @@ impl Channels {
         for (mix, level) in [
             (MixId::Monitor, levels.monitor),
             (MixId::Stream, levels.stream),
+            (MixId::Microphone, levels.microphone),
         ] {
             let view = self.mix_meter(mix, cx);
             view.update(cx, |view, cx| view.follow(level, now, cx));
@@ -169,7 +168,9 @@ impl Channels {
                 .map(|mixer| mixer.stream_status(Endpoint::Channel(channel.id)).state);
             let silenced = soloed && !channel.solo;
             let state = StripState {
-                silenced: [silenced, silenced && config.solo_scope == SoloScope::Both],
+                silenced: MixId::ALL.map(|mix| {
+                    silenced && (mix == MixId::Monitor || config.solo_scope == SoloScope::Both)
+                }),
                 solo_scope: config.solo_scope,
                 source: self.source_of(channel, route.as_deref(), mixer.as_ref()),
                 effects: active_effects(&self.services, ChainTarget::Channel(channel.id)),
@@ -267,7 +268,18 @@ impl Channels {
     fn add_input(&mut self, name: &str, source: SourceConfig, cx: &mut Context<Self>) {
         let mut channel = ChannelConfig::new(name, source);
         channel.icon = Some("mic".into());
+        // A call would hear itself in what the computer plays.
+        channel.to_microphone &= !self.is_loopback(&channel.source);
         self.add_channel(channel, cx);
+    }
+
+    fn is_loopback(&self, source: &SourceConfig) -> bool {
+        let SourceConfig::Device { device } = source else {
+            return false;
+        };
+        let devices = self.services.audio.foreign_devices();
+        let input = devices.resolve(deck_audio::Direction::Input, device);
+        input.is_some_and(|input| input.is_loopback)
     }
 
     /// Adds somebody of the Discord call.
@@ -281,7 +293,7 @@ impl Channels {
             self.services.notify.info(
                 format!("{} is in the mixer", source.info.name),
                 "You hear them from Discord already, so the channel is muted for you. The stream \
-                 gets it.",
+                 gets it, and the virtual microphone does not, or they would hear themselves.",
             );
         }
     }
@@ -307,21 +319,31 @@ impl Channels {
     }
 
     /// The button that adds a channel.
-    pub fn add_button(this: &Entity<Self>, compact: bool, cx: &App) -> impl IntoElement + use<> {
+    pub fn add_button(
+        this: &Entity<Self>,
+        weight: Weight,
+        compact: bool,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let weak = this.downgrade();
-        let button = match compact {
-            true => Button::new("add-channel")
-                .outline()
-                .small()
-                .icon(icon("plus", 14.0, cx.tokens().text_secondary))
-                .tooltip("Add channel")
-                .accessibility_label("Add channel"),
-            false => text_button("add-channel", Some("plus"), "Add channel", cx),
-        };
+        let button = page_action(
+            "add-channel",
+            "Add channel",
+            Some("plus"),
+            weight,
+            compact,
+            cx,
+        );
         button.dropdown_menu(move |menu, _, cx| match weak.upgrade() {
             Some(this) => Self::add_menu(&this, menu, cx),
             None => menu,
         })
+    }
+
+    /// The same for the header of the page, where it steps back while the empty page has it.
+    pub fn header_button(this: &Entity<Self>, compact: bool, cx: &App) -> impl IntoElement + use<> {
+        let weight = Weight::beside_empty(this.read(cx).is_bare(cx));
+        Self::add_button(this, weight, compact, cx)
     }
 
     fn add_menu(this: &Entity<Self>, menu: PopupMenu, cx: &mut Context<PopupMenu>) -> PopupMenu {
@@ -427,7 +449,7 @@ impl Channels {
                 "Add a channel for your microphone, or one that applications play into, to set \
                      what you hear and what your stream gets.",
             )
-            .action(Self::add_button(&cx.entity(), false, cx)),
+            .action(Self::add_button(&cx.entity(), Weight::Main, false, cx)),
         )
     }
 
@@ -460,7 +482,7 @@ impl Channels {
         let bare = self
             .is_bare(cx)
             .then(|| self.render_bare(cx).into_any_element());
-        let room = self.width - 2.0 * master::WIDTH;
+        let room = self.width - MixId::COUNT as f32 * master::WIDTH;
         let cut = cut_width(self.strips.len(), room);
         div()
             .size_full()

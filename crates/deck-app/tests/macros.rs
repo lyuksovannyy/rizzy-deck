@@ -424,7 +424,7 @@ fn the_list_is_searched_ordered_and_keeps_its_order(cx: &mut TestAppContext) {
     stage.click(cx, "macro-gamma");
     stage.press(cx, "delete");
     stage.saved(cx, "the deletion", |macros| macros.len() == 3);
-    stage.click(cx, "restore");
+    stage.click(cx, "undo-removal");
     assert_eq!(stage.names(cx), ["gamma", "beta", "beta copy", "alpha"]);
     stage.saved(cx, "the return", |macros| macros.len() == 4);
 

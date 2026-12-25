@@ -116,7 +116,7 @@ pub const fn ffmpeg_install_hint(platform: Platform) -> &'static str {
              `sudo apt install ffmpeg` or `sudo dnf install ffmpeg`."
         }
         Platform::Windows => {
-            "Install it with `winget install Gyan.FFmpeg` and restart rizzy-deck, or choose \
+            "Install it with `winget install Gyan.FFmpeg` and restart Rizzy Deck, or choose \
              ffmpeg.exe in the recorder settings."
         }
         Platform::MacOs => {

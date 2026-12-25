@@ -56,7 +56,7 @@ impl Item {
     const fn label(self) -> &'static str {
         match self {
             Self::Palette => "Show Palette",
-            Self::Window => "Open rizzy-deck",
+            Self::Window => "Open Rizzy Deck",
             Self::Quit => "Quit",
         }
     }

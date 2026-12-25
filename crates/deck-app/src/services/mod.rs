@@ -42,8 +42,10 @@ mod state;
 mod system;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
+pub(crate) use audio::put_file_aside;
 pub use audio::{
-    Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, Spectrum, tap_id,
+    Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, DESKTOP, Spectrum, TapStream,
+    tap_id,
 };
 pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
@@ -78,7 +80,7 @@ pub use system::Backends;
 
 use crate::cli::RemoteCommand;
 use deck_core::bus::Bus;
-use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
+use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingsStore};
@@ -206,6 +208,7 @@ impl Services {
         let diagnostics = Diagnostics::default();
         let defaults = SettingsStore::in_memory();
         register_sections(&settings, &defaults);
+        keybindings::adopt_soundpad_shortcuts(&settings);
 
         let shortcuts = Shortcuts::new(
             &settings,
@@ -223,11 +226,12 @@ impl Services {
             palette(settings.clone(), commands.clone(), &paths),
             &extensions,
         );
+        let media = Media::new(&settings, &diagnostics, &audio, &states);
         let services = Self {
             notify: Notifier::new(requests.clone()),
             soundpad: Soundpad::new(&settings, &diagnostics, &states),
-            media: Media::new(&settings, &diagnostics, &audio, &states),
-            camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &states),
+            camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
+            media,
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
@@ -330,7 +334,7 @@ impl Services {
         }
         if let Some(open) = audio {
             self.step(ServiceId::Audio, move |all| {
-                all.audio.start(&open, &all.lifecycle);
+                (all.audio).start(&open, &all.commands, &all.notify, &all.lifecycle);
             });
         }
         if let Some(open) = discord {
@@ -452,7 +456,7 @@ impl Services {
         log::error!("{service}: {problem}");
         let problem = format!("{service} did not start: {problem}");
         self.diagnostics.report(
-            Diagnostic::warning(service, "slow", problem).with_fix("Start rizzy-deck again."),
+            Diagnostic::warning(service, "slow", problem).with_fix("Start Rizzy Deck again."),
         );
     }
 
@@ -549,23 +553,27 @@ pub(crate) fn spawn(name: &str, job: impl FnOnce() + Send + 'static) -> Result<(
         .map_err(CommandError::failed)
 }
 
-/// The commands that switch the microphone, in the system and so for every program.
+/// How far one press of a volume shortcut moves the microphone's level.
+const MICROPHONE_STEP: f32 = 0.05;
+
+/// The commands for the microphone, which act in the system and so for every program.
 fn register_microphone(services: &Services) {
-    let register = |id: &str, title: &str, icon: &str, muted: Option<bool>| {
+    type Act = fn(&Routing) -> Result<String, RoutingServiceError>;
+    let register = |id: &str, title: &str, icon: &str, act: Act| {
         let command = Command::new(id, title)
-            .with_category("Audio")
+            .with_category(category::MIXER)
+            .with_subtitle("For every application")
             .with_icon(icon)
-            .with_keywords(["mic", "microphone", "mute", "silence"]);
+            .with_keywords(["mic", "microphone", "mute", "silence", "volume", "level"]);
         let (routing, notifier) = (services.routing.clone(), services.notify.clone());
         let handler = move |_: &_| {
             let (routing, notifier) = (routing.clone(), notifier.clone());
             spawn("microphone switch", move || {
-                let notice = match routing.mute_microphone(muted) {
-                    Ok(true) => Notice::new(Level::Info, "Microphone muted", ""),
-                    Ok(false) => Notice::new(Level::Info, "Microphone on", ""),
+                let notice = match act(&routing) {
+                    Ok(news) => Notice::new(Level::Info, news, ""),
                     Err(error) => Notice::new(
                         Level::Error,
-                        "The microphone could not be switched",
+                        "The microphone could not be changed",
                         error.to_string(),
                     ),
                 };
@@ -574,9 +582,40 @@ fn register_microphone(services: &Services) {
         };
         services.commands.register(command, Arc::new(handler));
     };
-    register("microphone.toggle_mute", "Toggle Microphone", "mic", None);
-    register("microphone.mute", "Mute Microphone", "mic-off", Some(true));
-    register("microphone.unmute", "Unmute Microphone", "mic", Some(false));
+    fn mute(routing: &Routing, muted: Option<bool>) -> Result<String, RoutingServiceError> {
+        let is_muted = routing.mute_microphone(muted)?;
+        Ok(if is_muted {
+            "Microphone muted"
+        } else {
+            "Microphone on"
+        }
+        .to_owned())
+    }
+    fn adjust(routing: &Routing, delta: f32) -> Result<String, RoutingServiceError> {
+        let level = routing.adjust_microphone(delta)?;
+        Ok(format!("Microphone at {:.0} %", level * 100.0))
+    }
+    register(
+        "microphone.toggle_mute",
+        "Toggle Microphone",
+        "mic",
+        |all| mute(all, None),
+    );
+    register("microphone.mute", "Mute Microphone", "mic-off", |all| {
+        mute(all, Some(true))
+    });
+    register("microphone.unmute", "Unmute Microphone", "mic", |all| {
+        mute(all, Some(false))
+    });
+    register("microphone.volume_up", "Turn Microphone Up", "mic", |all| {
+        adjust(all, MICROPHONE_STEP)
+    });
+    register(
+        "microphone.volume_down",
+        "Turn Microphone Down",
+        "mic",
+        |all| adjust(all, -MICROPHONE_STEP),
+    );
 }
 
 #[cfg(test)]

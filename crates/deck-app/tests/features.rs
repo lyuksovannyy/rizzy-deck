@@ -3,6 +3,7 @@
 use deck_capture::{PickTarget, SourceSpec};
 use deck_core::flume::Receiver;
 use deck_core::keys::Key;
+use deck_core::media::{SourceId, SourceInfo};
 use deck_core::shortcut::Shortcut;
 use deck_input::SimulatedEvent;
 use deck_macros::{Action, Macro};
@@ -13,6 +14,11 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, Render, TestAppContext,
     Window, div,
 };
+use rizzy_deck::pages::ai::AiPage;
+use rizzy_deck::pages::extensions::ExtensionsPage;
+use rizzy_deck::pages::macros::MacrosPage;
+use rizzy_deck::pages::mixer::MixerPage;
+use rizzy_deck::pages::recorder::RecorderPage;
 use rizzy_deck::pages::shortcuts::ShortcutsPage;
 use rizzy_deck::pages::{Page, PageEntry};
 use rizzy_deck::palette::PaletteView;
@@ -69,7 +75,7 @@ fn screens_windows_and_cameras_show_a_pattern() {
     assert_eq!((frame.width(), frame.height()), (320, 240));
     drop(window);
 
-    let picked = deck_core::media::SourceId::from("display:gone");
+    let picked = SourceId::from("display:gone");
     assert!(matches!(
         media.open_video(&picked).map(drop),
         Err(MediaError::NotFound(_))
@@ -125,12 +131,46 @@ fn the_virtual_camera_is_off_until_the_service_runs_and_then_a_pretended_one() {
         let frame = app.camera.last_frame();
         frame.is_some_and(|frame| (frame.width(), frame.height()) == (64, 32))
     });
+    // The camera that shows this picture is not to be in it, whatever name its device goes by.
+    let link = folder.path().join("camera-link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    let source = |id: &str| {
+        let spec = SourceSpec::Camera { id: id.into() };
+        deck_capture::CaptureSource {
+            info: SourceInfo::new(id, spec.kind(), "Rizzy Deck Camera"),
+            spec,
+            size: None,
+            formats: Vec::new(),
+        }
+    };
+    let ids = ["/dev/null", link.to_str().unwrap(), "/dev/zero"];
+    app.screens.list(ids.map(source).into(), Vec::new());
+    let media = &app.services.media;
+    media.refresh();
+    let is_listed = |id: &str| {
+        let sources = media.sources();
+        sources
+            .iter()
+            .any(|source| source.info.id.as_str().contains(id))
+    };
+    soon("the other camera", || is_listed("/dev/zero"));
+    if cfg!(unix) {
+        assert!(!is_listed("/dev/null") && !is_listed("camera-link"));
+        let own = VideoSource::Capture(SourceSpec::Camera {
+            id: "/dev/null".into(),
+        });
+        let opened = media.open_video_source(own).map(drop);
+        assert_eq!(opened, Err(MediaError::OwnCamera));
+    }
     app.camera.watch(2);
     assert_eq!(camera.status().unwrap().consumers, Some(2));
 
     app.camera.fail("unplugged");
     soon("the end", || !camera.is_on());
     assert!(!app.camera.is_open());
+    // It shows nothing any more.
+    assert!(is_listed("/dev/null"));
     let found = app.services.diagnostics.of(ServiceId::VirtualCamera);
     assert!(found[0].problem.contains("unplugged"));
 
@@ -426,4 +466,65 @@ fn a_macro_types_after_the_palette_is_gone(cx: &mut TestAppContext) {
             .events()
             .contains(&SimulatedEvent::Key(Key::H, false))
     });
+}
+
+// What every page has in common.
+
+/// Opens a page, looks at it once `ready` is there, and hands the window to `check`.
+fn on_page<P: Page, R>(
+    app: &mut Headless,
+    ready: &'static str,
+    cx: &mut TestAppContext,
+    check: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    let (_, window) = app.open_page::<P>(cx);
+    settle(cx, ready, |cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(ready).is_some()
+        })
+        .unwrap()
+    });
+    cx.update_window(window, |_, window, cx| check(window, cx))
+        .unwrap()
+}
+
+#[gpui_kit::test]
+fn every_page_that_cannot_work_offers_to_restart(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let backends = Backends {
+        recorder: false,
+        macros: None,
+        ai: None,
+        extensions: None,
+        ..app.backends()
+    };
+    app.run(backends).unwrap();
+    app.install(cx);
+    let requests = app.requests.clone();
+    let restart = |window: &mut Window, cx: &mut App| {
+        window.click("restart", cx);
+        // Before the application itself takes it.
+        assert!((requests.try_iter()).any(|request| matches!(request, Request::Restart)));
+    };
+    on_page::<RecorderPage, _>(&mut app, "unavailable", cx, restart);
+    on_page::<MacrosPage, _>(&mut app, "unavailable", cx, restart);
+    on_page::<ExtensionsPage, _>(&mut app, "unavailable", cx, restart);
+    on_page::<AiPage, _>(&mut app, "unavailable", cx, |window, cx| {
+        window.find("open-settings-file");
+        restart(window, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn the_views_of_a_page_are_always_at_the_same_place(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let at =
+        |id: &'static str| move |window: &mut Window, _: &mut App| window.find(id).bounds().origin;
+    let mixer = on_page::<MixerPage, _>(&mut app, "tabs", cx, at("tabs"));
+    let recorder = on_page::<RecorderPage, _>(&mut app, "recorder-view", cx, at("recorder-view"));
+    assert_eq!(mixer, recorder);
 }

@@ -247,7 +247,7 @@ fn first_that_opens<T>(
 pub(crate) fn no_backend() -> deck_core::platform::PlatformError {
     deck_core::platform::PlatformError::unsupported(
         "a virtual camera",
-        "rizzy-deck can provide one on Linux, Windows and macOS",
+        "Rizzy Deck can provide one on Linux, Windows and macOS",
     )
 }
 

@@ -93,6 +93,7 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let placeholder = format!("{}\u{2026}", placeholder.into());
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.subscribe(&search, |this, _, event, cx| match event {
             InputEvent::Change => {

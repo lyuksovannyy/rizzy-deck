@@ -196,7 +196,7 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        window.set_window_title("rizzy-deck palette");
+        window.set_window_title("Rizzy Deck palette");
         native_window::round_corners(window, radius::PANEL);
         theme::follow_system(window);
         let view = cx.new(|cx| PaletteView::new(window, cx));

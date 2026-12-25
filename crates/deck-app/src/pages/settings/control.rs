@@ -3,7 +3,7 @@
 use super::appearance;
 use crate::services::Services;
 use crate::theme::{self, ActiveTokens as _, text, u};
-use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, number};
+use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, number, percent};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, SettingDescriptor, SettingKind};
 use deck_core::shortcut::Shortcut;
@@ -903,7 +903,7 @@ impl SettingControl {
             SettingKind::Number { min, max, unit, .. }
                 if unit.is_empty() && *min >= 0.0 && *max <= 2.0 =>
             {
-                format!("{:.0} %", value * 100.0)
+                percent(value)
             }
             SettingKind::Number { unit, .. } => {
                 format!("{} {unit}", number(value)).trim_end().to_owned()

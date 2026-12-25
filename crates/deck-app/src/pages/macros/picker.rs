@@ -101,7 +101,8 @@ impl Picker {
         cx: &mut Context<Self>,
     ) -> Self {
         let label = label.into();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(label.clone()));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(format!("{label}\u{2026}")));
         cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.selected = 0;

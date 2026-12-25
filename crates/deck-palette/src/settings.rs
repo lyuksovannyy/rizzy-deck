@@ -216,7 +216,7 @@ fn descriptors(
         toggle(
             "show_commands",
             "Commands in palette",
-            "Find what rizzy-deck can do.",
+            "Find what Rizzy Deck can do.",
         ),
         toggle(
             "show_applications",

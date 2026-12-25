@@ -10,19 +10,18 @@ use crate::pages::settings::SettingControl;
 use crate::services::Services;
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ROW_INSET, SectionHeader, Segmented, icon};
+use crate::ui::{ROW_INSET, SectionHeader, Segmented, confirm, icon};
 use deck_ai::{
     AiSettings, BackendConfig, ChatEvent, ChatHandle, ChatRequest, CommandConfig, OpenAiConfig,
     OutputFormat, ProviderConfig, ToolAccess,
 };
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
-use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -497,24 +496,21 @@ impl ProvidersView {
     fn ask_to_remove_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
         let title = format!("Remove the key of {name}?");
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let view = view.clone();
-            dialog
-                .title(title.clone())
-                .description("You will need to enter it again.")
-                .ok_text("Remove Key")
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        // The button that had the focus goes away.
-                        let focus = this.focus.clone();
-                        window.defer(cx, move |window, cx| focus.focus(window, cx));
-                        this.remove_key(cx);
-                    });
-                    true
-                })
-        });
+        confirm(
+            title,
+            "You will need to enter it again.",
+            "Remove Key",
+            window,
+            cx,
+            move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    // The button that had the focus goes away.
+                    let focus = this.focus.clone();
+                    window.defer(cx, move |window, cx| focus.focus(window, cx));
+                    this.remove_key(cx);
+                });
+            },
+        );
     }
 
     fn remove_key(&mut self, cx: &mut Context<Self>) {
@@ -678,34 +674,31 @@ impl ProvidersView {
             "\u{201c}{}\u{201d} and its key will be removed. Conversations stay.",
             provider.title()
         );
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (view, id) = (view.clone(), id.clone());
-            dialog
-                .title("Remove this provider?")
-                .description(text.clone())
-                .ok_text("Remove Provider")
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        // The button that had the focus goes away with the form.
-                        let focus = this.focus.clone();
-                        window.defer(cx, move |window, cx| focus.focus(window, cx));
-                        this.remove_key(cx);
-                        this.form = None;
-                        this.hub.read(cx).change_settings(|settings| {
-                            settings.providers.retain(|config| config.id != id);
-                            if settings.default_provider == id {
-                                settings.default_provider.clear();
-                                settings.default_model.clear();
-                            }
-                        });
-                        this.hub
-                            .update(cx, |hub, cx| hub.go(Place::Providers(None), cx));
+        confirm(
+            "Remove this provider?",
+            text,
+            "Remove Provider",
+            window,
+            cx,
+            move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    // The button that had the focus goes away with the form.
+                    let focus = this.focus.clone();
+                    window.defer(cx, move |window, cx| focus.focus(window, cx));
+                    this.remove_key(cx);
+                    this.form = None;
+                    this.hub.read(cx).change_settings(|settings| {
+                        settings.providers.retain(|config| config.id != id);
+                        if settings.default_provider == id {
+                            settings.default_provider.clear();
+                            settings.default_model.clear();
+                        }
                     });
-                    true
-                })
-        });
+                    this.hub
+                        .update(cx, |hub, cx| hub.go(Place::Providers(None), cx));
+                });
+            },
+        );
     }
 
     /// A setting: what it is on the left, and its control on the right or, where there is no room,
@@ -1545,7 +1538,7 @@ impl Render for ProvidersView {
         self.narrow = page_width(window) < NARROW_BELOW;
         let hub = self.hub.read(cx);
         let content = if let Some((problem, fix)) = hub.problem() {
-            EmptyState::new("circle-alert", problem, fix).into_any_element()
+            super::unavailable(problem, fix)
         } else {
             let providers = hub.providers().to_vec();
             let mut rows = vec![self.defaults(cx)];

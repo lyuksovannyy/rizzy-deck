@@ -2,24 +2,26 @@
 //!
 //! The devices follow the "routing" section of the settings ([`RoutingConfig`]): an output for
 //! every mixer channel, "Rizzy Deck Stream", and the "Rizzy Deck Microphone" that other
-//! applications pick as their input. [`super::Audio`] records the channels and plays the stream mix
-//! into the microphone. What the microphone gets is linked to "Rizzy Deck Stream" as well, so that
-//! streaming software can record that output.
+//! applications pick as their input. [`super::Audio`] records the channels, plays its microphone mix
+//! into the microphone and its stream mix into "Rizzy Deck Stream", which streaming software records.
+//!
+//! The devices exist while the mixer runs. Without it nobody would hear an application that plays
+//! into a channel, so the applications go back to the real output for as long as it is off.
 //!
 //! The devices are removed when the application quits. After a crash the next start removes them.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
-use super::state::{ServiceError, ServiceId, Slot};
-use super::{Factory, Lifecycle, STOP_LIMIT};
+use super::state::{ServiceError, ServiceId, Slot, lock};
+use super::{AudioSettings, Factory, Lifecycle, STOP_LIMIT};
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
-    DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules, Node, Router,
-    RouterEvent, RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
+    DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
+    Node, Router, RouterEvent, RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Why something about the devices or the microphone did not work.
@@ -42,6 +44,30 @@ pub struct Routing {
     diagnostics: Diagnostics,
     events: Bus<RouterEvent>,
     graph_changes: Bus<()>,
+    demand: Arc<Mutex<Demand>>,
+}
+
+/// What the rest of the application needs of the devices, besides the settings.
+#[derive(Debug, Default)]
+struct Demand {
+    /// The mixer runs, so somebody records the channels.
+    mixer: bool,
+    /// How many [`DesktopCopy`] there are.
+    desktop: usize,
+}
+
+/// While one of these exists, so does an output with a copy of everything that plays outside of the
+/// mixer's channels. The applications go on playing where they do.
+pub(super) struct DesktopCopy {
+    routing: Routing,
+    /// The name of the input that records it.
+    pub monitor: String,
+}
+
+impl Drop for DesktopCopy {
+    fn drop(&mut self) {
+        self.routing.demand(|demand| demand.desktop -= 1);
+    }
 }
 
 impl Routing {
@@ -57,7 +83,61 @@ impl Routing {
             events: Bus::new(),
             // One message says it all, however many changes it stands for.
             graph_changes: Bus::with_capacity(1),
+            demand: Arc::default(),
         }
+    }
+
+    /// The settings, as far as they apply now.
+    fn config(&self, demand: &Demand) -> RoutingConfig {
+        let mut config: RoutingConfig = self.settings.get();
+        config.enabled &= demand.mixer;
+        config.desktop_device = demand.desktop > 0;
+        config
+    }
+
+    fn demand(&self, change: impl FnOnce(&mut Demand)) {
+        // Held until the router has it, so that the last change wins.
+        let mut demand = lock(&self.demand);
+        change(&mut demand);
+        if let Ok(router) = self.slot.get() {
+            let config = self.config(&demand);
+            if router.config() != config {
+                // The router reports each failure anew for the new configuration.
+                (self.diagnostics).replace(ServiceId::Routing, "failed:", Vec::new());
+                router.set_config(config);
+            }
+        }
+    }
+
+    /// Creates the devices when the mixer runs, and removes them when it does not.
+    pub(super) fn follow_mixer(&self, runs: bool) {
+        self.demand(|demand| demand.mixer = runs);
+    }
+
+    /// Asks for the copy of what plays outside of the mixer. `None` where the system cannot send a
+    /// sound to two outputs, or where the devices are switched off.
+    pub(super) fn copy_desktop(&self) -> Option<DesktopCopy> {
+        let router = self.slot.get().ok()?;
+        let capabilities = router.backend().capabilities();
+        if !(capabilities.port_links && capabilities.virtual_sinks) {
+            return None;
+        }
+        let mut name = None;
+        self.demand(|demand| {
+            demand.desktop += 1;
+            let specs = self.config(demand).device_specs(DEFAULT_NAMESPACE);
+            let mut specs = specs.into_iter();
+            name = specs.find_map(|(device, spec)| {
+                (device == DeckDevice::Desktop).then(|| format!("{}.monitor", spec.name))
+            });
+            if name.is_none() {
+                demand.desktop -= 1;
+            }
+        });
+        Some(DesktopCopy {
+            routing: self.clone(),
+            monitor: name?,
+        })
     }
 
     pub(super) fn start(
@@ -69,8 +149,14 @@ impl Routing {
         self.slot.starting();
         // Before the configuration is read, so that no change falls in between.
         let changes = self.settings.subscribe();
+        let config = {
+            let mut demand = lock(&self.demand);
+            // The mixer starts next and says so if it cannot.
+            demand.mixer = self.settings.get::<AudioSettings>().enabled;
+            self.config(&demand)
+        };
         let router = open().and_then(|backend| {
-            Router::start(backend, self.settings.get(), RouterOptions::for_app(paths))
+            Router::start(backend, config, RouterOptions::for_app(paths))
                 .map_err(|error| ServiceError::unavailable(ServiceId::Routing, error))
         });
         let router = match router {
@@ -85,7 +171,6 @@ impl Routing {
         let graph = router.backend().subscribe();
         // What failed before the subscription.
         self.report(router.reconcile().iter());
-        self.link_stream(&router);
         if !self.slot.ready(Arc::new(router)) {
             return;
         }
@@ -135,17 +220,8 @@ impl Routing {
                 .wait();
             match next {
                 Next::Event(event) => {
-                    match &event {
-                        RouterEvent::DeviceCreated(DeckDevice::Stream, _)
-                        | RouterEvent::DeviceCreated(DeckDevice::MicrophoneFeed, _) => {
-                            if let Ok(router) = self.slot.get() {
-                                self.link_stream(&router);
-                            }
-                        }
-                        RouterEvent::Failed { action, error } => {
-                            self.diagnostics.report(failure(action, error));
-                        }
-                        _ => {}
+                    if let RouterEvent::Failed { action, error } = &event {
+                        self.diagnostics.report(failure(action, error));
                     }
                     self.events.publish(event);
                 }
@@ -153,13 +229,7 @@ impl Routing {
                     for _ in graph.try_iter() {}
                     self.graph_changes.publish(());
                 }
-                Next::Settings(section) if section == RoutingConfig::NAME => {
-                    if let Ok(router) = self.slot.get() {
-                        // The router reports each failure anew for the new configuration.
-                        (self.diagnostics).replace(ServiceId::Routing, "failed:", Vec::new());
-                        router.set_config(self.settings.get());
-                    }
-                }
+                Next::Settings(section) if section == RoutingConfig::NAME => self.demand(|_| {}),
                 Next::Settings(_) => {}
                 Next::End => break,
             }
@@ -170,34 +240,6 @@ impl Routing {
         for error in errors {
             let action = "set up the audio devices";
             self.diagnostics.report(failure(action, error));
-        }
-    }
-
-    /// Lets the stream output carry what the microphone gets.
-    fn link_stream(&self, router: &Router) {
-        let backend = router.backend();
-        if !backend.capabilities().port_links {
-            return;
-        }
-        let devices = router.devices();
-        let node = |device| devices.get(&device).map(|device| device.node);
-        let (Some(feed), Some(stream)) =
-            (node(DeckDevice::MicrophoneFeed), node(DeckDevice::Stream))
-        else {
-            return;
-        };
-        // The ports of a new device follow a moment after it.
-        let until = Instant::now() + Duration::from_secs(2);
-        loop {
-            match backend.link_nodes(feed, stream) {
-                Ok(()) => return,
-                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-                Err(error) => {
-                    let action = "send the stream mix to the stream output";
-                    self.diagnostics.report(failure(action, &error));
-                    return;
-                }
-            }
         }
     }
 
@@ -268,6 +310,12 @@ impl Routing {
         })
     }
 
+    /// Makes the default microphone louder or quieter by `delta`, where 1.0 is its whole range.
+    /// Returns the level it has now.
+    pub fn adjust_microphone(&self, delta: f32) -> Result<f32, RoutingServiceError> {
+        self.with_microphone(|microphone| microphone.adjust_volume(delta))
+    }
+
     /// Sets the microphone to `level` for the applications that the rules allow and silences it for
     /// the others: those that record from the default microphone, and from the deck's own. Returns
     /// how many there are.
@@ -321,7 +369,7 @@ fn failure(action: &str, error: &RoutingError) -> Diagnostic {
              the devices off in Settings.",
         ),
         RoutingError::NameTaken { .. } => {
-            diagnostic.with_fix("Close the other rizzy-deck that uses these devices.")
+            diagnostic.with_fix("Close the other Rizzy Deck that uses these devices.")
         }
         _ => diagnostic,
     }

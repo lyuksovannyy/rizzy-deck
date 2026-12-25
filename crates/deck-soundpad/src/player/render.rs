@@ -116,6 +116,11 @@ impl Tap {
         self.voice.control() == Control::Pause
     }
 
+    /// Whether time passes for it: it plays, or is still fading out.
+    fn is_running(&self) -> bool {
+        !self.dead && (!self.is_paused() || (self.started && self.fade > 0.0))
+    }
+
     /// Adds up to `mix.len() / 2` frames to `mix`; `false` when the voice is over here.
     fn mix(&mut self, mix: &mut [f32], scratch: &mut [f32], ramps: Ramps) -> bool {
         // Read once: a second read could disagree with the first.
@@ -336,6 +341,13 @@ impl Renderer {
     /// converted with cubic interpolation.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Whether a voice was playing after the last [`Self::render`], be it a silent part of its sound.
+    /// Paused voices do not count. While this is false, calling [`Self::render`] less often than in
+    /// real time slows nothing down.
+    pub fn is_playing(&self) -> bool {
+        self.taps.iter().any(Tap::is_running)
     }
 
     /// Fills `out` with the mix of every voice of this target and returns how many voices play.

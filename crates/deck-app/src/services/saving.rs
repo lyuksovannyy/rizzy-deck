@@ -31,7 +31,7 @@ pub(super) fn save(services: &Services) -> bool {
             let problem = format!("The settings are not saved: {error}");
             diagnostics.report(
                 Diagnostic::warning(ServiceId::Settings, SAVE, problem.as_str()).with_fix(
-                    "Your changes work until rizzy-deck quits. Make room on the disk or allow \
+                    "Your changes work until Rizzy Deck quits. Make room on the disk or allow \
                      writing to that folder; saving is tried again every minute.",
                 ),
             );
@@ -93,7 +93,7 @@ pub(super) fn follow(services: &Services, cx: &mut App) {
             cx.show_system_notification(SystemNotification {
                 tag: SAVE.into(),
                 title: "Your last settings are lost".into(),
-                body: "rizzy-deck quit and could not save them. The log says why.".into(),
+                body: "Rizzy Deck quit and could not save them. The log says why.".into(),
                 actions: Vec::new(),
             });
         }

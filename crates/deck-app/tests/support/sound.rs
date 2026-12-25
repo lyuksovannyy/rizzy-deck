@@ -64,6 +64,25 @@ impl Backend for FakeAudio {
                 name: "Rizzy Deck Microphone Feed".into(),
                 ..device("", "", Direction::Output, false)
             },
+            DeviceInfo {
+                id: DeviceId::new(format!("pulseaudio:{NAMESPACE}.stream")),
+                name: "Rizzy Deck Stream".into(),
+                ..device("", "", Direction::Output, false)
+            },
+            DeviceInfo {
+                id: DeviceId::new(format!("pulseaudio:{NAMESPACE}.microphone")),
+                name: "Rizzy Deck Microphone".into(),
+                ..device("", "", Direction::Input, false)
+            },
+            DeviceInfo {
+                is_loopback: true,
+                ..device(
+                    "headphones",
+                    "Monitor of Headphones",
+                    Direction::Input,
+                    false,
+                )
+            },
         ];
         // What applications play into the channels comes back from these.
         devices.extend(CHANNELS.map(|(id, name, _)| DeviceInfo {

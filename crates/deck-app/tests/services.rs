@@ -739,3 +739,18 @@ fn a_notice_reaches_a_window_or_the_system(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(toasts(cx), 1, "the second takes the place of the first");
 }
+
+#[test]
+fn quitting_does_not_wait_for_sounds_that_end_later() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    // As the channels of a Discord call do, until Discord stops, after the capture has.
+    let sound = app.services.media.open_audio(&"mixer:stream".into());
+    let sound = sound.unwrap();
+    let start = std::time::Instant::now();
+    let stopped = app.services.shutdown();
+    let took = start.elapsed();
+    assert!(stopped.iter().all(|service| service.in_time), "{stopped:?}");
+    assert!(took < Duration::from_secs(3), "it took {took:?}");
+    drop(sound);
+}

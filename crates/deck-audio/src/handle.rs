@@ -1,8 +1,8 @@
 //! Controlling the mixer from any thread.
 
 use crate::config::{
-    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, SoloScope, SourceConfig,
-    sanitize_channel,
+    ChannelConfig, ChannelId, MAX_CHANNELS, MixConfig, MixId, MixerConfig, SendConfig, SoloScope,
+    SourceConfig, sanitize_channel,
 };
 use crate::device::{DeviceId, DeviceList, DeviceSelection, Direction};
 use crate::error::AudioError;
@@ -21,7 +21,7 @@ use deck_core::flume;
 use deck_core::media::AudioFormat;
 use parking_lot::Mutex;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 
 /// How long a command waits for the mix thread to make room.
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+/// The ids of [captures](MixerHandle::capture_device) count down from here, far from those of
+/// channels.
+const FIRST_CAPTURE: u64 = u64::MAX - 1;
 
 /// Something the engine opens a device for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,7 +127,7 @@ pub enum AudioEvent {
 /// What a device stream is doing.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum StreamState {
-    /// No device is selected.
+    /// No device is selected, or nobody needs it at the moment.
     #[default]
     Idle,
     /// The device is missing, or opening it failed; the text says which. The engine keeps trying.
@@ -165,6 +168,8 @@ pub struct Meters {
     pub monitor: Meter,
     /// What the audience gets.
     pub stream: Meter,
+    /// What the virtual microphone carries.
+    pub microphone: Meter,
 }
 
 /// What the mix thread says about itself.
@@ -193,10 +198,16 @@ struct Control {
     config: MixerConfig,
     channels: HashMap<ChannelId, ChannelRuntime>,
     endpoints: HashMap<Endpoint, EndpointRuntime>,
-    mix_generation: [u64; 2],
-    mix_processor_latency: [Arc<AtomicU32>; 2],
+    mix_generation: [u64; MixId::COUNT],
+    mix_processor_latency: [Arc<AtomicU32>; MixId::COUNT],
     /// Live taps by id.
     taps: HashMap<u64, TapPoint>,
+    /// Devices recorded past the mixer, by the hidden channel each has in the graph.
+    captures: HashMap<ChannelId, DeviceSelection>,
+    /// The mixes nobody listens to, and the channels nobody plays into.
+    unused: HashSet<Endpoint>,
+    /// Whether somebody looks at the meters.
+    metering: bool,
     next_id: u64,
     /// Things from the mix thread that are dropped once the lock is released, since dropping a
     /// processor runs foreign code.
@@ -205,7 +216,7 @@ struct Control {
 
 pub(crate) struct Shared {
     control: Mutex<Control>,
-    pub mix_meters: [Arc<MeterCell>; 2],
+    pub mix_meters: [Arc<MeterCell>; MixId::COUNT],
     pub engine: EngineStats,
     pub format: AudioFormat,
     pub block_frames: usize,
@@ -232,7 +243,7 @@ pub struct MixerHandle {
 impl MixerHandle {
     pub(crate) fn new(
         queues: ControlQueues,
-        mix_meters: [Arc<MeterCell>; 2],
+        mix_meters: [Arc<MeterCell>; MixId::COUNT],
         format: AudioFormat,
         block_frames: usize,
         wake: flume::Sender<()>,
@@ -248,9 +259,12 @@ impl MixerHandle {
                     config,
                     channels: HashMap::new(),
                     endpoints: HashMap::new(),
-                    mix_generation: [0; 2],
+                    mix_generation: [0; MixId::COUNT],
                     mix_processor_latency: Default::default(),
                     taps: HashMap::new(),
+                    captures: HashMap::new(),
+                    unused: HashSet::new(),
+                    metering: true,
                     next_id: 1,
                     trash: Vec::new(),
                 }),
@@ -434,23 +448,18 @@ impl MixerHandle {
             .channel(id)
             .ok_or(AudioError::UnknownChannel(id))?;
         let (old, other) = (channel.send(mix), channel.send(mix.other()));
-        control.set(id, ChannelParam::Fader(mix, db_to_gain(db)), |channel| {
-            channel.send_mut(mix).gain_db = db
-        })?;
+        control.set_fader(id, mix.fader(), db)?;
         if control.config.channel(id).is_some_and(|c| c.linked) {
-            let mix = mix.other();
             let db = check_db(other.gain_db + db - old.gain_db)?;
-            control.set(id, ChannelParam::Fader(mix, db_to_gain(db)), |channel| {
-                channel.send_mut(mix).gain_db = db
-            })?;
+            control.set_fader(id, mix.other(), db)?;
         }
         Ok(())
     }
 
-    /// Takes the channel out of one mix and leaves the other alone.
+    /// Takes the channel out of one mix and leaves the others alone.
     pub fn set_send_muted(&self, id: ChannelId, mix: MixId, muted: bool) -> Result<(), AudioError> {
         self.set(id, ChannelParam::SendMuted(mix, muted), |channel| {
-            channel.send_mut(mix).muted = muted;
+            channel.set_send_muted(mix, muted);
         })
     }
 
@@ -588,21 +597,78 @@ impl MixerHandle {
         {
             return Err(AudioError::UnknownChannel(id));
         }
+        let tap = control.add_tap(point, &self.shared)?;
+        drop(control);
+        // A device that was closed because nobody needed it may be needed now.
+        self.wake();
+        Ok(tap)
+    }
+
+    /// Records an input device without a channel: it is in no mix, not in [`Self::config`] and has no
+    /// meter. The device is closed when the tap is dropped.
+    ///
+    /// With [`DeviceSelection::DefaultLoopback`] that is everything the default output plays.
+    pub fn capture_device(&self, device: DeviceSelection) -> Result<Tap, AudioError> {
+        let mut control = self.shared.control.lock();
+        let ids = (0..).map(|n| ChannelId(FIRST_CAPTURE - n));
+        let mut free = ids.filter(|id| {
+            !control.channels.contains_key(id) && control.config.channel(*id).is_none()
+        });
+        let Some(id) = free.next() else {
+            return Err(AudioError::LimitReached {
+                what: "captures",
+                limit: MAX_TAPS,
+            });
+        };
+        drop(free);
         if control.taps.len() >= MAX_TAPS {
             return Err(AudioError::LimitReached {
                 what: "taps",
                 limit: MAX_TAPS,
             });
         }
-        let id = control.next_id();
-        let (writer, reader, tap) = tap(id, point, self.shared.format, self.shared.block_frames);
-        control.send(Command::AddTap(Box::new(writer)))?;
-        self.shared
-            .tap_readers
-            .send(reader)
-            .map_err(|_| AudioError::EngineStopped)?;
-        control.taps.insert(id, point);
-        Ok(tap)
+        let silent = SendConfig {
+            muted: true,
+            ..SendConfig::default()
+        };
+        let config = ChannelConfig {
+            id,
+            monitor: silent,
+            stream: silent,
+            ..ChannelConfig::default()
+        };
+        control.start_channel(&config, &self.shared)?;
+        control.captures.insert(id, device);
+        let tap = control.add_tap(TapPoint::ChannelPreFader(id), &self.shared);
+        if tap.is_err() {
+            control.end_capture(id);
+        }
+        drop(control);
+        self.wake();
+        tap
+    }
+
+    /// Says whether anybody listens to what a mix is played to, or plays into the device of a channel.
+    /// Without word the engine assumes so. The inputs of a mix nobody listens to are closed after some
+    /// seconds, so that the microphone is not open for nothing.
+    pub fn set_in_use(&self, endpoint: Endpoint, in_use: bool) {
+        let mut control = self.shared.control.lock();
+        let changed = match in_use {
+            true => control.unused.remove(&endpoint),
+            false => control.unused.insert(endpoint),
+        };
+        drop(control);
+        if changed {
+            self.wake();
+        }
+    }
+
+    /// Says whether somebody looks at the meters, which show nothing of a closed input. True at first.
+    pub fn set_metering(&self, metering: bool) {
+        let old = std::mem::replace(&mut self.shared.control.lock().metering, metering);
+        if old != metering {
+            self.wake();
+        }
     }
 
     /// The levels right now. Cheap enough to call for every frame drawn.
@@ -619,6 +685,7 @@ impl MixerHandle {
             channels: channels.collect(),
             monitor: self.shared.mix_meters[0].load(),
             stream: self.shared.mix_meters[1].load(),
+            microphone: self.shared.mix_meters[2].load(),
         }
     }
 
@@ -709,6 +776,50 @@ impl std::fmt::Debug for MixerHandle {
 }
 
 impl Control {
+    fn add_tap(&mut self, point: TapPoint, shared: &Shared) -> Result<Tap, AudioError> {
+        if self.taps.len() >= MAX_TAPS {
+            return Err(AudioError::LimitReached {
+                what: "taps",
+                limit: MAX_TAPS,
+            });
+        }
+        let id = self.next_id();
+        let (writer, reader, tap) = tap(id, point, shared.format, shared.block_frames);
+        self.send(Command::AddTap(Box::new(writer)))?;
+        shared
+            .tap_readers
+            .send(reader)
+            .map_err(|_| AudioError::EngineStopped)?;
+        self.taps.insert(id, point);
+        Ok(tap)
+    }
+
+    /// Whether anybody gets what is in this mix.
+    fn is_heard(&self, mix: MixId) -> bool {
+        let has_device = self.config.mix(mix).device != DeviceSelection::None;
+        has_device && !self.unused.contains(&Endpoint::Mix(mix))
+            || self.taps.values().any(|point| *point == TapPoint::Mix(mix))
+    }
+
+    /// Whether anybody gets what a channel's device records. A muted channel counts, because the
+    /// first word after a push-to-talk key would be lost otherwise.
+    fn is_needed(&self, channel: &ChannelConfig) -> bool {
+        if self.unused.contains(&Endpoint::Channel(channel.id)) {
+            return false;
+        }
+        let is_tapped = || (self.taps.values()).any(|point| point.channel() == Some(channel.id));
+        let is_heard = |mix| !channel.send(mix).muted && self.is_heard(mix);
+        self.metering || is_tapped() || MixId::ALL.into_iter().any(is_heard)
+    }
+
+    fn end_capture(&mut self, id: ChannelId) {
+        if self.captures.remove(&id).is_some() {
+            self.channels.remove(&id);
+            // Fails only when there is no mix thread left to tell.
+            let _ = self.send(Command::RemoveChannel(id));
+        }
+    }
+
     fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -762,6 +873,15 @@ impl Control {
         Ok(())
     }
 
+    /// Moves the fader for `mix`, and every other mix that follows it.
+    fn set_fader(&mut self, id: ChannelId, mix: MixId, db: f32) -> Result<(), AudioError> {
+        for follower in MixId::ALL.into_iter().filter(|m| m.fader() == mix) {
+            let param = ChannelParam::Fader(follower, db_to_gain(db));
+            self.set(id, param, |channel| channel.set_gain(mix, db))?;
+        }
+        Ok(())
+    }
+
     fn add_channel(
         &mut self,
         config: ChannelConfig,
@@ -777,6 +897,14 @@ impl Control {
                 limit: MAX_CHANNELS,
             });
         }
+        self.start_channel(&config, shared)?;
+        self.config.reserve_id(config.id);
+        self.config.channels.insert(index, config);
+        Ok(())
+    }
+
+    /// Puts a channel into the graph.
+    fn start_channel(&mut self, config: &ChannelConfig, shared: &Shared) -> Result<(), AudioError> {
         let runtime = ChannelRuntime {
             meter: Arc::default(),
             processor_latency: Arc::default(),
@@ -799,8 +927,6 @@ impl Control {
         });
         self.send(Command::AddChannel(Box::new(channel)))?;
         self.channels.insert(config.id, runtime);
-        self.config.reserve_id(config.id);
-        self.config.channels.insert(index, config);
         Ok(())
     }
 
@@ -810,6 +936,7 @@ impl Control {
         self.channels.remove(&id);
         self.config.channels.retain(|channel| channel.id != id);
         self.taps.retain(|_, point| point.channel() != Some(id));
+        self.unused.remove(&Endpoint::Channel(id));
         Ok(())
     }
 
@@ -821,12 +948,17 @@ impl Control {
             ChannelParam::InputGain(db_to_gain(new.input_gain_db)),
             ChannelParam::Muted(new.muted),
             ChannelParam::Solo(new.solo),
-            ChannelParam::Fader(MixId::Monitor, db_to_gain(new.monitor.gain_db)),
-            ChannelParam::Fader(MixId::Stream, db_to_gain(new.stream.gain_db)),
-            ChannelParam::SendMuted(MixId::Monitor, new.monitor.muted),
-            ChannelParam::SendMuted(MixId::Stream, new.stream.muted),
         ] {
             self.send(Command::Channel(id, param))?;
+        }
+        for mix in MixId::ALL {
+            let send = new.send(mix);
+            for param in [
+                ChannelParam::Fader(mix, db_to_gain(send.gain_db)),
+                ChannelParam::SendMuted(mix, send.muted),
+            ] {
+                self.send(Command::Channel(id, param))?;
+            }
         }
         *self.config_mut(id)? = new.clone();
         Ok(())
@@ -904,26 +1036,34 @@ pub(crate) enum StreamEnd {
 
 /// The device thread's view.
 impl Shared {
-    /// Every device stream that should exist.
-    pub fn wanted(&self) -> Vec<Wanted> {
+    /// Every device stream that is asked for, and whether it is needed now.
+    pub fn wanted(&self) -> Vec<(Wanted, bool)> {
         let control = self.control.lock();
         let channels = control.config.channels.iter().filter_map(|channel| {
             let SourceConfig::Device { device } = &channel.source else {
                 return None;
             };
-            Some((Endpoint::Channel(channel.id), device.clone()))
+            let needed = control.is_needed(channel);
+            Some((Endpoint::Channel(channel.id), device.clone(), needed))
         });
-        let mixes =
-            MixId::ALL.map(|mix| (Endpoint::Mix(mix), control.config.mix(mix).device.clone()));
+        let captures = control.captures.iter();
+        let captures = captures.map(|(id, device)| (Endpoint::Channel(*id), device.clone(), true));
+        // An output that is silent costs next to nothing, and its state is worth knowing.
+        let mixes = MixId::ALL.map(|mix| {
+            let device = control.config.mix(mix).device.clone();
+            (Endpoint::Mix(mix), device, true)
+        });
         channels
+            .chain(captures)
             .chain(mixes)
-            .filter(|(_, selection)| *selection != DeviceSelection::None)
-            .filter_map(|(endpoint, selection)| {
-                Some(Wanted {
+            .filter(|(_, selection, _)| *selection != DeviceSelection::None)
+            .filter_map(|(endpoint, selection, needed)| {
+                let wanted = Wanted {
                     endpoint,
                     selection,
                     generation: control.generation(endpoint)?,
-                })
+                };
+                Some((wanted, needed))
             })
             .collect()
     }
@@ -1008,8 +1148,11 @@ impl Shared {
     /// Ends a tap nobody listens to.
     pub fn remove_tap(&self, id: u64) {
         let mut control = self.control.lock();
-        control.taps.remove(&id);
+        let point = control.taps.remove(&id);
         let _ = control.send(Command::RemoveTap(id));
+        if let Some(id) = point.and_then(TapPoint::channel) {
+            control.end_capture(id);
+        }
     }
 
     /// The clip counters of every meter.
@@ -1018,6 +1161,7 @@ impl Shared {
         let channels = control
             .channels
             .iter()
+            .filter(|(id, _)| !control.captures.contains_key(id))
             .map(|(id, channel)| (MeterPoint::Channel(*id), channel.meter.load().clipped));
         let mixes = MixId::ALL.map(|mix| {
             let meter = &self.mix_meters[mix.index()];

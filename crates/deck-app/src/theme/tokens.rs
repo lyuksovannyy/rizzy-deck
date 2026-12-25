@@ -248,7 +248,8 @@ impl Tokens {
         theme.switch = self.control_off;
         // The one color for both states: the track is as strong as the accent when it is off.
         theme.switch_thumb = self.on_accent;
-        theme.slider_bar = self.accent;
+        // Quiet, for the accent to say what is selected or plays.
+        theme.slider_bar = self.text_secondary;
         theme.slider_thumb = white;
 
         theme.list = clear;

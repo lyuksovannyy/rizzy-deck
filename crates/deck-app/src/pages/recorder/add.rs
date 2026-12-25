@@ -488,7 +488,7 @@ impl RecorderPage {
             Ok(Status::Incompatible { message }) => note(
                 id,
                 Tone::Problem,
-                "The Sunbird plugin does not fit this version of rizzy-deck.",
+                "The Sunbird plugin does not fit this version of Rizzy Deck.",
                 Some(message.into()),
                 None,
                 cx,
@@ -523,7 +523,7 @@ impl RecorderPage {
                 note(id, Tone::Problem, problem, fix, None, cx)
             }
             Err(crate::services::ServiceError::Stopped(_)) => hint(
-                "Discord sources have stopped. Restart rizzy-deck to use them.",
+                "Discord sources have stopped. Restart Rizzy Deck to use them.",
                 cx,
             ),
         };
@@ -558,7 +558,7 @@ fn plugin_steps(cx: &App) -> AnyElement {
         .flex_col()
         .gap(u(8.0))
         .text_size(u(text::SMALL))
-        .child(number("1.", "Run this in the folder of rizzy-deck."))
+        .child(number("1.", "Run this in the folder of Rizzy Deck."))
         .child(commands([PLUGIN_COMMAND.into()], cx))
         .child(div().flex().child(copy_button(
             "copy-plugin",

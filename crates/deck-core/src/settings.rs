@@ -886,7 +886,7 @@ impl Section for General {
             |key, title| SettingDescriptor::new(Self::NAME, key, title, SettingKind::Toggle);
         vec![
             toggle("launch_at_login", "Launch at login")
-                .with_description("Start rizzy-deck when you sign in.")
+                .with_description("Start Rizzy Deck when you sign in.")
                 .with_keywords(["autostart", "startup", "boot"]),
             toggle("start_minimized", "Start minimized")
                 .with_description("Start in the tray without opening the window.")

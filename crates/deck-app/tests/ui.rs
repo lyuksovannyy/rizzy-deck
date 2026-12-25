@@ -462,6 +462,12 @@ fn the_engine_runs_commands_and_changes_settings(cx: &mut TestAppContext) {
     assert_eq!(runs.len(), 1);
 
     let (view, window) = open_palette(cx);
+    // It is in front of everything until the user wants it to be forgotten.
+    assert_eq!(selected(cx, &view), "command:test.frobnicate");
+    press(cx, window, &[mod_key!("k"), "down", "down", "enter"]);
+    let found = services.finder.engine().query("");
+    let recent = deck_palette::item::Section::Recent;
+    assert!(found.items.iter().all(|item| item.section != recent));
     type_text(cx, window, "close to tray");
     assert_eq!(selected(cx, &view), "setting:general.close_to_tray");
     let before = services.settings.get::<General>().close_to_tray;

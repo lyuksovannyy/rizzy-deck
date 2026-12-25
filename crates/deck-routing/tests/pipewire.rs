@@ -4,11 +4,11 @@
 //! of someone who is listening to something:
 //!
 //! ```sh
-//! cargo test -p deck-routing --test pipewire -- --ignored
+//! cargo test -p deck-routing --test pipewire -- --ignored --skip private_
 //! ```
 //!
-//! The ones that change the default devices, mute the microphone or touch every application do
-//! nothing there. They need the throwaway session of a script:
+//! The ones that change the default devices, mute the microphone or touch every application fail
+//! there. They need the throwaway session of a script:
 //!
 //! ```sh
 //! crates/deck-routing/tests/private-pipewire.sh \
@@ -35,13 +35,16 @@ fn options(namespace: &str) -> RouterOptions {
     }
 }
 
-/// Whether this is the throwaway session.
-fn is_private() -> bool {
-    let private = std::env::var_os("RIZZY_PRIVATE_PIPEWIRE").is_some();
-    if !private {
-        eprintln!("skipped: run it with tests/private-pipewire.sh");
-    }
-    private
+/// Fails outside of the throwaway session: a test that did nothing must not look like one that
+/// passed.
+#[track_caller]
+fn require_private() {
+    assert!(
+        std::env::var_os("RIZZY_PRIVATE_PIPEWIRE").is_some(),
+        "this test changes the audio session, so it runs only in one of its own:\n  \
+         crates/deck-routing/tests/private-pipewire.sh cargo test -p deck-routing --test pipewire \
+         -- --ignored --test-threads 1"
+    );
 }
 
 #[track_caller]
@@ -337,9 +340,7 @@ fn mistakes_are_errors() {
 #[test]
 #[ignore = "needs the session of private-pipewire.sh"]
 fn private_defaults_are_set_and_restored() {
-    if !is_private() {
-        return;
-    }
+    require_private();
     let dir = tempfile::tempdir().unwrap();
     let silence = dir.path().join("silence.raw");
     write_sine(&silence, 440.0, 0.0, 20.0);
@@ -399,9 +400,7 @@ fn private_defaults_are_set_and_restored() {
 #[test]
 #[ignore = "needs the session of private-pipewire.sh"]
 fn private_microphone_rules_and_automatic_modes() {
-    if !is_private() {
-        return;
-    }
+    require_private();
     let dir = tempfile::tempdir().unwrap();
     let silence = dir.path().join("silence.raw");
     write_sine(&silence, 440.0, 0.0, 30.0);
@@ -510,9 +509,7 @@ fn names_of(graph: &Graph, stream: NodeId) -> Vec<String> {
 #[test]
 #[ignore = "needs the session of private-pipewire.sh"]
 fn private_streams_stay_on_their_channels() {
-    if !is_private() {
-        return;
-    }
+    require_private();
     let dir = tempfile::tempdir().unwrap();
     let silence = dir.path().join("silence.raw");
     write_sine(&silence, 440.0, 0.0, 60.0);
@@ -580,9 +577,7 @@ fn private_streams_stay_on_their_channels() {
 #[test]
 #[ignore = "needs the session of private-pipewire.sh"]
 fn private_a_stream_without_links_holds_nothing_up() {
-    if !is_private() {
-        return;
-    }
+    require_private();
     let dir = tempfile::tempdir().unwrap();
     let silence = dir.path().join("silence.raw");
     write_sine(&silence, 440.0, 0.0, 30.0);
@@ -614,9 +609,7 @@ fn private_a_stream_without_links_holds_nothing_up() {
 #[test]
 #[ignore = "needs the session of private-pipewire.sh"]
 fn private_everything_comes_back_after_a_restart() {
-    if !is_private() {
-        return;
-    }
+    require_private();
     let dir = tempfile::tempdir().unwrap();
     let silence = dir.path().join("silence.raw");
     write_sine(&silence, 440.0, 0.0, 60.0);
@@ -756,4 +749,70 @@ fn volumes_work_with_pactl_alone() {
         .env("RIZZY_TEST_NO_WPCTL", "1")
         .status();
     assert!(status.unwrap().success());
+}
+
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_the_desktop_is_what_plays_outside_the_channels() {
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let [loud, other] = [("loud", 440.0), ("other", 1_000.0)].map(|(name, frequency)| {
+        let file = dir.path().join(name);
+        write_sine(&file, frequency, 0.5, 30.0);
+        file
+    });
+    let backend = open("rizzy-test-desktop");
+    let hardware = speakers(backend.as_ref());
+    let config = RoutingConfig {
+        desktop_device: true,
+        rules: vec![RoutingRule::playback(
+            "Mixed",
+            DeviceRef::Channel("music".into()),
+        )],
+        ..RoutingConfig::default()
+    };
+    let router = Router::start(backend.clone(), config, options("rizzy-test-desktop")).unwrap();
+    assert_eq!(router.reconcile(), []);
+    let game = Stream::new("--playback", "Game", None, &loud);
+    let mixed = Stream::new("--playback", "Mixed", None, &other);
+    let names = |stream: &Stream| {
+        let id = stream.node(backend.as_ref()).id;
+        names_of(&backend.graph(), id)
+    };
+    eventually("the copy", || {
+        let names = names(&game);
+        let all = ["test.speakers", "rizzy_test_desktop.desktop"];
+        (names.len() == 2 && all.iter().all(|n| names.iter().any(|m| m == n))).then_some(())
+    });
+    eventually("only the channel", || {
+        (names(&mixed) == ["rizzy_test_desktop.channel.music"]).then_some(())
+    });
+    let recording = dir.path().join("recording");
+    let target = "rizzy_test_desktop.desktop.monitor";
+    let sink = Command::new("parec")
+        .args([
+            "--raw",
+            "--format=float32le",
+            "--channels=2",
+            "--rate=48000",
+        ])
+        .args(["--latency-msec=50", &format!("--device={target}")])
+        .stdout(std::fs::File::create(&recording).unwrap())
+        .spawn();
+    let mut recorder = sink.expect("parec is installed");
+    std::thread::sleep(Duration::from_secs(2));
+    recorder.kill().unwrap();
+    recorder.wait().unwrap();
+    let (frequency, amplitude) = analyze(&recording);
+    assert!((frequency - 440.0).abs() < 5.0, "{frequency}");
+    assert!((amplitude - 0.5).abs() < 0.05, "{amplitude}");
+
+    router.set_config(RoutingConfig::default());
+    eventually("the end of the copy", || {
+        (names(&game) == ["test.speakers"]).then_some(())
+    });
+    drop((game, mixed));
+    assert_eq!(router.shutdown(), []);
+    backend.set_default(Direction::Playback, None).unwrap();
+    backend.remove_device(&hardware).unwrap();
 }

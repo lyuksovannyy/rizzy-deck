@@ -252,6 +252,11 @@ fn empty_and_full(out: &Path) -> Done {
     shot.save(cx, out, "soundpad-emoji")?;
     shot.close(cx)?;
 
+    let mut shot = Shot::open(cx, HIGH)?;
+    shot.click(cx, "board-keys-button")?;
+    shot.save(cx, out, "soundpad-keys")?;
+    shot.close(cx)?;
+
     // The smallest window, and the largest interface in it.
     wear(cx, Theme::Dark, Accent::Green, 2.0)?;
     let mut shot = Shot::open(cx, SMALLEST)?;

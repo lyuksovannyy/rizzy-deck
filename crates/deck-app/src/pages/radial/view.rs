@@ -9,7 +9,7 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, SectionHeader, Segmented,
-    Swatches, Switch, color_button, icon,
+    Swatches, Switch, UndoBar, Weight, color_button, confirm, icon, page_action, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -19,14 +19,14 @@ use deck_radial::{
     RadialSettings, StartPage,
 };
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Input, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -906,20 +906,9 @@ impl RadialPage {
         run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) {
         let this = cx.weak_entity();
-        let run = std::rc::Rc::new(run);
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (this, run) = (this.clone(), run.clone());
-            dialog
-                .confirm()
-                .title(title)
-                .description(text.clone())
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    // Fails when the window closes.
-                    let _ = this.update(cx, |this, cx| run(this, cx));
-                    true
-                })
+        confirm(title, text, "Delete", window, cx, move |_, cx| {
+            // Fails when the window closes.
+            let _ = this.update(cx, |this, cx| run(this, cx));
         });
     }
 
@@ -1280,7 +1269,7 @@ impl RadialPage {
                             .w(u(44.0))
                             .text_right()
                             .text_color(tokens.text_secondary)
-                            .child(format!("{:.0} %", size * 100.0)),
+                            .child(percent(size)),
                     ),
                 None,
                 cx,
@@ -1586,13 +1575,18 @@ impl RadialPage {
                 .flex()
                 .gap(u(8.0))
                 .child(
-                    Button::new("starter")
-                        .primary()
-                        .named("Start with a ready menu")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let menu = choices::starter(&Services::global(cx).commands);
-                            this.add_menu(menu, cx);
-                        })),
+                    page_action(
+                        "starter",
+                        "Start with a ready menu",
+                        None,
+                        Weight::Main,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let menu = choices::starter(&Services::global(cx).commands);
+                        this.add_menu(menu, cx);
+                    })),
                 )
                 .child(
                     Button::new("empty")
@@ -1604,42 +1598,10 @@ impl RadialPage {
     }
 
     /// The way back for a removed item.
-    fn undo_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let removed = self.removed.as_ref()?;
-        let title = SharedString::from(match removed.item.label.as_str() {
-            "" => "Removed the item".to_owned(),
-            label => format!("Removed \u{201c}{label}\u{201d}"),
-        });
-        let tokens = cx.tokens().clone();
-        let bar = div()
-            .id("undo-bar")
-            .role(Role::Status)
-            .aria_label(title.clone())
-            .test_support()
-            .occlude()
-            .max_w(relative(0.9))
-            .h(u(40.0))
-            .flex()
-            .items_center()
-            .gap(u(8.0))
-            .pl(u(12.0))
-            .pr(u(8.0))
-            .rounded(px(radius::CONTROL))
-            .border_1()
-            .border_color(tokens.outline)
-            .bg(tokens.panel)
-            .text_size(u(text::BODY))
-            .text_color(tokens.text)
-            .child(div().min_w_0().truncate().child(title))
-            .child(
-                Button::new("undo")
-                    .outline()
-                    .small()
-                    .named("Undo")
-                    .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
-            );
-        let place = div().absolute().left_0().right_0().bottom(u(12.0));
-        Some(place.flex().justify_center().child(bar))
+    fn undo_bar(&self, cx: &mut Context<Self>) -> Option<UndoBar> {
+        let removed = &self.removed.as_ref()?.what;
+        let undo = cx.listener(|this, _, _, cx| this.undo(cx));
+        Some(UndoBar::new(&removed.item.label, "the item", undo))
     }
 
     fn try_it(&self, cx: &App) {
@@ -1685,10 +1647,7 @@ impl Render for RadialPage {
                 Services::global(cx).request(Request::OpenSetting(setting));
             },
         );
-        let try_it = Button::new("try")
-            .primary()
-            .small()
-            .named("Try it")
+        let try_it = page_action("try", "Try it", None, Weight::Main, false, cx)
             .tooltip("Opens the menu as its shortcut does")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.flush(cx);
@@ -1716,7 +1675,7 @@ impl Render for RadialPage {
             .gap(u(16.0))
             .p(u(MARGIN));
         let ring = self.stage(&menu, cx);
-        let with_undo = |stage: Stateful<Div>, bar: Option<Div>| {
+        let with_undo = |stage: Stateful<Div>, bar: Option<UndoBar>| {
             div()
                 .relative()
                 .flex_1()

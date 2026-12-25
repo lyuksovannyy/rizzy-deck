@@ -4,11 +4,11 @@ use super::catalog_view::{CatalogEvent, CatalogView};
 use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
 use super::voice::VoiceChanger;
-use super::widgets::{IconToggle, Typing, ask_name, confirm, note, report, text_button};
+use super::widgets::{IconToggle, Typing, ask_name, note, report, text_button};
 use crate::bridge;
 use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, icon};
+use crate::ui::{EmptyState, Removed, UndoBar, confirm, icon};
 use deck_audio::MixId;
 use deck_dsp::presets::LoadedPresets;
 use deck_dsp::{
@@ -84,6 +84,18 @@ struct State {
 /// view is a new one each time it is opened.
 pub type Undo = Rc<RefCell<BTreeMap<ChainTarget, Vec<ChainSlot>>>>;
 
+/// What can be brought back from the bar at the bottom.
+enum Gone {
+    /// One effect, with its place.
+    One {
+        at: usize,
+        slot: ChainSlot,
+        of_voice: bool,
+    },
+    /// All that were there before, which [`Undo`] keeps.
+    All { emptied: bool },
+}
+
 /// An effect that is dragged to another place.
 #[derive(Clone)]
 struct DraggedEffect {
@@ -125,6 +137,8 @@ pub struct EffectsView {
     undo: Undo,
     /// The user's own presets, read when the view opened and after each change.
     presets: Arc<LoadedPresets>,
+    /// What was removed or replaced a moment ago.
+    removed: Option<Removed<Gone>>,
     catalog: Option<Entity<CatalogView>>,
     graph: Entity<Graph>,
     /// The small bars in the list.
@@ -188,6 +202,7 @@ impl EffectsView {
             typing: None,
             undo,
             presets: Arc::default(),
+            removed: None,
             catalog: None,
             graph,
             readings: HashMap::new(),
@@ -289,6 +304,7 @@ impl EffectsView {
             },
             ChainTarget::Mix(MixId::Monitor) => (true, "Monitor mix".into(), None),
             ChainTarget::Mix(MixId::Stream) => (true, "Stream mix".into(), None),
+            ChainTarget::Mix(MixId::Microphone) => (true, "Microphone mix".into(), None),
         };
         let state = self.services.audio.with_chain(self.target, |chain| {
             let sample_rate = chain.spec().sample_rate;
@@ -463,7 +479,69 @@ impl EffectsView {
 
     /// Takes an effect out.
     pub fn remove(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        self.edit("The effect was not removed", cx, |chain| chain.remove(id));
+        let gone = self.index_of(id).map(|at| {
+            let node = &self.state.nodes[at];
+            Gone::One {
+                at,
+                slot: ChainSlot {
+                    effect: node.config.clone(),
+                    bypassed: node.bypassed,
+                },
+                of_voice: node.is_voice,
+            }
+        });
+        let done = self.edit("The effect was not removed", cx, |chain| chain.remove(id));
+        if let (Some(()), Some(gone)) = (done, gone) {
+            self.offer_undo(gone, cx);
+        }
+    }
+
+    fn offer_undo(&mut self, gone: Gone, cx: &mut Context<Self>) {
+        self.removed = Some(Removed::new(gone, cx, |this, cx| {
+            this.removed = None;
+            cx.notify();
+        }));
+        cx.notify();
+    }
+
+    /// Brings back what was removed or replaced last.
+    pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(removed) = self.removed.take() else {
+            return;
+        };
+        match removed.what {
+            Gone::One { at, slot, of_voice } => {
+                let back = self.voice.put_back(self.target, at, slot, of_voice);
+                let back = report("The effect was not brought back", back, &self.services);
+                self.refresh(cx);
+                if back.is_some() {
+                    self.select(back, cx);
+                }
+            }
+            Gone::All { .. } => {
+                let before = self.undo.borrow().get(&self.target).cloned();
+                if let Some(before) = before {
+                    self.load(&before, cx);
+                    self.removed = None;
+                }
+            }
+        }
+        // The button that had the keyboard is gone.
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn render_undo(&self, cx: &Context<Self>) -> Option<UndoBar> {
+        let undo = cx.listener(|this, _, window, cx| this.undo(window, cx));
+        let bar = match &self.removed.as_ref()?.what {
+            Gone::One { slot, .. } => UndoBar::new(slot.effect.kind().name(), "the effect", undo),
+            Gone::All { emptied: true } => UndoBar::titled("Removed all effects", undo),
+            Gone::All { emptied: false } => UndoBar::titled("Replaced the effects", undo),
+        };
+        Some(bar.on_close(cx.listener(|this, _, _, cx| {
+            this.removed = None;
+            cx.notify();
+        })))
     }
 
     /// Switches an effect off, or on again.
@@ -654,7 +732,12 @@ impl EffectsView {
         let old = self.own_slots();
         let result = self.voice.replace_others(self.target, slots);
         if report("The effects were not changed", result, &self.services).is_some() {
+            let is_worth_it = !old.is_empty();
             self.undo.borrow_mut().insert(self.target, old);
+            if is_worth_it {
+                let emptied = slots.is_empty();
+                self.offer_undo(Gone::All { emptied }, cx);
+            }
         }
         self.catalog = None;
         self.refresh(cx);
@@ -1280,11 +1363,22 @@ impl Render for EffectsView {
             .aria_label(format!("Effects of {}", self.state.name))
             .test_support()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .text_size(u(text::BODY))
             .line_height(u(20.0))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key == "z"
+                    && modifiers.secondary(cx)
+                    && modifiers.number_of_modifiers() == 1
+                    && this.removed.is_some()
+                {
+                    cx.stop_propagation();
+                    this.undo(window, cx);
+                    return;
+                }
                 if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
                     return;
                 }
@@ -1299,6 +1393,7 @@ impl Render for EffectsView {
             .child(self.render_header(cx))
             .child(graph)
             .child(content)
+            .children(self.render_undo(cx))
     }
 }
 

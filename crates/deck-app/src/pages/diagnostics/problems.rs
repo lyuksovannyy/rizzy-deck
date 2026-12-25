@@ -191,7 +191,7 @@ pub(super) fn report(list: &[Diagnostic], services: &[ServiceReport]) -> String 
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let mut lines = vec![
         format!(
-            "rizzy-deck {} on {} {} {desktop}",
+            "Rizzy Deck {} on {} {} {desktop}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -619,7 +619,7 @@ mod tests {
             detail: "Macros can be recorded and run.".into(),
         };
         let report = report(&[problem], &[works]);
-        assert!(report.starts_with("rizzy-deck "));
+        assert!(report.starts_with("Rizzy Deck "));
         let expected = "[warning] Audio mixer: No device.\n  Plug it in.\nMacros: working. \
                         Macros can be recorded and run.";
         assert!(report.ends_with(expected), "{report}");

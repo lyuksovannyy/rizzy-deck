@@ -135,6 +135,53 @@ pub(super) fn store(
     Ok(())
 }
 
+/// The shortcuts that were settings of the soundpad before its commands had them.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct OldSoundpad {
+    #[serde(with = "deck_core::shortcut::optional")]
+    stop_all_shortcut: Option<Shortcut>,
+    #[serde(with = "deck_core::shortcut::optional")]
+    next_board_shortcut: Option<Shortcut>,
+    #[serde(with = "deck_core::shortcut::optional")]
+    previous_board_shortcut: Option<Shortcut>,
+}
+
+impl Section for OldSoundpad {
+    const NAME: &'static str = "soundpad";
+
+    fn descriptors() -> Vec<SettingDescriptor> {
+        Vec::new()
+    }
+}
+
+/// Moves the shortcuts out of the soundpad's settings to its commands. One that the user gave the
+/// command as well stays, and so do keys that another command has.
+pub(super) fn adopt_soundpad_shortcuts(settings: &SettingsStore) {
+    let old: OldSoundpad = settings.get();
+    let old = [
+        ("soundpad.stop_all", old.stop_all_shortcut),
+        ("soundpad.board.next", old.next_board_shortcut),
+        ("soundpad.board.previous", old.previous_board_shortcut),
+    ];
+    if old.iter().all(|(_, shortcut)| shortcut.is_none()) {
+        return;
+    }
+    let moved = settings.update::<Keybindings>(|bindings| {
+        for (command, shortcut) in old {
+            let Some(shortcut) = shortcut else { continue };
+            let keys = Binding::Keys(shortcut);
+            if !bindings.commands.values().any(|other| *other == keys) {
+                bindings.commands.entry(command.into()).or_insert(keys);
+            }
+        }
+    });
+    let result = moved.and_then(|()| settings.set(&OldSoundpad::default()));
+    if let Err(error) = result {
+        log::error!("the shortcuts of the soundpad were not moved to its commands: {error}");
+    }
+}
+
 fn choose(bindings: &mut Keybindings, command: &Command, choice: Option<Binding>) {
     // The default as an explicit choice would no longer follow a change of the default.
     let is_default = match &choice {
@@ -213,6 +260,46 @@ mod tests {
         assert_eq!(settings.get::<Keybindings>(), Keybindings::default());
         store(&settings, vec![(palette.clone(), None)]).unwrap();
         assert_eq!(Bindings::load(&settings).of(&palette), default);
+    }
+
+    #[test]
+    fn the_shortcuts_of_the_soundpad_move_to_its_commands_once() {
+        let settings = settings();
+        settings.register::<deck_soundpad::SoundpadSettings>();
+        let volume = |settings: &SettingsStore| {
+            let soundpad: deck_soundpad::SoundpadSettings = settings.get();
+            soundpad.volume
+        };
+        (settings.update::<deck_soundpad::SoundpadSettings>(|all| all.volume = 0.5)).unwrap();
+        let old = OldSoundpad {
+            stop_all_shortcut: Some(keys("Ctrl+F12")),
+            next_board_shortcut: Some(keys("Ctrl+F11")),
+            previous_board_shortcut: Some(keys("Ctrl+F10")),
+        };
+        settings.set(&old).unwrap();
+        let chosen = |command: &str| {
+            let bindings: Keybindings = settings.get();
+            bindings.commands.get(command).cloned()
+        };
+        settings
+            .update::<Keybindings>(|bindings| {
+                let taken = Binding::Keys(keys("Ctrl+F10"));
+                bindings.commands.insert("recorder.mark".into(), taken);
+                let own = Binding::Keys(keys("Ctrl+F1"));
+                bindings.commands.insert("soundpad.board.next".into(), own);
+            })
+            .unwrap();
+        adopt_soundpad_shortcuts(&settings);
+        let is = |text| Some(Binding::Keys(keys(text)));
+        assert_eq!(chosen("soundpad.stop_all"), is("Ctrl+F12"));
+        assert_eq!(chosen("soundpad.board.next"), is("Ctrl+F1"));
+        assert_eq!(chosen("soundpad.board.previous"), None);
+        assert_eq!(volume(&settings), 0.5);
+
+        // What the user removes afterwards does not come back.
+        settings.set(&Keybindings::default()).unwrap();
+        adopt_soundpad_shortcuts(&settings);
+        assert_eq!(chosen("soundpad.stop_all"), None);
     }
 
     #[test]

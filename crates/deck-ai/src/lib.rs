@@ -21,8 +21,7 @@
 //! with everything the child started. [`ChatHandle::wait_stopped`] waits for that, which matters when
 //! the application is about to exit.
 //!
-//! Requests are not repeated automatically. [`AiError::is_transient`] and the wait in
-//! [`AiError::RateLimited`] tell the caller whether and when to try again.
+//! Requests are not repeated automatically. [`AiError::RateLimited`] says when to try again.
 //!
 //! ```no_run
 //! use deck_ai::{AiSettings, ChatEvent, ChatRequest, Registry};

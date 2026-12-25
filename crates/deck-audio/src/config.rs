@@ -28,26 +28,42 @@ impl fmt::Display for ChannelId {
     }
 }
 
-/// One of the two output mixes.
+/// One of the output mixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MixId {
     /// What the user hears.
     Monitor,
-    /// What the audience gets.
+    /// What the audience and recordings get.
     Stream,
+    /// What the virtual microphone carries, and so what the others in a call hear. It must not hold
+    /// the call itself, or they would hear themselves.
+    Microphone,
 }
 
 impl MixId {
-    /// Both mixes.
-    pub const ALL: [Self; 2] = [Self::Monitor, Self::Stream];
+    /// How many there are.
+    pub const COUNT: usize = 3;
+    /// Every mix.
+    pub const ALL: [Self; Self::COUNT] = [Self::Monitor, Self::Stream, Self::Microphone];
+    /// The mixes for which a channel has a fader of its own. In the [`Microphone`](Self::Microphone)
+    /// mix a channel is as loud as in the stream.
+    pub const FADERS: [Self; 2] = [Self::Monitor, Self::Stream];
 
-    /// The one that is not `self`.
+    /// The one of [`Self::FADERS`] that is not the fader of `self`.
     #[must_use]
     pub const fn other(self) -> Self {
         match self {
             Self::Monitor => Self::Stream,
-            Self::Stream => Self::Monitor,
+            Self::Stream | Self::Microphone => Self::Monitor,
+        }
+    }
+
+    /// The mix whose fader sets the level in this one.
+    pub(crate) const fn fader(self) -> Self {
+        match self {
+            Self::Monitor => Self::Monitor,
+            Self::Stream | Self::Microphone => Self::Stream,
         }
     }
 
@@ -85,6 +101,26 @@ pub enum SourceConfig {
 }
 
 impl SourceConfig {
+    /// Whether this records a device that is not known to hear what the computer plays. The rest is
+    /// told by its id, which has these forms on Linux, Windows and macOS.
+    pub fn is_microphone(&self) -> bool {
+        let Self::Device { device } = self else {
+            return false;
+        };
+        let DeviceSelection::Id(id) = device else {
+            return *device != DeviceSelection::DefaultLoopback;
+        };
+        const PLAYED: [&str; 5] = [
+            "wasapi:{0.0.0.",
+            "wasapi-loopback:",
+            "wasapi-process:",
+            "coreaudio-tap:",
+            "coreaudio:rizzy-deck-tap/",
+        ];
+        let id = id.as_str();
+        !id.ends_with(".monitor") && !PLAYED.iter().any(|start| id.starts_with(start))
+    }
+
     /// The device the system considers its default microphone.
     pub fn default_input() -> Self {
         Self::Device {
@@ -134,10 +170,14 @@ pub struct ChannelConfig {
     pub monitor: SendConfig,
     /// The fader for what the audience gets.
     pub stream: SendConfig,
+    /// Whether the channel is in the [`Microphone`](MixId::Microphone) mix, as loud as in the stream.
+    /// Only for what others should hear from the user: never for the call itself.
+    pub to_microphone: bool,
 }
 
 impl ChannelConfig {
-    /// A channel at 0 dB in both mixes.
+    /// A channel at 0 dB in the monitor and the stream mix. Only inputs, which are the user's
+    /// microphones, start in the microphone mix.
     ///
     /// Microphones start muted in the monitor mix, since hearing oneself is rarely wanted; see
     /// [`Self::hear_in_monitor`].
@@ -145,17 +185,18 @@ impl ChannelConfig {
         let muted = matches!(source, SourceConfig::Device { .. });
         Self {
             name: name.into(),
-            source,
             monitor: SendConfig {
                 gain_db: 0.0,
                 muted,
             },
+            to_microphone: source.is_microphone(),
+            source,
             ..Self::default()
         }
     }
 
-    /// Whether the user hears this channel. In the two-fader model that is simply the opposite of
-    /// the monitor fader's mute; the stream mix is not affected.
+    /// Whether the user hears this channel: the opposite of the monitor fader's mute. The other mixes
+    /// are not affected.
     pub fn hear_in_monitor(&self) -> bool {
         !self.monitor.muted
     }
@@ -165,13 +206,25 @@ impl ChannelConfig {
         match mix {
             MixId::Monitor => self.monitor,
             MixId::Stream => self.stream,
+            MixId::Microphone => SendConfig {
+                gain_db: self.stream.gain_db,
+                muted: !self.to_microphone,
+            },
         }
     }
 
-    pub(crate) fn send_mut(&mut self, mix: MixId) -> &mut SendConfig {
+    pub(crate) fn set_gain(&mut self, mix: MixId, db: f32) {
         match mix {
-            MixId::Monitor => &mut self.monitor,
-            MixId::Stream => &mut self.stream,
+            MixId::Monitor => self.monitor.gain_db = db,
+            MixId::Stream | MixId::Microphone => self.stream.gain_db = db,
+        }
+    }
+
+    pub(crate) fn set_send_muted(&mut self, mix: MixId, muted: bool) {
+        match mix {
+            MixId::Monitor => self.monitor.muted = muted,
+            MixId::Stream => self.stream.muted = muted,
+            MixId::Microphone => self.to_microphone = !muted,
         }
     }
 }
@@ -195,7 +248,7 @@ pub enum SoloScope {
     /// Only what the user hears, so that listening closely never silences the stream.
     #[default]
     Monitor,
-    /// Both mixes.
+    /// Every mix.
     Both,
 }
 
@@ -223,6 +276,8 @@ pub struct MixerConfig {
     pub monitor: MixConfig,
     /// What the audience gets; goes nowhere until a device is chosen.
     pub stream: MixConfig,
+    /// What the virtual microphone carries; goes nowhere until a device is chosen.
+    pub microphone: MixConfig,
     /// What solo does.
     pub solo_scope: SoloScope,
 }
@@ -238,6 +293,7 @@ impl Default for MixerConfig {
                 ..MixConfig::default()
             },
             stream: MixConfig::default(),
+            microphone: MixConfig::default(),
             solo_scope: SoloScope::default(),
         }
     }
@@ -245,7 +301,7 @@ impl Default for MixerConfig {
 
 impl MixerConfig {
     /// The current value of [`Self::version`].
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
 
     /// Where the application keeps the mixer.
     pub fn file(paths: &Paths) -> PathBuf {
@@ -257,9 +313,18 @@ impl MixerConfig {
     /// Values out of range are corrected. A damaged file, or one of a newer version, is an error,
     /// so that the caller does not overwrite it unknowingly.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, AudioError> {
-        let config: Self = match fs::load_json(path) {
+        Ok(Self::load_versioned(path)?.0)
+    }
+
+    /// Like [`Self::load`], and says which version the file had, for whoever has to bring more than
+    /// this crate knows up to date.
+    ///
+    /// Before version 2 the stream mix was also what the virtual microphone carried. What was in it
+    /// stays in the microphone, except for the people of a call, who heard themselves.
+    pub fn load_versioned(path: impl AsRef<Path>) -> Result<(Self, u32), AudioError> {
+        let mut config: Self = match fs::load_json(path) {
             Ok(config) => config,
-            Err(error) if error.is_not_found() => return Ok(Self::default()),
+            Err(error) if error.is_not_found() => return Ok((Self::default(), Self::VERSION)),
             Err(error) => return Err(error.into()),
         };
         if config.version > Self::VERSION {
@@ -269,7 +334,14 @@ impl MixerConfig {
                 Self::VERSION
             )));
         }
-        Ok(config.sanitized())
+        let version = config.version;
+        if version < 2 {
+            for channel in &mut config.channels {
+                let is_call = matches!(&channel.source, SourceConfig::Push { key } if key.starts_with("discord"));
+                channel.to_microphone = !channel.stream.muted && !is_call;
+            }
+        }
+        Ok((config.sanitized(), version))
     }
 
     /// Writes the mixer atomically.
@@ -287,6 +359,7 @@ impl MixerConfig {
         match mix {
             MixId::Monitor => &self.monitor,
             MixId::Stream => &self.stream,
+            MixId::Microphone => &self.microphone,
         }
     }
 
@@ -294,6 +367,7 @@ impl MixerConfig {
         match mix {
             MixId::Monitor => &mut self.monitor,
             MixId::Stream => &mut self.stream,
+            MixId::Microphone => &mut self.microphone,
         }
     }
 
@@ -477,6 +551,57 @@ mod tests {
         assert!(MixerConfig::load(&path).is_err());
         std::fs::write(&path, r#"{ "version": 99 }"#).unwrap();
         assert!(MixerConfig::load(&path).is_err());
+    }
+
+    #[test]
+    fn callers_leave_the_microphone_of_an_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixer.json");
+        std::fs::write(
+            &path,
+            r#"{ "version": 1, "channels": [
+                { "id": 1, "source": { "type": "device", "device": "default" } },
+                { "id": 2, "source": { "type": "push", "key": "discord:42" } },
+                { "id": 3, "source": { "type": "push", "key": "soundpad.monitor" },
+                  "stream": { "muted": true } },
+                { "id": 4, "source": { "type": "push", "key": "soundpad.stream" } }
+            ] }"#,
+        )
+        .unwrap();
+        let (config, version) = MixerConfig::load_versioned(&path).unwrap();
+        assert_eq!((config.version, version), (2, 1));
+        let sent: Vec<bool> = config.channels.iter().map(|c| c.to_microphone).collect();
+        assert_eq!(sent, [true, false, false, true]);
+        let caller = config.channels[1].send(MixId::Stream);
+        assert!(!caller.muted, "recordings keep the callers");
+
+        // From then on the file says what is wanted.
+        config.save(&path).unwrap();
+        assert_eq!(MixerConfig::load_versioned(&path).unwrap(), (config, 2));
+    }
+
+    #[test]
+    fn only_inputs_start_in_the_microphone() {
+        assert!(ChannelConfig::new("", SourceConfig::default_input()).to_microphone);
+        assert!(!ChannelConfig::new("", SourceConfig::push("discord:1")).to_microphone);
+        let of = |id: &str| {
+            let device = DeviceSelection::Id(DeviceId::new(id));
+            ChannelConfig::new("", SourceConfig::Device { device }).to_microphone
+        };
+        for microphone in ["pulseaudio:usb_mic", "wasapi:{0.0.1.00000000}.{a}"] {
+            assert!(of(microphone), "{microphone}");
+        }
+        for played in [
+            "pulseaudio:speakers.monitor",
+            "wasapi:{0.0.0.00000000}.{a}",
+            "wasapi-process:game.exe",
+            "coreaudio-tap:system",
+        ] {
+            assert!(!of(played), "{played}");
+        }
+        let mut channel = ChannelConfig::new("", SourceConfig::default_input());
+        channel.stream.gain_db = -6.0;
+        assert_eq!(channel.send(MixId::Microphone).gain_db, -6.0);
     }
 
     #[test]

@@ -10,14 +10,13 @@ use super::waveform::{Cut, Handle, Picture};
 use crate::services::{BindingId, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
-use crate::ui::{Segmented, ShortcutField, ShortcutFieldEvent, icon};
+use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, percent};
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
 use deck_soundpad::{
     PlayMode, PlayRequest, Sound, SoundIcon, SoundId, Soundpad, SoundpadSettings, Target, Targets,
 };
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -27,6 +26,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -456,6 +456,41 @@ impl SoundDetails {
         self.sound.icon.clone_from(&icon);
         self.save(move |sound| sound.icon = icon);
         cx.notify();
+    }
+
+    /// The volume at which the loudest part of the file is as loud as it can be without distortion.
+    /// `None` for silence, and while the file is not read yet.
+    fn normal_volume(&self) -> Option<f32> {
+        let Picture::Ready(waveform) = &self.picture else {
+            return None;
+        };
+        (waveform.max_level() > 0.0).then(|| waveform.volume_for_level(1.0).min(LOUDEST))
+    }
+
+    /// The button that makes a quiet file as loud as the others, and a loud one no louder.
+    fn render_normalize(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let volume = self.normal_volume()?;
+        let is_there = (self.sound.volume - volume).abs() < 0.005;
+        let quiet = cx.tokens().text_secondary;
+        let color = if is_there {
+            quiet.opacity(DISABLED)
+        } else {
+            quiet
+        };
+        Some(
+            Button::new("normalize")
+                .ghost()
+                .small()
+                .icon(icon("audio-lines", 16.0, color))
+                .tooltip("Normalize: bring the loudest part to full volume")
+                .accessibility_label("Normalize the volume")
+                .disabled(is_there)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let slider = this.volume.clone();
+                    slider.update(cx, |slider, cx| slider.set_value(volume, window, cx));
+                    this.set_volume(volume, cx);
+                })),
+        )
     }
 
     fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
@@ -1135,12 +1170,13 @@ impl Render for SoundDetails {
                 .items_center()
                 .gap(u(12.0))
                 .child(div().flex_1().child(volume))
+                .children(self.render_normalize(cx))
                 .child(
                     div()
                         .w(u(44.0))
                         .flex_none()
                         .text_right()
-                        .child(format!("{:.0} %", self.sound.volume * 100.0)),
+                        .child(percent(self.sound.volume.into())),
                 );
             let volume = row("Volume", volume, cx).id("sound-volume").test_support();
             add(Some(Part::Volume), volume.into_any_element());

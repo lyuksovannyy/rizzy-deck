@@ -85,7 +85,6 @@ fn reads_the_documented_layout() {
     let replay = &listing.recordings[0];
     assert_eq!(replay.manifest.kind, RecordingKind::Replay);
     assert_eq!(replay.started(), at(2_999_000), "stamped at its end");
-    assert_eq!(replay.full_audio_file(), None);
 
     let server = &listing.recordings[1];
     assert_eq!(server.started(), at(2_000_000));
@@ -99,12 +98,6 @@ fn reads_the_documented_layout() {
     assert_eq!(tracks[0].marks[0].event.as_deref(), Some("start"));
     assert!(tracks[1].kind.is_video());
     assert_eq!(tracks[2].kind, TrackKind::Unknown);
-    let files: Vec<_> = tracks.iter().map(|t| server.track_file(t)).collect();
-    assert!(files[0].as_ref().unwrap().ends_with("ann.opus"));
-    assert!(files[1].is_some());
-    assert_eq!(files[2], None, "outside of the recording");
-    assert_eq!(files[3], None, "missing");
-    assert!(server.full_audio_file().is_some());
     let ann = &server.manifest.participants[0];
     assert!(ann.is_self && ann.states[0].muted && !ann.states[0].deafened);
 

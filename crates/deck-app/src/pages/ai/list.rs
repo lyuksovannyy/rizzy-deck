@@ -5,16 +5,15 @@ use super::list_width;
 use super::parts::{icon_button, is_cut, menu_item};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ICON_GAP, ListRow, ROW_INSET, icon};
+use crate::ui::{EmptyState, ICON_GAP, ListRow, ROW_INSET, SearchField, confirm};
 use deck_ai::{ConversationId, ConversationSummary};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{FocusableExt as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -83,7 +82,7 @@ impl EventEmitter<ListEvent> for ConversationList {}
 impl ConversationList {
     /// The list.
     pub fn new(hub: Entity<Hub>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
+        let search = SearchField::state("conversations", window, cx);
         cx.subscribe(&search, |this, _, event, cx| match event {
             InputEvent::Change => {
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -205,19 +204,17 @@ impl ConversationList {
             "\u{201c}{}\u{201d} will be removed from this computer. This cannot be undone.",
             known.title
         );
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (hub, id) = (hub.clone(), id.clone());
-            dialog
-                .title("Delete this conversation?")
-                .description(text.clone())
-                .ok_text("Delete Conversation")
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, _, cx| {
-                    hub.update(cx, |hub, cx| hub.delete(&id, cx));
-                    true
-                })
-        });
+        let title = "Delete this conversation?";
+        confirm(
+            title,
+            text,
+            "Delete Conversation",
+            window,
+            cx,
+            move |_, cx| {
+                hub.update(cx, |hub, cx| hub.delete(&id, cx));
+            },
+        );
     }
 
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -429,16 +426,11 @@ impl Render for ConversationList {
             .flex()
             .flex_col()
             .text_size(u(text::BODY))
-            .child(
-                div().px(u(INSET)).py(u(8.0)).child(
-                    Input::new(&self.search)
-                        .id("ai-search")
-                        .aria_label("Search conversations")
-                        .cleanable(true)
-                        .text_size(u(text::BODY))
-                        .prefix(icon("search", 14.0, tokens.text_tertiary)),
-                ),
-            )
+            .child(div().px(u(INSET)).py(u(8.0)).child(SearchField::new(
+                "ai-search",
+                &self.search,
+                "Search conversations",
+            )))
             .child(
                 div()
                     .id("ai-list")

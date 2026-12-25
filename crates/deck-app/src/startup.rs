@@ -10,9 +10,9 @@ use crate::shell::APP_ID;
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::EmptyState;
 use crate::{bridge, logging};
-use deck_core::flume;
 use deck_core::paths::Paths;
 use deck_core::settings::{SettingsError, SettingsStore};
+use deck_core::{APP_NAME, flume};
 use gpui_kit::base::Root;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::TitleBar;
@@ -40,7 +40,7 @@ impl Problem {
                 "The settings file is damaged",
                 error,
                 "Your settings are still in that file and were not changed. Repair it, or allow \
-                 writing to its folder: rizzy-deck then keeps it under another name and starts \
+                 writing to its folder: Rizzy Deck then keeps it under another name and starts \
                  with the defaults.",
             );
         }
@@ -55,7 +55,7 @@ impl Problem {
     /// The folders of the application cannot be used.
     pub fn folders(error: &dyn std::error::Error) -> Self {
         Self::new(
-            "rizzy-deck cannot use its folders",
+            "Rizzy Deck cannot use its folders",
             error,
             "Make room on the disk or allow writing there, then try again.",
         )
@@ -64,9 +64,9 @@ impl Problem {
     /// Another process has the lock but does not react.
     pub fn no_answer(error: &dyn std::error::Error) -> Self {
         Self::new(
-            "rizzy-deck is running but does not answer",
+            "Rizzy Deck is running but does not answer",
             error,
-            "End the running rizzy-deck in your system's process list, then try again.",
+            "End the running Rizzy Deck in your system's process list, then try again.",
         )
     }
 
@@ -111,9 +111,9 @@ pub(crate) fn show(problem: Problem, instance: Option<Instance>) {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             install(cx);
-            cx.set_app_identity(APP_ID, "rizzy-deck");
+            cx.set_app_identity(APP_ID, APP_NAME);
             let opened = cx.open_window(options(cx), |window, cx| {
-                window.set_window_title("rizzy-deck");
+                window.set_window_title(APP_NAME);
                 let view = cx.new(|cx| ProblemView::new(problem, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             });
@@ -214,7 +214,7 @@ impl Render for ProblemView {
                 TitleBar::new()
                     .bg(tokens.window.opacity(0.0))
                     .border_color(tokens.separator)
-                    .child(div().text_color(tokens.text_secondary).child("rizzy-deck")),
+                    .child(div().text_color(tokens.text_secondary).child(APP_NAME)),
             )
             .child(
                 div()

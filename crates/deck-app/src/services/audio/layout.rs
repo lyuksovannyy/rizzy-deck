@@ -1,11 +1,11 @@
-//! Which channels the mixer has, and where the two mixes go.
+//! Which channels the mixer has, and where the mixes go.
 
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceId, DeviceList, DeviceSelection, Direction, MixId,
-    MixerHandle, SourceConfig,
+    MixerConfig, MixerHandle, SourceConfig,
 };
 use deck_core::color::Rgb;
-use deck_routing::{DEFAULT_NAMESPACE, DeckDevice, RoutingConfig};
+use deck_routing::{DEFAULT_NAMESPACE, DeckDevice, Graph, NodeId, RoutingConfig};
 use deck_soundpad::Target;
 use std::collections::BTreeMap;
 
@@ -67,24 +67,88 @@ fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
     input.or(output).map(|device| device.id.clone())
 }
 
-/// The output that becomes the deck's microphone.
-pub(super) fn microphone_feed(
+/// The output a mix plays into: `MicrophoneFeed` becomes the deck's microphone, and `Stream` is what
+/// streaming software records. `resolved` is the name of what stands for it now.
+pub(super) fn mix_output(
     config: &RoutingConfig,
+    wanted: &DeckDevice,
     resolved: Option<&str>,
     devices: &DeviceList,
 ) -> Option<DeviceId> {
     let own = config
         .device_specs(DEFAULT_NAMESPACE)
         .into_iter()
-        .find(|(device, _)| *device == DeckDevice::MicrophoneFeed)
+        .find(|(device, _)| device == wanted)
         .map(|(_, spec)| spec.name);
-    let name = own.or_else(|| resolved.map(str::to_owned))?;
-    let same = |other: &str| other.eq_ignore_ascii_case(&name);
-    let found = devices
-        .of(Direction::Output)
-        .find(|device| same(device.id.name()) || same(&device.name))
-        .map(|device| device.id.clone());
-    found.or_else(|| cfg!(target_os = "linux").then(|| DeviceId::new(format!("pulseaudio:{name}"))))
+    // Where devices cannot be created, the first name belongs to nothing and an installed cable
+    // stands in.
+    let names = [own.as_deref(), resolved];
+    let found = names.into_iter().flatten().find_map(|name| {
+        let same = |other: &str| other.eq_ignore_ascii_case(name);
+        let mut outputs = devices.of(Direction::Output);
+        outputs.find(|device| same(device.id.name()) || same(&device.name))
+    });
+    found.map(|device| device.id.clone()).or_else(|| {
+        let name = names.into_iter().flatten().next()?;
+        cfg!(target_os = "linux").then(|| DeviceId::new(format!("pulseaudio:{name}")))
+    })
+}
+
+/// Whether somebody may hear what a mix plays into the deck's device `ours`, the nodes of which are
+/// `nodes`. Somebody may if the system does not tell.
+pub(super) fn has_listener(graph: &Graph, nodes: &[NodeId]) -> bool {
+    if nodes.is_empty() || graph.ports.is_empty() {
+        return true;
+    }
+    let own_process = Some(std::process::id());
+    graph.links.iter().any(|link| {
+        let listener = graph.node(link.input_node);
+        nodes.contains(&link.output_node)
+            && !nodes.contains(&link.input_node)
+            && listener.is_none_or(|node| node.app.process_id != own_process)
+    })
+}
+
+/// The channel with the application of a call. `known` says which channel belongs to which route; if
+/// that was lost, what the channel records tells, where devices are known by their names.
+pub(super) fn voice_chat(
+    config: &MixerConfig,
+    known: &BTreeMap<String, ChannelId>,
+    routing: &RoutingConfig,
+) -> Option<ChannelId> {
+    const ID: &str = "voice-chat";
+    if let Some(channel) = known.get(ID).and_then(|id| config.channel(*id)) {
+        return Some(channel.id);
+    }
+    let routes = routes(routing, &DeviceList::default());
+    let route = routes.into_iter().find(|route| route.id == ID)?;
+    let mut channels = config.channels.iter();
+    let channel = channels
+        .find(|channel| route.source != SourceConfig::None && channel.source == route.source)?;
+    Some(channel.id)
+}
+
+/// Brings a mixer from before there was a microphone mix up to date: what the stream mix was to the
+/// microphone is what the new mix is now. Returns whether the microphone has its output.
+/// [`MixerConfig::load_versioned`] has decided about the channels, except for the one with the
+/// application of a call, which only this side knows.
+pub(super) fn split_microphone(
+    config: &mut MixerConfig,
+    voice_chat: Option<ChannelId>,
+    is_feed: impl Fn(&DeviceId) -> bool,
+) -> bool {
+    for channel in &mut config.channels {
+        if voice_chat == Some(channel.id) {
+            channel.to_microphone = false;
+        }
+    }
+    config.microphone.gain_db = config.stream.gain_db;
+    config.microphone.muted = config.stream.muted;
+    let was_microphone = matches!(&config.stream.device, DeviceSelection::Id(id) if is_feed(id));
+    if was_microphone {
+        config.microphone.device = std::mem::take(&mut config.stream.device);
+    }
+    was_microphone
 }
 
 /// Adds what every mixer has: a microphone in a new one, and the two channels of the soundpad.
@@ -107,6 +171,7 @@ pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioErro
         // Each of them belongs to one mix. The other sound comes from the other channel.
         channel.monitor.muted = target != Target::Monitor;
         channel.stream.muted = target != Target::Microphone;
+        channel.to_microphone = target == Target::Microphone;
         mixer.add_channel(channel)?;
     }
     Ok(())
@@ -145,7 +210,17 @@ pub(super) fn sync_routes(
         }
     }
     for route in routes {
-        let existing = known.get(&route.id).and_then(|id| mixer.channel(*id));
+        let mut existing = known.get(&route.id).and_then(|id| mixer.channel(*id));
+        if existing.is_none() && route.source != SourceConfig::None {
+            // Its channel is there, but what says so was lost, with "mixer-effects.json" for example.
+            let channels = mixer.config().channels.into_iter();
+            existing = channels
+                .filter(|channel| channel.source == route.source)
+                .find(|channel| !known.values().any(|id| *id == channel.id));
+            if let Some(channel) = &existing {
+                known.insert(route.id.clone(), channel.id);
+            }
+        }
         match existing {
             Some(channel) => {
                 if channel.source != route.source {
@@ -159,6 +234,9 @@ pub(super) fn sync_routes(
                 channel.color = color;
                 // The user wants to hear the application that was moved into the channel.
                 channel.monitor.muted = false;
+                // The people of a call would hear themselves, and what the user plays only when the
+                // user wants them to.
+                channel.to_microphone = false;
                 known.insert(route.id.clone(), mixer.add_channel(channel)?);
             }
         }
@@ -281,7 +359,7 @@ impl FeedbackGuard {
     }
 
     /// The configuration as the user made it, for the file.
-    pub fn restore(&self, config: &mut deck_audio::MixerConfig) {
+    pub fn restore(&self, config: &mut MixerConfig) {
         for (follower, id) in &self.moved {
             let ours = DeviceSelection::Id(id.clone());
             match follower {
@@ -349,6 +427,137 @@ mod tests {
         assert!(!known.contains_key("game"));
         assert_eq!(mixer.config().channels.len(), 3 + config.channels.len());
         assert_eq!(mixer.channel(music).unwrap().name, "Tunes");
+    }
+
+    #[test]
+    fn channels_are_found_again_without_the_file_that_names_them() {
+        let offline = offline();
+        let mixer = offline.handle();
+        let config = RoutingConfig::default();
+        let list = DeviceList::default();
+        let on_linux = |mut routes: Vec<Route>| {
+            for route in &mut routes {
+                let monitor = format!("pulseaudio:{}.monitor", route.id);
+                route.source = SourceConfig::Device {
+                    device: DeviceSelection::Id(DeviceId::new(monitor)),
+                };
+            }
+            routes
+        };
+        let routes = on_linux(routes(&config, &list));
+        let mut known = BTreeMap::new();
+        sync_routes(&mixer, &mut known, &routes).unwrap();
+        let count = mixer.config().channels.len();
+        let mut lost = BTreeMap::new();
+        sync_routes(&mixer, &mut lost, &routes).unwrap();
+        assert_eq!(mixer.config().channels.len(), count, "none twice");
+        assert_eq!(lost, known);
+
+        // Two routes with one device get a channel each.
+        let twins = [
+            routes[0].clone(),
+            Route {
+                id: "twin".into(),
+                ..routes[0].clone()
+            },
+        ];
+        sync_routes(&mixer, &mut lost, &twins).unwrap();
+        assert_eq!(mixer.config().channels.len(), 2);
+        assert_ne!(lost["twin"], lost[&routes[0].id]);
+    }
+
+    #[test]
+    fn what_the_microphone_gets_by_default() {
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish(&mixer, true).unwrap();
+        let mut known = BTreeMap::new();
+        let routes = routes(&RoutingConfig::default(), &DeviceList::default());
+        sync_routes(&mixer, &mut known, &routes).unwrap();
+        let config = mixer.config();
+        let sent = config.channels.iter().filter(|c| c.to_microphone);
+        let sent: Vec<&str> = sent.map(|c| c.name.as_str()).collect();
+        assert_eq!(sent, ["Microphone", "Soundpad (Stream)"]);
+        let call = config.channel(known["voice-chat"]).unwrap();
+        assert!(!call.stream.muted, "the audience hears the call");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_channel_of_a_call_is_found_without_the_list() {
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish(&mixer, true).unwrap();
+        let mut known = BTreeMap::new();
+        let routing = RoutingConfig::default();
+        let routes = routes(&routing, &DeviceList::default());
+        sync_routes(&mixer, &mut known, &routes).unwrap();
+        let config = mixer.config();
+        let call = Some(known["voice-chat"]);
+        assert_eq!(voice_chat(&config, &known, &routing), call);
+        assert_eq!(voice_chat(&config, &BTreeMap::new(), &routing), call);
+        mixer.remove_channel(known["voice-chat"]).unwrap();
+        assert_eq!(voice_chat(&mixer.config(), &known, &routing), None);
+    }
+
+    #[test]
+    fn an_old_mixer_keeps_its_microphone() {
+        let feed = DeviceId::new("pulseaudio:rizzy_deck.microphone_feed");
+        let old = || {
+            let mut config = MixerConfig::default();
+            for id in [1, 2] {
+                let mut channel = ChannelConfig::new("x", SourceConfig::default_input());
+                channel.id = ChannelId(id);
+                config.channels.push(channel);
+            }
+            config.stream.gain_db = -6.0;
+            config.stream.device = DeviceSelection::Id(feed.clone());
+            config
+        };
+        let mut config = old();
+        assert!(split_microphone(&mut config, Some(ChannelId(2)), |id| *id == feed));
+        assert!(config.channels[0].to_microphone && !config.channels[1].to_microphone);
+        assert_eq!(config.microphone.device, DeviceSelection::Id(feed.clone()));
+        assert_eq!(config.stream.device, DeviceSelection::None);
+        assert_eq!(config.microphone.gain_db, -6.0);
+
+        // An output that the user chose stays.
+        let mut config = old();
+        assert!(!split_microphone(&mut config, None, |_| false));
+        assert_eq!(config.stream.device, DeviceSelection::Id(feed.clone()));
+        assert_eq!(config.microphone.device, DeviceSelection::None);
+    }
+
+    #[test]
+    fn listeners_are_seen_in_the_graph() {
+        use deck_routing::{Link, PortId};
+        let mut graph = Graph::default();
+        assert!(has_listener(&graph, &[NodeId(1)]), "nobody knows");
+        let port = deck_routing::Port {
+            id: PortId(1),
+            node: NodeId(1),
+            index: 0,
+            name: String::new(),
+            direction: deck_routing::PortDirection::Output,
+            channel: String::new(),
+            is_monitor: true,
+            is_audio: true,
+        };
+        graph.ports.insert(port.id, port);
+        let link = |from, to| Link {
+            id: 0,
+            output_node: NodeId(from),
+            output_port: PortId(1),
+            input_node: NodeId(to),
+            input_port: PortId(2),
+        };
+        // Into the feed, and from there into the microphone.
+        graph.links = vec![link(5, 1), link(1, 2)];
+        let ours = [NodeId(1), NodeId(2)];
+        assert!(!has_listener(&graph, &ours));
+        assert!(has_listener(&graph, &[]), "another device");
+        graph.links.push(link(2, 7));
+        assert!(has_listener(&graph, &ours));
     }
 
     #[test]

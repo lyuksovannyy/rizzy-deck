@@ -18,7 +18,7 @@ use super::shortcuts::{OwnedShortcut, ShortcutEvent, ShortcutOwner};
 use super::state::{ServiceError, ServiceId, Slot, sentence};
 use super::{Lifecycle, Request, STOP_LIMIT, Shortcuts};
 use deck_core::bus::Bus;
-use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation};
+use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::keys::Key;
 use deck_core::paths::Paths;
@@ -743,7 +743,7 @@ struct Open {
 fn register_commands(radial: &Radial, store: &RadialStore, commands: &CommandRegistry) {
     let command = |id: &str, title: &str, icon: &str| {
         Command::new(id, title)
-            .with_category("Radial Menus")
+            .with_category(category::RADIAL)
             .with_icon(icon)
             .with_keywords(["radial", "pie", "ring", "wheel"])
     };
@@ -825,7 +825,7 @@ fn register_menus(radial: &Radial, library: &RadialLibrary, commands: &CommandRe
     }
     for (id, menu) in menus {
         let entry = Command::new(id.clone(), format!("Radial Menu: {}", menu.name))
-            .with_category("Radial Menus")
+            .with_category(category::RADIAL)
             .with_icon("aperture")
             .with_keywords(["radial", "pie", "ring", "wheel", "open"]);
         if commands.get(id.as_str()).as_ref() == Some(&entry) {
