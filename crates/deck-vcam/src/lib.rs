@@ -102,6 +102,8 @@ mod error;
 mod modes;
 mod pacer;
 mod pattern;
+#[cfg(any(target_os = "macos", test))]
+mod reopen;
 mod scale;
 #[cfg(any(windows, test))]
 mod shared_memory;

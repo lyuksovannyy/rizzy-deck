@@ -107,6 +107,11 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// Whether it can be used. One that is being replaced stays in the list for a moment.
+    pub fn is_alive(self) -> bool {
+        is_alive(self.device)
+    }
+
     pub fn info(self) -> CameraDevice {
         CameraDevice {
             name: match self.kind {

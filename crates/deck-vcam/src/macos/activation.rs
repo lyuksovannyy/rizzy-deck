@@ -59,9 +59,12 @@ define_class!(
         fn replace(
             &self,
             _request: &OSSystemExtensionRequest,
-            _old: &OSSystemExtensionProperties,
-            _new: &OSSystemExtensionProperties,
+            old: &OSSystemExtensionProperties,
+            new: &OSSystemExtensionProperties,
         ) -> OSSystemExtensionReplacementAction {
+            // SAFETY: getters of valid objects.
+            let (old, new) = unsafe { (old.bundleVersion(), new.bundleVersion()) };
+            log::info!("replacing the camera extension {old} with {new}");
             OSSystemExtensionReplacementAction::Replace
         }
 
@@ -96,6 +99,16 @@ impl Delegate {
         let this = Self::alloc().set_ivars(());
         // SAFETY: `init` of NSObject.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Makes macOS replace an installed extension that is not the one in this application. Once per run,
+/// as neither changes while it runs. macOS compares the versions itself, and does nothing if they are
+/// the same.
+pub(super) fn update() {
+    let is_first = matches!(*state(), State::NotAsked);
+    if is_first {
+        request();
     }
 }
 
