@@ -834,7 +834,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -1610,7 +1610,6 @@ dependencies = [
  "block2 0.6.2",
  "coreaudio-rs",
  "dasp_sample",
- "futures",
  "jni",
  "js-sys",
  "libc",
@@ -1626,8 +1625,6 @@ dependencies = [
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
- "portable-atomic",
- "pulseaudio",
  "web-sys",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -1838,9 +1835,9 @@ name = "deck-ai"
 version = "0.1.0"
 dependencies = [
  "deck-core",
+ "deck-process",
  "flume",
  "httpdate",
- "libc",
  "log",
  "parking_lot",
  "rustls",
@@ -1849,7 +1846,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "ureq",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1858,10 +1854,12 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "deck-core",
+ "deck-macos",
  "libc",
  "log",
  "mach2 0.6.0",
  "parking_lot",
+ "pulseaudio",
  "rtrb 0.4.1",
  "rubato",
  "serde",
@@ -1869,6 +1867,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "zbus 5.19.0",
 ]
 
@@ -1879,6 +1878,7 @@ dependencies = [
  "block2 0.6.2",
  "bytes",
  "deck-core",
+ "deck-process",
  "dispatch2",
  "flume",
  "libc",
@@ -2010,6 +2010,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "deck-macos"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-av-foundation",
+ "objc2-core-audio",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "deck-macros"
 version = "0.1.0"
 dependencies = [
@@ -2022,6 +2038,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2045,6 +2062,16 @@ dependencies = [
  "url",
  "windows 0.62.2",
  "windows-registry 0.6.1",
+]
+
+[[package]]
+name = "deck-process"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "parking_lot",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2086,6 +2113,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.24",
 ]
@@ -2096,6 +2124,7 @@ version = "0.1.0"
 dependencies = [
  "core-foundation",
  "deck-core",
+ "deck-macos",
  "flume",
  "libc",
  "log",
@@ -2162,10 +2191,18 @@ dependencies = [
 name = "deck-vcam"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "deck-core",
+ "dispatch2",
  "libc",
  "libloading",
  "log",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-media-io",
+ "objc2-foundation 0.3.2",
+ "objc2-system-extensions",
  "serde",
  "tempfile",
  "thiserror 2.0.24",
@@ -6524,6 +6561,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-media-io"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "705c4d968c0c4ca4827d6af083648809370c2276c286fe1ec468d339a0089fc0"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "dispatch2",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-core-services"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6708,6 +6762,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "709fe137109bd1e8b5a99390f77a7d8b2961dafc1a1c5db8f2e60329ad6d895a"
 dependencies = [
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-system-extensions"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a00ca10e1fd778a1dd13d579afb37168422ef4bbb36b6723179c2228f6b8372c"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -8531,6 +8596,7 @@ dependencies = [
  "deck-ext",
  "deck-hotkeys",
  "deck-input",
+ "deck-macos",
  "deck-macros",
  "deck-math",
  "deck-palette",
@@ -8550,11 +8616,14 @@ dependencies = [
  "nsh-platform-gpui",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
  "rizzy-deck",
  "rustls",
  "serde",
+ "serde_json",
+ "sha2",
  "signal-hook",
  "tempfile",
  "thiserror 2.0.24",
