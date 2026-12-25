@@ -263,18 +263,23 @@ fn private_a_filter_in_the_mixer_makes_no_echo() {
             .iter()
             .any(|problem| problem.problem.contains("denoised"))
     );
-    // The filter works in the mixer then.
+    // The call is back on the real microphone. The filter works in the mixer for whoever takes the
+    // deck's by its name, which is when the mixer opens its inputs.
+    let by_name = folder.path().join("by-name.raw");
+    let other = Recorder::on(&by_name, Some("rizzy_deck.microphone"));
     let status = || mixer.stream_status(Endpoint::Channel(voice)).state;
     eventually(
         "recording the filter",
         || matches!(status(), StreamState::Running { name, .. } if name == "denoised"),
     );
-    // Whoever takes the deck's microphone by its name hears the sound once, too.
+    // It hears a sound once, too.
     play(&app, folder.path(), 2);
     std::thread::sleep(Duration::from_secs(5));
-    drop(call);
-    let (frequency, level) = analyze(&file);
-    assert!(level < 0.001, "{frequency} Hz at {level}");
+    drop((call, other));
+    for file in [&file, &by_name] {
+        let (frequency, level) = analyze(file);
+        assert!(level < 0.001, "{frequency} Hz at {level}");
+    }
     services.shutdown();
 
     // The same from the start.
@@ -284,7 +289,7 @@ fn private_a_filter_in_the_mixer_makes_no_echo() {
     eventually("the refusal", || {
         matches!(state(), MicrophoneState::Failed(_))
     });
-    let by_name = folder.path().join("by-name.raw");
+    let by_name = folder.path().join("by-name-again.raw");
     let call = Recorder::on(&by_name, Some("rizzy_deck.microphone"));
     play(&app, folder.path(), 1);
     std::thread::sleep(Duration::from_secs(5));
