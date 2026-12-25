@@ -1106,6 +1106,40 @@ fn the_desktop_is_what_plays_outside_the_channels() {
     assert!(!router.devices().contains_key(&DeckDevice::Desktop));
 }
 
+#[test]
+fn an_application_is_copied_apart_wherever_it_plays() {
+    let fake = Fake::new();
+    let [game, ruled] = ["game", "ruled"].map(|name| fake.add(name, NodeClass::PlaybackStream));
+    fake.change(|g| {
+        for (id, name) in [(game, "Game: One"), (ruled, "Ruled")] {
+            g.nodes.get_mut(&id).unwrap().app.name = name.into();
+        }
+    });
+    let music = DeviceRef::Channel("music".into());
+    let config = RoutingConfig {
+        rules: vec![RoutingRule::playback("Ruled", music)],
+        ..RoutingConfig::default()
+    };
+    let router = start(&fake, config);
+    let both = |c: &mut RoutingConfig| {
+        c.app_devices = vec!["Game: One".into(), "Ruled".into()];
+        c.desktop_device = true;
+    };
+    assert_eq!(reconfigure(&router, both), []);
+    // They go on where they were.
+    assert_eq!(
+        fake.device_of(game),
+        ["speakers", "test.app.game__one", "test.desktop"]
+    );
+    assert_eq!(
+        fake.device_of(ruled),
+        ["test.app.ruled", "test.channel.music"]
+    );
+    assert_eq!(reconfigure(&router, |c| c.app_devices.clear()), []);
+    assert_eq!(fake.device_of(game), ["speakers", "test.desktop"]);
+    assert_eq!(fake.device_of(ruled), ["test.channel.music"]);
+}
+
 /// On macOS the outputs of the channels are taps, which nobody else can record from.
 #[test]
 fn private_sinks_serve_the_channels_and_cables_the_rest() {
