@@ -13,7 +13,11 @@ use crate::theme::{Tokens, text};
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
 use deck_core::settings::Appearance as Looks;
-use deck_radial::{Appearance, Icon, Point, RadialItem, RadialMenu, Ring, SlotLayout};
+use deck_radial::cursor::{Aim, Feel, Frame, Shape, Stage, Stroke, Tint};
+use deck_radial::{
+    Appearance, Cursor, Icon, MAX_SLOTS, Point, RadialItem, RadialMenu, RadialPage, Ring,
+    SlotLayout,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
@@ -28,6 +32,11 @@ const GAP: f64 = 4.0;
 const RIM: f64 = 6.0;
 /// The corners of a sector.
 const CORNER: f64 = 9.0;
+/// The radius of the cursor.
+const DOT: f64 = 8.0;
+/// What lies on a tile takes the color for the highlight while the edge of that passes this much
+/// of its middle.
+const CONTENT: f64 = 24.0;
 /// From the disc to the edge of the picture, for the shadow.
 const SHADOW: f64 = 30.0;
 /// The part of its size from which a ring grows when it appears.
@@ -63,7 +72,8 @@ pub struct Look {
     pub menu: Arc<RadialMenu>,
     /// Which page.
     pub page: usize,
-    /// The slot that is filled with its color.
+    /// The slot whose name is in the middle. The highlight itself is the shape of the
+    /// [`Cursor`](deck_radial::Cursor), which may still be on its way.
     pub highlighted: Option<usize>,
     /// The slot with an outline, which may be empty: the selected one of the editor.
     pub selected: Option<usize>,
@@ -186,8 +196,81 @@ fn ring_of(appearance: &Appearance, slots: usize) -> Ring {
     appearance.ring(slots)
 }
 
-/// Draws a ring in a square whose sides are twice [`reach`].
-pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
+fn tint(color: Hsla) -> Tint {
+    let color = color.to_rgb();
+    [color.r, color.g, color.b, color.a].map(f64::from)
+}
+
+fn color_of(tint: Tint) -> Hsla {
+    let [r, g, b, a] = tint.map(|part| part as f32);
+    Rgba { r, g, b, a }.into()
+}
+
+/// One color on its way to another.
+fn blend(from: Hsla, to: Hsla, by: f64) -> Hsla {
+    if by <= 0.0 {
+        return from;
+    }
+    let (from, to) = (tint(from), tint(to));
+    color_of(std::array::from_fn(|part| {
+        from[part] + (to[part] - from[part]) * by.min(1.0)
+    }))
+}
+
+/// Where the cursor of this page moves, and its colors.
+pub fn stage(appearance: &Appearance, page: &RadialPage, cx: &App) -> Stage {
+    let tokens = &*tokens(cx);
+    let accent = tint(fill_of(appearance.color, tokens).color);
+    let mut tints = [accent; MAX_SLOTS];
+    for (color, item) in tints.iter_mut().zip(page.slots.iter()) {
+        if let Some(own) = item.and_then(|item| item.color) {
+            *color = tint(fill_of(Some(own), tokens).color);
+        }
+    }
+    stage_of(appearance, page.slots.len(), accent, tints)
+}
+
+fn stage_of(
+    appearance: &Appearance,
+    slots: usize,
+    dot_tint: Tint,
+    tints: [Tint; MAX_SLOTS],
+) -> Stage {
+    let k = scale(appearance);
+    Stage {
+        slots,
+        inner: inner(appearance),
+        outer: outer(appearance),
+        gap: GAP * k / 2.0,
+        corner: CORNER * k,
+        dot: DOT * k,
+        dot_tint,
+        tints,
+    }
+}
+
+/// Lets a cursor follow what is pointed at, and draws the next frames as long as it moves.
+pub fn follow(
+    cursor: &mut Option<Cursor>,
+    stage: Stage,
+    aim: Aim,
+    feel: Feel,
+    window: &Window,
+    cx: &App,
+) -> Frame {
+    // The clock of the other animations.
+    let now = cx.background_executor().now();
+    let cursor = cursor.get_or_insert_with(|| Cursor::new(stage, aim, feel));
+    cursor.follow(stage, aim, feel, now);
+    if cursor.is_moving(now) {
+        window.request_animation_frame();
+    }
+    cursor.frame(now)
+}
+
+/// Draws a ring in a square whose sides are twice [`reach`], with the cursor or the highlight as
+/// in `frame`.
+pub fn ring(look: &Look, motion: Motion, frame: Frame, cx: &App) -> Div {
     let tokens = &*tokens(cx);
     let grown = SMALL + (1.0 - SMALL) * f64::from(motion.appear);
     let full = reach(&look.menu.appearance);
@@ -200,59 +283,66 @@ pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
 
     let accent = fill_of(appearance.color, tokens);
     let layout = layout(&appearance, page.slots.len());
-    let mut sectors = Vec::new();
-    let mut contents = Vec::new();
+    let slots = page.slots.len();
+    let stage = stage_of(&appearance, slots, [0.0; 4], [[0.0; 4]; MAX_SLOTS]);
+    // In the middle of the sector, which is not quite where the items are aimed at.
+    let middle = (inner(&appearance) + outer(&appearance)) / 2.0;
+    let mut sectors = Vec::with_capacity(slots);
+    let mut contents = Vec::with_capacity(slots);
     for (place, item) in layout.iter().zip(page.slots.iter()) {
         let is_highlighted = look.highlighted == Some(place.slot);
-        let is_hovered = look.hovered == Some(place.slot);
-        let own = item.and_then(|item| item.color);
-        let filled = if own.is_some() {
-            fill_of(own, tokens)
-        } else {
-            accent
-        };
+        // Where the highlight is about to be, another color would only flicker.
+        let is_hovered = look.hovered == Some(place.slot) && !is_highlighted;
         let fill = match item {
-            Some(_) if is_highlighted => Some(filled.color),
-            Some(_) if is_hovered => Some(tokens.pressed),
-            Some(item) if item.enabled => Some(tokens.raised),
-            Some(_) => Some(tokens.raised.opacity(0.5)),
-            None if is_hovered => Some(tokens.hovered),
-            None => Some(tokens.raised.opacity(0.3)),
+            Some(_) if is_hovered => tokens.pressed,
+            Some(item) if item.enabled => tokens.raised,
+            Some(_) => tokens.raised.opacity(0.5),
+            None if is_hovered => tokens.hovered,
+            None => tokens.raised.opacity(0.3),
         };
+        let angle = place.angle + turned;
+        let tile = Shape::sector(angle, place.end - place.start, &stage, tint(fill));
         let line = (look.selected == Some(place.slot)).then_some(tokens.accent);
-        sectors.push(Sector {
-            start: place.start + turned,
-            end: place.end + turned,
-            fill,
-            line,
-        });
+        sectors.push((tile, line));
+        let at = Point::at_angle(angle, middle);
         let content = match item {
             Some(item) => {
-                let ink = match (is_highlighted, item.enabled) {
-                    (true, _) => (filled.on, filled.on),
-                    (false, true) => {
-                        let icon = own.map_or(tokens.text, |_| filled.color);
-                        (icon, tokens.text)
-                    }
-                    (false, false) => {
-                        let faint = tokens.text_secondary.opacity(crate::ui::DISABLED);
-                        (faint, faint)
-                    }
+                let own = item.color;
+                let filled = own.map_or(accent, |_| fill_of(own, tokens));
+                let (icon, label) = if item.enabled {
+                    (own.map_or(tokens.text, |_| filled.color), tokens.text)
+                } else {
+                    let faint = tokens.text_secondary.opacity(crate::ui::DISABLED);
+                    (faint, faint)
+                };
+                let cover = |below: f64| {
+                    let at = at + Point::new(0.0, below * k);
+                    // The frame is of a ring that has its full size.
+                    let cover = frame.cover(at * (1.0 / grown), CONTENT * k / grown);
+                    // Quickly, as nothing between the two colors is easy to read on either ground.
+                    (4.0 * (cover - 0.5) + 0.5).clamp(0.0, 1.0)
+                };
+                // The label is below the icon, and the highlight may be on one of them only.
+                let is_pair = appearance.labels && item.icon.is_some();
+                let (on_icon, on_label) = if is_pair {
+                    (cover(-8.0), cover(13.0))
+                } else {
+                    (cover(0.0), cover(0.0))
                 };
                 show_item(
                     item,
                     &appearance,
-                    ink,
-                    is_highlighted,
+                    (
+                        blend(icon, filled.on, on_icon),
+                        blend(label, filled.on, on_label),
+                    ),
+                    on_label > 0.5,
                     slot_size(&appearance, place).width,
                     cx,
                 )
             }
             None => empty_slot(look.is_editor, is_hovered || line.is_some(), k, tokens),
         };
-        // In the middle of the sector, which is not quite where the items are aimed at.
-        let middle = (inner(&appearance) + outer(&appearance)) / 2.0;
-        let at = Point::at_angle(place.angle + turned, middle);
         let room = slot_size(&appearance, place);
         contents.push(
             centered(at, full, room)
@@ -265,7 +355,7 @@ pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
         );
     }
 
-    let (hub, edge) = (inner(&appearance), outer(&appearance));
+    let hub = inner(&appearance);
     let center_line = look.is_center_selected.then(|| {
         // Between the texts and the sectors.
         let side = px((2.0 * hub - 6.0 * k) as f32);
@@ -277,13 +367,28 @@ pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
     let painted = canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
-            for sector in sectors {
-                sector.paint(bounds.center(), hub, edge, k, window);
+            for (tile, line) in sectors {
+                paint(&tile, bounds.center(), window);
+                if let Some(line) = line {
+                    paint_line(tile, line, k, bounds.center(), window);
+                }
             }
         },
     )
     .absolute()
     .size_full();
+    let highlight = canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            for shape in frame.shapes() {
+                paint(&shape.scaled(grown), bounds.center(), window);
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    // A page that comes in passes under the highlight, which stays where it is.
+    let faint = 0.25 + 0.75 * motion.turn;
     let side = px(2.0 * full as f32);
     let round = px(2.0 * disc(&appearance) as f32);
     div()
@@ -299,12 +404,13 @@ pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
                 .border_color(tokens.outline)
                 .shadow_lg(),
         )
+        .child(div().absolute().size_full().opacity(faint).child(painted))
+        .child(highlight)
         .child(
             div()
                 .absolute()
                 .size_full()
-                .opacity(0.25 + 0.75 * motion.turn)
-                .child(painted)
+                .opacity(faint)
                 .children(contents),
         )
         .children(center_line)
@@ -551,87 +657,41 @@ fn center(look: &Look, appearance: &Appearance, full: f64, tokens: &Tokens, cx: 
         .children(pages)
 }
 
-/// A piece of the ring, with round corners.
-struct Sector {
-    start: f64,
-    end: f64,
-    fill: Option<Hsla>,
-    line: Option<Hsla>,
+/// Fills a shape, seen from the middle of the ring.
+fn paint(shape: &Shape, middle: gpui_kit::Point<Pixels>, window: &mut Window) {
+    if let Ok(path) = outline(shape, middle, PathBuilder::fill()) {
+        window.paint_path(path, color_of(shape.tint));
+    }
 }
 
-impl Sector {
-    fn paint(
-        self,
-        middle: gpui_kit::Point<Pixels>,
-        inner: f64,
-        outer: f64,
-        k: f64,
-        window: &mut Window,
-    ) {
-        if let Some(fill) = self.fill
-            && let Ok(path) = self.outline(middle, inner, outer, k, PathBuilder::fill())
-        {
-            window.paint_path(path, fill);
-        }
-        if let Some(line) = self.line {
-            // Inside the sector, so that the outlines of neighbours do not touch.
-            let width = 2.0 * k;
-            let brush = PathBuilder::stroke(px(width as f32));
-            let (inner, outer) = (inner + width / 2.0, outer - width / 2.0);
-            if let Ok(path) = self.outline(middle, inner, outer, k, brush) {
-                window.paint_path(path, line);
-            }
-        }
+/// Outlines a tile, inside of it, so that the lines of neighbours do not touch.
+fn paint_line(
+    tile: Shape,
+    color: Hsla,
+    k: f64,
+    middle: gpui_kit::Point<Pixels>,
+    window: &mut Window,
+) {
+    let width = 2.0 * k;
+    let inside = Shape {
+        height: tile.height - width / 2.0,
+        ..tile
+    };
+    let brush = PathBuilder::stroke(px(width as f32));
+    if let Ok(path) = outline(&inside, middle, brush) {
+        window.paint_path(path, color);
     }
+}
 
-    fn outline(
-        &self,
-        middle: gpui_kit::Point<Pixels>,
-        inner: f64,
-        outer: f64,
-        k: f64,
-        mut path: PathBuilder,
-    ) -> Result<Path> {
-        let (gap, corner) = (GAP * k / 2.0, CORNER * k);
-        let at = |angle: f64, radius: f64| {
-            let at = Point::at_angle(angle, radius);
-            middle + point(px(at.x as f32), px(at.y as f32))
-        };
-        let radii = |radius: f64| point(px(radius as f32), px(radius as f32));
-        // The sides are parallel to those of the neighbours, so their angle depends on the radius.
-        let first = |along: f64, radius: f64| self.start + (gap + along) / radius;
-        let last = |along: f64, radius: f64| self.end - (gap + along) / radius;
-        let is_long = |radius: f64| last(corner, radius) - first(corner, radius) > TAU / 2.0;
-
-        path.move_to(at(first(corner, outer), outer));
-        path.arc_to(
-            radii(outer),
-            px(0.0),
-            is_long(outer),
-            true,
-            at(last(corner, outer), outer),
-        );
-        let below = outer - corner;
-        path.curve_to(at(last(0.0, below), below), at(last(0.0, outer), outer));
-        let above = inner + corner;
-        path.line_to(at(last(0.0, above), above));
-        path.curve_to(at(last(corner, inner), inner), at(last(0.0, inner), inner));
-        path.arc_to(
-            radii(inner),
-            px(0.0),
-            is_long(inner),
-            false,
-            at(first(corner, inner), inner),
-        );
-        path.curve_to(at(first(0.0, above), above), at(first(0.0, inner), inner));
-        path.line_to(at(first(0.0, below), below));
-        path.curve_to(
-            at(first(corner, outer), outer),
-            at(first(0.0, outer), outer),
-        );
-        path.close();
-        path.build()
-    }
+fn outline(shape: &Shape, middle: gpui_kit::Point<Pixels>, mut path: PathBuilder) -> Result<Path> {
+    let at = |at: Point| middle + point(px(at.x as f32), px(at.y as f32));
+    shape.outline(|stroke| match stroke {
+        Stroke::Move(to) => path.move_to(at(to)),
+        Stroke::Line(to) => path.line_to(at(to)),
+        Stroke::Curve(first, second, to) => path.cubic_bezier_to(at(to), at(first), at(second)),
+    });
+    path.close();
+    path.build()
 }
 
 #[cfg(test)]

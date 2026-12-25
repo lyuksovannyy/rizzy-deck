@@ -19,7 +19,7 @@ use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::pages::radial::{Panel, RadialPage};
 use rizzy_deck::services::headless::Headless;
-use rizzy_deck::services::radial::OpenMenu;
+use rizzy_deck::services::radial::{Aimed, OpenMenu};
 use rizzy_deck::shell::MainWindow;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -359,7 +359,12 @@ fn overlay(
         session: 0,
         menu: Arc::new(RadialSettings::default().prepare(menu, 1.0)),
         page,
-        highlighted,
+        aimed: Aimed {
+            page,
+            highlighted,
+            ..Default::default()
+        },
+        shows_cursor: true,
         placement: Default::default(),
         needs_pointer: false,
     };

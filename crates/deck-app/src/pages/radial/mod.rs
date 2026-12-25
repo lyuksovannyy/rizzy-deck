@@ -21,18 +21,19 @@ use choices::Action;
 use deck_core::color::Rgb;
 use deck_core::command::Invocation;
 use deck_core::serde_json::{self, Value};
+use deck_radial::cursor::Shape;
 use deck_radial::{
-    Appearance, EditError, Icon, ItemId, LibraryChange, MAX_SLOTS, MenuId, PageId, RadialItem,
-    RadialLibrary, RadialMenu, RadialPage as MenuPage, Slots,
+    Appearance, Cursor, EditError, Icon, ItemId, LibraryChange, MAX_SLOTS, MenuId, PageId, Point,
+    RadialItem, RadialLibrary, RadialMenu, RadialPage as MenuPage, Slots,
 };
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long typing must pause before a text is saved. Enter and leaving the field do it at once.
 const TYPING_PAUSE: Duration = Duration::from_millis(400);
@@ -105,6 +106,10 @@ pub struct RadialPage {
     /// The middle of the ring is selected, and no slot.
     is_center: bool,
     hovered: Option<usize>,
+    /// Where the mouse is on the ring, from its middle.
+    pointer: Option<Point>,
+    /// The highlight, on its way to what is pointed at or selected.
+    cursor: RefCell<Option<Cursor>>,
     /// The slot that the mouse went down on, for a drag that starts there.
     pressed: Rc<Cell<Option<usize>>>,
     /// Where the ring is in the window.
@@ -234,6 +239,8 @@ impl Page for RadialPage {
             slot: None,
             is_center: false,
             hovered: None,
+            pointer: None,
+            cursor: RefCell::default(),
             pressed: Rc::default(),
             ring_bounds: Rc::default(),
             panel: Panel::Menu,
@@ -357,6 +364,12 @@ impl RadialPage {
             Panel::Item => self.item()?.color,
             _ => self.menu()?.appearance.color,
         }
+    }
+
+    /// The moving highlight of the ring at this time, if there is one to see.
+    pub fn highlight(&self, now: Instant) -> Option<Shape> {
+        let cursor = self.cursor.borrow();
+        cursor.as_ref()?.frame(now).shapes().next().copied()
     }
 
     /// What the panel shows.

@@ -4,8 +4,11 @@ use deck_core::command::{Command, Invocation};
 use deck_core::flume::Receiver;
 use deck_core::keys::Key;
 use deck_core::serde_json::json;
+use deck_core::settings::Appearance as Looks;
 use deck_core::shortcut::{Shortcut, Trigger};
+use deck_radial::capture::fake::FakePointer;
 use deck_radial::capture::{CaptureError, LostReason, PointerEvent};
+use deck_radial::cursor::Shape;
 use deck_radial::{
     Activation, CaptureMode, CloseReason, Located, MenuId, OpenAt, Point, RadialItem, RadialMenu,
     RadialPage, RadialSettings, Rect, Screen, SessionEvent,
@@ -89,8 +92,14 @@ fn opened(news: &Receiver<RadialNews>) -> OpenMenu {
     }
 }
 
+/// The next of the news, except that the pointer moved.
 fn next(news: &Receiver<RadialNews>) -> RadialNews {
-    news.recv_timeout(PATIENCE).unwrap()
+    loop {
+        match news.recv_timeout(PATIENCE).unwrap() {
+            RadialNews::Moved => {}
+            other => return other,
+        }
+    }
 }
 
 #[test]
@@ -113,7 +122,8 @@ fn holding_the_shortcut_opens_turns_and_picks() {
     let menu = opened(&news);
     assert!(hand.is_captured());
     assert!(!menu.needs_pointer);
-    assert_eq!((menu.page, menu.highlighted), (0, None));
+    assert_eq!((menu.page, menu.aimed.highlighted), (0, None));
+    assert!(menu.shows_cursor);
     assert_eq!(menu.placement.center, Some(Point::new(300.0, 200.0)));
     assert_eq!(menu.placement.screen, Some(screen));
     // Its command does not exist.
@@ -942,4 +952,222 @@ fn without_its_window_a_menu_is_over(cx: &mut TestAppContext) {
             .unwrap();
         settle(hand.cx, "letting go of the mouse", |_| !mouse.is_captured());
     }
+}
+
+/// The shape of the highlight in the overlay.
+fn overlay_shape(cx: &mut TestAppContext) -> Option<Shape> {
+    let now = cx.executor().now();
+    let overlay = (cx.windows().into_iter()).find_map(|window| window.downcast::<OverlayView>())?;
+    let shape = overlay.read_with(cx, |view, _| view.highlight(now));
+    shape.ok().flatten()
+}
+
+/// Draws the overlay, some milliseconds later.
+fn later(cx: &mut TestAppContext, ms: u64) -> Option<Shape> {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    let overlay = (cx.windows().into_iter()).find_map(|window| window.downcast::<OverlayView>())?;
+    let window: AnyWindowHandle = overlay.into();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    overlay_shape(cx)
+}
+
+/// Opens the overlay over a pretended mouse.
+fn open_overlay(hand: &mut Hand) -> FakePointer {
+    let app = hand.app;
+    soon("opening the capture", || app.radial.pointer().is_some());
+    hand.click("try");
+    settle(hand.cx, "opening the overlay", is_open);
+    app.radial.pointer().unwrap()
+}
+
+#[gpui_kit::test]
+fn the_cursor_becomes_the_highlight(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let mouse = open_overlay(&mut hand);
+    let moved = |hand: &mut Hand, x: f64, y: f64, slot: Option<usize>| {
+        let before = later(hand.cx, 0).unwrap();
+        mouse.send(PointerEvent::Moved(Point::new(x, y)));
+        settle(hand.cx, "following the mouse", |cx| {
+            let shape = later(cx, 0).unwrap();
+            // Only a circle has moved before any time has passed.
+            let has_moved = before.landed > 0.0 || slot.is_some() || shape != before;
+            overlay_state(cx).map(|state| state.1) == Some(slot) && has_moved
+        });
+    };
+
+    // A circle in the middle, which follows at once.
+    let circle = later(hand.cx, 200).unwrap();
+    assert_eq!((circle.landed, circle.center()), (0.0, Point::ZERO));
+    moved(&mut hand, 0.0, -20.0, None);
+    let circle = later(hand.cx, 0).unwrap();
+    assert_eq!(circle.landed, 0.0);
+    assert!((circle.center() - Point::new(0.0, -20.0)).length() < 1e-6);
+
+    // It becomes the tile of the first slot.
+    moved(&mut hand, 0.0, -40.0, Some(0));
+    let half = later(hand.cx, 40).unwrap();
+    assert!(half.landed > 0.0 && half.landed < 1.0, "{half:?}");
+    let tile = later(hand.cx, 120).unwrap();
+    assert_eq!((tile.landed, tile.angle), (1.0, 0.0));
+    // The page is turned under it.
+    mouse.send(PointerEvent::Scrolled { dx: 0.0, dy: 1.0 });
+    settle(hand.cx, "turning the page", |cx| {
+        overlay_state(cx) == Some((1, Some(0)))
+    });
+    assert_eq!(later(hand.cx, 0), Some(tile));
+    mouse.send(PointerEvent::Scrolled { dx: 0.0, dy: -1.0 });
+    settle(hand.cx, "turning back", |cx| {
+        overlay_state(cx) == Some((0, Some(0)))
+    });
+    assert_eq!(later(hand.cx, 0), Some(tile));
+
+    // Half of the ring away, by the side of the pointer.
+    moved(&mut hand, 5.0, 140.0, Some(4));
+    let half = later(hand.cx, 30).unwrap();
+    assert!(half.landed == 1.0 && half.center().x > 50.0, "{half:?}");
+    later(hand.cx, 120);
+    // This one cannot be picked: the circle, dimmed.
+    moved(&mut hand, 100.0, -80.0, None);
+    let dimmed = later(hand.cx, 150).unwrap();
+    assert_eq!(dimmed.landed, 0.0);
+    assert!(dimmed.tint[3] < 1.0);
+
+    // What is picked is what is meant, however far the shape is.
+    moved(&mut hand, -80.0, -90.0, Some(0));
+    assert_eq!(
+        later(hand.cx, 5).map(|shape| shape.landed < 1.0),
+        Some(true)
+    );
+    std::thread::sleep(HOLD);
+    invoked(&app);
+    mouse.send(PointerEvent::Button {
+        button: deck_core::keys::MouseButton::Left,
+        pressed: true,
+    });
+    settle(hand.cx, "closing the overlay", |cx| !is_open(cx));
+    assert!(!mouse.is_captured());
+}
+
+#[gpui_kit::test]
+fn the_cursor_can_be_off_and_motion_reduced(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    app.services
+        .settings
+        .update::<RadialSettings>(|radial| radial.show_cursor = false)
+        .unwrap();
+    let mut hand = Hand::new(&app, cx);
+    let on = |hand: &mut Hand, slot: usize| {
+        settle(hand.cx, "the highlight", |cx| {
+            later(cx, 0);
+            overlay_state(cx) == Some((0, Some(slot)))
+        });
+    };
+    let mouse = open_overlay(&mut hand);
+    assert_eq!(later(hand.cx, 200), None);
+    mouse.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    on(&mut hand, 0);
+    let first = later(hand.cx, 200).unwrap();
+    mouse.send(PointerEvent::Moved(Point::new(5.0, 200.0)));
+    on(&mut hand, 4);
+    let half = later(hand.cx, 30).unwrap();
+    assert!(half.angle > first.angle && half.landed == 1.0, "{half:?}");
+    app.services.radial.cancel().unwrap();
+    settle(hand.cx, "closing the overlay", |cx| !is_open(cx));
+
+    app.services
+        .settings
+        .update::<Looks>(|looks| looks.reduce_motion = true)
+        .unwrap();
+    settle(hand.cx, "reducing motion", |cx| cx.read(App::reduce_motion));
+    let mouse = open_overlay(&mut hand);
+    later(hand.cx, 0);
+    mouse.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    on(&mut hand, 0);
+    // In its place from the start, and only its color comes.
+    let half = later(hand.cx, 50).unwrap();
+    assert_eq!((half.landed, half.angle), (1.0, first.angle));
+    assert!(half.tint[3] > 0.0 && half.tint[3] < 1.0);
+    app.services.radial.cancel().unwrap();
+    settle(hand.cx, "closing the overlay", |cx| !is_open(cx));
+}
+
+/// Without a capture the window sees the pointer, and says so.
+#[gpui_kit::test]
+fn the_cursor_follows_the_pointer_of_the_window(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    soon("opening the capture", || app.radial.pointer().is_some());
+    let failure = CaptureError::NoMouse(Vec::new());
+    app.radial.pointer().unwrap().fail_with(Some(failure));
+    let news = app.services.radial.news();
+    open_overlay(&mut hand);
+    let session = opened(&news).session;
+    for (at, landed) in [
+        (Point::new(12.0, -9.0), 0.0),
+        (Point::new(3.0, -700.0), 1.0),
+    ] {
+        app.services
+            .radial
+            .report(session, SessionEvent::PointerAt(at));
+        settle(hand.cx, "following the pointer", |cx| {
+            later(cx, 200).is_some_and(|shape| {
+                shape.landed == landed && (landed == 1.0 || (shape.center() - at).length() < 1e-6)
+            })
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn the_ring_of_the_editor_shows_the_same(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let shape = |hand: &mut Hand, ms: u64| {
+        hand.cx.executor().advance_clock(Duration::from_millis(ms));
+        hand.act(|_, _| {});
+        let now = hand.cx.executor().now();
+        hand.see(|editor| editor.highlight(now))
+    };
+    let point = |hand: &mut Hand, x: f32, y: f32| {
+        hand.act(|window, cx| {
+            let middle = window.find("ring").bounds().center();
+            let to = middle + gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+            let event = gpui_kit::MouseMoveEvent {
+                position: to,
+                pressed_button: None,
+                modifiers: Default::default(),
+            };
+            window.dispatch_event(gpui_kit::PlatformInput::MouseMove(event), cx);
+        });
+    };
+    assert_eq!(shape(&mut hand, 0), None);
+    point(&mut hand, 10.0, 20.0);
+    let circle = shape(&mut hand, 200).unwrap();
+    assert_eq!(circle.landed, 0.0);
+    assert!((circle.center() - Point::new(10.0, 20.0)).length() < 1.0);
+    point(&mut hand, 0.0, -125.0);
+    let half = shape(&mut hand, 30).unwrap();
+    assert!(half.landed > 0.0 && half.landed < 1.0);
+    let tile = shape(&mut hand, 200).unwrap();
+    assert_eq!((tile.landed, tile.angle), (1.0, 0.0));
+    // The command of this one does not exist.
+    point(&mut hand, 125.0, 0.0);
+    let dimmed = shape(&mut hand, 200).unwrap();
+    assert!(dimmed.landed == 0.0 && dimmed.tint[3] < 1.0);
+    // Away from the ring, the highlight is on what is selected.
+    hand.click_nth("slot", 4);
+    point(&mut hand, 0.0, -125.0);
+    assert_eq!(shape(&mut hand, 200), Some(tile));
+    point(&mut hand, 0.0, -600.0);
+    let selected = shape(&mut hand, 200).unwrap();
+    assert!((selected.angle - std::f64::consts::PI).abs() < 1e-9);
 }

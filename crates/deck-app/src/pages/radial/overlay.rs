@@ -17,12 +17,13 @@
 use super::ring::{self, Look, Motion};
 use crate::bridge;
 use crate::services::Services;
-use crate::services::radial::{OpenMenu, Placement, RadialNews};
+use crate::services::radial::{Aimed, OpenMenu, Placement, RadialNews};
 use crate::shell::APP_ID;
 use crate::theme::Tokens;
 use deck_core::keys::MouseButton as DeckButton;
+use deck_radial::cursor::{Aim, Feel, Frame as Shapes, Shape};
 use deck_radial::geometry::keep_on_screen;
-use deck_radial::{Rect, SessionEvent};
+use deck_radial::{Cursor, Rect, SessionEvent};
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
@@ -361,6 +362,10 @@ fn open_window(
 pub struct OverlayView {
     session: u64,
     look: Look,
+    aimed: Aimed,
+    shows_cursor: bool,
+    /// The moving shape. Made with the first frame, where it already belongs.
+    cursor: Option<Cursor>,
     /// Counts the pages that came in, and says from where the last one did.
     turns: usize,
     direction: i8,
@@ -376,12 +381,15 @@ impl OverlayView {
             look: Look {
                 menu: menu.menu.clone(),
                 page: menu.page,
-                highlighted: menu.highlighted,
+                highlighted: menu.aimed.highlighted,
                 selected: None,
                 hovered: None,
                 is_center_selected: false,
                 is_editor: false,
             },
+            aimed: menu.aimed,
+            shows_cursor: menu.shows_cursor,
+            cursor: None,
             turns: 0,
             direction: 0,
             center,
@@ -394,18 +402,62 @@ impl OverlayView {
         (self.look.page, self.look.highlighted)
     }
 
+    /// The moving shape at this time, if there is one to see.
+    pub fn highlight(&self, now: Instant) -> Option<Shape> {
+        self.cursor.as_ref()?.frame(now).shapes().next().copied()
+    }
+
     fn follow(&mut self, news: &RadialNews, cx: &mut Context<Self>) {
-        match news {
-            RadialNews::Highlight(slot) => self.look.highlighted = *slot,
-            RadialNews::Page { index, direction } => {
-                self.look.page = *index;
-                self.look.highlighted = None;
-                self.direction = *direction;
-                self.turns += 1;
-            }
-            RadialNews::Opened(_) | RadialNews::Closed(_) => return,
+        // All news lead to the same place, which knows about the highlight and the pointer at once.
+        let aimed = Services::global(cx).radial.aimed();
+        if let RadialNews::Page { index, direction } = news {
+            self.turn(*index, *direction, cx);
         }
+        // A page that was turned meanwhile is in the news behind this one.
+        if aimed.page == self.look.page {
+            self.aim(aimed, cx);
+        }
+    }
+
+    fn turn(&mut self, page: usize, direction: i8, cx: &mut Context<Self>) {
+        self.look.page = page;
+        self.direction = direction;
+        self.turns += 1;
         cx.notify();
+    }
+
+    fn aim(&mut self, aimed: Aimed, cx: &mut Context<Self>) {
+        if aimed.session == self.session && aimed != self.aimed {
+            self.look.highlighted = aimed.highlighted;
+            self.aimed = aimed;
+            cx.notify();
+        }
+    }
+
+    /// Shows what the pointer means, on a page that may have come from `direction`.
+    pub fn show(&mut self, aimed: Aimed, direction: i8, cx: &mut Context<Self>) {
+        if aimed.page != self.look.page {
+            self.turn(aimed.page, direction, cx);
+        }
+        self.aim(aimed, cx);
+    }
+
+    /// The moving shape as it is now.
+    fn shapes(&mut self, window: &Window, cx: &App) -> Option<Shapes> {
+        let menu = &self.look.menu;
+        let page = menu.pages.get(self.look.page)?;
+        let stage = ring::stage(&menu.appearance, page, cx);
+        let is_here = self.aimed.page == self.look.page;
+        let aim = Aim {
+            slot: self.look.highlighted.filter(|_| is_here),
+            pointer: Some(self.aimed.pointer),
+            is_blocked: self.aimed.is_blocked,
+        };
+        let feel = Feel {
+            shows_dot: self.shows_cursor,
+            reduce_motion: cx.reduce_motion(),
+        };
+        Some(ring::follow(&mut self.cursor, stage, aim, feel, window, cx))
     }
 
     fn center(&self, window: &Window) -> gpui_kit::Point<Pixels> {
@@ -468,6 +520,9 @@ fn notches(delta: &ScrollDelta) -> f64 {
 
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shapes) = self.shapes(window, cx) else {
+            return div().into_any_element();
+        };
         let (look, direction) = (self.look.clone(), self.direction);
         let half = px(ring::reach(&look.menu.appearance) as f32);
         let corner = self.center(window) - point(half, half);
@@ -493,7 +548,7 @@ impl Render for OverlayView {
         };
         let place = if cx.reduce_motion() {
             place
-                .child(ring::ring(&look, Motion::default(), cx))
+                .child(ring::ring(&look, Motion::default(), shapes, cx))
                 .into_any_element()
         } else {
             let animation = Animation::new(APPEAR).with_easing(ease_out_quint());
@@ -503,6 +558,7 @@ impl Render for OverlayView {
                     place.child(Animated {
                         look: look.clone(),
                         motion: motion(progress),
+                        shapes,
                     })
                 })
                 .into_any_element()
@@ -516,9 +572,9 @@ impl Render for OverlayView {
             .font_family(theme.font_family.clone())
             .child(place);
         if self.needs_pointer {
-            self.listen(root, window, cx)
+            self.listen(root, window, cx).into_any_element()
         } else {
-            root
+            root.into_any_element()
         }
     }
 }
@@ -528,11 +584,12 @@ impl Render for OverlayView {
 struct Animated {
     look: Look,
     motion: Motion,
+    shapes: Shapes,
 }
 
 impl RenderOnce for Animated {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        ring::ring(&self.look, self.motion, cx)
+        ring::ring(&self.look, self.motion, self.shapes, cx)
     }
 }
 

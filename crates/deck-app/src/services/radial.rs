@@ -15,7 +15,7 @@
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::shortcuts::{OwnedShortcut, ShortcutEvent, ShortcutOwner};
-use super::state::{ServiceError, ServiceId, Slot};
+use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Lifecycle, Request, STOP_LIMIT, Shortcuts, sentence};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
@@ -29,11 +29,11 @@ use deck_radial::capture::{NoCapture, PointerCapture, TimedEvent};
 use deck_radial::{
     Activation, CaptureLevel, CaptureMode, CaptureOptions, CaptureReport, CloseReason, Effect,
     Located, MenuId, OpenAt, PageId, Point, PointerLocator, RadialController, RadialLibrary,
-    RadialMenu, RadialSettings, RadialStore, Screen, SessionEvent, StartPage,
+    RadialMenu, RadialSession, RadialSettings, RadialStore, Screen, SessionEvent, StartPage,
 };
 use serde::Deserialize;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The name of the shortcuts' owner.
@@ -94,14 +94,34 @@ pub struct OpenMenu {
     pub menu: Arc<RadialMenu>,
     /// The page to show.
     pub page: usize,
-    /// The highlighted slot.
-    pub highlighted: Option<usize>,
+    /// What is pointed at.
+    pub aimed: Aimed,
+    /// Whether to show a cursor.
+    pub shows_cursor: bool,
     /// Where.
     pub placement: Placement,
     /// Whether the overlay has to report the pointer. Otherwise the mouse is captured, and the
     /// overlay should let everything through.
     pub needs_pointer: bool,
 }
+
+/// What the pointer of the open menu means.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Aimed {
+    /// The [menu](OpenMenu::session).
+    pub session: u64,
+    /// The page that it means something on.
+    pub page: usize,
+    /// The slot that would be picked now.
+    pub highlighted: Option<usize>,
+    /// From the middle of the ring to the pointer. What is highlighted follows from this.
+    pub pointer: Point,
+    /// Whether the pointer is on a slot that cannot be picked.
+    pub is_blocked: bool,
+}
+
+/// The latest [`Aimed`], and whether somebody was told to look since.
+type Latest = Arc<Mutex<(Aimed, bool)>>;
 
 /// What the overlay should show. A menu that ends before it was to appear is never mentioned.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +137,9 @@ pub enum RadialNews {
         /// 1 for the next page, -1 for the previous one.
         direction: i8,
     },
+    /// The pointer moved: see [`Radial::aimed`]. Said once until somebody has looked, as a mouse
+    /// can move several thousand times in a second.
+    Moved,
     /// The open menu closed.
     Closed(CloseReason),
 }
@@ -147,6 +170,7 @@ pub struct Radial {
     diagnostics: Diagnostics,
     requests: Sender<Request>,
     news: Bus<RadialNews>,
+    latest: Latest,
 }
 
 impl Radial {
@@ -162,6 +186,7 @@ impl Radial {
             diagnostics: diagnostics.clone(),
             requests,
             news: Bus::with_capacity(NEWS),
+            latest: Latest::default(),
         }
     }
 
@@ -321,6 +346,13 @@ impl Radial {
     /// What the overlay should show, from now on.
     pub fn news(&self) -> Receiver<RadialNews> {
         self.news.subscribe()
+    }
+
+    /// What the pointer means right now: never older than the news that led here.
+    pub fn aimed(&self) -> Aimed {
+        let mut latest = lock(&self.latest);
+        latest.1 = false;
+        latest.0
     }
 
     fn order(&self, order: Order) -> Result<(), ServiceError> {
@@ -610,7 +642,8 @@ impl Worker {
             session: self.session,
             menu: Arc::new(session.menu().clone()),
             page: session.page_index(),
-            highlighted: session.highlighted(),
+            aimed: aimed_of(self.session, session),
+            shows_cursor: self.settings.show_cursor,
             placement,
             needs_pointer: self.controller.needs_overlay_pointer(),
         };
@@ -618,10 +651,13 @@ impl Worker {
             self.last = place;
         }
         self.is_shown = true;
+        *lock(&self.this.latest) = (opened.aimed, false);
         self.this.news.publish(RadialNews::Opened(Box::new(opened)));
     }
 
     fn apply(&mut self, effects: Vec<Effect>) {
+        // Before the news, so that whoever follows one finds nothing older than it.
+        self.tell_where();
         for effect in effects {
             let news = match effect {
                 Effect::Highlight(slot) => RadialNews::Highlight(slot),
@@ -645,6 +681,23 @@ impl Worker {
             };
             if self.is_shown {
                 self.this.news.publish(news);
+            }
+        }
+    }
+
+    /// Tells the overlay where the pointer is, if it moved.
+    fn tell_where(&self) {
+        let Some(session) = self.controller.session().filter(|_| self.is_shown) else {
+            return;
+        };
+        let aimed = aimed_of(self.session, session);
+        let mut latest = lock(&self.this.latest);
+        let (known, is_told) = *latest;
+        if known != aimed {
+            *latest = (aimed, true);
+            drop(latest);
+            if !is_told {
+                self.this.news.publish(RadialNews::Moved);
             }
         }
     }
@@ -702,6 +755,16 @@ impl Worker {
         };
         self.owner.replace_all(wanted);
         register_menus(&self.this, &library, &self.commands);
+    }
+}
+
+fn aimed_of(session: u64, menu: &RadialSession) -> Aimed {
+    Aimed {
+        session,
+        page: menu.page_index(),
+        highlighted: menu.highlighted(),
+        pointer: menu.pointer(),
+        is_blocked: menu.is_blocked(),
     }
 }
 
