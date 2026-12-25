@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
+/// Without room for the list of menus.
+const MEDIUM: Size<Pixels> = size(px(960.0), px(640.0));
 const SMALLEST: Size<Pixels> = size(px(820.0), px(520.0));
 const OVERLAY: Size<Pixels> = size(px(520.0), px(440.0));
 
@@ -99,6 +101,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(0),
         Desktop::Light,
     )?;
+    // One turn of the wheel after `radial-2`: the pointer still means the item above it.
+    let mut twelve = voices();
+    for number in 4..=12 {
+        let slots = ITEMS[..5].iter().map(|it| Some(item(*it)));
+        twelve.pages.push(page(&format!("Board {number}"), slots));
+    }
+    overlay(
+        &mut cx,
+        &out,
+        "radial-pages",
+        &twelve,
+        3,
+        Some(0),
+        Desktop::Dark,
+    )?;
     wear(&mut cx, look(Theme::Dark, Accent::Purple))?;
     overlay(
         &mut cx,
@@ -161,6 +178,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     editor(
         &mut cx,
         &out,
+        "radial-editor-center",
+        MEDIUM,
+        |page, window, cx| page.select_center(window, cx),
+    )?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-narrow",
+        SMALLEST,
+        |_, _, _| {},
+    )?;
+    editor(
+        &mut cx,
+        &out,
         "radial-editor-small",
         SMALLEST,
         |page, window, cx| {
@@ -175,6 +206,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         WINDOW,
         |page, window, cx| {
             page.select_slot(2, window, cx);
+        },
+    )?;
+    wear(&mut cx, look(Theme::Dark, Accent::Green))?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-undo",
+        WINDOW,
+        |page, window, cx| {
+            page.select_slot(1, window, cx);
+            page.remove_item(cx);
         },
     )?;
     println!("{}", out.display());
