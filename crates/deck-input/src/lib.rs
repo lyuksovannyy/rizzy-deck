@@ -56,6 +56,9 @@
 //! - Windows: none, but windows of programs that run as administrator ignore the input unless this
 //!   app runs as administrator too.
 //! - macOS: Accessibility, both to send input and to read window titles.
+//!
+//! With the environment variable `RIZZY_DECK_NO_INPUT_DEVICES=1`, [`open_simulator`] refuses and
+//! creates no device. Use it to run the app next to somebody's work.
 
 pub mod display;
 mod error;

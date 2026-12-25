@@ -1,7 +1,22 @@
 //! The operating system, and the error for things it does not provide.
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fmt;
+
+/// The environment variable that keeps the app away from input devices. With any value but an empty
+/// one or `0`, no virtual keyboard or mouse is created, nothing is simulated, no mouse is grabbed
+/// and no hook that swallows input is installed. For running the app next to somebody's work.
+pub const NO_INPUT_DEVICES_ENV: &str = "RIZZY_DECK_NO_INPUT_DEVICES";
+
+/// Whether this process may create, grab and simulate input devices; see [`NO_INPUT_DEVICES_ENV`].
+pub fn input_devices_allowed() -> bool {
+    allows(std::env::var_os(NO_INPUT_DEVICES_ENV).as_deref())
+}
+
+fn allows(no_input_devices: Option<&OsStr>) -> bool {
+    no_input_devices.is_none_or(|value| value.is_empty() || value == "0")
+}
 
 /// An operating system rizzy-deck supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,6 +98,19 @@ mod tests {
             _ => Platform::Linux,
         };
         assert_eq!(Platform::current(), expected);
+    }
+
+    #[test]
+    fn input_devices_can_be_forbidden() {
+        for (value, allowed) in [
+            (None, true),
+            (Some(""), true),
+            (Some("0"), true),
+            (Some("1"), false),
+            (Some("yes"), false),
+        ] {
+            assert_eq!(allows(value.map(OsStr::new)), allowed, "{value:?}");
+        }
     }
 
     #[test]

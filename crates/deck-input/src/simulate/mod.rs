@@ -17,6 +17,7 @@
 use crate::display::{self, Display, DisplaySelector, Point, Position, Rect};
 use crate::error::{InputError, Result};
 use deck_core::keys::{Key, Modifiers, MouseButton};
+use deck_core::platform::{NO_INPUT_DEVICES_ENV, input_devices_allowed};
 use deck_core::shortcut::{Shortcut, Trigger};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -233,11 +234,26 @@ mod millis {
     }
 }
 
+/// Whether this process may simulate input, which the user or a developer can forbid.
+pub(crate) fn check_allowed() -> Result<()> {
+    if input_devices_allowed() {
+        Ok(())
+    } else {
+        Err(InputError::unsupported(
+            "Simulating input",
+            format!("{NO_INPUT_DEVICES_ENV} is set; start the app without it"),
+        ))
+    }
+}
+
 /// Opens the input simulator for this session.
 ///
 /// It creates devices or connections, so keep it instead of opening one per action. An error says
 /// what is missing and how to get it, for example the udev rule for `/dev/uinput`.
+///
+/// Refuses if [`NO_INPUT_DEVICES_ENV`] is set, before it touches anything.
 pub fn open(options: SimulatorOptions) -> Result<Box<dyn InputSimulator>> {
+    check_allowed()?;
     #[cfg(target_os = "linux")]
     return linux::open(options);
     #[cfg(target_os = "windows")]
