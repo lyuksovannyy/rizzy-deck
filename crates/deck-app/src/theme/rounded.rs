@@ -2,6 +2,7 @@
 //! shadow of the window ends. A pixel belongs to the shape if its center does.
 
 /// Radii of the corners: upper left, upper right, lower left, lower right.
+#[cfg(any(target_os = "linux", test))]
 pub type Radii = [i32; 4];
 
 /// Rows of one height that a corner cuts equally deep into.
@@ -43,6 +44,7 @@ pub fn corner_steps(radius: i32) -> Vec<Step> {
 
 /// The rectangles, as x, y, width and height, that make up a rounded rectangle of this size at the
 /// origin. They do not overlap.
+#[cfg(any(target_os = "linux", test))]
 pub fn rectangles(width: i32, height: i32, radii: Radii) -> Vec<[i32; 4]> {
     let mut made: Vec<[i32; 4]> = Vec::new();
     if width <= 0 || height <= 0 {

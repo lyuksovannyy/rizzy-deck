@@ -329,12 +329,12 @@ mod tests {
             let radius = 12.0;
             let parts = around(frame, Corners::all(px(radius)), outer, scale);
             for (index, part) in parts.iter().enumerate() {
-                assert!(
-                    parts[..index]
-                        .iter()
-                        .all(|other| !other.intersects(part) || other.intersect(part).is_empty()),
-                    "{part:?} twice at {scale}"
-                );
+                // Rounding leaves less than a thousandth of a pixel.
+                let is_over = |other: &Bounds<Pixels>| {
+                    let both = other.intersect(part).size;
+                    both.width > px(0.001) && both.height > px(0.001)
+                };
+                assert!(!parts[..index].iter().any(is_over), "{part:?} at {scale}");
                 // No pixel of it has its center inside the arcs.
                 let half = 0.5 / scale;
                 let away = |low: Pixels, high: Pixels, from: Pixels, to: Pixels| {
