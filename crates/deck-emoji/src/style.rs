@@ -32,8 +32,8 @@ enum Make {
     Keycaps,
     UpsideDown,
     Mirrored,
-    /// Every character with this mark on it, spaces included or not.
-    Mark(char, bool),
+    /// Every character with this mark on it, spaces included.
+    Mark(char),
     Wide,
     Zalgo,
 }
@@ -62,13 +62,13 @@ const fn style(id: &'static str, title: &'static str, make: Make) -> Style {
 }
 
 /// Every style, in the order of the list.
-pub const STYLES: [Style; 31] = [
+pub const STYLES: [Style; 30] = [
     style("regional", "Regional indicators", Make::Regional),
     style("keycap", "Keycaps", Make::Keycaps),
-    style("circled", "Circled", Make::Table("circled")),
+    style("circled", "Bubble", Make::Table("circled")),
     style(
         "negative-circled",
-        "Circled, filled",
+        "Bubble, filled",
         Make::Capitals("negative-circled"),
     ),
     style("squared", "Squared", Make::Capitals("squared")),
@@ -116,14 +116,9 @@ pub const STYLES: [Style; 31] = [
     style("superscript", "Superscript", Make::Table("superscript")),
     style("subscript", "Subscript", Make::Table("subscript")),
     style("upside-down", "Upside down", Make::UpsideDown),
-    style(
-        "strikethrough",
-        "Strikethrough",
-        Make::Mark('\u{336}', true),
-    ),
-    style("underline", "Underline", Make::Mark('\u{332}', true)),
+    style("strikethrough", "Strikethrough", Make::Mark('\u{336}')),
+    style("underline", "Underline", Make::Mark('\u{332}')),
     style("wide", "Wide", Make::Wide),
-    style("bubble", "Bubble", Make::Mark('\u{20dd}', false)),
     style("mirrored", "Mirrored", Make::Mirrored),
     style("zalgo", "Zalgo, light", Make::Zalgo),
 ];
@@ -185,10 +180,9 @@ impl Style {
             Make::Keycaps => keycaps(text),
             Make::UpsideDown => backwards(text, &TURNS),
             Make::Mirrored => backwards(text, &MIRRORS),
-            Make::Mark(mark, on_spaces) => marked(text, |_, grapheme| {
-                let is_space = grapheme.chars().all(char::is_whitespace);
+            Make::Mark(mark) => marked(text, |_, grapheme| {
                 let is_break = grapheme.contains(['\n', '\r']);
-                (!is_break && (on_spaces || !is_space)).then(|| mark.to_string())
+                (!is_break).then(|| mark.to_string())
             }),
             Make::Wide => wide(text),
             Make::Zalgo => marked(text, |place, grapheme| {
@@ -492,7 +486,6 @@ mod tests {
         };
         with("strikethrough", "\u{336}");
         with("underline", "\u{332}");
-        with("bubble", "\u{20dd}");
         for text in [LOWER, UPPER, DIGITS] {
             let spaced: Vec<String> = text.chars().map(String::from).collect();
             assert_eq!(apply("wide", text), spaced.join(" "));
@@ -514,7 +507,6 @@ mod tests {
         let others = [
             "strikethrough",
             "underline",
-            "bubble",
             "wide",
             "zalgo",
             "regional",
