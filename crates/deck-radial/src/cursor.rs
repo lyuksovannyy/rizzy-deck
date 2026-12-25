@@ -222,19 +222,28 @@ impl Shape {
 
     /// Everything between two shapes, except for the angle, which has two ways to go.
     fn between(self, to: Self, by: f64) -> Self {
+        let width = mix(self.width, to.width, by);
+        let height = mix(self.height, to.height, by);
+        // As round for its size as it is far, or a circle would be a square as soon as it grows.
+        let roundness = mix(self.roundness(), to.roundness(), by);
         Self {
             angle: self.angle,
             along: mix(self.along, to.along, by),
             across: mix(self.across, to.across, by),
-            width: mix(self.width, to.width, by),
-            height: mix(self.height, to.height, by),
-            corner: mix(self.corner, to.corner, by),
+            width,
+            height,
+            corner: roundness * width.min(height),
             gap: mix(self.gap, to.gap, by),
             bend: mix(self.bend, to.bend, by),
             handle: mix(self.handle, to.handle, by),
             landed: mix(self.landed, to.landed, by),
             tint: mix_tint(self.tint, to.tint, by),
         }
+    }
+
+    /// The size of the corners compared with the largest there could be.
+    fn roundness(&self) -> f64 {
+        self.corner / self.width.min(self.height).max(1e-3)
     }
 
     /// Everything larger or smaller, for a ring that grows.
