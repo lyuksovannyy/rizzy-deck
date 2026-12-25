@@ -551,7 +551,7 @@ fn main() -> Done {
         Take("picked: 8 ms"),
         Wait(8),
         Take("16 ms"),
-        Wait(16),
+        Wait(8),
         Take("24 ms"),
         Wait(36),
         Take("60 ms"),
