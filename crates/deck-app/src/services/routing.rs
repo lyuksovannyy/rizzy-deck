@@ -51,6 +51,8 @@ pub struct Routing {
     events: Bus<RouterEvent>,
     graph_changes: Bus<()>,
     demand: Arc<Mutex<Demand>>,
+    /// What was told last.
+    obstacle: Arc<Mutex<Option<Obstacle>>>,
 }
 
 /// What the rest of the application needs of the devices, besides the settings.
@@ -61,9 +63,88 @@ struct Demand {
     /// Whether the mixer plays its microphone mix into the deck's microphone. `None` while that is
     /// not known.
     feed: Option<bool>,
+    /// What else the mixer says about that mix.
+    inputs: MicrophoneInputs,
+    /// There was a real microphone in it since the mixer or the option was switched on. Whoever takes
+    /// it out after that wants to be silent, so the deck's stays the microphone of the system: a call
+    /// would hear the real one otherwise.
+    had_microphone: bool,
     /// How many [`DesktopCopy`] there are.
     desktop: usize,
 }
+
+/// What the microphone mix gets from the inputs of the system.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct MicrophoneInputs {
+    /// The names of the inputs, and [`DeviceRef::Default`].
+    pub recorded: Vec<DeviceRef>,
+    /// Whether a microphone is among them, and not only what the computer plays.
+    pub has_microphone: bool,
+}
+
+impl Default for MicrophoneInputs {
+    fn default() -> Self {
+        Self {
+            recorded: RoutingConfig::default().recorded,
+            has_microphone: false,
+        }
+    }
+}
+
+/// Why the application does not even ask the router to make the deck's microphone the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Obstacle {
+    MixerOff,
+    DevicesOff,
+    MicrophoneOff,
+    OtherInput,
+    OtherOutput,
+    NoMicrophone,
+}
+
+impl Obstacle {
+    fn text(self) -> &'static str {
+        match self {
+            Self::MixerOff => "the mixer does not run",
+            Self::DevicesOff => "the virtual audio devices are switched off in the settings",
+            Self::MicrophoneOff => "the virtual microphone is switched off in the settings",
+            Self::OtherInput => {
+                "another default input is chosen in the settings of the audio devices"
+            }
+            Self::OtherOutput => {
+                "the microphone mix plays into another output. Choose Rizzy Deck Microphone Feed as \
+                 its output"
+            }
+            Self::NoMicrophone => {
+                "no microphone is in the microphone mix, so calls would hear only sounds"
+            }
+        }
+    }
+
+    /// `None` for what is reported elsewhere.
+    fn diagnostic(self) -> Option<Diagnostic> {
+        let fix = match self {
+            Self::MixerOff => return None,
+            Self::DevicesOff => "Switch on Virtual audio devices in the settings.",
+            Self::MicrophoneOff => "Switch on Virtual microphone in the settings.",
+            Self::OtherInput => "Clear Default input in the settings.",
+            Self::OtherOutput => "Choose it for the microphone mix in the Mixer.",
+            Self::NoMicrophone => {
+                "Send your microphone to the microphone mix in the Mixer, or allow it there without \
+                 one."
+            }
+        };
+        let what = self.text().split(". ").next().unwrap_or_default();
+        let problem = format!("Rizzy Deck is not the system microphone: {what}");
+        let fix = format!(
+            "{fix} If calls need not hear Rizzy Deck, switch off its use as the system microphone."
+        );
+        Some(Diagnostic::warning(ServiceId::Routing, OBSTACLE, problem).with_fix(fix))
+    }
+}
+
+/// The key of the [`Obstacle`] among the diagnostics.
+const OBSTACLE: &str = "system-microphone";
 
 /// While one of these exists, so does an output with a copy of everything that plays outside of the
 /// mixer's channels. The applications go on playing where they do.
@@ -93,6 +174,7 @@ impl Routing {
             // One message says it all, however many changes it stands for.
             graph_changes: Bus::with_capacity(1),
             demand: Arc::default(),
+            obstacle: Arc::default(),
         }
     }
 
@@ -101,8 +183,10 @@ impl Routing {
         let mut config: RoutingConfig = self.settings.get();
         config.enabled &= demand.mixer;
         config.desktop_device = demand.desktop > 0;
-        // A call would hear nothing at all.
-        config.system_microphone &= demand.feed == Some(true);
+        // A call would hear nothing at all, or nothing of the user.
+        config.system_microphone &=
+            demand.feed == Some(true) && (demand.had_microphone || config.sounds_only);
+        config.recorded.clone_from(&demand.inputs.recorded);
         config
     }
 
@@ -110,6 +194,7 @@ impl Routing {
         // Held until the router has it, so that the last change wins.
         let mut demand = lock(&self.demand);
         change(&mut demand);
+        demand.had_microphone |= demand.inputs.has_microphone;
         if let Ok(router) = self.slot.get() {
             let config = self.config(&demand);
             if router.config() != config {
@@ -118,6 +203,8 @@ impl Routing {
                 router.set_config(config);
             }
         }
+        drop(demand);
+        self.tell_obstacle();
     }
 
     /// Creates the devices when the mixer runs, and removes them when it does not.
@@ -126,13 +213,68 @@ impl Routing {
             demand.mixer = runs;
             if !runs {
                 demand.feed = None;
+                demand.inputs = MicrophoneInputs::default();
+                demand.had_microphone = false;
             }
         });
     }
 
-    /// Makes the deck's microphone that of the system when the mixer `plays` into it.
-    pub(super) fn follow_feed(&self, plays: bool) {
-        self.demand(|demand| demand.feed = Some(plays));
+    /// Makes the deck's microphone that of the system when the mixer `plays` into it, and `inputs`
+    /// have the user in them.
+    pub(super) fn follow_feed(&self, plays: bool, inputs: MicrophoneInputs) {
+        self.demand(|demand| {
+            demand.feed = Some(plays);
+            demand.inputs = inputs;
+        });
+    }
+
+    fn obstacle(&self) -> Option<Obstacle> {
+        let config: RoutingConfig = self.settings.get();
+        let demand = lock(&self.demand);
+        if !config.system_microphone || self.slot.get().is_err() {
+            return None;
+        }
+        if !demand.mixer {
+            Some(Obstacle::MixerOff)
+        } else if !config.enabled {
+            Some(Obstacle::DevicesOff)
+        } else if !config.takes_microphone() {
+            Some(Obstacle::OtherInput)
+        } else if demand.feed == Some(false) {
+            Some(Obstacle::OtherOutput)
+        } else if demand.feed.is_some() && !demand.had_microphone && !config.sounds_only {
+            Some(Obstacle::NoMicrophone)
+        } else if !config.microphone_device
+            && config.microphone_sink.is_none()
+            && config.microphone_source.is_none()
+        {
+            Some(Obstacle::MicrophoneOff)
+        } else {
+            None
+        }
+    }
+
+    /// Reports an obstacle that is new, and takes back one that is gone.
+    fn tell_obstacle(&self) {
+        let mut told = lock(&self.obstacle);
+        let now = self.obstacle();
+        if *told == now {
+            return;
+        }
+        *told = now;
+        match now.and_then(Obstacle::diagnostic) {
+            Some(diagnostic) => self.diagnostics.report(diagnostic),
+            None => self.diagnostics.clear(ServiceId::Routing, OBSTACLE),
+        }
+        // The state of the router may be the same as before.
+        let status = self.system_microphone();
+        self.events.publish(RouterEvent::SystemMicrophone(status));
+    }
+
+    /// Whether the deck would be the microphone of the system, but for the user, who is not heard in
+    /// it. [`RoutingConfig::sounds_only`] allows it all the same.
+    pub fn lacks_microphone(&self) -> bool {
+        self.obstacle() == Some(Obstacle::NoMicrophone)
     }
 
     /// Whether the deck's microphone is the one of the system, which real one it stands for, and if
@@ -148,24 +290,13 @@ impl Routing {
         if !config.system_microphone {
             return new(MicrophoneState::Off);
         }
-        if !config.enabled {
-            return failed("the virtual audio devices are switched off in the settings");
+        if let Some(obstacle) = self.obstacle() {
+            return failed(obstacle.text());
         }
-        if config.default_source.is_some() && !config.takes_microphone() {
-            return failed("another default input is chosen in the settings of the audio devices");
-        }
-        let feed = lock(&self.demand).feed;
         match self.with_router(Router::system_microphone) {
             Err(error) => failed(&error.to_string()),
-            Ok(_) if feed == Some(false) => failed(
-                "the microphone mix plays into another output. Choose Rizzy Deck Microphone Feed as \
-                 its output",
-            ),
             // Not told to do it yet.
-            Ok(found) if found.state == MicrophoneState::Off => match config.microphone_device {
-                true => new(MicrophoneState::Waiting),
-                false => failed("the virtual microphone is switched off in the settings"),
-            },
+            Ok(found) if found.state == MicrophoneState::Off => new(MicrophoneState::Waiting),
             Ok(found) => found,
         }
     }
@@ -257,6 +388,7 @@ impl Routing {
         }
         // Whoever listened before the start has not seen this graph.
         self.graph_changes.publish(());
+        self.tell_obstacle();
 
         let (quit, ended) = flume::bounded::<()>(0);
         let this = self.clone();
@@ -319,7 +451,8 @@ impl Routing {
                     self.graph_changes.publish(());
                 }
                 Next::Settings(section) if section == RoutingConfig::NAME => {
-                    self.demand(|_| {});
+                    let is_on = self.settings.get::<RoutingConfig>().system_microphone;
+                    self.demand(|demand| demand.had_microphone &= is_on);
                     self.keep_microphone();
                 }
                 Next::Settings(_) => {}

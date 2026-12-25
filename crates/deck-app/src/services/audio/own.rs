@@ -5,6 +5,9 @@
 //! audio system, and in it the deck's devices are never the default input, nor can the deck's
 //! microphone be opened. It does not matter when the system changes its default, or what a
 //! configuration says: "the default input" always means a real microphone here, by its identity.
+//!
+//! An input that is made by a program, such as a noise filter, may record the default input itself.
+//! While the deck's microphone is heard in it, it cannot be opened for the microphone mix.
 
 use super::is_named;
 use crate::services::state::lock;
@@ -28,20 +31,34 @@ struct Known {
     microphone: Vec<String>,
     /// The microphone that the deck's stands for.
     inherited: Option<RealMicrophone>,
+    /// Inputs that are recorded, but not for the microphone mix.
+    apart: Vec<String>,
 }
 
+/// Whether the deck's microphone is heard in the input of this name.
+pub(super) type Hears = Box<dyn Fn(&str) -> bool + Send>;
+
 impl OwnInputs {
+    /// Says which inputs no call hears, whatever is in them.
+    pub fn set_apart(&self, names: Vec<String>) {
+        lock(&self.0).apart = names;
+    }
+
     pub fn set(
         &self,
         own: Vec<String>,
         microphone: Vec<String>,
         inherited: Option<RealMicrophone>,
     ) {
-        *lock(&self.0) = Known {
-            own,
-            microphone,
-            inherited,
-        };
+        let mut known = lock(&self.0);
+        known.own = own;
+        known.microphone = microphone;
+        known.inherited = inherited;
+    }
+
+    /// The internal names of the deck's microphone, which may be an installed cable.
+    pub fn microphone(&self) -> Vec<String> {
+        lock(&self.0).microphone.clone()
     }
 
     /// Whether recording this device records the microphone mix.
@@ -77,29 +94,34 @@ impl OwnInputs {
 pub(super) struct Guarded {
     inner: Box<dyn Backend>,
     own: Arc<OwnInputs>,
+    hears: Hears,
     /// The default input that was a real one.
     last: Option<DeviceId>,
 }
 
 impl Guarded {
-    pub fn new(inner: Box<dyn Backend>, own: Arc<OwnInputs>) -> Self {
+    pub fn new(inner: Box<dyn Backend>, own: Arc<OwnInputs>, hears: Hears) -> Self {
         Self {
             inner,
             own,
+            hears,
             last: None,
         }
     }
 
     /// Whether an input may be recorded.
     fn allow(&self, id: &DeviceId) -> Result<(), AudioError> {
-        if !self.own.is_own_microphone(id) {
-            return Ok(());
-        }
-        Err(AudioError::InvalidValue(
+        let why = if self.own.is_own_microphone(id) {
             "this is Rizzy Deck's own microphone, and recording it would make an echo: choose a \
              real one"
-                .into(),
-        ))
+        } else if !lock(&self.own.0).apart.iter().any(|name| name == id.name())
+            && (self.hears)(id.name())
+        {
+            "this records Rizzy Deck's own microphone, which would make an echo"
+        } else {
+            return Ok(());
+        };
+        Err(AudioError::InvalidValue(why.into()))
     }
 
     /// The input that "the default input" means.
@@ -258,6 +280,7 @@ mod tests {
         let ids = [
             ("pulseaudio:shure", false),
             ("pulseaudio:webcam", false),
+            ("pulseaudio:denoised", false),
             ("pulseaudio:speakers.monitor", true),
             (MICROPHONE, false),
             (FEED, true),
@@ -288,7 +311,13 @@ mod tests {
             };
             // The names of a cable are known from the routing, which is asked before the start.
             inputs.set(Vec::new(), vec!["cable".into()], inherited);
-            let mut guarded = Guarded::new(Box::new(system.clone()), inputs);
+            // A filter records the deck or not, and is there for a call or not.
+            let (is_heard, is_apart) = (random.below(2) == 0, random.below(2) == 0);
+            if is_apart {
+                inputs.set_apart(vec!["denoised".into()]);
+            }
+            let hears: Hears = Box::new(move |name| is_heard && name == "denoised");
+            let mut guarded = Guarded::new(Box::new(system.clone()), inputs, hears);
             let devices = guarded.devices().unwrap();
             assert!(
                 devices
@@ -312,7 +341,8 @@ mod tests {
             }
             if let Some(device) = device {
                 let rejected = guarded.allow(&device.id).is_err();
-                assert_eq!(rejected, own.contains(&device.id.as_str()));
+                let echoes = is_heard && !is_apart && device.id.name() == "denoised";
+                assert_eq!(rejected, echoes || own.contains(&device.id.as_str()));
                 refused += u32::from(rejected);
                 opened += u32::from(!rejected);
             }
@@ -333,7 +363,8 @@ mod tests {
             opened: Arc::default(),
         };
         let own = Arc::new(OwnInputs::default());
-        let mut guarded = Guarded::new(Box::new(system("pulseaudio:shure")), own.clone());
+        let system_now = Box::new(system("pulseaudio:shure"));
+        let mut guarded = Guarded::new(system_now, own.clone(), Box::new(|_| false));
         let default = |guarded: &mut Guarded| {
             let devices = guarded.devices().unwrap();
             let device = devices.default_device(Direction::Input);
@@ -359,7 +390,11 @@ mod tests {
             inputs: vec![(MICROPHONE, false), ("pulseaudio:shure", false)],
             opened: Arc::default(),
         };
-        let guarded = Guarded::new(Box::new(system.clone()), Arc::default());
+        let guarded = Guarded::new(
+            Box::new(system.clone()),
+            Arc::default(),
+            Box::new(|_| false),
+        );
         let engine = AudioEngine::start_with(EngineConfig::default(), Box::new(guarded)).unwrap();
         let mixer = engine.handle();
         for source in [

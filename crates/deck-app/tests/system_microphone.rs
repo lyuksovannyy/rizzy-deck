@@ -5,14 +5,14 @@
 //!
 //! ```sh
 //! crates/deck-routing/tests/private-pipewire.sh \
-//!     cargo test -p rizzy-deck --test system_microphone -- --ignored
+//!     cargo test -p rizzy-deck --test system_microphone -- --ignored --test-threads 1
 //! ```
 #![cfg(target_os = "linux")]
 
-use deck_audio::{Endpoint, SourceConfig, StreamState};
+use deck_audio::{DeviceId, DeviceSelection, Endpoint, SourceConfig, StreamState};
 use deck_routing::MicrophoneState;
-use rizzy_deck::services::Backends;
 use rizzy_deck::services::headless::Headless;
+use rizzy_deck::services::{Backends, ServiceId};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -65,12 +65,18 @@ fn write_tone(file: &Path, frequency: f32, seconds: u32) {
     std::fs::write(file, wav).unwrap();
 }
 
+/// A program that runs until this is dropped.
 struct Recorder(Child);
 
 impl Recorder {
     /// A call that was not told which microphone to use.
     fn start(file: &Path) -> Self {
+        Self::on(file, None)
+    }
+
+    fn on(file: &Path, target: Option<&str>) -> Self {
         let child = Command::new("pw-cat")
+            .args(target.into_iter().flat_map(|target| ["--target", target]))
             .args(["--record", "--raw", "--format", "f32", "--channels", "2"])
             .args([
                 "--rate",
@@ -107,33 +113,48 @@ fn analyze(file: &Path) -> (f32, f32) {
     (rising.count() as f32 * 2.0, (mean_square * 2.0).sqrt())
 }
 
-#[test]
-#[ignore = "needs the session of private-pipewire.sh"]
-fn private_a_call_hears_the_soundboard() {
-    assert!(
-        std::env::var_os("RIZZY_PRIVATE_PIPEWIRE").is_some(),
-        "this changes the default microphone: run it with private-pipewire.sh"
-    );
-    for (name, class) in [
-        ("test.mic", "Audio/Source/Virtual"),
-        ("test.out", "Audio/Sink"),
-    ] {
-        let properties = format!(
-            "{{ factory.name = support.null-audio-sink, node.name = {name}, \
-             node.description = {name}, media.class = {class}, object.linger = true, \
-             audio.position = [ FL FR ] }}"
-        );
-        run("pw-cli", &["create-node", "adapter", &properties]);
-    }
-    eventually("the devices", || {
-        run("pactl", &["list", "short", "sources"]).contains("test.mic")
-    });
-    run("pactl", &["set-default-source", "test.mic"]);
-    run("pactl", &["set-default-sink", "test.out"]);
-    eventually("the default", || default_source() == "test.mic");
+/// Devices of a computer, which go again with this.
+struct Devices(Vec<&'static str>);
 
-    let folder = tempfile::tempdir().unwrap();
-    let mut app = Headless::prepare(folder.path()).unwrap();
+impl Devices {
+    fn new() -> Self {
+        assert!(
+            std::env::var_os("RIZZY_PRIVATE_PIPEWIRE").is_some(),
+            "this changes the default microphone: run it with private-pipewire.sh"
+        );
+        let devices = [
+            ("test.mic", "Audio/Source/Virtual"),
+            ("test.out", "Audio/Sink"),
+        ];
+        for (name, class) in devices {
+            let properties = format!(
+                "{{ factory.name = support.null-audio-sink, node.name = {name}, \
+                 node.description = {name}, media.class = {class}, object.linger = true, \
+                 audio.position = [ FL FR ] }}"
+            );
+            run("pw-cli", &["create-node", "adapter", &properties]);
+        }
+        eventually("the devices", || {
+            run("pactl", &["list", "short", "sources"]).contains("test.mic")
+        });
+        run("pactl", &["set-default-source", "test.mic"]);
+        run("pactl", &["set-default-sink", "test.out"]);
+        eventually("the default", || default_source() == "test.mic");
+        Self(devices.map(|(name, _)| name).into())
+    }
+}
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        for name in &self.0 {
+            let _ = Command::new("pw-cli").args(["destroy", name]).status();
+        }
+    }
+}
+
+/// The application with the audio system of the session.
+fn start(folder: &Path) -> Headless {
+    let mut app = Headless::prepare(folder).unwrap();
     let backends = Backends {
         routing: Some(Arc::new(|| {
             Ok(deck_routing::open_backend(deck_routing::DEFAULT_NAMESPACE).unwrap())
@@ -142,6 +163,25 @@ fn private_a_call_hears_the_soundboard() {
         ..app.backends()
     };
     app.run(backends).unwrap();
+    app
+}
+
+/// Plays a tone with the soundboard.
+fn play(app: &Headless, folder: &Path, seconds: u32) {
+    let tone = folder.join(format!("tone{seconds}.wav"));
+    write_tone(&tone, 660.0, seconds);
+    let pad = app.services.soundpad.pad().unwrap();
+    let board = pad.library(|library| library.current_board().id.clone());
+    let sound = pad.import_files(&board, [tone]).remove(0).unwrap();
+    pad.trigger(&sound).unwrap();
+}
+
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_call_hears_the_soundboard() {
+    let _devices = Devices::new();
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path());
     let services = app.services.clone();
     eventually("the takeover", || {
         services.routing.system_microphone().state == MicrophoneState::Active
@@ -151,14 +191,9 @@ fn private_a_call_hears_the_soundboard() {
     assert_eq!(inherited.name, "test.mic");
 
     // Nothing is chosen anywhere: a sound is played, and the call hears it.
-    let tone = folder.path().join("tone.wav");
-    write_tone(&tone, 660.0, 30);
-    let pad = services.soundpad.pad().unwrap();
-    let board = pad.library(|library| library.current_board().id.clone());
-    let sound = pad.import_files(&board, [tone]).remove(0).unwrap();
     let file = folder.path().join("call.raw");
     let call = Recorder::start(&file);
-    pad.trigger(&sound).unwrap();
+    play(&app, folder.path(), 30);
     let mixer = services.audio.mixer().unwrap();
     // The channel that follows the default input records the real one meanwhile.
     let channels = mixer.config().channels;
@@ -181,7 +216,81 @@ fn private_a_call_hears_the_soundboard() {
 
     app.services.shutdown();
     assert_eq!(default_source(), "test.mic");
-    for name in ["test.mic", "test.out"] {
-        run("pw-cli", &["destroy", name]);
-    }
+}
+
+/// A noise filter that records the default input is the microphone of the mixer. Nobody hears a sound
+/// again and again, and the user hears why the deck is not the microphone of the system.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_filter_in_the_mixer_makes_no_echo() {
+    let _devices = Devices::new();
+    let source =
+        "{ media.class = Audio/Source, node.name = denoised, node.description = denoised }";
+    let filter = Command::new("pw-loopback")
+        .args(["--playback-props", source])
+        .stdin(Stdio::null())
+        .spawn();
+    let _filter = Recorder(filter.unwrap());
+    eventually("the filter", || {
+        run("pactl", &["list", "short", "sources"]).contains("denoised")
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path());
+    let services = app.services.clone();
+    let state = || services.routing.system_microphone().state;
+    eventually("the takeover", || state() == MicrophoneState::Active);
+
+    let mixer = services.audio.mixer().unwrap();
+    let channels = mixer.config().channels;
+    let voice = channels.iter().find(|channel| channel.name == "Microphone");
+    let voice = voice.unwrap().id;
+    let device = DeviceSelection::Id(DeviceId::new("pulseaudio:denoised"));
+    let file = folder.path().join("call.raw");
+    let call = Recorder::start(&file);
+    play(&app, folder.path(), 1);
+    mixer
+        .set_source(voice, SourceConfig::Device { device })
+        .unwrap();
+    let is_refused = || {
+        matches!(state(), MicrophoneState::Failed(why)
+            if why.contains("denoised records from the system microphone itself"))
+    };
+    eventually("the refusal", is_refused);
+    assert_eq!(default_source(), "test.mic");
+    let known = services.diagnostics.of(ServiceId::Routing);
+    assert!(
+        known
+            .iter()
+            .any(|problem| problem.problem.contains("denoised"))
+    );
+    // The filter works in the mixer then.
+    let status = || mixer.stream_status(Endpoint::Channel(voice)).state;
+    eventually(
+        "recording the filter",
+        || matches!(status(), StreamState::Running { name, .. } if name == "denoised"),
+    );
+    // Whoever takes the deck's microphone by its name hears the sound once, too.
+    play(&app, folder.path(), 2);
+    std::thread::sleep(Duration::from_secs(5));
+    drop(call);
+    let (frequency, level) = analyze(&file);
+    assert!(level < 0.001, "{frequency} Hz at {level}");
+    services.shutdown();
+
+    // The same from the start.
+    let app = start(folder.path());
+    let services = app.services.clone();
+    let state = || services.routing.system_microphone().state;
+    eventually("the refusal", || {
+        matches!(state(), MicrophoneState::Failed(_))
+    });
+    let by_name = folder.path().join("by-name.raw");
+    let call = Recorder::on(&by_name, Some("rizzy_deck.microphone"));
+    play(&app, folder.path(), 1);
+    std::thread::sleep(Duration::from_secs(5));
+    drop(call);
+    let (frequency, level) = analyze(&by_name);
+    assert!(level < 0.001, "{frequency} Hz at {level}");
+    services.shutdown();
+    assert_eq!(default_source(), "test.mic");
 }

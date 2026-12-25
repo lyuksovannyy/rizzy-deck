@@ -2,9 +2,10 @@
 
 use super::widgets::{IconToggle, note, report};
 use crate::bridge;
-use crate::services::Services;
+use crate::services::{AudioNews, MixMicrophone, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{Switch, icon};
+use crate::ui::{Switch, Weight, icon, page_action};
+use deck_audio::AudioEvent;
 use deck_routing::{DirectRecorder, MicrophoneState, RouterEvent, RoutingConfig, SystemMicrophone};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,10 +14,33 @@ use gpui_kit::*;
 /// The line, with the options behind it.
 pub struct SystemMicrophoneView {
     services: Services,
-    status: SystemMicrophone,
+    now: Now,
     options: Options,
     is_open: bool,
-    _tasks: [Task<()>; 2],
+    _tasks: [Task<()>; 4],
+}
+
+/// How it stands.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Now {
+    status: SystemMicrophone,
+    /// The microphones in the mix that the deck's plays.
+    microphones: Vec<MixMicrophone>,
+    is_mix_muted: bool,
+    /// It waits for the user to agree that nobody hears them.
+    lacks_microphone: bool,
+}
+
+impl Now {
+    fn read(services: &Services) -> Self {
+        let config = services.audio.config();
+        Self {
+            status: services.routing.system_microphone(),
+            microphones: services.audio.microphones(),
+            is_mix_muted: config.is_ok_and(|config| config.microphone.muted),
+            lacks_microphone: services.routing.lacks_microphone(),
+        }
+    }
 }
 
 /// The settings that can be changed here.
@@ -60,9 +84,24 @@ impl SystemMicrophoneView {
             bridge::deliver(services.settings.subscribe(), cx, |this, _, cx| {
                 this.refresh(cx);
             }),
+            bridge::deliver(services.audio.subscribe(), cx, |this, news, cx| {
+                let matters = |news: &AudioNews| {
+                    let AudioNews::Engine(event) = news else {
+                        return true;
+                    };
+                    matches!(event, AudioEvent::DevicesChanged(_))
+                };
+                if news.iter().any(matters) {
+                    this.refresh(cx);
+                }
+            }),
+            // A microphone that is muted in the system, for example.
+            bridge::deliver(services.routing.subscribe_graph(), cx, |this, _, cx| {
+                this.refresh(cx);
+            }),
         ];
         Self {
-            status: services.routing.system_microphone(),
+            now: Now::read(&services),
             options: Options::read(&services),
             services,
             is_open: false,
@@ -72,10 +111,10 @@ impl SystemMicrophoneView {
 
     /// Asks again how it stands.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let status = self.services.routing.system_microphone();
+        let now = Now::read(&self.services);
         let options = Options::read(&self.services);
-        if self.status != status || self.options != options {
-            self.status = status;
+        if self.now != now || self.options != options {
+            self.now = now;
             self.options = options;
             cx.notify();
         }
@@ -95,12 +134,15 @@ impl SystemMicrophoneView {
 
     fn render_line(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
-        let (name, color) = match &self.status.state {
+        let (name, color) = match &self.now.status.state {
+            MicrophoneState::Active if self.now.microphones.is_empty() => {
+                ("triangle-alert", tokens.danger)
+            }
             MicrophoneState::Active => ("mic", tokens.accent_text),
             MicrophoneState::Failed(_) => ("triangle-alert", tokens.danger),
             MicrophoneState::Off | MicrophoneState::Waiting => ("mic-off", tokens.text_tertiary),
         };
-        let direct = self.status.direct.iter();
+        let direct = self.now.status.direct.iter();
         let direct = direct.filter(|recorder| !recorder.is_moved).count();
         div()
             .flex()
@@ -112,15 +154,22 @@ impl SystemMicrophoneView {
                 div()
                     .id("system-microphone-status")
                     .role(Role::Status)
-                    .aria_label(summary(&self.status))
+                    .aria_label(summary(&self.now))
                     .test_support()
                     .flex_1()
                     .min_w_0()
                     .text_size(u(text::BODY))
                     .line_height(u(18.0))
                     .text_color(tokens.text_secondary)
-                    .child(summary(&self.status)),
+                    .child(summary(&self.now)),
             )
+            .when(self.now.lacks_microphone, |this| {
+                let label = "Use it for sounds only";
+                let button = page_action("sounds-only", label, None, Weight::Side, false, cx);
+                this.child(button.on_click(cx.listener(|this, _, _, cx| {
+                    this.change(|config| config.sounds_only = true, cx);
+                })))
+            })
             .child(
                 Switch::new("system-microphone")
                     .small()
@@ -217,7 +266,7 @@ impl SystemMicrophoneView {
                 |config, on| config.move_direct_recorders = on,
                 cx,
             ))
-            .children((self.status.direct.iter()).map(|recorder| note(line_of(recorder), cx)))
+            .children((self.now.status.direct.iter()).map(|recorder| note(line_of(recorder), cx)))
     }
 }
 
@@ -232,34 +281,61 @@ fn line_of(recorder: &DirectRecorder) -> String {
     }
 }
 
+/// Names in a sentence.
+fn list(mut names: Vec<&str>) -> String {
+    names.dedup();
+    match names.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, others)) => format!("{} and {last}", others.join(", ")),
+        None => String::new(),
+    }
+}
+
 /// How it stands, in a sentence.
-fn summary(status: &SystemMicrophone) -> String {
-    match (&status.state, &status.inherited) {
-        (MicrophoneState::Off, _) => {
+fn summary(now: &Now) -> String {
+    match &now.status.state {
+        MicrophoneState::Off => {
             "Applications hear your own microphone, without effects and the soundboard".into()
         }
-        (MicrophoneState::Waiting, _) => {
+        MicrophoneState::Waiting => {
             "Rizzy Deck becomes the system microphone in a moment\u{2026}".into()
         }
-        (MicrophoneState::Failed(why), _) => {
+        MicrophoneState::Failed(why) => {
             format!("Rizzy Deck is not the system microphone: {why}")
         }
-        (MicrophoneState::Active, None) => {
-            "Rizzy Deck is the system microphone. No other one is connected".into()
+        MicrophoneState::Active => format!("Rizzy Deck is the system microphone{}", heard(now)),
+    }
+}
+
+/// Whom the others hear while the deck is the system microphone.
+fn heard(now: &Now) -> String {
+    let names = |matters: fn(&MixMicrophone) -> bool| -> Vec<&str> {
+        let found = now.microphones.iter().filter(|found| matters(found));
+        found.filter_map(|found| found.name.as_deref()).collect()
+    };
+    if now.is_mix_muted {
+        return ", but the microphone mix is muted".into();
+    }
+    if now.microphones.is_empty() {
+        return ", but no microphone is in the microphone mix, so calls hear only sounds".into();
+    }
+    let open = names(|it| it.is_present && !it.is_muted && !it.is_muted_in_system);
+    if !open.is_empty() {
+        return format!(", with {}", list(open));
+    }
+    let is = |names: &[&str]| if names.len() > 1 { "are" } else { "is" };
+    for (muted, place) in [
+        (names(|it| it.is_muted), "mixer"),
+        (names(|it| it.is_present && it.is_muted_in_system), "system"),
+    ] {
+        if !muted.is_empty() {
+            let is = is(&muted);
+            return format!(", but {} {is} muted in the {place}", list(muted));
         }
-        (MicrophoneState::Active, Some(real)) if !real.is_present => {
-            format!(
-                "Rizzy Deck is the system microphone, and waits for {}",
-                real.label
-            )
-        }
-        (MicrophoneState::Active, Some(real)) if real.is_muted => format!(
-            "Rizzy Deck is the system microphone, but {} is muted in the system",
-            real.label
-        ),
-        (MicrophoneState::Active, Some(real)) => {
-            format!("Rizzy Deck is the system microphone, with {}", real.label)
-        }
+    }
+    match list(names(|_| true)) {
+        name if name.is_empty() => ". No other one is connected".into(),
+        name => format!(", and waits for {name}"),
     }
 }
 
@@ -280,31 +356,58 @@ impl Render for SystemMicrophoneView {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
-    use deck_routing::RealMicrophone;
 
     #[test]
     fn every_state_has_its_words() {
-        let microphone = |is_present, is_muted| {
-            Some(RealMicrophone {
-                name: "x".into(),
-                label: "Shure MV7".into(),
-                is_present,
-                is_muted,
+        let shure = MixMicrophone {
+            name: Some("Shure MV7".into()),
+            is_present: true,
+            is_muted: false,
+            is_muted_in_system: false,
+        };
+        let webcam = MixMicrophone {
+            name: Some("Webcam".into()),
+            ..shure.clone()
+        };
+        let muted = MixMicrophone {
+            is_muted: true,
+            ..shure.clone()
+        };
+        let silent = MixMicrophone {
+            is_muted_in_system: true,
+            ..shure.clone()
+        };
+        let gone = MixMicrophone {
+            is_present: false,
+            ..shure.clone()
+        };
+        let nothing = MixMicrophone {
+            name: None,
+            ..gone.clone()
+        };
+        let words = |state, microphones: &[&MixMicrophone]| {
+            summary(&Now {
+                status: SystemMicrophone {
+                    state,
+                    ..SystemMicrophone::default()
+                },
+                microphones: microphones.iter().map(|m| (*m).clone()).collect(),
+                ..Now::default()
             })
         };
-        let words = |state, inherited| {
-            summary(&SystemMicrophone {
-                state,
-                inherited,
-                direct: Vec::new(),
-            })
-        };
-        let active = || MicrophoneState::Active;
-        assert!(words(active(), microphone(true, false)).ends_with("with Shure MV7"));
-        assert!(words(active(), microphone(true, true)).contains("muted in the system"));
-        assert!(words(active(), microphone(false, false)).ends_with("waits for Shure MV7"));
-        assert!(words(active(), None).contains("No other one"));
+        let active = |microphones: &[&MixMicrophone]| words(MicrophoneState::Active, microphones);
+        assert!(active(&[&shure]).ends_with("microphone, with Shure MV7"));
+        assert!(active(&[&shure, &webcam]).ends_with("with Shure MV7 and Webcam"));
+        assert!(active(&[&muted, &webcam]).ends_with("with Webcam"));
+        assert!(active(&[&muted]).ends_with("Shure MV7 is muted in the mixer"));
+        assert!(active(&[&silent]).ends_with("Shure MV7 is muted in the system"));
+        assert!(active(&[&gone]).ends_with("waits for Shure MV7"));
+        assert!(active(&[&nothing]).contains("No other one"));
+        assert!(
+            active(&[])
+                .ends_with("no microphone is in the microphone mix, so calls hear only sounds")
+        );
         let failed = MicrophoneState::Failed("no cable".into());
-        assert!(words(failed, None).ends_with("not the system microphone: no cable"));
+        assert!(words(failed, &[&shure]).ends_with("not the system microphone: no cable"));
     }
 }
