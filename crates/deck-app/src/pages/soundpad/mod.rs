@@ -9,6 +9,7 @@
 //! - `grid`: the pads, how they are played, and how they are arranged.
 //! - `details` and `waveform`: the panel in which one sound is changed.
 //! - `import`: files, folders and exported boards, from a dialog or dropped onto the page.
+//! - `keys`: the shortcuts that stop sounds and change boards.
 //! - `outputs` and `level`: the volumes, and whether others can hear anything.
 
 mod boards;
@@ -16,6 +17,7 @@ mod details;
 mod edits;
 mod grid;
 mod import;
+mod keys;
 mod level;
 mod look;
 mod outputs;
@@ -31,10 +33,10 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, EmptyState, Keycaps, PageScaffold, icon};
 use boards::Renaming;
+use deck_core::command::CommandId;
 use deck_core::fuzzy::FuzzyMatcher;
-use deck_soundpad::{
-    Board, BoardId, EndReason, PlayerEvent, Sound, SoundId, Soundpad, SoundpadSettings,
-};
+use deck_core::platform::Platform;
+use deck_soundpad::{Board, BoardId, EndReason, PlayerEvent, Sound, SoundId, Soundpad};
 use edits::{Edits, Plays, Snapshot};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
@@ -44,6 +46,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use grid::{Found, HeldBy, Item};
 use import::{Import, Imports};
+use keys::BoardKeys;
 use look::{Named as _, stop_mark};
 use outputs::{Outputs, Volumes};
 use std::collections::HashMap;
@@ -118,6 +121,7 @@ pub struct SoundpadPage {
     import_news: Option<Task<()>>,
     outputs: Outputs,
     volumes: Volumes,
+    keys: BoardKeys,
     /// Pads next to each other in the grid that was drawn last.
     columns: usize,
     /// How wide each of them is, in design pixels.
@@ -274,6 +278,7 @@ impl Page for SoundpadPage {
             import_news: None,
             outputs: Outputs::look(&services),
             volumes: Volumes::new(cx),
+            keys: BoardKeys::new(window, cx),
             columns: 1,
             pad_width: 0.0,
             focus,
@@ -681,9 +686,12 @@ impl SoundpadPage {
 
     fn render_actions(&self, narrow: bool, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let tokens = cx.tokens();
-        let settings: SoundpadSettings = Services::global(cx).settings.get();
-        let tooltip = match settings.stop_all_shortcut {
-            Some(keys) => format!("Stop every sound (Esc here, {keys} anywhere)"),
+        let keys = (Services::global(cx).shortcuts).of(&CommandId::new(keys::STOP_ALL));
+        let tooltip = match keys {
+            Some(keys) => {
+                let keys = keys.display_for(Platform::current());
+                format!("Stop every sound (Esc here, {keys} anywhere)")
+            }
             None => "Stop every sound (Esc)".to_owned(),
         };
         let silent = self.playing.is_empty();
@@ -967,6 +975,7 @@ impl Render for SoundpadPage {
                 .gap(u(8.0))
                 .child(self.render_boards(searching, narrow, cx))
                 .when(hints, |this| this.child(self.render_hint(cx)))
+                .child(self.render_keys_button(cx))
                 .when(narrow, |this| this.child(self.render_volume_button(cx)));
             let [stop, add] = self.render_actions(narrow, cx);
             PageScaffold::new(Self::TITLE)

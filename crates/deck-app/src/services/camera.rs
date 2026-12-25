@@ -6,7 +6,7 @@
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
-use super::{Lifecycle, Notifier, Recorder, STOP_LIMIT};
+use super::{Lifecycle, Media, Notifier, Recorder, STOP_LIMIT};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry, category};
 use deck_core::flume::{self, Receiver, Selector};
@@ -173,6 +173,7 @@ struct Inner {
     settings: SettingsStore,
     diagnostics: Diagnostics,
     recorder: Recorder,
+    media: Media,
     changes: Bus<()>,
 }
 
@@ -185,6 +186,7 @@ impl VirtualCamera {
         settings: &SettingsStore,
         diagnostics: &Diagnostics,
         recorder: &Recorder,
+        media: &Media,
         states: &Bus<ServiceId>,
     ) -> Self {
         Self(Arc::new(Inner {
@@ -194,6 +196,7 @@ impl VirtualCamera {
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             recorder: recorder.clone(),
+            media: media.clone(),
             changes: Bus::new(),
         }))
     }
@@ -245,7 +248,7 @@ impl VirtualCamera {
             let _switching = lock(&this.0.switching);
             lock(&this.0.backend).take();
             if let Some(running) = this.0.slot.stop() {
-                running.end();
+                this.end(&running);
             }
         });
         if self.0.settings.get::<CameraSettings>().start_on_launch
@@ -281,7 +284,7 @@ impl VirtualCamera {
         let _switching = lock(&self.0.switching);
         let backend = self.backend()?;
         if let Ok(running) = self.0.slot.get() {
-            running.end();
+            self.end(&running);
         }
         let slot = &self.0.slot;
         slot.starting();
@@ -303,6 +306,7 @@ impl VirtualCamera {
         };
         self.0.diagnostics.clear_failure(ServiceId::VirtualCamera);
         self.0.diagnostics.clear(ServiceId::VirtualCamera, "ended");
+        self.0.media.set_own_camera(Some(device.status().device));
         let sink = device.sink();
         let events = device.events();
         let (quit, ended) = flume::bounded::<()>(0);
@@ -320,7 +324,7 @@ impl VirtualCamera {
                 }
             });
         if let Err(error) = spawned {
-            running.end();
+            self.end(&running);
             let error = ServiceError::unavailable(ServiceId::VirtualCamera, error);
             slot.failed(error.clone());
             return Err(error.into());
@@ -340,7 +344,7 @@ impl VirtualCamera {
         if let Some(current) = current
             && std::ptr::eq(Arc::as_ptr(&current), broken.as_ptr())
         {
-            current.end();
+            self.end(&current);
             self.0.slot.off();
             let problem = format!("the virtual camera ended: {reason}");
             let diagnostic = Diagnostic::warning(ServiceId::VirtualCamera, "ended", problem)
@@ -396,11 +400,16 @@ impl VirtualCamera {
         }
     }
 
+    fn end(&self, running: &Running) {
+        running.end();
+        self.0.media.set_own_camera(None);
+    }
+
     /// Turns it off, so that other programs no longer see it.
     pub fn stop(&self) {
         let _switching = lock(&self.0.switching);
         if let Ok(running) = self.0.slot.get() {
-            running.end();
+            self.end(&running);
             self.0.slot.off();
         }
         self.0.changes.publish(());

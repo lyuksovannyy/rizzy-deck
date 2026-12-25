@@ -104,5 +104,5 @@ pub use player::{
 };
 pub use resample::ResampleError;
 pub use settings::SoundpadSettings;
-pub use soundpad::{ShortcutAction, Soundpad, SoundpadError, SoundpadEvent};
+pub use soundpad::{Soundpad, SoundpadError, SoundpadEvent};
 pub use waveform::{Peak, Waveform};

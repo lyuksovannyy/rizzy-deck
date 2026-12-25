@@ -13,7 +13,7 @@ use deck_core::flume::{self, Selector};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_core::shortcut::Shortcut;
-use deck_soundpad::{ShortcutAction, Soundpad as Pad, SoundpadSettings};
+use deck_soundpad::{SoundId, Soundpad as Pad, SoundpadSettings};
 use std::collections::BTreeMap;
 
 /// The soundpad service. Clones share it; any thread may use it.
@@ -145,40 +145,24 @@ impl Soundpad {
     }
 }
 
-/// The shortcuts of the soundpad, by an id that stays the same.
-fn bindings(pad: &Pad) -> BTreeMap<String, (Shortcut, ShortcutAction)> {
-    pad.shortcuts()
-        .into_iter()
-        .map(|(shortcut, action)| {
-            let id = match &action {
-                ShortcutAction::Sound(id) => format!("sound.{id}"),
-                ShortcutAction::StopAll => "stop_all".to_owned(),
-                ShortcutAction::NextBoard => "board.next".to_owned(),
-                ShortcutAction::PreviousBoard => "board.previous".to_owned(),
-            };
-            (id, (shortcut, action))
-        })
+/// The shortcuts of the sounds, by an id that stays the same.
+fn bindings(pad: &Pad) -> BTreeMap<String, (Shortcut, SoundId)> {
+    let shortcuts = pad.shortcuts().into_iter();
+    shortcuts
+        .map(|(shortcut, sound)| (format!("sound.{sound}"), (shortcut, sound)))
         .collect()
 }
 
-fn owned(pad: &Pad, bound: &BTreeMap<String, (Shortcut, ShortcutAction)>) -> Vec<OwnedShortcut> {
-    bound
-        .iter()
-        .map(|(id, (shortcut, action))| {
-            let description = match action {
-                ShortcutAction::Sound(id) => pad.library(|library| {
-                    let name = library.sound(id).map(|sound| sound.name.as_str());
-                    format!("Play {}", name.unwrap_or("a sound"))
-                }),
-                ShortcutAction::StopAll => "Stop all sounds".to_owned(),
-                ShortcutAction::NextBoard => "Next soundboard".to_owned(),
-                ShortcutAction::PreviousBoard => "Previous soundboard".to_owned(),
-            };
-            OwnedShortcut {
+fn owned(pad: &Pad, bound: &BTreeMap<String, (Shortcut, SoundId)>) -> Vec<OwnedShortcut> {
+    let bound = bound.iter();
+    pad.library(|library| {
+        let name = |id| library.sound(id).map(|sound| sound.name.as_str());
+        bound
+            .map(|(id, (shortcut, sound))| OwnedShortcut {
                 id: id.clone(),
                 shortcut: *shortcut,
-                description,
-            }
-        })
-        .collect()
+                description: format!("Play {}", name(sound).unwrap_or("a sound")),
+            })
+            .collect()
+    })
 }

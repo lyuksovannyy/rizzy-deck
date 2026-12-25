@@ -15,7 +15,7 @@ use crate::waveform::Waveform;
 use deck_core::fs::{FsError, load_json, save_json};
 use deck_core::fuzzy::{FuzzyMatch, FuzzyMatcher};
 use deck_core::paths::PathsError;
-use deck_core::prelude::{Paths, Shortcut};
+use deck_core::prelude::Paths;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, HashSet};
@@ -562,13 +562,6 @@ impl Library {
             .map(|(board, _)| board)
     }
 
-    /// The sound with a shortcut.
-    pub fn sound_for_shortcut(&self, shortcut: Shortcut) -> Option<&Sound> {
-        self.sounds()
-            .map(|(_, sound)| sound)
-            .find(|s| s.shortcut == Some(shortcut))
-    }
-
     /// Adds a sound from [`Importer::prepare`] to a board, at the end or before position `index`.
     ///
     /// If this fails, the copy made for the sound is deleted, so prepare it again before another try.
@@ -755,7 +748,7 @@ impl Library {
 mod tests {
     use super::*;
     use crate::testing::constant_wav;
-    use deck_core::prelude::{Key, Modifiers};
+    use deck_core::prelude::{Key, Modifiers, Shortcut};
     use std::time::Duration;
 
     struct Fixture {
@@ -962,7 +955,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(f.library.sound(&a).unwrap().shortcut, None);
-        assert_eq!(f.library.sound_for_shortcut(shortcut).unwrap().id, b);
+        assert_eq!(f.library.sound(&b).unwrap().shortcut, Some(shortcut));
     }
 
     #[test]

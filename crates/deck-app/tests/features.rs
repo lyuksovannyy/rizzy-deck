@@ -3,6 +3,7 @@
 use deck_capture::{PickTarget, SourceSpec};
 use deck_core::flume::Receiver;
 use deck_core::keys::Key;
+use deck_core::media::{SourceId, SourceInfo};
 use deck_core::shortcut::Shortcut;
 use deck_input::SimulatedEvent;
 use deck_macros::{Action, Macro};
@@ -69,7 +70,7 @@ fn screens_windows_and_cameras_show_a_pattern() {
     assert_eq!((frame.width(), frame.height()), (320, 240));
     drop(window);
 
-    let picked = deck_core::media::SourceId::from("display:gone");
+    let picked = SourceId::from("display:gone");
     assert!(matches!(
         media.open_video(&picked).map(drop),
         Err(MediaError::NotFound(_))
@@ -125,12 +126,46 @@ fn the_virtual_camera_is_off_until_the_service_runs_and_then_a_pretended_one() {
         let frame = app.camera.last_frame();
         frame.is_some_and(|frame| (frame.width(), frame.height()) == (64, 32))
     });
+    // The camera that shows this picture is not to be in it, whatever name its device goes by.
+    let link = folder.path().join("camera-link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    let source = |id: &str| {
+        let spec = SourceSpec::Camera { id: id.into() };
+        deck_capture::CaptureSource {
+            info: SourceInfo::new(id, spec.kind(), "Rizzy Deck Camera"),
+            spec,
+            size: None,
+            formats: Vec::new(),
+        }
+    };
+    let ids = ["/dev/null", link.to_str().unwrap(), "/dev/zero"];
+    app.screens.list(ids.map(source).into(), Vec::new());
+    let media = &app.services.media;
+    media.refresh();
+    let is_listed = |id: &str| {
+        let sources = media.sources();
+        sources
+            .iter()
+            .any(|source| source.info.id.as_str().contains(id))
+    };
+    soon("the other camera", || is_listed("/dev/zero"));
+    if cfg!(unix) {
+        assert!(!is_listed("/dev/null") && !is_listed("camera-link"));
+        let own = VideoSource::Capture(SourceSpec::Camera {
+            id: "/dev/null".into(),
+        });
+        let opened = media.open_video_source(own).map(drop);
+        assert_eq!(opened, Err(MediaError::OwnCamera));
+    }
     app.camera.watch(2);
     assert_eq!(camera.status().unwrap().consumers, Some(2));
 
     app.camera.fail("unplugged");
     soon("the end", || !camera.is_on());
     assert!(!app.camera.is_open());
+    // It shows nothing any more.
+    assert!(is_listed("/dev/null"));
     let found = app.services.diagnostics.of(ServiceId::VirtualCamera);
     assert!(found[0].problem.contains("unplugged"));
 

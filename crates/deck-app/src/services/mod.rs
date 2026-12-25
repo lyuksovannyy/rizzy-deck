@@ -207,6 +207,7 @@ impl Services {
         let diagnostics = Diagnostics::default();
         let defaults = SettingsStore::in_memory();
         register_sections(&settings, &defaults);
+        keybindings::adopt_soundpad_shortcuts(&settings);
 
         let shortcuts = Shortcuts::new(
             &settings,
@@ -224,11 +225,12 @@ impl Services {
             palette(settings.clone(), commands.clone(), &paths),
             &extensions,
         );
+        let media = Media::new(&settings, &diagnostics, &audio, &states);
         let services = Self {
             notify: Notifier::new(requests.clone()),
             soundpad: Soundpad::new(&settings, &diagnostics, &states),
-            media: Media::new(&settings, &diagnostics, &audio, &states),
-            camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &states),
+            camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
+            media,
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),

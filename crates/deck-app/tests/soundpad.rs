@@ -1,6 +1,6 @@
 //! The soundpad page, used as a person does, over services that touch no device.
 
-use deck_core::command::Invocation;
+use deck_core::command::{CommandId, Invocation};
 use deck_core::settings::SettingsStore;
 use deck_soundpad::{
     PlayMode, Sound, SoundIcon, SoundId, Soundpad, SoundpadSettings, Target, Targets,
@@ -15,8 +15,8 @@ use gpui_kit::{
 use rizzy_deck::mod_key;
 use rizzy_deck::pages::soundpad::SoundpadPage;
 use rizzy_deck::palette::PaletteView;
-use rizzy_deck::services::Request;
 use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::{OnConflict, Request};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1015,4 +1015,41 @@ fn a_screen_reader_can_play_held_pads_and_trim(cx: &mut TestAppContext) {
             assert!(actions.contains(action), "{handle}: {actions}");
         }
     }
+}
+
+#[gpui_kit::test]
+fn the_shortcut_that_stops_everything_is_that_of_the_command(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Rain"]);
+    let shortcuts = test.app.services.shortcuts.clone();
+    let stop = CommandId::new("soundpad.stop_all");
+    let keys = |text: &str| text.parse::<deck_core::shortcut::Shortcut>().unwrap();
+    test.click("board-keys-button");
+    let label = |test: &mut Test, id: &'static str| {
+        let mut label = String::new();
+        test.act(|window, _| {
+            label = window
+                .within(id)
+                .find("record")
+                .label()
+                .unwrap_or_default()
+                .into();
+        });
+        label
+    };
+    assert_eq!(
+        label(&mut test, "soundpad.stop_all"),
+        "Record a shortcut for Stop all sounds"
+    );
+    // Whoever changes it, there is only one.
+    let bound = shortcuts.bind(&stop, Some(keys("Ctrl+F12")), OnConflict::Refuse);
+    bound.unwrap();
+    test.cx.run_until_parked();
+    assert_eq!(
+        label(&mut test, "soundpad.stop_all"),
+        "Stop all sounds: Ctrl+F12"
+    );
+    test.act(|window, cx| {
+        window.within("soundpad.stop_all").click("clear", cx);
+    });
+    assert_eq!(shortcuts.of(&stop), None);
 }

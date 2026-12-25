@@ -3,7 +3,7 @@
 use crate::library::ImportMode;
 use crate::model::{PlayMode, Targets};
 use crate::player::{MAX_VOICES, PlayerConfig};
-use deck_core::prelude::{Section, SettingDescriptor, Shortcut};
+use deck_core::prelude::{Section, SettingDescriptor};
 use deck_core::settings::SettingKind;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -32,15 +32,6 @@ pub struct SoundpadSettings {
     pub shortcuts: bool,
     /// Whether only the shortcuts of sounds on the open board work.
     pub current_board_only: bool,
-    /// Stops everything.
-    #[serde(with = "deck_core::shortcut::optional")]
-    pub stop_all_shortcut: Option<Shortcut>,
-    /// Opens the next board.
-    #[serde(with = "deck_core::shortcut::optional")]
-    pub next_board_shortcut: Option<Shortcut>,
-    /// Opens the previous board.
-    #[serde(with = "deck_core::shortcut::optional")]
-    pub previous_board_shortcut: Option<Shortcut>,
     /// Sounds up to this many seconds are kept in memory. Read at start-up.
     pub memory_seconds: u32,
     /// Megabytes of decoded sounds to keep. Read at start-up.
@@ -60,9 +51,6 @@ impl Default for SoundpadSettings {
             import_mode: ImportMode::default(),
             shortcuts: true,
             current_board_only: false,
-            stop_all_shortcut: None,
-            next_board_shortcut: None,
-            previous_board_shortcut: None,
             memory_seconds: 30,
             cache_megabytes: 256,
         }
@@ -174,27 +162,6 @@ impl Section for SoundpadSettings {
             )
             .with_keywords(["hotkeys", "page"]),
             new(
-                "stop_all_shortcut",
-                "Stop all sounds",
-                SettingKind::Shortcut,
-                "Silences the soundpad.",
-            )
-            .with_keywords(["hotkey", "panic", "silence"]),
-            new(
-                "next_board_shortcut",
-                "Next board",
-                SettingKind::Shortcut,
-                "Opens the next soundpad board.",
-            )
-            .with_keywords(["hotkey", "page"]),
-            new(
-                "previous_board_shortcut",
-                "Previous board",
-                SettingKind::Shortcut,
-                "Opens the previous soundpad board.",
-            )
-            .with_keywords(["hotkey", "page"]),
-            new(
                 "memory_seconds",
                 "Keep in memory up to",
                 SettingKind::number_in(1.0, 300.0, 1.0, "s"),
@@ -235,12 +202,8 @@ mod tests {
                 }
             }
         }
-        store
-            .set_value("soundpad.stop_all_shortcut", "Ctrl+F12")
-            .unwrap();
         store.set_value("soundpad.default_mode", "hold").unwrap();
         let settings = store.get::<SoundpadSettings>();
-        assert_eq!(settings.stop_all_shortcut, "Ctrl+F12".parse().ok());
         assert_eq!(settings.default_mode, PlayMode::Hold);
     }
 }
