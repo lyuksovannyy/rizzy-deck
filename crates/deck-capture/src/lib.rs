@@ -41,7 +41,7 @@
 //! | Linux, Wayland | ScreenCast portal and PipeWire | V4L2, or the Camera portal | runs here |
 //! | Linux, X11 | X server (MIT-SHM, Composite) | V4L2 | runs here under Xwayland |
 //! | Windows 10 1903+ | Windows.Graphics.Capture | Media Foundation | not run on this OS yet |
-//! | macOS 12.3+ | ScreenCaptureKit | AVFoundation | not run on this OS yet |
+//! | macOS 14.2+ | ScreenCaptureKit | AVFoundation | not run on this OS yet |
 //! | all | ffmpeg child process | ffmpeg child process | Linux grabbers run here |
 //!
 //! On Wayland an application cannot list displays and windows. The listing then has one entry each
