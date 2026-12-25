@@ -15,10 +15,10 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Pixels, Render, Size,
-    Window, px, size,
+    Window, WindowTextSystem, px, size,
 };
 use rizzy_deck::assets::Assets;
-use rizzy_deck::emoji::{Coverage, EmojiPicker, Place};
+use rizzy_deck::emoji::{Coverage, EmojiPicker, Place, look};
 use rizzy_deck::pages::emoji::EmojiPage;
 use rizzy_deck::services::Services;
 use rizzy_deck::shell::MainWindow;
@@ -60,6 +60,10 @@ fn main() -> Outcome {
         Ok(())
     };
     look(&mut cx, Theme::Dark, Accent::Green)?;
+    let measures = argument.as_ref().is_some_and(|it| it == "--measure");
+    if measures {
+        measure_meanwhile(&mut cx)?;
+    }
     let began = Instant::now();
     cx.update(|cx| Coverage::find(cx));
     while !cx.update(|cx| Coverage::is_known(cx)) {
@@ -80,7 +84,7 @@ fn main() -> Outcome {
         println!("  {} ({})", entry.name, entry.text().escape_unicode());
     }
 
-    if argument.as_ref().is_some_and(|it| it == "--measure") {
+    if measures {
         return measure(&mut cx);
     }
     let out = argument.map_or_else(|| "docs/screenshots".into(), PathBuf::from);
@@ -255,6 +259,53 @@ fn save(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path, name: 
     image.save(out.join(format!("{name}.png")))?;
     cx.update_window(window, |_, window, _| window.remove_window())?;
     cx.run_until_parked();
+    Ok(())
+}
+
+/// Draws the picker while a thread looks at the fonts for the first time, as in the application,
+/// and prints how long frames have to wait for it: both need the same fonts.
+fn measure_meanwhile(cx: &mut HeadlessAppContext) -> Outcome {
+    let text_system = cx.update(|cx| cx.text_system().clone());
+    let began = Instant::now();
+    // Not drawn by `open`, which would let the application look at the fonts itself.
+    let window = cx.open_window(POPUP, |window, cx| {
+        let view = cx.new(|cx| EmojiPicker::new(Place::Popup, window, cx));
+        cx.new(|cx| Root::new(view, window, cx))
+    })?;
+    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))?;
+    println!("the first frame of the first picker: {:?}", began.elapsed());
+    let looking = std::thread::spawn(move || {
+        let text_system = WindowTextSystem::new(text_system);
+        let began = Instant::now();
+        let mut calls: Vec<_> = Catalog::get()
+            .entries()
+            .iter()
+            .map(|entry| {
+                let began = Instant::now();
+                look(entry.text(), entry.kind, &text_system);
+                (began.elapsed(), entry.name)
+            })
+            .collect();
+        let all = began.elapsed();
+        calls.sort();
+        calls.reverse();
+        calls.truncate(5);
+        (all, calls)
+    });
+    let mut waits = Vec::new();
+    while !looking.is_finished() {
+        let began = Instant::now();
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))?;
+        waits.push(began.elapsed());
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let (all, calls) = looking.join().map_err(|_| "the thread panicked")?;
+    waits.sort();
+    waits.reverse();
+    println!("looked at the fonts in {all:?}, longest: {calls:?}");
+    let (count, longest) = (waits.len(), &waits[..waits.len().min(5)]);
+    println!("{count} frames meanwhile, longest: {longest:?}");
+    cx.update_window(window.into(), |_, window, _| window.remove_window())?;
     Ok(())
 }
 
