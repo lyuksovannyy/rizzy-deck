@@ -130,6 +130,8 @@ pub enum Wish {
 pub struct Hub {
     services: Services,
     files: Sender<Job>,
+    /// What the thread for the files needs, until it is started.
+    asleep: Option<(Receiver<Job>, Sender<Done>)>,
     sessions: HashMap<ConversationId, Entity<Session>>,
     current: Entity<Session>,
     list: Vec<ConversationSummary>,
@@ -189,24 +191,13 @@ impl Hub {
                 }
             },
         ));
-        let files = match history::start(services.ai.conversations().clone()) {
-            Ok((files, done)) => {
-                tasks.push(bridge::deliver(done, cx, |this: &mut Self, batch, cx| {
-                    for done in batch {
-                        this.done(done, cx);
-                    }
-                }));
-                files
+        let (files, work) = flume::unbounded();
+        let (report, done) = flume::unbounded();
+        tasks.push(bridge::deliver(done, cx, |this: &mut Self, batch, cx| {
+            for done in batch {
+                this.done(done, cx);
             }
-            Err(error) => {
-                services
-                    .notify
-                    .error("Conversations cannot be saved", error);
-                flume::unbounded().0
-            }
-        };
-        // Fails only without the thread.
-        let _ = files.send(Job::List);
+        }));
         tasks.push(bridge::deliver(
             services.ai.subscribe(),
             cx,
@@ -245,6 +236,7 @@ impl Hub {
         let mut this = Self {
             services,
             files,
+            asleep: Some((work, report)),
             sessions: HashMap::new(),
             current,
             list: Vec::new(),
@@ -284,7 +276,26 @@ impl Hub {
         .detach();
     }
 
+    /// Starts to read and write the conversations. Not before somebody needs them: many a time the
+    /// application runs without a question.
+    pub fn wake(&mut self) {
+        let Some((work, report)) = self.asleep.take() else {
+            return;
+        };
+        // Cannot fail, for this has the other end.
+        let _ = self.files.send(Job::List);
+        let store = self.services.ai.conversations().clone();
+        if let Err(error) = history::start(store, work, report) {
+            self.services
+                .notify
+                .error("Conversations cannot be saved", error);
+        }
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
+        if self.asleep.is_some() {
+            return;
+        }
         for session in self.sessions.values() {
             session.update(cx, |session, _| session.close());
         }
@@ -412,6 +423,7 @@ impl Hub {
 
     /// A conversation for the palette. It is not the open one.
     pub fn aside(&mut self, cx: &mut Context<Self>) -> Entity<Session> {
+        self.wake();
         Self::blank(&self.services, &self.files, cx)
     }
 
@@ -455,6 +467,7 @@ impl Hub {
     /// Asks in a new conversation, or leaves the text in its field. A prompt without a text only
     /// leads to the field.
     pub fn ask(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        self.wake();
         self.focus_wanted = true;
         if prompt.text.trim().is_empty() {
             self.place = Place::Chat;

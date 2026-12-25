@@ -179,7 +179,10 @@ impl Page for AiPage {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hub = hub::hub(cx);
-        hub.update(cx, |hub, cx| hub.take_pending(cx));
+        hub.update(cx, |hub, cx| {
+            hub.wake();
+            hub.take_pending(cx);
+        });
         let session = hub.read(cx).current().clone();
         let composer = cx.new(|cx| Composer::new(hub.clone(), session.clone(), window, cx));
         let list = cx.new(|cx| ConversationList::new(hub.clone(), window, cx));

@@ -37,10 +37,13 @@ pub enum Done {
     NotDeleted(String),
 }
 
-/// Starts the thread. It ends when the sender is dropped.
-pub fn start(store: ConversationStore) -> std::io::Result<(Sender<Job>, Receiver<Done>)> {
-    let (jobs, work) = flume::unbounded();
-    let (report, done) = flume::unbounded();
+/// Starts the thread, for the jobs that wait and those that come. It ends when nobody can send any
+/// more of them.
+pub fn start(
+    store: ConversationStore,
+    work: Receiver<Job>,
+    report: Sender<Done>,
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("ai history".into())
         .spawn(move || {
@@ -51,7 +54,7 @@ pub fn start(store: ConversationStore) -> std::io::Result<(Sender<Job>, Receiver
                 }
             }
         })?;
-    Ok((jobs, done))
+    Ok(())
 }
 
 /// Waits until everything asked for so far is on the disk.
@@ -122,7 +125,9 @@ mod tests {
     fn jobs_run_in_order() {
         let folder = tempfile::tempdir().unwrap();
         let store = ConversationStore::new(&Paths::with_root(folder.path()));
-        let (jobs, done) = start(store.clone()).unwrap();
+        let (jobs, work) = flume::unbounded();
+        let (report, done) = flume::unbounded();
+        start(store, work, report).unwrap();
         let mut kept = Conversation::new();
         kept.push_user("Why is the sky blue?");
         let mut gone = Conversation::new();
