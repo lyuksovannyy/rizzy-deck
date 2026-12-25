@@ -1,0 +1,378 @@
+//! Small controls that the parts of the mixer share.
+
+use crate::services::{Diagnostic, ServiceError, Services};
+use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::{DISABLED, icon};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
+
+type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A small button with an icon, which may stay pressed.
+#[derive(IntoElement)]
+pub struct IconToggle {
+    id: ElementId,
+    icon: SharedString,
+    label: SharedString,
+    hint: Option<SharedString>,
+    count: Option<usize>,
+    on: Option<bool>,
+    on_color: Option<Hsla>,
+    plain: bool,
+    focus: Option<FocusHandle>,
+    disabled: bool,
+    on_click: Option<ClickHandler>,
+}
+
+impl IconToggle {
+    /// The width and height, in design pixels.
+    pub const SIZE: f32 = 24.0;
+
+    /// A button; the label is its tooltip and its name for assistive technology.
+    pub fn new(
+        id: impl Into<ElementId>,
+        icon: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            icon: icon.into(),
+            label: label.into(),
+            hint: None,
+            count: None,
+            on: None,
+            on_color: None,
+            plain: false,
+            focus: None,
+            disabled: false,
+            on_click: None,
+        }
+    }
+
+    /// The key that does the same, for the tooltip.
+    pub fn key(mut self, key: impl Into<SharedString>) -> Self {
+        self.hint = Some(key.into());
+        self
+    }
+
+    /// Whether it is switched on. Without this it is a plain button.
+    pub fn on(mut self, on: bool) -> Self {
+        self.on = Some(on);
+        self
+    }
+
+    /// The color of the icon while it is on; the accent otherwise.
+    pub fn on_color(mut self, color: Hsla) -> Self {
+        self.on_color = Some(color);
+        self
+    }
+
+    /// Shows that it is on by the color of the icon alone, for buttons that are on most of the time.
+    pub fn plain(mut self) -> Self {
+        self.plain = true;
+        self
+    }
+
+    /// A handle to give the button the keyboard with.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    /// A number next to the icon, unless it is 0.
+    pub fn count(mut self, count: usize) -> Self {
+        self.count = Some(count).filter(|count| *count > 0);
+        self
+    }
+
+    /// Dims the button and takes it out of reach.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// What a click does.
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for IconToggle {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tokens = cx.tokens();
+        let on = self.on.unwrap_or_default();
+        let color = if on {
+            self.on_color.unwrap_or(tokens.accent_text)
+        } else {
+            match self.plain {
+                true => tokens.text_tertiary,
+                false => tokens.text_secondary,
+            }
+        };
+        let tooltip = match self.hint {
+            Some(key) => SharedString::from(format!("{}  ({key})", self.label)),
+            None => self.label.clone(),
+        };
+        let rest = match on && !self.plain {
+            true => tokens.pressed,
+            false => tokens.hovered.opacity(0.0),
+        };
+        div()
+            .id(self.id)
+            .role(Role::Button)
+            .aria_label(self.label)
+            .aria_disabled(self.disabled)
+            .when_some(self.on, |this, on| this.aria_toggled(on.into()))
+            .test_support()
+            .when_some(self.focus, |this, focus| this.track_focus(&focus))
+            .h(u(Self::SIZE))
+            .min_w(u(Self::SIZE))
+            .px(u(3.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(u(2.0))
+            .rounded(px(radius::SMALL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .bg(rest)
+            .text_size(u(text::SMALL))
+            .text_color(color)
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .when(self.disabled, |this| this.opacity(DISABLED))
+            .when(!self.disabled, |this| {
+                this.tab_index(0)
+                    .hover(|style| style.bg(tokens.hovered))
+                    .active(|style| style.bg(tokens.pressed))
+                    .focus_visible(|style| style.border_color(tokens.accent))
+            })
+            .child(icon(&self.icon, 14.0, color))
+            .children(self.count.map(|count| count.to_string()))
+            .when_some(self.on_click.filter(|_| !self.disabled), |this, handler| {
+                this.on_click(move |event, window, cx| {
+                    // Not a click on what the button is in.
+                    cx.stop_propagation();
+                    handler(event, window, cx);
+                })
+            })
+    }
+}
+
+/// A sentence or two in small type.
+pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(u(text::SMALL))
+        .line_height(u(16.0))
+        .text_color(cx.tokens().text_tertiary)
+        .child(text.into())
+}
+
+/// A problem and its fix, in a row that says so without stopping anything.
+pub fn problem_row(diagnostic: &Diagnostic, cx: &App) -> Div {
+    let tokens = cx.tokens();
+    div()
+        .flex()
+        .gap(u(12.0))
+        .py(u(8.0))
+        .text_size(u(text::BODY))
+        .line_height(u(20.0))
+        .child(
+            div()
+                .flex_none()
+                .pt(u(2.0))
+                .child(icon("triangle-alert", 16.0, tokens.danger)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_color(tokens.text)
+                        .child(diagnostic.problem.clone()),
+                )
+                .when_some(diagnostic.fix.clone(), |this, fix| {
+                    this.child(div().text_color(tokens.text_secondary).child(fix))
+                }),
+        )
+}
+
+/// What a service that does not run says, as a title and a text.
+pub fn why(error: &ServiceError) -> (SharedString, SharedString) {
+    match error {
+        ServiceError::Unavailable { problem, fix, .. } => {
+            let text = fix.clone().unwrap_or_default();
+            (problem.clone().into(), text.into())
+        }
+        other => (other.to_string().into(), SharedString::default()),
+    }
+}
+
+/// Tells the user why something did not work.
+pub fn report<T, E: std::fmt::Display>(
+    what: &str,
+    result: Result<T, E>,
+    services: &Services,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            services.notify.error(what, error);
+            None
+        }
+    }
+}
+
+/// Asks for a name in a dialog, and calls `done` with it unless it is empty.
+pub fn ask_name(
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    ok: impl Into<SharedString>,
+    initial: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    done: impl Fn(String, &mut Window, &mut App) + 'static,
+) {
+    let (title, hint, ok) = (title.into(), hint.into(), ok.into());
+    let initial = initial.into();
+    let field = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+    let done = Rc::new(done);
+    let finish = {
+        let field = field.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            let name = field.read(cx).value().trim().to_owned();
+            if name.is_empty() {
+                return false;
+            }
+            done(name, window, cx);
+            true
+        })
+    };
+    let focused = Cell::new(false);
+    window.open_alert_dialog(cx, move |dialog, window, cx| {
+        if !focused.replace(true) {
+            field.update(cx, |field, cx| field.focus(window, cx));
+        }
+        let finish = finish.clone();
+        dialog
+            .title(title.clone())
+            .confirm()
+            .width(px(360.0))
+            .ok_text(ok.clone())
+            .cancel_text("Cancel")
+            .on_ok(move |_, window, cx| finish(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(8.0))
+                    .child(
+                        Input::new(&field)
+                            .id("name")
+                            .aria_label(title.clone())
+                            .text_size(u(text::BODY)),
+                    )
+                    .child(note(hint.clone(), cx)),
+            )
+    });
+}
+
+/// Asks before something is lost.
+pub fn confirm(
+    title: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    ok: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    done: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let (title, text, ok) = (title.into(), text.into(), ok.into());
+    let done = Rc::new(done);
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let done = done.clone();
+        dialog
+            .confirm()
+            .title(title.clone())
+            .description(text.clone())
+            .ok_text(ok.clone())
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("Cancel")
+            .on_ok(move |_, window, cx| {
+                done(window, cx);
+                true
+            })
+    });
+}
+
+/// A button that shows what is chosen and opens a menu; `width` in design pixels, or as wide as
+/// there is room.
+pub fn picker(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    width: Option<f32>,
+    color: Hsla,
+    cx: &App,
+) -> Button {
+    let (label, value) = (label.into(), value.into());
+    Button::new(id)
+        .outline()
+        .xsmall()
+        .map(|this| match width {
+            Some(width) => this.w(u(width)),
+            None => this.w_full(),
+        })
+        .accessibility_label(format!("{label}: {value}"))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(u(4.0))
+                .text_size(u(text::SMALL))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(color)
+                        .child(value),
+                )
+                .child(icon("chevron-down", 12.0, cx.tokens().text_tertiary)),
+        )
+}
+
+/// A quiet button with words on it, in the size of the text around it.
+pub fn text_button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&str>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .outline()
+        .small()
+        .accessibility_label(label.clone())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(u(6.0))
+                .text_size(u(text::BODY))
+                .children(icon_name.map(|name| icon(name, 14.0, cx.tokens().text_secondary)))
+                .child(label),
+        )
+}
