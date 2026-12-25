@@ -311,7 +311,7 @@ impl Channels {
         if self.add_channel(channel, cx) {
             let recorder = self.services.recorder.handle();
             let is_twice = recorder.is_ok_and(|recorder| {
-                heard_twice::Program::of(&recorder.setup().audio, &self.services.audio)
+                heard_twice::Program::of(&recorder.setup().audio, &self.services)
                     .has_call_beside_stream()
             });
             let twice = match is_twice {

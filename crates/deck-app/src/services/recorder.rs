@@ -4,7 +4,7 @@
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::notify::Level;
 use super::state::{ServiceError, ServiceId, Slot};
-use super::{Lifecycle, Media, Notice, Notifier};
+use super::{Audio, Lifecycle, Media, MediaSource, Notice, Notifier};
 use deck_capture::PickTarget;
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
@@ -14,15 +14,19 @@ use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
-    BuiltinSources, Ffmpeg, IsoMedia, Recorder as Engine, RecorderError, RecorderEvent,
+    BuiltinSources, Ffmpeg, IsoMedia, IsoSource, Recorder as Engine, RecorderError, RecorderEvent,
     RecorderHandle, RecorderMode, RecorderSettings, RecordingSetup, Scene, SceneCollection,
-    SceneItem, Shortfall, SourceProvider, SourceSpec, UnreadableFile,
+    SceneItem, Shortfall, SourceProvider, SourceSpec, SplitRules, UnreadableFile,
 };
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// How often the rules of split mode are applied while there are some.
+const LOOK: Duration = Duration::from_secs(1);
+/// The same without any, to notice that there are some now.
+const REST: Duration = Duration::from_secs(5);
 /// How long a recording gets to complete its files when the application quits.
 const FINISH_LIMIT: Duration = Duration::from_secs(60);
 
@@ -101,17 +105,22 @@ impl Recorder {
                 enum Next {
                     Event(RecorderEvent),
                     Settings(String),
+                    Look,
                     End,
                 }
+                let mut rules = Rules::default();
                 loop {
+                    let pause = rules.follow(&worker_handle, &media);
                     let next = Selector::new()
                         .recv(&ended, |_| Next::End)
                         .recv(&events, |event| event.map_or(Next::End, Next::Event))
                         .recv(&changes, |change| {
                             change.map_or(Next::End, |change| Next::Settings(change.section))
                         })
-                        .wait();
+                        .wait_timeout(pause)
+                        .unwrap_or(Next::Look);
                     match next {
+                        Next::Look => {}
                         Next::Event(event) => {
                             if matches!(event, RecorderEvent::State(_)) {
                                 follow_rate(&worker_handle, &media, &this.settings);
@@ -199,8 +208,8 @@ impl Recorder {
 
     /// The recorder's own handle: scenes, setup, recording, replay, preview frames, events.
     /// Everything there may be used, except for `register_commands`, `set_settings` (change the
-    /// "recorder" section of the settings), `set_call` and `set_participants`, which are taken
-    /// care of.
+    /// "recorder" section of the settings), `set_call`, `set_participants` and `set_matched`, which are
+    /// taken care of.
     ///
     /// # For a page
     ///
@@ -222,7 +231,7 @@ fn recorded_rate(
     scene: Option<&Scene>,
     settings: &RecorderSettings,
 ) -> u32 {
-    let own = |sources: &[deck_recorder::IsoSource]| {
+    let own = |sources: &[IsoSource]| {
         let rates = sources.iter().filter_map(|source| match &source.media {
             IsoMedia::Video { fps, .. } => *fps,
             IsoMedia::Audio { .. } => None,
@@ -253,11 +262,76 @@ fn follow_rate(recorder: &RecorderHandle, media: &Media, settings: &SettingsStor
     media.set_recorded_rate(rate);
 }
 
+/// Gives the recorder what the rules of split mode are about.
+#[derive(Default)]
+struct Rules {
+    matched: Vec<IsoSource>,
+    /// When the screens and windows were listed last.
+    listed: Option<Instant>,
+}
+
+impl Rules {
+    /// Looks what there is, and says how long to wait before the next look.
+    fn follow(&mut self, recorder: &RecorderHandle, media: &Media) -> Duration {
+        let setup = recorder.setup();
+        let rules = &setup.split.rules;
+        let is_on = setup.mode == RecorderMode::Split && rules.is_any();
+        if !is_on && self.matched.is_empty() {
+            return REST;
+        }
+        let is_recording = recorder.is_recording();
+        let has_pictures = rules.screens || !rules.windows_of.is_empty();
+        let is_old = (self.listed).is_none_or(|listed| listed.elapsed() > 2 * LOOK);
+        if is_on && has_pictures && is_recording && is_old {
+            self.listed = Some(Instant::now());
+            media.refresh();
+        }
+        let mut found: Vec<IsoSource> = match is_on {
+            true => (media.sources().iter())
+                .filter(|source| is_matched(rules, source))
+                .filter_map(split_source)
+                .collect(),
+            false => Vec::new(),
+        };
+        // A window whose title has changed is still the one that is recorded.
+        for new in &mut found {
+            if let Some(old) = self.matched.iter().find(|old| old.same_media(new)) {
+                new.clone_from(old);
+            }
+        }
+        if is_recording {
+            // What goes away may come back into the same file.
+            let gone = self.matched.iter();
+            let gone = gone.filter(|old| !found.iter().any(|new| new.same_media(old)));
+            let gone: Vec<_> = gone.cloned().collect();
+            found.splice(0..0, gone);
+        }
+        if found != self.matched {
+            recorder.set_matched(found.clone());
+            self.matched = found;
+        }
+        if is_on { LOOK } else { REST }
+    }
+}
+
+/// Whether a rule of split mode adds this source.
+pub fn is_matched(rules: &SplitRules, source: &MediaSource) -> bool {
+    use deck_core::media::SourceKind;
+    let info = &source.info;
+    match info.kind {
+        // Where the desktop asks for each, nobody can say what there is.
+        _ if Media::is_picker(&info.id) => false,
+        SourceKind::Display => rules.screens,
+        SourceKind::Window => rules.windows_of.contains(&info.detail),
+        SourceKind::AppAudio => rules.apps && Audio::is_app(&info.id),
+        _ => false,
+    }
+}
+
 /// What split mode records of a source that was chosen from [`super::Media::sources`]. `None` for
 /// something that is neither a picture nor a sound.
-pub fn split_source(source: &super::MediaSource) -> Option<deck_recorder::IsoSource> {
+pub fn split_source(source: &MediaSource) -> Option<IsoSource> {
     use deck_core::media::SourceKind;
-    use deck_recorder::IsoSource;
     let (id, name) = (source.info.id.clone(), source.info.name.clone());
     let spec = match source.info.kind {
         // On Wayland every use has a choice of its own.
@@ -515,6 +589,40 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_are_about_what_can_be_listed() {
+        use deck_core::media::{SourceInfo, SourceKind};
+        let source = |id: &str, kind, detail: &str| MediaSource {
+            info: SourceInfo::new(id, kind, "Name").with_detail(detail),
+            video: true,
+            audio: false,
+            live: true,
+            note: String::new(),
+        };
+        let sources = [
+            source("x11:DP-1", SourceKind::Display, "2560 x 1440"),
+            source("portal:display", SourceKind::Display, ""),
+            source("window:1", SourceKind::Window, "Firefox"),
+            source("window:2", SourceKind::Window, "Kate"),
+            source("mixer:app:Firefox", SourceKind::AppAudio, ""),
+            source("mixer:channel:3", SourceKind::AppAudio, ""),
+        ];
+        let matched = |rules: SplitRules| -> Vec<&str> {
+            let sources = sources.iter().filter(|it| is_matched(&rules, it));
+            sources.map(|it| it.info.id.as_str()).collect()
+        };
+        assert!(matched(SplitRules::default()).is_empty());
+        let rules = SplitRules {
+            screens: true,
+            windows_of: vec!["Firefox".into()],
+            apps: true,
+        };
+        assert_eq!(
+            matched(rules),
+            ["x11:DP-1", "window:1", "mixer:app:Firefox"]
+        );
+    }
 
     #[test]
     fn names_one_command_for_the_distribution() {

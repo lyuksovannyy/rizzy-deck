@@ -73,8 +73,8 @@ pub use media::{
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use radial::Radial;
-pub use recorder::{Recorder, ffmpeg_command, split_source};
-pub use routing::{Routing, RoutingServiceError};
+pub use recorder::{Recorder, ffmpeg_command, is_matched, split_source};
+pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,

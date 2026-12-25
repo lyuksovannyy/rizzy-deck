@@ -37,7 +37,7 @@ mod layout;
 pub use chain::ChainTarget;
 
 use super::diagnostics::{Diagnostic, Diagnostics};
-use super::routing::DesktopCopy;
+use super::routing::{Copied, SoundCopy};
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{DiscordChannels, Factory, Lifecycle, Notifier, Routing, STOP_LIMIT};
 use chain::{Entry, SharedAnalyzer, StoredChain};
@@ -73,6 +73,10 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// What the ids of the taps start with.
 const TAP_PREFIX: &str = "mixer:";
+/// The same for what one application plays.
+const APP_PREFIX: &str = "mixer:app:";
+/// The same for a microphone or another input as it is, without the mixer.
+const INPUT_PREFIX: &str = "mixer:input:";
 /// The source with what the computer plays outside of the mixer; see [`Audio::desktop_source`].
 pub const DESKTOP: &str = "mixer:desktop";
 
@@ -629,7 +633,28 @@ impl Audio {
             SourceInfo::new(tap_id(channel.id), kind, channel.name.clone())
                 .with_detail("Mixer channel")
         }));
+        sources.extend(self.0.routing.playing().into_iter().map(|app| {
+            SourceInfo::new(app_id(&app.key), SourceKind::AppAudio, app.name)
+                .with_detail("Application")
+        }));
+        let inputs = self.foreign_devices();
+        let inputs = inputs.of(deck_audio::Direction::Input);
+        sources.extend(inputs.filter(|input| !input.is_loopback).map(|input| {
+            let id = format!("{INPUT_PREFIX}{}", input.id.as_str());
+            SourceInfo::new(id, SourceKind::Microphone, input.name.clone()).with_detail("Input")
+        }));
         sources
+    }
+
+    /// Whether this is what one application plays, and not a mix or a channel.
+    pub fn is_app(id: &SourceId) -> bool {
+        id.as_str().starts_with(APP_PREFIX)
+    }
+
+    /// Whether this is a sound that is taken past the mixer, from an application or an input. What the
+    /// mixer has can be the same, so it is for a file of its own and not for the mix.
+    pub fn is_apart(id: &SourceId) -> bool {
+        Self::is_app(id) || id.as_str().starts_with(INPUT_PREFIX)
     }
 
     /// Whether [`Self::open_tap`] is for this id.
@@ -643,6 +668,16 @@ impl Audio {
         if id.as_str() == DESKTOP {
             return self.open_desktop();
         }
+        if let Some(app) = id.as_str().strip_prefix(APP_PREFIX) {
+            return self.open_app(id, app);
+        }
+        if let Some(input) = id.as_str().strip_prefix(INPUT_PREFIX) {
+            let device = DeviceSelection::Id(DeviceId::new(input));
+            return Ok(TapStream {
+                chunks: self.mixer()?.capture_device(device)?.into_receiver(),
+                guard: None,
+            });
+        }
         let point = parse_tap(id).ok_or_else(|| AudioServiceError::UnknownSource(id.clone()))?;
         Ok(TapStream {
             chunks: self.mixer()?.tap(point)?.into_receiver(),
@@ -650,11 +685,32 @@ impl Audio {
         })
     }
 
+    /// Records what one application plays, wherever that goes, also in the mixer. It need not play yet.
+    fn open_app(&self, id: &SourceId, app: &str) -> Result<TapStream, AudioServiceError> {
+        let mixer = self.mixer()?;
+        if cfg!(windows) {
+            let device = DeviceSelection::Id(DeviceId::new(format!("wasapi-process:{app}")));
+            return Ok(TapStream {
+                chunks: mixer.capture_device(device)?.into_receiver(),
+                guard: None,
+            });
+        }
+        let copy = self.0.routing.copy(Copied::App(app.to_owned()));
+        let copy = copy.ok_or_else(|| AudioServiceError::UnknownSource(id.clone()))?;
+        let device = DeviceId::new(format!("pulseaudio:{}", copy.monitor));
+        Ok(TapStream {
+            chunks: mixer
+                .capture_device(DeviceSelection::Id(device))?
+                .into_receiver(),
+            guard: Some(Box::new(copy)),
+        })
+    }
+
     /// Records everything that plays outside of the mixer. Where a sound cannot go to two outputs,
     /// it is what the default output plays, which has the monitor mix in it if that plays there.
     fn open_desktop(&self) -> Result<TapStream, AudioServiceError> {
         let mixer = self.mixer()?;
-        let copy: Option<DesktopCopy> = self.0.routing.copy_desktop();
+        let copy: Option<SoundCopy> = self.0.routing.copy(Copied::Desktop);
         let device = match &copy {
             // There a moment later; the mixer waits for it.
             Some(copy) => {
@@ -817,7 +873,10 @@ impl Audio {
             .map(|mixer| mixer.devices())
             .unwrap_or_default();
         let own = lock(&self.0.own);
-        devices.0.retain(|device| !is_named(device, &own));
+        let copies = format!("{}.app.", deck_routing::DEFAULT_NAMESPACE);
+        devices
+            .0
+            .retain(|device| !is_named(device, &own) && !device.id.name().starts_with(&copies));
         devices
     }
 
@@ -870,6 +929,11 @@ fn spec_for(format: deck_core::media::AudioFormat) -> ProcessSpec {
 /// The id under which a channel can be recorded, before its faders and behind its effects.
 pub fn tap_id(channel: ChannelId) -> SourceId {
     SourceId::new(format!("{TAP_PREFIX}channel:{}", channel.0))
+}
+
+/// The id under which what one application plays can be recorded.
+fn app_id(key: &str) -> SourceId {
+    SourceId::new(format!("{APP_PREFIX}{key}"))
 }
 
 fn parse_tap(id: &SourceId) -> Option<TapPoint> {

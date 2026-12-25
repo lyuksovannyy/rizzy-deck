@@ -21,7 +21,9 @@ use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
     Node, Router, RouterEvent, RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
+    is_routable,
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,17 @@ pub struct Routing {
     events: Bus<RouterEvent>,
     graph_changes: Bus<()>,
     demand: Arc<Mutex<Demand>>,
+    /// See [`Self::playing`].
+    playing: Arc<Mutex<Vec<PlayingApp>>>,
+}
+
+/// An application that plays something and can be recorded apart.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PlayingApp {
+    /// What it is called.
+    pub name: String,
+    /// What it is found by, also after a restart: its name, or the file of its program on Windows.
+    pub key: String,
 }
 
 /// What the rest of the application needs of the devices, besides the settings.
@@ -53,21 +66,55 @@ pub struct Routing {
 struct Demand {
     /// The mixer runs, so somebody records the channels.
     mixer: bool,
-    /// How many [`DesktopCopy`] there are.
+    /// How many [`SoundCopy`] of the desktop there are.
     desktop: usize,
+    /// The same for applications, by name.
+    apps: BTreeMap<String, usize>,
 }
 
-/// While one of these exists, so does an output with a copy of everything that plays outside of the
-/// mixer's channels. The applications go on playing where they do.
-pub(super) struct DesktopCopy {
+impl Demand {
+    fn add(&mut self, copied: &Copied) {
+        match copied {
+            Copied::Desktop => self.desktop += 1,
+            Copied::App(name) => *self.apps.entry(name.clone()).or_default() += 1,
+        }
+    }
+
+    fn remove(&mut self, copied: &Copied) {
+        match copied {
+            Copied::Desktop => self.desktop -= 1,
+            Copied::App(name) => {
+                let count = self.apps.entry(name.clone()).or_default();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.apps.remove(name);
+                }
+            }
+        }
+    }
+}
+
+/// What a [`SoundCopy`] is of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Copied {
+    /// Everything that plays outside of the mixer's channels.
+    Desktop,
+    /// What one application plays, by its name.
+    App(String),
+}
+
+/// While one of these exists, so does an output with a copy of this sound. The applications go on
+/// playing where they do.
+pub(super) struct SoundCopy {
     routing: Routing,
+    copied: Copied,
     /// The name of the input that records it.
     pub monitor: String,
 }
 
-impl Drop for DesktopCopy {
+impl Drop for SoundCopy {
     fn drop(&mut self) {
-        self.routing.demand(|demand| demand.desktop -= 1);
+        self.routing.demand(|demand| demand.remove(&self.copied));
     }
 }
 
@@ -85,6 +132,7 @@ impl Routing {
             // One message says it all, however many changes it stands for.
             graph_changes: Bus::with_capacity(1),
             demand: Arc::default(),
+            playing: Arc::default(),
         }
     }
 
@@ -93,6 +141,7 @@ impl Routing {
         let mut config: RoutingConfig = self.settings.get();
         config.enabled &= demand.mixer;
         config.desktop_device = demand.desktop > 0;
+        config.app_devices = demand.apps.keys().cloned().collect();
         config
     }
 
@@ -122,26 +171,49 @@ impl Routing {
         is_enabled && capabilities.is_ok_and(|able| able.port_links && able.virtual_sinks)
     }
 
-    /// Asks for the copy of what plays outside of the mixer. `None` where the system cannot send a
-    /// sound to two outputs, or where the devices are switched off.
-    pub(super) fn copy_desktop(&self) -> Option<DesktopCopy> {
+    /// The applications that play something now and can be recorded apart. Cheap;
+    /// [`Self::subscribe_graph`] says when to ask again.
+    pub fn playing(&self) -> Vec<PlayingApp> {
+        lock(&self.playing).clone()
+    }
+
+    /// Looks who plays. Before anybody hears of the new graph.
+    fn follow_playing(&self) {
+        // On Windows a program is recorded by its file, without a copy.
+        let is_able = cfg!(windows) || self.can_copy_desktop();
+        let playing = match self.graph() {
+            Ok(graph) if is_able => playing_in(&graph),
+            _ => Vec::new(),
+        };
+        *lock(&self.playing) = playing;
+    }
+
+    /// Asks for the copy of a sound. `None` where the system cannot send a sound to two outputs, or
+    /// where the devices are switched off.
+    pub(super) fn copy(&self, copied: Copied) -> Option<SoundCopy> {
         if !self.can_copy_desktop() {
             return None;
         }
         let mut name = None;
         self.demand(|demand| {
-            demand.desktop += 1;
+            demand.add(&copied);
             let specs = self.config(demand).device_specs(DEFAULT_NAMESPACE);
             let mut specs = specs.into_iter();
             name = specs.find_map(|(device, spec)| {
-                (device == DeckDevice::Desktop).then(|| format!("{}.monitor", spec.name))
+                let is_it = match (&device, &copied) {
+                    (DeckDevice::Desktop, Copied::Desktop) => true,
+                    (DeckDevice::App(name), Copied::App(wanted)) => name == wanted,
+                    _ => false,
+                };
+                is_it.then(|| format!("{}.monitor", spec.name))
             });
             if name.is_none() {
-                demand.desktop -= 1;
+                demand.remove(&copied);
             }
         });
-        Some(DesktopCopy {
+        Some(SoundCopy {
             routing: self.clone(),
+            copied,
             monitor: name?,
         })
     }
@@ -180,6 +252,7 @@ impl Routing {
         if !self.slot.ready(Arc::new(router)) {
             return;
         }
+        self.follow_playing();
         // Whoever listened before the start has not seen this graph.
         self.graph_changes.publish(());
 
@@ -240,6 +313,7 @@ impl Routing {
                 }
                 Next::Graph => {
                     for _ in graph.try_iter() {}
+                    self.follow_playing();
                     self.graph_changes.publish(());
                 }
                 Next::Settings(section) if section == RoutingConfig::NAME => self.demand(|_| {}),
@@ -377,6 +451,29 @@ fn close(mut router: Arc<Router>) {
             }
         }
     }
+}
+
+/// Everybody who plays in this graph, except for this program.
+fn playing_in(graph: &Graph) -> Vec<PlayingApp> {
+    let streams = graph.streams(Direction::Playback);
+    let apps = streams.filter(|node| is_routable(node, std::process::id()));
+    let mut apps: Vec<PlayingApp> = apps
+        .filter_map(|node| {
+            let name = match node.app.name.trim() {
+                "" => return None,
+                name => name.to_owned(),
+            };
+            let key = match cfg!(windows) {
+                true if node.app.binary.is_empty() => return None,
+                true => node.app.binary.to_lowercase(),
+                false => name.clone(),
+            };
+            Some(PlayingApp { name, key })
+        })
+        .collect();
+    apps.sort();
+    apps.dedup();
+    apps
 }
 
 fn failure(action: &str, error: &RoutingError) -> Diagnostic {

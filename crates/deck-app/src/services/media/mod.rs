@@ -363,7 +363,9 @@ impl Media {
         let mut named = taps.iter().filter(|tap| tap.id == desktop);
         let name = named.next().map_or("Desktop Audio", |tap| &tap.name);
         let desktop = AudioTrackSpec::new(desktop, name);
-        let mut microphones = taps.iter().filter(|t| t.kind == SourceKind::Microphone);
+        let is_channel =
+            |t: &&SourceInfo| t.kind == SourceKind::Microphone && !Audio::is_apart(&t.id);
+        let mut microphones = taps.iter().filter(is_channel);
         match microphones.next() {
             // Not the stream mix: the soundpad and the applications in it are heard on the desktop,
             // too.
