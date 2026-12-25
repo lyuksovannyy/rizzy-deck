@@ -3,7 +3,7 @@
 
 use crate::services::{Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, icon};
+use crate::ui::icon;
 use deck_core::fuzzy::fuzzy_match;
 use deck_palette::PaletteSettings;
 use deck_palette::engines::{self, SearchEngine};
@@ -835,7 +835,7 @@ impl EntryList {
                         })),
                 )
                 .child(
-                    button("remove", "trash-2")
+                    button("remove", "trash")
                         .tooltip("Remove")
                         .accessibility_label(format!("Remove {title}"))
                         .on_click(cx.listener(move |this, _, _, cx| this.remove(&removed, cx))),
@@ -932,7 +932,6 @@ impl Render for EntryList {
             .w_full()
             .flex()
             .flex_col()
-            .pl(u(ROW_INSET))
             .children(rows)
             .children(added)
             .when_some(self.error.clone(), |this, error| {

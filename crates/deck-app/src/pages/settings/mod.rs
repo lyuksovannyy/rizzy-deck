@@ -466,7 +466,7 @@ impl Render for SettingsPage {
                                             }),
                                         )
                                     } else {
-                                        this.w(u(168.0))
+                                        this.w(u(188.0))
                                             .h_full()
                                             .overflow_y_scroll()
                                             .flex_col()

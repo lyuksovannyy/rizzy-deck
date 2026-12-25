@@ -13,9 +13,14 @@
 //! blurred here as a compositor does) is added afterwards. The round corners, the outline and the
 //! shadow belong to a window of a real desktop and are missing here; see "kwin-*.png".
 
+use deck_ai::AiSettings;
 use deck_core::accent::Accent;
 use deck_core::paths::Paths;
 use deck_core::settings::{Appearance, Section, SettingsStore, Theme};
+use deck_palette::PaletteSettings;
+use deck_palette::engines::SearchEngine;
+use deck_palette::settings::{Alias, QuickLink};
+use deck_routing::RoutingConfig;
 use gpui_kit::base::Root;
 use gpui_kit::component::Theme as KitTheme;
 use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Pixels, Render, Size, px, size};
@@ -56,6 +61,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let settings = SettingsStore::in_memory();
     cx.update(|cx| {
         let (services, requests) = Services::new(Paths::with_root("/nowhere"), settings.clone());
+        // The services add them when they start, which they do not here.
+        services.register_section::<AiSettings>();
+        services.register_section::<RoutingConfig>();
         app::install(services, requests, cx);
     });
     let wear = |cx: &mut HeadlessAppContext, look: Appearance| -> Result<(), Box<dyn Error>> {
@@ -105,6 +113,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     cx.update(|cx| palette::set_model(EngineModel::new(Services::global(cx)), cx));
     shoot_page(&mut cx, &out, "main-window", "mixer")?;
     shoot_settings(&mut cx, &out, "settings-general", "general")?;
+    shoot_lists(&mut cx, &out)?;
+    shoot_settings(&mut cx, &out, "settings-calculator", "calculator")?;
+    shoot_settings(&mut cx, &out, "settings-routing", RoutingConfig::NAME)?;
+    shoot_settings(&mut cx, &out, "settings-ai", AiSettings::NAME)?;
+    shoot_palette(&mut cx, &out, "palette-rates", "100 EUR to USD", &[])?;
+    // Up from the first action goes to the last.
+    shoot_palette(
+        &mut cx,
+        &out,
+        "palette-quick-link",
+        "https://docs.rs",
+        &[mod_key!("k"), "up", "enter"],
+    )?;
 
     look(&mut cx, Theme::Dark, Accent::Purple)?;
     shoot_settings(&mut cx, &out, "settings-appearance", Appearance::NAME)?;
@@ -272,6 +293,55 @@ fn shoot_settings(
     section: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     shoot_settings_in(cx, out, name, section, WINDOW)
+}
+
+/// The editors of the palette's lists, with some entries in them.
+fn shoot_lists(cx: &mut HeadlessAppContext, out: &Path) -> Result<(), Box<dyn Error>> {
+    use gpui_kit::test::TestWindowExt as _;
+    let settings = cx.update(|cx| Services::global(cx).settings.clone());
+    let link = |name: &str, target: &str, keyword: &str| QuickLink {
+        name: name.into(),
+        target: target.into(),
+        keyword: keyword.into(),
+        ..QuickLink::default()
+    };
+    let before = settings.get::<PaletteSettings>();
+    settings.update::<PaletteSettings>(|palette| {
+        let wiki = "https://wiki.archlinux.org/index.php?search={query}";
+        palette.engines = vec![SearchEngine::new("arch-wiki", "Arch Wiki", "aw", wiki)];
+        palette.disabled_engines = vec!["bing".into(), "startpage".into()];
+        palette.quick_links = vec![
+            link("Rust documentation", "https://docs.rs/{query}", "rs"),
+            link("Recordings", "~/Videos/recordings", ""),
+        ];
+        palette.aliases = vec![Alias {
+            alias: "set".into(),
+            item: "command:settings.open".into(),
+        }];
+    })?;
+    let entry = pages::find("settings").ok_or("no settings page")?;
+    shoot(
+        cx,
+        out,
+        "settings-palette-lists",
+        size(px(1080.0), px(2520.0)),
+        move |window, cx| MainWindow::new(entry, window, cx),
+        |view, window, cx| {
+            let page = view.read(cx).current_view();
+            if let Some(Ok(page)) =
+                page.map(|page| page.downcast::<pages::settings::SettingsPage>())
+            {
+                page.update(cx, |page, cx| {
+                    page.show_section(PaletteSettings::NAME, window, cx);
+                });
+            }
+            window.render_frame(cx);
+            window.click("edit-Rust documentation", cx);
+        },
+        &[],
+    )?;
+    settings.set(&before)?;
+    Ok(())
 }
 
 fn shoot_settings_in(
