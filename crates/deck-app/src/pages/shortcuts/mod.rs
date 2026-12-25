@@ -19,7 +19,6 @@ pub use welcome::{Welcome, WelcomeSettings, greet};
 
 use super::Page;
 use crate::bridge;
-use crate::commands::PAGE_CATEGORY;
 use crate::mod_key;
 use crate::services::{
     BindingFailure, BindingHealth, BindingId, BindingInfo, Diagnostic, Keybindings, Level, Notice,
@@ -30,7 +29,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, Segmented, ShortcutField, icon,
 };
-use deck_core::command::{Command, CommandId, Invocation};
+use deck_core::command::{Command, CommandId, Invocation, category};
 use deck_core::paths::HOME_ENV;
 use deck_core::platform::Platform;
 use deck_core::settings::Section as _;
@@ -153,7 +152,7 @@ impl Page for ShortcutsPage {
         bridge::deliver_to_app(requests, cx, |_: Vec<()>, cx| open_diagnostics(cx)).detach();
         services.commands.register(
             Command::new(OPEN_DIAGNOSTICS, "Open Diagnostics")
-                .with_category(PAGE_CATEGORY)
+                .with_category(category::APP)
                 .with_icon("stethoscope")
                 .with_keywords(["problems", "errors", "help", "health", "troubleshoot"]),
             Arc::new(move |_: &Invocation| {
@@ -958,7 +957,6 @@ fn section(id: &'static str, content: impl IntoElement, cx: &App) -> impl IntoEl
 fn category(command: &Command) -> &str {
     match command.category.as_str() {
         "" => "Other",
-        PAGE_CATEGORY => "Open a page",
         category => category,
     }
 }
@@ -1110,7 +1108,7 @@ mod tests {
     #[test]
     fn finds_a_command_by_its_words_and_its_keys() {
         let command = Command::new("recorder.toggle", "Start Recording")
-            .with_category("Recorder")
+            .with_category(category::RECORDER)
             .with_keywords(["capture"]);
         let keys = "Ctrl+F9".parse().ok();
         for query in ["record", "capt", "f9", "recorder start", ""] {

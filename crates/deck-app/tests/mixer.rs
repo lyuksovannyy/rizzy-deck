@@ -5,6 +5,7 @@ mod sound;
 
 use deck_audio::{ChannelConfig, ChannelId, MixId};
 use deck_core::command::{Command, CommandError, Invocation};
+use deck_core::serde_json::{Value, json};
 use deck_dsp::{EffectConfig, EffectKind};
 use deck_routing::{DeviceRef, RoutingConfig};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -1425,4 +1426,68 @@ fn the_decks_own_devices_are_no_sources(cx: &mut TestAppContext) {
         assert!(window.try_find_by_label("Scarlett 2i2 Line In").is_some());
         assert!(window.try_find_by_label("Rizzy Deck Microphone").is_none());
     });
+}
+
+#[gpui_kit::test]
+fn commands_reach_every_channel_and_mix(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let services = mixer.services().clone();
+    let (registry, audio) = (&services.commands, &services.audio);
+    let run = |id: &str, args: Value| registry.invoke(&Invocation::with_args(id, args));
+    let press = |id: &str| run(id, Value::Null).unwrap();
+    let music = mixer.id("Music");
+    let config = || audio.config().unwrap();
+    let channel = || config().channel(music).unwrap().clone();
+    let own = |action: &str| format!("mixer.channel.{music}.{action}");
+
+    let was = channel();
+    press(&own("toggle_mute"));
+    assert_eq!(channel().muted, !was.muted);
+    press(&own("unmute"));
+    assert!(!channel().muted);
+    press(&own("toggle_mute.stream"));
+    assert_eq!(channel().stream.muted, !was.stream.muted);
+    press(&own("toggle_mute.microphone"));
+    assert_eq!(channel().to_microphone, !was.to_microphone);
+    press(&own("toggle_solo"));
+    assert_eq!(channel().solo, !was.solo);
+    press(&own("volume_down"));
+    let now = channel();
+    assert_eq!(now.monitor.gain_db, was.monitor.gain_db - 2.0);
+    assert_eq!(now.stream.gain_db, was.stream.gain_db - 2.0);
+    let effects = || {
+        let is_enabled = |chain: &mut deck_dsp::ChainHandle| chain.is_enabled();
+        (audio.with_chain(ChainTarget::Channel(music), is_enabled)).unwrap()
+    };
+    let before = effects();
+    press(&own("toggle_effects"));
+    assert_eq!(effects(), !before);
+    press("mixer.mix.stream.mute");
+    assert!(config().stream.muted && !config().monitor.muted);
+
+    // Macros name the channel and give the numbers.
+    let args = json!({"channel": "music", "mix": "stream", "db": -20});
+    run("mixer.set_volume", args).unwrap();
+    assert_eq!(channel().stream.gain_db, -20.0);
+    run("mixer.adjust_volume", json!({"mix": "monitor", "db": -3})).unwrap();
+    assert_eq!(config().monitor.gain_db, -3.0);
+    for args in [
+        Value::Null,
+        json!({"channel": "Music"}),
+        json!({"channel": "Nope", "db": 1}),
+    ] {
+        let refused = run("mixer.set_volume", args);
+        assert!(matches!(refused, Err(CommandError::InvalidArgs { .. })));
+    }
+
+    // They follow the channels.
+    let title = || registry.get(&own("mute")).map(|command| command.title);
+    let handle = audio.mixer().unwrap();
+    handle.set_name(music, "Tunes").unwrap();
+    settle(cx, "the new name", |_| {
+        title().as_deref() == Some("Mute Tunes")
+    });
+    audio.remove_channel(music).unwrap();
+    settle(cx, "the commands to go", |_| title().is_none());
 }

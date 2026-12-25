@@ -8,7 +8,7 @@ use crate::bridge;
 use crate::services::{Audio, AudioNews, ChainTarget, Services};
 use deck_audio::{ChannelId, SourceConfig};
 use deck_core::bus::Bus;
-use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation};
+use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::fs::{load_json, save_json};
 use deck_dsp::{
@@ -574,16 +574,16 @@ pub fn install(cx: &mut App) {
 type Action = Box<dyn Fn(&VoiceChanger, &Invocation) -> Result<(), CommandError> + Send + Sync>;
 
 fn register(commands: &CommandRegistry, voice: &VoiceChanger) {
-    const CATEGORY: &str = "Voice";
     let add = |command: Command, action: Action| {
         let voice = voice.clone();
         let handler = move |invocation: &Invocation| action(&voice, invocation);
-        commands.register(command.with_category(CATEGORY), Arc::new(handler));
+        commands.register(command.with_category(category::MIXER), Arc::new(handler));
     };
     add(
         Command::new("voice.set", "Set Voice")
-            .with_subtitle("For macros, with the name of a voice")
-            .with_icon("drama"),
+            .with_subtitle("Needs the name of a voice")
+            .with_icon("drama")
+            .with_needed_args(),
         Box::new(|voice, invocation| {
             let args: SetArgs = invocation.parse_args().map_err(|_| {
                 let names: Vec<String> = voice.presets().iter().map(|p| slug(&p.name)).collect();

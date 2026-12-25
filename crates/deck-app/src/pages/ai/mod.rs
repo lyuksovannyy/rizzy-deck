@@ -27,7 +27,7 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, PageScaffold, icon};
 use composer::Composer;
-use deck_core::command::{Command, Invocation};
+use deck_core::command::{Command, Invocation, category};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -106,7 +106,7 @@ fn register_commands(services: &Services, wishes: &deck_core::flume::Sender<Wish
     let ask = services.ai.clone();
     services.commands.register(
         Command::new("ai.ask", "Ask AI")
-            .with_category("AI")
+            .with_category(category::AI)
             .with_icon("sparkles")
             .with_keywords(["question", "prompt", "chat"]),
         Arc::new(move |invocation: &Invocation| {
@@ -145,7 +145,7 @@ fn register_commands(services: &Services, wishes: &deck_core::flume::Sender<Wish
         let (wishes, requests) = (wishes.clone(), services.requests());
         services.commands.register(
             Command::new(id, title)
-                .with_category("AI")
+                .with_category(category::AI)
                 .with_icon(symbol)
                 .with_keywords(keywords),
             Arc::new(move |_: &Invocation| {

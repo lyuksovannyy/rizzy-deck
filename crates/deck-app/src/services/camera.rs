@@ -8,7 +8,7 @@ use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Lifecycle, Notifier, Recorder, STOP_LIMIT};
 use deck_core::bus::Bus;
-use deck_core::command::{Command, CommandRegistry};
+use deck_core::command::{Command, CommandRegistry, category};
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::media::{VideoFrame, VideoRx};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
@@ -209,9 +209,9 @@ impl VirtualCamera {
         type Switch = fn(&VirtualCamera) -> Result<(), CameraError>;
         let register = |id: &str, title: &str, icon: &str, switch: Switch| {
             let command = Command::new(id, title)
-                .with_category("Virtual Camera")
+                .with_category(category::RECORDER)
                 .with_icon(icon)
-                .with_keywords(["webcam", "vcam", "obs"]);
+                .with_keywords(["webcam", "vcam", "obs", "virtual camera"]);
             let (this, notifier) = (self.clone(), notifier.clone());
             let handler = move |_: &_| {
                 let (this, notifier) = (this.clone(), notifier.clone());

@@ -310,6 +310,12 @@ impl Routing {
         })
     }
 
+    /// Makes the default microphone louder or quieter by `delta`, where 1.0 is its whole range.
+    /// Returns the level it has now.
+    pub fn adjust_microphone(&self, delta: f32) -> Result<f32, RoutingServiceError> {
+        self.with_microphone(|microphone| microphone.adjust_volume(delta))
+    }
+
     /// Sets the microphone to `level` for the applications that the rules allow and silences it for
     /// the others: those that record from the default microphone, and from the deck's own. Returns
     /// how many there are.

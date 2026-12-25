@@ -9,7 +9,7 @@ use super::shortcuts::{OwnedShortcut, ShortcutOwner};
 use super::state::{ServiceError, ServiceId, Slot};
 use super::{Input, Lifecycle, Notifier, Routing, STOP_LIMIT, Shortcuts};
 use deck_core::bus::Bus;
-use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
+use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::keys::{Key, MouseButton};
 use deck_core::paths::{Paths, PathsError};
@@ -454,7 +454,7 @@ fn register_commands(engine: &Arc<MacroEngine>, commands: &CommandRegistry) {
     for (found, command) in macros.iter().zip(wanted) {
         let entry = Command::new(command.as_str(), format!("Run {}", found.name))
             .with_subtitle(found.description.clone())
-            .with_category("Macros")
+            .with_category(category::MACROS)
             .with_icon("keyboard")
             .with_keywords(["macro"]);
         if commands.get(&command).as_ref() == Some(&entry) {
@@ -468,9 +468,10 @@ fn register_commands(engine: &Arc<MacroEngine>, commands: &CommandRegistry) {
         let runner = engine.clone();
         commands.register(
             Command::new(RUN_PREFIX, "Run Macro by Id")
-                .with_subtitle("Takes {\"id\": \"...\"}")
-                .with_category("Macros")
-                .with_icon("play"),
+                .with_subtitle("Needs the id of a macro")
+                .with_category(category::MACROS)
+                .with_icon("play")
+                .with_needed_args(),
             Arc::new(move |invocation| {
                 let run: Run = invocation.parse_args()?;
                 runner.run(&run.id).map(drop).map_err(failed)
@@ -479,7 +480,7 @@ fn register_commands(engine: &Arc<MacroEngine>, commands: &CommandRegistry) {
         let engine = engine.clone();
         commands.register(
             Command::new("macros.stop_all", "Stop All Macros")
-                .with_category("Macros")
+                .with_category(category::MACROS)
                 .with_icon("circle-stop"),
             Arc::new(move |_| {
                 // Commands come from the main thread, too, and this waits for the keys to come up.

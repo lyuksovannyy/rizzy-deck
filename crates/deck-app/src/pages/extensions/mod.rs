@@ -17,7 +17,7 @@ use crate::services::{Request, ServiceError, ServiceId, Services, sentence, spaw
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, PageScaffold, icon, step};
-use deck_core::command::{Command, CommandError, Invocation};
+use deck_core::command::{Command, CommandError, Invocation, category};
 use deck_core::flume;
 use deck_ext::{
     ExtError, ExtensionHost, ExtensionInfo, ExtensionState, ExtensionSurface, Health, Target,
@@ -246,7 +246,7 @@ fn register_commands(cx: &App) {
     let requests = services.requests();
     services.commands.register(
         Command::new(INSTALL, "Install Extension from Folder")
-            .with_category(ExtensionsPage::TITLE)
+            .with_category(category::EXTENSIONS)
             .with_icon("folder-plus")
             .with_keywords(["add", "plugin", "load"]),
         Arc::new(move |invocation: &Invocation| {
@@ -272,7 +272,7 @@ fn register_commands(cx: &App) {
     let (extensions, notify) = (services.extensions.clone(), services.notify.clone());
     services.commands.register(
         Command::new(RELOAD, "Reload Extensions")
-            .with_category(ExtensionsPage::TITLE)
+            .with_category(category::EXTENSIONS)
             .with_icon("refresh-cw")
             .with_keywords(["refresh", "plugins"]),
         Arc::new(move |_: &Invocation| {

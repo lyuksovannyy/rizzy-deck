@@ -15,7 +15,7 @@ use crate::session::{Destination, Saved, Session, SessionPlan, separate_streams}
 use crate::settings::{RecorderSettings, ReplayStorage};
 use crate::setup::RecordingSetup;
 use crate::source::SourceProvider;
-use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
+use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::media::{MediaClock, SourceId, VideoRx};
 use deck_core::paths::Paths;
 use flume::{Receiver, RecvTimeoutError, Sender};
@@ -544,7 +544,7 @@ impl RecorderHandle {
         };
         let command = |id: &str, title: &str, keywords: &[&str], icon: &str| {
             Command::new(id, title)
-                .with_category("Recorder")
+                .with_category(category::RECORDER)
                 .with_keywords(keywords.iter().copied())
                 .with_icon(icon)
         };

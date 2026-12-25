@@ -11,7 +11,8 @@ use std::sync::Arc;
 /// Tells the shortcut that is in effect for a command, as the user may have changed it.
 pub type ShortcutOf = Arc<dyn Fn(&CommandId) -> Option<Shortcut> + Send + Sync>;
 
-/// Everything in the [`CommandRegistry`]. The ids of its rows are "command:" and the command's id.
+/// Everything in the [`CommandRegistry`] that runs without arguments, since there is no way to give
+/// any here. The ids of its rows are "command:" and the command's id.
 pub struct CommandsProvider {
     registry: CommandRegistry,
     shortcut_of: Option<ShortcutOf>,
@@ -24,7 +25,7 @@ impl CommandsProvider {
     pub fn new(registry: CommandRegistry, shortcut_of: Option<ShortcutOf>) -> Self {
         // Subscribed first, so that no change is lost in between.
         let changes = registry.subscribe();
-        let commands = Arc::new(registry.list());
+        let commands = Arc::new(runnable(&registry));
         Self {
             registry,
             shortcut_of,
@@ -35,10 +36,16 @@ impl CommandsProvider {
     fn commands(&self) -> Arc<Vec<Command>> {
         let mut known = self.known.lock();
         if known.1.drain().count() > 0 {
-            known.0 = Arc::new(self.registry.list());
+            known.0 = Arc::new(runnable(&self.registry));
         }
         known.0.clone()
     }
+}
+
+fn runnable(registry: &CommandRegistry) -> Vec<Command> {
+    let mut commands = registry.list();
+    commands.retain(|command| !command.needs_args);
+    commands
 }
 
 impl Provider for CommandsProvider {

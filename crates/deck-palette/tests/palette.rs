@@ -226,6 +226,10 @@ fn commands_are_found_shown_and_run() {
     assert_eq!(deck.titles(">f"), Vec::<String>::new());
     assert_eq!(deck.titles("> stop"), ["Stop All Sounds"]);
     assert_eq!(deck.titles(">").len(), 3);
+    // One that needs arguments would only fail from here.
+    let needy = Command::new("soundpad.play", "Play a Sound").with_needed_args();
+    deck.commands.register(needy, Arc::new(|_| Ok(())));
+    assert!(!deck.titles("> play").contains(&"Play a Sound".to_owned()));
     // Commands come and go.
     deck.commands.unregister("soundpad.stop");
     assert!(deck.titles("> stop").is_empty());

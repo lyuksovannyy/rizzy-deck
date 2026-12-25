@@ -16,14 +16,12 @@
 
 use crate::model::{BoardId, SoundIcon, SoundId};
 use crate::soundpad::{Inner, Soundpad};
-use deck_core::command::CommandHandler;
+use deck_core::command::{CommandHandler, category};
 use deck_core::prelude::{Command, CommandError, CommandId, CommandRegistry, Invocation};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-
-const CATEGORY: &str = "Soundpad";
 
 /// The registries that have the commands, and what each of them has.
 #[derive(Default)]
@@ -115,26 +113,30 @@ impl Soundpad {
     fn commands(&self) -> Vec<(Command, Action)> {
         let command = |id: &str, title: &str, words: &[&str]| {
             Command::new(id, title)
-                .with_category(CATEGORY)
+                .with_category(category::SOUNDPAD)
                 .with_keywords(["soundboard"].iter().chain(words).copied())
         };
-        let needs = |what: &str| format!("Needs the id or name of a {what}");
+        // For macros and the command line; the palette has a command per sound and board.
+        let needy = |id: &str, title: &str, what: &str, words: &[&str]| {
+            command(id, title, words)
+                .with_subtitle(format!("Needs the id or name of a {what}"))
+                .with_needed_args()
+        };
         let mut commands = vec![
             (
-                command("soundpad.play", "Play a sound", &["sound"]).with_subtitle(needs("sound")),
+                needy("soundpad.play", "Play a sound", "sound", &["sound"]),
                 Action::Play,
             ),
             (
-                command("soundpad.press", "Hold a sound", &["sound"]).with_subtitle(needs("sound")),
+                needy("soundpad.press", "Hold a sound", "sound", &["sound"]),
                 Action::Press,
             ),
             (
-                command("soundpad.release", "Let go of a sound", &["sound"])
-                    .with_subtitle(needs("sound")),
+                needy("soundpad.release", "Let go of a sound", "sound", &["sound"]),
                 Action::Release,
             ),
             (
-                command("soundpad.stop", "Stop a sound", &["sound"]).with_subtitle(needs("sound")),
+                needy("soundpad.stop", "Stop a sound", "sound", &["sound"]),
                 Action::Stop,
             ),
             (
@@ -175,8 +177,12 @@ impl Soundpad {
                 Action::Step(-1),
             ),
             (
-                command("soundpad.board.open", "Open a soundpad board", &["page"])
-                    .with_subtitle(needs("board")),
+                needy(
+                    "soundpad.board.open",
+                    "Open a soundpad board",
+                    "board",
+                    &["page"],
+                ),
                 Action::OpenBoard,
             ),
         ];
@@ -191,7 +197,7 @@ impl Soundpad {
                 };
                 let id = format!("soundpad.play.{}", sound.id);
                 let mut command = Command::new(id, &sound.name)
-                    .with_category(CATEGORY)
+                    .with_category(category::SOUNDPAD)
                     .with_subtitle(subtitle)
                     .with_keywords(sound.tags.iter().map(String::as_str).chain(["sound"]));
                 if let Some(SoundIcon::Icon(icon)) = &sound.icon {
@@ -202,7 +208,7 @@ impl Soundpad {
             for board in library.boards() {
                 let id = format!("soundpad.board.open.{}", board.id);
                 let mut command = Command::new(id, format!("Open board {}", board.name))
-                    .with_category(CATEGORY)
+                    .with_category(category::SOUNDPAD)
                     .with_keywords(["soundboard", "page"]);
                 if let Some(SoundIcon::Icon(icon)) = &board.icon {
                     command = command.with_icon(icon);
@@ -343,6 +349,14 @@ mod tests {
         assert_eq!(registry.get(&id).unwrap().title, "Horn");
         // Only that one was registered again.
         assert_eq!(changes.drain().count(), 1);
+
+        // What cannot run without arguments says so.
+        for command in registry.list() {
+            let result = registry.invoke(&Invocation::new(command.id.clone()));
+            let refused = matches!(result, Err(CommandError::InvalidArgs { .. }));
+            assert_eq!(refused, command.needs_args, "{}", command.id);
+        }
+        soundpad.stop_all();
 
         let playing = || soundpad.player().voices().len();
         let run =

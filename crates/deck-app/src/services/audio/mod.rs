@@ -14,6 +14,9 @@
 //! - A channel that applications play into belongs to the routing as well: add one with
 //!   [`Audio::add_app_channel`] and remove any channel with [`Audio::remove_channel`].
 //!
+//! - Shortcuts, the palette and macros reach every channel and mix through commands, see
+//!   `audio/commands.rs`.
+//!
 //! # For the Soundpad page
 //!
 //! [`super::Soundpad`] is all it needs. The player is a source of two channels, one for what the user
@@ -28,6 +31,7 @@
 //! the stream mix needs it besides.
 
 mod chain;
+mod commands;
 mod layout;
 
 pub use chain::ChainTarget;
@@ -35,13 +39,14 @@ pub use chain::ChainTarget;
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::routing::DesktopCopy;
 use super::state::{ServiceError, ServiceId, Slot, lock};
-use super::{Factory, Lifecycle, Routing, STOP_LIMIT};
+use super::{Factory, Lifecycle, Notifier, Routing, STOP_LIMIT};
 use chain::{Entry, SharedAnalyzer, StoredChain};
 use deck_audio::{
     AudioEngine, AudioError, AudioEvent, ChannelId, DeviceId, DeviceSelection, Endpoint,
     EngineConfig, MeterPoint, Meters, MixId, MixerConfig, MixerHandle, SourceConfig, TapPoint,
 };
 use deck_core::bus::Bus;
+use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::fs::{load_json, save_json};
 use deck_core::media::{AudioRx, SourceId, SourceInfo, SourceKind};
@@ -244,6 +249,8 @@ impl Audio {
     pub(super) fn start(
         &self,
         open: &Factory<Box<dyn deck_audio::Backend>>,
+        registry: &CommandRegistry,
+        notifier: &Notifier,
         lifecycle: &Lifecycle,
     ) {
         let changes = self.0.settings.subscribe();
@@ -264,7 +271,10 @@ impl Audio {
         }
         *lock(&self.0.extras) = extras;
         *lock(&self.0.known) = Some(config.clone());
+        let mut commands = commands::Commands::new(self.clone(), registry, notifier);
+        commands.sync(&config);
         let mut keeper = Keeper {
+            commands,
             service: self.clone(),
             open: open.clone(),
             engine: None,
@@ -760,6 +770,7 @@ fn put_aside(path: &std::path::Path, error: &dyn std::fmt::Display, diagnostics:
 /// Owns the engine, on a thread of its own.
 struct Keeper {
     service: Audio,
+    commands: commands::Commands,
     open: Factory<Box<dyn deck_audio::Backend>>,
     engine: Option<AudioEngine>,
     events: Option<Receiver<AudioEvent>>,
@@ -1142,6 +1153,7 @@ impl Keeper {
             self.look_for_listeners();
         }
         *lock(&self.service.0.known) = Some(config.clone());
+        self.commands.sync(&config);
         self.config = config;
         self.changed_at = Some(Instant::now());
         self.service.0.news.publish(AudioNews::MixerChanged);

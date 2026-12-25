@@ -71,6 +71,7 @@ pub fn cancel() -> Action {
 /// the scenes, which are arguments of one, are added here.
 pub fn actions(services: &Services) -> Vec<Action> {
     let mut commands = services.commands.list();
+    commands.retain(|command| !command.needs_args);
     commands.sort_by_key(|command| {
         // The commands of this feature would open a menu from a menu, so they come last.
         let is_ours = command.id.is_under("radial");
