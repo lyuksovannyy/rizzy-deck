@@ -538,7 +538,7 @@ mod tests {
     fn holes_and_icons_survive_a_round_trip() {
         let mut page = RadialPage::new("One");
         page.slots.as_mut()[3] = Some(
-            RadialItem::new("Horn", Invocation::new("soundpad.play"))
+            RadialItem::new("Horn", Invocation::new("soundboard.play"))
                 .with_icon(Icon::Emoji("📯".into()))
                 .with_color(Rgb::new(1, 2, 3)),
         );
@@ -546,6 +546,19 @@ mod tests {
         assert_eq!(value["slots"][0], json!(null));
         assert_eq!(value["slots"][3]["icon"], json!({ "emoji": "📯" }));
         assert_eq!(from_value::<RadialPage>(value).unwrap(), page);
+    }
+
+    #[test]
+    fn commands_with_their_former_id_are_stored_with_the_new_one() {
+        let mut page = RadialPage::new("One");
+        let horn = RadialItem::new("Horn", Invocation::new("soundboard.play"));
+        page.slots.as_mut()[3] = Some(horn);
+        let new = deck_core::serde_json::to_string(&page).unwrap();
+        let old = new.replace("soundboard.play", "soundpad.play");
+        assert_ne!(old, new);
+        let read: RadialPage = deck_core::serde_json::from_str(&old).unwrap();
+        assert_eq!(read, page);
+        assert_eq!(deck_core::serde_json::to_string(&read).unwrap(), new);
     }
 
     #[test]

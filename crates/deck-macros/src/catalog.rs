@@ -875,7 +875,7 @@ mod tests {
             FieldKind::RepeatCount => json!("forever"),
             FieldKind::TextList | FieldKind::AppList => json!(["one"]),
             FieldKind::MicRuleList => json!(["!discord"]),
-            FieldKind::Command => json!("soundpad.stop"),
+            FieldKind::Command => json!("soundboard.stop"),
             FieldKind::Json => json!({ "a": [1] }),
             FieldKind::Actions => json!([{ "type": "stop" }]),
         }

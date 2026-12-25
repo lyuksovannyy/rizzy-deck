@@ -14,7 +14,7 @@
 //!   stop, and why no key is ever left down.
 //! - Everything with an effect outside of this crate goes through [`InputSink`] and [`MacroHost`],
 //!   which the app implements, and [`Clock`], which it normally leaves at [`SystemClock`]. Features
-//!   of the deck such as the soundpad and the recorder are reached with
+//!   of the deck such as the soundboard and the recorder are reached with
 //!   [`Action::InvokeCommand`] and the app's command registry.
 //! - [`ActionKind`] and [`ActionInfo`] describe the actions for an editor, [`validate()`] finds
 //!   mistakes, and [`MacroRecorder`] turns recorded input into actions.

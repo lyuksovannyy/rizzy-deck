@@ -549,9 +549,12 @@ mod tests {
     #[test]
     fn commands_are_looked_up_when_a_registry_is_given() {
         let registry = CommandRegistry::new();
-        registry.register(Command::new("soundpad.stop", "Stop"), Arc::new(|_| Ok(())));
+        registry.register(
+            Command::new("soundboard.stop", "Stop"),
+            Arc::new(|_| Ok(())),
+        );
         let mut makro = Macro::new("test");
-        makro.press = ["soundpad.stop", "soundpad.stopp"]
+        makro.press = ["soundboard.stop", "soundboard.stopp"]
             .map(|id| Action::InvokeCommand(Invocation::new(id)))
             .to_vec();
         assert_eq!(validate(&makro, None), []);
@@ -559,7 +562,7 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(
             issues[0].kind.to_string(),
-            "there is no command soundpad.stopp"
+            "there is no command soundboard.stopp"
         );
         assert_eq!(issues[0].severity(), Severity::Error);
         assert_eq!(issues[0].path, Some(ActionPath::top(Phase::Press, 1)));

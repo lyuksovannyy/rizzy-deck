@@ -597,7 +597,7 @@ impl RadialStore {
     ///     let page = menu.initial_page.clone();
     ///     let id = library.add_menu(menu)?;
     ///     library.set_shortcut(&id, "Mouse4".parse().ok())?;
-    ///     library.add_item(&page, None, RadialItem::new("Stop", Invocation::new("soundpad.stop")))
+    ///     library.add_item(&page, None, RadialItem::new("Stop", Invocation::new("soundboard.stop")))
     /// })?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
