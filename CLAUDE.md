@@ -62,6 +62,9 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
   an `#[ignore]` test or an example binary, never in the default test run.
 - Dependencies go in the crate's own `Cargo.toml`. Do not edit the root `Cargo.toml` or commit `Cargo.lock`
   from a feature branch; the lock file is regenerated on `main` after merges.
+- Two versions of `zbus` are linked, and that is accepted: `accesskit_unix`, `atspi` and `nsh-platform-gpui`
+  need 5, and `ashpd`, `notify-rust`, `oo7` and `ksni` need 6. The workspace's own crates that use it directly
+  stay on 5. Neither can go before those crates move.
 - Real-time audio callbacks never allocate, lock a mutex that a non-real-time thread holds for long, or log.
 
 ## Design
