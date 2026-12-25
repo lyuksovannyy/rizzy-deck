@@ -1,0 +1,80 @@
+[package]
+name = "deck-capture"
+description = "Screen, window and camera capture for rizzy-deck, as streams of deck-core video frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["pipewire"]
+# Wayland screen capture and portal cameras. Building it needs libclang and the PipeWire headers;
+# without it Linux still has X11, V4L2 and ffmpeg capture.
+pipewire = ["dep:pipewire", "dep:zbus"]
+
+[dependencies]
+bytes = "1.12"
+deck-core = { path = "../deck-core" }
+flume = "0.12"
+log = "0.4"
+parking_lot = "0.12"
+png = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+zune-core = "0.5"
+zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+pipewire = { version = "0.10", features = ["v0_3_65"], optional = true }
+rustix = { version = "1.1", features = ["event", "fs", "mm", "time"] }
+x11rb = { version = "0.13", features = ["composite", "randr", "shm", "xfixes"] }
+# Version 6 has no blocking API.
+zbus = { version = "5.19", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# `windows::core::implement` generates code that names this crate.
+windows-core = "0.62"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+# Not a default feature: everything with times and sample buffers.
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
+
+[dev-dependencies]
+tempfile = "3.27"
