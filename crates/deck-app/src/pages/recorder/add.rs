@@ -478,8 +478,14 @@ impl RecorderPage {
         lines
     }
 
+    /// Whether the plugin runs where it can tell who is in a call, and nothing more.
+    pub(super) fn is_tap_unsupported(&self) -> bool {
+        let tap = self.media().discord().tap();
+        tap.is_ok_and(|tap| tap.state == TapState::Unsupported)
+    }
+
     /// What keeps the sources of Discord away, if something does.
-    fn render_discord_problem(&self, cx: &App) -> Option<AnyElement> {
+    pub(super) fn render_discord_problem(&self, cx: &App) -> Option<AnyElement> {
         let id = "discord-problem";
         let explanation = match self.media().discord().status() {
             Ok(Status::Connected { .. }) => {

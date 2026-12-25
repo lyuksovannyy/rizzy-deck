@@ -7,11 +7,12 @@ mod support;
 
 use deck_capture::CaptureError;
 use deck_core::command::Invocation;
-use deck_core::media::SourceId;
+use deck_core::media::{SourceId, SourceKind};
 use deck_recorder::{
-    FrameRate, IsoMedia, IsoSource, RecorderHandle, RecorderSettings, Rotation, Scene,
+    FrameRate, IsoMedia, IsoSource, Person, RecorderHandle, RecorderSettings, Rotation, Scene,
     SceneCollection, SceneItem, SourceSpec, TestPattern,
 };
+use deck_sunbird::protocol::TapState;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
@@ -597,6 +598,91 @@ fn what_is_recorded_is_chosen_under_output(cx: &mut TestAppContext) {
     );
     test.click(cx, "record");
     assert!(!test.recorder().is_recording());
+}
+
+/// As on Windows: the plugin tells who is in the call, and nobody's voice or picture can be had.
+#[gpui_kit::test]
+fn nobody_is_offered_where_calls_cannot_be_read(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let server = discord(folder.path());
+    let readable = support::call();
+    let mut state = readable.clone();
+    state.tap.state = TapState::Unsupported;
+    state.tap.message = "Only on Linux.".into();
+    server.set_state(state);
+    let app = start(folder.path(), with_discord(folder.path()));
+    // What was chosen before stays, so that it can be taken away.
+    let clara = Person {
+        user_id: "1003".into(),
+        name: "Clara".into(),
+        avatar: None,
+        is_self: false,
+    };
+    let kind = SourceKind::DiscordUserAudio;
+    let source = IsoSource::audio("Clara", "discord:1003:voice", kind).owned_by(clara);
+    let recorder = app.services.recorder.handle().unwrap();
+    let mut setup = recorder.setup();
+    setup.sources = vec![source];
+    recorder.set_setup(setup);
+    app.install(cx);
+    let (page, window) = app.open_page::<RecorderPage>(cx);
+    let test = Test {
+        app,
+        page,
+        window,
+        folder,
+    };
+    let discord = test.app.services.media.discord().clone();
+    settle(cx, "the call", |_| {
+        discord.participants().len() == 4 && discord.sources().len() == 6
+    });
+    let voice = |name: &str| format!("Record {name}\u{2019}s voice into its own file");
+    let has_label = |cx: &mut TestAppContext, label: &str| {
+        let mut found = false;
+        test.act(cx, |window, _| {
+            found = window.try_find_by_label(label).is_some();
+        });
+        found
+    };
+
+    test.tab(cx, Tab::Output);
+    test.click(cx, "record-sources");
+    test.act(cx, |window, cx| window.render_frame(cx));
+    test.click(cx, "choose-files");
+    assert!(test.label(cx, "discord-problem").contains("Only on Linux."));
+    let offered = [
+        voice("Robin"),
+        voice("Ann"),
+        voice("Ben"),
+        "Record Ann\u{2019}s stream into its own file".into(),
+        "Record Ben\u{2019}s camera into its own file".into(),
+    ];
+    for label in &offered {
+        assert!(!has_label(cx, label), "{label}");
+    }
+    assert!(has_label(cx, &voice("Clara")));
+    test.click_label(cx, &voice("Clara"));
+    assert!(test.recorder().setup().sources.is_empty());
+    test.press(cx, &["escape"]);
+
+    // The lists of what can be added say the same.
+    test.tab(cx, Tab::Audio);
+    test.click(cx, "add-audio");
+    assert!(test.has(cx, "discord-problem"));
+    assert!(!test.has(cx, "add-discord:1001:voice"));
+    test.press(cx, &["escape"]);
+    test.tab(cx, Tab::Sources);
+    test.click(cx, "add-source");
+    assert!(test.has(cx, "discord-problem"));
+    assert!(!test.has(cx, "add-discord-1002-camera"));
+    assert!(!test.has(cx, "add-discord-1001-stream"));
+
+    // They are back as soon as it can.
+    server.set_state(readable);
+    settle(cx, "the pictures", |cx| {
+        test.has(cx, "add-discord-1002-camera")
+    });
+    assert!(test.has(cx, "add-discord-1001-stream"));
 }
 
 #[gpui_kit::test]

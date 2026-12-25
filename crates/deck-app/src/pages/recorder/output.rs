@@ -422,10 +422,15 @@ impl RecorderPage {
             ("Discord", discord),
             ("Mixer", sound),
         ] {
-            if group.is_empty() {
+            // Why nobody of the call is there.
+            let problem = (title == "Discord" && self.is_tap_unsupported())
+                .then(|| self.render_discord_problem(cx))
+                .flatten();
+            if group.is_empty() && problem.is_none() {
                 continue;
             }
             rows.push(SectionHeader::new(title).into_any_element());
+            rows.extend(problem);
             rows.extend(
                 group
                     .into_iter()
@@ -495,7 +500,9 @@ impl RecorderPage {
                 );
             }
         }
-        for person in self.people.iter().filter(|person| !person.is_self) {
+        let has_calls = !self.is_tap_unsupported();
+        let people = self.people.iter().filter(|person| !person.is_self);
+        for person in people.filter(|_| has_calls) {
             for candidate in of_person(person) {
                 let icon = match &candidate.media {
                     IsoMedia::Video { source, .. } => source_icon(source),
@@ -512,7 +519,8 @@ impl RecorderPage {
             let mut iso = IsoSource::audio(&info.name, info.id.clone(), info.kind);
             if let Some((user, _)) = parse_source_id(info.id.as_str()) {
                 // The user's own microphone; the others are there already.
-                let Some(own) = own.clone().filter(|own| own.user_id == user) else {
+                let own = own.clone().filter(|own| has_calls && own.user_id == user);
+                let Some(own) = own else {
                     continue;
                 };
                 if !is_voice(info.id.as_str()) {
