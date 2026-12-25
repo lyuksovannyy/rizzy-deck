@@ -55,7 +55,7 @@
 //! * **Media Foundation** (Windows 11): Windows makes a real camera from a COM component, which it
 //!   loads into its camera service. Only a DLL can be one, so it is a separate file,
 //!   `rizzy_deck_camera_source.dll`, built with
-//!   `cargo build --release -p deck-vcam --example rizzy_deck_camera_source`. The installer has to
+//!   `cargo build --release -p deck-vcam --features camera-source --example rizzy_deck_camera_source`. The installer has to
 //!   copy it from `target\release\examples` next to the program below `C:\Program Files` (the service
 //!   cannot read a user's folders) and register it once with `regsvr32` as administrator. Without
 //!   the file, the backend says that the build does not include it. The code is in the module
@@ -87,7 +87,7 @@ mod backend;
 mod camera;
 mod convert;
 mod error;
-#[cfg(any(windows, test))]
+#[cfg(any(all(windows, feature = "camera-source"), test))]
 mod modes;
 mod pacer;
 mod pattern;
@@ -117,5 +117,5 @@ pub use convert::{Converter, Fit, OutputFormat};
 pub use error::VcamError;
 pub use pacer::Pacer;
 pub use pattern::{TestPattern, placeholder};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "camera-source"))]
 pub use platform::media_source;

@@ -4,7 +4,9 @@
 //! Not run on this OS yet. It follows Microsoft's `SimpleMediaSource` sample.
 //!
 //! The DLL is the example target `rizzy_deck_camera_source` of this crate, which only exports the
-//! functions of this module. It has to be registered once by an administrator with `regsvr32`, from
+//! functions of this module. The feature `camera-source` compiles it, for the DLL alone: it links the
+//! Media Foundation libraries, and a program that does so does not start on the N editions of
+//! Windows, which lack them. It has to be registered once by an administrator with `regsvr32`, from
 //! a directory that services can read. Then [`VirtualCamera`](crate::VirtualCamera) asks Windows to
 //! make a camera from it. The service runs as another user in another session, so frames arrive
 //! through shared memory that this side makes, as programs of normal users must not make memory
@@ -13,6 +15,7 @@
 //! The camera offers the size and rate of [`VcamConfig`](crate::VcamConfig) and a few common ones.
 //! The program is told which one was chosen and scales its frames.
 
+use super::component::{ATTRIBUTE_FPS, ATTRIBUTE_SIZE, CHANNEL_NAME, CLSID_TEXT};
 use super::mapping::Mapping;
 use super::{TimerPrecision, registry};
 use crate::modes::{FAST_FILTER, LEGACY_FILTER, Mode};
@@ -41,22 +44,10 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{
     BOOL, ComObject, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result,
-    implement, w,
+    implement,
 };
 
-/// The class of the camera.
-pub const CLSID: GUID = GUID::from_u128(0xba86e33b_21bc_4006_bf20_dc5024933e9e);
-/// The same as text, as in the registry.
-pub(super) const CLSID_TEXT: &str = "{BA86E33B-21BC-4006-BF20-DC5024933E9E}";
-/// What cargo names the DLL.
-pub(super) const DLL_NAME: &str = "rizzy_deck_camera_source.dll";
-/// Shared memory with a [`FrameChannel`]. `Global` makes it visible in all sessions.
-pub(super) const CHANNEL_NAME: PCWSTR = w!("Global\\RizzyDeckCameraFrames");
-
-/// Attributes that the program sets on its camera: width in the upper half and height in the lower
-/// half of a number, and frames per second.
-pub(super) const ATTRIBUTE_SIZE: GUID = GUID::from_u128(0x11872716_5a52_46bf_8221_5ec6755cbbd5);
-pub(super) const ATTRIBUTE_FPS: GUID = GUID::from_u128(0x4a48d0cf_fa68_4d0b_aa04_5202ee7b617b);
+pub use super::component::CLSID;
 
 const STREAM_ID: u32 = 0;
 /// Samples that may be on their way through the camera service at once.
@@ -1107,14 +1098,4 @@ fn own_path() -> Result<HSTRING> {
         return Err(E_FAIL.into());
     }
     Ok(HSTRING::from_wide(&path[..len]))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_class_has_one_name() {
-        assert_eq!(CLSID_TEXT, format!("{{{CLSID:?}}}"));
-    }
 }
