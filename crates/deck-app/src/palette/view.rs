@@ -16,7 +16,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::any::TypeId;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,6 +134,20 @@ pub struct PaletteView {
     _keystrokes: Subscription,
     /// Ends with the palette, so that a search can tell that nobody waits for it any more.
     _updates: Task<()>,
+}
+
+/// The types of the sub-views that have a footer of their own.
+#[derive(Default)]
+struct OwnFooters(HashSet<TypeId>);
+
+impl Global for OwnFooters {}
+
+/// Leaves out the footer of the palette below sub-views of this type, because they have one. The
+/// way back is in the header, and Escape.
+pub fn has_own_footer<V: 'static>(cx: &mut App) {
+    cx.default_global::<OwnFooters>()
+        .0
+        .insert(TypeId::of::<V>());
 }
 
 /// A line in the footer about the last action.
@@ -904,6 +920,10 @@ impl Render for PaletteView {
                     .into_any_element()
             }
         };
+        let own_footer = self.pushed.last().is_some_and(|pushed| {
+            let own = cx.try_global::<OwnFooters>();
+            own.is_some_and(|own| own.0.contains(&pushed.view.entity_type()))
+        });
         let actions = self
             .actions
             .and_then(|selected| self.render_actions(selected, cx));
@@ -927,8 +947,10 @@ impl Render for PaletteView {
             .text_size(u(text::BODY))
             .text_color(cx.tokens().text)
             .child(div().flex_1().min_h_0().child(body))
-            .child(div().h(px(1.0)).flex_none().bg(separator))
-            .child(self.render_footer(cx))
+            .when(!own_footer, |this| {
+                this.child(div().h(px(1.0)).flex_none().bg(separator))
+                    .child(self.render_footer(cx))
+            })
             .children(actions)
     }
 }

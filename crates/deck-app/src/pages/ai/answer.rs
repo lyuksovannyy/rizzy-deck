@@ -11,7 +11,8 @@ use crate::mod_key;
 use crate::palette::{Outcome, SubView};
 use crate::services::{Prompt, Request, Services};
 use crate::theme::{ActiveTokens as _, design_width, text, u};
-use crate::ui::{Keycaps, icon};
+use crate::ui::{DISABLED, Keycaps, icon};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -60,6 +61,8 @@ pub(super) fn install(cx: &mut App) {
         KeyBinding::new("escape", Leave, here),
     ]);
     crate::palette::set_ask_handler(ask, cx);
+    // The bar of the view says all that the one of the palette would.
+    crate::palette::has_own_footer::<AnswerView>(cx);
 }
 
 /// Answers a question of the palette in a view of its own. One that is not to be sent yet goes to
@@ -100,6 +103,7 @@ impl AnswerView {
         cx.subscribe(&thread, |this, _, event, cx| match event {
             ThreadEvent::Edit => this.carry_over(cx),
             ThreadEvent::Fix(Fix::Provider(id)) => this.providers(Some(id.clone()), cx),
+            ThreadEvent::Fix(Fix::NewChat) => this.carry_over(cx),
             ThreadEvent::Fix(_) => this.providers(None, cx),
         })
         .detach();
@@ -176,12 +180,19 @@ impl AnswerView {
     }
 
     fn retry(&mut self, cx: &mut Context<Self>) {
+        // Without the service there is nobody to ask.
+        if self.hub.read(cx).problem().is_some() {
+            return;
+        }
         self.session.update(cx, |session, cx| session.retry(cx));
     }
 
     fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() {
             self.close_picker(window, cx);
+            return;
+        }
+        if self.hub.read(cx).problem().is_some() {
             return;
         }
         let picker = choose::open(Kind::Provider, &self.hub, &self.session, window, cx);
@@ -228,10 +239,18 @@ impl Render for AnswerView {
         let session = self.session.read(cx);
         let answering = session.is_answering();
         let has_answer = session.last_answer().is_some();
+        let works = self.hub.read(cx).problem().is_none();
         let (provider, _) = choose::labels(self.hub.read(cx), session);
         let keys = design_width(window) >= KEYS_FROM;
         let tokens = cx.tokens();
-        let key = |keys_text: &str| keys.then(|| Keycaps::parse(keys_text));
+        // The Kit dims the label of a button that is off, and not what else is in it.
+        let key = |keys_text: &str, on: bool| {
+            keys.then(|| {
+                div()
+                    .when(!on, |this| this.opacity(DISABLED))
+                    .child(Keycaps::parse(keys_text))
+            })
+        };
         div()
             .id("ai-answer")
             .key_context(CONTEXT)
@@ -272,7 +291,7 @@ impl Render for AnswerView {
                     .flex()
                     .items_center()
                     .gap(u(4.0))
-                    .h(u(44.0))
+                    .h(u(40.0))
                     .px(u(8.0))
                     .border_t_1()
                     .border_color(tokens.separator)
@@ -280,12 +299,21 @@ impl Render for AnswerView {
                         div()
                             .relative()
                             .min_w_0()
-                            .children(self.picker.as_ref().map(above))
+                            .when_some(self.picker.as_ref(), |this, picker| {
+                                let opener = picker.read(cx).opener();
+                                this.on_prepaint(move |bounds, _, _| opener.set(bounds))
+                                    .child(above(picker))
+                            })
                             .child(
                                 quiet("answer-provider", provider)
                                     .dropdown_caret(true)
-                                    .text_color(tokens.text_secondary)
-                                    .tooltip("Ask another provider")
+                                    .when(works, |this| this.text_color(tokens.text_secondary))
+                                    .disabled(!works)
+                                    .tooltip_with_action(
+                                        "Ask another provider",
+                                        &RetryWith,
+                                        Some(CONTEXT),
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_picker(window, cx);
                                     })),
@@ -297,11 +325,12 @@ impl Render for AnswerView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.session.update(cx, |session, cx| session.stop(cx));
                             }))
-                            .children(key("Escape"))
+                            .children(key("Escape", true))
                     } else {
                         quiet("answer-retry", "Ask Again")
+                            .disabled(!works)
                             .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
-                            .children(key("Mod+R"))
+                            .children(key("Mod+R", works))
                     })
                     .child(
                         quiet(
@@ -317,12 +346,12 @@ impl Render for AnswerView {
                         })
                         .disabled(!has_answer)
                         .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
-                        .children(key("Mod+Shift+C")),
+                        .children(key("Mod+Shift+C", has_answer)),
                     )
                     .child(
                         quiet("answer-continue", "Continue in AI")
                             .on_click(cx.listener(|this, _, _, cx| this.carry_over(cx)))
-                            .children(key("Enter")),
+                            .children(key("Enter", true)),
                     ),
             )
     }

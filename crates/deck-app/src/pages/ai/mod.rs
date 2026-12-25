@@ -68,6 +68,20 @@ const CONTEXT: &str = "Ai";
 /// thread instead of standing beside it.
 const SINGLE_BELOW: f32 = 560.0;
 const LIST: f32 = 232.0;
+/// The width of the page from which the list may have more of the titles.
+const WIDE_FROM: f32 = 800.0;
+const WIDE_LIST: f32 = 256.0;
+
+/// The width of the list with the conversations on a page this wide.
+fn list_width(page: f32) -> f32 {
+    if page < SINGLE_BELOW {
+        page
+    } else if page < WIDE_FROM {
+        LIST
+    } else {
+        WIDE_LIST
+    }
+}
 
 /// The page's view.
 pub struct AiPage {
@@ -242,6 +256,10 @@ impl AiPage {
                 .update(cx, |composer, cx| composer.edit_last(window, cx)),
             ThreadEvent::Fix(fix) => {
                 let id = match fix {
+                    failure::Fix::NewChat => {
+                        this.new_chat(cx);
+                        return;
+                    }
                     failure::Fix::Provider(id) => Some(id.clone()),
                     _ => None,
                 };
@@ -266,6 +284,7 @@ impl AiPage {
                 composer.set_session(session, window, cx);
             });
         }
+        let chat = place == Place::Chat;
         match place {
             Place::Chat => {
                 if self.providers.take().is_some() {
@@ -280,7 +299,7 @@ impl AiPage {
             }
             Place::Providers(_) => {}
         }
-        if self.hub.update(cx, |hub, _| hub.take_focus()) {
+        if chat && self.hub.update(cx, |hub, _| hub.take_focus()) {
             self.list_open = false;
             self.focus_question(window, cx);
         }
@@ -316,6 +335,12 @@ impl AiPage {
             .update(cx, |thread, cx| thread.scroll_by(distance, window, cx));
     }
 
+    /// Whether the thread is on the screen, and not the providers or the list in its place.
+    fn shows_thread(&self, window: &Window) -> bool {
+        let covered = self.list_open && page_width(window) < SINGLE_BELOW;
+        self.providers.is_none() && !covered
+    }
+
     /// The thread, or what stands in its place while there is nothing in it.
     fn chat(&self, cx: &mut Context<Self>) -> AnyElement {
         let hub = self.hub.read(cx);
@@ -327,23 +352,31 @@ impl AiPage {
             if none_ready {
                 EmptyState::new(
                     "sparkles",
-                    "Nobody can answer yet",
-                    "Add an API key, or install a command line tool such as claude, codex or \
-                     ollama. It is found by itself.",
+                    "Set up a provider",
+                    "Add an API key, or install claude, codex or ollama. Installed tools are \
+                     detected automatically.",
                 )
                 .action(
-                    parts::primary("ai-setup", "Set Up a Provider")
+                    parts::primary("ai-setup", "Open Providers")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_providers(cx))),
                 )
                 .into_any_element()
             } else {
-                EmptyState::new(
-                    "sparkles",
-                    "Ask anything",
-                    "Answers stay on this computer as conversations. In the palette, type a \
-                     question after @.",
-                )
-                .into_any_element()
+                let mut text = "Conversations are saved on this computer.".to_owned();
+                if let Some(name) = choose::provider_name(hub, session) {
+                    text.push_str(&format!(" Questions are sent to {name}."));
+                }
+                EmptyState::new("sparkles", "New conversation", text)
+                    .action(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(8.0))
+                            .text_color(cx.tokens().text_tertiary)
+                            .child(parts::typed_key("@", cx))
+                            .child("asks from the palette"),
+                    )
+                    .into_any_element()
             }
         } else {
             self.thread.clone().into_any_element()
@@ -392,11 +425,18 @@ impl Render for AiPage {
         let in_providers = self.providers.is_some();
         let color = cx.tokens().text_secondary;
         let separator = cx.tokens().separator;
-        let mut page = PageScaffold::new(if in_providers {
-            "AI Providers"
+        let title: SharedString = if in_providers {
+            "AI Providers".into()
         } else {
-            Self::TITLE
-        });
+            let session = self.session.read(cx);
+            let title = &session.conversation().title;
+            match title.split_whitespace().collect::<Vec<_>>().join(" ") {
+                title if !title.is_empty() => title.into(),
+                _ if session.is_blank() => "New conversation".into(),
+                _ => "Untitled".into(),
+            }
+        };
+        let mut page = PageScaffold::new(title).long_title();
         if in_providers {
             page = page.action(
                 parts::labeled("ai-done", "Done")
@@ -439,22 +479,26 @@ impl Render for AiPage {
                         .accessibility_label("Providers")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_providers(cx))),
                 )
-                .action(
-                    Button::new("ai-new")
-                        .ghost()
-                        .small()
-                        .icon(icon("square-pen", 16.0, color))
-                        .tooltip("New chat")
-                        .accessibility_label("New chat")
-                        .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))),
-                );
+                .action({
+                    let button = if single {
+                        Button::new("ai-new")
+                            .ghost()
+                            .small()
+                            .icon(icon("square-pen", 16.0, color))
+                            .accessibility_label("New chat")
+                    } else {
+                        parts::labeled("ai-new", "New Chat").icon(icon("square-pen", 14.0, color))
+                    };
+                    button
+                        .tooltip_with_action("New chat", &NewChat, Some(CONTEXT))
+                        .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx)))
+                });
         }
         let content = if let Some(providers) = &self.providers {
             providers.clone().into_any_element()
         } else if single && self.list_open {
             div()
                 .size_full()
-                .px(u(8.0))
                 .child(self.list.clone())
                 .into_any_element()
         } else {
@@ -466,9 +510,8 @@ impl Render for AiPage {
                     this.child(
                         div()
                             .flex_none()
-                            .w(u(LIST))
+                            .w(u(list_width(page_width(window))))
                             .h_full()
-                            .pl(u(8.0))
                             .border_r_1()
                             .border_color(separator)
                             .child(self.list.clone()),
@@ -493,13 +536,21 @@ impl Render for AiPage {
                     .update(cx, |list, cx| list.focus_search(window, cx));
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &CopyAnswer, _, cx| {
+            .on_action(cx.listener(|this, _: &CopyAnswer, window, cx| {
+                if !this.shows_thread(window) {
+                    cx.propagate();
+                    return;
+                }
                 if let Some(answer) = this.session.read(cx).last_answer() {
                     let answer = ClipboardItem::new_string(answer.to_owned());
                     cx.write_to_clipboard(answer);
                 }
             }))
-            .on_action(cx.listener(|this, _: &AskAgain, _, cx| {
+            .on_action(cx.listener(|this, _: &AskAgain, window, cx| {
+                if !this.shows_thread(window) {
+                    cx.propagate();
+                    return;
+                }
                 this.session.update(cx, |session, cx| session.retry(cx));
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
@@ -514,10 +565,18 @@ impl Render for AiPage {
                 }
             }))
             .on_action(cx.listener(|this, _: &ScrollUp, window, cx| {
-                this.scroll(-300.0, window, cx);
+                if this.shows_thread(window) {
+                    this.scroll(-300.0, window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &ScrollDown, window, cx| {
-                this.scroll(300.0, window, cx);
+                if this.shows_thread(window) {
+                    this.scroll(300.0, window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .size_full()
             .text_size(u(text::BODY))
@@ -535,14 +594,14 @@ mod tests {
     #[test]
     fn the_icons_exist() {
         for name in [
+            "arrow-down",
             "arrow-up",
-            "box",
             "check",
             "chevron-down",
             "chevron-right",
             "circle-alert",
-            "circle-dot",
             "cloud",
+            "copy",
             "corner-down-left",
             "ellipsis",
             "key-round",

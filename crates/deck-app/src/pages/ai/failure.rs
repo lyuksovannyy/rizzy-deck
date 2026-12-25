@@ -1,7 +1,7 @@
 //! What to tell the user when there is no answer, and what can be done about it.
 
 use crate::services::AiServiceError;
-use deck_ai::{AiError, TimeoutKind};
+use deck_ai::{AiError, HarnessKind, TimeoutKind};
 use gpui_kit::SharedString;
 
 /// Something that may help.
@@ -15,6 +15,10 @@ pub enum Fix {
     Providers,
     /// Run this in a terminal.
     Copy(String),
+    /// Read the conversation again.
+    Reload,
+    /// Go on in a new conversation.
+    NewChat,
 }
 
 /// Why there is no answer, in the words of the interface.
@@ -42,12 +46,21 @@ impl Failure {
         }
     }
 
-    /// What a failed start means. `provider` is the id and `name` the title of who was asked.
-    pub fn of_service(error: &AiServiceError, provider: Option<&str>, name: &str) -> Self {
+    /// What a failed start means. `provider` is the id and `name` the title of who was asked, and
+    /// `problem` what is known about a service that does not run, with what helps.
+    pub fn of_service(
+        error: &AiServiceError,
+        problem: Option<(SharedString, SharedString)>,
+        provider: Option<&str>,
+        name: &str,
+    ) -> Self {
         match error {
             AiServiceError::Ai(error) => Self::of(error, provider, name),
+            // Asking again does not start it.
             AiServiceError::Service(error) => {
-                Self::new("AI is not available", error.to_string(), vec![Fix::Retry])
+                let (title, text) =
+                    problem.unwrap_or_else(|| (error.to_string().into(), SharedString::default()));
+                Self::new(title, text, Vec::new())
             }
         }
     }
@@ -93,7 +106,11 @@ impl Failure {
             ),
             AiError::InvalidConfig { provider, reason } => Self::new(
                 format!("The settings of {provider} do not work"),
-                sentence(reason),
+                if reason.contains("the address \"\"") {
+                    "Enter the address of the server.".to_owned()
+                } else {
+                    sentence(reason)
+                },
                 vec![settings],
             ),
             AiError::Http {
@@ -149,15 +166,48 @@ impl Failure {
             ),
             AiError::Cancelled => Self::new("Stopped", "", vec![Fix::Retry]),
             AiError::Harness {
+                harness, message, ..
+            } if asks_to_sign_in(message) => {
+                let title = format!("{harness} is not signed in");
+                let known = HarnessKind::ALL
+                    .into_iter()
+                    .find(|kind| provider == Some(kind.id()) || kind.title() == harness);
+                match known {
+                    Some(kind) => {
+                        let (command, more) = sign_in(kind);
+                        Self::new(
+                            title,
+                            format!("Run {command} in a terminal{more}, then ask again."),
+                            vec![Fix::Copy(command.to_owned()), Fix::Retry],
+                        )
+                    }
+                    None => Self::new(
+                        title,
+                        format!(
+                            "Sign in with the tool in a terminal, then ask again. It said: {}",
+                            sentence(message)
+                        ),
+                        vec![Fix::Retry, settings],
+                    ),
+                }
+            }
+            AiError::Harness {
                 harness,
                 exit_code,
                 message,
             } => {
-                let title = match exit_code {
-                    Some(code) => format!("{harness} failed (exit code {code})"),
-                    None => format!("{harness} failed"),
-                };
-                Self::new(title, sentence(message), vec![Fix::Retry, settings])
+                let mut text = sentence(message);
+                if let Some(code) = exit_code {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(&format!("Exit code {code}."));
+                }
+                Self::new(
+                    format!("{harness} failed"),
+                    text,
+                    vec![Fix::Retry, settings],
+                )
             }
             AiError::Protocol(reason) => Self::new(
                 format!("The answer of {name} was not understood"),
@@ -173,8 +223,42 @@ impl Failure {
     }
 }
 
+/// Whether what a tool said means that the user has to sign in.
+fn asks_to_sign_in(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "/login",
+        "not logged in",
+        "not signed in",
+        "please log in",
+        "please login",
+        "please sign in",
+        "need to log in",
+        "need to sign in",
+        "auth login",
+        "unauthorized",
+        "not authenticated",
+        "invalid authentication",
+    ]
+    .iter()
+    .any(|sign| message.contains(sign))
+}
+
+/// The command to sign in with a tool, and what to do in it.
+fn sign_in(kind: HarnessKind) -> (&'static str, &'static str) {
+    match kind {
+        HarnessKind::Codex => ("codex login", ""),
+        HarnessKind::OpenCode => ("opencode auth login", ""),
+        HarnessKind::Ollama => ("ollama signin", ""),
+        // These ask in their own window.
+        HarnessKind::Omp | HarnessKind::Pi | HarnessKind::Claude | HarnessKind::Gemini => {
+            (kind.program(), " and sign in")
+        }
+    }
+}
+
 /// The message with a capital letter and a full stop.
-fn sentence(message: &str) -> String {
+pub(super) fn sentence(message: &str) -> String {
     let message = message.trim();
     let mut chars = message.chars();
     let mut text: String = match chars.next() {
@@ -231,6 +315,36 @@ mod tests {
             let failure = Failure::of(&error, Some(kind.id()), kind.title());
             assert_eq!(failure.text, hint);
         }
+    }
+
+    #[test]
+    fn a_tool_without_a_login_says_how_to_sign_in() {
+        let error = |harness: &str, message: &str| AiError::Harness {
+            harness: harness.into(),
+            exit_code: Some(1),
+            message: message.into(),
+        };
+        let claude = error("Claude Code", "Invalid API key · Please run /login");
+        let failure = Failure::of(&claude, Some("claude"), "Claude Code");
+        assert_eq!(failure.title, "Claude Code is not signed in");
+        assert_eq!(
+            failure.text,
+            "Run claude in a terminal and sign in, then ask again."
+        );
+        assert_eq!(failure.fixes, [Fix::Copy("claude".into()), Fix::Retry]);
+        let codex = error("Work", "401 Unauthorized");
+        let failure = Failure::of(&codex, Some("codex"), "Work");
+        assert_eq!(failure.fixes[0], Fix::Copy("codex login".into()));
+        let own = Failure::of(&error("Mine", "not logged in"), Some("command"), "Mine");
+        assert!(own.text.contains("Not logged in."), "{own:?}");
+
+        let other = Failure::of(
+            &error("Claude Code", "no such flag"),
+            Some("claude"),
+            "Claude Code",
+        );
+        assert_eq!(other.title, "Claude Code failed");
+        assert_eq!(other.text, "No such flag. Exit code 1.");
     }
 
     #[test]

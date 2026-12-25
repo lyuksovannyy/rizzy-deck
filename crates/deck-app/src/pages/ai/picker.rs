@@ -8,6 +8,8 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 
 actions!(
     ai_picker,
@@ -45,8 +47,8 @@ pub struct Choice {
     pub title: SharedString,
     /// More about it, such as a version.
     pub detail: SharedString,
-    /// The Lucide name of its icon.
-    pub icon: &'static str,
+    /// The Lucide name of its icon, if it has one that says something.
+    pub icon: Option<&'static str>,
     /// Whether it cannot be used now. It can be chosen still, which leads to what is missing.
     pub dim: bool,
 }
@@ -72,7 +74,10 @@ pub struct Picker {
     busy: bool,
     current: Option<SharedString>,
     selected: usize,
+    /// Whether the user went to another row, or typed.
+    moved: bool,
     scroll: ScrollHandle,
+    opener: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl EventEmitter<PickerEvent> for Picker {}
@@ -92,6 +97,7 @@ impl Picker {
         cx.subscribe(&search, |this, _, event, cx| match event {
             InputEvent::Change => {
                 this.selected = 0;
+                this.moved = true;
                 this.scroll.scroll_to_item(0);
                 cx.notify();
             }
@@ -115,8 +121,21 @@ impl Picker {
             busy: false,
             current,
             selected,
+            moved: false,
             scroll,
+            opener: Rc::default(),
         }
+    }
+
+    /// Where the button is that opened the list, to be kept up to date by who shows it. A click there
+    /// is left to the button, which would open the list again otherwise.
+    pub fn opener(&self) -> Rc<Cell<Bounds<Pixels>>> {
+        self.opener.clone()
+    }
+
+    /// Whether the list has the keyboard still.
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search.focus_handle(cx).is_focused(window)
     }
 
     /// Replaces the rows, when more is known.
@@ -128,10 +147,21 @@ impl Picker {
         cx: &mut Context<Self>,
     ) {
         if self.choices != choices || self.note != note || self.busy != busy {
+            // The rows may have another order by now; the selected one stays selected.
+            let selected = self.rows(cx).get(self.selected).map(|row| row.id.clone());
             self.choices = choices;
             self.note = note;
             self.busy = busy;
-            self.selected = self.selected.min(self.rows(cx).len().saturating_sub(1));
+            let rows = self.rows(cx);
+            let place = |id: &Option<SharedString>| {
+                let id = id.as_ref()?;
+                rows.iter().position(|row| row.id == *id)
+            };
+            let current = place(&self.current).filter(|_| !self.moved);
+            self.selected = current
+                .or_else(|| place(&selected))
+                .unwrap_or_else(|| self.selected.min(rows.len().saturating_sub(1)));
+            self.scroll.scroll_to_item(self.selected);
             cx.notify();
         }
     }
@@ -152,7 +182,7 @@ impl Picker {
                 id: typed.to_owned().into(),
                 title: format!("Use \u{201c}{typed}\u{201d}").into(),
                 detail: SharedString::default(),
-                icon: "corner-down-left",
+                icon: Some("corner-down-left"),
                 dim: false,
             });
         }
@@ -168,6 +198,7 @@ impl Picker {
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
         let count = self.rows(cx).len();
         if count > 0 {
+            self.moved = true;
             self.selected = (self.selected as isize + by).rem_euclid(count as isize) as usize;
             self.scroll.scroll_to_item(self.selected);
             cx.notify();
@@ -198,7 +229,11 @@ impl Render for Picker {
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(PickerEvent::Closed)))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Closed)))
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if !this.opener.get().contains(&event.position) {
+                    cx.emit(PickerEvent::Closed);
+                }
+            }))
             .w(u(304.0))
             .flex()
             .flex_col()
@@ -235,10 +270,13 @@ impl Render for Picker {
                         let chosen = self.current.as_ref() == Some(&choice.id);
                         let detail = choice.detail.clone();
                         let color = choice.dim.then_some(tokens.text_tertiary);
-                        ListRow::new(("choice", index), choice.title)
-                            .height(ROW)
-                            .icon(choice.icon)
-                            .icon_color(color)
+                        let dim = choice.dim;
+                        let row = ListRow::new(("choice", index), choice.title).height(ROW);
+                        let row = match choice.icon {
+                            Some(icon) => row.icon(icon).icon_color(color),
+                            None => row,
+                        };
+                        let row = row
                             .selected(index == self.selected)
                             .position(index, count)
                             .trailing(
@@ -254,7 +292,9 @@ impl Render for Picker {
                                         this.child(icon("check", 14.0, tokens.accent_text))
                                     }),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx)));
+                        // It can be read and chosen, and stands back.
+                        div().when(dim, |this| this.opacity(0.7)).child(row)
                     }))
                     .when(self.busy || self.note.is_some() || count == 0, |this| {
                         let note = self.note.clone().unwrap_or_else(|| {

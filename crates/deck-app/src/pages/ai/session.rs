@@ -110,9 +110,21 @@ pub struct Session {
     failure: Option<Failure>,
     /// It is being read from the disk.
     loading: bool,
+    /// Its file could not be read. Nothing may write it: what is in it may still be saved.
+    unreadable: bool,
+    /// A title that was given while the file was being read.
+    renamed: Option<String>,
     /// It was deleted, so nothing may write it again.
     deleted: bool,
+    /// The answer that is being asked for again, until there is another one.
+    replaced: Option<Replaced>,
     draft: SharedString,
+}
+
+/// What followed a question that is asked again.
+struct Replaced {
+    turns: Vec<Turn>,
+    notes: HashMap<usize, Note>,
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -128,7 +140,10 @@ impl Session {
             live: None,
             failure: None,
             loading: false,
+            unreadable: false,
+            renamed: None,
             deleted: false,
+            replaced: None,
             draft: SharedString::default(),
         }
     }
@@ -152,15 +167,40 @@ impl Session {
         }
         self.loading = false;
         match result {
-            Ok(conversation) => self.conversation = *conversation,
+            Ok(conversation) => {
+                self.conversation = *conversation;
+                if let Some(title) = self.renamed.take() {
+                    history::rename(&mut self.conversation, &title);
+                    self.save();
+                }
+            }
             Err(error) => {
+                self.unreadable = true;
+                self.renamed = None;
                 self.failure = Some(Failure::new(
                     "This conversation could not be read",
-                    error,
-                    Vec::new(),
+                    format!(
+                        "Its file was left as it is. {}",
+                        super::failure::sentence(&error)
+                    ),
+                    vec![Fix::Reload, Fix::NewChat],
                 ));
             }
         }
+        cx.emit(SessionEvent::Details);
+        self.rows(0, 0, cx);
+    }
+
+    /// Reads the file again, after that failed.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if !self.unreadable {
+            return;
+        }
+        self.unreadable = false;
+        self.failure = None;
+        self.loading = true;
+        // Fails only if the thread is gone, which the hub has reported.
+        let _ = self.files.send(Job::Load(self.conversation.id.clone()));
         cx.emit(SessionEvent::Details);
         self.rows(0, 0, cx);
     }
@@ -188,6 +228,11 @@ impl Session {
     /// Whether it is still being read.
     pub fn is_loading(&self) -> bool {
         self.loading
+    }
+
+    /// Whether its file could not be read, so that nothing can be asked in it.
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable
     }
 
     /// Whether an answer is arriving.
@@ -268,7 +313,8 @@ impl Session {
     }
 
     /// The id of the provider that is asked: the one chosen for this conversation, or the default.
-    pub fn provider(&self) -> Option<String> {
+    /// Looks at the files with the keys, so views use what the hub knows instead.
+    fn provider(&self) -> Option<String> {
         self.conversation.provider.clone().or_else(|| {
             let settings: AiSettings = self.services.settings.get();
             let chosen = settings.default_provider.trim();
@@ -283,6 +329,9 @@ impl Session {
 
     /// Chooses who answers from now on. No model leaves it to the provider.
     pub fn choose(&mut self, provider: String, model: Option<String>, cx: &mut Context<Self>) {
+        if self.unreadable {
+            return;
+        }
         self.conversation.provider = Some(provider);
         self.conversation.model = model.filter(|model| !model.trim().is_empty());
         self.save();
@@ -292,6 +341,10 @@ impl Session {
 
     /// Changes the title. An empty one goes back to the first question.
     pub fn rename(&mut self, title: &str, cx: &mut Context<Self>) {
+        if self.loading {
+            self.renamed = Some(title.to_owned());
+            return;
+        }
         history::rename(&mut self.conversation, title);
         self.save();
         cx.emit(SessionEvent::Details);
@@ -308,7 +361,7 @@ impl Session {
     /// Asks something. False if there is nothing to ask, or an answer is still arriving.
     pub fn send(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let text = text.trim();
-        if text.is_empty() || self.live.is_some() || self.loading {
+        if text.is_empty() || self.live.is_some() || self.loading || self.unreadable {
             return false;
         }
         let from = self.conversation.turns.len();
@@ -322,16 +375,18 @@ impl Session {
         true
     }
 
-    /// Asks the last question again, and forgets the answer it had.
+    /// Asks the last question again. The answer it had stays until there is another one.
     pub fn retry(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(question) = self.last_question() else {
             return false;
         };
         self.end_live();
         self.failure = None;
-        self.cut_after(question + 1);
-        // Not saved yet: until there is another answer, the file keeps the one it has.
+        self.set_aside(question + 1);
         self.start(cx);
+        if self.live.is_none() {
+            self.put_back();
+        }
         self.rows(question + 1, question + 1, cx);
         true
     }
@@ -369,12 +424,30 @@ impl Session {
     /// Ends the answer that is arriving, and keeps what there is of it.
     pub fn stop(&mut self, cx: &mut Context<Self>) -> bool {
         let row = self.conversation.turns.len();
-        if !self.end_live() {
+        let Some(kept) = self.end_live() else {
             return false;
-        }
+        };
         self.save();
-        self.rows(row, row + 1, cx);
+        // The text that is on the screen stays there, unless an earlier answer comes back.
+        self.rows(row, row + usize::from(kept), cx);
         true
+    }
+
+    /// Takes out what follows a question, to put it back if there is no new answer.
+    fn set_aside(&mut self, turns: usize) {
+        let taken = self.conversation.turns.split_off(turns);
+        let notes = self.notes.extract_if(|turn, _| *turn >= turns).collect();
+        self.replaced = (!taken.is_empty()).then_some(Replaced {
+            turns: taken,
+            notes,
+        });
+    }
+
+    fn put_back(&mut self) {
+        if let Some(replaced) = self.replaced.take() {
+            self.conversation.turns.extend(replaced.turns);
+            self.notes.extend(replaced.notes);
+        }
     }
 
     fn cut_after(&mut self, turns: usize) {
@@ -382,16 +455,14 @@ impl Session {
         self.notes.retain(|turn, _| *turn < turns);
     }
 
-    fn end_live(&mut self) -> bool {
-        let Some(live) = self.live.take() else {
-            return false;
-        };
+    /// Ends the answer that is arriving. Says whether there was any text to keep.
+    fn end_live(&mut self) -> Option<bool> {
+        let live = self.live.take()?;
         live.handle.cancel();
-        self.keep(live, None, true, None);
-        true
+        Some(self.keep(live, None, true, None))
     }
 
-    /// Makes a turn of an answer, if it has any text.
+    /// Makes a turn of an answer, if it has any text. Else the earlier answer comes back.
     fn keep(
         &mut self,
         live: Live,
@@ -400,8 +471,10 @@ impl Session {
         cut: Option<SharedString>,
     ) -> bool {
         if live.text.trim().is_empty() {
+            self.put_back();
             return false;
         }
+        self.replaced = None;
         let mut turn = Turn::new(Message::assistant(live.text));
         turn.thinking = live.thinking;
         turn.model = model;
@@ -420,18 +493,22 @@ impl Session {
 
     /// Keeps what arrived so far when the application ends.
     pub(super) fn close(&mut self) {
-        if self.end_live() {
+        if self.end_live().is_some() {
             self.save();
         }
     }
 
+    /// Writes the file. Until there is another answer, that has the one that is asked for again.
     fn save(&self) {
-        if !self.deleted && !self.loading && !self.conversation.turns.is_empty() {
-            // Fails only if the thread is gone, which the hub has reported.
-            let _ = self
-                .files
-                .send(Job::Save(Box::new(self.conversation.clone())));
+        if self.deleted || self.loading || self.unreadable || self.conversation.turns.is_empty() {
+            return;
         }
+        let mut stored = self.conversation.clone();
+        if let Some(replaced) = &self.replaced {
+            stored.turns.extend_from_slice(&replaced.turns);
+        }
+        // Fails only if the thread is gone, which the hub has reported.
+        let _ = self.files.send(Job::Save(Box::new(stored)));
     }
 
     fn rows(&self, from: usize, keep: usize, cx: &mut Context<Self>) {
@@ -466,7 +543,13 @@ impl Session {
                     // It may be there the next time.
                     self.services.ai.find_harnesses();
                 }
-                self.failure = Some(Failure::of_service(&error, provider.as_deref(), &name));
+                let problem = super::hub::service_problem(&self.services, &error);
+                self.failure = Some(Failure::of_service(
+                    &error,
+                    problem,
+                    provider.as_deref(),
+                    &name,
+                ));
                 return;
             }
         };
@@ -557,7 +640,7 @@ impl Session {
         let row = self.conversation.turns.len();
         let name = live.provider.clone();
         let provider = self.conversation.provider.clone();
-        match end {
+        let kept = match end {
             Ok(completion) => {
                 let cut = match completion.stop {
                     StopReason::EndTurn => None,
@@ -571,30 +654,31 @@ impl Session {
                     }
                 };
                 let why = cut.clone();
-                if !self.keep(live, completion.model, false, cut) {
+                let kept = self.keep(live, completion.model, false, cut);
+                if !kept {
                     self.failure = Some(Failure::new(
                         format!("{name} gave no answer"),
                         why.unwrap_or_else(|| "It ended without any text.".into()),
                         vec![Fix::Retry],
                     ));
                 }
+                kept
             }
             // The application is quitting, or somebody else ended it.
-            Err(AiError::Cancelled) => {
-                self.keep(live, None, true, None);
-            }
+            Err(AiError::Cancelled) => self.keep(live, None, true, None),
             Err(error) => {
-                self.keep(
+                let kept = self.keep(
                     live,
                     None,
                     false,
                     Some("The answer is not complete.".into()),
                 );
                 self.failure = Some(Failure::of(&error, provider.as_deref(), &name));
+                kept
             }
-        }
+        };
         self.save();
-        self.rows(row, row + 1, cx);
+        self.rows(row, row + usize::from(kept), cx);
     }
 }
 

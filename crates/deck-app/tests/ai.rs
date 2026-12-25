@@ -257,8 +257,8 @@ fn failures_say_what_to_do(cx: &mut TestAppContext) {
         let Tail::Failed(failure) = session.tail() else {
             panic!("no failure");
         };
-        assert!(failure.title.contains("failed"), "{failure:?}");
-        assert!(failure.text.contains("/login"), "{failure:?}");
+        assert_eq!(failure.title, "Claude Code is not signed in");
+        assert!(failure.text.starts_with("Run claude in a terminal"));
     });
 
     // A provider without a key leads to the place for the key.
@@ -292,6 +292,22 @@ fn failures_say_what_to_do(cx: &mut TestAppContext) {
     let services = &fixture.app.services;
     let key = services.ai.registry().unwrap().secrets().find("openai", "");
     assert_eq!(key.unwrap().unwrap().0.expose(), "sk-secret-1234");
+    // It was the first provider with a key, so it answers now. The one from before can stay.
+    let default = |cx: &TestAppContext| {
+        fixture
+            .hub
+            .read_with(cx, |hub, _| hub.default_provider().map(str::to_owned))
+    };
+    if default(cx).as_deref() == Some("openai") {
+        assert!(fixture.shows(cx, "keep-default"));
+        fixture.click(cx, "keep-default");
+        settle(cx, "the provider from before", |cx| {
+            default(cx).as_deref() == Some("claude")
+        });
+    } else {
+        panic!("a saved key does not change who answers");
+    }
+    assert!(!fixture.shows(cx, "keep-default"));
     assert!(fixture.shows(cx, "replace-key"));
     assert!(!fixture.shows(cx, "field-key"));
     fixture.act(cx, |window, _| {
@@ -299,6 +315,10 @@ fn failures_say_what_to_do(cx: &mut TestAppContext) {
         assert!(texts.iter().all(|text| !text.text().contains("sk-secret")));
     });
     fixture.click(cx, "remove-key");
+    fixture.hub.read_with(cx, |hub, _| {
+        assert!(hub.provider("openai").unwrap().has_key, "it asks first");
+    });
+    fixture.click(cx, "ok");
     settle(cx, "removing the key", |cx| {
         fixture
             .hub
@@ -338,8 +358,19 @@ fn providers_are_added_changed_tested_and_removed(cx: &mut TestAppContext) {
 
     fixture.hub.update(cx, |hub, cx| hub.go(Place::Chat, cx));
     fixture.click(cx, "ai-providers-button");
-    fixture.click(cx, "add-endpoint");
+    fixture.click(cx, "add-provider");
+    fixture.press(cx, "down");
+    fixture.press(cx, "enter");
     assert!(settings().provider("endpoint").is_some());
+    // Nobody has done anything wrong yet.
+    settle(cx, "the new provider", |cx| {
+        fixture.hub.read_with(cx, |hub, _| {
+            let known = hub.provider("endpoint");
+            known.is_some_and(|known| known.status() == "Needs an address")
+        })
+    });
+    assert!(!fixture.shows(cx, "error"));
+    assert!(!fixture.shows(cx, "provider-notice"));
     // The name is selected, so typing replaces it.
     fixture.act(cx, |window, cx| {
         window.input("Work", cx);
@@ -634,6 +665,34 @@ fn a_problem_of_the_service_is_shown(cx: &mut TestAppContext) {
     })
     .unwrap();
     hub.read_with(cx, |hub, cx| assert!(hub.current().read(cx).is_blank()));
+
+    // The palette says the same, and offers nothing that cannot help.
+    let mut outcome = None;
+    cx.update_window(window, |_, window, cx| {
+        let prompt = Prompt {
+            text: "anyone?".into(),
+            submit: true,
+        };
+        outcome = Some(rizzy_deck::pages::ai::answer::ask(prompt, window, cx));
+    })
+    .unwrap();
+    let Some(Outcome::Push(view)) = outcome else {
+        panic!("an answer has a view");
+    };
+    let window: AnyWindowHandle = cx
+        .add_window(|window, cx| Root::new(view.view, window, cx))
+        .into();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let failure = window.find("failure");
+        let label = failure.label().unwrap_or_default();
+        assert!(label.contains("key store is locked"), "{label}");
+        assert!(label.contains("Unlock it and start again."), "{label}");
+        assert_eq!(window.find("answer-retry").disabled(), Some(true));
+        assert_eq!(window.find("answer-provider").disabled(), Some(true));
+        assert!(window.try_find("fix-retry").is_none());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -792,5 +851,381 @@ fn leaving_the_palette_stops_its_answer(cx: &mut TestAppContext) {
             .unwrap_or_default()
             .iter()
             .any(|entry| store.load(&entry.id).is_ok_and(|it| it.turns.len() == 2))
+    });
+}
+
+/// A width no field can be used below.
+const USABLE: f32 = 150.0;
+
+#[gpui_kit::test]
+fn the_list_is_reached_with_tab_and_its_field_has_room(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    fixture.ask(cx, "apples");
+    fixture.answered(cx, 2);
+    settle(cx, "saving", |cx| {
+        fixture.hub.read_with(cx, |hub, _| hub.list().len() == 1)
+    });
+    fixture.press(cx, mod_key!("f"));
+    fixture.press(cx, "tab");
+    fixture.act(cx, |window, _| {
+        assert_eq!(window.find("ai-list").focused(), Some(true));
+    });
+    fixture.press(cx, "f2");
+    fixture.act(cx, |window, _| {
+        let width = f32::from(window.find("ai-title").bounds().size.width);
+        assert!(width > USABLE, "{width}");
+    });
+}
+
+#[gpui_kit::test]
+fn a_retry_without_an_answer_keeps_the_old_one(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    let saved = |fixture: &Fixture, cx: &TestAppContext| {
+        let id = fixture.session(cx).read_with(cx, |s, _| s.id().clone());
+        fixture.app.services.ai.conversations().load(&id)
+    };
+    for (question, stops) in [("crash", false), ("hang", true)] {
+        fixture.press(cx, mod_key!("n"));
+        fixture.ask(cx, question);
+        fixture.answered(cx, 2);
+        fixture.press(cx, mod_key!("r"));
+        fixture.until(cx, "asking again", |session| {
+            session.is_answering() || matches!(session.tail(), Tail::Failed(_))
+        });
+        if stops {
+            // Nothing arrives, so there is no better answer to keep.
+            fixture.press(cx, "escape");
+        }
+        fixture.until(cx, "the end", |session| !session.is_answering());
+        fixture.session(cx).read_with(cx, |session, _| {
+            assert_eq!(texts(session), [question, "The first answer."]);
+            assert_eq!(matches!(session.tail(), Tail::Failed(_)), !stops);
+        });
+        settle(cx, "the file", |cx| {
+            saved(&fixture, cx).is_ok_and(|saved| saved.turns.len() == 2)
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_file_that_cannot_be_read_is_not_written(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    let mut kept = Conversation::new();
+    kept.push_user("precious");
+    let store = fixture.app.services.ai.conversations().clone();
+    store.save(&kept).unwrap();
+    let mut folders = vec![fixture._folder.path().to_owned()];
+    let mut file = None;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.to_string_lossy().contains(kept.id.as_str()) {
+                file = Some(path);
+            }
+        }
+    }
+    let file = file.unwrap();
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{ broken").unwrap();
+
+    fixture.hub.update(cx, |hub, cx| hub.open(&kept.id, cx));
+    fixture.until(cx, "reading", |session| !session.is_loading());
+    let session = fixture.session(cx);
+    session.read_with(cx, |session, _| assert!(session.is_unreadable()));
+    fixture.ask(cx, "hello?");
+    fixture
+        .hub
+        .update(cx, |hub, cx| hub.rename(&kept.id, "Renamed", cx));
+    session.update(cx, |session, cx| {
+        assert!(!session.send("hello?", cx));
+        session.choose("claude".into(), None, cx);
+    });
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
+
+    // Once it is repaired, it can be read.
+    std::fs::write(&file, good).unwrap();
+    fixture.click(cx, "fix-reload");
+    fixture.until(cx, "reading again", |session| !session.is_loading());
+    session.read_with(cx, |session, _| {
+        assert!(!session.is_unreadable());
+        assert_eq!(texts(session), ["precious"]);
+    });
+}
+
+#[gpui_kit::test]
+fn what_was_typed_is_not_lost(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    fixture.ask(cx, "apples");
+    fixture.answered(cx, 2);
+    let first = fixture.session(cx).read_with(cx, |s, _| s.id().clone());
+    let draft = |cx: &TestAppContext| {
+        fixture
+            .session(cx)
+            .read_with(cx, |session, _| session.draft().to_string())
+    };
+
+    // Of a new conversation, when another one is opened.
+    fixture.press(cx, mod_key!("n"));
+    fixture.write(cx, "half a question");
+    fixture.hub.update(cx, |hub, cx| hub.open(&first, cx));
+    cx.run_until_parked();
+    fixture.press(cx, mod_key!("n"));
+    assert_eq!(draft(cx), "half a question");
+
+    // When a command asks something.
+    fixture.hub.update(cx, |hub, cx| {
+        let prompt = Prompt {
+            text: "from a macro".into(),
+            submit: true,
+        };
+        hub.ask(prompt, cx);
+    });
+    fixture.answered(cx, 2);
+    fixture.press(cx, mod_key!("n"));
+    assert_eq!(draft(cx), "half a question");
+
+    // When the last question is edited and sent.
+    fixture.hub.update(cx, |hub, cx| hub.open(&first, cx));
+    cx.run_until_parked();
+    fixture.press(cx, mod_key!("l"));
+    fixture.write(cx, "later");
+    fixture.click(cx, "edit");
+    fixture.act(cx, |window, cx| {
+        window.press(mod_key!("a"), cx);
+        window.input("pears", cx);
+        window.press("enter", cx);
+    });
+    fixture.answered(cx, 2);
+    fixture.session(cx).read_with(cx, |session, _| {
+        assert_eq!(texts(session)[0], "pears");
+    });
+    assert_eq!(draft(cx), "later");
+    fixture.press(cx, "enter");
+    fixture.answered(cx, 4);
+    fixture.session(cx).read_with(cx, |session, _| {
+        assert_eq!(texts(session)[2], "later");
+    });
+}
+
+/// Adds a server at this address to the providers.
+fn add_server(fixture: &Fixture, cx: &mut TestAppContext, address: String) {
+    let mut config = AiSettings::default().provider("openai").unwrap().clone();
+    config.id = "near".into();
+    config.name = "Near".into();
+    config.backend = deck_ai::BackendConfig::OpenAi(deck_ai::OpenAiConfig {
+        base_url: address,
+        api_key_env: String::new(),
+        requires_key: false,
+    });
+    fixture
+        .app
+        .services
+        .settings
+        .update(|settings: &mut AiSettings| settings.providers.push(config))
+        .unwrap();
+    settle(cx, "the server", |cx| {
+        fixture
+            .hub
+            .read_with(cx, |hub, _| hub.provider("near").is_some())
+    });
+}
+
+#[gpui_kit::test]
+fn a_server_is_ready_only_if_it_runs(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    add_server(&fixture, cx, format!("http://{address}/v1"));
+    let status = |cx: &TestAppContext| {
+        fixture.hub.read_with(cx, |hub, _| {
+            let near = hub.provider("near").unwrap();
+            (near.status().to_string(), near.is_ready())
+        })
+    };
+    assert_eq!(status(cx), ("Not checked".to_owned(), false));
+    fixture.click(cx, "ai-provider");
+    settle(cx, "the check", |cx| status(cx) == ("Running".into(), true));
+    fixture.press(cx, "escape");
+    drop(listener);
+    fixture.click(cx, "ai-provider");
+    settle(cx, "another check", |cx| {
+        status(cx) == ("Not running".into(), false)
+    });
+}
+
+#[gpui_kit::test]
+fn models_are_asked_for_again_after_a_failure(cx: &mut TestAppContext) {
+    use rizzy_deck::pages::ai::hub::Models;
+    use std::io::{Read as _, Write as _};
+    let fixture = open(cx);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    add_server(&fixture, cx, format!("http://{address}/v1"));
+    // Fails, then answers.
+    std::thread::spawn(move || {
+        let model = r#"{"data":[{"id":"small"}]}"#;
+        for (status, body) in [("400 Bad Request", "{}"), ("200 OK", model)] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            let length = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    let load = |cx: &mut TestAppContext| {
+        fixture
+            .hub
+            .update(cx, |hub, cx| hub.load_models("near", cx));
+        settle(cx, "the models", |cx| {
+            fixture.hub.read_with(cx, |hub, _| {
+                !matches!(hub.models("near"), Some(Models::Loading))
+            })
+        });
+        fixture
+            .hub
+            .read_with(cx, |hub, _| hub.models("near").unwrap().clone())
+    };
+    assert!(matches!(load(cx), Models::Failed(_)));
+    assert!(matches!(load(cx), Models::Ready(models) if models[0].id == "small"));
+}
+
+#[gpui_kit::test]
+fn keys_do_not_reach_what_the_providers_cover(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    fixture.ask(cx, "hello");
+    fixture.answered(cx, 2);
+    let session = fixture.session(cx);
+    let at = |cx: &TestAppContext| session.read_with(cx, |s, _| s.turns()[1].at_ms);
+    let before = at(cx);
+    // As from the palette, with the page not drawn in between.
+    fixture.hub.update(cx, |hub, cx| {
+        hub.want_focus(cx);
+        hub.go(Place::Providers(Some("claude".into())), cx);
+    });
+    cx.run_until_parked();
+    assert!(fixture.shows(cx, "ai-providers"));
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("mine".into()));
+    fixture.press(cx, mod_key!("r"));
+    fixture.press(cx, mod_key!("shift-c"));
+    session.read_with(cx, |session, _| assert!(!session.is_answering()));
+    assert_eq!(at(cx), before);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("mine"));
+    // The keyboard is with the providers, and not in the covered field.
+    fixture.press(cx, "escape");
+    assert!(!fixture.shows(cx, "ai-providers"));
+}
+
+#[gpui_kit::test]
+fn a_list_gives_the_keyboard_back_to_its_button(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    fixture.click(cx, "ai-providers-button");
+    for close in ["escape", "enter", "click"] {
+        for button in ["ai-default-provider", "ai-default-model"] {
+            fixture.click(cx, button);
+            fixture.act(cx, |window, _| {
+                let list = window.find("ai-picker").bounds();
+                let size = window.viewport_size();
+                assert!(list.left() >= gpui_kit::px(0.0) && list.right() <= size.width);
+                assert!(list.top() >= gpui_kit::px(0.0) && list.bottom() <= size.height);
+            });
+            if close == "click" {
+                fixture.click(cx, button);
+            } else {
+                fixture.press(cx, close);
+            }
+            assert!(!fixture.shows(cx, "ai-picker"), "{close} closes {button}");
+            fixture.act(cx, |window, _| {
+                assert_eq!(window.find(button).focused(), Some(true), "{close}");
+            });
+        }
+    }
+    // The same button twice closes the list of a conversation, too.
+    fixture.press(cx, "escape");
+    fixture.click(cx, "ai-provider");
+    assert!(fixture.shows(cx, "ai-picker"));
+    fixture.click(cx, "ai-provider");
+    assert!(!fixture.shows(cx, "ai-picker"));
+}
+
+#[gpui_kit::test]
+fn an_answer_that_pauses_looks_unfinished(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    fixture.ask(cx, "please wait");
+    fixture.until(cx, "the first words", |s| s.live_text().is_some());
+    assert!(fixture.shows(cx, "answering"));
+    fixture.press(cx, "escape");
+    assert!(!fixture.shows(cx, "answering"));
+}
+
+/// `cargo test -p rizzy-deck --test ai -- --ignored --nocapture real`
+#[gpui_kit::test]
+#[ignore = "asks the claude program of this computer, which needs an account and the network"]
+fn a_real_tool_answers(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let paths = app.services.paths.clone();
+    let settings: SettingsStore = app.services.settings.clone();
+    let backends = Backends {
+        ai: Some(Arc::new(move || {
+            let secrets = Secrets::with_env(&paths, |_| None);
+            let settings: AiSettings = settings.get();
+            Ok(Registry::with_parts(
+                &paths,
+                settings,
+                secrets,
+                Detector::new(),
+            ))
+        })),
+        ..app.backends()
+    };
+    app.run(backends).unwrap();
+    app.install(cx);
+    let (_, window) = app.open_page::<AiPage>(cx);
+    let hub = cx.update(|cx| hub(cx));
+    let session = hub.read_with(cx, |hub, _| hub.current().clone());
+    session.update(cx, |session, cx| {
+        session.choose("claude".into(), Some("haiku".into()), cx);
+        session.send(
+            "Count from one to twenty in words, separated by commas.",
+            cx,
+        );
+    });
+    let begin = Instant::now();
+    let mut seen = 0;
+    while begin.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(20));
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let (length, answering) = session.read_with(cx, |session, _| {
+            let length = session.live_text().map_or(0, str::len);
+            (length, session.is_answering())
+        });
+        if length > seen {
+            println!("{:?}: {length} bytes", begin.elapsed());
+            seen = length;
+        }
+        if !answering {
+            break;
+        }
+    }
+    session.read_with(cx, |session, _| {
+        if let Tail::Failed(failure) = session.tail() {
+            panic!("{failure:?}");
+        }
+        let answer = &session.turns()[1];
+        println!("{:?} {:?}", answer.model, answer.usage);
+        println!("{}", answer.message.content);
+        assert!(answer.message.content.to_lowercase().contains("twenty"));
     });
 }

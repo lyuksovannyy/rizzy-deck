@@ -1,16 +1,20 @@
 //! The saved conversations: search, open, rename and delete.
 
 use super::hub::Hub;
-use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, ListRow, ROW_INSET, icon};
+use super::list_width;
+use super::parts::{icon_button, is_cut, menu_item};
+use crate::shell::page_width;
+use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::{EmptyState, ICON_GAP, ListRow, ROW_INSET, icon};
 use deck_ai::{ConversationId, ConversationSummary};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Sizable as _, WindowExt as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +39,8 @@ actions!(
 
 const CONTEXT: &str = "AiList";
 const ROW: f32 = 32.0;
+/// The room between the edge of the list and its rows.
+const INSET: f32 = 8.0;
 
 pub(super) fn bind_keys(cx: &mut App) {
     let (list, field) = (Some(CONTEXT), Some("AiList > Input"));
@@ -50,6 +56,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Leave, field),
     ]);
 }
+
+/// The padding of the field for a title.
+const FIELD_INSET: f32 = 4.0;
 
 /// What the page has to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +109,7 @@ impl ConversationList {
             search,
             renaming: None,
             scroll: UniformListScrollHandle::new(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_index(0).tab_stop(true),
         }
     }
 
@@ -228,19 +237,36 @@ impl ConversationList {
         index: usize,
         count: usize,
         known: ConversationSummary,
+        room: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some((_, field)) = self.renaming.as_ref().filter(|(id, _)| *id == known.id) {
+            let tokens = cx.tokens();
             return div()
+                .id("ai-title-row")
+                .test_support()
+                .w_full()
                 .h(u(ROW))
                 .flex()
                 .items_center()
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(tokens.accent)
+                .bg(tokens.selected)
+                // With the padding of the field and the border, the text stands where the title was.
+                .px(u(ROW_INSET - FIELD_INSET - 1.0))
                 .child(
-                    Input::new(field)
-                        .id("ai-title")
-                        .aria_label("Title")
-                        .small()
-                        .text_size(u(text::BODY)),
+                    div().flex_1().min_w_0().child(
+                        Input::new(field)
+                            .id("ai-title")
+                            .aria_label("Title")
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .px(u(FIELD_INSET))
+                            .text_size(u(text::BODY)),
+                    ),
                 )
                 .into_any_element();
         }
@@ -258,10 +284,14 @@ impl ConversationList {
             move |menu: PopupMenu| {
                 let (rename, delete) = (list.clone(), list.clone());
                 let (renamed, deleted) = (known.clone(), known.clone());
-                menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                    let _ = rename.update(cx, |this, cx| this.rename(&renamed, window, cx));
-                }))
-                .item(PopupMenuItem::new("Delete\u{2026}").danger().on_click(
+                // The keys are for the conversation that is open.
+                let key = |key| selected.then_some(key);
+                menu.item(
+                    menu_item("Rename", key("F2"), false).on_click(move |_, window, cx| {
+                        let _ = rename.update(cx, |this, cx| this.rename(&renamed, window, cx));
+                    }),
+                )
+                .item(menu_item("Delete\u{2026}", key("Delete"), true).on_click(
                     move |_, window, cx| {
                         let _ = delete.update(cx, |this, cx| this.delete(&deleted, window, cx));
                     },
@@ -275,11 +305,13 @@ impl ConversationList {
                 .into_any_element()
         } else if selected {
             let menu = menu.clone();
-            Button::new("ai-more")
-                .ghost()
-                .xsmall()
-                .icon(icon("ellipsis", 14.0, tokens.text_secondary))
-                .accessibility_label("More")
+            // The Kit draws its ring around the button, where the row cuts it off.
+            let ring = tokens.accent;
+            icon_button("ai-more", "ellipsis", "More", cx)
+                .focus_ring(false)
+                .border_1()
+                .border_color(ring.opacity(0.0))
+                .focus_visible(|style| style.border_color(ring))
                 .dropdown_menu(move |popup, _, _| menu(popup))
                 .into_any_element()
         } else {
@@ -290,9 +322,15 @@ impl ConversationList {
                 .into_any_element()
         };
         let id = known.id.clone();
+        // What is beside the title: the padding, the gap and the age or the button.
+        let cut = is_cut(&title, room - 2.0 * ROW_INSET - ICON_GAP - 28.0, window);
+        let whole: SharedString = title.clone().into();
         div()
             .id(("conversation", index))
             .h(u(ROW))
+            .when(cut, |this| {
+                this.tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+            })
             .child(
                 ListRow::new(SharedString::from(format!("ai-{}", known.id)), title)
                     .height(ROW)
@@ -318,7 +356,8 @@ impl ConversationList {
 }
 
 impl Render for ConversationList {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let room = list_width(page_width(window)) - 2.0 * INSET;
         let shown = self.shown(cx);
         let hub = self.hub.read(cx);
         let (none, listed, error) = (hub.list().is_empty(), hub.is_listed(), hub.list_error());
@@ -347,12 +386,14 @@ impl Render for ConversationList {
             uniform_list(
                 "ai-conversations",
                 count,
-                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                     let rows: Vec<_> = range
                         .filter_map(|index| Some((index, shown.get(index)?.clone())))
                         .collect();
                     rows.into_iter()
-                        .map(|(index, known)| this.render_row(index, count, known, cx))
+                        .map(|(index, known)| {
+                            this.render_row(index, count, known, room, window, cx)
+                        })
                         .collect::<Vec<_>>()
                 }),
             )
@@ -389,7 +430,7 @@ impl Render for ConversationList {
             .flex_col()
             .text_size(u(text::BODY))
             .child(
-                div().px(u(8.0)).py(u(8.0)).child(
+                div().px(u(INSET)).py(u(8.0)).child(
                     Input::new(&self.search)
                         .id("ai-search")
                         .aria_label("Search conversations")
@@ -405,13 +446,12 @@ impl Render for ConversationList {
                     .aria_label("Conversations")
                     .test_support()
                     .track_focus(&self.focus)
-                    .tab_index(0)
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .mx(u(4.0))
                     .px(u(3.0))
-                    .rounded(px(crate::theme::radius::CONTROL))
+                    .rounded(px(radius::CONTROL))
                     .border_1()
                     .border_color(ring.opacity(0.0))
                     .focus_visible(|style| style.border_color(ring))

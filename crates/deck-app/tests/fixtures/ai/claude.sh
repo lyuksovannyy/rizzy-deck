@@ -23,6 +23,27 @@ case "$question" in
     printf '%s\n' '{"type":"result","is_error":true,"result":"Please run /login first"}'
     exit 1
     ;;
+*crash*)
+    # Answers once, and fails from then on.
+    if [ -e "$0.crashed" ]; then
+        printf '%s\n' '{"type":"result","is_error":true,"result":"the disk is full"}'
+        exit 3
+    fi
+    : >"$0.crashed"
+    message m1
+    begin text
+    say "The first answer."
+    finish
+    ;;
+*hang*)
+    # Answers once, and says nothing from then on.
+    [ -e "$0.hung" ] && exec sleep 60
+    : >"$0.hung"
+    message m1
+    begin text
+    say "The first answer."
+    finish
+    ;;
 *wait*)
     message m1
     begin text

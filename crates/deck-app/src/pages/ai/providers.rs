@@ -3,8 +3,8 @@
 use super::args;
 use super::choose::{self, Kind};
 use super::failure::{Failure, Fix};
-use super::hub::{Hub, Place, ProviderInfo, State};
-use super::parts::{labeled, quiet};
+use super::hub::{Hub, Lack, Place, ProviderInfo, State, service_problem};
+use super::parts::{beside, labeled, menu_item};
 use super::picker::{Choice, Picker, PickerEvent};
 use crate::pages::settings::SettingControl;
 use crate::services::Services;
@@ -15,15 +15,18 @@ use deck_ai::{
     AiSettings, BackendConfig, ChatEvent, ChatHandle, ChatRequest, CommandConfig, OpenAiConfig,
     OutputFormat, ProviderConfig, ToolAccess,
 };
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How long after the last key a text is taken over.
@@ -71,12 +74,12 @@ impl Field {
     fn hint(self) -> &'static str {
         match self {
             Self::Name => "",
-            Self::Address => "With the version, such as https://example.com/v1.",
+            Self::Address => "Include the version, such as https://example.com/v1.",
             Self::Command => {
                 "{prompt} stands for the question. Without it, the question is typed in."
             }
-            Self::Model => "Leave empty for its own choice.",
-            Self::Program => "Only if it is not found by itself.",
+            Self::Model => "Leave empty to use the tool's default.",
+            Self::Program => "Set a path if the tool is not found automatically.",
             Self::Arguments => "Added to the command line for every question.",
         }
     }
@@ -135,6 +138,9 @@ impl Field {
 }
 
 fn check_address(typed: &str) -> Result<(), &'static str> {
+    if typed.is_empty() {
+        return Err("Enter the address of the server.");
+    }
     let rest = typed
         .strip_prefix("https://")
         .or_else(|| typed.strip_prefix("http://"))
@@ -152,9 +158,47 @@ struct Entry {
     typing: Option<Task<()>>,
 }
 
+/// The providers that belong together in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Ready,
+    Setup,
+    NotInstalled,
+    Off,
+}
+
+impl Group {
+    const ALL: [Self; 4] = [Self::Ready, Self::Setup, Self::NotInstalled, Self::Off];
+
+    fn of(provider: &ProviderInfo) -> Self {
+        match &provider.state {
+            _ if provider.is_ready() => Self::Ready,
+            State::Missing {
+                lack: Lack::Program,
+                ..
+            } => Self::NotInstalled,
+            State::Off => Self::Off,
+            _ => Self::Setup,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Setup => "Needs setup",
+            Self::NotInstalled => "Not installed",
+            Self::Off => "Turned off",
+        }
+    }
+}
+
 /// The settings of the provider that is open.
 struct Form {
     id: String,
+    /// Where its row was when it was opened. It stays there, whatever the settings change.
+    group: Group,
+    /// Who answered new conversations before a key was saved here.
+    default_before: Option<String>,
     entries: Vec<Entry>,
     key: Entity<InputState>,
     /// A key is being entered although there is one.
@@ -178,6 +222,21 @@ enum Test {
     Failed(Failure),
 }
 
+/// A button that opens a list.
+struct Opener {
+    focus: FocusHandle,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Opener {
+    fn new(cx: &App) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            bounds: Rc::default(),
+        }
+    }
+}
+
 /// See the module.
 pub struct ProvidersView {
     hub: Entity<Hub>,
@@ -186,7 +245,11 @@ pub struct ProvidersView {
     prompt_typing: Option<Task<()>>,
     controls: Vec<(SharedString, SharedString, Entity<SettingControl>)>,
     picker: Option<(Kind, Entity<Picker>)>,
+    provider_button: Opener,
+    model_button: Opener,
     scroll: ScrollHandle,
+    /// The provider whose row comes to the top as soon as it is in the list.
+    scroll_to: Option<String>,
     focus: FocusHandle,
     /// There is no room for a control beside its text.
     narrow: bool,
@@ -260,7 +323,10 @@ impl ProvidersView {
             prompt_typing: None,
             controls,
             picker: None,
+            provider_button: Opener::new(cx),
+            model_button: Opener::new(cx),
             scroll: ScrollHandle::new(),
+            scroll_to: None,
             focus: cx.focus_handle(),
             narrow: false,
         };
@@ -337,19 +403,19 @@ impl ProvidersView {
             }
         })
         .detach();
+        let known = self.hub.read(cx).provider(id);
         self.form = Some(Form {
             id: id.to_owned(),
+            // One that was added a moment ago is not known yet.
+            group: known.map_or(Group::Setup, Group::of),
+            default_before: None,
             entries,
             key,
             replacing: false,
             key_error: None,
             test: None,
         });
-        let place = settings.providers.iter().position(|p| p.id == id);
-        if let Some(place) = place {
-            // The header stands before the list.
-            self.scroll.scroll_to_top_of_item(place + 1);
-        }
+        self.scroll_to = Some(id.to_owned());
         cx.notify();
     }
 
@@ -419,10 +485,42 @@ impl ProvidersView {
             .update(cx, |field, cx| field.set_value("", window, cx));
         form.key_error = None;
         form.replacing = false;
+        let settings: AiSettings = Services::global(cx).settings.get();
+        let default = self.hub.read(cx).default_provider();
+        // Only an automatic choice changes with the key.
+        form.default_before = default
+            .filter(|id| settings.default_provider.trim().is_empty() && *id != form.id)
+            .map(str::to_owned);
         self.with_secrets(cx, move |secrets, id| secrets.set(id, &key));
     }
 
+    fn ask_to_remove_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let title = format!("Remove the key of {name}?");
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .title(title.clone())
+                .description("You will need to enter it again.")
+                .ok_text("Remove Key")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        // The button that had the focus goes away.
+                        let focus = this.focus.clone();
+                        window.defer(cx, move |window, cx| focus.focus(window, cx));
+                        this.remove_key(cx);
+                    });
+                    true
+                })
+        });
+    }
+
     fn remove_key(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            form.default_before = None;
+        }
         self.with_secrets(cx, |secrets, id| secrets.remove(id).map(drop));
     }
 
@@ -458,7 +556,10 @@ impl ProvidersView {
                     form.key_error = result.err().map(|error| error.to_string().into());
                     form.test = None;
                 }
-                this.hub.update(cx, |hub, cx| hub.refresh_providers(cx));
+                this.hub.update(cx, |hub, cx| {
+                    hub.forget_models(&id);
+                    hub.refresh_providers(cx);
+                });
                 cx.notify();
             });
         })
@@ -483,7 +584,10 @@ impl ProvidersView {
             .map_or_else(|| id.clone().into(), ProviderInfo::title);
         let request = ChatRequest::ask("Reply with one word: ready");
         let outcome = match services.ai.chat(Some(&id), request) {
-            Err(error) => Test::Failed(Failure::of_service(&error, Some(&id), &name)),
+            Err(error) => {
+                let problem = service_problem(&services, &error);
+                Test::Failed(Failure::of_service(&error, problem, Some(&id), &name))
+            }
             Ok(handle) => {
                 let events = handle.events().clone();
                 let task = cx.spawn(async move |this, cx| {
@@ -524,6 +628,8 @@ impl ProvidersView {
                 return true;
             }
             ChatEvent::Done(_) => {
+                // It runs, whatever was known before.
+                self.hub.update(cx, |hub, cx| hub.check_servers(cx));
                 let answer = answer.split_whitespace().collect::<Vec<_>>().join(" ");
                 *test = Test::Worked {
                     took: since.elapsed(),
@@ -640,18 +746,21 @@ impl ProvidersView {
     // The defaults.
 
     fn toggle_picker(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.take().is_some_and(|(open, _)| open == kind) {
-            cx.notify();
+        if self.picker.as_ref().is_some_and(|(open, _)| *open == kind) {
+            self.close_picker(window, cx);
             return;
         }
         let settings: AiSettings = Services::global(cx).settings.get();
         let default = self.hub.read(cx).default_provider().map(str::to_owned);
         let (label, hint, current) = match kind {
-            Kind::Provider => (
-                "Default provider",
-                "Search providers",
-                settings.default_provider,
-            ),
+            Kind::Provider => {
+                self.hub.update(cx, |hub, cx| hub.check_servers(cx));
+                (
+                    "Default provider",
+                    "Search providers",
+                    settings.default_provider,
+                )
+            }
             Kind::Model => {
                 if let Some(id) = default {
                     self.hub.update(cx, |hub, cx| hub.load_models(&id, cx));
@@ -690,12 +799,28 @@ impl ProvidersView {
                     Kind::Model => settings.default_model = id,
                 });
             }
-            this.picker = None;
-            this.focus.focus(window, cx);
-            cx.notify();
+            this.close_picker(window, cx);
         })
         .detach();
         self.picker = Some((kind, picker));
+        cx.notify();
+    }
+
+    fn opener(&self, kind: Kind) -> &Opener {
+        match kind {
+            Kind::Provider => &self.provider_button,
+            Kind::Model => &self.model_button,
+        }
+    }
+
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, picker)) = self.picker.take() else {
+            return;
+        };
+        // A click on another control has moved the keyboard there already.
+        if picker.read(cx).is_focused(window, cx) || window.focused(cx).is_none() {
+            self.opener(kind).focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -707,7 +832,7 @@ impl ProvidersView {
                     id: SharedString::default(),
                     title: "Automatic".into(),
                     detail: "The first one that is ready".into(),
-                    icon: "wand-sparkles",
+                    icon: Some("wand-sparkles"),
                     dim: false,
                 }];
                 choices.extend(choose::providers(hub));
@@ -730,28 +855,27 @@ impl ProvidersView {
             Kind::Model => "ai-default-model",
         };
         let open = self.picker.as_ref().filter(|(open, _)| *open == kind);
+        let opener = self.opener(kind);
+        let bounds = opener.bounds.clone();
+        let inside = open.map(|(_, picker)| picker.read(cx).opener());
         div()
-            .relative()
+            .on_prepaint(move |place, _, _| {
+                bounds.set(place);
+                if let Some(inside) = &inside {
+                    inside.set(place);
+                }
+            })
             .child(
                 labeled(id, label)
                     .dropdown_caret(true)
+                    .track_focus(&opener.focus)
                     .text_color(tokens.text)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.toggle_picker(kind, window, cx);
                     })),
             )
             .when_some(open, |this, (_, picker)| {
-                this.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top_full()
-                            .pt(u(4.0))
-                            .child(picker.clone()),
-                    )
-                    .with_priority(1),
-                )
+                this.child(beside(picker, opener.bounds.get(), self.narrow))
             })
     }
 
@@ -773,16 +897,13 @@ impl ProvidersView {
                     .default_provider()
                     .map(|id| hub.default_model(id))
                     .filter(|model| !model.is_empty());
-                own.unwrap_or_else(|| "Its own choice".into())
+                own.unwrap_or_else(|| "Provider's default".into())
             }
             model => model.to_owned().into(),
         };
-        let separator = cx.tokens().separator;
-        let line = || div().h(px(1.0)).mx(u(ROW_INSET)).bg(separator);
         let provider = self.default_button(Kind::Provider, provider, cx);
         let model = self.default_button(Kind::Model, model, cx);
         div()
-            .pt(u(16.0))
             .child(SectionHeader::new("Defaults"))
             .child(self.row(
                 "Provider",
@@ -791,9 +912,9 @@ impl ProvidersView {
                 provider,
                 cx,
             ))
-            .child(line())
+            .child(line(cx))
             .child(self.row("Model", "For the default provider only.", None, model, cx))
-            .child(line())
+            .child(line(cx))
             .child(
                 div()
                     .px(u(ROW_INSET))
@@ -816,7 +937,7 @@ impl ProvidersView {
             )
             .children(self.controls.iter().map(|(title, text, control)| {
                 let error = control.read(cx).error();
-                div().child(line()).child(self.row(
+                div().child(line(cx)).child(self.row(
                     title.clone(),
                     text.clone(),
                     error,
@@ -829,18 +950,57 @@ impl ProvidersView {
 
     // The list.
 
+    fn group(&self, provider: &ProviderInfo) -> Group {
+        match &self.form {
+            Some(form) if form.id == provider.id() => form.group,
+            _ => Group::of(provider),
+        }
+    }
+
+    fn add_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        let item = move |label: &'static str, backend: BackendConfig| {
+            let view = view.clone();
+            menu_item(label, None, false).on_click(move |_, window, cx| {
+                let (view, backend) = (view.clone(), backend.clone());
+                // After the menu has given the keyboard back.
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.add(backend, window, cx));
+                });
+            })
+        };
+        let color = cx.tokens().text_secondary;
+        div()
+            .flex_none()
+            .pb(u(4.0))
+            .pr(u(ROW_INSET))
+            .child(
+                labeled("add-provider", "Add Provider")
+                    .icon(icon("plus", 14.0, color))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let server = BackendConfig::OpenAi(OpenAiConfig {
+                            base_url: String::new(),
+                            api_key_env: String::new(),
+                            requires_key: false,
+                        });
+                        let tool = BackendConfig::Command(CommandConfig::default());
+                        menu.item(item("OpenAI-compatible server\u{2026}", server))
+                            .item(item("Command line tool\u{2026}", tool))
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn provider_row(&self, provider: &ProviderInfo, cx: &mut Context<Self>) -> AnyElement {
         let id = provider.id().to_owned();
         let open = self.form.as_ref().is_some_and(|form| form.id == id);
         let tokens = cx.tokens();
         let (hovered, pressed, ring) = (tokens.hovered, tokens.pressed, tokens.accent);
         let is_default = self.hub.read(cx).default_provider() == Some(provider.id());
-        let off = provider.state == State::Off;
+        let quiet = matches!(self.group(provider), Group::NotInstalled | Group::Off);
         let form = open.then(|| self.form_rows(provider, cx));
         let tokens = cx.tokens();
         div()
-            .rounded(px(radius::CONTROL))
-            .when(open, |this| this.bg(tokens.raised))
             .child(
                 div()
                     .id(SharedString::from(format!("provider-{id}")))
@@ -849,7 +1009,7 @@ impl ProvidersView {
                     .aria_expanded(open)
                     .test_support()
                     .w_full()
-                    .h(u(40.0))
+                    .h(u(32.0))
                     .flex()
                     .items_center()
                     .gap(u(12.0))
@@ -869,8 +1029,8 @@ impl ProvidersView {
                             .flex()
                             .items_center()
                             .gap(u(12.0))
-                            .when(off, |this| this.text_color(tokens.text_tertiary))
-                            .child(div().flex_none().child(provider.title()))
+                            .when(quiet, |this| this.text_color(tokens.text_secondary))
+                            .child(div().min_w_0().truncate().child(provider.title()))
                             .child(
                                 div()
                                     .min_w_0()
@@ -921,10 +1081,17 @@ impl ProvidersView {
         let id = provider.id().to_owned();
         let mut rows: Vec<AnyElement> = Vec::new();
         match &provider.state {
-            // The row for the key says it.
-            State::Missing { key: Some(_), .. } => {}
+            // The row for the key says it, and the status says which field is empty.
+            State::Missing {
+                lack: Lack::Key(_) | Lack::Field,
+                ..
+            } => {}
             State::Missing { failure, .. } => rows.push(self.notice(failure, cx)),
-            State::Ready(_) | State::Off => {}
+            State::Server {
+                address,
+                running: Some(false),
+            } => rows.push(self.server_notice(address, cx)),
+            State::Server { .. } | State::Ready(_) | State::Off => {}
         }
         for entry in &form.entries {
             let field = entry.field;
@@ -938,6 +1105,9 @@ impl ProvidersView {
             );
             let hint = match field {
                 Field::Model if needs_model => "The one that answers unless another is chosen.",
+                Field::Model if matches!(provider.config.backend, BackendConfig::OpenAi(_)) => {
+                    "Leave empty to use the server's default."
+                }
                 _ => field.hint(),
             };
             let input = Input::new(&entry.input)
@@ -969,8 +1139,12 @@ impl ProvidersView {
                 let hub = self.hub.clone();
                 let control = Segmented::new(
                     "tool-access",
-                    "What it may do",
-                    vec!["Only answer".into(), "Read".into(), "Its own rules".into()],
+                    "Permissions",
+                    vec![
+                        "No tools".into(),
+                        "Read only".into(),
+                        "Tool's settings".into(),
+                    ],
                     Some(selected),
                 )
                 .on_change(move |index, _, cx| {
@@ -986,14 +1160,14 @@ impl ProvidersView {
                     });
                 });
                 let text = match own.tools {
-                    ToolAccess::None => "It uses no tools.",
-                    ToolAccess::ReadOnly => "It may read files and the web, and change nothing.",
+                    ToolAccess::None => "Answers without using any tools.",
+                    ToolAccess::ReadOnly => "May read files and the web, and change nothing.",
                     ToolAccess::Configured => {
-                        "It does whatever its own configuration allows, without asking here."
+                        "Does what the tool's own configuration allows, without asking here."
                     }
                 };
                 rows.push(
-                    self.row("What it may do", text, None, control, cx)
+                    self.row("Permissions", text, None, control, cx)
                         .into_any_element(),
                 );
             }
@@ -1006,24 +1180,32 @@ impl ProvidersView {
                     OutputFormat::OpenCode,
                     OutputFormat::Pi,
                 ];
-                let selected = formats.iter().position(|format| *format == own.format);
+                let chosen = own.format;
                 let hub = self.hub.clone();
-                let names = ["Text", "Claude", "Codex", "Gemini", "OpenCode", "Pi"];
-                let control = Segmented::new(
-                    "output-format",
-                    "Output",
-                    names.map(SharedString::from).to_vec(),
-                    selected,
-                )
-                .on_change(move |index, _, cx| {
-                    if let Some(format) = formats.get(index).copied() {
-                        hub.read(cx).change_provider(&id, |config| {
-                            if let BackendConfig::Command(own) = &mut config.backend {
-                                own.format = format;
-                            }
-                        });
-                    }
-                });
+                let corner = if self.narrow {
+                    Anchor::TopLeft
+                } else {
+                    Anchor::TopRight
+                };
+                let name = format_name(chosen);
+                let control = labeled("output-format", name)
+                    .accessibility_label(format!("Output: {name}"))
+                    .dropdown_caret(true)
+                    .dropdown_menu_with_anchor(corner, move |menu, _, _| {
+                        formats.iter().fold(menu, |menu, format| {
+                            let (hub, id, format) = (hub.clone(), id.clone(), *format);
+                            let item = menu_item(format_name(format), None, false)
+                                .checked(format == chosen)
+                                .on_click(move |_, _, cx| {
+                                    hub.read(cx).change_provider(&id, |config| {
+                                        if let BackendConfig::Command(own) = &mut config.backend {
+                                            own.format = format;
+                                        }
+                                    });
+                                });
+                            menu.item(item)
+                        })
+                    });
                 rows.push(
                     self.row(
                         "Output",
@@ -1040,55 +1222,46 @@ impl ProvidersView {
         if !matches!(provider.config.backend, BackendConfig::Unreadable(_)) {
             let (hub, id) = (self.hub.clone(), provider.id().to_owned());
             let control = Switch::new("offer-provider")
-                .small()
                 .checked(provider.config.enabled)
-                .accessibility_label(format!("Offer {}", provider.title()))
+                .accessibility_label(format!("Show {} in provider lists", provider.title()))
                 .on_click(move |on: &bool, _, cx| {
                     let on = *on;
                     hub.read(cx)
                         .change_provider(&id, |config| config.enabled = on);
                 });
             rows.push(
-                self.row(
-                    "Offer this provider",
-                    "Turned off, it is in none of the lists.",
-                    None,
-                    control,
-                    cx,
-                )
-                .into_any_element(),
+                self.row("Show in provider lists", "", None, control, cx)
+                    .into_any_element(),
             );
         }
         rows.push(self.test_row(form, provider, cx));
-        div().pb(u(4.0)).children(rows).into_any_element()
+        // A quiet line around each row, and nothing around all of them.
+        div()
+            .child(line(cx))
+            .children(rows.into_iter().map(|row| div().child(row).child(line(cx))))
+            .into_any_element()
+    }
+
+    fn server_notice(&self, address: &str, cx: &mut Context<Self>) -> AnyElement {
+        let place = address.split_once("://").map_or(address, |(_, rest)| rest);
+        let place = place.split('/').next().unwrap_or(place);
+        let text = format!("Nothing answers at {place}. Start the server, then check again.");
+        notice_row(text.into(), cx)
+            .child(labeled("check-server", "Check Again").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.hub.update(cx, |hub, cx| hub.check_servers(cx));
+                },
+            )))
+            .into_any_element()
     }
 
     fn notice(&self, failure: &Failure, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = cx.tokens();
         let command = failure.fixes.iter().find_map(|fix| match fix {
             Fix::Copy(command) => Some(command.clone()),
             _ => None,
         });
         let missing_program = command.is_some() || failure.title.contains("not installed");
-        div()
-            .id("provider-notice")
-            .role(Role::Status)
-            .aria_label(failure.text.clone())
-            .test_support()
-            .px(u(ROW_INSET))
-            .py(u(8.0))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(u(8.0))
-            .line_height(u(20.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(u(200.0))
-                    .text_color(tokens.text_secondary)
-                    .child(failure.text.clone()),
-            )
+        notice_row(failure.text.clone(), cx)
             .when_some(command, |this, command| {
                 this.child(
                     labeled("copy-install", "Copy Command").on_click(move |_, _, cx| {
@@ -1106,7 +1279,6 @@ impl ProvidersView {
     }
 
     fn key_row(&self, form: &Form, provider: &ProviderInfo, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = cx.tokens();
         let from_environment = match &provider.state {
             State::Ready(detail) if detail.starts_with("Key from") => Some(detail.clone()),
             _ => None,
@@ -1116,7 +1288,7 @@ impl ProvidersView {
             (None, true) => "A key is saved. It is not shown again.".into(),
             (None, false) => match &provider.state {
                 State::Missing {
-                    key: Some(variable),
+                    lack: Lack::Key(variable),
                     ..
                 } if !variable.is_empty() => format!(
                     "Stored in a file only you can read. {variable} works, too, if it is set \
@@ -1140,8 +1312,10 @@ impl ProvidersView {
                     },
                 )))
                 .child(
-                    labeled("remove-key", "Remove Key")
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
+                    labeled("remove-key", "Remove Key\u{2026}").on_click(cx.listener({
+                        let name = provider.title();
+                        move |this, _, window, cx| this.ask_to_remove_key(&name, window, cx)
+                    })),
                 )
         } else {
             let empty = form.key.read(cx).value().trim().is_empty();
@@ -1159,13 +1333,43 @@ impl ProvidersView {
                 )
                 .child(
                     labeled("save-key", "Save Key")
-                        .text_color(tokens.text)
                         .disabled(empty)
                         .on_click(cx.listener(|this, _, window, cx| this.save_key(window, cx))),
                 )
         };
-        self.row("API key", hint, form.key_error.clone(), control, cx)
+        div()
+            .child(self.row("API key", hint, form.key_error.clone(), control, cx))
+            .children(self.new_default(form, provider, cx))
             .into_any_element()
+    }
+
+    /// Says that the key made this the provider that answers, which nobody asked for.
+    fn new_default(
+        &self,
+        form: &Form,
+        provider: &ProviderInfo,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let hub = self.hub.read(cx);
+        let before = form.default_before.clone()?;
+        let name = hub.provider(&before)?.title();
+        if hub.default_provider() != Some(provider.id()) {
+            return None;
+        }
+        let text = format!("New conversations now use {}.", provider.title());
+        let keep = labeled("keep-default", format!("Keep {name}")).on_click(cx.listener(
+            move |this, _, _, cx| {
+                let before = before.clone();
+                this.hub.read(cx).change_settings(|settings| {
+                    settings.default_provider = before;
+                });
+                if let Some(form) = &mut this.form {
+                    form.default_before = None;
+                }
+                cx.notify();
+            },
+        ));
+        Some(notice_row(text.into(), cx).child(keep).into_any_element())
     }
 
     fn test_row(&self, form: &Form, provider: &ProviderInfo, cx: &mut Context<Self>) -> AnyElement {
@@ -1246,7 +1450,14 @@ impl ProvidersView {
                     } else {
                         labeled("test-provider", "Test Connection")
                             .tooltip("Asks one short question")
-                            .disabled(provider.state == State::Off)
+                            .disabled(matches!(
+                                provider.state,
+                                State::Off
+                                    | State::Missing {
+                                        lack: Lack::Field,
+                                        ..
+                                    }
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| this.test(cx)))
                     })
                     .when(custom, |this| {
@@ -1261,6 +1472,44 @@ impl ProvidersView {
             )
             .into_any_element()
     }
+}
+
+fn format_name(format: OutputFormat) -> &'static str {
+    match format {
+        OutputFormat::Text => "Plain text",
+        OutputFormat::Claude => "Claude Code",
+        OutputFormat::Codex => "Codex",
+        OutputFormat::Gemini => "Gemini",
+        OutputFormat::OpenCode => "OpenCode",
+        OutputFormat::Pi => "Pi",
+    }
+}
+
+fn line(cx: &App) -> Div {
+    div().h(px(1.0)).mx(u(ROW_INSET)).bg(cx.tokens().separator)
+}
+
+/// A text about the state of the provider, with room for a button at its end.
+fn notice_row(text: SharedString, cx: &App) -> impl ParentElement + IntoElement + use<> {
+    div()
+        .id("provider-notice")
+        .role(Role::Status)
+        .aria_label(text.clone())
+        .test_support()
+        .px(u(ROW_INSET))
+        .py(u(8.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(u(8.0))
+        .line_height(u(20.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(u(200.0))
+                .text_color(cx.tokens().text_secondary)
+                .child(text),
+        )
 }
 
 /// A title with a line about it, or what is wrong.
@@ -1299,50 +1548,43 @@ impl Render for ProvidersView {
             EmptyState::new("circle-alert", problem, fix).into_any_element()
         } else {
             let providers = hub.providers().to_vec();
-            let mut rows = Vec::new();
-            rows.push(
-                div()
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap(u(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(SectionHeader::new("Providers")),
-                            )
-                            .child(
-                                quiet("add-command", "Add Command")
-                                    .tooltip("Add a command line tool")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let backend =
-                                            BackendConfig::Command(CommandConfig::default());
-                                        this.add(backend, window, cx);
-                                    })),
-                            )
-                            .child(
-                                quiet("add-endpoint", "Add Endpoint")
-                                    .tooltip("Add a server that speaks the OpenAI API")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let backend = BackendConfig::OpenAi(OpenAiConfig {
-                                            base_url: String::new(),
-                                            api_key_env: String::new(),
-                                            requires_key: false,
-                                        });
-                                        this.add(backend, window, cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-            rows.extend(
-                providers
+            let mut rows = vec![self.defaults(cx)];
+            let mut add = Some(self.add_button(cx));
+            for group in Group::ALL {
+                let mut members = providers
                     .iter()
-                    .map(|provider| self.provider_row(provider, cx)),
-            );
-            rows.push(self.defaults(cx));
+                    .filter(|provider| self.group(provider) == group)
+                    .peekable();
+                if members.peek().is_none() {
+                    continue;
+                }
+                rows.push(
+                    div()
+                        .pt(u(8.0))
+                        .flex()
+                        .items_end()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(SectionHeader::new(group.title())),
+                        )
+                        .children(add.take())
+                        .into_any_element(),
+                );
+                let members: Vec<&ProviderInfo> = members.collect();
+                for provider in members {
+                    if self.scroll_to.as_deref() == Some(provider.id()) {
+                        self.scroll.scroll_to_top_of_item(rows.len());
+                        self.scroll_to = None;
+                    }
+                    rows.push(self.provider_row(provider, cx));
+                }
+            }
+            if let Some(add) = add {
+                // All of them were removed from the settings by hand.
+                rows.push(div().pt(u(16.0)).flex().child(add).into_any_element());
+            }
             div()
                 .size_full()
                 .relative()
@@ -1357,7 +1599,8 @@ impl Render for ProvidersView {
                         .pb(u(16.0))
                         .flex()
                         .flex_col()
-                        .items_center()
+                        // On the line of the title, as the settings are.
+                        .items_start()
                         .children(
                             rows.into_iter()
                                 .map(|row| div().w_full().max_w(u(760.0)).flex_none().child(row)),

@@ -5,7 +5,7 @@ use super::failure::Failure;
 use super::history::{self, Done, Job};
 use super::session::{Session, SessionEvent};
 use crate::bridge;
-use crate::services::{AiNews, Prompt, ServiceId, Services};
+use crate::services::{AiNews, AiServiceError, Prompt, ServiceId, Services};
 use deck_ai::{
     AiError, AiSettings, BackendConfig, ConversationId, ConversationSummary, HarnessKind,
     KeySource, ModelInfo, ProviderConfig, Readiness,
@@ -14,10 +14,26 @@ use deck_core::flume::{self, Receiver, Sender};
 use deck_core::settings::Section as _;
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 use std::collections::HashMap;
+use std::net::{IpAddr, TcpStream, ToSocketAddrs as _};
 use std::time::Duration;
 
 /// How long quitting waits for the files.
 const FLUSH_LIMIT: Duration = Duration::from_secs(3);
+/// How long a server of this network has to accept a connection.
+const SERVER_LIMIT: Duration = Duration::from_millis(500);
+
+/// What a provider lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lack {
+    /// The API key, which this variable of the environment could have, too. Empty if none is known.
+    Key(SharedString),
+    /// The program.
+    Program,
+    /// The address or the command, which nobody has entered yet.
+    Field,
+    /// Something else.
+    Other,
+}
 
 /// Whether a provider can answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,15 +41,21 @@ pub enum State {
     /// It can, as far as that is known without asking. The text says where the key comes from, the
     /// address, or the version.
     Ready(SharedString),
+    /// It is a server on this computer or its network.
+    Server {
+        /// Where.
+        address: SharedString,
+        /// Whether something answers there. Nobody has looked yet if there is no value.
+        running: Option<bool>,
+    },
     /// Something is missing.
     Missing {
-        /// What, in a few words.
+        /// What.
+        lack: Lack,
+        /// The same in a few words.
         brief: SharedString,
-        /// What, and what helps.
+        /// The same with what helps.
         failure: Failure,
-        /// It is the key, which this variable of the environment could have, too. Empty if none is
-        /// known.
-        key: Option<SharedString>,
     },
     /// The user turned it off.
     Off,
@@ -72,27 +94,87 @@ impl ProviderInfo {
         }
     }
 
-    /// Whether it can be asked.
+    /// Whether it can answer, as far as that is known.
     pub fn is_ready(&self) -> bool {
-        matches!(self.state, State::Ready(_))
+        matches!(
+            self.state,
+            State::Ready(_)
+                | State::Server {
+                    running: Some(true),
+                    ..
+                }
+        )
+    }
+
+    /// Whether it can be asked. A server may have been started since somebody looked.
+    pub fn can_be_asked(&self) -> bool {
+        matches!(self.state, State::Ready(_) | State::Server { .. })
     }
 
     /// One line about its state.
     pub fn status(&self) -> SharedString {
         match &self.state {
             State::Ready(detail) => detail.clone(),
+            State::Server { running, .. } => match running {
+                Some(true) => "Running".into(),
+                Some(false) => "Not running".into(),
+                None => "Not checked".into(),
+            },
             State::Missing { brief, .. } => brief.clone(),
             State::Off => "Turned off".into(),
         }
     }
 }
 
-/// Whether an address is on this computer.
+/// The host and the port of an address.
+fn host_and_port(address: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = address.split_once("://").unwrap_or(("http", address));
+    let place = rest.split(['/', '?']).next()?;
+    let place = place.rsplit_once('@').map_or(place, |(_, place)| place);
+    let (host, port) = match place.rsplit_once(':') {
+        // A colon inside of the brackets belongs to the address.
+        Some((host, port)) if !port.ends_with(']') => (host, port.parse().ok()?),
+        _ if scheme == "https" => (place, 443),
+        _ => (place, 80),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (!host.is_empty()).then(|| (host.to_owned(), port))
+}
+
+/// Whether an address is on this computer or its own network, where a server is easily off.
 fn is_local(address: &str) -> bool {
-    let host = address.split("://").nth(1).unwrap_or(address);
-    ["localhost", "127.", "[::1]", "0.0.0.0"]
-        .iter()
-        .any(|local| host.starts_with(local))
+    let Some((host, _)) = host_and_port(address) else {
+        return false;
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_unspecified(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+        Err(_) => host == "localhost" || host.ends_with(".local"),
+    }
+}
+
+/// Whether something accepts connections at an address. Blocks for a moment.
+fn is_running(address: &str) -> bool {
+    host_and_port(address)
+        .and_then(|place| place.to_socket_addrs().ok())
+        .is_some_and(|mut places| {
+            places.any(|place| TcpStream::connect_timeout(&place, SERVER_LIMIT).is_ok())
+        })
+}
+
+/// What is wrong with the service and what helps, if `error` says that it does not run.
+pub(super) fn service_problem(
+    services: &Services,
+    error: &AiServiceError,
+) -> Option<(SharedString, SharedString)> {
+    let AiServiceError::Service(error) = error else {
+        return None;
+    };
+    let known = services.diagnostics.of(ServiceId::Ai).into_iter().next();
+    Some(match known {
+        Some(known) => (known.problem.into(), known.fix.unwrap_or_default().into()),
+        None => (error.to_string().into(), SharedString::default()),
+    })
 }
 
 /// The models of a provider.
@@ -134,12 +216,20 @@ pub struct Hub {
     asleep: Option<(Receiver<Job>, Sender<Done>)>,
     sessions: HashMap<ConversationId, Entity<Session>>,
     current: Entity<Session>,
+    /// New conversations with a text that was typed and not sent, the latest last.
+    unsent: Vec<Entity<Session>>,
     list: Vec<ConversationSummary>,
     listed: bool,
     list_error: Option<SharedString>,
     providers: Vec<ProviderInfo>,
     default: Option<String>,
     models: HashMap<String, Models>,
+    /// Which request for the models of a provider counts, for a changed key makes a new one.
+    model_requests: HashMap<String, u64>,
+    requested: u64,
+    /// Whether something answers at the addresses that were looked at.
+    servers: HashMap<SharedString, bool>,
+    server_check: Option<Task<()>>,
     problem: Option<(SharedString, SharedString)>,
     place: Place,
     focus_wanted: bool,
@@ -239,12 +329,17 @@ impl Hub {
             asleep: Some((work, report)),
             sessions: HashMap::new(),
             current,
+            unsent: Vec::new(),
             list: Vec::new(),
             listed: false,
             list_error: None,
             providers: Vec::new(),
             default: None,
             models: HashMap::new(),
+            model_requests: HashMap::new(),
+            requested: 0,
+            servers: HashMap::new(),
+            server_check: None,
             problem: None,
             place: Place::Chat,
             focus_wanted: false,
@@ -375,7 +470,12 @@ impl Hub {
     }
 
     fn set_current(&mut self, session: Entity<Session>, cx: &mut Context<Self>) {
-        self.current = session;
+        let before = std::mem::replace(&mut self.current, session);
+        self.unsent.retain(|unsent| *unsent != self.current);
+        let read = before.read(cx);
+        if before != self.current && read.is_blank() && !read.draft().trim().is_empty() {
+            self.unsent.push(before);
+        }
         self.place = Place::Chat;
         // What nobody needs to keep in memory is read again when it is opened.
         let current = self.current.clone();
@@ -408,14 +508,18 @@ impl Hub {
         self.set_current(session, cx);
     }
 
-    /// Opens a new conversation, or stays if this one is new.
+    /// Opens a new conversation, or stays if this one is new. One with a text that was not sent
+    /// comes back.
     pub fn new_chat(&mut self, cx: &mut Context<Self>) -> Entity<Session> {
         self.focus_wanted = true;
         if self.current.read(cx).is_blank() {
             self.place = Place::Chat;
             cx.notify();
         } else {
-            let session = Self::blank(&self.services, &self.files, cx);
+            let session = self
+                .unsent
+                .pop()
+                .unwrap_or_else(|| Self::blank(&self.services, &self.files, cx));
             self.set_current(session, cx);
         }
         self.current.clone()
@@ -430,6 +534,13 @@ impl Hub {
     /// Changes the title of a conversation.
     pub fn rename(&mut self, id: &ConversationId, title: &str, cx: &mut Context<Self>) {
         match self.sessions.get(id) {
+            Some(session) if session.read(cx).is_unreadable() => {
+                self.services.notify.error(
+                    "The conversation was not renamed",
+                    "Its file could not be read.",
+                );
+                return;
+            }
             Some(session) => session.update(cx, |session, cx| session.rename(title, cx)),
             None => {
                 let _ = self.files.send(Job::Rename(id.clone(), title.to_owned()));
@@ -474,7 +585,14 @@ impl Hub {
             cx.notify();
             return;
         }
-        let session = self.new_chat(cx);
+        // What the user has typed elsewhere is not to be lost to a prompt that comes from outside.
+        let read = self.current.read(cx);
+        if !read.is_blank() || !read.draft().trim().is_empty() {
+            let session = Self::blank(&self.services, &self.files, cx);
+            self.set_current(session, cx);
+        }
+        self.place = Place::Chat;
+        let session = self.current.clone();
         session.update(cx, |session, cx| {
             if prompt.submit {
                 session.send(&prompt.text, cx);
@@ -505,6 +623,10 @@ impl Hub {
 
     /// Opens a part of the page.
     pub fn go(&mut self, place: Place, cx: &mut Context<Self>) {
+        if place != Place::Chat {
+            // The field for a question is not on the screen then.
+            self.focus_wanted = false;
+        }
         self.place = place;
         cx.notify();
     }
@@ -538,6 +660,12 @@ impl Hub {
                 .spawn(async move { look(&services) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let mut found = found;
+                for provider in &mut found.providers {
+                    if let State::Server { address, running } = &mut provider.state {
+                        *running = this.servers.get(address).copied();
+                    }
+                }
                 let changed = this
                     .providers
                     .iter()
@@ -551,13 +679,62 @@ impl Hub {
                 if changed {
                     // A failure may be over, and an address may be another one.
                     this.models.clear();
+                    this.model_requests.clear();
                 }
                 this.providers = found.providers;
                 this.default = found.default;
                 this.problem = found.problem;
+                if matches!(this.place, Place::Providers(_)) {
+                    this.check_servers(cx);
+                }
                 cx.notify();
             });
         }));
+    }
+
+    /// Finds out which of the servers nearby run. To be called when a list of the providers opens.
+    pub fn check_servers(&mut self, cx: &mut Context<Self>) {
+        let mut addresses: Vec<SharedString> = Vec::new();
+        for provider in &self.providers {
+            if let State::Server { address, .. } = &provider.state
+                && !addresses.contains(address)
+            {
+                addresses.push(address.clone());
+            }
+        }
+        if addresses.is_empty() {
+            return;
+        }
+        let (result, results) = flume::unbounded();
+        for address in addresses {
+            let result = result.clone();
+            // One thread for each, because one that does not answer takes a while.
+            let started = crate::services::spawn("ai server check", move || {
+                let running = is_running(&address);
+                let _ = result.send((address, running));
+            });
+            if let Err(error) = started {
+                log::warn!("a server was not looked for: {error}");
+            }
+        }
+        drop(result);
+        self.server_check = Some(cx.spawn(async move |this, cx| {
+            while let Ok((address, running)) = results.recv_async().await {
+                let _ = this.update(cx, |this, cx| this.set_running(address, running, cx));
+            }
+        }));
+    }
+
+    fn set_running(&mut self, checked: SharedString, now: bool, cx: &mut Context<Self>) {
+        for provider in &mut self.providers {
+            if let State::Server { address, running } = &mut provider.state
+                && *address == checked
+            {
+                *running = Some(now);
+            }
+        }
+        self.servers.insert(checked, now);
+        cx.notify();
     }
 
     /// The models of a provider, as far as they are known.
@@ -565,9 +742,18 @@ impl Hub {
         self.models.get(provider)
     }
 
-    /// Asks a provider for its models, unless that has happened.
+    /// Forgets the models of a provider, such as when it has another key.
+    pub fn forget_models(&mut self, id: &str) {
+        self.models.remove(id);
+        self.model_requests.remove(id);
+    }
+
+    /// Asks a provider for its models, unless they are known. A failure may be over by now.
     pub fn load_models(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.models.contains_key(id) {
+        if matches!(
+            self.models.get(id),
+            Some(Models::Loading | Models::Ready(_))
+        ) {
             return;
         }
         let Ok(provider) = self
@@ -590,12 +776,18 @@ impl Hub {
             return;
         }
         self.models.insert(id.to_owned(), Models::Loading);
+        self.requested += 1;
+        let request = self.requested;
+        self.model_requests.insert(id.to_owned(), request);
         let id = id.to_owned();
         cx.spawn(async move |this, cx| {
             let Ok(result) = wait.recv_async().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.model_requests.get(&id) != Some(&request) {
+                    return;
+                }
                 let models = match result {
                     Ok(models) => Models::Ready(models),
                     Err(error) => {
@@ -661,17 +853,13 @@ fn look(services: &Services) -> Found {
         .into_iter()
         .map(|(kind, install)| (kind, install.version))
         .collect();
-    let problem = registry.as_ref().err().map(|error| {
-        let known = services.diagnostics.of(ServiceId::Ai).into_iter().next();
-        match known {
-            Some(known) => (known.problem.into(), known.fix.unwrap_or_default().into()),
-            None => (
-                SharedString::from(error.to_string()),
-                SharedString::default(),
-            ),
-        }
-    });
-    let registry = registry.ok();
+    let (registry, problem) = match registry {
+        Ok(registry) => (Some(registry), None),
+        Err(error) => (
+            None,
+            service_problem(services, &AiServiceError::Service(error)),
+        ),
+    };
     if let Some(registry) = &registry {
         // The service follows the settings on another thread, which may not have got to it.
         registry.configure(settings.clone());
@@ -688,25 +876,36 @@ fn look(services: &Services) -> Found {
             let mut has_key = false;
             let state = if !config.enabled {
                 State::Off
+            } else if let Some((brief, text)) = empty_field(&config.backend) {
+                State::Missing {
+                    lack: Lack::Field,
+                    brief: brief.into(),
+                    failure: Failure::new(
+                        format!("{} is not set up", config.title()),
+                        text,
+                        Vec::new(),
+                    ),
+                }
             } else {
                 let name = config.title().to_owned();
                 let missing = |error: &AiError| State::Missing {
+                    lack: match error {
+                        AiError::MissingKey { env, .. } => Lack::Key(env.clone().into()),
+                        AiError::NotInstalled { .. } => Lack::Program,
+                        _ => Lack::Other,
+                    },
                     brief: match error {
                         AiError::MissingKey { .. } => "Needs an API key".into(),
                         AiError::NotInstalled { .. } => "Not installed".into(),
                         _ => "Not set up".into(),
                     },
                     failure: Failure::of(error, Some(&config.id), &name),
-                    key: match error {
-                        AiError::MissingKey { env, .. } => Some(env.clone().into()),
-                        _ => None,
-                    },
                 };
                 match registry.as_ref().map(|registry| registry.get(&config.id)) {
                     None => State::Missing {
+                        lack: Lack::Other,
                         brief: "Not available".into(),
                         failure: Failure::new("AI is not available", "", Vec::new()),
-                        key: None,
                     },
                     Some(Err(error)) => missing(&error),
                     Some(Ok(provider)) => match provider.readiness() {
@@ -717,6 +916,10 @@ fn look(services: &Services) -> Found {
                             has_key = true;
                             State::Ready("Key saved".into())
                         }
+                        Readiness::Server(address) if is_local(&address) => State::Server {
+                            address: address.into(),
+                            running: None,
+                        },
                         Readiness::Server(address) => State::Ready(address.into()),
                         Readiness::Installed(path) => {
                             let version = match &config.backend {
@@ -756,6 +959,26 @@ fn look(services: &Services) -> Found {
     }
 }
 
+/// What is empty although nothing works without it, and what to do.
+fn empty_field(backend: &BackendConfig) -> Option<(&'static str, &'static str)> {
+    let address = match backend {
+        BackendConfig::Anthropic(own) => &own.base_url,
+        BackendConfig::OpenAi(own) => &own.base_url,
+        BackendConfig::Command(own) => {
+            return own
+                .command
+                .trim()
+                .is_empty()
+                .then_some(("Needs a command", "Enter the command to run."));
+        }
+        _ => return None,
+    };
+    address
+        .trim()
+        .is_empty()
+        .then_some(("Needs an address", "Enter the address of the server."))
+}
+
 /// "Version 2.1.9" from what a program says about itself, such as "2.1.9 (Claude Code)" or
 /// "ollama version is 0.5.1".
 fn short_version(text: &str) -> String {
@@ -785,6 +1008,23 @@ mod tests {
     fn local_servers_are_told_apart() {
         assert!(is_local("http://localhost:11434/v1"));
         assert!(is_local("127.0.0.1:80"));
+        assert!(is_local("http://[::1]:8080/v1"));
+        assert!(is_local("http://192.168.1.20:1234"));
         assert!(!is_local("https://openrouter.ai/api/v1"));
+        assert!(!is_local("https://localhost.example.com"));
+    }
+
+    #[test]
+    fn addresses_have_a_host_and_a_port() {
+        let place = |address| host_and_port(address).map(|(host, port)| format!("{host} {port}"));
+        assert_eq!(
+            place("http://localhost:11434/v1").unwrap(),
+            "localhost 11434"
+        );
+        assert_eq!(place("http://[::1]:8080/v1").unwrap(), "::1 8080");
+        assert_eq!(place("http://[::1]/v1").unwrap(), "::1 80");
+        assert_eq!(place("https://example.com/v1").unwrap(), "example.com 443");
+        assert_eq!(place("http://"), None);
+        assert_eq!(place("http://a:b/"), None);
     }
 }

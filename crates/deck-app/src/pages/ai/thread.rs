@@ -4,17 +4,18 @@
 //! its new words go to its own text alone, so a long conversation costs no more than a short one.
 
 use super::failure::Fix;
-use super::parts::labeled;
+use super::parts::{CopyButton, icon_button, labeled};
 use super::session::{Live, Note, Session, SessionEvent, Tail, Tool};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
 use deck_ai::{Role as Speaker, ToolStatus, Turn, Usage};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::SelectableText;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
@@ -39,6 +40,11 @@ pub enum ThreadEvent {
 pub struct ThreadView {
     session: Entity<Session>,
     scroller: Entity<MessageScrollerState>,
+    /// Scrolls the compact thread, which has two or three rows and begins at the start of the answer
+    /// instead of following its end.
+    scroll: ScrollHandle,
+    /// There is more of the compact thread below what is shown.
+    more_below: bool,
     /// The parsed texts of the answers, by their row.
     texts: HashMap<usize, Entity<TextViewState>>,
     open: HashSet<usize>,
@@ -62,6 +68,8 @@ impl ThreadView {
         Self {
             session,
             scroller,
+            scroll: ScrollHandle::new(),
+            more_below: false,
             texts: HashMap::new(),
             open: HashSet::new(),
             compact,
@@ -83,7 +91,11 @@ impl ThreadView {
 
     /// Whether the end of the thread is out of sight because the user scrolled up.
     pub fn is_scrolled_up(&self, cx: &App) -> bool {
-        self.scroller.read(cx).is_scrolled_up()
+        if self.compact {
+            self.more_below
+        } else {
+            self.scroller.read(cx).is_scrolled_up()
+        }
     }
 
     /// Scrolls to the end, and stays there while an answer arrives.
@@ -95,6 +107,14 @@ impl ThreadView {
     /// Scrolls by a distance in design pixels; up if it is negative.
     pub fn scroll_by(&self, distance: f32, window: &Window, cx: &mut Context<Self>) {
         let distance = u(distance).to_pixels(window.rem_size());
+        if self.compact {
+            let lowest = -self.scroll.max_offset().y;
+            let mut offset = self.scroll.offset();
+            offset.y = (offset.y - distance).clamp(lowest.min(px(0.0)), px(0.0));
+            self.scroll.set_offset(offset);
+            cx.notify();
+            return;
+        }
         self.scroller.update(cx, |scroller, cx| {
             let top = scroller.logical_scroll_top();
             let last = scroller.item_count().saturating_sub(1);
@@ -118,6 +138,10 @@ impl ThreadView {
     }
 
     fn follow(&mut self, _: Entity<Session>, event: &SessionEvent, cx: &mut Context<Self>) {
+        if self.compact {
+            // Two or three rows, which are drawn together.
+            cx.notify();
+        }
         let live = self.session.read(cx).turns().len();
         match event {
             SessionEvent::Rows { from, keep } => {
@@ -153,16 +177,17 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn text(
-        texts: &mut HashMap<usize, Entity<TextViewState>>,
-        row: usize,
-        content: &str,
-        cx: &mut App,
-    ) -> Entity<TextViewState> {
-        texts
-            .entry(row)
-            .or_insert_with(|| cx.new(|cx| TextViewState::markdown(content, cx)))
-            .clone()
+    fn text(&mut self, row: usize, content: &str, cx: &mut Context<Self>) -> Entity<TextViewState> {
+        if let Some(text) = self.texts.get(&row) {
+            return text.clone();
+        }
+        let text = cx.new(|cx| TextViewState::markdown(content, cx));
+        if self.compact {
+            // It is read on another thread. Then there may be more below.
+            cx.observe(&text, |_, _, cx| cx.notify()).detach();
+        }
+        self.texts.insert(row, text.clone());
+        text
     }
 
     fn row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -236,7 +261,7 @@ impl ThreadView {
                             .ghost()
                             .small()
                             .icon(icon("pencil", 14.0, tokens.text_secondary))
-                            .tooltip("Edit and ask again")
+                            .tooltip("Edit and ask again (Up in an empty field)")
                             .accessibility_label("Edit question")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadEvent::Edit))),
                     ),
@@ -267,7 +292,7 @@ impl ThreadView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let text = Self::text(&mut self.texts, row, &turn.message.content, cx);
+        let text = self.text(row, &turn.message.content, cx);
         let activity = self.activity(row, &turn.thinking, &note.tools, None, cx);
         let tokens = cx.tokens();
         let mut facts: Vec<SharedString> = Vec::new();
@@ -291,22 +316,31 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .gap(u(4.0))
-                    // The icons stand on the line the text starts at.
-                    .ml(u(-4.0))
-                    .child(
-                        Clipboard::new(("copy", row))
-                            .value(turn.message.content.clone())
-                            .tooltip("Copy answer")
-                            .accessibility_label("Copy answer"),
-                    )
-                    .when(last, |this| {
+                    .h(u(LINE))
+                    // The palette has these in the bar below.
+                    .when(!self.compact, |this| {
+                        let copy = CopyButton::new(
+                            ("copy", row),
+                            "Copy answer",
+                            turn.message.content.clone(),
+                        );
+                        // The key copies the last answer.
+                        let copy = if last {
+                            copy.action(super::CopyAnswer, super::CONTEXT)
+                        } else {
+                            copy
+                        };
+                        // The icons stand on the line the text starts at.
+                        this.ml(u(-4.0)).child(copy)
+                    })
+                    .when(last && !self.compact, |this| {
                         this.child(
-                            Button::new("retry")
-                                .ghost()
-                                .xsmall()
-                                .icon(icon("rotate-cw", 14.0, tokens.text_secondary))
-                                .tooltip("Ask again")
-                                .accessibility_label("Ask again")
+                            icon_button("retry", "rotate-cw", "Ask again", cx)
+                                .tooltip_with_action(
+                                    "Ask again",
+                                    &super::AskAgain,
+                                    Some(super::CONTEXT),
+                                )
                                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                         )
                     })
@@ -318,7 +352,7 @@ impl ThreadView {
                                 .aria_label(facts.join(", "))
                                 .test_support()
                                 .min_w_0()
-                                .ml(u(4.0))
+                                .when(!self.compact, |this| this.ml(u(4.0)))
                                 .truncate()
                                 .text_size(u(text::SMALL))
                                 .text_color(tokens.text_tertiary)
@@ -336,18 +370,20 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let content = self.session.read(cx).live_text().map(str::to_owned);
-        let text = content.map(|content| Self::text(&mut self.texts, row, &content, cx));
-        let doing = match (
-            &text,
-            live.tools
-                .iter()
-                .rev()
-                .find(|t| t.status == ToolStatus::Started),
-        ) {
-            (_, Some(tool)) => Some(tool_text(tool)),
-            (Some(_), None) => None,
-            (None, None) if !live.thinking.is_empty() => Some("Thinking".to_owned()),
-            (None, None) => Some(format!("Waiting for {}", live.provider)),
+        let text = content.map(|content| self.text(row, &content, cx));
+        let tool = live
+            .tools
+            .iter()
+            .rev()
+            .find(|tool| tool.status == ToolStatus::Started)
+            .map(tool_text);
+        // What goes on stands where the next words will be: above until there are some, then below
+        // them.
+        let (doing, below) = match (&text, tool) {
+            (Some(_), tool) => (None, Some(tool.unwrap_or_else(|| "Answering".to_owned()))),
+            (None, Some(tool)) => (Some(tool), None),
+            (None, None) if !live.thinking.is_empty() => (Some("Thinking".to_owned()), None),
+            (None, None) => (Some(format!("Waiting for {}", live.provider)), None),
         };
         let activity = self.activity(row, &live.thinking, &live.tools, doing, cx);
         div()
@@ -357,6 +393,23 @@ impl ThreadView {
             .gap(u(8.0))
             .children(activity)
             .children(text.map(|text| markdown(&text, window, cx)))
+            // As high as the line with the facts, which takes its place.
+            .children(below.map(|below| {
+                let tokens = cx.tokens();
+                div()
+                    .id("answering")
+                    .role(Role::Status)
+                    .aria_label(below.clone())
+                    .test_support()
+                    .h(u(LINE))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .text_size(u(text::SMALL))
+                    .text_color(tokens.text_tertiary)
+                    .child(Spinner::new().xsmall().color(tokens.text_tertiary))
+                    .child(div().min_w_0().truncate().child(below))
+            }))
     }
 
     /// The quiet line about the reasoning and the tools, which opens to show them. `doing` is what
@@ -535,10 +588,23 @@ impl ThreadView {
                     cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
                 })
             }
-            Fix::Provider(_) | Fix::Providers => {
+            Fix::Reload => {
+                labeled("fix-reload", "Try Again").on_click(cx.listener(|this, _, _, cx| {
+                    this.session.update(cx, |session, cx| session.reload(cx));
+                }))
+            }
+            Fix::Provider(_) | Fix::Providers | Fix::NewChat => {
                 let label = match fix {
-                    Fix::Provider(_) => "Open Its Settings",
-                    _ => "Open Providers",
+                    Fix::Provider(id) => {
+                        let hub = super::hub::hub(cx);
+                        let name = hub.read(cx).provider(id).map(|known| known.title());
+                        match name {
+                            Some(name) => format!("Open {name} Settings").into(),
+                            None => SharedString::from("Open Providers"),
+                        }
+                    }
+                    Fix::NewChat => "New Chat".into(),
+                    _ => "Open Providers".into(),
                 };
                 let fix = fix.clone();
                 labeled("fix-provider", label).on_click(cx.listener(move |_, _, _, cx| {
@@ -589,10 +655,82 @@ impl Arriving {
     }
 }
 
+impl ThreadView {
+    /// The thread in the palette. It stays where it is while the answer grows, for that is read from
+    /// its start.
+    fn compact(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let rows: Vec<AnyElement> = (0..self.count)
+            .map(|row| self.row(row, window, cx))
+            .collect();
+        let view = cx.weak_entity();
+        let (scroll, shown) = (self.scroll.clone(), self.more_below);
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("thread")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px(u(16.0))
+                    .pt(u(12.0))
+                    .children(rows),
+            )
+            .vertical_scrollbar(&self.scroll)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(u(12.0))
+                    .flex()
+                    .justify_center()
+                    // Known only once the rows above are laid out.
+                    .on_prepaint(move |_, window, cx| {
+                        let more = -scroll.offset().y + px(1.0) < scroll.max_offset().y;
+                        if more != shown {
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.more_below = more;
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    })
+                    .when(shown, |this| {
+                        let tokens = cx.tokens();
+                        this.child(
+                            Button::new("jump-to-end")
+                                .outline()
+                                .small()
+                                .rounded(px(radius::PANEL))
+                                .bg(tokens.panel)
+                                .icon(icon("arrow-down", 14.0, tokens.text))
+                                .tooltip("Jump to the end")
+                                .accessibility_label("Jump to the end")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let end = -this.scroll.max_offset().y;
+                                    this.scroll.set_offset(point(px(0.0), end));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+    }
+}
+
 impl Render for ThreadView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.compact {
+            return self
+                .compact(window, cx)
+                .text_size(u(text::BODY))
+                .line_height(u(LINE))
+                .text_color(cx.tokens().text);
+        }
         let view = cx.entity();
-        let inset = u(if self.compact { 16.0 } else { 20.0 });
+        let inset = u(20.0);
         let row = StyleRefinement::default().px(inset).pt(u(0.0)).pb(u(0.0));
         div()
             .size_full()
@@ -621,17 +759,31 @@ fn markdown(state: &Entity<TextViewState>, window: &Window, cx: &App) -> TextVie
         // The button to copy it stands there.
         .pr(u(40.0))
         .text_size(cx.theme().mono_font_size);
+    let clear = tokens.separator.opacity(0.0);
+    let body = u(text::BODY).to_pixels(rem);
     let style = TextViewStyle::default()
         .paragraph_gap(rems(0.625))
-        .heading_font_size(move |level, _| {
-            // Weight tells the levels apart; a third size for a title in an answer is too many.
-            let size = if level <= 2 {
-                text::TITLE - 2.0
-            } else {
-                text::BODY
-            };
-            u(size).to_pixels(rem)
-        })
+        // The weight makes a heading; more sizes in an answer are too many.
+        .heading_font_size(move |_, _| body)
+        // Only the lines between the rows: no box, and nothing between the columns.
+        .table(
+            StyleRefinement::default()
+                .bg(clear)
+                .border_0()
+                .rounded_none()
+                .text_size(body),
+        )
+        .table_head(
+            StyleRefinement::default()
+                .bg(clear)
+                .text_color(tokens.text_tertiary),
+        )
+        .table_cell(
+            StyleRefinement::default()
+                .border_color(clear)
+                .pl(u(0.0))
+                .pr(u(24.0)),
+        )
         .code_block(block);
     TextView::new(state)
         .selectable(true)
@@ -643,14 +795,10 @@ fn markdown(state: &Entity<TextViewState>, window: &Window, cx: &App) -> TextVie
                 .px(u(4.0))
                 .py(u(1.0))
                 .rounded(px(radius::SMALL))
+                .text_size(u(text::SMALL))
                 .bg(tokens.keycap),
         )
-        .code_block_actions(|block, _, _| {
-            Clipboard::new("copy-code")
-                .value(block.code())
-                .tooltip("Copy code")
-                .accessibility_label("Copy code")
-        })
+        .code_block_actions(|block, _, _| CopyButton::new("copy-code", "Copy code", block.code()))
         .on_link_click(|address, _, _, cx| open_link(address, cx))
 }
 

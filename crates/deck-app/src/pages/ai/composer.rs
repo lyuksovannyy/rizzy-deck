@@ -2,14 +2,16 @@
 
 use super::choose::{self, Kind};
 use super::hub::Hub;
-use super::parts::{above, labeled, quiet};
+use super::parts::{above, is_cut, labeled, quiet};
 use super::picker::{Picker, PickerEvent};
 use super::session::{Session, SessionEvent};
+use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -43,6 +45,8 @@ pub struct Composer {
     /// What was typed before the last question took its place to be edited.
     editing: Option<SharedString>,
     picker: Option<(Kind, Entity<Picker>)>,
+    /// What the empty field says.
+    asks: SharedString,
     _follow: Subscription,
 }
 
@@ -59,7 +63,7 @@ impl Composer {
             let mut field = TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("Ask something");
+                .placeholder(placeholder(&hub, &session, cx));
             field.set_value(draft, window, cx);
             field
         });
@@ -81,10 +85,11 @@ impl Composer {
             },
         )
         .detach();
-        cx.observe(&hub, |this, hub, cx| {
+        cx.observe_in(&hub, window, |this, hub, window, cx| {
             if let Some((kind, picker)) = &this.picker {
                 choose::refresh(*kind, picker, &hub, &this.session, cx);
             }
+            this.name_who_answers(window, cx);
             cx.notify();
         })
         .detach();
@@ -95,6 +100,7 @@ impl Composer {
             field,
             editing: None,
             picker: None,
+            asks: SharedString::default(),
             _follow: follow,
         }
     }
@@ -113,6 +119,7 @@ impl Composer {
                     if this.editing.is_none() && this.field.read(cx).value() != draft {
                         this.set_text(draft, window, cx);
                     }
+                    this.name_who_answers(window, cx);
                     cx.notify();
                 }
                 SessionEvent::Rows { .. } => cx.notify(),
@@ -134,7 +141,17 @@ impl Composer {
         self.session = session;
         let draft = self.session.read(cx).draft().clone();
         self.set_text(draft, window, cx);
+        self.name_who_answers(window, cx);
         cx.notify();
+    }
+
+    fn name_who_answers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = placeholder(&self.hub, &self.session, cx);
+        if self.asks != text {
+            self.asks = text.clone();
+            self.field
+                .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
     }
 
     fn set_text(&mut self, text: SharedString, window: &mut Window, cx: &mut Context<Self>) {
@@ -192,6 +209,9 @@ impl Composer {
         });
         if sent {
             let draft = self.editing.take().unwrap_or_default();
+            // Asking emptied the draft; without this, the news of it would empty the field.
+            self.session
+                .update(cx, |session, _| session.note_draft(draft.clone()));
             self.set_text(draft, window, cx);
             cx.notify();
         }
@@ -238,19 +258,37 @@ impl Composer {
         kind: Kind,
         label: SharedString,
         enabled: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
-        let (id, name) = match kind {
-            Kind::Provider => ("ai-provider", "Provider"),
-            Kind::Model => ("ai-model", "Model"),
+        // The name of a provider is short, and says more than a part of it. A model gets the rest.
+        let (id, name, widest) = match kind {
+            Kind::Provider => ("ai-provider", "Provider", 160.0_f32),
+            Kind::Model => ("ai-model", "Model", 320.0),
         };
+        let bar = (page_width(window) - 2.0 * 20.0).min(720.0);
+        let room = match kind {
+            Kind::Provider => widest,
+            // Beside a provider with the widest name and the button to send.
+            Kind::Model => widest.min(bar - 160.0 - 48.0),
+        };
+        // The padding, the gap and the arrow.
+        let cut = is_cut(&label, room - 34.0, window);
+        let whole = label.clone();
         let open = self.picker.as_ref().filter(|(open, _)| *open == kind);
         let (hovered, pressed, ring) = (tokens.hovered, tokens.pressed, tokens.accent);
         div()
             .relative()
-            .min_w_0()
-            .children(open.map(|(_, picker)| above(picker)))
+            .map(|this| match kind {
+                Kind::Provider => this.flex_none(),
+                Kind::Model => this.flex_initial().min_w_0(),
+            })
+            .when_some(open, |this, (_, picker)| {
+                let opener = picker.read(cx).opener();
+                this.on_prepaint(move |bounds, _, _| opener.set(bounds))
+                    .child(above(picker))
+            })
             .child(
                 div()
                     .id(id)
@@ -260,7 +298,7 @@ impl Composer {
                     .aria_disabled(!enabled)
                     .test_support()
                     .h(u(28.0))
-                    .max_w(u(200.0))
+                    .max_w(u(widest))
                     .flex()
                     .items_center()
                     .gap(u(4.0))
@@ -272,14 +310,17 @@ impl Composer {
                     .when(open.is_some(), |this| this.bg(pressed))
                     .when(!enabled, |this| this.opacity(crate::ui::DISABLED))
                     .child(div().min_w_0().truncate().child(label))
-                    .child(icon("chevron-down", 12.0, tokens.text_tertiary))
+                    .child(icon("chevron-down", 12.0, tokens.text_tertiary).flex_none())
+                    .when(cut, |this| {
+                        this.tooltip(move |window, cx| {
+                            Tooltip::new(whole.clone()).build(window, cx)
+                        })
+                    })
                     .when(enabled, |this| {
                         this.tab_index(0)
                             .hover(|style| style.bg(hovered))
                             .active(|style| style.bg(pressed))
                             .focus_visible(|style| style.border_color(ring))
-                            // Before the open list notices a click outside of itself.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_picker(kind, window, cx);
                             }))
@@ -288,18 +329,27 @@ impl Composer {
     }
 }
 
+fn placeholder(hub: &Entity<Hub>, session: &Entity<Session>, cx: &App) -> SharedString {
+    match choose::provider_name(hub.read(cx), session.read(cx)) {
+        Some(name) => format!("Ask {name}").into(),
+        None => "Ask a question".into(),
+    }
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (provider, model) = choose::labels(self.hub.read(cx), self.session.read(cx));
         let session = self.session.read(cx);
         let answering = session.is_answering();
-        let enabled = self.hub.read(cx).problem().is_none() && !session.is_loading();
+        let enabled = self.hub.read(cx).problem().is_none()
+            && !session.is_loading()
+            && !session.is_unreadable();
         let empty = self.field.read(cx).value().trim().is_empty();
         let focused = enabled && self.focus_handle(cx).is_focused(window);
-        let provider = self.picker_button(Kind::Provider, provider, enabled, cx);
+        let provider = self.picker_button(Kind::Provider, provider, enabled, window, cx);
         // There is none to choose without a provider.
-        let model =
-            (!model.is_empty()).then(|| self.picker_button(Kind::Model, model, enabled, cx));
+        let model = (!model.is_empty())
+            .then(|| self.picker_button(Kind::Model, model, enabled, window, cx));
         let tokens = cx.tokens();
         div()
             .key_context(CONTEXT)
@@ -327,19 +377,23 @@ impl Render for Composer {
                 this.child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(u(8.0))
+                        .line_height(u(24.0))
                         .pl(u(12.0))
                         .pr(u(6.0))
                         .pt(u(4.0))
                         .text_color(tokens.text_secondary)
-                        .child(icon("pencil", 14.0, tokens.text_tertiary))
+                        .child(div().h(u(24.0)).flex().items_center().child(icon(
+                            "pencil",
+                            14.0,
+                            tokens.text_tertiary,
+                        )))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .child("Editing your last question. Its answer will be replaced."),
+                                .child("Editing: replaces the last answer"),
                         )
                         .child(quiet("ai-cancel-edit", "Cancel").on_click(cx.listener(
                             |this, _, window, cx| {
@@ -385,13 +439,26 @@ impl Render for Composer {
                                 this.session.update(cx, |session, cx| session.stop(cx));
                             }))
                     } else {
+                        // Without a text there is nothing to draw the eye to.
+                        let ready = !empty && enabled;
+                        let color = if ready {
+                            tokens.on_accent
+                        } else {
+                            tokens.text_tertiary
+                        };
                         Button::new("ai-send")
-                            .primary()
+                            .map(|this| {
+                                if ready {
+                                    this.primary()
+                                } else {
+                                    this.outline()
+                                }
+                            })
                             .small()
-                            .icon(icon("arrow-up", 14.0, tokens.on_accent))
+                            .icon(icon("arrow-up", 14.0, color))
                             .tooltip("Send (Enter)")
                             .accessibility_label("Send")
-                            .disabled(empty || !enabled)
+                            .disabled(!ready)
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                     }),
             )

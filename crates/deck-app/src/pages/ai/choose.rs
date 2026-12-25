@@ -30,25 +30,48 @@ pub(super) fn providers(hub: &Hub) -> Vec<Choice> {
             Some((_, rest)) => rest.split('/').next().unwrap_or(rest).to_owned().into(),
             None => provider.status(),
         },
-        icon: provider.icon(),
-        dim: !provider.is_ready(),
+        icon: Some(provider.icon()),
+        // A server nobody has looked for yet may run.
+        dim: !provider.is_ready() && !matches!(provider.state, State::Server { running: None, .. }),
     };
     let ready = hub.providers().iter().filter(|p| p.is_ready());
+    let servers = hub
+        .providers()
+        .iter()
+        .filter(|p| p.can_be_asked() && !p.is_ready());
     let missing = hub
         .providers()
         .iter()
         .filter(|p| matches!(p.state, State::Missing { .. }));
-    ready.chain(missing).map(choice).collect()
+    ready.chain(servers).chain(missing).map(choice).collect()
+}
+
+/// Who is asked in a conversation, as far as the hub knows. Reads no files.
+fn provider_of(hub: &Hub, session: &Session) -> Option<String> {
+    let chosen = session.conversation().provider.clone();
+    chosen.or_else(|| hub.default_provider().map(str::to_owned))
+}
+
+/// The name of who is asked in a conversation, if anybody is.
+pub(super) fn provider_name(hub: &Hub, session: &Session) -> Option<SharedString> {
+    let id = provider_of(hub, session)?;
+    let known = hub.provider(&id).map(ProviderInfo::title);
+    Some(known.unwrap_or_else(|| id.into()))
 }
 
 /// The models to choose from, a note, and whether more may come.
 pub(super) fn models(hub: &Hub, provider: &str) -> (Vec<Choice>, Option<SharedString>, bool) {
-    let default = hub.default_model(provider);
+    let default = match hub.default_model(provider) {
+        model if model.is_empty() => hub.provider(provider).map_or(model, |provider| {
+            format!("Chosen by {}", provider.title()).into()
+        }),
+        model => model,
+    };
     let mut choices = vec![Choice {
         id: DEFAULT.into(),
         title: "Default model".into(),
         detail: default,
-        icon: "circle-dot",
+        icon: None,
         dim: false,
     }];
     let (listed, note, busy): (&[ModelInfo], _, _) = match hub.models(provider) {
@@ -70,7 +93,7 @@ pub(super) fn models(hub: &Hub, provider: &str) -> (Vec<Choice>, Option<SharedSt
         id: model.id.clone().into(),
         title: model.name.clone().into(),
         detail: SharedString::default(),
-        icon: "box",
+        icon: None,
         dim: false,
     }));
     (choices, note, busy)
@@ -84,9 +107,10 @@ pub fn open(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Picker> {
-    let provider = session.read(cx).provider();
+    let provider = provider_of(hub.read(cx), session.read(cx));
     let picker = match kind {
         Kind::Provider => {
+            hub.update(cx, |hub, cx| hub.check_servers(cx));
             let choices = providers(hub.read(cx));
             let current = provider.map(Into::into);
             cx.new(|cx| {
@@ -127,10 +151,11 @@ pub fn refresh(
 ) {
     let (choices, note, busy) = match kind {
         Kind::Provider => (providers(hub.read(cx)), None, false),
-        Kind::Model => models(
-            hub.read(cx),
-            &session.read(cx).provider().unwrap_or_default(),
-        ),
+        Kind::Model => {
+            let hub = hub.read(cx);
+            let provider = provider_of(hub, session.read(cx));
+            models(hub, &provider.unwrap_or_default())
+        }
     };
     picker.update(cx, |picker, cx| picker.set_choices(choices, note, busy, cx));
 }
@@ -145,32 +170,38 @@ pub fn apply(
 ) -> bool {
     match kind {
         Kind::Provider => {
-            let ready = hub.read(cx).provider(id).is_none_or(ProviderInfo::is_ready);
+            let ready = hub
+                .read(cx)
+                .provider(id)
+                .is_none_or(ProviderInfo::can_be_asked);
             if !ready {
                 hub.update(cx, |hub, cx| {
                     hub.go(Place::Providers(Some(id.to_owned())), cx);
                 });
                 return false;
             }
+            let before = provider_of(hub.read(cx), session.read(cx));
             session.update(cx, |session, cx| {
                 // The model belonged to the other provider.
-                if session.provider().as_deref() != Some(id) {
+                if before.as_deref() != Some(id) {
                     session.choose(id.to_owned(), None, cx);
                 }
             });
         }
-        Kind::Model => session.update(cx, |session, cx| {
-            if let Some(provider) = session.provider() {
-                session.choose(provider, Some(id.to_owned()), cx);
+        Kind::Model => {
+            if let Some(provider) = provider_of(hub.read(cx), session.read(cx)) {
+                session.update(cx, |session, cx| {
+                    session.choose(provider, Some(id.to_owned()), cx);
+                });
             }
-        }),
+        }
     }
     true
 }
 
 /// The name of the provider of a conversation, and of its model.
 pub fn labels(hub: &Hub, session: &Session) -> (SharedString, SharedString) {
-    let Some(id) = session.provider() else {
+    let Some(id) = provider_of(hub, session) else {
         return ("Choose a provider".into(), SharedString::default());
     };
     let name = hub

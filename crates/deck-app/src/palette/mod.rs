@@ -20,7 +20,7 @@ pub use model::{
     Accessory, Action, After, Finish, Outcome, PaletteModel, Results, Row, RowIcon, RowKind,
     Section, SubView, Updates,
 };
-pub use view::{PaletteEvent, PaletteView};
+pub use view::{PaletteEvent, PaletteView, has_own_footer};
 
 use gpui_kit::{App, Global};
 use std::cell::RefCell;

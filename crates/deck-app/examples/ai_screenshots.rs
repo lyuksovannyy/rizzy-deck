@@ -63,6 +63,7 @@ mod unix {
 
         let mut stage = Stage::new(&out, Start::Broken)?;
         stage.shoot_page("ai-unavailable", WINDOW, |_| Ok(()))?;
+        stage.shoot_palette("ai-palette-unavailable", QUESTION, |_| Ok(()))?;
 
         let mut stage = Stage::new(&out, Start::Conversations)?;
         stage.shoot_page("ai-chat", WINDOW, |scene| scene.ask(QUESTION, 2))?;
@@ -88,6 +89,12 @@ mod unix {
             scene.press("delete")?;
             scene.wait(20)
         })?;
+        stage.shoot_page("ai-rename", WINDOW, |scene| {
+            scene.click("ai-list")?;
+            scene.press("f2")
+        })?;
+        stage.shoot_page("ai-list-menu", WINDOW, |scene| scene.click("ai-more"))?;
+        stage.shoot_page("ai-edit-narrow", NARROW, |scene| scene.press("up"))?;
         stage.look(Theme::Dark, Accent::Purple, 1.0)?;
         stage.shoot_page("ai-chat-purple", WINDOW, |_| Ok(()))?;
         stage.look(Theme::Light, Accent::Blue, 1.0)?;
@@ -99,6 +106,10 @@ mod unix {
             scene.press("enter")?;
             scene.wait(40)
         })?;
+        stage.shoot_page("ai-tooltip", WINDOW, |scene| {
+            scene.act(|window, cx| window.hover("ai-new", cx))?;
+            scene.wait(30)
+        })?;
         stage.shoot_page("ai-error", WINDOW, |scene| {
             scene.press(mod_key!("n"))?;
             scene.type_text("This will fail")?;
@@ -107,6 +118,16 @@ mod unix {
         })?;
         stage.shoot_page("ai-providers", WINDOW, |scene| {
             scene.go(Place::Providers(None))
+        })?;
+        stage.shoot_page("ai-default-model", WINDOW, |scene| {
+            scene.go(Place::Providers(None))?;
+            scene.click("ai-default-model")?;
+            scene.wait(20)
+        })?;
+        stage.shoot_page("ai-default-provider-narrow", NARROW, |scene| {
+            scene.go(Place::Providers(None))?;
+            scene.click("ai-default-provider")?;
+            scene.wait(20)
         })?;
         stage.shoot_page("ai-provider-settings", WINDOW, |scene| {
             scene.go(Place::Providers(Some("claude".into())))?;
@@ -119,11 +140,44 @@ mod unix {
         stage.shoot_page("ai-providers-narrow", NARROW, |scene| {
             scene.go(Place::Providers(Some("openai".into())))
         })?;
+        stage.shoot_page("ai-new-provider", WINDOW, |scene| {
+            scene.go(Place::Providers(None))?;
+            scene.click("add-provider")?;
+            scene.press("down")?;
+            scene.press("enter")
+        })?;
+        stage.shoot_page("ai-new-command-narrow", NARROW, |scene| {
+            scene.go(Place::Providers(None))?;
+            scene.act(|window, cx| {
+                let down = gpui_kit::point(px(0.0), px(-400.0));
+                window.scroll("ai-providers", gpui_kit::ScrollDelta::Pixels(down), cx);
+            })?;
+            scene.click("add-provider")?;
+            scene.press("down")?;
+            scene.press("down")?;
+            scene.press("enter")?;
+            scene.wait(5)?;
+            scene.click("output-format")
+        })?;
+        stage.shoot_page("ai-add-provider", WINDOW, |scene| {
+            scene.go(Place::Providers(None))?;
+            scene.click("add-provider")
+        })?;
         stage.shoot_palette("ai-palette", QUESTION, |_| Ok(()))?;
         stage.shoot_palette("ai-palette-retry", QUESTION, |scene| {
             scene.press(mod_key!("shift-r"))
         })?;
         stage.shoot_palette("ai-palette-waiting", "Say nothing, be silent", |_| Ok(()))?;
+
+        // On its own: with a key, a question would go to a real server.
+        let mut stage = Stage::new(&out, Start::Empty)?;
+        stage.shoot_page("ai-key-saved", WINDOW, |scene| {
+            scene.go(Place::Providers(Some("openai".into())))?;
+            scene.click("field-key")?;
+            scene.type_text("not-a-real-key")?;
+            scene.press("enter")?;
+            scene.wait(20)
+        })?;
         println!("{}", out.display());
         Ok(())
     }
