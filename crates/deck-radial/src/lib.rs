@@ -37,7 +37,7 @@ pub use geometry::{Point, Rect, Ring, SlotLayout};
 pub use library::{EditError, ItemPlace, LibraryChange, LibraryError, RadialLibrary, RadialStore};
 pub use model::{
     Activation, Appearance, Icon, ItemId, MAX_SLOTS, MenuId, PageId, Paging, RadialItem,
-    RadialMenu, RadialPage, Slots, StartPage,
+    RadialMenu, RadialPage, Slots,
 };
 pub use position::{Located, PointerLocator, Screen};
 pub use session::{CloseReason, Effect, RadialSession, SessionEvent, SessionOptions};

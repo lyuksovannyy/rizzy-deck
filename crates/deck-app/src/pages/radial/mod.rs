@@ -397,7 +397,7 @@ impl RadialPage {
         }
         if self.page().is_none() {
             self.page = self.menu().map(|menu| {
-                let start = menu.start_index(None);
+                let start = menu.start_index();
                 menu.pages[start].id.clone()
             });
             self.slot = None;

@@ -17,7 +17,7 @@ use deck_core::platform::Platform;
 use deck_core::settings::Appearance as Looks;
 use deck_radial::{
     Activation, Appearance, Icon, MAX_SLOTS, OpenAt, PageId, Paging, RadialItem, RadialMenu,
-    RadialSettings, StartPage,
+    RadialSettings,
 };
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -713,7 +713,7 @@ impl RadialPage {
     fn pages(&self, menu: &RadialMenu, current: usize, cx: &mut Context<Self>) -> Div {
         let tokens = cx.tokens().clone();
         let count = menu.pages.len();
-        let initial = menu.start_index(None);
+        let initial = menu.start_index();
         let pages = menu.pages.iter().enumerate().map(|(index, page)| {
             let is_current = index == current;
             if is_current && self.is_renaming {
@@ -1210,13 +1210,6 @@ impl RadialPage {
                 menu.activation = [Activation::Hold, Activation::Tap][index];
             },
         );
-        let start = segments(
-            "start",
-            "Opens with",
-            &["Initial page", "Last used page"],
-            usize::from(menu.start_page == StartPage::LastUsed),
-            |menu, index| menu.start_page = [StartPage::Initial, StartPage::LastUsed][index],
-        );
         let paging = segments(
             "paging",
             "After the last page",
@@ -1245,12 +1238,7 @@ impl RadialPage {
             .child(row("Activation", activation, Some(how.into()), cx))
             // There is nothing to choose between with one page.
             .when(menu.pages.len() > 1, |this| {
-                this.child(row("Opens with", start, None, cx)).child(row(
-                    "After the last page",
-                    paging,
-                    None,
-                    cx,
-                ))
+                this.child(row("After the last page", paging, None, cx))
             })
             .child(row("Where it opens", place, None, cx))
             .child(row(
