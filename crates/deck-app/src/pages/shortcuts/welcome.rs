@@ -11,6 +11,7 @@ use crate::pages::settings::SettingControl;
 use crate::services::{BindingHealth, BindingId, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::ROW_INSET;
+use deck_core::APP_NAME;
 use deck_core::settings::{Section, SettingDescriptor};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -219,7 +220,7 @@ impl Render for Welcome {
                                             .text_size(u(text::TITLE))
                                             .line_height(u(24.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Welcome to rizzy-deck"),
+                                            .child(format!("Welcome to {}", APP_NAME)),
                                     )
                                     .child(div().text_color(tokens.text_secondary).child(
                                         "Press the palette shortcut in any app, type what you \

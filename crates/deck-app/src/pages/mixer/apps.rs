@@ -1,13 +1,13 @@
 //! Which application plays where: what plays now, the rules that are kept, and the devices that
 //! applications see.
 
-use super::widgets::{
-    IconToggle, ask_name, confirm, note, picker, problem_row, report, text_button, why,
-};
+use super::widgets::{IconToggle, ask_name, note, picker, problem_row, report, text_button, why};
 use crate::bridge;
 use crate::services::{Diagnostic, Routing, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon};
+use crate::ui::{
+    EmptyState, ICON_GAP, ListRow, ROW_INSET, Removed, SectionHeader, UndoBar, confirm, icon,
+};
 use deck_audio::{DeviceSelection, MixId};
 use deck_routing::{
     Capabilities, DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, MatchField, Node,
@@ -137,6 +137,8 @@ pub struct Apps {
     down: Option<ServiceError>,
     problems: Vec<Diagnostic>,
     streams: Vec<AppStreams>,
+    /// A rule that was removed a moment ago, and its place.
+    removed: Option<Removed<(usize, RoutingRule)>>,
     scroll: ScrollHandle,
     _tasks: [Task<()>; 5],
 }
@@ -268,6 +270,14 @@ fn move_all(
     Ok(())
 }
 
+/// Which applications a rule is for.
+fn title_of(rule: &RoutingRule) -> SharedString {
+    match rule.pattern.trim() {
+        "*" => "Every application".into(),
+        pattern => pattern.to_owned().into(),
+    }
+}
+
 impl Apps {
     /// The view of the applications there are now.
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -299,6 +309,7 @@ impl Apps {
             down: None,
             problems: Vec::new(),
             streams: Vec::new(),
+            removed: None,
             scroll: ScrollHandle::new(),
             _tasks: tasks,
         };
@@ -475,6 +486,45 @@ impl Apps {
             let target = target.map_or(DeviceRef::Default, |c| DeviceRef::Channel(c.id.clone()));
             config.rules.push(RoutingRule::playback(pattern, target));
         });
+    }
+
+    /// Removes the rule at a place, if it is still this one, and offers the way back.
+    fn remove_rule(&mut self, at: usize, rule: &RoutingRule, cx: &mut Context<Self>) {
+        let mut gone = None;
+        self.configure("The rule was not removed", cx, |config| {
+            if config.rules.get(at) == Some(rule) {
+                gone = Some((at, config.rules.remove(at)));
+            }
+        });
+        if let Some(gone) = gone {
+            self.removed = Some(Removed::new(gone, cx, |this, cx| {
+                this.removed = None;
+                cx.notify();
+            }));
+            cx.notify();
+        }
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some(removed) = self.removed.take() else {
+            return;
+        };
+        let (at, rule) = removed.what;
+        self.configure("The rule was not brought back", cx, |config| {
+            let at = at.min(config.rules.len());
+            config.rules.insert(at, rule);
+        });
+        cx.notify();
+    }
+
+    fn render_undo(&self, cx: &Context<Self>) -> Option<UndoBar> {
+        let (_, rule) = &self.removed.as_ref()?.what;
+        let title = format!("Removed the rule for {}", title_of(rule));
+        let bar = UndoBar::titled(title, cx.listener(|this, _, _, cx| this.undo(cx)));
+        Some(bar.on_close(cx.listener(|this, _, _, cx| {
+            this.removed = None;
+            cx.notify();
+        })))
     }
 
     /// The devices an application can use, as entries of a menu.
@@ -662,10 +712,7 @@ impl Apps {
         let this = cx.weak_entity();
         let current = rule.target.clone();
         let direction = rule.direction;
-        let title = SharedString::from(match rule.pattern.trim() {
-            "*" => "Every application".to_owned(),
-            pattern => pattern.to_owned(),
-        });
+        let title = title_of(rule);
         let what = match (direction, rule.mode) {
             (Direction::Playback, RouteMode::Move) => "always plays into",
             (Direction::Playback, RouteMode::Copy) => "also plays into",
@@ -715,12 +762,7 @@ impl Apps {
             }));
         let remove = IconToggle::new("remove", "x", format!("Remove the rule for {title}"))
             .on_click(cx.listener(move |this, _, _, cx| {
-                let removed = removed.clone();
-                this.configure("The rule was not removed", cx, |config| {
-                    if config.rules.get(index) == Some(&removed) {
-                        config.rules.remove(index);
-                    }
-                });
+                this.remove_rule(index, &removed, cx);
             }));
         let line = || div().flex().items_center().gap(u(8.0));
         let name = div()
@@ -1379,6 +1421,7 @@ impl Render for Apps {
                     .children(rows.into_iter().flatten()),
             )
             .vertical_scrollbar(&self.scroll)
+            .children(self.render_undo(cx))
             .into_any_element()
     }
 }

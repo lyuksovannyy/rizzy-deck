@@ -31,7 +31,7 @@ impl Tray {
             .with_menu(Box::new(menu))
             // On macOS a click opens the menu, as every menu bar icon does.
             .with_menu_on_left_click(cfg!(target_os = "macos"))
-            .with_tooltip("rizzy-deck")
+            .with_tooltip(deck_core::APP_NAME)
             .with_icon(image(color)?)
             .build()
             .map_err(|error| fail(&error))?;

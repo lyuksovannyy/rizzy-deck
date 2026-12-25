@@ -97,7 +97,7 @@ impl Section for AudioSettings {
         vec![
             SettingDescriptor::new(Self::NAME, "enabled", "Run the mixer", SettingKind::Toggle)
                 .with_description(
-                    "Off closes every audio device, the microphone included, and removes the deck's \
+                    "Off closes every audio device, the microphone included, and removes its \
                      own devices. Applications that played into a channel play on the real output \
                      again. The soundpad and the virtual microphone are silent.",
                 )

@@ -594,6 +594,116 @@ fn effects_are_added_ordered_switched_and_removed_with_the_keyboard(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn a_removed_effect_comes_back_as_it_was(cx: &mut TestAppContext) {
+    use EffectKind::{Compressor, Gate};
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    let target = ChainTarget::Channel(mixer.id("Microphone"));
+    let slots = || {
+        let audio = &mixer.services().audio;
+        audio.with_chain(target, |chain| chain.slots()).unwrap()
+    };
+    let kinds = || -> Vec<EffectKind> { slots().iter().map(|s| s.effect.kind()).collect() };
+    mixer.click(cx, "Microphone", "effects");
+    mixer.add_effect(cx, "gate");
+    mixer.add_effect(cx, "compressor");
+    // Tuned and switched off, which has to come back, too.
+    let effects = mixer.effects(cx).unwrap();
+    let gate = mixer
+        .services()
+        .audio
+        .with_chain(target, |chain| {
+            let id = chain.nodes()[0].id;
+            chain.set_param(id, "threshold_db", -33.0).unwrap();
+            chain.set_bypassed(id, true).unwrap();
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let before = slots();
+    effects.update(cx, |effects, cx| effects.remove(gate, cx));
+    assert_eq!(kinds(), [Compressor]);
+    act(cx, window, |window, _| {
+        let said = window.find("undo-bar").label().map(str::to_owned);
+        assert!(said.unwrap().contains(Gate.name()));
+    });
+    act(cx, window, |window, cx| window.click("undo-removal", cx));
+    assert_eq!(slots(), before);
+    act(cx, window, |window, _| {
+        assert!(window.try_find("undo-bar").is_none());
+    });
+
+    // From the keyboard, and all of them.
+    press(cx, window, &["delete", "secondary-z"]);
+    assert_eq!(slots(), before);
+    effects.update(cx, |effects, cx| effects.load(&[], cx));
+    assert!(slots().is_empty());
+    press(cx, window, &["secondary-z"]);
+    assert_eq!(slots(), before);
+
+    // The way back does not stay open.
+    press(cx, window, &["delete"]);
+    act(cx, window, |window, _| {
+        window.find("undo-bar");
+    });
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    act(cx, window, |window, _| {
+        assert!(window.try_find("undo-bar").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_removed_effect_of_the_voice_is_one_again(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let voice = cx.update(|cx| VoiceChanger::global(cx));
+    voice.set("Robot").unwrap();
+    let target = ChainTarget::Channel(mixer.id("Microphone"));
+    mixer.click(cx, "Microphone", "effects");
+    mixer.add_effect(cx, "gate");
+    let effects = mixer.effects(cx).unwrap();
+    let before = mixer.chain("Microphone");
+    for at in 0..voice.nodes(target).len() {
+        let id = voice.nodes(target)[at];
+        effects.update(cx, |effects, cx| effects.remove(id, cx));
+        act(cx, mixer.window, |window, cx| {
+            window.click("undo-removal", cx);
+        });
+        assert_eq!(mixer.chain("Microphone"), before);
+        assert_eq!(voice.nodes(target).len(), before.len() - 1);
+    }
+    // All of the voice goes when it is switched off.
+    voice.off().unwrap();
+    assert_eq!(mixer.chain("Microphone").len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_removed_rule_comes_back_to_its_place(cx: &mut TestAppContext) {
+    use deck_routing::RoutingRule;
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let settings = &mixer.services().settings;
+    let rules: Vec<_> = ["Spotify", "Firefox", "Discord"]
+        .map(|name| RoutingRule::playback(name, DeviceRef::Channel("game".into())))
+        .into();
+    settings
+        .update(|config: &mut RoutingConfig| config.rules = rules.clone())
+        .unwrap();
+    mixer.sound.play("Spotify");
+    mixer.show_applications(cx);
+    act(cx, mixer.window, |window, cx| {
+        click_label(window, "Remove the rule for Firefox", cx);
+    });
+    assert_eq!(settings.get::<RoutingConfig>().rules.len(), 2);
+    act(cx, mixer.window, |window, cx| {
+        window.click("undo-removal", cx);
+    });
+    assert_eq!(settings.get::<RoutingConfig>().rules, rules);
+}
+
+#[gpui_kit::test]
 fn settings_are_moved_and_typed(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);

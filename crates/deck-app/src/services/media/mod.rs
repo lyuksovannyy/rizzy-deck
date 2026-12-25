@@ -108,7 +108,7 @@ pub enum MediaError {
     #[error("no screen or window is chosen yet")]
     NotChosen,
     /// It is the camera that shows the recorder's picture.
-    #[error("this is the deck's own virtual camera, which would show itself")]
+    #[error("this is the virtual camera of Rizzy Deck, which would show itself")]
     OwnCamera,
     /// The source ended.
     #[error("the source ended")]

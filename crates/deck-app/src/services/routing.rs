@@ -369,7 +369,7 @@ fn failure(action: &str, error: &RoutingError) -> Diagnostic {
              the devices off in Settings.",
         ),
         RoutingError::NameTaken { .. } => {
-            diagnostic.with_fix("Close the other rizzy-deck that uses these devices.")
+            diagnostic.with_fix("Close the other Rizzy Deck that uses these devices.")
         }
         _ => diagnostic,
     }

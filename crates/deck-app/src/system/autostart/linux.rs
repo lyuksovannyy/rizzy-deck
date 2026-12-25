@@ -31,7 +31,7 @@ fn desktop_entry(executable: &Path) -> io::Result<String> {
     Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=rizzy-deck\n\
+         Name=Rizzy Deck\n\
          Comment=Command palette, macros, soundpad, mixer and recorder\n\
          Exec={}\n\
          Terminal=false\n\

@@ -76,7 +76,7 @@ fn inspect(host: &ExtensionHost, folder: &Path) -> Result<Inspected, String> {
     let old = host.extension(&manifest.id);
     if old.as_ref().is_some_and(|old| old.is_builtin()) {
         return Err(format!(
-            "The id \u{201c}{}\u{201d} belongs to an extension that is part of rizzy-deck. \
+            "The id \u{201c}{}\u{201d} belongs to an extension that is part of Rizzy Deck. \
              Give this one another id in its {MANIFEST_FILE}.",
             manifest.id
         ));
@@ -418,7 +418,7 @@ impl ExtensionsPage {
                 "cannot-run",
                 "circle-alert",
                 tokens.danger,
-                "This rizzy-deck cannot run it".into(),
+                "This Rizzy Deck cannot run it".into(),
                 super::developer::NO_SCRIPTS.into(),
             ));
         } else if let Origin::Folder {

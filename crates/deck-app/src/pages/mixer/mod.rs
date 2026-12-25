@@ -25,14 +25,14 @@ use crate::services::{
     AudioNews, AudioSettings, ChainTarget, Diagnostic, ServiceError, ServiceId, Services,
 };
 use crate::shell::page_width;
-use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, PageScaffold, Segmented};
+use crate::theme::{ActiveTokens as _, u};
+use crate::ui::{EmptyState, PageScaffold, Segmented, Unavailable, Weight, page_action};
 use apps::Apps;
 use channels::{Channels, ShowEffects};
 use deck_audio::AudioEvent;
+use deck_core::APP_NAME;
 use deck_sunbird::Event;
 use effects::EffectsView;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use voice_view::VoiceView;
@@ -211,10 +211,7 @@ impl MixerPage {
 
     fn render_down(&self, error: &ServiceError, cx: &Context<Self>) -> AnyElement {
         let button = |label: &'static str| {
-            Button::new("turn-on")
-                .primary()
-                .accessibility_label(label)
-                .child(div().text_size(u(text::BODY)).child(label))
+            page_action("turn-on", label, None, Weight::Main, false, cx)
                 .on_click(cx.listener(|this, _, _, cx| this.turn_on(cx)))
         };
         match error {
@@ -234,12 +231,12 @@ impl MixerPage {
             ServiceError::Stopped(_) => EmptyState::new(
                 Self::ICON,
                 "The mixer has stopped",
-                "Rizzy Deck is closing.",
+                format!("{APP_NAME} is closing."),
             )
             .into_any_element(),
             ServiceError::Unavailable { .. } => {
                 let (title, text) = why(error);
-                EmptyState::new("triangle-alert", title, text)
+                Unavailable::new(title, text)
                     .action(button("Try again"))
                     .into_any_element()
             }
@@ -382,13 +379,9 @@ impl Render for MixerPage {
                 )
             })
             .when(shows_channels, |this| {
-                this.action(Channels::add_button(&self.channels, narrow, cx))
+                this.action(Channels::header_button(&self.channels, narrow, cx))
             })
-            // Last, so that the tabs stay in place when the button before them comes and goes.
-            .map(|this| match narrow {
-                true => this.toolbar(self.tabs(cx)),
-                false => this.action(self.tabs(cx)),
-            })
+            .views(self.tabs(cx))
             .content(
                 div()
                     .size_full()

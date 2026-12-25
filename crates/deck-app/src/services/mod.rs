@@ -456,7 +456,7 @@ impl Services {
         log::error!("{service}: {problem}");
         let problem = format!("{service} did not start: {problem}");
         self.diagnostics.report(
-            Diagnostic::warning(service, "slow", problem).with_fix("Start rizzy-deck again."),
+            Diagnostic::warning(service, "slow", problem).with_fix("Start Rizzy Deck again."),
         );
     }
 
@@ -593,7 +593,7 @@ fn register_microphone(services: &Services) {
     }
     fn adjust(routing: &Routing, delta: f32) -> Result<String, RoutingServiceError> {
         let level = routing.adjust_microphone(delta)?;
-        Ok(format!("Microphone at {:.0}%", level * 100.0))
+        Ok(format!("Microphone at {:.0} %", level * 100.0))
     }
     register(
         "microphone.toggle_mute",

@@ -2,10 +2,10 @@
 
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
-use super::widgets::{IconToggle, Typing, ask_name, confirm, note, report, value_button};
+use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
 use crate::services::{ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
-use crate::ui::icon;
+use crate::ui::{confirm, icon};
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceSelection, Direction, Endpoint, MixId, MixerHandle,
     SoloScope, SourceConfig, StreamState,

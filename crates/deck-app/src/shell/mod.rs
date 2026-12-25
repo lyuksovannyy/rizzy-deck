@@ -60,7 +60,7 @@ impl Global for Shell {}
 /// Sets up the windows and carries out the requests from now on. Opens nothing yet.
 pub fn install(requests: Receiver<Request>, cx: &mut App) {
     main_window::bind_keys(cx);
-    cx.set_app_identity(APP_ID, "rizzy-deck");
+    cx.set_app_identity(APP_ID, deck_core::APP_NAME);
     cx.set_global(Shell {
         main: Slot::Closed,
         palette: Slot::Closed,

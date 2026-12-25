@@ -94,7 +94,7 @@ impl Loopback {
         let negotiated = accept(&actual, config.fps).ok_or_else(|| {
             unavailable(
                 format!(
-                    "{path} is fixed to {}x{} {}, which rizzy-deck cannot write",
+                    "{path} is fixed to {}x{} {}, which Rizzy Deck cannot write",
                     actual.width,
                     actual.height,
                     String::from_utf8_lossy(&actual.pixelformat.to_le_bytes())

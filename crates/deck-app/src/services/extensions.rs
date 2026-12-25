@@ -281,9 +281,9 @@ fn explain(paths: &Paths, error: &ExtError) -> ServiceError {
             ServiceId::Extensions,
             format!("A file named {name} in {folder} is where the {name} folder should be"),
         )
-        .with_fix("Move or delete it, then start rizzy-deck again"),
+        .with_fix("Move or delete it, then start Rizzy Deck again"),
         None => ServiceError::unavailable(ServiceId::Extensions, error).with_fix(format!(
-            "Make sure that {folder} is a folder you can write to, then start rizzy-deck again"
+            "Make sure that {folder} is a folder you can write to, then start Rizzy Deck again"
         )),
     }
 }

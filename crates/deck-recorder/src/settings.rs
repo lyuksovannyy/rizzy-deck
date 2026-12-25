@@ -156,7 +156,7 @@ impl Section for RecorderSettings {
                 "Recordings folder",
                 SettingKind::Path { directory: true },
             )
-            .with_description("Empty for rizzy-deck in your folder for videos.")
+            .with_description("Empty for the folder \"rizzy-deck\" in your folder for videos.")
             .with_keywords(["output", "location", "directory"]),
             new("name_template", "Name of a recording", SettingKind::Text)
                 .with_description(

@@ -179,7 +179,7 @@ pub(super) fn report(list: &[Diagnostic]) -> String {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let mut lines = vec![
         format!(
-            "rizzy-deck {} on {} {} {desktop}",
+            "Rizzy Deck {} on {} {} {desktop}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -581,7 +581,7 @@ mod tests {
         let problem =
             Diagnostic::warning(ServiceId::Audio, "x", "no device").with_fix("Plug it in.");
         let report = report(&[problem]);
-        assert!(report.starts_with("rizzy-deck "));
+        assert!(report.starts_with("Rizzy Deck "));
         assert!(report.ends_with("[warning] Audio mixer: No device.\n  Plug it in."));
     }
 }

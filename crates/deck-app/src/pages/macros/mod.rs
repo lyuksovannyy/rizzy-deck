@@ -26,7 +26,10 @@ use crate::mod_key;
 use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, Keycaps, PageScaffold, ROW_INSET, Switch, icon};
+use crate::ui::{
+    EmptyState, Keycaps, PageScaffold, ROW_INSET, Removed, SearchField, Switch, Unavailable,
+    UndoBar, Weight, icon, page_action,
+};
 use deck_core::platform::Platform;
 use deck_macros::{
     ActiveMacro, AppFilter, ImportReport, Macro, MacroEvent, MacroId, Phase, TriggerMode, pushie,
@@ -35,7 +38,7 @@ use editor::{DragLabel, EditorEvent, drop_mark, mode_text};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -43,7 +46,7 @@ use history::History;
 use look::Words as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use store::{MacroOrder, Writer, Written};
 
 /// The width of the page, in design pixels, below which the list and the editor take turns.
@@ -55,8 +58,6 @@ const ROW: f32 = 36.0;
 const TALL_ROW: f32 = 52.0;
 /// Shortcuts with more keys than this go to the second line.
 const FEW_KEYS: usize = 2;
-/// How long a deleted macro can be brought back.
-const UNDO_DELETE: Duration = Duration::from_secs(10);
 
 actions!(
     macros,
@@ -91,7 +92,6 @@ enum Import {
 struct Deleted {
     makro: Macro,
     index: usize,
-    _forget: Task<()>,
 }
 
 /// The page's view.
@@ -104,7 +104,7 @@ pub struct MacrosPage {
     search: Entity<InputState>,
     active: Vec<ActiveMacro>,
     import: Option<Import>,
-    deleted: Option<Deleted>,
+    deleted: Option<Removed<Deleted>>,
     /// Which macros are not on the disk as they are here, and why.
     unsaved: BTreeMap<MacroId, SharedString>,
     /// What can be undone in the macros that the editor does not show now.
@@ -142,7 +142,7 @@ impl Page for MacrosPage {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
         let writer = cx.global::<Writer>().clone();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search macros\u{2026}"));
+        let search = SearchField::state("macros", window, cx);
         cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
             InputEvent::Change => cx.notify(),
             InputEvent::PressEnter { .. } => {
@@ -490,33 +490,26 @@ impl MacrosPage {
             }
         }
         self.list_focus.focus(window, cx);
-        let forget = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(UNDO_DELETE).await;
-            // Fails when the page is gone.
-            let _ = this.update(cx, |this, cx| {
-                this.forget_deleted();
-                cx.notify();
-            });
-        });
         self.forget_deleted();
-        self.deleted = Some(Deleted {
-            makro,
-            index,
-            _forget: forget,
-        });
+        let gone = Deleted { makro, index };
+        self.deleted = Some(Removed::new(gone, cx, |this, cx| {
+            this.forget_deleted();
+            cx.notify();
+        }));
         cx.notify();
     }
 
     /// Gives up what is left of the macro that was deleted last.
     fn forget_deleted(&mut self) {
         if let Some(deleted) = self.deleted.take() {
-            self.histories.remove(&deleted.makro.id);
+            self.histories.remove(&deleted.what.makro.id);
         }
     }
 
     /// Brings back the macro that was deleted last.
     fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Deleted { makro, index, .. }) = self.deleted.take() {
+        if let Some(deleted) = self.deleted.take() {
+            let Deleted { makro, index } = deleted.what;
             self.add(makro, index, window, cx);
         }
     }
@@ -874,17 +867,11 @@ impl MacrosPage {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div().flex_none().p(u(8.0)).child(
-                    Input::new(&self.search)
-                        .id("macros-search")
-                        .aria_label("Search macros")
-                        .small()
-                        .cleanable(true)
-                        .text_size(u(text::BODY))
-                        .prefix(icon("search", 14.0, tokens.text_tertiary)),
-                ),
-            )
+            .child(div().flex_none().p(u(8.0)).child(SearchField::new(
+                "macros-search",
+                &self.search,
+                "Search macros",
+            )))
             .child(
                 div()
                     .flex_1()
@@ -927,39 +914,6 @@ impl MacrosPage {
                     )
                     .vertical_scrollbar(&self.scroll),
             )
-            .children(self.deleted.as_ref().map(|deleted| {
-                div()
-                    .id("deleted")
-                    .role(Role::Status)
-                    .aria_label(format!("Deleted {}", name_of(&deleted.makro)))
-                    .test_support()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.0))
-                    .pl(u(8.0 + ROW_INSET))
-                    .pr(u(8.0))
-                    .py(u(8.0))
-                    .border_t_1()
-                    .border_color(tokens.separator)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(tokens.text_secondary)
-                            .child(format!("Deleted {}", name_of(&deleted.makro))),
-                    )
-                    .child(
-                        Button::new("restore")
-                            .outline()
-                            .small()
-                            .words("Undo")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.restore(window, cx);
-                            })),
-                    )
-            }))
     }
 
     /// Which macros are not saved, and why.
@@ -1192,18 +1146,20 @@ impl Render for MacrosPage {
         let is_single = page_width(window) < SINGLE_BELOW;
         let status = services.macros.engine().err();
         let is_ready = status.is_none();
-        let new = |id: &'static str, cx: &mut Context<Self>| {
-            Button::new(id)
-                .primary()
-                .small()
-                .icon(icon("plus", 14.0, tokens.on_accent))
-                .words("New macro")
-                .tooltip_with_action("Make a new macro", &New, Some("Macros"))
-                .on_click(cx.listener(|this, _, window, cx| this.create(window, cx)))
+        let new = |cx: &mut Context<Self>| {
+            page_action(
+                "new-macro",
+                "New macro",
+                Some("plus"),
+                Weight::Main,
+                false,
+                cx,
+            )
+            .tooltip_with_action("Make a new macro", &New, Some("Macros"))
+            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx)))
         };
         let import = |id: &'static str, cx: &mut Context<Self>| {
             Button::new(id)
-                .small()
                 .tooltip("Copies the macros in ~/.config/pushie")
                 .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)))
         };
@@ -1231,7 +1187,6 @@ impl Render for MacrosPage {
             page = page.action(
                 Button::new("stop-all")
                     .outline()
-                    .small()
                     .icon(icon("square", 12.0, tokens.text))
                     .words("Stop all")
                     .tooltip("Stop All Macros is also a command that can have a shortcut")
@@ -1248,7 +1203,7 @@ impl Render for MacrosPage {
                 } else {
                     button.words("Import from pushie")
                 })
-                .action(new("new-macro", cx));
+                .action(new(cx));
         }
 
         let content = match status {
@@ -1259,17 +1214,15 @@ impl Render for MacrosPage {
             )
             .into_any_element(),
             Some(error) => {
-                let text = match error {
-                    ServiceError::Unavailable { problem, fix, .. } => {
-                        fix.map_or(problem.clone(), |fix| format!("{problem}\n{fix}"))
-                    }
-                    error => editor::sentence(&error.to_string()),
+                let (problem, fix) = match error {
+                    ServiceError::Unavailable { problem, fix, .. } => (problem, fix),
+                    error => (editor::sentence(&error.to_string()), None),
                 };
-                EmptyState::new("triangle-alert", "Macros are not available", text)
+                Unavailable::new("Macros are not available", problem)
+                    .fix(fix)
                     .action(
                         Button::new("open-folder")
                             .outline()
-                            .small()
                             .words("Open the folder")
                             .on_click(|_, _, cx| {
                                 let folder = Services::global(cx).paths.data_dir.clone();
@@ -1288,7 +1241,7 @@ impl Render for MacrosPage {
                     .flex()
                     .gap(u(8.0))
                     .child(import("import", cx).outline().words("Import from pushie"))
-                    .child(new("new-macro", cx)),
+                    .child(new(cx)),
             )
             .into_any_element(),
             None => {
@@ -1314,6 +1267,15 @@ impl Render for MacrosPage {
         } else {
             Vec::new()
         };
+        let undo_bar = self.deleted.as_ref().map(|deleted| {
+            let name = name_of(&deleted.what.makro);
+            let undo = cx.listener(|this, _, window, cx| this.restore(window, cx));
+            let bar = UndoBar::new(&name, "the macro", undo);
+            bar.on_close(cx.listener(|this, _, _, cx| {
+                this.forget_deleted();
+                cx.notify();
+            }))
+        });
         let on_undo = |redo: bool| {
             move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                 // A text field of its own has its own history.
@@ -1354,10 +1316,12 @@ impl Render for MacrosPage {
             .child({
                 let content = div()
                     .size_full()
+                    .relative()
                     .flex()
                     .flex_col()
                     .children(notices)
-                    .child(div().flex_1().min_h_0().child(content));
+                    .child(div().flex_1().min_h_0().child(content))
+                    .children(undo_bar);
                 if is_alone {
                     content.into_any_element()
                 } else {

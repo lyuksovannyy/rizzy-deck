@@ -363,6 +363,43 @@ impl VoiceChanger {
         Ok(())
     }
 
+    /// Puts an effect back in its place that was removed by hand. One of the voice is one again,
+    /// unless the voice is off by now; then it is an effect as every other.
+    pub fn put_back(
+        &self,
+        target: ChainTarget,
+        at: usize,
+        slot: ChainSlot,
+        of_voice: bool,
+    ) -> Result<NodeId, VoiceError> {
+        let mut state = self.lock();
+        let is_changed = state.saved.applied_to.map(ChainTarget::Channel) == Some(target);
+        let id = self.0.audio.with_chain(target, |chain| {
+            let mut voice = match is_changed {
+                true => adopt(&mut state, chain),
+                false => Vec::new(),
+            };
+            let count = chain.nodes().len();
+            // Every other effect stays in front of those of the voice.
+            let first = (chain.nodes().iter()).position(|node| voice.contains(&node.id));
+            let of_voice = of_voice && is_changed;
+            let at = match first {
+                Some(first) if of_voice => at.clamp(first, count),
+                Some(first) => at.min(first),
+                None => at.min(count),
+            };
+            let id = chain.insert(at, slot).map_err(|_| VoiceError::Full)?;
+            if of_voice {
+                voice.insert(first.map_or(0, |first| at - first), id);
+                state.nodes = Some(voice);
+                adopt(&mut state, chain);
+            }
+            Ok::<_, VoiceError>(id)
+        })??;
+        self.settle(&mut state);
+        Ok(id)
+    }
+
     /// Takes the effects of the voice out of the chain they are in.
     fn take_off(&self, state: &mut State) -> Result<(), VoiceError> {
         if let Some(channel) = state.saved.applied_to

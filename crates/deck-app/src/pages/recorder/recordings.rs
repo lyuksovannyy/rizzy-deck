@@ -7,13 +7,12 @@ use super::text::{ago, bytes, clock, count, track_kind};
 use super::widgets::{PANEL_INSET, Titled as _, Tone, line, note, person_picture};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ROW_INSET, icon};
+use crate::ui::{EmptyState, ROW_INSET, confirm, icon};
 use deck_palette::open::Opener;
 use deck_recorder::RecorderState;
 use deck_sunbird::{SunbirdSettings, avatar_url};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -137,19 +136,10 @@ impl RecorderPage {
             bytes(session.bytes)
         );
         let (page, folder) = (cx.weak_entity(), session.folder.clone());
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (page, folder) = (page.clone(), folder.clone());
-            alert
-                .title(title.clone())
-                .description(text.clone())
-                .confirm()
-                .ok_text("Delete recording")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    // Fails when the window is closing.
-                    let _ = page.update(cx, |page, cx| page.delete_recording(folder.clone(), cx));
-                    true
-                })
+        confirm(title, text, "Delete recording", window, cx, move |_, cx| {
+            let folder = folder.clone();
+            // Fails when the window is closing.
+            let _ = page.update(cx, |page, cx| page.delete_recording(folder, cx));
         });
     }
 

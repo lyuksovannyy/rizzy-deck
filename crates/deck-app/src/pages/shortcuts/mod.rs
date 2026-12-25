@@ -27,7 +27,8 @@ use crate::services::{
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, Segmented, ShortcutField, icon,
+    EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, SearchField, Segmented, ShortcutField,
+    confirm, icon,
 };
 use deck_core::command::{Command, CommandId, Invocation, category};
 use deck_core::paths::HOME_ENV;
@@ -42,7 +43,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -118,7 +119,6 @@ pub struct ShortcutsPage {
     /// Whether the panel about the system is unfolded; until the user decides, when nothing works.
     unfolded: Option<bool>,
     /// Asks whether to reset everything, and has the keyboard then.
-    resetting: Option<FocusHandle>,
     /// Why the desktop's settings did not open.
     remedy_error: Option<SharedString>,
     /// The rows with a field in the order shown, with their index in the scrolled list.
@@ -165,8 +165,7 @@ impl Page for ShortcutsPage {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts\u{2026}"));
+        let search = SearchField::state("shortcuts", window, cx);
         cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.scroll.set_offset(point(px(0.0), px(0.0)));
@@ -223,7 +222,6 @@ impl Page for ShortcutsPage {
             snapshot: None,
             problems: services.diagnostics.list(),
             unfolded: None,
-            resetting: None,
             remedy_error: None,
             shown: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -437,8 +435,23 @@ impl ShortcutsPage {
         }
     }
 
+    fn ask_to_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.weak_entity();
+        confirm(
+            "Reset all shortcuts?",
+            "Every command gets its default shortcut again. Shortcuts of macros, sounds and voices \
+             stay. This cannot be undone.",
+            "Reset all",
+            window,
+            cx,
+            move |window, cx| {
+                // Fails only while the window is being closed.
+                let _ = page.update(cx, |page, cx| page.reset_all(window, cx));
+            },
+        );
+    }
+
     fn reset_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resetting = None;
         self.focus.focus(window, cx);
         let services = Services::global(cx);
         let notice = match services.shortcuts.reset_all() {
@@ -802,7 +815,7 @@ impl ShortcutsPage {
             .into_any_element()
     }
 
-    fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_views(&self, cx: &Context<Self>) -> Segmented {
         let serious = (self.problems.iter())
             .filter(|problem| problem.severity >= Severity::Warning)
             .count();
@@ -811,7 +824,7 @@ impl ShortcutsPage {
             count => format!("Diagnostics ({count})"),
         };
         let page = cx.entity();
-        let views = Segmented::new(
+        Segmented::new(
             "views",
             "View",
             vec!["Shortcuts".into(), diagnostics.into()],
@@ -824,7 +837,10 @@ impl ShortcutsPage {
                 View::Diagnostics
             };
             page.update(cx, |page, cx| page.show(view, cx));
-        });
+        })
+    }
+
+    fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tools = match self.view {
             View::Shortcuts => {
                 let any_chosen = Services::global(cx)
@@ -848,10 +864,7 @@ impl ShortcutsPage {
                 let reset = labeled(Button::new("reset-all").ghost().small(), "Reset all")
                     .disabled(!any_chosen)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let focus = cx.focus_handle();
-                        focus.focus(window, cx);
-                        this.resetting = Some(focus);
-                        cx.notify();
+                        this.ask_to_reset(window, cx);
                     }));
                 vec![only_bound.into_any_element(), reset.into_any_element()]
             }
@@ -870,70 +883,17 @@ impl ShortcutsPage {
         div()
             .w_full()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_x(u(12.0))
-            .gap_y(u(8.0))
-            .child(views)
-            .child(
-                div()
-                    .flex()
-                    .flex_grow_1()
-                    .items_center()
-                    .gap(u(12.0))
-                    .map(|this| {
-                        // On a line of their own they take all of it.
-                        if narrow && self.view == View::Shortcuts {
-                            this.justify_between()
-                        } else {
-                            this.justify_end()
-                        }
-                    })
-                    .children(tools),
-            )
-    }
-
-    fn render_reset(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let focus = self.resetting.as_ref()?;
-        let question = editor::question(
-            "reset-question",
-            "Give every command its default shortcut again? Shortcuts of macros, sounds and \
-             voices stay."
-                .into(),
-            cx,
-        )
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" {
-                cx.stop_propagation();
-                this.keep(window, cx);
-            }
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .gap(u(8.0))
-                .child(
-                    labeled(Button::new("keep").ghost().small(), "Cancel")
-                        .track_focus(focus)
-                        .on_click(cx.listener(|this, _, window, cx| this.keep(window, cx))),
-                )
-                .child(
-                    labeled(Button::new("confirm-reset").primary().small(), "Reset all").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.reset_all(window, cx);
-                        }),
-                    ),
-                ),
-        );
-        let question = question.bg(cx.tokens().raised);
-        Some(div().flex_none().px(u(8.0)).pt(u(8.0)).child(question))
-    }
-
-    fn keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resetting = None;
-        self.focus.focus(window, cx);
-        cx.notify();
+            .gap(u(12.0))
+            .map(|this| {
+                // On a line of their own they take all of it.
+                if narrow && self.view == View::Shortcuts {
+                    this.justify_between()
+                } else {
+                    this.justify_end()
+                }
+            })
+            .children(tools)
     }
 }
 
@@ -1042,7 +1002,7 @@ fn is_narrow(window: &Window) -> bool {
 impl Render for ShortcutsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = is_narrow(window);
-        let (color, hint) = (cx.tokens().text, cx.tokens().text_tertiary);
+        let color = cx.tokens().text;
         let content = match self.view {
             View::Shortcuts => self.render_shortcuts(window, cx),
             View::Diagnostics => {
@@ -1051,30 +1011,20 @@ impl Render for ShortcutsPage {
             }
         };
         let search = (self.view == View::Shortcuts).then(|| {
-            div().w(u(240.0)).min_w(u(120.0)).child(
-                Input::new(&self.search)
-                    .id("shortcuts-search")
-                    .aria_label("Search shortcuts")
-                    .cleanable(true)
-                    .text_size(u(text::BODY))
-                    .prefix(icon("search", 14.0, hint)),
-            )
+            SearchField::new("shortcuts-search", &self.search, "Search shortcuts").in_header()
         });
-        let reset = (self.view == View::Shortcuts)
-            .then(|| self.render_reset(cx))
-            .flatten();
         let title = match self.view {
             View::Shortcuts => Self::TITLE,
             View::Diagnostics => "Diagnostics",
         };
         let scaffold = PageScaffold::new(title)
+            .views(self.render_views(cx))
             .toolbar(self.render_toolbar(narrow, cx))
             .content(
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
-                    .children(reset)
                     .child(div().flex_1().min_h_0().child(content)),
             );
         div()

@@ -8,7 +8,7 @@ use super::text::{item_name, pick};
 use super::widgets::{Titled as _, choice, control_size, toggle_button};
 use crate::services::Media;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, ROW_INSET, Segmented, number};
+use crate::ui::{DISABLED, ROW_INSET, Segmented, number, percent};
 use deck_core::color::Rgb;
 use deck_recorder::{CanvasSize, FitMode, FrameRate, ItemId, Rotation, SceneItem, SourceSpec};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -540,13 +540,13 @@ impl RecorderPage {
                         .accessibility_label("Opacity"),
                 )
                 .into_any_element(),
-            // As wide as "100%", so that nothing moves with the number.
+            // As wide as "100 %", so that nothing moves with the number.
             div()
                 .ml(u(8.0))
                 .w(u(36.0))
                 .text_right()
                 .text_color(tokens.text_secondary)
-                .child(format!("{:.0}%", item.opacity * 100.0))
+                .child(percent(item.opacity.into()))
                 .into_any_element(),
         ];
         let corners = [number(&fields.radius)];

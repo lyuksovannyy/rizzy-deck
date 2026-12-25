@@ -139,7 +139,7 @@ impl Backends {
 }
 
 fn hotkeys() -> HotkeyConfig {
-    let config = HotkeyConfig::new(DESKTOP_ID, "rizzy-deck");
+    let config = HotkeyConfig::new(DESKTOP_ID, deck_core::APP_NAME);
     if std::env::var_os(HOME_ENV).is_some() {
         // The desktop keeps one list of shortcuts per application. A separate instance would
         // replace the list of the usual one.

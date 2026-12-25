@@ -144,7 +144,7 @@ impl RecorderPage {
                 if this.lacks_ffmpeg() {
                     this.services.notify.error(
                         "ffmpeg still does not work",
-                        "If it was installed a moment ago, restart rizzy-deck.",
+                        "If it was installed a moment ago, restart Rizzy Deck.",
                     );
                 } else {
                     this.output.encoders.clear();
@@ -630,10 +630,10 @@ impl RecorderPage {
                     })),
             ),
             field(
-                "Start with rizzy-deck",
+                "Start with Rizzy Deck",
                 Switch::new("replay-on-start")
                     .checked(settings.replay_on_start)
-                    .accessibility_label("Start the replay with rizzy-deck")
+                    .accessibility_label("Start the replay with Rizzy Deck")
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
                         this.change_settings(|settings| settings.replay_on_start = *on, cx);
                     })),

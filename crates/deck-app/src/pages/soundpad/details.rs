@@ -10,7 +10,7 @@ use super::waveform::{Cut, Handle, Picture};
 use crate::services::{BindingId, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon};
+use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, percent};
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
 use deck_soundpad::{
@@ -1176,7 +1176,7 @@ impl Render for SoundDetails {
                         .w(u(44.0))
                         .flex_none()
                         .text_right()
-                        .child(format!("{:.0} %", self.sound.volume * 100.0)),
+                        .child(percent(self.sound.volume.into())),
                 );
             let volume = row("Volume", volume, cx).id("sound-volume").test_support();
             add(Some(Part::Volume), volume.into_any_element());

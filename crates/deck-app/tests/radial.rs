@@ -783,9 +783,9 @@ fn everything_on_the_ring_works_with_the_keyboard(cx: &mut TestAppContext) {
     hand.press("delete");
     assert_eq!(hand.selected(), (None, None));
     assert_eq!(hand.labels()[0], None);
-    hand.click("undo");
+    hand.click("undo-removal");
     assert_eq!(hand.selected(), item(0, "one"));
-    assert!(!hand.act(|window, _| window.try_find("undo").is_some()));
+    assert!(!hand.act(|window, _| window.try_find("undo-removal").is_some()));
 
     hand.click_nth("slot", 0);
     hand.press("escape");

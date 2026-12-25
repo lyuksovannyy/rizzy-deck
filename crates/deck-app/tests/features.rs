@@ -14,6 +14,11 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, Render, TestAppContext,
     Window, div,
 };
+use rizzy_deck::pages::ai::AiPage;
+use rizzy_deck::pages::extensions::ExtensionsPage;
+use rizzy_deck::pages::macros::MacrosPage;
+use rizzy_deck::pages::mixer::MixerPage;
+use rizzy_deck::pages::recorder::RecorderPage;
 use rizzy_deck::pages::shortcuts::ShortcutsPage;
 use rizzy_deck::pages::{Page, PageEntry};
 use rizzy_deck::palette::PaletteView;
@@ -461,4 +466,67 @@ fn a_macro_types_after_the_palette_is_gone(cx: &mut TestAppContext) {
             .events()
             .contains(&SimulatedEvent::Key(Key::H, false))
     });
+}
+
+// What every page has in common.
+
+/// Opens a page, looks at it once `ready` is there, and hands the window to `check`.
+fn on_page<P: Page, R>(
+    app: &mut Headless,
+    ready: &'static str,
+    cx: &mut TestAppContext,
+    check: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    let (_, window) = app.open_page::<P>(cx);
+    settle(cx, ready, |cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(ready).is_some()
+        })
+        .unwrap()
+    });
+    cx.update_window(window, |_, window, cx| check(window, cx))
+        .unwrap()
+}
+
+#[gpui_kit::test]
+fn every_page_that_cannot_work_offers_to_restart(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let backends = Backends {
+        recorder: false,
+        macros: None,
+        ai: None,
+        extensions: None,
+        ..app.backends()
+    };
+    app.run(backends).unwrap();
+    app.install(cx);
+    let requests = app.requests.clone();
+    let restart = |window: &mut Window, cx: &mut App| {
+        window.click("restart", cx);
+        // Before the application itself takes it.
+        assert!((requests.try_iter()).any(|request| matches!(request, Request::Restart)));
+    };
+    on_page::<RecorderPage, _>(&mut app, "unavailable", cx, restart);
+    on_page::<MacrosPage, _>(&mut app, "unavailable", cx, restart);
+    on_page::<ExtensionsPage, _>(&mut app, "unavailable", cx, restart);
+    on_page::<AiPage, _>(&mut app, "unavailable", cx, |window, cx| {
+        window.find("open-settings-file");
+        restart(window, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn the_views_of_a_page_are_always_at_the_same_place(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let at =
+        |id: &'static str| move |window: &mut Window, _: &mut App| window.find(id).bounds().origin;
+    let mixer = on_page::<MixerPage, _>(&mut app, "tabs", cx, at("tabs"));
+    let recorder = on_page::<RecorderPage, _>(&mut app, "recorder-view", cx, at("recorder-view"));
+    let shortcuts = on_page::<ShortcutsPage, _>(&mut app, "views", cx, at("views"));
+    assert_eq!(mixer, recorder);
+    assert_eq!(mixer, shortcuts);
 }

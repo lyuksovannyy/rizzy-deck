@@ -387,21 +387,21 @@ fn unusable(error: &LibraryError) -> ServiceError {
         let (problem, fix) = match in_the_way.filter(|part| !part.is_dir()) {
             Some(file) => (
                 format!("A file is in the way at {}", file.display()),
-                "Move or delete it, then start rizzy-deck again.",
+                "Move or delete it, then start Rizzy Deck again.",
             ),
             None => {
                 let reason = source.to_string();
                 let reason = reason.split(" (os error").next().unwrap_or_default();
                 (
                     format!("The folder {} cannot be made: {reason}", path.display()),
-                    "Make sure that you may write there, then start rizzy-deck again.",
+                    "Make sure that you may write there, then start Rizzy Deck again.",
                 )
             }
         };
         return ServiceError::unavailable(ServiceId::Macros, problem).with_fix(fix);
     }
     ServiceError::unavailable(ServiceId::Macros, error)
-        .with_fix("Make sure that this folder can be used, then start rizzy-deck again.")
+        .with_fix("Make sure that this folder can be used, then start Rizzy Deck again.")
 }
 
 /// The macros of the library, without those that are only tried out.

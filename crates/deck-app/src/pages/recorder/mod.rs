@@ -31,7 +31,7 @@ use self::output::OutputPanel;
 use self::recordings::Recordings;
 use self::stage::{Message, Stage, StageEvent};
 use self::studio::Section;
-use self::undo::{Gone, Undo};
+use self::undo::Gone;
 use self::widgets::{FocusRows, Titled as _};
 use super::Page;
 use crate::bridge;
@@ -40,7 +40,8 @@ use crate::services::{
     Diagnostic, DialogHold, Media, MediaSource, Request, ServiceError, ServiceId, Services,
 };
 use crate::theme::{ActiveTokens as _, text as size, u};
-use crate::ui::{EmptyState, PageScaffold};
+use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable};
+use deck_core::APP_NAME;
 use deck_core::command::CommandId;
 use deck_core::media::SourceId;
 use deck_core::platform::Platform;
@@ -125,7 +126,7 @@ pub struct RecorderPage {
     problems: Vec<Diagnostic>,
     /// The global shortcuts of the recorder's commands, as the user reads them.
     shortcuts: HashMap<&'static str, String>,
-    undo: Option<Undo>,
+    undo: Option<Removed<Gone>>,
     renaming: Option<SceneId>,
     scene_name: Entity<InputState>,
     listed: Vec<MediaSource>,
@@ -1045,7 +1046,7 @@ impl RecorderPage {
     }
 
     /// Why there is no studio.
-    fn render_unavailable(&self, error: &ServiceError) -> EmptyState {
+    fn render_unavailable(&self, error: &ServiceError) -> AnyElement {
         let settings = || {
             Button::new("recorder-settings")
                 .outline()
@@ -1058,30 +1059,29 @@ impl RecorderPage {
         match error {
             ServiceError::Starting(_) => {
                 EmptyState::new(Self::ICON, "The recorder is starting\u{2026}", "")
+                    .into_any_element()
             }
             ServiceError::Unavailable { problem, fix, .. } => {
                 let mut problems = self.problems.iter();
                 let known = problems.find(|problem| problem.service == ServiceId::Recorder);
                 let (problem, fix) =
                     known.map_or((problem, fix), |known| (&known.problem, &known.fix));
-                let text = match fix {
-                    Some(fix) => format!("{problem}\n{fix}"),
-                    None => format!("{problem}\nRestart rizzy-deck to try again."),
-                };
-                EmptyState::new("triangle-alert", "The recorder did not start", text)
+                Unavailable::new("The recorder did not start", problem.clone())
+                    .fix(fix.clone())
                     .action(settings())
+                    .into_any_element()
             }
-            ServiceError::Off(_) => EmptyState::new(
-                "video-off",
+            ServiceError::Off(_) => Unavailable::new(
                 "The recorder is switched off",
-                "Nothing can be recorded until you restart the app.",
+                format!("This run of {APP_NAME} was started without it."),
             )
-            .action(settings()),
-            ServiceError::Stopped(_) => EmptyState::new(
-                "video-off",
+            .action(settings())
+            .into_any_element(),
+            ServiceError::Stopped(_) => Unavailable::new(
                 "The recorder has stopped",
-                "What was being recorded is saved. Restart rizzy-deck to record again.",
-            ),
+                "What was being recorded is saved.",
+            )
+            .into_any_element(),
         }
     }
 }
@@ -1106,7 +1106,7 @@ impl Render for RecorderPage {
         let content = match (&self.recorder, self.view) {
             (_, View::Recordings) => self.render_recordings(window, cx),
             (Ok(_), View::Studio) => self.render_studio(window, cx),
-            (Err(error), View::Studio) => self.render_unavailable(error).into_any_element(),
+            (Err(error), View::Studio) => self.render_unavailable(error),
         };
         let mut scaffold = PageScaffold::new(Self::TITLE);
         if self.recorder.is_ok() {
@@ -1144,6 +1144,7 @@ impl Render for RecorderPage {
             .children(self.render_undo(cx));
         page.child(
             scaffold
+                .views(self.render_views(cx))
                 .toolbar(self.render_toolbar(window, cx))
                 .content(content),
         )

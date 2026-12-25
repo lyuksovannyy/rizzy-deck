@@ -197,7 +197,7 @@ impl MainWindow {
                     .text_size(u(text::BODY))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.text_secondary)
-                    .child("rizzy-deck"),
+                    .child(deck_core::APP_NAME),
             )
     }
 
@@ -374,7 +374,7 @@ pub(super) fn show(cx: &mut App) {
     cx.global_mut::<Shell>().main = Slot::Opening;
     let options = options(cx);
     let opened = cx.open_window(options, |window, cx| {
-        window.set_window_title("rizzy-deck");
+        window.set_window_title(deck_core::APP_NAME);
         theme::follow_system(window);
         window.on_window_should_close(cx, |window, cx| {
             close(window, cx);

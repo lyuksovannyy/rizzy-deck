@@ -258,10 +258,10 @@ fn everything_can_be_reset_at_once(cx: &mut TestAppContext) {
     bind("aaa.one", Some("Ctrl+F2"));
     cx.run_until_parked();
     act(cx, window, |window, cx| window.click("reset-all", cx));
-    act(cx, window, |window, cx| window.click("keep", cx));
+    act(cx, window, |window, cx| window.click("cancel", cx));
     assert_eq!(bound(&app, "aaa.one"), Some(keys("Ctrl+F2")));
     act(cx, window, |window, cx| window.click("reset-all", cx));
-    act(cx, window, |window, cx| window.click("confirm-reset", cx));
+    act(cx, window, |window, cx| window.click("ok", cx));
     assert_eq!(bound(&app, "aaa.one"), Some(keys("Ctrl+F1")));
     assert_eq!(bound(&app, "aaa.two"), Some(keys("Ctrl+F2")));
 

@@ -25,11 +25,10 @@ use crate::mod_key;
 use crate::services::{Prompt, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, PageScaffold, icon};
+use crate::ui::{EmptyState, Named as _, PageScaffold, Unavailable, Weight, icon, page_action};
 use composer::Composer;
 use deck_core::command::{Command, Invocation, category};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -346,7 +345,7 @@ impl AiPage {
         let hub = self.hub.read(cx);
         let session = self.session.read(cx);
         let content = if let Some((problem, fix)) = hub.problem().filter(|_| session.is_blank()) {
-            EmptyState::new("circle-alert", problem, fix).into_any_element()
+            unavailable(problem, fix)
         } else if session.is_blank() {
             let none_ready = !hub.providers().is_empty() && hub.default_provider().is_none();
             if none_ready {
@@ -439,7 +438,7 @@ impl Render for AiPage {
         let mut page = PageScaffold::new(title).long_title();
         if in_providers {
             page = page.action(
-                parts::labeled("ai-done", "Done")
+                page_action("ai-done", "Done", None, Weight::Side, false, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.show_chat(cx))),
             );
         } else {
@@ -452,7 +451,6 @@ impl Render for AiPage {
                 page = page.action(
                     Button::new("ai-show-list")
                         .ghost()
-                        .small()
                         .icon(icon("panel-left", 16.0, color))
                         .toggled(self.list_open)
                         .tooltip(label)
@@ -473,23 +471,15 @@ impl Render for AiPage {
                 .action(
                     Button::new("ai-providers-button")
                         .ghost()
-                        .small()
                         .icon(icon("settings-2", 16.0, color))
                         .tooltip("Providers")
                         .accessibility_label("Providers")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_providers(cx))),
                 )
                 .action({
-                    let button = if single {
-                        Button::new("ai-new")
-                            .ghost()
-                            .small()
-                            .icon(icon("square-pen", 16.0, color))
-                            .accessibility_label("New chat")
-                    } else {
-                        parts::labeled("ai-new", "New Chat").icon(icon("square-pen", 14.0, color))
-                    };
-                    button
+                    // A new chat is there already while nothing was said in it.
+                    let weight = Weight::beside_empty(self.session.read(cx).is_blank());
+                    page_action("ai-new", "New chat", Some("square-pen"), weight, single, cx)
                         .tooltip_with_action("New chat", &NewChat, Some(CONTEXT))
                         .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx)))
                 });
@@ -583,6 +573,22 @@ impl Render for AiPage {
             .text_color(cx.tokens().text)
             .child(page.content(content))
     }
+}
+
+/// What the page says while the service does not run, with the way to the file its settings are in.
+pub(super) fn unavailable(problem: SharedString, fix: SharedString) -> AnyElement {
+    Unavailable::new("AI is not available", problem)
+        .fix(Some(fix).filter(|fix| !fix.is_empty()))
+        .action(
+            Button::new("open-settings-file")
+                .outline()
+                .named("Open settings.toml")
+                .on_click(|_, _, cx| {
+                    let file = Services::global(cx).paths.settings_file();
+                    cx.open_with_system(&file);
+                }),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

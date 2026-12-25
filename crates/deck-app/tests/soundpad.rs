@@ -697,7 +697,7 @@ fn a_broken_library_is_explained(cx: &mut TestAppContext) {
     let text = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.find("soundpad-missing").label().map(str::to_owned)
+            window.find("unavailable").label().map(str::to_owned)
         })
         .unwrap();
     assert!(text.unwrap().contains("library.json"));

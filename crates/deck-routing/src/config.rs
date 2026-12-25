@@ -75,10 +75,10 @@ pub struct RoutingConfig {
     /// records the desktop. Not a setting: it exists while somebody records from it.
     #[serde(skip)]
     pub desktop_device: bool,
-    /// The default output while the deck runs.
+    /// The default output while Rizzy Deck runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_sink: Option<DeviceRef>,
-    /// The default input while the deck runs.
+    /// The default input while Rizzy Deck runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_source: Option<DeviceRef>,
     /// Put the previous defaults back on exit.
@@ -239,10 +239,10 @@ impl Section for RoutingConfig {
         let toggle = |key, title| new(key, title, SettingKind::Toggle);
         vec![
             toggle("enabled", "Virtual audio devices")
-                .with_description("Create the deck's audio devices and apply routing rules.")
+                .with_description("Create the audio devices of Rizzy Deck and apply routing rules.")
                 .with_keywords(["sink", "wave link", "routing"]),
             new("device_prefix", "Device name", SettingKind::Text)
-                .with_description("What the names of the deck's devices start with."),
+                .with_description("What the names of these devices start with."),
             new("channels", "Mixer channels", SettingKind::List)
                 .with_description("Each channel is an output that applications can play into."),
             toggle("stream_device", "Stream output")
@@ -279,12 +279,12 @@ impl Section for RoutingConfig {
                 .with_description("Give the virtual microphone to every application that records.")
                 .with_keywords(["auto streaming"]),
             new("default_sink", "Default output", SettingKind::Text).with_description(
-                "The default output while the deck runs, such as channel:system.",
+                "The default output while Rizzy Deck runs, such as channel:system.",
             ),
             new("default_source", "Default input", SettingKind::Text)
-                .with_description("The default input while the deck runs, such as microphone."),
+                .with_description("The default input while Rizzy Deck runs, such as microphone."),
             toggle("restore_defaults", "Restore defaults on exit")
-                .with_description("Put the previous default devices back when the deck quits."),
+                .with_description("Put the previous default devices back when Rizzy Deck quits."),
         ]
     }
 }

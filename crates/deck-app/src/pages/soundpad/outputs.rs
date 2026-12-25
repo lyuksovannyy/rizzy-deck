@@ -5,7 +5,7 @@ use super::level;
 use super::look::Named as _;
 use crate::services::{Request, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::icon;
+use crate::ui::{icon, percent};
 use deck_audio::{DeviceSelection, Endpoint, MixId, StreamState};
 use deck_routing::{DeckDevice, RoutingConfig};
 use deck_soundpad::{SoundpadSettings, Target};
@@ -397,10 +397,6 @@ impl Volumes {
                     .child(percent(volume.read(cx))),
             )
     }
-}
-
-fn percent(level: f64) -> String {
-    format!("{:.0} %", level * 100.0)
 }
 
 /// Says what is wrong, and what helps.

@@ -4,18 +4,16 @@ use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
 use super::meter::MeterView;
 use super::strip::{self, Strip, StripEvent, StripState, active_effects, source_name, sources};
-use super::widgets::{ask_name, report, text_button};
+use super::widgets::{ask_name, report};
 use crate::bridge;
 use crate::services::{ChainTarget, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, icon};
+use crate::ui::{EmptyState, Weight, icon, page_action};
 use deck_audio::{
     ChannelConfig, ChannelId, Endpoint, Meters, MixId, MixerConfig, MixerHandle, SoloScope,
     SourceConfig,
 };
 use deck_sunbird::DiscordSource;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -321,21 +319,31 @@ impl Channels {
     }
 
     /// The button that adds a channel.
-    pub fn add_button(this: &Entity<Self>, compact: bool, cx: &App) -> impl IntoElement + use<> {
+    pub fn add_button(
+        this: &Entity<Self>,
+        weight: Weight,
+        compact: bool,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let weak = this.downgrade();
-        let button = match compact {
-            true => Button::new("add-channel")
-                .outline()
-                .small()
-                .icon(icon("plus", 14.0, cx.tokens().text_secondary))
-                .tooltip("Add channel")
-                .accessibility_label("Add channel"),
-            false => text_button("add-channel", Some("plus"), "Add channel", cx),
-        };
+        let button = page_action(
+            "add-channel",
+            "Add channel",
+            Some("plus"),
+            weight,
+            compact,
+            cx,
+        );
         button.dropdown_menu(move |menu, _, cx| match weak.upgrade() {
             Some(this) => Self::add_menu(&this, menu, cx),
             None => menu,
         })
+    }
+
+    /// The same for the header of the page, where it steps back while the empty page has it.
+    pub fn header_button(this: &Entity<Self>, compact: bool, cx: &App) -> impl IntoElement + use<> {
+        let weight = Weight::beside_empty(this.read(cx).is_bare(cx));
+        Self::add_button(this, weight, compact, cx)
     }
 
     fn add_menu(this: &Entity<Self>, menu: PopupMenu, cx: &mut Context<PopupMenu>) -> PopupMenu {
@@ -441,7 +449,7 @@ impl Channels {
                 "Add a channel for your microphone, or one that applications play into, to set \
                      what you hear and what your stream gets.",
             )
-            .action(Self::add_button(&cx.entity(), false, cx)),
+            .action(Self::add_button(&cx.entity(), Weight::Main, false, cx)),
         )
     }
 

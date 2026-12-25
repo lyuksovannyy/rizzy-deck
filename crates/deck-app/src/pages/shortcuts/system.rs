@@ -83,7 +83,7 @@ pub(super) fn explain(status: &HotkeyStatus, separate: bool) -> Situation {
                 state: State::Off,
                 text: "Not used by this window: it runs from a folder of its own \
                        (RIZZY_DECK_HOME), and the desktop keeps one list of shortcuts for the \
-                       usual rizzy-deck."
+                       usual Rizzy Deck."
                     .into(),
                 remedy: None,
             },
@@ -195,7 +195,7 @@ fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
         BackendKind::WindowsHook => (
             "Windows input hook",
             "Used for mouse buttons, for single modifier keys and for recording. It does not work \
-             while an app that runs as administrator is in front, unless rizzy-deck runs as \
+             while an app that runs as administrator is in front, unless Rizzy Deck runs as \
              administrator, too.",
             None,
         ),
@@ -209,7 +209,7 @@ fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
             "Input Monitoring",
             "With this permission, mouse buttons and media keys work as shortcuts, and macros can \
              be recorded. To keep keys from other apps while you record a shortcut, allow \
-             rizzy-deck under Accessibility as well.",
+             Rizzy Deck under Accessibility as well.",
             Some(Remedy::InputMonitoring),
         ),
     };

@@ -4,14 +4,14 @@ use super::SoundpadPage;
 use super::grid::DraggedPad;
 use super::look::{pad_paint, picture};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{icon, step};
+use crate::ui::{confirm, icon, step};
 use deck_core::color::Rgb;
 use deck_soundpad::{Board, BoardId, SoundIcon};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::*;
 
 /// The most pads per row that can be chosen.
@@ -221,9 +221,9 @@ impl SoundpadPage {
                 "This also deletes {sounds}. Files that were linked instead of copied stay where they are. This cannot be undone."
             ),
             "Delete board",
-            delete,
             window,
             cx,
+            move |_, _| delete(),
         );
     }
 
@@ -527,30 +527,4 @@ fn board_menu(
         })
         .danger(),
     )
-}
-
-/// Asks before something that cannot be undone.
-pub(super) fn confirm(
-    title: impl Into<SharedString>,
-    text: impl Into<SharedString>,
-    ok: &'static str,
-    act: impl Fn() + 'static,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let (title, text) = (title.into(), text.into());
-    let act = std::rc::Rc::new(act);
-    window.open_alert_dialog(cx, move |dialog, _, _| {
-        let act = act.clone();
-        dialog
-            .confirm()
-            .title(title.clone())
-            .description(text.clone())
-            .ok_text(ok)
-            .ok_variant(ButtonVariant::Danger)
-            .on_ok(move |_, _, _| {
-                act();
-                true
-            })
-    });
 }
