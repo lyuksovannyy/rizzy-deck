@@ -2048,6 +2048,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "deck-radial"
+version = "0.1.0"
+dependencies = [
+ "deck-core",
+ "env_logger",
+ "evdev",
+ "flume",
+ "libc",
+ "log",
+ "parking_lot",
+ "rustix",
+ "serde",
+ "signal-hook-registry",
+ "tempfile",
+ "thiserror 2.0.24",
+ "windows-sys 0.61.2",
+ "x11rb",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "deck-recorder"
 version = "0.1.0"
 dependencies = [
@@ -8513,6 +8534,7 @@ dependencies = [
  "deck-macros",
  "deck-math",
  "deck-palette",
+ "deck-radial",
  "deck-recorder",
  "deck-routing",
  "deck-soundpad",
@@ -8538,6 +8560,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tray-icon",
  "ureq",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
