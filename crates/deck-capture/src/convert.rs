@@ -615,6 +615,23 @@ mod tests {
         (size, out)
     }
 
+    /// At 60 pictures per second there are 16.7 ms for each, at 120 half of that. Run it with
+    /// `-- --ignored --nocapture`, also with `--release`.
+    #[test]
+    #[ignore = "measures time"]
+    fn the_time_for_the_picture_of_a_screen() {
+        let size = Size::new(3440, 1440);
+        let data = vec![7; size.pixels() as usize * 4];
+        let image = RawImage::packed(&data, size, Layout::Bgrx);
+        let mut out = Vec::new();
+        to_bgra(&image, None, &mut out).unwrap();
+        let begin = std::time::Instant::now();
+        for _ in 0..20 {
+            to_bgra(&image, None, &mut out).unwrap();
+        }
+        println!("{:?} for {size}", begin.elapsed() / 20);
+    }
+
     #[test]
     fn stride_padding_never_reaches_the_frame() {
         let rows = [

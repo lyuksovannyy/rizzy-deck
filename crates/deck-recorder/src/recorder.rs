@@ -990,12 +990,14 @@ impl Control {
             Some(call) => call_folder(&output, call)?,
             None => output,
         };
-        let scene = self
-            .shared
-            .scenes
-            .lock()
-            .active_scene()
-            .map(|scene| scene.name.clone());
+        // Split mode has nothing of a scene.
+        let scene = match self.setup.mode {
+            RecorderMode::Standard => {
+                let scenes = self.shared.scenes.lock();
+                scenes.active_scene().map(|scene| scene.name.clone())
+            }
+            RecorderMode::Split => None,
+        };
         let context = NameContext {
             unix_ms: unix_ms(),
             kind: kind.to_owned(),

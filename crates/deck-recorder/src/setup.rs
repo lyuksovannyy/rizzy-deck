@@ -160,7 +160,8 @@ impl IsoSource {
         }
     }
 
-    pub(crate) fn kind(&self) -> TrackKind {
+    /// What its file will be.
+    pub fn kind(&self) -> TrackKind {
         match &self.media {
             IsoMedia::Video { source, .. } => TrackKind::of(source.kind()),
             IsoMedia::Audio { kind, .. } => TrackKind::of(*kind),
