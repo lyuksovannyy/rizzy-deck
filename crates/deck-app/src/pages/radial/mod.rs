@@ -15,8 +15,8 @@ mod view;
 use super::Page;
 use crate::bridge;
 use crate::services::radial::OWNER;
-use crate::services::{BindingId, ServiceId, Services};
-use crate::ui::{Removed, ShortcutField, ShortcutFieldEvent};
+use crate::services::{BindingId, ServiceError, ServiceId, Services};
+use crate::ui::{Removed, SearchField, ShortcutField, ShortcutFieldEvent};
 use choices::Action;
 use deck_core::color::Rgb;
 use deck_core::command::Invocation;
@@ -96,7 +96,7 @@ struct RemovedItem {
 pub struct RadialPage {
     library: Arc<RadialLibrary>,
     /// Why there are no menus to edit, if the service does not run.
-    problem: Option<SharedString>,
+    problem: Option<ServiceError>,
     /// Of the library.
     changes: Option<Task<()>>,
     menu: Option<MenuId>,
@@ -170,7 +170,7 @@ impl Page for RadialPage {
             page_name: field("Name of the page", window, cx),
             label: field("Label", window, cx),
             arguments: field("None", window, cx),
-            search: field("Search", window, cx),
+            search: SearchField::state("actions", window, cx),
             size: cx.new(|_| {
                 SliderState::new()
                     .min(0.6)
@@ -383,7 +383,7 @@ impl RadialPage {
                     ));
                 }
             }
-            Err(error) => self.problem = Some(error.to_string().into()),
+            Err(error) => self.problem = Some(error),
         }
         self.refresh(cx);
     }
@@ -471,7 +471,12 @@ impl RadialPage {
         self.panel = panel;
         self.is_sheet = panel != Panel::Menu;
         if matches!(panel, Panel::Actions | Panel::Icons) {
+            let placeholder = match panel {
+                Panel::Icons => "Search icons\u{2026}",
+                _ => "Search actions\u{2026}",
+            };
             self.fields.search.update(cx, |search, cx| {
+                search.set_placeholder(placeholder, window, cx);
                 search.set_value("", window, cx);
                 search.focus(window, cx);
             });

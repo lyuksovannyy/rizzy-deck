@@ -4,12 +4,13 @@ use super::choices;
 use super::ring::{self, Look, Motion, Part, symbol};
 use super::{COLUMNS, Field, Panel, RadialPage, arguments_form, next_choice, page_name, size_of};
 use crate::pages::Page as _;
-use crate::services::{Request, ServiceId, Services};
+use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
-    DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, SectionHeader, Segmented,
-    Swatches, Switch, UndoBar, Weight, color_button, confirm, icon, page_action, percent,
+    DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, SearchField, SectionHeader,
+    Segmented, Swatches, Switch, Unavailable, UndoBar, Weight, color_button, confirm, icon,
+    page_action, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -1420,12 +1421,7 @@ impl RadialPage {
             .capture_action(self.moves::<MovePageUp>("pageup", count, columns, cx))
             .capture_action(self.moves::<MovePageDown>("pagedown", count, columns, cx))
             .child(self.panel_header(title, true, cx))
-            .child(
-                Input::new(&self.fields.search)
-                    .id("search")
-                    .aria_label(title)
-                    .text_size(u(text::BODY)),
-            )
+            .child(SearchField::new("search", &self.fields.search, title))
             .child(if count == 0 {
                 div()
                     .p(u(12.0))
@@ -1626,13 +1622,26 @@ impl Render for RadialPage {
             });
         }
         let page = PageScaffold::new(Self::TITLE);
-        if let Some(problem) = &self.problem {
-            let empty = EmptyState::new(
-                Self::ICON,
-                "Radial menus are not available",
-                problem.clone(),
-            );
-            return page.content(empty);
+        match &self.problem {
+            None => {}
+            Some(ServiceError::Starting(_)) => {
+                let starting = EmptyState::new(
+                    Self::ICON,
+                    "Radial menus are starting",
+                    "This takes a moment.",
+                );
+                return page.content(starting);
+            }
+            Some(problem) => {
+                let (text, fix) = match problem {
+                    ServiceError::Unavailable { problem, fix, .. } => {
+                        (problem.clone(), fix.clone())
+                    }
+                    other => (sentence(&other.to_string()), None),
+                };
+                let title = "Radial menus are not available";
+                return page.content(Unavailable::new(title, text).fix(fix));
+            }
         }
         let Some(menu) = self.menu().cloned() else {
             return page.content(self.first_use(cx));
