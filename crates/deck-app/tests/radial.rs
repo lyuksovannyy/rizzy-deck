@@ -1,0 +1,945 @@
+//! Radial menus: the service over a pretended mouse, the overlay and the editor.
+
+use deck_core::command::{Command, Invocation};
+use deck_core::flume::Receiver;
+use deck_core::keys::Key;
+use deck_core::serde_json::json;
+use deck_core::shortcut::{Shortcut, Trigger};
+use deck_radial::capture::{CaptureError, LostReason, PointerEvent};
+use deck_radial::{
+    Activation, CaptureMode, CloseReason, Located, MenuId, OpenAt, Point, RadialItem, RadialMenu,
+    RadialPage, RadialSettings, Rect, Screen, SessionEvent,
+};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::slider::{SliderEvent, SliderValue};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
+use rizzy_deck::pages::radial::overlay::OverlayView;
+use rizzy_deck::pages::radial::{Panel, RadialPage as Editor};
+use rizzy_deck::services::headless::{Headless, settle};
+use rizzy_deck::services::radial::{OpenMenu, RadialNews};
+use rizzy_deck::services::{Request, ServiceError, ServiceId};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+/// Longer than a menu has to be held to pick something.
+const HOLD: Duration = Duration::from_millis(130);
+
+fn soon(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < until, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn invoked(app: &Headless) -> Vec<Invocation> {
+    let requests = app.requests.try_iter();
+    requests
+        .filter_map(|request| match request {
+            Request::Invoke(invocation) => Some(invocation),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two pages: "one" above and "two" below on the first, "three" above on the second.
+fn add_menu(app: &Headless, activation: Activation) -> MenuId {
+    for id in ["test.one", "test.two", "test.three"] {
+        let handler = Arc::new(|_: &Invocation| Ok(()));
+        app.services
+            .commands
+            .register(Command::new(id, id), handler);
+    }
+    let item = |name: &str| RadialItem::new(name, Invocation::new(format!("test.{name}")));
+    let mut menu = RadialMenu::new("Main");
+    menu.shortcut = Some("Ctrl+Alt+R".parse::<Shortcut>().unwrap());
+    menu.activation = activation;
+    let first = menu.initial_page.clone();
+    let second = RadialPage::new("More");
+    let store = app.services.radial.store().unwrap();
+    store
+        .edit(|library| {
+            let id = library.add_menu(menu)?;
+            let second = library.add_page(&id, second, None)?;
+            library.add_item(&first, Some(0), item("one"))?;
+            library.add_item(&first, Some(4), item("two"))?;
+            library.add_item(&first, Some(2), item("missing"))?;
+            library.add_item(&second, Some(0), item("three"))?;
+            Ok(id)
+        })
+        .unwrap()
+}
+
+fn start(folder: &std::path::Path, activation: Activation) -> (Headless, MenuId, String) {
+    let app = Headless::start(folder).unwrap();
+    let menu = add_menu(&app, activation);
+    let binding = format!("radial:{menu}");
+    let has = |bound: &[deck_hotkeys::HotkeySpec]| bound.iter().any(|spec| spec.id == binding);
+    assert!(app.keys.wait_for(has));
+    soon("opening the capture", || app.radial.pointer().is_some());
+    (app, menu, binding)
+}
+
+fn opened(news: &Receiver<RadialNews>) -> OpenMenu {
+    match news.recv_timeout(PATIENCE) {
+        Ok(RadialNews::Opened(opened)) => *opened,
+        other => panic!("{other:?} instead of a menu"),
+    }
+}
+
+fn next(news: &Receiver<RadialNews>) -> RadialNews {
+    news.recv_timeout(PATIENCE).unwrap()
+}
+
+#[test]
+fn holding_the_shortcut_opens_turns_and_picks() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _, binding) = start(folder.path(), Activation::Hold);
+    let hand = app.radial.pointer().unwrap();
+    let screen = Screen {
+        name: "DP-1".into(),
+        bounds: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+    };
+    let at = Located {
+        pointer: Point::new(300.0, 200.0),
+        screen: Some(screen.clone()),
+    };
+    app.radial.put_pointer(Some(at));
+    let news = app.services.radial.news();
+
+    app.keys.press(&binding);
+    let menu = opened(&news);
+    assert!(hand.is_captured());
+    assert!(!menu.needs_pointer);
+    assert_eq!((menu.page, menu.highlighted), (0, None));
+    assert_eq!(menu.placement.center, Some(Point::new(300.0, 200.0)));
+    assert_eq!(menu.placement.screen, Some(screen));
+    // Its command does not exist.
+    let slots = &menu.menu.pages[0].slots;
+    assert!(!slots.get(2).unwrap().enabled && slots.get(0).unwrap().enabled);
+
+    hand.send(PointerEvent::Moved(Point::new(0.0, 90.0)));
+    assert_eq!(next(&news), RadialNews::Highlight(Some(4)));
+    hand.send(PointerEvent::Scrolled { dx: 0.0, dy: 1.0 });
+    let page = RadialNews::Page {
+        index: 1,
+        direction: 1,
+    };
+    assert_eq!(next(&news), page);
+    assert_eq!(next(&news), RadialNews::Highlight(None));
+    hand.send(PointerEvent::Moved(Point::new(0.0, -200.0)));
+    assert_eq!(next(&news), RadialNews::Highlight(Some(0)));
+    // The same slot has an item on the other page, and stays highlighted.
+    for (index, direction) in [(0, -1), (1, 1)] {
+        let dy = f64::from(direction);
+        hand.send(PointerEvent::Scrolled { dx: 0.0, dy });
+        assert_eq!(next(&news), RadialNews::Page { index, direction });
+        assert_eq!(next(&news), RadialNews::Highlight(Some(0)));
+    }
+    std::thread::sleep(HOLD);
+    app.keys.release(&binding);
+    assert_eq!(next(&news), RadialNews::Closed(CloseReason::Picked));
+    assert!(!hand.is_captured());
+    assert_eq!(invoked(&app), [Invocation::new("test.three")]);
+}
+
+/// Taking the mouse can take longer than a press or a flick.
+#[test]
+fn a_slow_capture_changes_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _, binding) = start(folder.path(), Activation::Hold);
+    let hand = app.radial.pointer().unwrap();
+    hand.delay(Duration::from_millis(250));
+
+    // Brushed over the keys while the hand was moving.
+    app.keys.press(&binding);
+    std::thread::sleep(Duration::from_millis(15));
+    hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    std::thread::sleep(Duration::from_millis(15));
+    app.keys.release(&binding);
+    soon("the end of the first", || hand.counts() == (1, 1));
+    assert_eq!(invoked(&app), []);
+
+    // A flick, over before the mouse was taken.
+    app.keys.press(&binding);
+    std::thread::sleep(Duration::from_millis(20));
+    hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    std::thread::sleep(HOLD);
+    app.keys.release(&binding);
+    soon("the end of the second", || hand.counts() == (2, 2));
+    // It runs once the mouse is free.
+    let picked = app.requests.recv_timeout(PATIENCE);
+    let one = Invocation::new("test.one");
+    assert!(matches!(picked, Ok(Request::Invoke(run)) if run == one));
+}
+
+/// The main thread hangs while somebody turns the pointer in circles.
+#[test]
+fn the_end_of_a_menu_is_never_lost() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, id, _) = start(folder.path(), Activation::Tap);
+    let hand = app.radial.pointer().unwrap();
+    let news = app.services.radial.news();
+    app.services.radial.open(&id, None).unwrap();
+    opened(&news);
+    for turn in 0..2000 {
+        let y = if turn % 2 == 0 { -90.0 } else { 180.0 };
+        hand.send(PointerEvent::Moved(Point::new(0.0, y)));
+        hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    }
+    app.services.radial.cancel().unwrap();
+    soon("letting go", || !hand.is_captured());
+    let all: Vec<_> = news.try_iter().collect();
+    assert!(all.len() > 1000, "{}", all.len());
+    let last = RadialNews::Closed(CloseReason::Cancelled);
+    assert_eq!(all.last(), Some(&last));
+}
+
+#[test]
+fn commands_open_turn_and_close() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, id, _) = start(folder.path(), Activation::Hold);
+    let commands = &app.services.commands;
+    let news = app.services.radial.news();
+    let run = |command: &str, args| commands.invoke(&Invocation::with_args(command, args));
+
+    run("radial.open", json!({ "menu": "main", "page": "more" })).unwrap();
+    let menu = opened(&news);
+    // Nobody holds a key, so it waits for a click.
+    assert_eq!(menu.menu.activation, Activation::Tap);
+    assert_eq!((menu.page, &menu.menu.id), (1, &id));
+    // The desktop did not say where the pointer is.
+    assert_eq!(menu.placement, Default::default());
+    commands
+        .invoke(&Invocation::new("radial.previous_page"))
+        .unwrap();
+    assert!(matches!(next(&news), RadialNews::Page { index: 0, .. }));
+    assert_eq!(next(&news), RadialNews::Highlight(None));
+    commands.invoke(&Invocation::new("radial.cancel")).unwrap();
+    assert_eq!(next(&news), RadialNews::Closed(CloseReason::Cancelled));
+
+    let own = format!("radial.open.{id}");
+    soon("the command of the menu", || commands.get(&own).is_some());
+    commands.invoke(&Invocation::new(own.as_str())).unwrap();
+    assert_eq!(opened(&news).page, 0);
+    // Escape goes to the focused application, and we hear it as well.
+    // Listening starts a moment after the menu opened.
+    soon("closing with Escape", || {
+        app.keys.raw(Trigger::Key(Key::Escape), true);
+        match news.recv_timeout(Duration::from_millis(20)) {
+            Ok(news) => news == RadialNews::Closed(CloseReason::Cancelled),
+            Err(_) => false,
+        }
+    });
+    assert!(!app.radial.pointer().unwrap().is_captured());
+
+    let error = run("radial.open", json!({ "menu": "other" })).unwrap_err();
+    assert!(error.to_string().contains("\"other\""), "{error}");
+    assert!(run("radial.open", json!({ "page": "other" })).is_err());
+    assert!(run("radial.open", json!({ "menus": "Main" })).is_err());
+
+    let store = app.services.radial.store().unwrap();
+    store.edit(|library| library.remove_menu(&id)).unwrap();
+    soon("removing the command", || commands.get(&own).is_none());
+    assert!(run("radial.open", json!(null)).is_err());
+}
+
+#[test]
+fn a_captured_mouse_always_comes_back() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, id, binding) = start(folder.path(), Activation::Hold);
+    let hand = app.radial.pointer().unwrap();
+    let news = app.services.radial.news();
+
+    // Taken away by the watchdog.
+    app.keys.press(&binding);
+    opened(&news);
+    hand.lose(LostReason::Watchdog);
+    assert_eq!(next(&news), RadialNews::Closed(CloseReason::CaptureLost));
+    app.keys.release(&binding);
+
+    // The shortcut disappears while it is held: the hotkeys report that as a release.
+    app.keys.press(&binding);
+    opened(&news);
+    assert!(hand.is_captured());
+    app.services
+        .settings
+        .update::<RadialSettings>(|radial| radial.enabled = false)
+        .unwrap();
+    assert!(matches!(next(&news), RadialNews::Closed(_)));
+    soon("letting go", || !hand.is_captured());
+    app.services
+        .settings
+        .update::<RadialSettings>(|radial| radial.enabled = true)
+        .unwrap();
+    soon("a new capture", || app.radial.options().len() == 2);
+
+    // Quitting while a menu is open.
+    let hand = app.radial.pointer().unwrap();
+    app.services.radial.open(&id, None).unwrap();
+    opened(&news);
+    assert!(hand.is_captured());
+    assert!(app.services.shutdown().iter().all(|step| step.in_time));
+    assert!(!hand.is_captured());
+    assert_eq!(next(&news), RadialNews::Closed(CloseReason::Cancelled));
+    assert_eq!(
+        app.services.radial.open(&id, None),
+        Err(ServiceError::Stopped(ServiceId::Radial))
+    );
+}
+
+#[test]
+fn without_a_capture_the_overlay_reports_the_pointer() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, id, _) = start(folder.path(), Activation::Tap);
+    let hand = app.radial.pointer().unwrap();
+    hand.fail_with(Some(CaptureError::NoMouse(Vec::new())));
+    let news = app.services.radial.news();
+    app.services.radial.open(&id, None).unwrap();
+    let menu = opened(&news);
+    assert!(menu.needs_pointer);
+    let problems = app.services.diagnostics.of(ServiceId::Radial);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].problem.contains("mouse"), "{problems:?}");
+
+    let radial = &app.services.radial;
+    radial.report(
+        menu.session,
+        SessionEvent::PointerAt(Point::new(0.0, -10.0)),
+    );
+    radial.report(
+        menu.session,
+        SessionEvent::PointerAt(Point::new(0.0, -90.0)),
+    );
+    // From an overlay that is on its way out.
+    radial.report(menu.session - 1, SessionEvent::Escape);
+    assert_eq!(next(&news), RadialNews::Highlight(Some(0)));
+    std::thread::sleep(HOLD);
+    let left = deck_core::keys::MouseButton::Left;
+    radial.report(menu.session, SessionEvent::ButtonPressed(left));
+    assert_eq!(next(&news), RadialNews::Closed(CloseReason::Picked));
+    assert_eq!(invoked(&app), [Invocation::new("test.one")]);
+
+    // Works again, and says so.
+    hand.fail_with(None);
+    app.services.radial.open(&id, None).unwrap();
+    assert!(!opened(&news).needs_pointer);
+    assert_eq!(app.services.diagnostics.of(ServiceId::Radial), []);
+}
+
+#[test]
+fn settings_apply_to_the_next_menu() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, id, _) = start(folder.path(), Activation::Tap);
+    let news = app.services.radial.news();
+    let pointer = |x| Located::new(Point::new(x, 50.0));
+    app.radial.put_pointer(Some(pointer(10.0)));
+    let set = |change: &dyn Fn(&mut RadialSettings)| {
+        app.services
+            .settings
+            .update::<RadialSettings>(change)
+            .unwrap();
+    };
+    let open = || {
+        app.services.radial.open(&id, None).unwrap();
+        let menu = opened(&news);
+        app.services.radial.cancel().unwrap();
+        next(&news);
+        menu
+    };
+    assert_eq!(open().placement.center, Some(Point::new(10.0, 50.0)));
+    app.radial.put_pointer(Some(pointer(20.0)));
+    set(&|radial| {
+        radial.open_at = OpenAt::LastPosition;
+        radial.size = 2.0;
+        radial.capture = CaptureMode::Off;
+    });
+    soon("a new capture", || {
+        let options = app.radial.options();
+        options.last().map(|options| options.mode) == Some(CaptureMode::Off)
+    });
+    let menu = open();
+    assert_eq!(menu.placement.center, Some(Point::new(10.0, 50.0)));
+    assert_eq!(menu.menu.appearance.radius, 264.0);
+
+    // A menu can have a place of its own.
+    let store = app.services.radial.store().unwrap();
+    store
+        .edit(|library| {
+            library.menu_mut(&id)?.open_at = Some(OpenAt::ScreenCenter);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(open().placement.center, None);
+}
+
+#[test]
+fn a_damaged_library_is_reported_and_left_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let file = app.services.paths.data_dir.join("radial/menus.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{ \"menus\": 7 }").unwrap();
+    let backends = app.backends();
+    app.run(backends).unwrap();
+    assert!(app.services.radial.store().is_err());
+    assert_eq!(app.services.radial.library().menus, []);
+    assert_eq!(app.services.diagnostics.of(ServiceId::Radial).len(), 1);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "{ \"menus\": 7 }");
+}
+
+// The editor.
+
+/// The editor in the main window.
+struct Hand<'a> {
+    app: &'a Headless,
+    cx: &'a mut TestAppContext,
+    page: Entity<Editor>,
+    window: AnyWindowHandle,
+}
+
+impl<'a> Hand<'a> {
+    fn new(app: &'a Headless, cx: &'a mut TestAppContext) -> Self {
+        app.install(cx);
+        let (page, window) = app.open_page::<Editor>(cx);
+        let mut hand = Self {
+            app,
+            cx,
+            page,
+            window,
+        };
+        hand.act(|_, _| {});
+        hand
+    }
+
+    fn act<T>(&mut self, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
+        let result = self
+            .cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                let result = act(window, cx);
+                window.render_frame(cx);
+                result
+            })
+            .unwrap();
+        self.cx.run_until_parked();
+        result
+    }
+
+    fn click(&mut self, id: &'static str) {
+        self.act(|window, cx| window.click(id, cx));
+    }
+
+    /// To the end of the panel, which is longer than the window.
+    fn scroll_down(&mut self) {
+        let far = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(-2000.0));
+        self.act(|window, cx| window.scroll("panel", gpui_kit::ScrollDelta::Pixels(far), cx));
+    }
+
+    fn click_nth(&mut self, id: &'static str, index: usize) {
+        self.act(|window, cx| window.click((id, index), cx));
+    }
+
+    fn drag(&mut self, from: (&'static str, usize), to: (&'static str, usize)) {
+        self.act(|window, cx| window.drag_to(from, to, cx));
+    }
+
+    fn press(&mut self, key: &str) {
+        self.act(|window, cx| window.press(key, cx));
+    }
+
+    /// At this many default radii of the ring to the right of its center, and below it.
+    fn click_ring(&mut self, x: f32, y: f32) {
+        self.act(|window, cx| {
+            let ring = window.find("ring").bounds();
+            let radius = deck_radial::Appearance::default().radius as f32;
+            let place = |along: f32| gpui_kit::px(along * radius);
+            let offset = gpui_kit::point(
+                ring.size.width / 2.0 + place(x),
+                ring.size.height / 2.0 + place(y),
+            );
+            window.click_at("ring", offset, cx);
+        });
+    }
+
+    /// Takes an entry of the menu of the page that is shown. The first is already on it, and disabled ones do not count.
+    fn page_menu(&mut self, entry: usize) {
+        self.click("page-menu");
+        for _ in 0..entry {
+            self.press("down");
+        }
+        self.press("enter");
+    }
+
+    fn selected(&mut self) -> (Option<usize>, Option<String>) {
+        self.see(|editor| (editor.slot(), editor.item().map(|item| item.label.clone())))
+    }
+
+    /// Replaces what is in a field, and leaves it.
+    fn write(&mut self, field: &'static str, text: &str) {
+        self.act(|window, cx| {
+            window.click(field, cx);
+            window.press("ctrl-a", cx);
+            window.input(text, cx);
+            window.press("enter", cx);
+        });
+    }
+
+    fn see<T>(&mut self, look: impl FnOnce(&Editor) -> T) -> T {
+        self.page.read_with(self.cx, |page, _| look(page))
+    }
+
+    /// The labels on the page that is shown, as they are saved.
+    fn labels(&mut self) -> Vec<Option<String>> {
+        let page = self.see(|editor| editor.page().unwrap().id.clone());
+        let library = self.app.services.radial.library();
+        let page = (library.menus.iter()).find_map(|menu| menu.page(&page));
+        let slots = page.unwrap().slots.iter();
+        slots
+            .map(|item| item.map(|item| item.label.clone()))
+            .collect()
+    }
+
+    fn menu(&mut self) -> RadialMenu {
+        let id = self.see(|editor| editor.menu().unwrap().id.clone());
+        self.app
+            .services
+            .radial
+            .library()
+            .menu(&id)
+            .unwrap()
+            .clone()
+    }
+}
+
+fn is_open(cx: &mut TestAppContext) -> bool {
+    overlay_state(cx).is_some()
+}
+
+fn overlay_state(cx: &mut TestAppContext) -> Option<(usize, Option<usize>)> {
+    let overlay = (cx.windows().into_iter()).find_map(|window| window.downcast::<OverlayView>())?;
+    overlay.read_with(cx, |view, _| view.state()).ok()
+}
+
+#[gpui_kit::test]
+fn the_first_menu_is_ready_to_be_changed(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let mut hand = Hand::new(&app, cx);
+    assert!(hand.see(|editor| editor.menu().is_none()));
+
+    hand.click("starter");
+    let menu = hand.menu();
+    let commands = &app.services.commands;
+    let items: Vec<_> = menu
+        .pages
+        .iter()
+        .flat_map(|page| page.slots.items())
+        .collect();
+    assert!(items.len() >= 4);
+    for (_, item) in items {
+        let command = commands.get(item.action.command.as_str());
+        assert!(command.is_some(), "{}", item.action.command);
+        assert!(item.icon.is_some(), "{}", item.label);
+    }
+
+    // Another one, which starts empty.
+    hand.click("add-menu");
+    assert_eq!(hand.menu().name, "New menu");
+    hand.write("Name", "Sounds");
+    assert_eq!(hand.menu().name, "Sounds");
+    hand.scroll_down();
+    hand.click("copy-menu");
+    assert_eq!(hand.menu().name, "Sounds copy");
+    hand.click_nth("menu", 0);
+    assert_eq!(hand.menu().id, menu.id);
+
+    // Deleting asks first.
+    hand.scroll_down();
+    hand.click("delete-menu");
+    assert!(hand.act(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(app.services.radial.library().menus.len(), 3);
+    let page = hand.page.clone();
+    hand.act(|window, cx| {
+        window.close_dialog(cx);
+        page.update(cx, |page, cx| page.delete_menu(&menu.id, cx));
+    });
+    assert_eq!(app.services.radial.library().menus.len(), 2);
+    assert_eq!(hand.menu().name, "Sounds");
+}
+
+#[gpui_kit::test]
+fn a_slot_gets_an_action_a_label_and_an_icon(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+
+    // An empty slot asks what it should do.
+    hand.click_nth("slot", 1);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Actions);
+    hand.act(|window, cx| {
+        window.input("toggle palette", cx);
+        window.press("enter", cx);
+    });
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Item);
+    let item = hand.see(|editor| editor.item().cloned()).unwrap();
+    assert_eq!(item.action, Invocation::new("palette.toggle"));
+    assert_eq!(hand.labels()[1].as_deref(), Some(item.label.as_str()));
+
+    hand.write("Label", "Find");
+    assert_eq!(hand.labels()[1].as_deref(), Some("Find"));
+    // This one takes nothing.
+    assert!(!hand.act(|window, _| window.try_find("Arguments").is_some()));
+    hand.click("action");
+    hand.act(|window, cx| {
+        window.input("open radial menu", cx);
+        window.press("enter", cx);
+    });
+    let args = |hand: &mut Hand| hand.see(|editor| editor.item().unwrap().action.args.clone());
+    hand.write("Arguments", "{\"text\": ");
+    assert_eq!(args(&mut hand), json!(null));
+    hand.write("Arguments", "{\"text\": \"2+2\"}");
+    assert_eq!(args(&mut hand), json!({ "text": "2+2" }));
+
+    hand.click("icon");
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Icons);
+    hand.act(|window, cx| {
+        window.input("rocket", cx);
+        window.press("enter", cx);
+    });
+    assert!(hand.see(|editor| editor.item().unwrap().icon.is_some()));
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Item);
+
+    // Another action keeps the label that was typed.
+    hand.click("action");
+    hand.act(|window, cx| {
+        window.input("test.two", cx);
+        window.press("enter", cx);
+    });
+    let item = hand.see(|editor| editor.item().cloned()).unwrap();
+    assert_eq!(
+        (item.label.as_str(), item.action.command.as_str()),
+        ("Find", "test.two")
+    );
+
+    hand.click("enabled");
+    assert!(!hand.see(|editor| editor.item().unwrap().enabled));
+    hand.click("copy-item");
+    let labels = hand.labels();
+    let copies = labels.iter().flatten().filter(|label| *label == "Find");
+    assert_eq!(copies.count(), 2);
+    hand.click("remove-item");
+    assert_eq!(hand.labels().iter().flatten().count(), 4);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+}
+
+#[gpui_kit::test]
+fn items_and_pages_are_moved_with_the_mouse(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let at = |labels: &[Option<String>], slot: usize| labels[slot].clone().unwrap_or_default();
+
+    hand.drag(("slot", 0), ("slot", 4));
+    let labels = hand.labels();
+    assert_eq!(
+        (at(&labels, 0).as_str(), at(&labels, 4).as_str()),
+        ("two", "one")
+    );
+    assert_eq!(hand.see(|editor| editor.slot()), Some(4));
+    hand.drag(("slot", 4), ("slot", 3));
+    let labels = hand.labels();
+    assert_eq!(
+        (at(&labels, 3).as_str(), at(&labels, 4).as_str()),
+        ("one", "")
+    );
+
+    // Onto the other page, which is then shown.
+    hand.drag(("slot", 3), ("page", 1));
+    let labels = hand.labels();
+    assert_eq!(
+        (at(&labels, 0).as_str(), at(&labels, 1).as_str()),
+        ("three", "one")
+    );
+    assert_eq!(
+        hand.see(|editor| editor.page().unwrap().name.clone()),
+        "More"
+    );
+
+    hand.act(|window, cx| window.double_click(("page", 1usize), cx));
+    hand.act(|window, cx| {
+        window.input("Extras", cx);
+        window.press("enter", cx);
+    });
+    // Rename, initial, left, copy, delete.
+    hand.page_menu(1);
+    let menu = hand.menu();
+    assert_eq!(menu.pages[1].name, "Extras");
+    assert_eq!(menu.initial_page, menu.pages[1].id);
+    hand.page_menu(1);
+    assert_eq!(hand.menu().pages[0].name, "Extras");
+    hand.drag(("page", 0), ("page", 1));
+    assert_eq!(hand.menu().pages[1].name, "Extras");
+
+    let slots = |hand: &mut Hand| hand.labels().len();
+    let before = slots(&mut hand);
+    hand.click("fewer");
+    assert_eq!(slots(&mut hand), before - 1);
+    hand.click("more");
+    hand.click("more");
+    assert_eq!(slots(&mut hand), (before + 1).min(deck_radial::MAX_SLOTS));
+
+    // Rename, left, copy, delete: it is the initial page, and the last.
+    hand.page_menu(2);
+    assert_eq!(hand.menu().pages.len(), 3);
+    hand.click("add-page");
+    assert_eq!(hand.menu().pages.len(), 4);
+    assert_eq!(hand.labels().iter().flatten().count(), 0);
+}
+
+#[gpui_kit::test]
+fn a_slot_is_selected_anywhere_on_it(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let menu = add_menu(&app, Activation::Hold);
+    let store = app.services.radial.store().unwrap();
+    let (first, second) = store
+        .edit(|library| {
+            let pages = &library.menu(&menu).unwrap().pages;
+            let (first, second) = (pages[0].id.clone(), pages[1].id.clone());
+            library.page_mut(&first)?.slots = deck_radial::Slots::empty(2).unwrap();
+            library.page_mut(&second)?.slots = deck_radial::Slots::empty(3).unwrap();
+            for slot in 0..2 {
+                let item = RadialItem::new("one", Invocation::new("test.one"));
+                library.add_item(&first, Some(slot), item)?;
+            }
+            for slot in 0..3 {
+                let item = RadialItem::new("one", Invocation::new("test.one"));
+                library.add_item(&second, Some(slot), item)?;
+            }
+            Ok((first, second))
+        })
+        .unwrap();
+    let mut hand = Hand::new(&app, cx);
+    let page = hand.page.clone();
+
+    // The ends of the upper half, far from its label.
+    for x in [-0.97, 0.97] {
+        hand.act(|_, cx| page.update(cx, |page, cx| page.select_page(&first, cx)));
+        hand.click_ring(x, -0.15);
+        assert_eq!(hand.selected().0, Some(0), "{x}");
+        hand.click_ring(x, 0.15);
+        assert_eq!(hand.selected().0, Some(1), "{x}");
+    }
+    hand.act(|_, cx| page.update(cx, |page, cx| page.select_page(&second, cx)));
+    hand.click_ring(0.85, 0.35);
+    assert_eq!(hand.selected().0, Some(1));
+    hand.click_ring(0.15, 0.95);
+    assert_eq!(hand.selected().0, Some(1));
+    hand.click_ring(-0.15, 0.95);
+    assert_eq!(hand.selected().0, Some(2));
+}
+
+#[gpui_kit::test]
+fn everything_on_the_ring_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let item = |slot: usize, label: &str| (Some(slot), Some(label.to_owned()));
+
+    hand.click_nth("slot", 0);
+    assert_eq!(hand.selected(), item(0, "one"));
+    hand.act(|window, cx| {
+        let ring = window.find("ring").bounds();
+        assert!(ring.size.width > gpui_kit::px(300.0));
+        window.press("alt-right", cx);
+    });
+    assert_eq!(hand.selected(), item(1, "one"));
+    // Exchanged with what is there, and around the end.
+    hand.press("alt-right");
+    assert_eq!(hand.selected(), item(2, "one"));
+    assert_eq!(hand.labels()[1].as_deref(), Some("missing"));
+    for _ in 0..3 {
+        hand.press("alt-left");
+    }
+    let last = hand.labels().len() - 1;
+    assert_eq!(hand.selected(), item(last, "one"));
+
+    hand.press("alt-pagedown");
+    assert_eq!(hand.selected(), item(1, "one"));
+    assert_eq!(hand.labels()[0].as_deref(), Some("three"));
+    // There is no page after it.
+    hand.press("alt-pagedown");
+    assert_eq!(hand.selected(), item(1, "one"));
+    hand.press("alt-pageup");
+    assert_eq!(hand.selected(), item(0, "one"));
+
+    // Removed, and brought back to where it was.
+    hand.press("delete");
+    assert_eq!(hand.selected(), (None, None));
+    assert_eq!(hand.labels()[0], None);
+    hand.click("undo");
+    assert_eq!(hand.selected(), item(0, "one"));
+    assert!(!hand.act(|window, _| window.try_find("undo").is_some()));
+
+    hand.click_nth("slot", 0);
+    hand.press("escape");
+    assert_eq!(hand.selected(), (None, None));
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+}
+
+#[gpui_kit::test]
+fn the_icons_are_a_grid_for_the_arrow_keys(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let all = rizzy_deck::pages::radial::choices::search_icons("");
+    let pick = |hand: &mut Hand, keys: &[&str]| {
+        hand.click("icon");
+        for key in keys {
+            hand.press(key);
+        }
+        hand.press("enter");
+        assert_eq!(hand.see(|editor| editor.panel()), Panel::Item);
+        hand.see(|editor| editor.item().unwrap().icon.clone())
+    };
+    hand.click_nth("slot", 0);
+    // The first entry is to have none.
+    let third = pick(&mut hand, &["right", "right", "right"]);
+    assert_eq!(third.as_ref(), Some(&all[2]));
+    // It opens on the icon that the item has.
+    let below = pick(&mut hand, &["down", "left"]);
+    assert_eq!(below.as_ref(), Some(&all[8]));
+    // The search field has a use for these keys as well.
+    let ninth = pick(&mut hand, &["pagedown", "pageup", "left", "right"]);
+    assert_eq!(ninth.as_ref(), Some(&all[8]));
+    assert_eq!(pick(&mut hand, &["end", "home"]), None);
+}
+
+#[gpui_kit::test]
+fn the_middle_can_have_an_action(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let choose = |hand: &mut Hand, name: &str| {
+        hand.click("action");
+        hand.act(|window, cx| {
+            window.input(name, cx);
+            window.press("enter", cx);
+        });
+        assert_eq!(hand.see(|editor| editor.panel()), Panel::Center);
+        hand.menu().center
+    };
+    hand.click_ring(0.0, 0.0);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Center);
+    let two = Some(Invocation::new("test.two"));
+    assert_eq!(choose(&mut hand, "test.two"), two);
+    assert_eq!(choose(&mut hand, "cancel"), None);
+    hand.press("escape");
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+}
+
+#[gpui_kit::test]
+fn the_size_is_saved_when_the_slider_rests(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let size = hand.see(|editor| editor.size_slider().clone());
+    let before = hand.menu().appearance;
+    let changes = app.services.radial.store().unwrap().subscribe();
+    for step in 1..=20 {
+        let value = 1.0 + 0.05 * step as f32;
+        size.update(hand.cx, |_, cx| {
+            cx.emit(SliderEvent::Change(SliderValue::Single(value)));
+        });
+    }
+    hand.cx.run_until_parked();
+    assert_eq!(hand.menu().appearance, before);
+    assert_eq!(changes.try_iter().count(), 0);
+    // The keyboard does not say when it is done.
+    hand.cx.executor().advance_clock(Duration::from_millis(500));
+    hand.cx.run_until_parked();
+    assert!((hand.menu().appearance.radius / before.radius - 2.0).abs() < 0.01);
+    assert_eq!(changes.try_iter().count(), 1);
+
+    let release = SliderValue::Single(1.5);
+    size.update(hand.cx, |_, cx| cx.emit(SliderEvent::Change(release)));
+    size.update(hand.cx, |_, cx| cx.emit(SliderEvent::Release(release)));
+    hand.cx.run_until_parked();
+    assert!((hand.menu().appearance.radius / before.radius - 1.5).abs() < 0.01);
+}
+
+#[gpui_kit::test]
+fn trying_a_menu_shows_the_overlay_and_a_click_closes_it(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    soon("opening the capture", || app.radial.pointer().is_some());
+    let mouse = app.radial.pointer().unwrap();
+    assert!(!is_open(hand.cx));
+
+    // With the page that is shown.
+    hand.click_nth("page", 1);
+    hand.click("try");
+    settle(hand.cx, "opening the overlay", is_open);
+    assert_eq!(overlay_state(hand.cx), Some((1, None)));
+    assert!(mouse.is_captured());
+    mouse.send(PointerEvent::Scrolled { dx: 0.0, dy: 1.0 });
+    settle(hand.cx, "turning the page", |cx| {
+        overlay_state(cx) == Some((0, None))
+    });
+    mouse.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    settle(hand.cx, "the highlight", |cx| {
+        overlay_state(cx) == Some((0, Some(0)))
+    });
+    // The same slot of the next page.
+    mouse.send(PointerEvent::Scrolled { dx: 0.0, dy: 1.0 });
+    settle(hand.cx, "turning with a highlight", |cx| {
+        overlay_state(cx) == Some((1, Some(0)))
+    });
+    std::thread::sleep(HOLD);
+    mouse.send(PointerEvent::Button {
+        button: deck_core::keys::MouseButton::Left,
+        pressed: true,
+    });
+    settle(hand.cx, "closing the overlay", |cx| !is_open(cx));
+    assert!(!mouse.is_captured());
+
+    // The editor is as it was.
+    assert_eq!(
+        hand.see(|editor| editor.page().unwrap().name.clone()),
+        "More"
+    );
+}
+
+/// The desktop closes the window, for example with its screen.
+#[gpui_kit::test]
+fn without_its_window_a_menu_is_over(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Tap);
+    let mut hand = Hand::new(&app, cx);
+    soon("opening the capture", || app.radial.pointer().is_some());
+    let mouse = app.radial.pointer().unwrap();
+    for _ in 0..2 {
+        hand.click("try");
+        settle(hand.cx, "opening the overlay", is_open);
+        assert!(mouse.is_captured());
+        let windows = hand.cx.windows();
+        let overlay = windows.iter().find_map(|it| it.downcast::<OverlayView>());
+        overlay
+            .unwrap()
+            .update(hand.cx, |_, window, _| window.remove_window())
+            .unwrap();
+        settle(hand.cx, "letting go of the mouse", |_| !mouse.is_captured());
+    }
+}

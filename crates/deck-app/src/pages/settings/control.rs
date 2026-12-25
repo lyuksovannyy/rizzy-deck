@@ -828,7 +828,7 @@ impl SettingControl {
             Kind::Shortcut(field) => field.clone().into_any_element(),
             Kind::Color(picker) => {
                 let color = picker.read(cx).value();
-                appearance::color_button(picker, color, false, Vec::new(), title, window, cx)
+                crate::ui::color_button(picker, color, false, Vec::new(), title, window, cx)
                     .into_any_element()
             }
             Kind::List(field) => {

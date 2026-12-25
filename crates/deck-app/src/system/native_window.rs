@@ -20,6 +20,76 @@ pub fn round_corners(window: &Window, radius: f32) {
     round_corners_macos(window, radius);
 }
 
+/// Keeps a window from ever becoming the active one, on systems where not asking for the focus is
+/// not enough: on Windows a click would activate it. With `is_click_through`, clicks go to what is
+/// behind it.
+///
+/// On macOS GPUI's popups are panels that do not activate the application, and on X11 they bypass
+/// the window manager. On Wayland the kind of the window decides.
+#[allow(unused_variables)]
+pub fn never_activate(window: &Window, is_click_through: bool) {
+    #[cfg(windows)]
+    never_activate_windows(window, is_click_through);
+}
+
+#[cfg(windows)]
+fn never_activate_windows(window: &Window, is_click_through: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    };
+
+    let Ok(RawWindowHandle::Win32(handle)) =
+        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let mut wanted = WS_EX_NOACTIVATE;
+    if is_click_through {
+        wanted |= WS_EX_TRANSPARENT;
+    }
+    let handle = handle.hwnd.get() as _;
+    // SAFETY: the handle is of a live window of this thread, and only flags are added.
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style | wanted as isize);
+    }
+}
+
+/// How many of the desktop's units a pixel of GPUI has at this position. Windows counts the desktop
+/// in physical pixels and every screen has a scale of its own; macOS counts as GPUI does.
+///
+/// On X11 the one scale there is cannot be asked for without a window, so this is 1 there.
+#[allow(unused_variables)]
+pub fn desktop_scale(x: f64, y: f64) -> f64 {
+    #[cfg(windows)]
+    return desktop_scale_windows(x, y);
+    #[cfg(not(windows))]
+    1.0
+}
+
+#[cfg(windows)]
+fn desktop_scale_windows(x: f64, y: f64) -> f64 {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let at = POINT {
+        x: x as i32,
+        y: y as i32,
+    };
+    let (mut across, mut down) = (0, 0);
+    // SAFETY: the nearest monitor always exists, and the two numbers outlive the call.
+    let result = unsafe {
+        let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut across, &raw mut down)
+    };
+    if result < 0 || across == 0 {
+        return 1.0;
+    }
+    f64::from(across) / 96.0
+}
+
 #[cfg(windows)]
 fn round_corners_windows(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
