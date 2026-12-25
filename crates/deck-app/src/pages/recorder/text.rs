@@ -1,0 +1,325 @@
+//! Names, numbers and times as the page shows them.
+
+use deck_core::media::SourceKind;
+use deck_recorder::{Backend, EncoderPreference, Scene, SceneItem, SourceSpec, TrackKind};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// "0:42", "1:02:03".
+pub fn clock(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// "850 KB", "12.4 MB".
+pub fn bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    let decimals = usize::from(unit >= 2 && value < 100.0);
+    format!("{value:.decimals$} {}", UNITS[unit])
+}
+
+/// "1 track", "3 tracks".
+pub fn count(count: usize, one: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {one}s")
+    }
+}
+
+/// How long ago something was, for a list: "5 min ago", "3 h ago", "2 days ago", and the date from
+/// a week on.
+pub fn ago(created_unix_ms: u64, date: &str, now: SystemTime) -> String {
+    let created = UNIX_EPOCH + Duration::from_millis(created_unix_ms);
+    let age = now.duration_since(created).unwrap_or_default().as_secs();
+    match age {
+        0..60 => "Just now".into(),
+        60..3600 => format!("{} min ago", age / 60),
+        3600..86_400 => format!("{} h ago", age / 3600),
+        86_400..604_800 => format!("{} ago", count((age / 86_400) as usize, "day")),
+        _ => date.to_owned(),
+    }
+}
+
+/// A volume in decibels; silence has none.
+pub fn decibels(gain: f32) -> String {
+    let db = to_db(gain);
+    if db <= MIN_DB {
+        "Off".into()
+    } else {
+        let db = (db * 10.0).round() / 10.0;
+        let sign = if db > 0.0 { "+" } else { "" };
+        format!("{sign}{} dB", crate::ui::number(f64::from(db)))
+    }
+}
+
+/// The quietest position of a volume slider, which is silence.
+pub const MIN_DB: f32 = -40.0;
+/// The loudest.
+pub const MAX_DB: f32 = 12.0;
+
+pub fn to_db(gain: f32) -> f32 {
+    if gain <= 0.0 {
+        MIN_DB
+    } else {
+        (20.0 * gain.log10()).clamp(MIN_DB, MAX_DB)
+    }
+}
+
+pub fn from_db(db: f32) -> f32 {
+    if db <= MIN_DB {
+        0.0
+    } else {
+        10.0_f32.powf(db / 20.0)
+    }
+}
+
+/// The Lucide icon of a kind of source.
+pub const fn kind_icon(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Display => "monitor",
+        SourceKind::Window => "app-window",
+        SourceKind::Camera | SourceKind::DiscordCamera => "webcam",
+        SourceKind::Image => "image",
+        SourceKind::Color => "palette",
+        SourceKind::Text => "type",
+        SourceKind::DiscordStream => "screen-share",
+        SourceKind::Microphone | SourceKind::DiscordUserAudio => "mic",
+        SourceKind::SystemAudio | SourceKind::AppAudio => "volume-2",
+        SourceKind::Soundpad => "drum",
+        SourceKind::Mix => "sliders-vertical",
+    }
+}
+
+/// The icon of a scene's source.
+pub const fn source_icon(source: &SourceSpec) -> &'static str {
+    match source {
+        SourceSpec::TestPattern { .. } => "tv-minimal",
+        other => kind_icon(other.kind()),
+    }
+}
+
+/// What a source is, in a word or two.
+pub const fn source_kind(source: &SourceSpec) -> &'static str {
+    match source {
+        SourceSpec::Display { .. } => "Screen",
+        SourceSpec::Window { .. } => "Window",
+        SourceSpec::Camera { .. } => "Camera",
+        SourceSpec::Image { .. } => "Image",
+        SourceSpec::Color { .. } => "Color",
+        SourceSpec::Text(_) => "Text",
+        SourceSpec::TestPattern { .. } => "Test pattern",
+        SourceSpec::DiscordCamera { .. } => "Discord camera",
+        SourceSpec::DiscordStream { .. } => "Discord stream",
+    }
+}
+
+/// The name of an item: its own, or what it shows.
+pub fn item_name(item: &SceneItem) -> String {
+    if !item.name.trim().is_empty() {
+        return item.name.trim().to_owned();
+    }
+    match &item.source {
+        SourceSpec::Window { title, .. } if !title.is_empty() => title.clone(),
+        SourceSpec::Image { path } => path.file_name().map_or_else(
+            || "Image".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        SourceSpec::Text(text) if !text.text.trim().is_empty() => {
+            text.text.trim().lines().next().unwrap_or_default().into()
+        }
+        other => source_kind(other).to_owned(),
+    }
+}
+
+/// `base`, or `base 2` and so on, whichever no name in `taken` is.
+pub fn free_name<'a>(base: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+    let is_free = |name: &str| !taken.clone().any(|other| other.eq_ignore_ascii_case(name));
+    if is_free(base) {
+        return base.to_owned();
+    }
+    // There are fewer taken names than numbers.
+    (2..)
+        .map(|number| format!("{base} {number}"))
+        .find(|name| is_free(name))
+        .unwrap_or_default()
+}
+
+/// The name of a copy of a scene.
+pub fn copy_name(scene: &Scene, scenes: &[Scene]) -> String {
+    let base = format!("{} copy", scene.name);
+    free_name(&base, scenes.iter().map(|scene| scene.name.as_str()))
+}
+
+/// The setting that asks for a back end.
+pub const fn preference(backend: Backend) -> EncoderPreference {
+    match backend {
+        Backend::Nvenc => EncoderPreference::Nvenc,
+        Backend::Vaapi => EncoderPreference::Vaapi,
+        Backend::Qsv => EncoderPreference::Qsv,
+        Backend::Amf => EncoderPreference::Amf,
+        Backend::VideoToolbox => EncoderPreference::VideoToolbox,
+        Backend::Software => EncoderPreference::Software,
+    }
+}
+
+/// The name of a preference that is not available here.
+pub const fn preference_name(preference: EncoderPreference) -> &'static str {
+    match preference {
+        EncoderPreference::Auto => "Automatic",
+        EncoderPreference::Software => "Software",
+        EncoderPreference::Nvenc => "NVENC",
+        EncoderPreference::Vaapi => "VAAPI",
+        EncoderPreference::Qsv => "Quick Sync",
+        EncoderPreference::Amf => "AMF",
+        EncoderPreference::VideoToolbox => "VideoToolbox",
+    }
+}
+
+/// What a track of a recording holds.
+pub const fn track_kind(kind: TrackKind) -> (&'static str, &'static str) {
+    match kind {
+        TrackKind::UserAudio => ("mic", "Voice"),
+        TrackKind::LocalMic => ("mic", "Microphone"),
+        TrackKind::StreamAudio => ("volume-2", "Sound"),
+        TrackKind::StreamVideo => ("screen-share", "Video"),
+        TrackKind::CameraVideo => ("webcam", "Camera"),
+    }
+}
+
+/// The hash in the address of a Discord avatar, which is what a manifest stores.
+pub fn avatar_hash(url: &str) -> Option<String> {
+    let file = url.split_once("/avatars/")?.1.split('?').next()?;
+    let hash = file.rsplit('/').next()?.split('.').next()?;
+    (file.contains('/') && !hash.is_empty()).then(|| hash.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::{Assets, icon_path};
+    use deck_core::color::Rgb;
+    use gpui_kit::AssetSource as _;
+
+    #[test]
+    fn times_and_sizes() {
+        assert_eq!(clock(Duration::from_secs(42)), "0:42");
+        assert_eq!(clock(Duration::from_secs(3723)), "1:02:03");
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(850_400), "850 KB");
+        assert_eq!(bytes(12_440_000), "12.4 MB");
+        assert_eq!(bytes(250_000_000), "250 MB");
+        assert_eq!(count(1, "track"), "1 track");
+        assert_eq!(count(3, "track"), "3 tracks");
+    }
+
+    #[test]
+    fn ages() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000);
+        let at = |age: u64| ago((2_000_000 - age) * 1000, "1970-01-01", now);
+        assert_eq!(at(5), "Just now");
+        assert_eq!(at(300), "5 min ago");
+        assert_eq!(at(7200), "2 h ago");
+        assert_eq!(at(90_000), "1 day ago");
+        assert_eq!(at(900_000), "1970-01-01");
+        // A clock that was set back.
+        assert_eq!(ago(3_000_000_000, "x", now), "Just now");
+    }
+
+    #[test]
+    fn volumes_survive_the_way_to_decibels_and_back() {
+        for gain in [0.1, 0.5, 1.0, 2.0] {
+            assert!((from_db(to_db(gain)) - gain).abs() < 1e-4);
+        }
+        assert_eq!(from_db(MIN_DB), 0.0);
+        assert_eq!(decibels(0.0), "Off");
+        assert_eq!(decibels(1.0), "0 dB");
+        assert_eq!(decibels(2.0), "+6 dB");
+    }
+
+    #[test]
+    fn names_are_unique() {
+        let taken = ["Scene", "scene 2"];
+        assert_eq!(free_name("Scene", taken.into_iter()), "Scene 3");
+        assert_eq!(free_name("Camera", taken.into_iter()), "Camera");
+    }
+
+    #[test]
+    fn an_item_without_a_name_is_called_after_its_source() {
+        let mut item = SceneItem::new(
+            SourceSpec::Image {
+                path: "/a/logo.png".into(),
+            },
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+        );
+        assert_eq!(item_name(&item), "logo.png");
+        item.source = SourceSpec::Color {
+            color: Rgb::new(1, 2, 3),
+        };
+        assert_eq!(item_name(&item), "Color");
+        item.name = "Backdrop".into();
+        assert_eq!(item_name(&item), "Backdrop");
+    }
+
+    #[test]
+    fn hashes_of_avatars() {
+        let url = deck_sunbird::avatar_url("80351110224678912", Some("abc123"));
+        assert_eq!(avatar_hash(&url).as_deref(), Some("abc123"));
+        let url = deck_sunbird::avatar_url("80351110224678912", None);
+        assert_eq!(avatar_hash(&url), None);
+        assert_eq!(avatar_hash(""), None);
+    }
+
+    /// Every icon the page names exists; a missing one would just not be there.
+    #[test]
+    fn the_icons_exist() {
+        let sources = [
+            include_str!("mod.rs"),
+            include_str!("stage.rs"),
+            include_str!("studio.rs"),
+            include_str!("sources.rs"),
+            include_str!("inspector.rs"),
+            include_str!("audio.rs"),
+            include_str!("output.rs"),
+            include_str!("recordings.rs"),
+            include_str!("widgets.rs"),
+        ];
+        let mut names: Vec<&str> = [
+            SourceKind::Display,
+            SourceKind::Window,
+            SourceKind::Camera,
+            SourceKind::Image,
+            SourceKind::Color,
+            SourceKind::Text,
+            SourceKind::DiscordStream,
+            SourceKind::Microphone,
+            SourceKind::AppAudio,
+            SourceKind::Soundpad,
+            SourceKind::Mix,
+        ]
+        .map(kind_icon)
+        .into();
+        names.extend(["tv-minimal", "mic", "volume-2", "screen-share", "webcam"]);
+        for source in sources {
+            for part in source.split("icon(\"").skip(1) {
+                names.extend(part.split('"').next());
+            }
+        }
+        for name in names {
+            assert!(Assets.load(&icon_path(name)).is_ok(), "{name}");
+        }
+    }
+}

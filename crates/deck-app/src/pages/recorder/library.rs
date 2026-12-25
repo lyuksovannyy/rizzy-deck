@@ -1,0 +1,245 @@
+//! What has been recorded: the folders of the recorder, and those of the Discord call recorder.
+
+use deck_recorder::{MANIFEST_FILE, Manifest};
+use deck_sunbird::SunbirdSettings;
+use deck_sunbird::recordings::Library;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+/// A recording in the list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    /// Its folder.
+    pub folder: PathBuf,
+    pub manifest: Manifest,
+    /// Everything it takes on the disk that the manifest knows of.
+    pub bytes: u64,
+    /// Whether the Discord call recorder made it, which it belongs to.
+    pub is_foreign: bool,
+}
+
+impl Session {
+    fn load(folder: PathBuf, is_foreign: bool) -> Result<Self, String> {
+        let manifest = Manifest::load(&folder)
+            .map_err(|error| format!("{} cannot be read: {error}", folder.display()))?;
+        let tracks: u64 = manifest.tracks.iter().map(|track| track.bytes).sum();
+        let program = manifest.program.iter().flat_map(|program| {
+            let more = program.more_files.iter();
+            std::iter::once(&program.file).chain(more)
+        });
+        let program: u64 = program
+            .filter_map(|file| inside(&folder, file))
+            .filter_map(|file| file.metadata().ok())
+            .map(|file| file.len())
+            .sum();
+        Ok(Self {
+            bytes: tracks + program,
+            folder,
+            manifest,
+            is_foreign,
+        })
+    }
+
+    /// What it is called: the call it recorded, or its folder.
+    pub fn title(&self) -> String {
+        let call = &self.manifest.call;
+        let place = [&call.guild_name, &call.channel_name, &call.peer_username];
+        let place: Vec<&str> = place
+            .into_iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if place.is_empty() {
+            let name = self.folder.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        } else {
+            place.join(" / ")
+        }
+    }
+
+    pub fn is_replay(&self) -> bool {
+        self.manifest.kind == "replay"
+    }
+
+    /// The file to open: the program, everybody's sound together, or the first track.
+    pub fn main_file(&self) -> Option<PathBuf> {
+        let program = self.manifest.program.as_ref().map(|program| &program.file);
+        let audio = self.manifest.full_audio.as_ref();
+        let tracks = self.manifest.tracks.iter().map(|track| &track.file);
+        program
+            .into_iter()
+            .chain(audio)
+            .chain(tracks)
+            .filter_map(|file| inside(&self.folder, file))
+            .find(|file| file.is_file())
+    }
+
+    /// The file of a track.
+    pub fn file(&self, name: &str) -> Option<PathBuf> {
+        inside(&self.folder, name).filter(|file| file.is_file())
+    }
+}
+
+/// A file a manifest names, unless it leads out of the folder.
+fn inside(folder: &Path, file: &str) -> Option<PathBuf> {
+    let file = Path::new(file);
+    let plain = file
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    (plain && file.components().next().is_some()).then(|| folder.join(file))
+}
+
+/// Every recording found, the newest first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sessions {
+    pub list: Vec<Session>,
+    /// Folders that cannot be read, and why.
+    pub problems: Vec<String>,
+}
+
+impl Sessions {
+    /// Reads the folder of the recorder and that of the Discord call recorder. Blocks.
+    pub fn scan(output: &Path, sunbird: &SunbirdSettings) -> Self {
+        let mut found = Self::default();
+        found.add(&Library::at(output), false);
+        let calls = sunbird.library();
+        if same_folder(calls.root(), output) {
+            // The recorder writes into the library of the other one.
+        } else {
+            found.add(&calls, true);
+        }
+        found
+            .list
+            .sort_by_key(|session| std::cmp::Reverse(session.manifest.created_unix_ms));
+        found
+    }
+
+    fn add(&mut self, library: &Library, is_foreign: bool) {
+        let listing = library.list();
+        let damaged = listing.damaged.iter();
+        self.problems.extend(damaged.map(ToString::to_string));
+        for recording in listing.recordings {
+            if self.list.iter().any(|known| known.folder == recording.dir) {
+                continue;
+            }
+            match Session::load(recording.dir, is_foreign) {
+                Ok(session) => self.list.push(session),
+                Err(problem) => self.problems.push(problem),
+            }
+        }
+    }
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Deletes the folder of a recording for good. It has to have a manifest and be below `root`, so
+/// that no mistake can delete anything else.
+pub fn delete(folder: &Path, root: &Path) -> io::Result<()> {
+    let refuse = |why: &str| {
+        let problem = format!("{} is not deleted: {why}", folder.display());
+        io::Error::other(problem)
+    };
+    if std::fs::symlink_metadata(folder)?.is_symlink() {
+        return Err(refuse("it is a link"));
+    }
+    let (real, root) = (folder.canonicalize()?, root.canonicalize()?);
+    if real == root || !real.starts_with(&root) {
+        return Err(refuse("it is not in the folder for recordings"));
+    }
+    if !real.join(MANIFEST_FILE).is_file() {
+        return Err(refuse("it is not a recording"));
+    }
+    std::fs::remove_dir_all(real)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use deck_recorder::ProgramFile;
+
+    /// A recording in `folder` that was made at `created` with a program file.
+    pub(crate) fn write(folder: &Path, created: u64, guild: &str) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("program.mkv"), [0; 100]).unwrap();
+        let mut manifest: Manifest = deck_core::serde_json::from_str(
+            r#"{"kind": "recording", "call_type": "server", "date": "2026-12-24",
+                "created_unix_ms": 0, "duration_ms": 65000, "full_audio": null, "tracks": []}"#,
+        )
+        .unwrap();
+        manifest.created_unix_ms = created;
+        guild.clone_into(&mut manifest.call.guild_name);
+        manifest.program = Some(ProgramFile {
+            file: "program.mkv".into(),
+            audio_streams: vec!["Mix".into()],
+            width: 1920,
+            height: 1080,
+            more_files: Vec::new(),
+        });
+        manifest.save(folder).unwrap();
+    }
+
+    fn calls(folder: &Path) -> SunbirdSettings {
+        SunbirdSettings {
+            recordings: folder.display().to_string(),
+            ..SunbirdSettings::default()
+        }
+    }
+
+    #[test]
+    fn lists_both_libraries_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, other) = (dir.path().join("own"), dir.path().join("calls"));
+        write(&own.join("first"), 1000, "");
+        write(&own.join("Guild/nested"), 3000, "Guild");
+        write(&other.join("call"), 2000, "Friends");
+        std::fs::create_dir_all(own.join("broken")).unwrap();
+        std::fs::write(own.join("broken").join(MANIFEST_FILE), "{").unwrap();
+
+        let found = Sessions::scan(&own, &calls(&other));
+        let titles: Vec<_> = found.list.iter().map(Session::title).collect();
+        assert_eq!(titles, ["Guild", "Friends", "first"]);
+        let foreign: Vec<_> = found
+            .list
+            .iter()
+            .map(|session| session.is_foreign)
+            .collect();
+        assert_eq!(foreign, [false, true, false]);
+        assert_eq!(found.list[0].bytes, 100);
+        assert!(found.list[0].main_file().unwrap().ends_with("program.mkv"));
+        assert_eq!(found.problems.len(), 1);
+        // The same folder for both is listed once, as our own.
+        let found = Sessions::scan(&own, &calls(&own));
+        assert_eq!(found.list.len(), 2);
+        assert!(found.list.iter().all(|session| !session.is_foreign));
+    }
+
+    #[test]
+    fn a_manifest_cannot_name_files_outside_of_its_folder() {
+        let folder = Path::new("/recordings/a");
+        assert_eq!(inside(folder, "../b/x"), None);
+        assert_eq!(inside(folder, "/etc/passwd"), None);
+        assert_eq!(inside(folder, ""), None);
+        assert_eq!(
+            inside(folder, "a/x.mkv"),
+            Some("/recordings/a/a/x.mkv".into())
+        );
+    }
+
+    #[test]
+    fn deletes_only_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("own");
+        write(&root.join("one"), 1, "");
+        write(&dir.path().join("elsewhere"), 1, "");
+        std::fs::create_dir_all(root.join("photos")).unwrap();
+        assert!(delete(&root, &root).is_err());
+        assert!(delete(&root.join("photos"), &root).is_err());
+        assert!(delete(&root.join("one/.."), &root).is_err());
+        assert!(delete(&dir.path().join("elsewhere"), &root).is_err());
+        delete(&root.join("one"), &root).unwrap();
+        assert!(!root.join("one").exists());
+        assert!(root.join("photos").exists() && dir.path().join("elsewhere").exists());
+    }
+}
