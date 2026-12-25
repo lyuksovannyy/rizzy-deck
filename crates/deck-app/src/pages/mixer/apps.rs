@@ -980,7 +980,10 @@ impl Apps {
         };
         match device {
             DeckDevice::Microphone | DeckDevice::MicrophoneFeed => capabilities.virtual_sources,
-            _ => capabilities.virtual_sinks,
+            DeckDevice::Stream | DeckDevice::Desktop => {
+                capabilities.virtual_sinks && !capabilities.private_sinks
+            }
+            DeckDevice::Channel(_) => capabilities.virtual_sinks,
         }
     }
 
@@ -1327,7 +1330,7 @@ fn explain(problem: &Diagnostic, config: &RoutingConfig) -> (String, String) {
         (action, Some(_)) if action.starts_with("remove ") => {
             "The system did not remove this device.".into()
         }
-        (action, None) if action.starts_with("move ") => {
+        (action, _) if action.starts_with("move ") => {
             return (
                 "An application could not be moved to its device.".into(),
                 fix.unwrap_or_else(|| "Choose the device again in the list above.".into()),
@@ -1558,6 +1561,10 @@ mod tests {
             ),
             (
                 "create Rizzy Deck: Music",
+                Some(DeckDevice::Channel("music".into())),
+            ),
+            (
+                "move Spotify to Rizzy Deck: Music",
                 Some(DeckDevice::Channel("music".into())),
             ),
             ("set up the audio devices", None),

@@ -281,12 +281,11 @@ impl Channels {
         cx: &mut Context<Self>,
     ) {
         let has_desktop = self.services.audio.has_desktop_channel();
-        let mut channel = strip::input_channel(name, source, has_desktop);
+        let is_loopback = self.is_loopback(&source);
+        let mut channel = strip::input_channel(name, source, is_loopback, has_desktop);
         if let Some(icon) = icon {
             channel.icon = Some(icon.into());
         }
-        // A call would hear itself in what the computer plays.
-        channel.to_microphone &= !self.is_loopback(&channel.source);
         let is_silent = channel.monitor.muted && channel.stream.muted;
         if self.add_channel(channel, cx) && is_silent {
             self.services.notify.info(
@@ -400,7 +399,7 @@ impl Channels {
                     }),
             )
             .separator()
-            .label(match cfg!(windows) {
+            .label(match cfg!(any(windows, target_os = "macos")) {
                 true => "Microphones and what the computer plays",
                 false => "Microphones and inputs",
             });
@@ -409,13 +408,14 @@ impl Channels {
                 continue;
             }
             let weak = this.downgrade();
+            let is_loopback = this.read(cx).is_loopback(&source);
             let title = match &source {
                 source if *source == SourceConfig::default_input() => "Microphone".into(),
                 _ => name.to_string(),
             };
             menu = menu.item(
                 PopupMenuItem::new(name)
-                    .icon(icon(input_icon(&source), 14.0, quiet))
+                    .icon(icon(input_icon(&source, is_loopback), 14.0, quiet))
                     .on_click(move |_, _, cx| {
                         // Fails only while the window is being closed.
                         let _ = weak.update(cx, |this, cx| {

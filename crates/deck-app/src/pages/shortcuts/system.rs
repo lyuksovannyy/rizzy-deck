@@ -22,8 +22,7 @@ impl Remedy {
 }
 
 /// The address of the macOS settings for [`Remedy::InputMonitoring`].
-pub(super) const INPUT_MONITORING: &str =
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+pub(super) const INPUT_MONITORING: &str = deck_macos::Permission::InputMonitoring.address();
 
 /// Whether a [`Part`] works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

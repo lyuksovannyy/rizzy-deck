@@ -114,8 +114,9 @@ pub use types::{
 
 /// Marks simulated input that must not trigger shortcuts, or macros could trigger each other.
 ///
-/// Set it as `dwExtraInfo` with `SendInput` on Windows, and as the event's
+/// `deck-input` sets it as `dwExtraInfo` with `SendInput` on Windows, and as the event's
 /// `kCGEventSourceUserData` on macOS. The hook and the event tap then skip it. `RegisterHotKey`
-/// and `RegisterEventHotKey` do not know such marks; for the former see [`deck_core::injected`]. On Linux, devices are left out by name, see
+/// and `RegisterEventHotKey` do not know such marks; for them the simulator notes its keys, see
+/// [`deck_core::injected`]. On Linux, devices are left out by name, see
 /// [`HotkeyConfig::ignored_devices`].
 pub const INJECTED_MARKER: usize = deck_core::injected::MARKER;

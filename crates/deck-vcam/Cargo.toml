@@ -36,6 +36,16 @@ windows = { version = "0.62", features = [
 # `windows::core::implement` expands to paths in this crate.
 windows-core = "0.62"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-media-io = "0.3"
+objc2-foundation = "0.3"
+objc2-system-extensions = "0.3"
+
 [dev-dependencies]
 tempfile = "3.27"
 
@@ -46,3 +56,8 @@ tempfile = "3.27"
 name = "rizzy_deck_camera_source"
 crate-type = ["cdylib"]
 required-features = ["camera-source"]
+
+# The camera of macOS: the program inside of the system extension. See the `extension` module (macOS
+# only).
+[[example]]
+name = "rizzy_deck_camera_extension"

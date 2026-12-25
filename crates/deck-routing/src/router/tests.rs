@@ -187,6 +187,10 @@ impl RoutingBackend for Fake {
             Direction::Playback => NodeClass::Sink,
             Direction::Recording => NodeClass::Source,
         };
+        if self.capabilities.private_sinks && !spec.name.contains(".channel.") {
+            let feature = format!("creating {:?}", spec.description);
+            return Err(RoutingError::unsupported(feature, "install a cable"));
+        }
         let node = self.add(&spec.name, class);
         self.change(|g| {
             let n = g.nodes.get_mut(&node).unwrap();
@@ -1100,4 +1104,354 @@ fn the_desktop_is_what_plays_outside_the_channels() {
     };
     assert_eq!(reconfigure(&router, ended), []);
     assert!(!router.devices().contains_key(&DeckDevice::Desktop));
+}
+
+/// On macOS the outputs of the channels are taps, which nobody else can record from.
+#[test]
+fn private_sinks_serve_the_channels_and_cables_the_rest() {
+    let fake = Fake::with(Capabilities {
+        virtual_sinks: true,
+        private_sinks: true,
+        move_playback: true,
+        moves_whole_process: true,
+        ..Capabilities::none()
+    });
+    let mut config = with_rules(Vec::new());
+    config.microphone_device = false;
+    config.stream_device = true;
+    let router = Router::start(fake.clone(), config, RouterOptions::default()).unwrap();
+    let unsupported = |e: &RoutingError| matches!(e, RoutingError::Unsupported(_));
+    let errors = router.reconcile();
+    assert!(errors.iter().any(unsupported), "no cable: {errors:?}");
+    let devices = router.devices();
+    let is_channel = |device: &DeckDevice| matches!(device, DeckDevice::Channel(_));
+    assert!(!devices.is_empty() && devices.keys().all(is_channel));
+
+    let cable = fake.add("BlackHole 2ch", NodeClass::Sink);
+    fake.add("BlackHole 2ch", NodeClass::Source);
+    assert_eq!(router.reconcile(), []);
+    let stream = router.resolve(&DeviceRef::Stream, Direction::Playback);
+    assert_eq!(stream.map(|node| node.id), Some(cable));
+}
+
+/// Core Audio in small: the channels are taps, for which macOS asks the user.
+mod taps {
+    use super::*;
+    use crate::taps::{AudioProcess, Contents, NoTap, TapMaker, Taps};
+
+    /// What the user has answered. `None` while they are being asked.
+    #[derive(Clone, Default)]
+    struct Answer(Arc<Mutex<Option<bool>>>);
+
+    impl Answer {
+        fn check(&self) -> std::result::Result<(), NoTap> {
+            match *self.0.lock() {
+                None => Err(NoTap::NotYet),
+                Some(true) => Ok(()),
+                Some(false) => Err(NoTap::Failed(denied())),
+            }
+        }
+    }
+
+    impl TapMaker for Answer {
+        type Tap = ();
+        fn make(&self, _: &DeviceSpec, _: &Contents) -> std::result::Result<(), NoTap> {
+            self.check()
+        }
+        fn change(&self, _: &(), _: &Contents) -> std::result::Result<(), NoTap> {
+            Ok(())
+        }
+        fn is_allowed(&self) -> bool {
+            *self.0.lock() != Some(false)
+        }
+    }
+
+    fn denied() -> RoutingError {
+        RoutingError::Permission {
+            what: "record what other applications play".into(),
+            hint: "allow it in the settings".into(),
+        }
+    }
+
+    struct Mac {
+        /// The devices and applications without the taps.
+        system: Mutex<Graph>,
+        live: Arc<crate::live::LiveGraph>,
+        taps: Mutex<Taps<Answer>>,
+        answer: Answer,
+        moves: Mutex<u32>,
+    }
+
+    const APP: NodeId = NodeId(70);
+    const PID: u32 = 1;
+
+    impl Mac {
+        fn new(answer: Option<bool>) -> Arc<Self> {
+            let mut graph = Graph {
+                has_session_manager: true,
+                ..Graph::default()
+            };
+            let speakers = add_node(&mut graph, 1, "speakers", NodeClass::Sink, &[]);
+            graph.defaults.sink = Some("speakers".into());
+            graph.configured_defaults.sink = Some("speakers".into());
+            add_node(&mut graph, APP.0, "App", NodeClass::PlaybackStream, &[]);
+            let app = graph.nodes.get_mut(&APP).unwrap();
+            app.attached_to = Some(speakers);
+            // Any process but this one, whose sound is left alone.
+            app.app.process_id = Some(PID);
+            let asked = Answer(Arc::new(Mutex::new(answer)));
+            let mac = Arc::new(Self {
+                system: Mutex::new(graph),
+                live: Arc::default(),
+                taps: Mutex::new(Taps::new(asked.clone(), |_| Some(1))),
+                answer: asked,
+                moves: Mutex::default(),
+            });
+            mac.poll();
+            mac
+        }
+
+        /// What the thread that polls does every second.
+        fn poll(&self) {
+            self.live.update(|| self.snapshot()).unwrap();
+        }
+
+        fn answer(&self, allowed: bool) {
+            *self.answer.0.lock() = Some(allowed);
+            self.poll();
+        }
+
+        fn plays_on(&self) -> String {
+            let graph = self.live.get();
+            graph.nodes[&graph.nodes[&APP].attached_to.unwrap()]
+                .name
+                .clone()
+        }
+    }
+
+    impl RoutingBackend for Mac {
+        fn name(&self) -> &'static str {
+            "taps"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                virtual_sinks: true,
+                private_sinks: true,
+                move_playback: true,
+                moves_whole_process: true,
+                set_defaults: true,
+                ..Capabilities::none()
+            }
+        }
+        fn graph(&self) -> Arc<Graph> {
+            self.live.get()
+        }
+        fn snapshot(&self) -> Result<Graph> {
+            let mut graph = self.system.lock().clone();
+            let mut taps = self.taps.lock();
+            let playing = graph.nodes.get(&APP).map(|_| AudioProcess {
+                object: 70,
+                pid: PID,
+            });
+            if taps.follow(playing.into_iter().collect()) {
+                self.live.events.publish(GraphEvent::ProblemsChanged);
+            }
+            taps.show(&mut graph);
+            Ok(graph)
+        }
+        fn subscribe(&self) -> flume::Receiver<GraphEvent> {
+            self.live.events.subscribe()
+        }
+        fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice> {
+            let node = self.taps.lock().create(spec, &OwnerTag::current("test"));
+            self.poll();
+            Ok(VirtualDevice {
+                node,
+                serial: node.0,
+                spec: spec.clone(),
+            })
+        }
+        fn remove_device(&self, device: &VirtualDevice) -> Result<()> {
+            self.taps.lock().remove(device.node);
+            self.poll();
+            Ok(())
+        }
+        fn reclaim_stale(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn link_ports(&self, _: PortId, _: PortId) -> Result<()> {
+            unreachable!("no links here")
+        }
+        fn unlink_ports(&self, _: PortId, _: PortId) -> Result<()> {
+            unreachable!("no links here")
+        }
+        fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome> {
+            *self.moves.lock() += 1;
+            let pid = self.live.get().nodes[&stream].app.process_id.unwrap();
+            let is_there = self.taps.lock().assign(pid, device)?;
+            self.poll();
+            Ok(match is_there {
+                true => MoveOutcome::Moved,
+                false => MoveOutcome::Pending,
+            })
+        }
+        fn device_problem(&self, device: NodeId) -> Option<RoutingError> {
+            self.taps.lock().problem_of(device)
+        }
+        fn set_volume(&self, _: NodeId, _: f32) -> Result<()> {
+            Ok(())
+        }
+        fn set_mute(&self, _: NodeId, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn set_default(&self, _: Direction, name: Option<&str>) -> Result<()> {
+            let graph = self.live.get();
+            let device = name.and_then(|name| graph.node_by_name(name)).unwrap().id;
+            let ours = Taps::<Answer>::is_sink(device).then_some(device);
+            self.taps.lock().set_default(ours)?;
+            self.poll();
+            Ok(())
+        }
+    }
+
+    /// Only the channels, so that nothing else can fail.
+    fn channels(rules: Vec<RoutingRule>) -> RoutingConfig {
+        RoutingConfig {
+            microphone_device: false,
+            stream_device: false,
+            ..with_rules(rules)
+        }
+    }
+
+    /// The failures that were reported and not taken back, and how often there was a report.
+    #[derive(Default)]
+    struct Told {
+        now: BTreeSet<String>,
+        reports: u32,
+    }
+
+    impl Told {
+        fn read(&mut self, events: &flume::Receiver<RouterEvent>) {
+            for event in events.try_iter() {
+                match event {
+                    RouterEvent::Failed { action, error } => {
+                        assert_eq!(error, denied());
+                        self.now.insert(action);
+                        self.reports += 1;
+                    }
+                    RouterEvent::Resolved { action } => assert!(self.now.remove(&action)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    const MOVE: &str = "move App to Rizzy Deck: Music";
+
+    /// Refuses, checks what is told, and allows it in the end.
+    fn change_of_mind(mac: &Mac, router: &Router, action: &str, device: &str) {
+        let events = router.subscribe();
+        let mut told = Told::default();
+        for _ in 0..3 {
+            mac.poll();
+            assert_eq!(router.reconcile(), [], "no answer is no failure");
+        }
+        mac.answer(false);
+        let mut wait = |wanted: &[&str]| {
+            eventually(|| router.reconcile().is_empty() == wanted.is_empty());
+            let now = || {
+                told.read(&events);
+                told.now.iter().eq(wanted)
+            };
+            let now = std::cell::RefCell::new(now);
+            eventually(|| now.borrow_mut()());
+        };
+        wait(&[action]);
+        assert_eq!(router.failures(), [(action.to_owned(), denied())]);
+        assert_eq!(mac.plays_on(), "speakers");
+        for _ in 0..10 {
+            mac.poll();
+            assert_eq!(router.reconcile(), [denied()]);
+        }
+        // Allowed later in the settings of the system.
+        mac.answer(true);
+        wait(&[]);
+        eventually(|| mac.plays_on() == device);
+        assert_eq!(told.reports, 1);
+        assert_eq!(router.failures(), []);
+    }
+
+    #[test]
+    fn a_late_refusal_of_a_rule_is_reported_and_can_be_taken_back() {
+        let mac = Mac::new(None);
+        let config = channels(vec![RoutingRule::playback("app", music())]);
+        let router = Router::start(mac.clone(), config, options()).unwrap();
+        router.reconcile();
+        assert_eq!(*mac.moves.lock(), 1);
+        change_of_mind(&mac, &router, MOVE, "test.channel.music");
+    }
+
+    #[test]
+    fn a_late_refusal_of_a_move_by_hand_is_reported_and_can_be_taken_back() {
+        let mac = Mac::new(None);
+        let router = Router::start(mac.clone(), channels(Vec::new()), options()).unwrap();
+        router.reconcile();
+        let outcome = router.move_stream(APP, Some(&music()));
+        assert_eq!(outcome, Ok(MoveOutcome::Pending));
+        change_of_mind(&mac, &router, MOVE, "test.channel.music");
+    }
+
+    #[test]
+    fn a_late_refusal_of_a_default_device_is_reported_and_can_be_taken_back() {
+        let mac = Mac::new(None);
+        let config = RoutingConfig {
+            default_sink: Some(DeviceRef::Channel("system".into())),
+            ..channels(Vec::new())
+        };
+        let router = Router::start(mac.clone(), config, options()).unwrap();
+        router.reconcile();
+        let action = "make Rizzy Deck: System the default";
+        change_of_mind(&mac, &router, action, "test.channel.system");
+    }
+
+    #[test]
+    fn a_silent_application_is_moved_when_it_plays_again() {
+        // Refused after the question, and before it.
+        for answer in [None, Some(false)] {
+            let mac = Mac::new(answer);
+            let config = channels(vec![RoutingRule::playback("app", music())]);
+            let router = Router::start(mac.clone(), config, options()).unwrap();
+            router.reconcile();
+            mac.answer(false);
+            eventually(|| router.reconcile() == [denied()]);
+            let app = mac.system.lock().nodes.remove(&APP).unwrap();
+            mac.poll();
+            mac.answer(true);
+            eventually(|| router.reconcile().is_empty());
+            mac.system.lock().nodes.insert(APP, app);
+            mac.poll();
+            eventually(|| mac.plays_on() == "test.channel.music");
+            assert_eq!(router.reconcile(), []);
+        }
+    }
+
+    #[test]
+    fn what_was_refused_before_the_start_works_once_it_is_allowed() {
+        let mac = Mac::new(Some(false));
+        let config = channels(vec![RoutingRule::playback("app", music())]);
+        let router = Router::start(mac.clone(), config, options()).unwrap();
+        eventually(|| router.reconcile() == [denied()]);
+        // The worker may still try once more, because it hears of the problem.
+        std::thread::sleep(SETTLE * 4);
+        let before = *mac.moves.lock();
+        for _ in 0..10 {
+            mac.poll();
+            router.reconcile();
+        }
+        assert_eq!(*mac.moves.lock(), before, "nobody is asked again and again");
+        mac.answer(true);
+        eventually(|| mac.plays_on() == "test.channel.music");
+        assert_eq!(router.reconcile(), []);
+        assert_eq!(router.shutdown(), []);
+    }
 }

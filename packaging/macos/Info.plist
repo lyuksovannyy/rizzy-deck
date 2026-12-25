@@ -1,33 +1,41 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Of Rizzy Deck.app. A test in crates/deck-app/src/system/bundle.rs keeps it in step with the code. -->
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>app.rizzydeck.RizzyDeck</string>
+    <string>dev.rizzy.deck</string>
     <key>CFBundleName</key>
-    <string>rizzy-deck</string>
+    <string>Rizzy Deck</string>
     <key>CFBundleDisplayName</key>
-    <string>rizzy-deck</string>
+    <string>Rizzy Deck</string>
     <key>CFBundleExecutable</key>
     <string>rizzy-deck</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>@VERSION@</string>
-    <key>CFBundleVersion</key>
-    <string>@VERSION@</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
     <key>LSMinimumSystemVersion</key>
-    <string>12.3</string>
+    <string>14.2</string>
     <key>LSApplicationCategoryType</key>
-    <string>public.app-category.utilities</string>
+    <string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <!-- macOS ends a program that opens a camera or a microphone without these. -->
-    <key>NSCameraUsageDescription</key>
-    <string>rizzy-deck shows and records the cameras you add to a scene.</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>rizzy-deck mixes, changes and records the microphones you add to the mixer.</string>
+    <string>The mixer passes your microphone on, with effects and voice changers, and the recorder can record it.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Your camera can be a part of the scenes that you record or send to the virtual camera.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>The mixer controls and records the sound of the applications that you put on a channel.</string>
 </dict>
 </plist>

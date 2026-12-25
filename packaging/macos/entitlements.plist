@@ -1,14 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- What the hardened runtime has to allow. There is no App Sandbox: keys in other applications,
+     global shortcuts, starting programs and the login item do not work inside of one. -->
 <plist version="1.0">
 <dict>
-    <!-- The hardened runtime, which notarization needs, blocks both devices without these. -->
-    <key>com.apple.security.device.camera</key>
-    <true/>
     <key>com.apple.security.device.audio-input</key>
     <true/>
-    <!-- QuickJS, which runs extensions written in TypeScript, may compile code while it runs. -->
-    <key>com.apple.security.cs.allow-jit</key>
+    <key>com.apple.security.device.camera</key>
     <true/>
 </dict>
 </plist>

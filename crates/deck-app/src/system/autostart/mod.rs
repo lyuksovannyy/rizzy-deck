@@ -17,6 +17,10 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
+/// The identifier of the application on macOS, also in `packaging/macos`.
+#[cfg(any(target_os = "macos", test))]
+pub(super) const ID: &str = "dev.rizzy.deck";
+
 /// Why starting at login could not be changed.
 #[derive(Debug, thiserror::Error)]
 #[error("starting at login could not be {}: {source}", if *enable { "turned on" } else { "turned off" })]

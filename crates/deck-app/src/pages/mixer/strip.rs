@@ -1009,22 +1009,22 @@ const fn axis_of(narrow: bool) -> Axis {
     }
 }
 
-/// Whether an input is offered as the source of a channel. The monitors of outputs are not, except on
-/// Windows, where they, the desktop and applications are the only way to what the computer plays.
-fn is_offered(device: &DeviceInfo, windows: bool) -> bool {
-    windows || !device.is_loopback
+/// Whether an input is offered as the source of a channel. The monitors of PulseAudio are not: there
+/// the routing puts applications on channels.
+fn is_offered(device: &DeviceInfo) -> bool {
+    !device.is_loopback || device.is_system_sound()
 }
 
 /// The icon of what an input records: a microphone, or something the computer plays.
-pub fn input_icon(source: &SourceConfig) -> &'static str {
-    match Played::of(source) {
+pub fn input_icon(source: &SourceConfig, is_loopback: bool) -> &'static str {
+    match Played::of(source, is_loopback) {
         Some(Played::Program) => "app-window",
         Some(Played::Everything) => "monitor",
         None => "mic",
     }
 }
 
-/// What an input on Windows records of the computer itself.
+/// What an input records of the computer itself.
 enum Played {
     /// One program.
     Program,
@@ -1033,31 +1033,39 @@ enum Played {
 }
 
 impl Played {
-    fn of(source: &SourceConfig) -> Option<Self> {
-        let SourceConfig::Device {
-            device: DeviceSelection::Id(id),
-        } = source
-        else {
-            return None;
+    /// `is_loopback` is what the list of devices says of it. The names tell it on Windows without the
+    /// list, which may not have a program that is silent.
+    fn of(source: &SourceConfig, is_loopback: bool) -> Option<Self> {
+        let id = match source {
+            SourceConfig::Device {
+                device: DeviceSelection::Id(id),
+            } => id.as_str(),
+            _ => "",
         };
-        let id = id.as_str();
         if id.starts_with("wasapi-process:") {
             return Some(Self::Program);
         }
-        let is_everything = id == deck_audio::DESKTOP_SOUND || id.starts_with("wasapi:{0.0.0.");
+        let is_everything =
+            is_loopback || id == deck_audio::DESKTOP_SOUND || id.starts_with("wasapi:{0.0.0.");
         is_everything.then_some(Self::Everything)
     }
 }
 
-/// A new channel that records this input. `has_desktop` tells whether the stream mix has everything
+/// A new channel that records this input. `is_loopback` is what the list of devices says of it, and
+/// `has_desktop` tells whether the stream mix has everything
 /// that the computer plays already.
 ///
 /// What the computer plays is not in the monitor mix, because the user hears it already, nor in the
 /// microphone, because the people of a call would hear themselves. It is in the stream mix once.
-pub fn input_channel(name: &str, source: SourceConfig, has_desktop: bool) -> ChannelConfig {
+pub fn input_channel(
+    name: &str,
+    source: SourceConfig,
+    is_loopback: bool,
+    has_desktop: bool,
+) -> ChannelConfig {
     let mut channel = ChannelConfig::new(name, source);
-    channel.icon = Some(input_icon(&channel.source).into());
-    let is_played = Played::of(&channel.source).is_some();
+    channel.icon = Some(input_icon(&channel.source, is_loopback).into());
+    let is_played = Played::of(&channel.source, is_loopback).is_some();
     channel.monitor.muted = is_played;
     channel.stream.muted = is_played && has_desktop;
     channel.to_microphone = !is_played;
@@ -1079,7 +1087,7 @@ pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString
     list.extend(
         devices
             .of(Direction::Input)
-            .filter(|device| is_offered(device, cfg!(windows)))
+            .filter(|device| is_offered(device))
             .map(|device| {
                 let device_id = DeviceSelection::Id(device.id.clone());
                 let source = SourceConfig::Device { device: device_id };
@@ -1184,35 +1192,40 @@ mod tests {
 
     #[test]
     fn what_the_computer_plays_is_offered_where_it_is_the_only_way() {
-        let device = |is_loopback| DeviceInfo {
-            id: deck_audio::DeviceId::new("a"),
+        let device = |id: &str, is_loopback| DeviceInfo {
+            id: deck_audio::DeviceId::new(id),
             name: "a".into(),
             direction: Direction::Input,
             is_default: false,
             is_loopback,
             format: None,
         };
-        assert!(is_offered(&device(false), false) && !is_offered(&device(true), false));
-        assert!(is_offered(&device(true), true));
+        assert!(is_offered(&device("pulseaudio:mic", false)));
+        assert!(!is_offered(&device("pulseaudio:speakers.monitor", true)));
+        assert!(is_offered(&device(deck_audio::DESKTOP_SOUND, true)));
         let icon = |id: &str| {
-            input_icon(&SourceConfig::Device {
-                device: DeviceSelection::Id(deck_audio::DeviceId::new(id)),
-            })
+            let device = DeviceSelection::Id(deck_audio::DeviceId::new(id));
+            input_icon(&SourceConfig::Device { device }, false)
         };
         assert_eq!(icon(deck_audio::DESKTOP_SOUND), "monitor");
         assert_eq!(icon("wasapi-process:game.exe"), "app-window");
         assert_eq!(icon("wasapi:{0.0.1.00000000}.{a}"), "mic");
-        assert_eq!(input_icon(&SourceConfig::default_input()), "mic");
+        assert_eq!(input_icon(&SourceConfig::default_input(), false), "mic");
     }
 
     #[test]
     fn a_call_does_not_hear_itself_in_a_new_channel() {
-        let made = |id: &str, has_desktop| {
+        let made_from = |id: &str, is_loopback, has_desktop| {
             let device = DeviceSelection::Id(deck_audio::DeviceId::new(id));
-            let channel = input_channel("a", SourceConfig::Device { device }, has_desktop);
+            let source = SourceConfig::Device { device };
+            let channel = input_channel("a", source, is_loopback, has_desktop);
             let (monitor, stream) = (!channel.monitor.muted, !channel.stream.muted);
             [monitor, stream, channel.to_microphone]
         };
+        let made = |id: &str, has_desktop| made_from(id, false, has_desktop);
+        // On macOS the sound of an output has the name of the output.
+        let speakers = made_from("coreaudio:speakers", true, false);
+        assert_eq!(speakers, [false, true, false]);
         for played in [
             deck_audio::DESKTOP_SOUND,
             "wasapi:{0.0.0.00000000}.{speakers}",

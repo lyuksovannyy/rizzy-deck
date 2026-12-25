@@ -1,10 +1,8 @@
 //! A launch agent. Not run on this OS yet.
 
-use super::{remove, write_if_changed};
+use super::{ID, remove, write_if_changed};
 use std::io;
 use std::path::{Path, PathBuf};
-
-const LABEL: &str = "dev.rizzy.deck";
 
 pub fn enable(executable: &Path) -> io::Result<()> {
     let program = escape(&executable.to_string_lossy());
@@ -16,7 +14,7 @@ pub fn enable(executable: &Path) -> io::Result<()> {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>{LABEL}</string>
+    <string>{ID}</string>
     <key>ProgramArguments</key>
     <array>
         <string>{program}</string>
@@ -25,6 +23,8 @@ pub fn enable(executable: &Path) -> io::Result<()> {
     <true/>
     <key>ProcessType</key>
     <string>Interactive</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <string>{ID}</string>
 </dict>
 </plist>
 "#
@@ -38,7 +38,7 @@ pub fn disable() -> io::Result<()> {
 
 fn file() -> io::Result<PathBuf> {
     std::env::home_dir()
-        .map(|home| home.join(format!("Library/LaunchAgents/{LABEL}.plist")))
+        .map(|home| home.join(format!("Library/LaunchAgents/{ID}.plist")))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "there is no home directory"))
 }
 

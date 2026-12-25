@@ -24,6 +24,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 |---|---|
 | `deck-core` | Paths, settings store, shortcut and key types, accent colors, fuzzy matching, commands, media frame types |
 | `deck-process` | Child processes that are stopped together with everything they start |
+| `deck-macos` | What several crates need from macOS: permissions, Core Audio process taps, versions |
 | `deck-math` | Calculator: expressions, functions, number bases, unit conversion |
 | `deck-palette` | Palette engine: providers, ranking, web search engines, browsers, app launcher entries |
 | `deck-ai` | AI: HTTP APIs and local CLI harnesses (claude, codex, omp, pi, custom), streaming |
@@ -86,13 +87,20 @@ never a literal in a view.
 - Feature work happens in its own git worktree on a `feat/<name>` branch, is committed in small commits and
   pushed to `origin`. `main` only receives merges.
 - Check before you commit: `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`,
-  `cargo test -p <crate>`, and `cargo check -p <crate> --target x86_64-pc-windows-gnu`. The macOS target
-  (`aarch64-apple-darwin`) is installed too; check it when the crate has no C dependency that needs the SDK.
+  `cargo test -p <crate>`, `cargo check -p <crate> --target x86_64-pc-windows-gnu`, and
+  `scripts/check-macos.sh clippy -p <crate>`. The script type-checks for macOS without Apple's SDK, with
+  stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
+  (`scripts/check-macos.sh`) before a merge.
+- macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
+  to be tried on a Mac. Keep it up to date when a feature changes there.
 - Reference code on this machine (read-only): the Sunbird call recorder at
   `~/.t3/scratch/2026-12-22-can-you-make-sunbird-discord-35c0f079`, and clones of pushie and beamie at
   `~/.cache/rizzy-deck/ref/`. `~/.cache/rizzy-deck/ref/core-api.md` summarizes `deck-core`'s public API.
 
 ## Building on this machine
+
+Never link a macOS build from a target directory that was used with stand-ins for the C compiler; the
+shared one was, so run `cargo clean --target aarch64-apple-darwin` before a real one there.
 
 The repo is on a slow USB disk and memory is tight. Always build with the shared target directory on the
 NVMe drive, and a job cap, in every shell that runs cargo (worktrees included):

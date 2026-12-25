@@ -9,9 +9,11 @@
 #[path = "../tests/support/recorder.rs"]
 mod support;
 
+use deck_capture::CaptureError;
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
 use deck_core::settings::{Appearance, Theme};
+use deck_macos::Permission;
 use deck_recorder::{
     AudioTrackSpec, FrameRate, IsoSource, RecorderHandle, RecorderSettings, Scene, SceneCollection,
     SceneItem, SourceSpec, TextSource,
@@ -225,6 +227,32 @@ fn main() -> Result<()> {
     };
     shots.look(Accent::Green, 1.0)?;
     shots.take("recorder-no-plugin-library", WINDOW, |page, cx| {
+        page.open_add_source(cx);
+    })?;
+    let out = shots.out.clone();
+    drop(shots);
+
+    // On a Mac that has not been told yet that this program may see the screen.
+    let folder = tempfile::tempdir()?;
+    let app = support::start(folder.path(), |backends| backends);
+    app.screens.list(
+        Vec::new(),
+        vec![CaptureError::PermissionDenied {
+            what: "the screen".into(),
+            hint: Permission::ScreenRecording.advice(),
+        }],
+    );
+    app.services.media.refresh();
+    wait("the missing permission", || {
+        app.services.media.screens_denied()
+    });
+    let mut shots = Shots {
+        cx: context(&app),
+        out,
+        app: &app,
+    };
+    shots.look(Accent::Green, 1.0)?;
+    shots.take("recorder-screen-permission", WINDOW, |page, cx| {
         page.open_add_source(cx);
     })?;
     let out = shots.out.clone();

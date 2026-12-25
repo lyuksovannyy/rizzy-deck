@@ -609,7 +609,9 @@ impl Audio {
             Some(copy) => {
                 DeviceSelection::Id(DeviceId::new(format!("pulseaudio:{}", copy.monitor)))
             }
-            None if cfg!(windows) => DeviceSelection::Id(DeviceId::new(deck_audio::DESKTOP_SOUND)),
+            None if cfg!(any(windows, target_os = "macos")) => {
+                DeviceSelection::Id(DeviceId::new(deck_audio::DESKTOP_SOUND))
+            }
             None => DeviceSelection::DefaultLoopback,
         };
         Ok(TapStream {
@@ -656,8 +658,8 @@ impl Audio {
     /// Whether [`DESKTOP`] has what the mixer plays in it, too, because this system cannot tell them
     /// apart. Recorded besides a mix, the soundpad would then be heard twice.
     pub fn desktop_has_mixer(&self) -> bool {
-        // Windows leaves the deck out of the sound of the desktop.
-        !cfg!(windows) && !self.0.routing.can_copy_desktop()
+        // Windows and macOS leave the deck out of the sound of the desktop.
+        !cfg!(any(windows, target_os = "macos")) && !self.0.routing.can_copy_desktop()
     }
 
     /// The names under which the deck's own devices may appear in a list of devices.

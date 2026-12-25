@@ -45,6 +45,7 @@ deck-dsp = { path = "../deck-dsp" }
 deck-ext = { path = "../deck-ext" }
 deck-hotkeys = { path = "../deck-hotkeys" }
 deck-input = { path = "../deck-input" }
+deck-macos = { path = "../deck-macos" }
 deck-macros = { path = "../deck-macros" }
 deck-math = { path = "../deck-math" }
 deck-palette = { path = "../deck-palette" }
@@ -100,7 +101,18 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSBitmapImageRep",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "objc2-core-graphics",
+] }
+objc2-foundation = "0.3"
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [dev-dependencies]

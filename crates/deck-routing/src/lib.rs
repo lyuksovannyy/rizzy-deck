@@ -31,10 +31,10 @@
 //! | | Linux (PipeWire) | Windows 10 and 11 | macOS |
 //! |---|---|---|---|
 //! | Status | main target, run and tested | written in full, not run on this OS yet | written in full, not run on this OS yet |
-//! | Virtual devices | yes | needs a driver: an installed VB-CABLE, VoiceMeeter or similar is used | needs a driver: BlackHole or similar is used; aggregate and multi-output devices can be created |
-//! | Move applications | each stream | each process, through an undocumented interface | not possible |
+//! | Virtual devices | yes | needs a driver: an installed VB-CABLE, VoiceMeeter or similar is used | mixer channels through process taps (14.6); a microphone or an output for others needs a driver: BlackHole or similar is used; aggregate and multi-output devices can be created |
+//! | Move applications | each stream | each process, through an undocumented interface | each process, into mixer channels (14.6) |
 //! | Links, copies | yes | no | no |
-//! | Application volume | 0 to 200 % | 0 to 100 % | not possible |
+//! | Application volume | 0 to 200 % | 0 to 100 % | with the fader of the mixer channel |
 //! | Device volume | 0 to 200 % | 0 to 100 % | 0 to 100 %, where the device has one |
 //! | Default devices | yes, restored on exit | yes, through an undocumented interface | yes |
 //! | Changes | as they happen | polled | polled |
@@ -75,6 +75,8 @@ mod router;
 mod rules;
 #[cfg(any(target_os = "macos", test))]
 mod side;
+#[cfg(any(target_os = "macos", test))]
+mod taps;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

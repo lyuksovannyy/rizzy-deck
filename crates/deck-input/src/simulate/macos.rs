@@ -14,8 +14,7 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
-    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGRequestPostEventAccess,
-    CGScrollEventUnit,
+    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
 };
 use objc2_foundation::NSPoint;
 use std::time::{Duration, Instant};
@@ -53,15 +52,14 @@ struct Click {
 }
 
 impl CgEventBackend {
-    /// Asks for the permission if it is missing, and fails until it is there.
+    /// Fails until the user has given the permission. Does not ask for it, because this runs when
+    /// the application starts, and there is no telling then what it is for.
     pub fn new() -> Result<Self> {
         if !CGPreflightPostEventAccess() {
-            // Shows the dialog of the system and lists the app in the settings.
-            CGRequestPostEventAccess();
             return Err(InputError::Permission {
-                what: "sending input to other applications".into(),
-                fix: "Allow Rizzy Deck under System Settings > Privacy & Security > \
-                      Accessibility, then start it again"
+                what: "pressing keys and buttons in other applications, which macros do".into(),
+                fix: "Allow Rizzy Deck in System Settings > Privacy & Security > Accessibility. \
+                      If macros still do nothing after a few seconds, start it again"
                     .into(),
             });
         }
@@ -215,6 +213,8 @@ impl Backend for CgEventBackend {
             key,
         })?;
         let event = key_event(code, down)?;
+        // A registered shortcut arrives without the mark.
+        injected::note_key(key, down);
         if key.as_modifier().is_some() {
             // The event of a modifier has the state after it.
             self.modifiers.retain(|held| *held != key);

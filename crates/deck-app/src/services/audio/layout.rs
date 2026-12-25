@@ -67,8 +67,16 @@ fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
 
 /// Without PulseAudio's monitors: the input that records the output `name`. On Windows that is the
 /// loopback of the output, which has the same id; the other side of a cable has a name of its own
-/// there and needs the permission for microphones. On macOS a cable is one device with both sides.
+/// there and needs the permission for microphones. On macOS a cable is one device with both sides,
+/// and the outputs that the deck makes are taps, inputs whose ids end with the name.
 fn recorded_from(name: &str, devices: &DeviceList) -> Option<DeviceId> {
+    let tap = devices.of(Direction::Input).find(|device| {
+        let end = device.id.name().rsplit_once('/');
+        device.is_loopback && end.is_some_and(|(_, end)| end == name)
+    });
+    if let Some(tap) = tap {
+        return Some(tap.id.clone());
+    }
     let same = |other: &str| other.eq_ignore_ascii_case(name);
     // The routing takes "CABLE Input" for "CABLE Input (VB-Audio Virtual Cable)", if there is one.
     let short = |other: &str| {
@@ -670,6 +678,28 @@ mod tests {
         assert!(!desktop.to_microphone);
         assert!(desktop.monitor.muted, "the user hears it already");
         assert!(!desktop.muted && !desktop.stream.muted);
+    }
+
+    #[test]
+    fn a_tap_or_a_cable_is_heard_by_name() {
+        let tap = DeviceInfo {
+            name: "Rizzy Deck: Music".into(),
+            is_loopback: true,
+            ..device(
+                "coreaudio:rizzy-deck-tap/7/rizzy_deck.channel.music",
+                Direction::Input,
+                false,
+            )
+        };
+        let list = DeviceList(vec![device("BlackHole 2ch", Direction::Input, false), tap]);
+        let id = |name| recorded_from(name, &list);
+        let id = |name| id(name).map(|id| id.as_str().to_owned());
+        assert_eq!(
+            id("rizzy_deck.channel.music").as_deref(),
+            Some("coreaudio:rizzy-deck-tap/7/rizzy_deck.channel.music")
+        );
+        assert_eq!(id("blackhole 2ch").as_deref(), Some("BlackHole 2ch"));
+        assert_eq!(id("rizzy_deck.channel.game"), None);
     }
 
     #[test]

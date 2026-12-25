@@ -1019,6 +1019,38 @@ fn without_a_recorder_the_page_says_why(cx: &mut TestAppContext) {
     settle(cx, "the list", |cx| test.has(cx, "go-to-studio"));
 }
 
+#[gpui_kit::test]
+fn screens_that_macos_hides_can_be_asked_for(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.click(cx, "add-source");
+    settle(cx, "the screens", |cx| test.has(cx, "add-display:test"));
+    assert!(!test.has(cx, "screen-permission"));
+
+    test.app.screens.list(
+        Vec::new(),
+        vec![CaptureError::PermissionDenied {
+            what: "the screen".into(),
+            hint: "Allow Rizzy Deck in System Settings > Privacy & Security > Screen Recording, \
+                   then start it again."
+                .into(),
+        }],
+    );
+    test.app.services.media.refresh();
+    settle(cx, "the explanation", |cx| {
+        test.has(cx, "screen-permission")
+    });
+    assert_eq!(
+        test.app.screens.requests(),
+        0,
+        "asked before anyone wanted it"
+    );
+    test.click(cx, "allow-screens");
+    settle(cx, "the settings", |_| !test.app.opened.list().is_empty());
+    assert_eq!(test.app.screens.requests(), 1);
+    let address = deck_macos::Permission::ScreenRecording.address();
+    assert_eq!(test.app.opened.list(), [address]);
+}
+
 /// Three sources in one scene, with nothing selected.
 fn three(cx: &mut TestAppContext) -> Test {
     let test = open(cx);

@@ -86,8 +86,8 @@
 //! | Windows | WASAPI, shared mode | "Pro Audio" class | not run on this OS yet |
 //! | macOS | Core Audio | time-constraint policy | not run on this OS yet |
 //!
-//! On Windows the list of inputs also has what the computer plays: the desktop without this program
-//! ([`DESKTOP_SOUND`]), every output, and every application with sound.
+//! On Windows and macOS the list of inputs also has what the computer plays: the desktop without this
+//! program ([`DESKTOP_SOUND`]), every output, and on Windows every application with sound.
 //!
 //! On any other system cpal has no devices, and the mixer still runs.
 //!
@@ -98,6 +98,8 @@
 
 mod channel_map;
 mod config;
+#[cfg(target_os = "macos")]
+mod core_audio;
 mod cpal_backend;
 mod device;
 mod drift;

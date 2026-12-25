@@ -67,6 +67,7 @@ struct Screens {
     forgotten: Vec<String>,
     /// The keys of pickers in which something was chosen.
     chosen: BTreeSet<String>,
+    requests: usize,
 }
 
 /// Screens, windows and cameras that show a test pattern. A picker chooses at once. Clones share
@@ -88,6 +89,7 @@ impl FakeScreens {
                 enders: Vec::new(),
                 forgotten: Vec::new(),
                 chosen: BTreeSet::new(),
+                requests: 0,
             })),
             real: Capture::new(paths),
         }
@@ -135,6 +137,11 @@ impl FakeScreens {
         for spec in &pickers {
             self.end(spec, CaptureError::Stopped);
         }
+    }
+
+    /// How often the user was asked to let the application see the screen.
+    pub fn requests(&self) -> usize {
+        lock(&self.state).requests
     }
 
     /// The choices of pickers that were forgotten, by their key.
@@ -199,6 +206,11 @@ impl CaptureBackend for FakeScreens {
 
     fn remembers(&self, key: &str) -> bool {
         lock(&self.state).chosen.contains(key)
+    }
+
+    fn request_screens(&self) -> Result<(), String> {
+        lock(&self.state).requests += 1;
+        Ok(())
     }
 }
 

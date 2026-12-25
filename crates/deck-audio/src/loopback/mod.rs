@@ -22,8 +22,12 @@ use std::time::Duration;
 pub(crate) mod windows;
 
 /// The [`DeviceId`](crate::DeviceId) of everything the computer plays, except the sound of this
-/// program. An input on Windows only; elsewhere there is no such device.
-pub const DESKTOP_SOUND: &str = "wasapi-loopback:desktop";
+/// program. An input on Windows and macOS only; elsewhere there is no such device.
+pub const DESKTOP_SOUND: &str = if cfg!(target_os = "macos") {
+    crate::cpal_backend::SYSTEM_SOUND
+} else {
+    "wasapi-loopback:desktop"
+};
 
 #[cfg(any(target_os = "windows", test))]
 const PROCESS: &str = "wasapi-process:";

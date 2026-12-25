@@ -3,7 +3,8 @@
 //! # Virtual devices
 //!
 //! A new audio device comes from an Audio Server plug-in, which an administrator has to install, so
-//! [`create_device`](RoutingBackend::create_device) is `Unsupported` and names BlackHole.
+//! [`create_device`](RoutingBackend::create_device) is `Unsupported` and names BlackHole, except for
+//! the outputs of mixer channels; see below.
 //! Installed virtual devices (BlackHole, Loopback, Soundflower, VB-CABLE) are found by
 //! [`detect_cables`](crate::detect_cables), and the [`Router`](crate::Router) uses one as the
 //! deck's microphone, and a second one as the stream output: such a device is an output and an input
@@ -18,17 +19,21 @@
 //!
 //! # Applications
 //!
-//! Core Audio has no way to move the sound of another application or to change its volume. Tools
-//! that do so install a driver and let every application play into it, or mute the application with
-//! a process tap and play it again themselves. The first needs the driver, and the second is
-//! capture, which belongs to `deck-capture`. So both are `Unsupported` here. From macOS 14.2 on the
-//! applications that use audio are at least listed, with the devices they use.
+//! Core Audio has no way to move the sound of another application or to change its volume. From macOS
+//! 14.6 on there are process taps instead: the output of a mixer channel is a tap that takes the
+//! sound of its applications away from the speakers, and the mixer records the tap and plays it
+//! again, with the fader and the effects of the channel. The module `taps` keeps account of them. While
+//! nobody reads a tap, its applications are heard as before.
+//!
+//! Such an output is only seen by this program, so the stream output and the microphone, which are
+//! for others to record from, still need a driver. An application cannot be moved to a real device.
 //!
 //! # Changes
 //!
 //! The graph is polled about once a second.
 
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
+use crate::config::is_channel_name;
 use crate::device::{
     AggregateSpec, Capabilities, DeviceSpec, VirtualDevice, detect_cables, virtual_product,
 };
@@ -37,12 +42,17 @@ use crate::graph::{Direction, Graph, Node, NodeClass, NodeId, NodeState, PortId,
 use crate::live::{LiveGraph, Poller};
 use crate::ownership::{OwnerTag, stale_devices};
 use crate::side::{device_side, split_side};
+use crate::taps::{AudioProcess, Contents, NoTap, TapMaker, Taps};
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
+use deck_core::bus::Bus;
+use deck_macos::tap::{self, ProcessTap, Scope, TapError};
+use deck_macos::{Access, Permission};
+use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::mem::{MaybeUninit, size_of};
 use std::sync::Arc;
@@ -270,9 +280,86 @@ fn set<T: Plain>(object: ObjectId, address: Address, value: T) -> Result<()> {
     check("AudioObjectSetPropertyData", status)
 }
 
+/// Set in the ids of processes. Object ids are 32 bits, so these are numbers no device has.
+const PROCESS: u64 = 1 << 32;
+
+/// The node of a process and direction.
+fn process_node(process: ObjectId, direction: Direction) -> NodeId {
+    let bit = u64::from(direction == Direction::Recording);
+    NodeId(PROCESS | (u64::from(process) << 1) | bit)
+}
+
+/// The taps of Core Audio.
+struct ProcessTaps;
+
+impl From<TapError> for NoTap {
+    fn from(error: TapError) -> Self {
+        match error {
+            TapError::Asking | TapError::NotReady => Self::NotYet,
+            TapError::TooOld => Self::Failed(too_old()),
+            TapError::Denied => Self::Failed(RoutingError::Permission {
+                what: "record what other applications play".to_owned(),
+                hint: Permission::SystemAudio.advice(),
+            }),
+            TapError::CannotAsk(reason) => Self::Failed(RoutingError::unsupported(
+                "playing applications into mixer channels",
+                reason,
+            )),
+            TapError::Os { call, status } => Self::Failed(RoutingError::Os {
+                call,
+                message: format!("status {status}"),
+            }),
+        }
+    }
+}
+
+fn scope_of(contents: &Contents) -> Scope {
+    match contents {
+        Contents::Only(processes) => Scope::Only(processes.clone()),
+        Contents::AllBut(processes) => Scope::AllBut(processes.clone()),
+    }
+}
+
+impl TapMaker for ProcessTaps {
+    type Tap = ProcessTap;
+
+    fn make(
+        &self,
+        spec: &DeviceSpec,
+        contents: &Contents,
+    ) -> std::result::Result<ProcessTap, NoTap> {
+        let scope = scope_of(contents);
+        Ok(ProcessTap::new(
+            &spec.name,
+            &spec.description,
+            &scope,
+            true,
+        )?)
+    }
+
+    fn change(&self, tap: &ProcessTap, contents: &Contents) -> std::result::Result<(), NoTap> {
+        Ok(tap.set_scope(&scope_of(contents))?)
+    }
+
+    fn is_allowed(&self) -> bool {
+        Permission::SystemAudio.access() != Access::Denied
+    }
+}
+
+fn too_old() -> RoutingError {
+    RoutingError::unsupported(
+        "playing applications into mixer channels",
+        "update to macOS 14.6 or newer, or choose an installed virtual device such as BlackHole in \
+         the application",
+    )
+}
+
+type SharedTaps = Arc<Mutex<Taps<ProcessTaps>>>;
+
 /// The Core Audio backend.
 pub struct CoreAudio {
     owner: OwnerTag,
+    taps: SharedTaps,
     live: Arc<LiveGraph>,
     _poller: Poller,
 }
@@ -281,22 +368,27 @@ impl CoreAudio {
     /// Connects to the audio system.
     pub fn open(namespace: &str) -> Result<Self> {
         let live = Arc::new(LiveGraph::default());
-        live.update(read_graph)?;
-        let poller = Poller::start(live.clone(), POLL_INTERVAL, read_graph).map_err(|e| {
-            RoutingError::Os {
+        let taps: SharedTaps = Arc::new(Mutex::new(Taps::new(ProcessTaps, process_start)));
+        live.update(|| read_graph(&taps, &live.events))?;
+        let read = {
+            let (taps, live) = (taps.clone(), live.clone());
+            move || read_graph(&taps, &live.events)
+        };
+        let poller =
+            Poller::start(live.clone(), POLL_INTERVAL, read).map_err(|e| RoutingError::Os {
                 call: "spawn",
                 message: e.to_string(),
-            }
-        })?;
+            })?;
         Ok(Self {
             owner: OwnerTag::current(namespace),
+            taps,
             live,
             _poller: poller,
         })
     }
 
     fn refresh(&self) -> Result<Arc<Graph>> {
-        self.live.update(read_graph)
+        self.live.update(|| self.snapshot())
     }
 
     fn node(&self, id: NodeId) -> Result<Node> {
@@ -310,7 +402,13 @@ impl CoreAudio {
         if node.stream_direction().is_some() {
             return Err(RoutingError::unsupported(
                 "changing the volume of a single application",
-                "macOS has no interface for it; change the volume in the application",
+                "macOS has no interface for it; move it to a mixer channel and use the fader there",
+            ));
+        }
+        if Taps::<ProcessTaps>::is_sink(id) {
+            return Err(RoutingError::unsupported(
+                "changing the volume of a mixer channel's output",
+                "use the fader of the channel in the mixer",
             ));
         }
         let (object, side) = device_object(id)?;
@@ -379,18 +477,30 @@ impl RoutingBackend for CoreAudio {
             .any(|c| c.is_usable())
         {
             notes.push(
-                "For a virtual microphone, a stream output or mixer channels, install BlackHole \
-                 (brew install blackhole-2ch). macOS cannot create audio devices without a driver, \
-                 and each of them needs a device of its own."
+                "For a virtual microphone or a stream output, install BlackHole (brew install \
+                 blackhole-2ch). macOS cannot create audio devices for other programs without a \
+                 driver, and each of them needs a device of its own."
                     .to_owned(),
             );
         }
-        notes.push(
-            "macOS cannot move applications to another device. Choose the device in the \
-             application, or make the virtual device the default."
-                .to_owned(),
-        );
+        let taps = tap::is_supported();
+        if let Some(problem) = self.taps.lock().problem() {
+            notes.push(format!("Applications cannot be moved: {problem}."));
+        } else if taps {
+            notes.push(
+                "Applications can be moved into mixer channels, not to another device. macOS asks \
+                 once whether Rizzy Deck may record system audio, and an application whose channel \
+                 is not running is heard as usual."
+                    .to_owned(),
+            );
+        } else {
+            notes.push(format!("{}.", too_old()));
+        }
         Capabilities {
+            virtual_sinks: taps,
+            private_sinks: true,
+            move_playback: taps,
+            moves_whole_process: true,
             aggregate_devices: true,
             device_volume: true,
             set_defaults: true,
@@ -404,7 +514,7 @@ impl RoutingBackend for CoreAudio {
     }
 
     fn snapshot(&self) -> Result<Graph> {
-        read_graph()
+        read_graph(&self.taps, &self.live.events)
     }
 
     fn subscribe(&self) -> flume::Receiver<GraphEvent> {
@@ -412,7 +522,19 @@ impl RoutingBackend for CoreAudio {
     }
 
     fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice> {
-        Err(no_driver(&format!("creating {:?}", spec.description)))
+        if spec.direction != Direction::Playback || !is_channel_name(&spec.name) {
+            return Err(no_driver(&format!("creating {:?}", spec.description)));
+        }
+        if !tap::is_supported() {
+            return Err(too_old());
+        }
+        let node = self.taps.lock().create(spec, &self.owner);
+        self.refresh()?;
+        Ok(VirtualDevice {
+            node,
+            serial: node.0,
+            spec: spec.clone(),
+        })
     }
 
     fn create_aggregate(&self, spec: &AggregateSpec) -> Result<VirtualDevice> {
@@ -487,6 +609,10 @@ impl RoutingBackend for CoreAudio {
     }
 
     fn remove_device(&self, device: &VirtualDevice) -> Result<()> {
+        if Taps::<ProcessTaps>::is_sink(device.node) {
+            self.taps.lock().remove(device.node);
+            return self.refresh().map(drop);
+        }
         let graph = self.snapshot()?;
         match graph.node_by_serial(device.serial) {
             Some(node) if node.owner.as_ref() == Some(&self.owner) => self.destroy(node),
@@ -522,12 +648,28 @@ impl RoutingBackend for CoreAudio {
         Err(no_links())
     }
 
-    fn move_stream(&self, _: NodeId, _: Option<NodeId>) -> Result<MoveOutcome> {
-        Err(RoutingError::unsupported(
-            "moving an application to another device",
-            "macOS has no interface for it: choose the device in the application, or install \
-             BlackHole and make it the default output",
-        ))
+    fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome> {
+        let node = self.node(stream)?;
+        let is_ours = device.is_none_or(Taps::<ProcessTaps>::is_sink);
+        if node.stream_direction() != Some(Direction::Playback) || !is_ours {
+            return Err(RoutingError::unsupported(
+                "moving an application to another device",
+                "macOS has no interface for it: move it to a mixer channel, or choose the device in \
+                 the application",
+            ));
+        }
+        let pid = node.app.process_id;
+        let pid = pid.ok_or_else(|| RoutingError::NotFound(format!("the process of {stream}")))?;
+        let is_there = self.taps.lock().assign(pid, device)?;
+        self.refresh()?;
+        Ok(match is_there {
+            true => MoveOutcome::Moved,
+            false => MoveOutcome::Pending,
+        })
+    }
+
+    fn device_problem(&self, device: NodeId) -> Option<RoutingError> {
+        self.taps.lock().problem_of(device)
     }
 
     fn set_volume(&self, node: NodeId, level: f32) -> Result<()> {
@@ -571,6 +713,14 @@ impl RoutingBackend for CoreAudio {
         let device = graph
             .device(direction, name)
             .ok_or_else(|| RoutingError::NotFound(format!("the audio device {name}")))?;
+        if direction == Direction::Playback {
+            let is_ours = Taps::<ProcessTaps>::is_sink(device.id);
+            // Every application plays into the output through a tap, on whatever is the default.
+            self.taps.lock().set_default(is_ours.then_some(device.id))?;
+            if is_ours {
+                return self.refresh().map(drop);
+            }
+        }
         let selector = match direction {
             Direction::Playback => DEFAULT_OUTPUT,
             Direction::Recording => DEFAULT_INPUT,
@@ -595,7 +745,8 @@ impl RoutingBackend for CoreAudio {
     }
 }
 
-fn read_graph() -> Result<Graph> {
+/// Reads the graph, and tells `events` if there is something new about the permission for taps.
+fn read_graph(taps: &Mutex<Taps<ProcessTaps>>, events: &Bus<GraphEvent>) -> Result<Graph> {
     let mut graph = Graph {
         has_session_manager: true,
         ..Graph::default()
@@ -618,13 +769,27 @@ fn read_graph() -> Result<Graph> {
         graph.configured_defaults.set(direction, name);
     }
     // macOS 14.2 and newer.
+    let mut processes = Vec::new();
     if has(SYSTEM, Address::global(PROCESSES)) {
         for process in get_ids(SYSTEM, Address::global(PROCESSES))? {
-            for node in process_nodes(process) {
+            let Ok(pid) = get::<i32>(process, Address::global(PROCESS_PID)) else {
+                continue;
+            };
+            let Ok(pid) = u32::try_from(pid) else {
+                continue;
+            };
+            let object = process;
+            processes.push(AudioProcess { object, pid });
+            for node in process_nodes(process, pid) {
                 graph.nodes.insert(node.id, node);
             }
         }
     }
+    let mut taps = taps.lock();
+    if taps.follow(processes) {
+        events.publish(GraphEvent::ProblemsChanged);
+    }
+    taps.show(&mut graph);
     Ok(graph)
 }
 
@@ -641,6 +806,10 @@ fn device_nodes(device: ObjectId) -> Result<Vec<Node>> {
         }
         let mut node = Node::new(device_side(device, side), class);
         node.name = get_string(device, UID)?;
+        // How this program reads a tap. In the graph the outputs of `taps` stand for them.
+        if tap::is_tap(&node.name) {
+            return Ok(Vec::new());
+        }
         node.description = get_string(device, NAME)?;
         node.owner = owner_of(&node.name);
         let transport = get::<u32>(device, Address::global(TRANSPORT)).unwrap_or(0);
@@ -671,40 +840,35 @@ fn owner_of(uid: &str) -> Option<OwnerTag> {
 }
 
 /// An application that uses audio: a node for each direction in use.
-fn process_nodes(process: ObjectId) -> Vec<Node> {
-    let pid = get::<i32>(process, Address::global(PROCESS_PID)).ok();
-    let pid = pid.and_then(|pid| u32::try_from(pid).ok());
+fn process_nodes(process: ObjectId, pid: u32) -> Vec<Node> {
     let bundle = get_string(process, PROCESS_BUNDLE).unwrap_or_default();
-    let binary = pid.and_then(process_name).unwrap_or_default();
+    let binary = process_name(pid).unwrap_or_default();
+    let app = process_path(pid).and_then(|path| app_in(&path).map(str::to_owned));
     let directions = [
         (
             NodeClass::PlaybackStream,
             PROCESS_RUNNING_OUTPUT,
             Direction::Playback,
-            0,
         ),
         (
             NodeClass::RecordingStream,
             PROCESS_RUNNING_INPUT,
             Direction::Recording,
-            1,
         ),
     ];
     let running = |selector| get::<u32>(process, Address::global(selector)).unwrap_or(0) != 0;
     directions
         .into_iter()
         .filter(|(_, selector, ..)| running(*selector))
-        .map(|(class, _, direction, bit)| {
-            // Object ids are 32 bits, so these are numbers no device has.
-            let id = (1 << 32) | (u64::from(process) << 1) | bit;
-            let mut node = Node::new(NodeId(id), class);
-            node.name = format!("{bundle}:{}", pid.unwrap_or(0));
-            node.app.process_id = pid;
+        .map(|(class, _, direction)| {
+            let mut node = Node::new(process_node(process, direction), class);
+            node.name = format!("{bundle}:{pid}");
+            node.app.process_id = Some(pid);
             node.app.binary.clone_from(&binary);
-            node.app.name = if binary.is_empty() {
-                bundle.clone()
-            } else {
-                binary.clone()
+            node.app.name = match &app {
+                Some(app) => app.clone(),
+                None if binary.is_empty() => bundle.clone(),
+                None => binary.clone(),
             };
             node.description.clone_from(&node.app.name);
             node.state = NodeState::Running;
@@ -714,6 +878,30 @@ fn process_nodes(process: ObjectId) -> Vec<Node> {
             node
         })
         .collect()
+}
+
+/// The name of the application that the program at `path` belongs to. Browsers play sound in a
+/// helper, which is an application inside of theirs.
+fn app_in(path: &str) -> Option<&str> {
+    // Safari and everything else that shows web pages with WebKit play through this one.
+    if path.contains("/WebKit.framework/") {
+        return Some("Safari");
+    }
+    path.split('/').find_map(|part| part.strip_suffix(".app"))
+}
+
+fn process_path(pid: u32) -> Option<String> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer has the size it is said to have.
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid.try_into().ok()?,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
+    Some(String::from_utf8_lossy(path.get(..len)?).into_owned())
 }
 
 fn process_name(pid: u32) -> Option<String> {
@@ -767,6 +955,26 @@ mod tests {
         assert_eq!(owner_of(&uid), Some(owner));
         assert_eq!(owner_of("BlackHole2ch_UID"), None);
         assert!(process_start(std::process::id()).is_some_and(|t| t > 0));
+    }
+
+    #[test]
+    fn helpers_belong_to_their_application() {
+        let helper = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome \
+                      Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Helper";
+        assert_eq!(app_in(helper), Some("Google Chrome"));
+        assert_eq!(app_in("/usr/bin/afplay"), None);
+    }
+
+    #[test]
+    fn ids_do_not_collide() {
+        let playing = process_node(5, Direction::Playback);
+        assert_ne!(playing, process_node(5, Direction::Recording));
+        assert_eq!(split_side(playing), None);
+        assert!(!Taps::<ProcessTaps>::is_sink(playing));
+        assert!(!Taps::<ProcessTaps>::is_sink(device_side(
+            5,
+            Direction::Recording
+        )));
     }
 
     #[test]
