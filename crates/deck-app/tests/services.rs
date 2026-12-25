@@ -10,10 +10,10 @@ use rizzy_deck::app;
 use rizzy_deck::palette::{
     EngineModel, Finish, Outcome, PaletteModel, PaletteView, Results, RowKind,
 };
-use rizzy_deck::services::headless::{FakeKeys, Headless};
+use rizzy_deck::services::headless::{FakeKeys, Headless, settle};
 use rizzy_deck::services::{
-    AudioNews, Backends, BindingHealth, ChainTarget, GlobalKeys, OnConflict, Request, ServiceError,
-    ServiceId, Services, Severity,
+    AudioNews, AudioSettings, Backends, BindingHealth, ChainTarget, GlobalKeys, OnConflict,
+    Request, ServiceError, ServiceId, Services, Severity,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -199,6 +199,26 @@ fn commands_are_bound_rebound_and_cleared() {
     }));
     assert_eq!(shortcuts.of(&"test.two".into()), None);
 
+    // Keys that somebody refuses to give up change nothing, whoever else has them.
+    app.services.commands.register(
+        Command::new("test.three", "test.three").with_shortcut(keys("Ctrl+Alt+F3")),
+        Arc::new(|_: &Invocation| Ok(())),
+    );
+    let owner = shortcuts.owner("test");
+    owner.register("own", keys("Ctrl+Alt+F3"), "Mine").unwrap();
+    for (command, choice) in [("test.two", Some("Ctrl+Alt+F3")), ("test.three", None)] {
+        let before = shortcuts.commands();
+        let refused = match choice {
+            Some(choice) => {
+                shortcuts.bind(&command.into(), Some(keys(choice)), OnConflict::Replace)
+            }
+            None => shortcuts.reset(&command.into(), OnConflict::Replace),
+        };
+        assert!(refused.unwrap_err().to_string().contains("Mine"));
+        assert_eq!(shortcuts.commands(), before);
+    }
+    drop(owner);
+
     shortcuts
         .bind(&"test.one".into(), None, OnConflict::Refuse)
         .unwrap();
@@ -286,6 +306,132 @@ fn effects_of_the_mixer_come_back_after_a_restart() {
 }
 
 #[test]
+fn effects_can_be_edited_while_the_mixer_is_off() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::prepare(folder.path()).unwrap();
+    let gain = || deck_dsp::EffectKind::ALL[0].default_config();
+    let stream = ChainTarget::Mix(deck_audio::MixId::Stream);
+    let early = app
+        .services
+        .audio
+        .with_chain(stream, |chain| chain.slots().len());
+    assert!(early.is_err(), "nothing was read from the file yet");
+    drop(app);
+
+    let app = Headless::start(folder.path()).unwrap();
+    let audio = app.services.audio.clone();
+    let channel = ChainTarget::Channel(audio.config().unwrap().channels[0].id);
+    let switch = |on: bool| {
+        let change = |audio: &mut AudioSettings| audio.enabled = on;
+        app.services.settings.update(change).unwrap();
+        soon("switching the mixer", || audio.mixer().is_ok() == on);
+    };
+    switch(false);
+    assert!(!audio.config().unwrap().channels.is_empty());
+    for target in [stream, channel] {
+        let added = audio.with_chain(target, |chain| chain.add(gain()));
+        added.unwrap().unwrap();
+    }
+    let bogus = ChainTarget::Channel(deck_audio::ChannelId(9_999));
+    assert!(audio.with_chain(bogus, |_| ()).is_err());
+    switch(true);
+    let count = |target| audio.with_chain(target, |chain| chain.slots().len());
+    assert_eq!((count(stream).unwrap(), count(channel).unwrap()), (1, 1));
+    // Edited once more, and then the application quits while the mixer is off.
+    switch(false);
+    let added = audio.with_chain(stream, |chain| chain.add(gain()));
+    added.unwrap().unwrap();
+    drop(app);
+
+    let app = Headless::start(folder.path()).unwrap();
+    let count = |target| (app.services.audio).with_chain(target, |chain| chain.slots().len());
+    assert_eq!((count(stream).unwrap(), count(channel).unwrap()), (2, 1));
+}
+
+#[test]
+fn a_channel_of_an_application_is_removed_with_its_output() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let audio = &app.services.audio;
+    for round in 0..40 {
+        let route = audio.add_app_channel("Chat").unwrap();
+        let find = || {
+            let config = audio.config().unwrap();
+            let mut channels = config.channels.iter().map(|channel| channel.id);
+            channels.find(|id| audio.app_channel(*id).as_ref() == Some(&route))
+        };
+        soon("the channel", || find().is_some());
+        let channel = find().unwrap();
+        // The keeper follows the change of the settings at the same time.
+        let removed = audio.remove_channel(channel);
+        assert!(removed.is_ok(), "round {round}: {removed:?}");
+        assert!(audio.config().unwrap().channel(channel).is_none());
+        let routing: deck_routing::RoutingConfig = app.services.settings.get();
+        assert!(routing.channels.iter().all(|found| found.id != route));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let names = audio.config().unwrap().channels;
+    assert!(names.iter().all(|channel| channel.name != "Chat"));
+}
+
+#[test]
+fn a_held_sound_ends_when_its_board_is_left() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let change = |settings: &mut deck_soundpad::SoundpadSettings| {
+        settings.current_board_only = true;
+    };
+    app.services.settings.update(change).unwrap();
+    let pad = app.services.soundpad.pad().unwrap();
+    soon("the setting", || pad.settings().current_board_only);
+    let file = folder.path().join("long.wav");
+    std::fs::write(&file, silence(30)).unwrap();
+    let board = pad.library(|library| library.current_board().id.clone());
+    let sound = pad.import_files(&board, [file]).remove(0).unwrap();
+    let other = pad
+        .edit_library(|library| {
+            library.update_sound(&sound, |sound| {
+                sound.mode = deck_soundpad::PlayMode::Hold;
+                sound.shortcut = Some(keys("Ctrl+F5"));
+            })?;
+            library.add_board("Other")
+        })
+        .unwrap();
+    pad.open_board(&board).unwrap();
+    let id = format!("soundpad:sound.{sound}");
+    let is_bound = |bound: &[deck_hotkeys::HotkeySpec]| bound.iter().any(|spec| spec.id == id);
+    assert!(app.keys.wait_for(is_bound));
+
+    app.keys.press(&id);
+    soon("the sound", || !pad.player().voices().is_empty());
+    pad.open_board(&other).unwrap();
+    // The system lets go of a shortcut that is taken away.
+    assert!(app.keys.wait_for(|bound| !is_bound(bound)));
+    soon("the end of the sound", || pad.player().voices().is_empty());
+}
+
+/// A silent sound file of this many seconds.
+fn silence(seconds: u32) -> Vec<u8> {
+    let (rate, bytes) = (8_000_u32, 2_u32);
+    let length = seconds * rate * bytes;
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((36 + length).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * bytes).to_le_bytes());
+    wav.extend((bytes as u16).to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(length.to_le_bytes());
+    wav.resize(wav.len() + length as usize, 0);
+    wav
+}
+
+#[test]
 fn a_question_waits_for_the_page() {
     let folder = tempfile::tempdir().unwrap();
     let app = Headless::start(folder.path()).unwrap();
@@ -336,19 +482,6 @@ fn first_row(cx: &TestAppContext, view: &gpui_kit::Entity<PaletteView>) -> Strin
     .unwrap_or_default()
 }
 
-/// Lets the main thread work until `done`, because the palette's work ends on other threads.
-fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-    let until = Instant::now() + Duration::from_secs(20);
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(Instant::now() < until, "{what} did not happen");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 #[gpui_kit::test]
 fn the_palette_calculates_and_remembers(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -386,6 +519,58 @@ fn the_palette_calculates_and_remembers(cx: &mut TestAppContext) {
     });
     typed(cx, "ans * 10");
     assert_eq!(output(cx).as_deref(), Some("40"));
+
+    // Taking the same result twice remembers what is on the screen, not what the text comes to
+    // with the result itself as the last answer.
+    let enter = |cx: &mut TestAppContext| {
+        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new())));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        settle(cx, "copying", |cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            copied.as_deref() == Some("40")
+        });
+    };
+    enter(cx);
+    enter(cx);
+    typed(cx, "ans + 1");
+    assert_eq!(output(cx).as_deref(), Some("41"));
+}
+
+#[gpui_kit::test]
+fn a_command_waits_until_the_palette_has_closed(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let (ran, runs) = unbounded();
+    let handler = move |_: &Invocation| {
+        let _ = ran.send(());
+        Err(CommandError::failed("out of paper"))
+    };
+    (app.services.commands).register(
+        Command::new("test.fails", "Fails always"),
+        Arc::new(handler),
+    );
+    app.install(cx);
+    cx.update(|cx| rizzy_deck::palette::set_model(Silent, cx));
+    let mut model = EngineModel::new(&app.services);
+    let (_view, window) = open(cx);
+    let outcome = window
+        .update(cx, |_, window, cx| {
+            search(&mut model, "fails always", cx);
+            model.activate("command:test.fails", "0", window, cx)
+        })
+        .unwrap();
+    assert!(matches!(outcome, Outcome::HideThen(_)));
+    cx.run_until_parked();
+    assert_eq!(runs.len(), 0);
+    let Outcome::HideThen(after) = outcome else {
+        unreachable!()
+    };
+    cx.update(|cx| after.run(cx));
+    settle(cx, "the command", |_| runs.len() == 1);
 }
 
 #[gpui_kit::test]
@@ -470,10 +655,6 @@ fn what_the_engine_did_becomes_what_the_palette_does(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let app = Headless::start(folder.path()).unwrap();
     let services: Services = app.services.clone();
-    services.commands.register(
-        Command::new("test.fails", "Fails always"),
-        Arc::new(|_: &Invocation| Err(CommandError::failed("out of paper"))),
-    );
     install(cx, &app);
     cx.update(|cx| rizzy_deck::palette::set_model(Silent, cx));
     let mut model = EngineModel::new(&services);
@@ -498,14 +679,6 @@ fn what_the_engine_did_becomes_what_the_palette_does(cx: &mut TestAppContext) {
             .update(cx, |_, window, cx| finish(window, cx))
             .unwrap()
     };
-    assert!(matches!(
-        choose(cx, "hide all windows", "command:window.hide", "0"),
-        Outcome::Hide
-    ));
-    assert!(matches!(
-        choose(cx, "fails always", "command:test.fails", "0"),
-        Outcome::Failed(why) if why.contains("out of paper")
-    ));
     assert!(matches!(
         choose(cx, "close to tray", "setting:general.close_to_tray", "0"),
         Outcome::Stay

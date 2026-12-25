@@ -450,6 +450,15 @@ fn the_engine_runs_commands_and_changes_settings(cx: &mut TestAppContext) {
     assert_eq!(selected(cx, &view), "command:test.frobnicate");
     press(cx, window, &["enter"]);
     settle(cx, || *dismissed.borrow() == 1);
+    // The window around the palette runs it, once it has closed.
+    assert_eq!(runs.len(), 0);
+    let after = view.update(cx, |view, _| view.take_after());
+    cx.update(|cx| after.unwrap().run(cx));
+    let invoked = requests.try_iter().find_map(|request| match request {
+        Request::Invoke(invocation) => Some(invocation),
+        _ => None,
+    });
+    services.commands.invoke(&invoked.unwrap()).unwrap();
     assert_eq!(runs.len(), 1);
 
     let (view, window) = open_palette(cx);
