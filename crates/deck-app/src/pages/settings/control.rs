@@ -19,6 +19,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// How long typing must pause before a text takes effect. Enter and leaving the field do it at
@@ -33,12 +34,53 @@ const WIDTH: f32 = 240.0;
 const GLASS: &str = "appearance.glass";
 const WINDOW_OPACITY: &str = "appearance.window_opacity";
 
+/// Where the values of settings are. [`Services`] has those of the application; a feature that
+/// keeps settings elsewhere, such as an extension, gives its own to
+/// [`SettingControl::with_values`].
+pub trait SettingValues {
+    /// The value of the setting with this id.
+    fn get(&self, id: &str) -> Option<Value>;
+    /// Changes it, or says why that is not possible.
+    fn set(&self, id: &str, value: Value) -> Result<(), String>;
+    /// Gives it its default again.
+    fn reset(&self, id: &str) -> Result<(), String>;
+    /// Whether it has its default; `None` when the default is not known.
+    fn is_default(&self, id: &str) -> Option<bool>;
+}
+
+impl SettingValues for Services {
+    fn get(&self, id: &str) -> Option<Value> {
+        self.settings.get_value(id)
+    }
+
+    fn set(&self, id: &str, value: Value) -> Result<(), String> {
+        use deck_core::settings::SettingsError;
+        self.settings
+            .set_value(id, value)
+            .map_err(|error| match error {
+                // The row already says which setting it is.
+                SettingsError::InvalidValue { reason, .. } => reason,
+                other => other.to_string(),
+            })
+    }
+
+    fn reset(&self, id: &str) -> Result<(), String> {
+        let reset = self.settings.reset_value(id);
+        reset.map_err(|error| error.to_string())
+    }
+
+    fn is_default(&self, id: &str) -> Option<bool> {
+        Services::is_default(self, id)
+    }
+}
+
 /// Edits one setting, whatever its kind.
 ///
 /// Changes go to the store at once. The control reads the store each time it is drawn, so it also
 /// follows changes made elsewhere; whoever owns it redraws it when the store changes.
 pub struct SettingControl {
     setting: SettingDescriptor,
+    values: Rc<dyn SettingValues>,
     kind: Kind,
     focus: FocusHandle,
     /// What the widget was made to show last: a value of the store, and whether for the dark theme,
@@ -94,9 +136,20 @@ impl SearchableListItem for Choice {
 }
 
 impl SettingControl {
-    /// The control for this setting.
+    /// The control for this setting of the application.
     pub fn new(setting: SettingDescriptor, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let value = Services::global(cx).settings.get_value(&setting.id);
+        let values = Rc::new(Services::global(cx).clone());
+        Self::with_values(setting, values, window, cx)
+    }
+
+    /// The control for a setting whose value is somewhere else.
+    pub fn with_values(
+        setting: SettingDescriptor,
+        values: Rc<dyn SettingValues>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let value = values.get(&setting.id);
         let kind = Self::build(&setting, value.as_ref(), window, cx);
         // Closing the window right after typing must not lose the text.
         cx.on_release(|this, cx| this.commit_draft(cx)).detach();
@@ -104,6 +157,7 @@ impl SettingControl {
         let dark = cx.tokens().dark;
         Self {
             setting,
+            values,
             kind,
             focus,
             shown: Some(Shown { value, dark }),
@@ -381,8 +435,8 @@ impl SettingControl {
         }
     }
 
-    fn value(&self, cx: &App) -> Option<Value> {
-        Services::global(cx).settings.get_value(&self.setting.id)
+    fn value(&self, _: &App) -> Option<Value> {
+        self.values.get(&self.setting.id)
     }
 
     /// What the widget should show.
@@ -431,26 +485,19 @@ impl SettingControl {
 
     fn store(&mut self, value: Value, cx: &App) {
         self.typing = None;
-        let settings = &Services::global(cx).settings;
-        if settings.get_value(&self.setting.id).as_ref() == Some(&value) {
+        if self.values.get(&self.setting.id).as_ref() == Some(&value) {
             self.draft = false;
             self.error = None;
             self.note_shown(cx);
             return;
         }
-        match settings.set_value(&self.setting.id, value.clone()) {
+        match self.values.set(&self.setting.id, value) {
             Ok(()) => {
                 self.draft = false;
                 self.error = None;
                 self.note_shown(cx);
             }
-            Err(error) => {
-                use deck_core::settings::SettingsError;
-                // The row already says which setting it is.
-                let reason = match error {
-                    SettingsError::InvalidValue { reason, .. } => reason,
-                    other => other.to_string(),
-                };
+            Err(reason) => {
                 self.draft = true;
                 self.error = Some(reason.into());
             }
@@ -521,8 +568,8 @@ impl SettingControl {
         self.typing = None;
         self.draft = false;
         self.error = None;
-        if let Err(error) = Services::global(cx).settings.reset_value(&self.setting.id) {
-            self.error = Some(error.to_string().into());
+        if let Err(error) = self.values.reset(&self.setting.id) {
+            self.error = Some(error.into());
         }
         // The store may have had the default all along, under an entry it rejected.
         self.shown = None;
@@ -906,7 +953,7 @@ impl Render for SettingControl {
                 cx.notify();
             });
         }
-        let changed = Services::global(cx).is_default(&self.setting.id) == Some(false);
+        let changed = self.values.is_default(&self.setting.id) == Some(false);
         let control = self.render_kind(value.as_ref(), window, cx);
         let color = cx.tokens().text_secondary;
         div()
