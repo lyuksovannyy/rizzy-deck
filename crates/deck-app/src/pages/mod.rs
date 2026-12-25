@@ -5,6 +5,7 @@
 
 pub mod ai;
 pub mod diagnostics;
+pub mod emoji;
 pub mod extensions;
 pub mod macros;
 pub mod mixer;
@@ -115,6 +116,7 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<soundpad::SoundpadPage>(),
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<radial::RadialPage>(),
+        PageEntry::of::<emoji::EmojiPage>(),
         PageEntry::of::<ai::AiPage>(),
         PageEntry::of::<extensions::ExtensionsPage>(),
         PageEntry::of::<shortcuts::ShortcutsPage>(),

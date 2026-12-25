@@ -3,6 +3,7 @@
 //! GPUI cannot hide a window, so hiding closes it and showing opens a new one. What must survive
 //! that (the page last shown, the size of the window) is kept here.
 
+mod emoji_window;
 mod main_window;
 #[cfg(any(target_os = "macos", test))]
 mod menu;
@@ -13,6 +14,7 @@ pub use main_window::{MainWindow, page_width};
 
 use crate::bridge;
 use crate::cli::RemoteCommand;
+use crate::emoji::EmojiStart;
 use crate::pages::{self, settings};
 use crate::services::{Request, Services};
 use crate::system::tray::{Status, Tray};
@@ -44,6 +46,7 @@ enum Slot {
 struct Shell {
     main: Slot,
     palette: Slot,
+    emoji: Slot,
     /// The page the main window shows, or shows next.
     page: &'static str,
     /// Whether the main window that is opening was asked to show that page, and not just to open.
@@ -68,6 +71,7 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
     cx.set_global(Shell {
         main: Slot::Closed,
         palette: Slot::Closed,
+        emoji: Slot::Closed,
         page: pages::all()[0].id,
         direct: false,
         greeted: false,
@@ -112,7 +116,8 @@ pub fn open_without_tray(cx: &mut App) {
         cx.background_executor().timer(TRAY_PATIENCE).await;
         cx.update(|cx| {
             let shell = cx.global::<Shell>();
-            let hidden = matches!((&shell.main, &shell.palette), (Slot::Closed, Slot::Closed));
+            let windows = [&shell.main, &shell.palette, &shell.emoji];
+            let hidden = windows.iter().all(|slot| matches!(slot, Slot::Closed));
             if hidden && tray_status(cx) != Status::Shown {
                 log::warn!("there is no tray icon, so the window opens");
                 main_window::show(cx);
@@ -130,9 +135,16 @@ fn handle(request: Request, cx: &mut App) {
         },
         Request::ShowPalette => palette_window::show(cx),
         Request::HidePalette => palette_window::hide(cx),
+        Request::ToggleEmoji(start) => match cx.global::<Shell>().emoji {
+            Slot::Closed => emoji_window::show(start, cx),
+            // Another category, or a text to style: the picker is wanted for that.
+            _ if start != EmojiStart::default() => emoji_window::show(start, cx),
+            _ => emoji_window::hide(cx),
+        },
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
             palette_window::hide(cx);
+            emoji_window::hide(cx);
             main_window::hide(cx);
         }
         Request::OpenPage(page) => open_page(&page, cx),
@@ -234,6 +246,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
     palette_window::hide(cx);
+    emoji_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.
     let _ = Services::global(cx).radial.cancel();

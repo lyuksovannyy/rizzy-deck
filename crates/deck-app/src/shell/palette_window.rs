@@ -61,7 +61,7 @@ pub(super) fn show(cx: &mut App) {
                         let slot = &mut cx.global_mut::<Shell>().palette;
                         if matches!(slot, Slot::Opening) {
                             *slot = Slot::Open(window);
-                            bring_to_front(window, cx);
+                            bring_to_front(window, |shell| &shell.palette, hide, cx);
                         } else {
                             // Asked to hide while it was opening, or even to show again, and then
                             // another window was faster.
@@ -78,9 +78,14 @@ pub(super) fn show(cx: &mut App) {
     .detach();
 }
 
-/// Sees to it that the palette gets the keyboard, which Windows may refuse. One that does not would
+/// Sees to it that a popup gets the keyboard, which Windows may refuse. One that does not would
 /// stay on top of everything, as it closes when it loses the focus.
-fn bring_to_front(window: WindowHandle<Root>, cx: &mut App) {
+pub(super) fn bring_to_front(
+    window: WindowHandle<Root>,
+    slot: fn(&Shell) -> &Slot,
+    hide: fn(&mut App),
+    cx: &mut App,
+) {
     if !cfg!(windows) {
         return;
     }
@@ -90,7 +95,7 @@ fn bring_to_front(window: WindowHandle<Root>, cx: &mut App) {
             // The user may have closed it, and opened another one.
             let done = cx.update(|cx| {
                 let is_open =
-                    matches!(&cx.global::<Shell>().palette, Slot::Open(open) if *open == window);
+                    matches!(slot(cx.global::<Shell>()), Slot::Open(open) if *open == window);
                 if !is_open || foreground::is_ours() {
                     return true;
                 }
@@ -105,11 +110,10 @@ fn bring_to_front(window: WindowHandle<Root>, cx: &mut App) {
         }
         cx.background_executor().timer(FRONT).await;
         cx.update(|cx| {
-            let is_open =
-                matches!(&cx.global::<Shell>().palette, Slot::Open(open) if *open == window);
+            let is_open = matches!(slot(cx.global::<Shell>()), Slot::Open(open) if *open == window);
             if is_open && !foreground::is_ours() {
                 log::warn!(
-                    "Windows did not let the palette have the keyboard; a program that runs as \
+                    "Windows did not let the popup have the keyboard; a program that runs as \
                      administrator may be in front"
                 );
                 hide(cx);
@@ -193,8 +197,8 @@ fn another_window_has_focus(cx: &App) -> bool {
     }
 }
 
-fn close(window: WindowHandle<Root>, cx: &mut App) {
-    // The palette hides itself while its window is being updated.
+pub(super) fn close(window: WindowHandle<Root>, cx: &mut App) {
+    // A popup hides itself while its window is being updated.
     cx.defer(move |cx| {
         // Fails when the system closed the window first.
         let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -203,13 +207,13 @@ fn close(window: WindowHandle<Root>, cx: &mut App) {
 
 /// The kinds of window to try, best first.
 #[cfg(not(target_os = "linux"))]
-fn window_kinds(_: &App) -> Vec<WindowKind> {
+pub(super) fn window_kinds(_: &App) -> Vec<WindowKind> {
     vec![WindowKind::PopUp]
 }
 
 /// The kinds of window to try, best first.
 #[cfg(target_os = "linux")]
-fn window_kinds(cx: &App) -> Vec<WindowKind> {
+pub(super) fn window_kinds(cx: &App) -> Vec<WindowKind> {
     use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 
     if cx.compositor_name() != "Wayland" {
@@ -227,9 +231,10 @@ fn window_kinds(cx: &App) -> Vec<WindowKind> {
     vec![WindowKind::LayerShell(layer), WindowKind::Normal]
 }
 
-fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
-    let size = theme::window_size(SIZE, cx) + size(px(2.0 * SHADOW), px(2.0 * SHADOW));
-    let options = WindowOptions {
+/// A window of `size` design pixels that looks and behaves like the palette's.
+pub(super) fn popup_options(kind: WindowKind, size: (f32, f32), cx: &App) -> WindowOptions {
+    let size = theme::window_size(size, cx) + gpui_kit::size(px(2.0 * SHADOW), px(2.0 * SHADOW));
+    WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size, cx)),
         titlebar: None,
         focus: true,
@@ -242,7 +247,11 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
         app_id: Some(APP_ID.to_owned()),
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
-    };
+    }
+}
+
+fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
+    let options = popup_options(kind, SIZE, cx);
     cx.open_window(options, |window, cx| {
         window.set_window_title("Rizzy Deck palette");
         native_window::round_corners(window, radius::PANEL);
