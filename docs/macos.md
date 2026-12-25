@@ -29,10 +29,10 @@ macOS ties permissions to the signature. `scripts/bundle-macos.sh` explains its 
   entitlement `com.apple.developer.system-extension.install`, and the app in Applications.
 
 The app does not run in the App Sandbox: keys in other applications, global shortcuts, starting programs and
-the login item do not work inside of one. No entitlement for a JIT is set: no use of executable memory was
-found in the QuickJS that runs `.tsx` extensions, but this has to be tried in a signed app, because the
-hardened runtime ends a program that makes such memory. If it does, add `com.apple.security.cs.allow-jit`
-to `packaging/macos/entitlements*.plist`.
+the login item do not work inside of one. No entitlement for a JIT is set:
+the QuickJS that runs `.tsx` extensions is a fork with a JIT, but the crate that makes machine code
+(`quickjs-jit-runtime`) is not linked. Should it ever be, the hardened runtime ends the program unless
+`com.apple.security.cs.allow-jit` is added to `packaging/macos/entitlements*.plist`.
 
 ## Permissions
 
