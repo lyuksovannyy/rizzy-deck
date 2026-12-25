@@ -12,8 +12,15 @@
 //!
 //! A [`Shape`] is a rectangle with round corners that is bent around a pivot. Without a bend, and
 //! with corners as large as itself, it is a circle; bent around the middle of the ring it is
-//! exactly the sector that [`Shape::sector`] gives for the tile underneath. Everything between has
-//! straight numbers between, so every moment is a clean shape as well.
+//! exactly the sector that [`Shape::sector`] gives for the tile underneath. Everything between is
+//! such a rectangle as well: it bends early on its way to a tile, and is never so wide that it
+//! would leave the ring, not even when the tile is all of it.
+//!
+//! # Which way it goes
+//!
+//! On the ring the shape goes around the middle. In the middle it goes straight, however little is
+//! left there of the tile that it was: a pointer that crosses to the opposite side has gone
+//! straight as well. In between it does some of both ([`Stage::on_ring`]).
 //!
 //! # Motion
 //!
@@ -23,7 +30,7 @@
 
 use crate::geometry::Point;
 use crate::model::MAX_SLOTS;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{PI, SQRT_2, TAU};
 use std::time::{Duration, Instant};
 
 /// How long a circle takes to become a sector.
@@ -34,13 +41,24 @@ pub const RETURN: Duration = Duration::from_millis(100);
 pub const GLIDE_LEAST: Duration = Duration::from_millis(80);
 /// How long half a turn takes, the longest way there is.
 pub const GLIDE_MOST: Duration = Duration::from_millis(120);
-/// How long a fade takes: of the circle that is dimmed, of a highlight without a cursor, and of
-/// everything with reduced motion.
+/// How long a fade takes: of the circle that is dimmed, and of a highlight without a cursor.
 pub const FADE: Duration = Duration::from_millis(100);
+/// How long a tile takes to appear with reduced motion.
+pub const FADE_IN: Duration = Duration::from_millis(60);
+/// How long the last one takes to disappear. It is gone before the new one is all there, so that
+/// there is never a doubt which one is meant.
+pub const FADE_OUT: Duration = Duration::from_millis(40);
 /// What is left of a change that was turned around early takes at least this long.
 const LEAST: Duration = Duration::from_millis(60);
-/// How visible the circle is where nothing can be picked.
-pub const DIMMED: f64 = 0.45;
+/// Something that starts to move was at rest during the last frame, up to this long, so that the
+/// first frame already shows that it moves.
+const HEAD_START: Duration = Duration::from_millis(8);
+/// How far a shape is on its way to a tile when it is bent like one.
+const BENT: f64 = 0.5;
+/// What the ends of a shape may stick out of the ring, in pixels, for the sake of rounding.
+const TOLERANCE: f64 = 0.1;
+/// Where the way around the middle begins to be one, compared with the inner radius of the tiles.
+const HUB: f64 = 0.72;
 /// How much longer the shape gets on its way, compared with the way, and with itself at most.
 const STRETCH: (f64, f64) = (0.1, 0.3);
 /// Two ways around the ring that differ by less than this, in radians, are equally short. The
@@ -79,6 +97,17 @@ fn shortest(angle: f64) -> f64 {
     if angle.is_finite() { angle } else { 0.0 }
 }
 
+/// From 0 to 1 while `at` goes from `from` to `to`, without corners.
+fn smooth(at: f64, from: f64, to: f64) -> f64 {
+    let by = ((at - from) / (to - from).max(1e-9)).clamp(0.0, 1.0);
+    by * by * (3.0 - 2.0 * by)
+}
+
+/// The direction of a point, clockwise from the top.
+fn direction(at: Point) -> f64 {
+    at.x.atan2(-at.y)
+}
+
 fn dot(a: Point, b: Point) -> f64 {
     a.x * b.x + a.y * b.y
 }
@@ -100,8 +129,18 @@ pub struct Stage {
     pub dot: f64,
     /// The color of the circle.
     pub dot_tint: Tint,
+    /// The color of the circle where nothing can be picked. Opaque, so that what is under the
+    /// circle does not shine through.
+    pub blocked_tint: Tint,
     /// The color of the highlight on each slot.
     pub tints: [Tint; MAX_SLOTS],
+}
+
+impl Stage {
+    /// Whether something at this distance from the middle belongs to the ring, from 0 to 1.
+    fn on_ring(&self, distance: f64) -> f64 {
+        smooth(distance, HUB * self.inner, self.inner)
+    }
 }
 
 /// What is pointed at.
@@ -220,30 +259,78 @@ impl Shape {
         }
     }
 
-    /// Everything between two shapes, except for the angle, which has two ways to go.
-    fn between(self, to: Self, by: f64) -> Self {
-        let width = mix(self.width, to.width, by);
+    /// What it is on its way to another shape, with its middle at `center`, up in the direction
+    /// `angle`, and `stretch` wider than between the two.
+    fn between(
+        self,
+        to: Self,
+        by: f64,
+        (center, angle): (Point, f64),
+        stretch: f64,
+        stage: &Stage,
+    ) -> Self {
         let height = mix(self.height, to.height, by);
+        let landed = mix(self.landed, to.landed, by);
         // As round for its size as it is far, or a circle would be a square as soon as it grows.
         let roundness = mix(self.roundness(), to.roundness(), by);
-        Self {
-            angle: self.angle,
-            along: mix(self.along, to.along, by),
-            across: mix(self.across, to.across, by),
-            width,
+        let mut shape = Self {
+            width: mix(self.width, to.width, by) + stretch,
             height,
-            corner: roundness * width.min(height),
+            corner: 0.0,
             gap: mix(self.gap, to.gap, by),
-            bend: mix(self.bend, to.bend, by),
             handle: mix(self.handle, to.handle, by),
-            landed: mix(self.landed, to.landed, by),
+            landed,
             tint: mix_tint(self.tint, to.tint, by),
-        }
+            ..Self::dot(center, angle, stage, to.tint)
+        };
+        // Around the middle of the ring as soon as it is far enough from it.
+        let pivot = shape.along.max(stage.inner).max(1.15 * height);
+        shape.bend = smooth(landed, 0.0, BENT) / pivot.max(1e-3);
+        let corner = roundness * height;
+        shape.width = (shape.width).min(shape.widest(corner, stage.outer));
+        shape.corner = corner.min(shape.width);
+        shape
     }
 
-    /// The size of the corners compared with the largest there could be.
+    /// Half of the largest width with which it stays on a ring of this radius.
+    fn widest(&self, corner: f64, outer: f64) -> f64 {
+        // The corners are circles whose middles have to stay this far inside. Those of a tile are
+        // less round, and a bend makes the outer ones wider, so on the way to one they stick out by
+        // some more, as long as they do not point along the ring like its own.
+        let wider = 1.0 + self.bend * self.height / 2.0;
+        let pointed = SQRT_2 * (4.0 + 3.0 * self.handle) / 8.0 * wider;
+        let most = outer - corner * mix(pointed, 1.0, self.landed) + TOLERANCE;
+        let side = (self.height - corner).max(0.0);
+        let half = |v: f64| {
+            if self.bend < 1e-6 {
+                let up = self.along + v;
+                return (most * most - up * up).max(0.0).sqrt() - self.across.abs();
+            }
+            // Seen from the pivot, the middle of the ring is this far away in this direction, and
+            // the place at the angle `turned` of the shape is on a circle around the pivot.
+            let radius = 1.0 / self.bend + v;
+            let (up, aside) = (self.along - 1.0 / self.bend, self.across);
+            let far = up.hypot(aside);
+            let outside = (most * most - far * far - radius * radius) / (2.0 * radius * far);
+            // Whether that is too far away is a matter of the angle between the two.
+            let free = aside.atan2(up).abs() - outside.clamp(-1.0, 1.0).acos();
+            if outside >= 1.0 || far < 1e-9 {
+                f64::MAX
+            } else {
+                free / self.bend
+            }
+        };
+        let turn = if self.bend < STRAIGHT {
+            f64::MAX
+        } else {
+            PI / self.bend
+        };
+        (half(side).min(half(-side)).max(0.0) + corner).min(turn)
+    }
+
+    /// The size of the corners compared with the height.
     fn roundness(&self) -> f64 {
-        self.corner / self.width.min(self.height).max(1e-3)
+        self.corner / self.height.max(1e-3)
     }
 
     /// Everything larger or smaller, for a ring that grows.
@@ -290,22 +377,6 @@ impl Shape {
     /// Half of the width at the height `v`, without `less` at each end.
     fn half(&self, less: f64, v: f64) -> f64 {
         self.width - (self.gap + less) / (1.0 + self.bend * v)
-    }
-
-    /// How deep a place is in the shape; below zero outside. In pixels, about.
-    pub fn depth(&self, at: Point) -> f64 {
-        let from = at - self.center();
-        let x = dot(from, Point::at_angle(self.angle + PI / 2.0, 1.0));
-        let y = dot(from, Point::at_angle(self.angle, 1.0));
-        let (u, v) = if self.bend < STRAIGHT {
-            (x, y)
-        } else {
-            let pivot = 1.0 / self.bend;
-            let up = y + pivot;
-            (x.atan2(up) * pivot, x.hypot(up) - pivot)
-        };
-        let v_inside = v.clamp(-self.height, self.height);
-        (self.half(0.0, v_inside) - u.abs()).min(self.height - v.abs())
     }
 
     /// Hands out the outline, clockwise from the outer left corner, without allocating.
@@ -379,16 +450,6 @@ impl Frame {
     pub fn shapes(&self) -> impl Iterator<Item = &Shape> {
         self.0.iter().flatten().filter(|shape| shape.tint[3] > 0.0)
     }
-
-    /// How much of the highlight is behind something at `at` that is about `size` large, from 0 to
-    /// 1. What lies there takes the color that is readable on the highlight by as much.
-    pub fn cover(&self, at: Point, size: f64) -> f64 {
-        let cover = |shape: &Shape| {
-            let deep = (shape.depth(at) / size.max(1e-3) + 0.5).clamp(0.0, 1.0);
-            deep * shape.landed * shape.tint[3]
-        };
-        self.shapes().map(cover).fold(0.0, f64::max)
-    }
 }
 
 /// What the shape becomes.
@@ -426,9 +487,15 @@ impl Goal {
 enum Way {
     /// Already in place; only the color changes.
     There,
-    /// From one shape to the other, turning by this much around the ring and getting longer by
-    /// this much in between.
-    Morph { turn: f64, stretch: f64 },
+    /// From one shape to the other.
+    Morph {
+        /// How far it turns itself.
+        turn: f64,
+        /// How far it goes around the middle, as far as it does.
+        around: f64,
+        /// How much longer it gets in between.
+        stretch: f64,
+    },
 }
 
 /// The shape and where it is going.
@@ -443,9 +510,10 @@ pub struct Cursor {
     from: Shape,
     /// When that was, and how long it takes. `None` if there is nothing left to do.
     since: Option<(Instant, Duration)>,
-    /// How visible each tile and, last, the circle is with reduced motion, and when that was so.
+    /// How visible each tile and, last, the circle is with reduced motion.
     fades: [f64; MAX_SLOTS + 1],
-    faded: Option<Instant>,
+    /// When it was last told what is pointed at, and what `fades` were then.
+    seen: Option<Instant>,
 }
 
 impl Cursor {
@@ -460,7 +528,7 @@ impl Cursor {
             from: Shape::dot(Point::ZERO, 0.0, &stage, visible(stage.dot_tint, 0.0)),
             since: None,
             fades: [0.0; MAX_SLOTS + 1],
-            faded: None,
+            seen: None,
         };
         this.settle();
         this
@@ -470,7 +538,6 @@ impl Cursor {
         self.since = None;
         self.way = Way::There;
         self.fades = std::array::from_fn(|index| self.fade_goal(index));
-        self.faded = None;
     }
 
     /// Takes over what is pointed at, and starts to move there from what is visible at `now`.
@@ -482,9 +549,12 @@ impl Cursor {
                 Goal::Tile { slot, .. } => stage.tints[slot] == self.stage.tints[slot],
                 _ => true,
             };
+        let rested = now.saturating_duration_since(self.seen.unwrap_or(now));
+        let start = now.checked_sub(rested.min(HEAD_START)).unwrap_or(now);
         if feel.reduce_motion || self.feel.reduce_motion {
+            let was_moving = self.is_moving(now);
             self.fades = std::array::from_fn(|index| self.fade(index, now));
-            self.faded = Some(now);
+            self.seen = Some(if is_same || was_moving { now } else { start });
             let moved = stage.slots != self.stage.slots;
             (self.stage, self.aim, self.goal) = (stage, aim, goal);
             if moved || feel.reduce_motion != self.feel.reduce_motion {
@@ -493,18 +563,19 @@ impl Cursor {
             self.feel = feel;
             return;
         }
+        self.seen = Some(now);
         if is_same {
             (self.stage, self.aim, self.feel) = (stage, aim, feel);
+            self.keep_around();
             return;
         }
+        let was_moving = self.is_moving(now);
         let mut from = self.shape(now);
         let was_dot = from.landed == 0.0;
         (self.stage, self.aim, self.feel, self.goal) = (stage, aim, feel, goal);
-        let mut way = Way::Morph {
-            turn: 0.0,
-            stretch: 0.0,
-        };
+        let mut way = Way::There;
         let mut time = FADE;
+        let mut since = now;
         let target = self.target(from.angle);
         if goal == Goal::Nothing {
             // Fades where it is.
@@ -512,33 +583,75 @@ impl Cursor {
             // Nobody sees where it was.
             from = target;
             from.tint = visible(target.tint, 0.0);
-            way = Way::There;
-        } else if was_dot && matches!(goal, Goal::Dot { .. }) {
-            way = Way::There;
-        } else {
+        } else if !(was_dot && matches!(goal, Goal::Dot { .. })) {
+            if was_dot {
+                // It is where the pointer is by now, as it always was.
+                let at = aim.pointer.unwrap_or_else(|| from.center());
+                from = Shape::dot(at, target.angle, &stage, from.tint);
+            }
             let left = (target.landed - from.landed).abs();
             let whole = if target.landed > 0.0 { MORPH } else { RETURN };
             time = whole.mul_f64(left).max(LEAST);
+            let (here, there) = (from.center(), target.center());
+            let around = match goal {
+                Goal::Tile { .. } => self.turn(direction(here), direction(there)),
+                _ => shortest(direction(there) - direction(here)),
+            };
+            let on_ring = self.on_ring(here, there);
+            let mut turn = around * on_ring;
             if target.landed > 0.0 {
-                if was_dot {
-                    // In a straight line, also through the middle of the ring.
-                    from = from.seen_from(target.angle);
-                } else {
-                    let turn = self.turn(from.angle, target.angle);
-                    let part = turn.abs() / PI;
+                turn = shortest(target.angle - from.angle);
+                if on_ring >= 0.5 {
+                    // The same way as it goes.
+                    turn = around + shortest(turn - around);
+                }
+                if from.landed > 0.0 {
+                    let straight = (there - here).length() / (2.0 * target.along);
+                    let part = mix(straight, around.abs() / PI, on_ring).min(1.0);
                     if part > 1e-6 {
                         let longest = GLIDE_MOST - GLIDE_LEAST;
-                        time = time.max(GLIDE_LEAST + longest.mul_f64(part.min(1.0)));
+                        time = time.max(GLIDE_LEAST + longest.mul_f64(part));
                     }
-                    let (by_way, by_width) = STRETCH;
-                    let stretch = (by_way * turn.abs() * target.along).min(by_width * target.width);
-                    way = Way::Morph { turn, stretch };
                 }
+            }
+            let (by_way, by_width) = STRETCH;
+            let stretch = (by_way * around.abs() * target.along).min(by_width * target.width)
+                * on_ring
+                * from.landed
+                * target.landed;
+            way = Way::Morph {
+                turn,
+                around,
+                stretch,
+            };
+            if !was_moving {
+                since = start;
             }
         }
         self.from = from;
         self.way = way;
-        self.since = Some((now, time));
+        self.since = Some((since, time));
+    }
+
+    /// How much of the way between two places goes around the middle, and not straight.
+    fn on_ring(&self, from: Point, to: Point) -> f64 {
+        self.stage.on_ring(from.length()) * self.stage.on_ring(to.length())
+    }
+
+    /// The circle that the shape becomes moves with the pointer: it stays on the side of the ring
+    /// that it has taken.
+    fn keep_around(&mut self) {
+        let (from, to) = (self.from.center(), self.target(self.from.angle).center());
+        let on_ring = self.on_ring(from, to);
+        if let (Goal::Dot { .. }, Way::Morph { around, turn, .. }) = (self.goal, &mut self.way) {
+            let now = direction(to) - direction(from);
+            *around = if on_ring <= 0.0 {
+                shortest(now)
+            } else {
+                *around + shortest(now - *around)
+            };
+            *turn = *around * on_ring;
+        }
     }
 
     /// How far to turn from one angle to the other: the short way.
@@ -547,7 +660,7 @@ impl Cursor {
         let Some(pointer) = self.aim.pointer else {
             return short;
         };
-        let taken = shortest(pointer.x.atan2(-pointer.y) - from);
+        let taken = shortest(direction(pointer) - from);
         if PI - short.abs() < SAME_WAY && short * taken < 0.0 {
             short - TAU.copysign(short)
         } else {
@@ -560,7 +673,11 @@ impl Cursor {
         match self.goal {
             Goal::Tile { slot, .. } => Shape::tile(slot, &self.stage, self.stage.tints[slot]),
             Goal::Dot { is_blocked } => {
-                let tint = visible(self.stage.dot_tint, if is_blocked { DIMMED } else { 1.0 });
+                let tint = if is_blocked {
+                    self.stage.blocked_tint
+                } else {
+                    self.stage.dot_tint
+                };
                 let at = self.aim.pointer.unwrap_or_default();
                 Shape::dot(at, angle, &self.stage, tint)
             }
@@ -586,41 +703,55 @@ impl Cursor {
                 tint: mix_tint(self.from.tint, target.tint, by),
                 ..target
             },
-            Way::Morph { turn, stretch } => {
-                let mut shape = self.from.between(target, by);
-                shape.angle = self.from.angle + turn * by;
+            Way::Morph {
+                turn,
+                around,
+                stretch,
+            } => {
+                let (here, there) = (self.from.center(), target.center());
+                let straight = here + (there - here) * by;
+                let far = mix(here.length(), there.length(), by);
+                let round = Point::at_angle(direction(here) + around * by, far);
+                let center = straight + (round - straight) * self.on_ring(here, there);
+                let angle = self.from.angle + turn * by;
                 // Longest in the middle of the way.
-                let longer = shape.width + stretch * 4.0 * by * (1.0 - by);
-                if shape.bend > STRAIGHT {
-                    shape.width = longer.min((PI / shape.bend).max(shape.width));
-                }
-                shape
+                let stretch = stretch * 4.0 * by * (1.0 - by);
+                (self.from).between(target, by, (center, angle), stretch, &self.stage)
             }
         }
     }
 
     /// How visible a tile or the circle should be with reduced motion.
     fn fade_goal(&self, index: usize) -> f64 {
-        match self.goal {
-            Goal::Tile { slot, .. } if slot == index => 1.0,
-            Goal::Dot { is_blocked } if index == MAX_SLOTS => {
-                if is_blocked {
-                    DIMMED
-                } else {
-                    1.0
-                }
-            }
-            _ => 0.0,
-        }
+        let is_there = match self.goal {
+            Goal::Tile { slot, .. } => slot == index,
+            Goal::Dot { .. } => index == MAX_SLOTS,
+            Goal::Nothing => false,
+        };
+        if is_there { 1.0 } else { 0.0 }
     }
 
     fn fade(&self, index: usize, now: Instant) -> f64 {
         let (from, to) = (self.fades[index], self.fade_goal(index));
-        let Some(faded) = self.faded else {
+        let Some(seen) = self.seen else {
             return to;
         };
-        let by = now.saturating_duration_since(faded).as_secs_f64() / FADE.as_secs_f64();
-        from + (to - from).clamp(-by, by)
+        let passed = now.saturating_duration_since(seen).as_secs_f64();
+        if to > 0.0 {
+            // Goes on from where it was on the same curve.
+            let begun = 1.0 - (1.0 - from).max(0.0).cbrt();
+            let progress = begun + passed / FADE_IN.as_secs_f64();
+            if progress > 1.0 - 1e-6 {
+                1.0
+            } else {
+                ease(progress)
+            }
+        } else if index == MAX_SLOTS && matches!(self.goal, Goal::Tile { .. }) {
+            // There is one mark for what is meant, and this is no longer it.
+            0.0
+        } else {
+            (from - passed / FADE_OUT.as_secs_f64()).max(0.0)
+        }
     }
 
     /// Whether the frame after `now` differs even if nothing happens.
@@ -650,9 +781,12 @@ impl Cursor {
                     Shape::tile(index, &self.stage, tint)
                 })
             } else {
-                self.aim
-                    .pointer
-                    .map(|at| Shape::dot(at, 0.0, &self.stage, visible(self.stage.dot_tint, fade)))
+                let tint = if self.aim.is_blocked {
+                    self.stage.blocked_tint
+                } else {
+                    self.stage.dot_tint
+                };
+                (self.aim.pointer).map(|at| Shape::dot(at, 0.0, &self.stage, visible(tint, fade)))
             };
         }
         Frame(shapes)
@@ -668,6 +802,7 @@ mod tests {
         reduce_motion: false,
     };
     const DOT: Tint = [0.0, 1.0, 0.0, 1.0];
+    const BLOCKED: Tint = [0.0, 0.5, 0.0, 1.0];
 
     fn stage(slots: usize) -> Stage {
         Stage {
@@ -678,6 +813,7 @@ mod tests {
             corner: 9.0,
             dot: 8.0,
             dot_tint: DOT,
+            blocked_tint: BLOCKED,
             tints: [DOT; MAX_SLOTS],
         }
     }
@@ -862,16 +998,16 @@ mod tests {
         }
         // A straight line has only its ends, which are nearer to the corners.
         assert!(count <= 2);
-        assert!(tile.depth(Point::at_angle(step, 127.0)) > 30.0);
-        assert!(tile.depth(Point::at_angle(0.0, 127.0)) < -30.0);
-        assert!(tile.depth(Point::ZERO) < 0.0);
     }
 
     #[test]
     fn the_circle_grows_into_the_tile() {
         let mut run = Run::new(8, at(0.0, -34.0));
         let circle = run.shape();
-        run.go(on(8, 0));
+        run.go(Aim {
+            slot: Some(0),
+            ..at(0.0, -34.0)
+        });
         // It starts as what was there.
         assert_near(&run.shape(), &circle, 1e-6);
         let tile = Shape::tile(0, &run.stage, DOT);
@@ -888,12 +1024,13 @@ mod tests {
         assert!(!run.is_moving());
         assert_eq!(run.shape(), tile);
 
-        // Exactly between the two in the middle.
-        let half = circle.seen_from(0.0).between(tile, 0.5);
+        // In the middle of the way it is as large as between the two, and bent like the tile.
+        let middle = Point::new(0.0, -(34.0 + 127.0) / 2.0);
+        let half = circle.between(tile, 0.5, (middle, 0.0), 0.0, &run.stage);
         assert_eq!(half.width, (circle.width + tile.width) / 2.0);
         assert_eq!(half.height, (circle.height + tile.height) / 2.0);
-        let middle = Point::new(0.0, -(34.0 + 127.0) / 2.0);
         assert!((half.center() - middle).length() < 1e-9);
+        assert_eq!(half.bend, 1.0 / run.stage.inner);
         assert!(area(&half) > area(&circle) && area(&half) < area(&tile));
     }
 
@@ -989,7 +1126,16 @@ mod tests {
         assert!(is_clean(&shape));
     }
 
-    /// Whatever happens whenever, two frames of a fast screen are never far apart.
+    fn blocked(degrees: f64, far: f64) -> Aim {
+        Aim {
+            slot: None,
+            pointer: Some(Point::at_angle(degrees.to_radians(), far)),
+            is_blocked: true,
+        }
+    }
+
+    /// Whatever happens whenever, a millisecond changes no more than the change needs that runs,
+    /// and the shape comes closer to where it is going.
     #[test]
     fn new_goals_never_make_it_jump() {
         let aims = [
@@ -999,36 +1145,196 @@ mod tests {
             at(0.0, -20.0),
             on(8, 7),
             on(8, 3),
-            Aim {
-                slot: None,
-                pointer: Some(Point::new(20.0, 100.0)),
-                is_blocked: true,
-            },
+            blocked(169.0, 102.0),
             on(8, 5),
             on(8, 4),
+            blocked(315.0, 140.0),
             at(3.0, 3.0),
             on(8, 0),
+            at(0.0, 0.0),
+            on(8, 4),
         ];
-        for pause in [1, 7, 20, 45, 90] {
+        for pause in [1, 3, 7, 12, 20, 31, 45, 90] {
             let mut run = Run::new(8, at(0.0, 0.0));
             for aim in aims {
                 let before = run.shape();
-                // The circle itself is as fast as the pointer.
-                let is_free = before.landed == 0.0 && aim.slot.is_none();
                 run.go(aim);
-                if !is_free {
-                    assert_near(&before, &run.shape(), 1e-6);
+                // The circle itself is as fast as the pointer.
+                if before.landed > 0.0 {
+                    let after = run.shape();
+                    assert_near(&before, &after, 1e-6);
+                    assert!((before.landed - after.landed).abs() < 1e-9);
                 }
+                let start = run.shape();
+                let end = run.cursor.target(start.angle);
+                let Some((since, time)) = run.cursor.since else {
+                    continue;
+                };
+                let (goes_round, turned) = match run.cursor.way {
+                    Way::There => (0.0, 0.0),
+                    Way::Morph { around, turn, .. } => (
+                        around.abs() * run.cursor.on_ring(start.center(), end.center()),
+                        turn.abs(),
+                    ),
+                };
+                let straight = (end.center() - start.center()).length();
+                // The outer edge goes the longest way, and grows by the difference of the sizes. A
+                // cubic ease-out is three times as fast at first as on average.
+                let way = straight + 166.0 * goes_round + 60.0 * turned;
+                let growth = (end.width - start.width).abs() + (end.height - start.height).abs();
+                let longer = match run.cursor.way {
+                    // By this much and back, twice as fast as in one direction.
+                    Way::Morph { stretch, .. } => 4.0 / 3.0 * stretch,
+                    Way::There => 0.0,
+                };
+                let most = 3.0 * (way + growth + longer + 5.0) / time.as_secs_f64() / 1000.0;
+                let part = 3.1 / time.as_secs_f64() / 1000.0;
+                let left = |shape: &Shape| {
+                    if goes_round > 0.0 {
+                        let to = direction(end.center());
+                        shortest(to - direction(shape.center())).abs()
+                    } else {
+                        (end.center() - shape.center()).length()
+                    }
+                };
                 for _ in 0..pause {
                     let last = run.shape();
                     run.wait(1);
+                    // As for every frame.
+                    run.go(aim);
                     let next = run.shape();
                     assert!(is_clean(&next));
-                    // A millisecond of the longest way at its fastest.
-                    assert_near(&last, &next, 14.0);
+                    assert_near(&last, &next, most);
+                    assert!((last.landed - next.landed).abs() <= part);
+                    for (one, two) in last.tint.into_iter().zip(next.tint) {
+                        assert!((one - two).abs() <= part, "{last:?} {next:?}");
+                    }
+                    let is_full = run.cursor.on_ring(start.center(), end.center()) > 0.999;
+                    if goes_round == 0.0 || is_full {
+                        assert!(left(&next) <= left(&last) + 1e-6, "{last:?} {next:?}");
+                    }
+                }
+                assert!(run.now >= since);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_ever_leaves_the_ring() {
+        for slots in 1..=9 {
+            for degrees in (0..360).step_by(15) {
+                let angle = f64::from(degrees).to_radians();
+                for far in [0.0, 20.0, 35.0, 158.0] {
+                    let pointer = Point::at_angle(angle, far);
+                    let meant = (f64::from(degrees) / 360.0 * slots as f64).round() as usize;
+                    // On the ring, the pointer is always on the slot that it means.
+                    let is_meant = |slot: &usize| far < 100.0 || meant % slots == *slot;
+                    for slot in (0..slots).filter(is_meant) {
+                        let goal = Aim {
+                            slot: Some(slot),
+                            ..at(pointer.x, pointer.y)
+                        };
+                        let back = at(pointer.x, pointer.y);
+                        let mut run = Run::new(slots, back);
+                        for aim in [goal, back] {
+                            run.go(aim);
+                            for _ in 0..32 {
+                                let shape = run.shape();
+                                for point in points(&shape) {
+                                    let out = point.length();
+                                    // From the very edge, a bent corner may stick out by a little more.
+                                    let most = if far > 100.0 { 168.0 } else { 166.5 };
+                                    assert!(out <= most, "{slots} {slot} {out} {shape:?}");
+                                }
+                                assert!(is_clean(&shape));
+                                run.wait(4);
+                            }
+                            assert!(!run.is_moving());
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// From one tile through the middle to the opposite one, as fast as hands do that.
+    #[test]
+    fn it_crosses_the_middle_like_the_pointer() {
+        for ms in [16, 24, 32, 60, 95] {
+            for slots in [2, 4, 8] {
+                let mut run = Run::new(slots, on(slots, 0));
+                let mut last = f64::MAX;
+                // Out of the tile at 30 above the middle, and into the other one 30 below it.
+                for passed in 0..ms + 130 {
+                    let y = -30.0 + 60.0 * f64::from(passed) / f64::from(ms);
+                    let aim = if y < 30.0 {
+                        at(0.0, y)
+                    } else {
+                        Aim {
+                            slot: Some(slots / 2),
+                            ..at(0.0, y.min(90.0))
+                        }
+                    };
+                    run.go(aim);
+                    let shape = run.shape();
+                    let center = shape.center();
+                    // A tile that is only just left behind may go a little around the middle.
+                    assert!(center.x.abs() < 30.0, "{ms} {slots} {passed} {center:?}");
+                    if aim.slot.is_some() {
+                        let left = (Point::new(0.0, 127.0) - center).length();
+                        assert!(left <= last + 1e-6, "{ms} {slots} {passed} {left} {last}");
+                        last = left;
+                    }
+                    run.wait(1);
+                }
+                assert_eq!(run.shape(), Shape::tile(slots / 2, &run.stage, DOT));
+            }
+        }
+    }
+
+    #[test]
+    fn on_the_ring_it_goes_around_the_middle_to_a_disabled_slot_too() {
+        let mut run = Run::new(8, on(8, 0));
+        run.go(blocked(225.0, 100.0));
+        while run.is_moving() {
+            let shape = run.shape();
+            assert!(shape.center().length() > 88.0, "{shape:?}");
+            // By the short way, which is on the left.
+            assert!(shape.center().x < 1e-9);
+            run.wait(1);
+        }
+        // And the pointer may move on meanwhile, even to where another way would be shorter.
+        let mut run = Run::new(8, on(8, 0));
+        let mut last = run.shape();
+        for degrees in 175..215 {
+            run.go(blocked(f64::from(degrees), 100.0));
+            let next = run.shape();
+            // Half a turn of the outer edge in 100 ms, at its fastest.
+            assert_near(&last, &next, 17.0);
+            last = next;
+            run.wait(1);
+        }
+    }
+
+    #[test]
+    fn the_first_frame_already_moves() {
+        let mut run = Run::new(9, at(0.0, 0.0));
+        run.go(at(0.0, 0.0));
+        run.wait(500);
+        // A flick that is one event. The circle is there at once, and has begun to grow.
+        let pointer = Point::at_angle(120.0_f64.to_radians(), 140.0);
+        run.go(Aim {
+            slot: Some(3),
+            ..at(pointer.x, pointer.y)
+        });
+        let shape = run.shape();
+        assert!(shape.landed > 0.1 && shape.landed < 0.3);
+        assert!((shape.center() - pointer).length() < 5.0);
+        // Something that already moves gets no such start.
+        run.wait(8);
+        let before = run.shape();
+        run.go(on(9, 4));
+        assert_near(&before, &run.shape(), 1e-6);
     }
 
     #[test]
@@ -1052,11 +1358,7 @@ mod tests {
 
     #[test]
     fn empty_and_disabled_slots_are_passed() {
-        let blocked = |degrees: f64| Aim {
-            slot: None,
-            pointer: Some(Point::at_angle(degrees.to_radians(), 120.0)),
-            is_blocked: true,
-        };
+        let blocked = |degrees| blocked(degrees, 120.0);
         // Over the hole between two items in a few frames.
         let mut run = Run::new(8, on(8, 0));
         for degrees in [25.0, 40.0, 60.0] {
@@ -1071,12 +1373,12 @@ mod tests {
         run.go(blocked(135.0));
         run.wait(130);
         let shape = run.shape();
-        assert_eq!((shape.landed, shape.tint[3]), (0.0, DIMMED));
+        assert_eq!((shape.landed, shape.tint), (0.0, BLOCKED));
         // Back in the middle it is bright again, without a delay of its place.
         run.go(at(1.0, 1.0));
         run.wait(10);
         let shape = run.shape();
-        assert!(shape.tint[3] > DIMMED && shape.tint[3] < 1.0);
+        assert!(shape.tint[1] > BLOCKED[1] && shape.tint[1] < DOT[1]);
         assert!((shape.center() - Point::new(1.0, 1.0)).length() < 1e-9);
     }
 
@@ -1094,7 +1396,7 @@ mod tests {
         let red = [1.0, 0.0, 0.0, 1.0];
         run.stage.tints[0] = red;
         run.go(on(3, 0));
-        assert_eq!(run.shape().tint, DOT);
+        assert_ne!(run.shape().tint, red);
         run.wait(200);
         assert_eq!(run.shape().tint, red);
         // A ring that changes its size takes the shape along.
@@ -1141,15 +1443,16 @@ mod tests {
         let mut run = Run::with(8, at(0.0, -20.0), feel);
         let circle = Shape::dot(Point::new(0.0, -20.0), 0.0, &run.stage, DOT);
         assert_eq!(run.shape(), circle);
-        let mut aims = [on(8, 0), on(8, 4), on(8, 1), at(5.0, 5.0)].into_iter();
+        let mut aims = [on(8, 0), on(8, 4), on(8, 1), at(5.0, 5.0), at(6.0, 5.0)].into_iter();
         let mut before = [0.0; MAX_SLOTS + 1];
         before[MAX_SLOTS] = 1.0;
+        let mut unclear = 0;
+        let mut aim = at(0.0, -20.0);
         for ms in 0..300 {
-            if ms % 60 == 0
-                && let Some(aim) = aims.next()
-            {
-                run.go(aim);
+            if ms % 60 == 0 {
+                aim = aims.next().unwrap_or(aim);
             }
+            run.go(aim);
             for shape in run.cursor.frame(run.now).shapes() {
                 // Only tiles in their places, and the circle.
                 let slot = (shape.angle / (TAU / 8.0)).round() as usize;
@@ -1157,30 +1460,24 @@ mod tests {
                 assert!(*shape == there || shape.landed == 0.0);
             }
             let fades = std::array::from_fn(|index| run.cursor.fade(index, run.now));
-            for (old, new) in before.into_iter().zip(fades) {
-                assert!((old - new).abs() < 0.011, "{old} {new}");
+            for (index, (old, new)) in before.into_iter().zip(fades).enumerate() {
+                // The circle is gone at once when something is picked.
+                let is_replaced = index == MAX_SLOTS && new == 0.0;
+                let most = 3.1 / 60.0;
+                assert!(is_replaced || (old - new).abs() < most, "{old} {new}");
             }
+            // No two tiles look the same for longer than a frame.
+            let mut most = fades;
+            most.sort_by(|one, other| other.total_cmp(one));
+            let is_unclear = most[0] - most[1] < 0.2 && ms > 0;
+            unclear = if is_unclear { unclear + 1 } else { 0 };
+            assert!(unclear < 9, "{ms} {fades:?}");
             before = fades;
             run.wait(1);
         }
         run.wait(100);
         assert!(!run.is_moving());
-        assert_eq!(run.shape().center(), Point::new(5.0, 5.0));
-    }
-
-    #[test]
-    fn what_is_on_the_highlight_is_covered() {
-        let run = Run::new(9, on(9, 3));
-        let frame = run.cursor.frame(run.now);
-        for slot in 0..9 {
-            let middle = Point::at_angle(slot as f64 * TAU / 9.0, 127.0);
-            let expected = if slot == 3 { 1.0 } else { 0.0 };
-            assert_eq!(frame.cover(middle, 24.0), expected, "{slot}");
-        }
-        // A circle covers nothing: what it lies on keeps its color.
-        let run = Run::new(9, at(0.0, -127.0));
-        let frame = run.cursor.frame(run.now);
-        assert_eq!(frame.cover(Point::new(0.0, -127.0), 24.0), 0.0);
+        assert_eq!(run.shape().center(), Point::new(6.0, 5.0));
     }
 
     #[test]
