@@ -1,4 +1,5 @@
-//! Renders the Shortcuts page, the Diagnostics view and the welcome to PNG files, without a window.
+//! Renders the Shortcuts and Diagnostics pages, the welcome, and the window that says why the
+//! application cannot start, to PNG files, without a window.
 //!
 //! ```sh
 //! cargo run -p rizzy-deck --example shortcuts_screenshots -- docs/screenshots
@@ -17,10 +18,11 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, Window, px, size};
 use rizzy_deck::assets::Assets;
-use rizzy_deck::pages::shortcuts::{ShortcutsPage, View, greet};
+use rizzy_deck::pages::shortcuts::{ShortcutsPage, greet};
 use rizzy_deck::services::headless::Headless;
 use rizzy_deck::services::{Backends, Diagnostic, ServiceError, ServiceId};
 use rizzy_deck::shell::MainWindow;
+use rizzy_deck::startup::{Problem, ProblemView};
 use rizzy_deck::{app, pages};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -130,7 +132,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
         window.press(rizzy_deck::mod_key!("f"), cx);
         window.input("coffee", cx);
     })?;
-    studio.page("shortcuts-diagnostics-none", WINDOW, show_diagnostics)?;
+    studio.diagnostics("diagnostics-none", WINDOW)?;
     studio.recording(
         "shortcuts-conflict",
         WINDOW,
@@ -170,11 +172,12 @@ fn usual(studio: &mut Studio) -> Result<()> {
     studio.page("shortcuts-health", WINDOW, |page, _, cx| {
         page.update(cx, |page, cx| page.show_only_bound(true, cx));
     })?;
-    studio.page("shortcuts-diagnostics", WINDOW, show_diagnostics)?;
+    studio.diagnostics("diagnostics", WINDOW)?;
     studio.wear(Theme::Dark, Accent::Purple, 1.0)?;
     studio.page("shortcuts-purple", WINDOW, unfold)?;
     studio.wear(Theme::Light, Accent::Blue, 1.0)?;
-    studio.page("shortcuts-light", WINDOW, show_diagnostics)?;
+    studio.page("shortcuts-light", WINDOW, unfold)?;
+    studio.diagnostics("diagnostics-light", WINDOW)?;
 
     studio.wear(Theme::Dark, Accent::Green, 2.0)?;
     studio.page("shortcuts-narrow", SMALLEST, plain)?;
@@ -184,7 +187,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
             page.unfold(false, cx);
         });
     })?;
-    studio.page("shortcuts-narrow-diagnostics", SMALLEST, show_diagnostics)?;
+    studio.diagnostics("diagnostics-narrow", SMALLEST)?;
     let mark = "recorder.mark";
     let replace = rizzy_deck::services::OnConflict::Refuse;
     let long = "Meta+Ctrl+Alt+Shift+Backspace".parse().ok();
@@ -231,11 +234,16 @@ fn usual(studio: &mut Studio) -> Result<()> {
 }
 
 fn unavailable(studio: &mut Studio) -> Result<()> {
-    studio.page("shortcuts-unavailable", WINDOW, |_, _, _| {})
-}
-
-fn show_diagnostics(page: &Entity<ShortcutsPage>, _: &mut Window, cx: &mut App) {
-    page.update(cx, |page, cx| page.show(View::Diagnostics, cx));
+    studio.page("shortcuts-unavailable", WINDOW, |_, _, _| {})?;
+    let error = "cannot read /home/you/.config/rizzy-deck/settings.toml: permission denied";
+    let error = std::io::Error::other(error);
+    let window = studio
+        .cx
+        .open_window(size(px(520.0), px(320.0)), |window, cx| {
+            let view = cx.new(|cx| ProblemView::new(Problem::settings(&error), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })?;
+    studio.shoot("startup-problem", window.into())
 }
 
 /// What a Wayland desktop reports, with or without access to the input devices.
@@ -326,7 +334,15 @@ impl Studio {
         &mut self,
         size: Size<Pixels>,
     ) -> Result<(Entity<MainWindow>, gpui_kit::AnyWindowHandle)> {
-        let entry = pages::find("shortcuts").ok_or("no such page")?;
+        self.open_at("shortcuts", size)
+    }
+
+    fn open_at(
+        &mut self,
+        page: &str,
+        size: Size<Pixels>,
+    ) -> Result<(Entity<MainWindow>, gpui_kit::AnyWindowHandle)> {
+        let entry = pages::find(page).ok_or("no such page")?;
         let mut main = None;
         let window = self.cx.open_window(size, |window, cx| {
             let view = cx.new(|cx| MainWindow::new(entry, window, cx));
@@ -352,6 +368,11 @@ impl Studio {
             }
             window.render_frame(cx);
         })?;
+        self.shoot(name, window)
+    }
+
+    fn diagnostics(&mut self, name: &str, size: Size<Pixels>) -> Result<()> {
+        let (_, window) = self.open_at("diagnostics", size)?;
         self.shoot(name, window)
     }
 

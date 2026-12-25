@@ -71,6 +71,7 @@ pub mod pages;
 pub mod palette;
 pub mod services;
 pub mod shell;
+pub mod startup;
 pub mod system;
 pub mod theme;
 pub mod ui;

@@ -5,7 +5,7 @@ use crate::cli::{Cli, HELP, RemoteCommand};
 use crate::ipc::{self, IpcError};
 use crate::services::{Backends, Request, Services};
 use crate::system::{autostart, signals};
-use crate::{bridge, commands, logging, pages, palette, shell, theme};
+use crate::{bridge, commands, logging, pages, palette, shell, startup, theme};
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
 use deck_core::settings::{General, SettingsStore};
@@ -43,7 +43,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
     let paths = match Paths::resolve().and_then(|paths| paths.create_all().map(|()| paths)) {
         Ok(paths) => paths,
-        Err(error) => return fail(&error),
+        Err(error) => return cannot_start(&command, startup::Problem::folders(&error)),
     };
     let instance = match ipc::claim(&paths) {
         Ok(Some(instance)) => instance,
@@ -54,13 +54,10 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             return match ipc::send(&paths, &command) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error @ IpcError::Refused(_)) => fail(&error),
-                Err(error) => {
-                    eprintln!("rizzy-deck is running but does not answer.");
-                    fail(&error)
-                }
+                Err(error) => cannot_start(&Some(command), startup::Problem::no_answer(&error)),
             };
         }
-        Err(error) => return fail(&error),
+        Err(error) => return cannot_start(&command, startup::Problem::folders(&error)),
     };
     if command
         .as_ref()
@@ -76,7 +73,7 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         Ok(settings) => settings,
         Err(error) => {
             // Going on with the defaults would overwrite the file with them.
-            log::error!("{error}");
+            startup::show(startup::Problem::settings(&error), Some(instance));
             return ExitCode::FAILURE;
         }
     };
@@ -258,6 +255,17 @@ fn follow_autostart(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Tells the user why there is no application. A command that would not have started one only says
+/// so where it was typed.
+fn cannot_start(command: &Option<RemoteCommand>, problem: startup::Problem) -> ExitCode {
+    if command.as_ref().is_none_or(RemoteCommand::starts_app) {
+        startup::show(problem, None);
+    } else {
+        eprintln!("rizzy-deck: {}: {}", problem.title, problem.text);
+    }
+    ExitCode::FAILURE
 }
 
 fn fail(error: &dyn std::error::Error) -> ExitCode {
