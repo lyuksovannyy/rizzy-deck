@@ -114,6 +114,11 @@ fn path_with(target: &str, text: &str) -> Option<PathBuf> {
     (shape(&path) == shape(&fill("x")?)).then_some(path)
 }
 
+/// Whether a target is the path of a file or directory, which may not exist.
+pub(crate) fn is_path(target: &str) -> bool {
+    as_path(target).is_some()
+}
+
 /// A target that is a file or directory rather than an address.
 fn as_path(target: &str) -> Option<PathBuf> {
     let target = target.trim();

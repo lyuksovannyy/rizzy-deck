@@ -124,6 +124,10 @@ fn deck_with(change: impl FnOnce(&mut PaletteDeps)) -> Deck {
         Command::new("recorder.replay", "Save Replay").with_category("Recorder"),
         handler.clone(),
     );
+    commands.register(
+        Command::new("soundpad.play", "Play a Sound").needing_args(),
+        handler.clone(),
+    );
     commands.register(Command::new("soundpad.stop", "Stop All Sounds"), handler);
     let mut files = app("files", "Files");
     files.actions.push(AppAction {
@@ -146,6 +150,7 @@ fn deck_with(change: impl FnOnce(&mut PaletteDeps)) -> Deck {
             browser("firefox", BrowserFamily::Firefox, false),
         ]),
         usage_file: Some(dir.path().join("usage.json")),
+        start: Start::default(),
     };
     change(&mut deps);
     Deck {
@@ -226,6 +231,12 @@ fn commands_are_found_shown_and_run() {
     assert_eq!(deck.titles(">f"), Vec::<String>::new());
     assert_eq!(deck.titles("> stop"), ["Stop All Sounds"]);
     assert_eq!(deck.titles(">").len(), 3);
+    // One that needs arguments could only fail from here.
+    assert!(
+        deck.titles("play a sound")
+            .iter()
+            .all(|t| t != "Play a Sound")
+    );
     // Commands come and go.
     deck.commands.unregister("soundpad.stop");
     assert!(deck.titles("> stop").is_empty());
@@ -277,7 +288,8 @@ fn used_rows_rise_and_are_recent() {
         .collect();
     assert_eq!(
         sections,
-        [("Recent", 1), ("Commands", 2), ("Applications", 2)]
+        [("Recent", 1), ("Commands", 2), ("Applications", 2)],
+        "the example of a calculation is gone"
     );
     assert!(deck.palette.forget_use(&toggle.id));
     assert_eq!(deck.titles(">re")[0], "Save Replay");

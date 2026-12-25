@@ -72,7 +72,7 @@ pub enum Section {
     Recent,
     /// Web searches, when the query asks for one.
     Web,
-    /// Completions from a search engine.
+    /// Completions from a search engine, or what to do first while the query is empty.
     Suggestions,
     /// Commands of the application.
     Commands,

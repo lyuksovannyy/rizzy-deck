@@ -11,9 +11,12 @@ pub(crate) mod web;
 
 pub use ai::AiProvider;
 pub use applications::ApplicationsProvider;
-pub use calculator::{CalcResult, Calculator, CalculatorProvider};
+pub use calculator::{
+    CALCULATION_EXAMPLE, CalcProblem, CalcResult, Calculator, CalculatorProvider,
+};
 pub use commands::{CommandsProvider, ShortcutOf};
 pub use quick_links::QuickLinksProvider;
+pub(crate) use quick_links::is_path;
 pub use settings::SettingsProvider;
 #[cfg(feature = "http")]
 pub use suggestions::HttpFetch;

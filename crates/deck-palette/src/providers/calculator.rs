@@ -1,4 +1,4 @@
-use crate::item::{Action, Icon, Item, ItemAction, Section};
+use crate::item::{Accessory, Action, Icon, Item, ItemAction, Section};
 use crate::provider::{Provider, Sink};
 use crate::query::{Query, Route, with_prefix};
 use std::sync::Arc;
@@ -14,13 +14,38 @@ pub struct CalcResult {
     pub expression: String,
     /// Other forms of the result, as (what, value), such as ("Hexadecimal", "0xff").
     pub alternatives: Vec<(String, String)>,
+    /// Something to know about the result, such as how old an exchange rate is; may be empty.
+    pub note: String,
 }
+
+/// Why a calculation has no result, and what helps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalcProblem {
+    /// What is wrong, such as "Exchange rates are off".
+    pub reason: String,
+    /// More about it; may be empty.
+    pub detail: String,
+    /// What Enter does about it.
+    pub fix: ItemAction,
+}
+
+/// The id of the row that shows, while nothing is typed, that the palette calculates.
+pub const CALCULATION_EXAMPLE: &str = "calculator:example";
+const EXAMPLE: &str = "26.2 mi to km";
 
 /// Evaluates expressions. The application implements it with `deck-math`.
 pub trait Calculator: Send + Sync {
     /// The result, or `None` if the text is not a calculation. It is asked for everything the user
     /// types, so words must not be an error, and it must be fast.
     fn evaluate(&self, text: &str) -> Option<CalcResult>;
+
+    /// Why something that is a calculation has no result, if the user can do something about it.
+    /// It is only asked when there is none. A mistake in what is typed is no reason: they are
+    /// still typing.
+    fn problem(&self, text: &str) -> Option<CalcProblem> {
+        let _ = text;
+        None
+    }
 }
 
 /// Shows the result of a calculation on top.
@@ -45,12 +70,37 @@ impl Provider for CalculatorProvider {
     }
 
     fn accepts(&self, query: &Query) -> bool {
-        matches!(query.route(), Route::Root | Route::Calculator) && !query.text().is_empty()
+        matches!(query.route(), Route::Root | Route::Calculator)
     }
 
     fn query(&self, query: &Query, sink: &mut Sink) {
         let text = query.text();
+        if text.is_empty() {
+            if *query.route() == Route::Root {
+                let try_it = ItemAction::new("Try It", Action::SetQuery(EXAMPLE.into()));
+                sink.push(
+                    Item::new(CALCULATION_EXAMPLE, EXAMPLE, Section::Suggestions, try_it)
+                        .with_subtitle("Type a calculation to see its result")
+                        .with_icon(Icon::symbol("calculator"))
+                        .untracked(),
+                );
+            }
+            return;
+        }
         let Some(result) = self.calculator.evaluate(text) else {
+            // Nothing in it is a result, so nothing in it can be copied.
+            let problem = self.calculator.problem(text).map(|problem| {
+                Item::new(
+                    "calculator:problem",
+                    problem.reason,
+                    Section::Answer,
+                    problem.fix,
+                )
+                .with_subtitle(problem.detail)
+                .with_icon(Icon::symbol("calculator"))
+                .untracked()
+            });
+            sink.extend(problem);
             return;
         };
         // Among other rows, "42 = 42" is noise.
@@ -77,6 +127,9 @@ impl Provider for CalculatorProvider {
             format!("{expression} = {}", result.copy),
         ))
         .untracked();
+        if !result.note.is_empty() {
+            item = item.with_accessory(Accessory::Text(result.note));
+        }
         let next = match query.route() {
             Route::Calculator => {
                 with_prefix(&query.config().settings.calculator_prefix, &result.copy)

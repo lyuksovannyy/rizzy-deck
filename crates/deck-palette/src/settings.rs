@@ -27,6 +27,59 @@ pub struct QuickLink {
     pub browser: Option<BrowserId>,
 }
 
+/// Why a link or an alias cannot be kept.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EntryError {
+    /// It has no name.
+    #[error("a quick link needs a name")]
+    NoName,
+    /// It leads nowhere.
+    #[error("a quick link needs an address, or the path of a file or folder")]
+    NoTarget,
+    /// The target is neither an address nor a path.
+    #[error("{0:?} is neither an address nor the full path of a file or folder")]
+    BadTarget(String),
+    /// The keyword or alias could never be typed.
+    #[error("{0:?} contains a space")]
+    Space(String),
+    /// Nothing to type.
+    #[error("an alias needs something to type")]
+    NoAlias,
+}
+
+impl QuickLink {
+    /// Checks a link the user entered.
+    pub fn check(&self) -> Result<(), EntryError> {
+        if self.name.trim().is_empty() {
+            return Err(EntryError::NoName);
+        }
+        let target = self.target.trim();
+        if target.is_empty() {
+            return Err(EntryError::NoTarget);
+        }
+        let example = crate::engines::fill(target, "x");
+        let leads_somewhere = crate::address::detect(&example).is_some()
+            || crate::providers::is_path(&crate::engines::fill_raw(target, "x"));
+        if !leads_somewhere {
+            return Err(EntryError::BadTarget(target.to_owned()));
+        }
+        if self.keyword.contains(char::is_whitespace) {
+            return Err(EntryError::Space(self.keyword.clone()));
+        }
+        Ok(())
+    }
+}
+
+impl Alias {
+    /// Checks an alias the user entered. It may have spaces, unlike a keyword, which ends at one.
+    pub fn check(&self) -> Result<(), EntryError> {
+        match self.alias.trim() {
+            "" => Err(EntryError::NoAlias),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// A short name for any row of the palette. Typing it exactly puts the row on top.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -266,19 +319,16 @@ fn descriptors(
             "Start with this to find commands only.",
         ),
         prefix("ai_prefix", "AI prefix", "Start with this to ask the AI."),
-        new("engines", "Custom search engines", SettingKind::List)
-            .with_description("Your own search engines, with {query} in the address."),
-        new(
-            "disabled_engines",
-            "Hidden search engines",
-            SettingKind::List,
-        )
-        .with_description("Built-in search engines that are switched off."),
-        new("quick_links", "Quick links", SettingKind::List)
+        // Its editor also has `disabled_engines`, which are ids.
+        new("engines", "Search engines", SettingKind::Entries)
+            .with_description("Type a keyword and a space to search with one of these.")
+            .with_keywords(["web", "keyword", "google", "custom", "hidden"]),
+        new("quick_links", "Quick links", SettingKind::Entries)
             .with_description("Pages, files and folders to open by name or keyword.")
             .with_keywords(["bookmarks", "shortcuts"]),
-        new("aliases", "Aliases", SettingKind::List)
-            .with_description("Short names for anything the palette finds."),
+        new("aliases", "Aliases", SettingKind::Entries)
+            .with_description("Short names for anything the palette finds.")
+            .with_keywords(["shortcuts", "names"]),
         new(
             "disabled_providers",
             "Hidden palette providers",
@@ -319,13 +369,42 @@ mod tests {
             .into_iter()
             .map(|d| d.key)
             .collect();
-        assert_eq!(table.len(), described.len());
-        for key in table.keys() {
+        for key in table.keys().filter(|key| *key != "disabled_engines") {
             assert!(described.contains(key), "{key}");
             let id = format!("palette.{key}");
             let value = store.get_value(&id).unwrap();
             store.set_value(&id, value).unwrap();
         }
+    }
+
+    #[test]
+    fn links_are_checked_before_they_are_kept() {
+        let check = |name: &str, target: &str, keyword: &str| {
+            QuickLink {
+                name: name.into(),
+                target: target.into(),
+                keyword: keyword.into(),
+                ..QuickLink::default()
+            }
+            .check()
+        };
+        for target in [
+            "https://docs.rs",
+            "docs.rs/{query}",
+            "~/notes",
+            "~/notes/{query}.md",
+            "steam://run/1",
+        ] {
+            assert_eq!(check("Docs", target, "d"), Ok(()), "{target}");
+        }
+        assert_eq!(check(" ", "docs.rs", ""), Err(EntryError::NoName));
+        assert_eq!(check("Docs", "", ""), Err(EntryError::NoTarget));
+        for target in ["some words", "notes"] {
+            let error = check("Docs", target, "").unwrap_err();
+            assert_eq!(error, EntryError::BadTarget(target.into()));
+        }
+        let error = check("Docs", "docs.rs", "a b").unwrap_err();
+        assert_eq!(error, EntryError::Space("a b".into()));
     }
 
     #[test]
