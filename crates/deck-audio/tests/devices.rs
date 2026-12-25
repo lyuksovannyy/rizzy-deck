@@ -63,8 +63,11 @@ fn a_hundred_reopened_streams_leave_nothing_behind() {
 #[cfg(target_os = "linux")]
 mod pipewire {
     use super::*;
-    use deck_audio::{AudioEvent, ChannelConfig, DeviceId, PushSpec, SourceConfig, TapPoint};
-    use deck_core::media::AudioFormat;
+    use deck_audio::{
+        AudioEvent, ChannelConfig, DeviceId, PushSpec, Relay, RelayInput, SourceConfig,
+        SystemBackend, TapPoint,
+    };
+    use deck_core::media::{AudioChunk, AudioFormat, audio_channel};
     use std::process::{Child, Command, Stdio};
 
     fn is_private() {
@@ -227,6 +230,64 @@ mod pipewire {
         let loud = heard.filter(|s| *s > 0.45).count();
         println!("{loud} of 9600 frames were heard");
         assert!((9_300..=9_700).contains(&loud), "{loud}");
+    }
+
+    /// What a device plays and what the program makes, added up, at half the volume.
+    #[test]
+    #[ignore = "needs a private PipeWire"]
+    fn a_relay_plays_a_device_and_the_program_into_an_output() {
+        is_private();
+        sink("test.from");
+        sink("test.to");
+        let start = |inputs, output| {
+            let backend = Box::new(SystemBackend::new());
+            Relay::start(backend, inputs, output).unwrap()
+        };
+        let (tx, rx) = audio_channel();
+        let samples = vec![0.25; 960];
+        let (stop, stopped) = deck_core::flume::bounded::<()>(0);
+        let feeder = std::thread::spawn(move || {
+            let mut time = Duration::ZERO;
+            let block = Duration::from_millis(10);
+            let start = Instant::now();
+            while stopped.try_recv() == Err(deck_core::flume::TryRecvError::Empty) {
+                let chunk = AudioChunk::new(AudioFormat::STEREO_48K, samples.clone(), time);
+                let _ = tx.try_send(chunk.unwrap());
+                time += block;
+                std::thread::sleep(time.saturating_sub(start.elapsed()));
+            }
+        });
+        let player = Player::into("test.from");
+        let inputs = vec![
+            RelayInput::Device(id("test.from.monitor")),
+            RelayInput::Fed(rx),
+        ];
+        let relay = start(inputs, id("test.to"));
+        relay.set_level(0.5, false);
+        let heard = start(
+            vec![RelayInput::Device(id("test.to.monitor"))],
+            DeviceSelection::None,
+        );
+        let is = |level: f32| {
+            heard
+                .meter()
+                .rms
+                .iter()
+                .all(|rms| (rms - level).abs() < 0.005)
+        };
+        wait_for("both are heard", || is(0.25));
+        assert_eq!(relay.problem(), None);
+        drop(player);
+        wait_for("the program alone", || is(0.125));
+        relay.set_level(1.0, true);
+        wait_for("the full volume", || is(0.25));
+        drop(relay);
+        wait_for("silence", || is(0.0));
+        drop(stop);
+        feeder.join().unwrap();
+
+        let nowhere = start(Vec::new(), id("test.missing"));
+        wait_for("the problem", || nowhere.problem().is_some());
     }
 
     /// What the engine costs while nothing happens; run it with `--release` and look at the output.
