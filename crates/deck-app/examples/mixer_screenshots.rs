@@ -11,10 +11,11 @@
 #[path = "../tests/support/sound.rs"]
 mod sound;
 
+use deck_audio::{ChannelConfig, Meter, Meters};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
-use deck_routing::RoutingConfig;
+use deck_routing::{DeviceRef, Direction, MatchField, RouteMode, RoutingConfig, RoutingRule};
 use gpui_kit::base::Root;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, px, size,
@@ -159,7 +160,10 @@ impl Studio {
 }
 
 fn main() -> Result<()> {
-    let mut arguments = std::env::args_os().skip(1);
+    let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let measured = arguments.iter().any(|argument| argument == "--measure");
+    arguments.retain(|argument| argument != "--measure");
+    let mut arguments = arguments.into_iter();
     let out = PathBuf::from(
         arguments
             .next()
@@ -167,6 +171,9 @@ fn main() -> Result<()> {
     );
     std::fs::create_dir_all(&out)?;
     let folder = tempfile::tempdir()?;
+    if measured {
+        return measure(folder.path(), &out);
+    }
 
     let (mut studio, system) = Studio::open(&folder.path().join("full"), &out, true)?;
     system.play("Spotify");
@@ -174,6 +181,7 @@ fn main() -> Result<()> {
     system.play("Celeste");
     system.record("OBS Studio");
     fill_mixer(&studio.app.services)?;
+    route_applications(&mut studio)?;
     let (page, window) = studio.window(WINDOW)?;
     studio.shoot(window, "channels")?;
     page.update(&mut studio.cx, |page, cx| {
@@ -202,6 +210,8 @@ fn main() -> Result<()> {
     })?;
     studio.shoot(window, "catalog")?;
     studio.close(window)?;
+    // Only one view at a time gets the spectrum.
+    drop((page, effects));
 
     let (_page, window) = studio.window(size(px(820.0), px(520.0)))?;
     studio.shoot(window, "small")?;
@@ -221,6 +231,7 @@ fn main() -> Result<()> {
     effects.update(&mut studio.cx, |effects, cx| effects.select(second, cx));
     studio.shoot(window, "narrow-effects")?;
     studio.close(window)?;
+    drop((page, effects));
 
     studio.wear(Accent::Orange, Theme::Light, 1.0)?;
     let (page, window) = studio.window(WINDOW)?;
@@ -265,6 +276,116 @@ fn find_channel(services: &Services, name: &str) -> Result<ChainTarget> {
     let channel = channels.iter().find(|channel| channel.name == name);
     let channel = channel.ok_or(format!("no {name}"))?;
     Ok(ChainTarget::Channel(channel.id))
+}
+
+/// Puts the applications where somebody would, and keeps one of them there.
+fn route_applications(studio: &mut Studio) -> Result<()> {
+    let services = studio.app.services.clone();
+    studio.wait(Duration::from_millis(500));
+    let graph = services
+        .routing
+        .with_router(|router| router.backend().graph())?;
+    for (app, device) in [
+        ("Spotify", DeviceRef::Channel("music".into())),
+        ("Firefox", DeviceRef::Channel("browser".into())),
+        ("Celeste", DeviceRef::Channel("game".into())),
+        ("OBS Studio", DeviceRef::Microphone),
+    ] {
+        let streams = graph.nodes.values().filter(|node| node.app.name == app);
+        for stream in streams.map(|node| node.id) {
+            services
+                .routing
+                .with_router(|router| router.move_stream(stream, Some(&device)))??;
+        }
+    }
+    services.settings.update(|routing: &mut RoutingConfig| {
+        routing.rules.push(RoutingRule {
+            enabled: true,
+            direction: Direction::Playback,
+            field: MatchField::App,
+            pattern: "Spotify".into(),
+            mode: RouteMode::Move,
+            target: DeviceRef::Channel("music".into()),
+        });
+    })?;
+    Ok(())
+}
+
+/// What a frame costs while twelve channels sound.
+fn measure(folder: &Path, out: &Path) -> Result<()> {
+    const FRAMES: u32 = 600;
+    let (mut studio, _) = Studio::open(folder, out, true)?;
+    fill_mixer(&studio.app.services)?;
+    let mixer = studio.app.services.audio.mixer()?;
+    for number in mixer.config().channels.len()..12 {
+        mixer.add_channel(ChannelConfig::new(
+            format!("Extra {number}"),
+            sound::tone(440.0, -20.0),
+        ))?;
+    }
+    let (page, window) = studio.window(size(px(1320.0), px(720.0)))?;
+    studio.wait(Duration::from_millis(700));
+    let channels = page.read_with(&studio.cx, |page, _| page.channels().clone());
+    // Its own levels from here on, so that every frame has something to move.
+    channels.update(&mut studio.cx, |channels, cx| channels.set_live(false, cx));
+    let ids: Vec<_> = mixer.config().channels.iter().map(|c| c.id).collect();
+    println!("{} channels, {FRAMES} frames each", ids.len());
+    let renders = |studio: &Studio| {
+        page.read_with(&studio.cx, |page, cx| {
+            let channels = channels.read(cx);
+            let strips = channels.strips().iter();
+            let strips = strips.map(|strip| strip.read(cx).renders).sum::<usize>();
+            (page.renders, channels.renders, strips)
+        })
+    };
+    for (what, whole) in [("only the meters", false), ("everything", true)] {
+        let before = renders(&studio);
+        let mut times = Vec::new();
+        for frame in 0..FRAMES {
+            let peak = |channel: usize| {
+                let wave = (frame as f32 * 0.3 + channel as f32).sin();
+                0.3 + 0.25 * wave
+            };
+            let level = |channel| Meter {
+                peak: [peak(channel), peak(channel + 3)],
+                rms: [peak(channel) * 0.6, peak(channel + 3) * 0.6],
+                ..Default::default()
+            };
+            let levels = Arc::new(Meters {
+                channels: (ids.iter().enumerate())
+                    .map(|(index, id)| (*id, level(index)))
+                    .collect(),
+                monitor: level(20),
+                stream: level(21),
+                ..Default::default()
+            });
+            let now = Instant::now() + Duration::from_millis(33) * frame;
+            let start = Instant::now();
+            channels.update(&mut studio.cx, |channels, cx| {
+                channels.follow(&levels, now, cx);
+            });
+            studio.cx.update_window(window, |_, window, cx| {
+                if whole {
+                    window.refresh();
+                }
+                window.draw(cx).clear(cx);
+            })?;
+            times.push(start.elapsed());
+        }
+        let after = renders(&studio);
+        times.sort();
+        let mean = times.iter().sum::<Duration>() / FRAMES;
+        println!(
+            "{what}: mean {mean:?}, median {:?}, 99th percentile {:?}; \
+             drawn again: page {}, list {}, strips {}",
+            times[times.len() / 2],
+            times[times.len() * 99 / 100],
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+        );
+    }
+    Ok(())
 }
 
 /// A chain as somebody with a microphone would build it.
