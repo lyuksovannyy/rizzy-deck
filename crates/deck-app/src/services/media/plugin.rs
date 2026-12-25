@@ -1,14 +1,15 @@
 //! Installing the plugin that passes on Discord calls.
 //!
-//! The plugin's script is part of this program. Its native library, which Sunbird loads into
-//! Discord, is a file next to the program (see [`PluginKit::for_system`]), as a package or
-//! `cargo build -p deck-sunbird-native` puts it there. Installing does what
+//! The plugin's script is part of this program, and so is, in release builds, its native library,
+//! which Sunbird loads into Discord (see `build.rs`). Other builds take a file next to the program,
+//! where `cargo build -p deck-sunbird-native` puts it. Installing does what
 //! `sunbird-plugin/scripts/install.sh` does with them: both go into Sunbird's folder, and the script
 //! gets the hash of the library, without which Sunbird does not load it. It happens only when the
 //! user asks for it, and never touches a running Discord.
 
 use deck_core::fs::{FsError, write_atomic};
 use sha2::{Digest as _, Sha256};
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -55,24 +56,51 @@ pub enum PluginError {
     Write(#[from] FsError),
 }
 
+/// The native library of the plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginLibrary {
+    /// It is part of this program.
+    Bundled(&'static [u8]),
+    /// It is this file.
+    File(PathBuf),
+}
+
+impl PluginLibrary {
+    fn read(&self) -> Result<Cow<'static, [u8]>, PluginError> {
+        match self {
+            Self::Bundled(library) => Ok(Cow::Borrowed(library)),
+            Self::File(file) => read(file).map(Cow::Owned),
+        }
+    }
+}
+
+/// The one that `build.rs` made.
+#[cfg(bundled_plugin)]
+const BUNDLED: Option<PluginLibrary> = Some(PluginLibrary::Bundled(include_bytes!(env!(
+    "RIZZY_DECK_PLUGIN_LIBRARY"
+))));
+#[cfg(not(bundled_plugin))]
+const BUNDLED: Option<PluginLibrary> = None;
+
 /// What it takes to install the plugin.
 #[derive(Debug, Clone)]
 pub struct PluginKit {
     /// Sunbird's folder, whether it is there or not.
     pub home: PathBuf,
     /// The native library that came with this program.
-    pub library: Option<PathBuf>,
+    pub library: Option<PluginLibrary>,
 }
 
 impl PluginKit {
-    /// With the Sunbird of this user, and the library next to the program, in `../lib/rizzy-deck`
-    /// on Linux, or in the bundle on macOS. `None` if there is no home folder.
+    /// With the Sunbird of this user, and the library in the program, or else next to it, in
+    /// `../lib/rizzy-deck` on Linux, or in the bundle on macOS. `None` if there is no home folder.
     pub fn for_system() -> Option<Self> {
         let home = sunbird_home(|name| std::env::var_os(name).filter(|value| !value.is_empty()))?;
-        let library = std::env::current_exe()
-            .and_then(|program| program.canonicalize())
-            .ok()
-            .and_then(|program| library_of(&program));
+        let beside = || {
+            let program = std::env::current_exe().and_then(|program| program.canonicalize());
+            library_of(&program.ok()?).map(PluginLibrary::File)
+        };
+        let library = BUNDLED.or_else(beside);
         Some(Self { home, library })
     }
 
@@ -95,7 +123,10 @@ impl PluginKit {
         let is_whole =
             |script: &String| hash_in(script).is_some_and(|hash| self.library_file(hash).is_file());
         let is_whole = installed.as_ref().is_some_and(is_whole);
-        let shipped = self.library.as_ref().and_then(|file| read(file).ok());
+        let shipped = self
+            .library
+            .as_ref()
+            .and_then(|library| library.read().ok());
         match (shipped, installed) {
             (None, _) if is_whole => PluginState::Installed,
             (None, _) => PluginState::NoLibrary,
@@ -116,11 +147,11 @@ impl PluginKit {
         if !self.home.is_dir() {
             return Err(PluginError::NoSunbird(self.home.clone()));
         }
-        let library = read(self.library.as_ref().ok_or(PluginError::NoLibrary)?)?;
+        let library = (self.library.as_ref().ok_or(PluginError::NoLibrary)?).read()?;
         let hash = hash_of(&library);
         let file = self.library_file(&hash);
         // The same library may be in use, and Windows does not replace files that are.
-        let is_there = read(&file).is_ok_and(|there| there == library);
+        let is_there = read(&file).is_ok_and(|there| *there == *library);
         if !is_there {
             write_atomic(&file, &library)?;
         }
@@ -223,7 +254,7 @@ mod tests {
         std::fs::write(&library, "first").unwrap();
         PluginKit {
             home: folder.join("sunbird"),
-            library: Some(library),
+            library: Some(PluginLibrary::File(library)),
         }
     }
 
@@ -250,7 +281,7 @@ mod tests {
         assert_eq!(std::fs::read(&library).unwrap(), b"first");
 
         // A new version. The library before may be in use, so it stays.
-        std::fs::write(kit.library.as_ref().unwrap(), "second").unwrap();
+        std::fs::write(folder.path().join("library"), "second").unwrap();
         assert_eq!(kit.state(), PluginState::Outdated);
         kit.install().unwrap();
         assert_eq!(kit.state(), PluginState::Installed);
@@ -272,6 +303,36 @@ mod tests {
         std::fs::remove_file(kit.script_file()).unwrap();
         assert_eq!(kit.state(), PluginState::NoLibrary);
         assert!(matches!(kit.install(), Err(PluginError::NoLibrary)));
+    }
+
+    #[test]
+    fn a_library_in_the_program_needs_no_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let kit = PluginKit {
+            home: folder.path().to_owned(),
+            library: Some(PluginLibrary::Bundled(b"first")),
+        };
+        assert_eq!(kit.state(), PluginState::Missing);
+        kit.install().unwrap();
+        assert_eq!(kit.state(), PluginState::Installed);
+        let library = kit.library_file(&hash_of(b"first"));
+        assert_eq!(std::fs::read(library).unwrap(), b"first");
+    }
+
+    /// `RIZZY_DECK_BUNDLE_PLUGIN=1 cargo test -p rizzy-deck --lib bundled`, or any release build.
+    #[test]
+    #[cfg(bundled_plugin)]
+    fn the_bundled_library_is_one() {
+        let Some(PluginLibrary::Bundled(library)) = BUNDLED else {
+            panic!("it is not in the program");
+        };
+        let start: &[u8] = match std::env::consts::OS {
+            "windows" => b"MZ",
+            "macos" => b"\xcf\xfa\xed\xfe",
+            _ => b"\x7fELF",
+        };
+        assert!(library.starts_with(start));
+        assert_eq!(PluginKit::for_system().unwrap().library, BUNDLED);
     }
 
     #[test]

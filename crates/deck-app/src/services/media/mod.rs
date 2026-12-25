@@ -21,7 +21,7 @@ mod plugin;
 
 pub use discord::{Discord, person, sources_of};
 pub use hub::{Stream, Subscription};
-pub use plugin::{PluginError, PluginKit, PluginState};
+pub use plugin::{PluginError, PluginKit, PluginLibrary, PluginState};
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};

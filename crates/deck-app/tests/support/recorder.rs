@@ -8,7 +8,7 @@ use deck_sunbird::protocol::{
 use deck_sunbird::sender::{Server, ServerConfig};
 use deck_sunbird::{Endpoint, Receiver, ReceiverConfig, SunbirdSettings};
 use rizzy_deck::services::headless::Headless;
-use rizzy_deck::services::{Backends, PluginKit, ServiceError, ServiceId};
+use rizzy_deck::services::{Backends, PluginKit, PluginLibrary, ServiceError, ServiceId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +49,7 @@ pub fn with_plugin(folder: &Path, has_library: bool) -> impl FnOnce(Backends) ->
     move |backends| Backends {
         plugin: Some(PluginKit {
             home,
-            library: has_library.then_some(library),
+            library: has_library.then_some(PluginLibrary::File(library)),
         }),
         ..searching(backends)
     }

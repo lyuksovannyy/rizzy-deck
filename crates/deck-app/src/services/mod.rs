@@ -57,8 +57,8 @@ pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
 pub use media::{
     CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
-    MediaSource, PluginError, PluginKit, PluginState, Stream, Subscription, VideoSource, person,
-    sources_of,
+    MediaSource, PluginError, PluginKit, PluginLibrary, PluginState, Stream, Subscription,
+    VideoSource, person, sources_of,
 };
 pub use notify::{Level, Notice, Notifier};
 pub use recorder::{Recorder, ffmpeg_command};
