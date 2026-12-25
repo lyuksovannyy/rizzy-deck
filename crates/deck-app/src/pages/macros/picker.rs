@@ -11,6 +11,8 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::*;
 use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
 
 /// How wide the list is, in design pixels.
 const WIDTH: f32 = 344.0;
@@ -56,6 +58,8 @@ pub struct Choice {
     /// Quiet text after the title, which is searched, too.
     pub detail: SharedString,
     pub icon: SharedString,
+    /// An image file in place of the icon, such as that of an application.
+    pub image: Option<Arc<Path>>,
     /// The title above it and the others that have the same. Entries of a section stand together.
     pub section: SharedString,
 }
@@ -273,10 +277,10 @@ impl Render for Picker {
                     let row = ListRow::new(("choice", index), choice.title.clone())
                         .highlights(found.highlights.clone())
                         .subtitle(choice.detail.clone());
-                    if choice.icon.is_empty() {
-                        row
-                    } else {
-                        row.icon(choice.icon.clone())
+                    match &choice.image {
+                        Some(image) => row.image(image.clone()),
+                        None if choice.icon.is_empty() => row,
+                        None => row.icon(choice.icon.clone()),
                     }
                 }
                 None => {

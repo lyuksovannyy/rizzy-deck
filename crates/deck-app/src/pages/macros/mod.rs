@@ -11,7 +11,7 @@ mod form;
 mod history;
 mod list_field;
 mod look;
-mod picker;
+pub(crate) mod picker;
 mod record;
 mod store;
 

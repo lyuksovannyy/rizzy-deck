@@ -17,6 +17,7 @@ mod view;
 pub(crate) use about::section_title;
 pub use details::Details;
 pub use engine::{AskHandler, EngineModel, set_ask_handler};
+pub(crate) use icons::app_image;
 pub use model::{
     Accessory, Action, After, Finish, Outcome, PaletteModel, Results, Row, RowIcon, RowKind,
     Section, SubView, Updates,

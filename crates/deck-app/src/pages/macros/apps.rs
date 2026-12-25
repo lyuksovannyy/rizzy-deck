@@ -45,6 +45,7 @@ pub fn running(services: &Services) -> Running {
                 detail: detail.into(),
                 icon: icon.into(),
                 section: section.into(),
+                ..Default::default()
             });
         }
     };
