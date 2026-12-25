@@ -39,7 +39,7 @@ pub use chain::ChainTarget;
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::routing::DesktopCopy;
 use super::state::{ServiceError, ServiceId, Slot, lock};
-use super::{Factory, Lifecycle, Notifier, Routing, STOP_LIMIT};
+use super::{DiscordChannels, Factory, Lifecycle, Notifier, Routing, STOP_LIMIT};
 use chain::{Entry, SharedAnalyzer, StoredChain};
 use deck_audio::{
     AudioEngine, AudioError, AudioEvent, ChannelId, DeviceId, DeviceSelection, Endpoint,
@@ -99,9 +99,10 @@ impl Section for AudioSettings {
                 .with_description(
                     "Off closes every audio device, the microphone included, and removes its \
                      own devices. Applications that played into a channel play on the real output \
-                     again. The soundpad and the virtual microphone are silent.",
+                     again. The soundpad and the virtual microphone are silent, and recordings \
+                     have no sound, except for voices of a Discord call.",
                 )
-                .with_keywords(["microphone", "sound", "engine"]),
+                .with_keywords(["microphone", "sound", "engine", "recording"]),
         ]
     }
 }
@@ -154,6 +155,16 @@ struct Extras {
 }
 
 impl Extras {
+    /// Forgets the channels of a mixer that is lost. The ids start again, so the new channels would
+    /// get what belonged to others, and the mixes have no outputs yet. Returns whether effects of
+    /// channels are lost with that; those of the mixes stay.
+    fn forget_channels(&mut self) -> bool {
+        self.routes.clear();
+        self.microphone_connected = false;
+        self.stream_connected = false;
+        !std::mem::take(&mut self.channels).is_empty()
+    }
+
     fn chain(&self, target: ChainTarget) -> StoredChain {
         match target {
             ChainTarget::Channel(id) => self.channels.get(&id.0).cloned().unwrap_or_default(),
@@ -198,11 +209,22 @@ struct Inner {
     extras_file: PathBuf,
     /// One of the two is damaged and could not be renamed, so nothing may be saved over it.
     is_locked: AtomicBool,
+    /// The mixer is new and gets a channel with the desktop once it runs.
+    awaits_desktop: AtomicBool,
     presets: PathBuf,
 }
 
 // The locks are taken in the order `chains`, `extras`, the mixer's own. `known`, `player` and `own` are
 // held for a moment only, with nothing else taken meanwhile.
+
+/// Where an application plays, from [`Audio::discord_place`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiscordPlace {
+    /// It is part of what the computer plays outside of the mixer.
+    pub on_desktop: bool,
+    /// It plays into a channel that the stream mix has.
+    pub in_stream: bool,
+}
 
 /// The sound of a source, from [`Audio::open_tap`].
 pub struct TapStream {
@@ -240,6 +262,7 @@ impl Audio {
             mixer_file: MixerConfig::file(paths),
             extras_file: paths.config_dir.join("mixer-effects.json"),
             is_locked: AtomicBool::new(false),
+            awaits_desktop: AtomicBool::new(false),
             presets: paths.data_dir.join("effect-presets"),
         }))
     }
@@ -275,12 +298,19 @@ impl Audio {
                 Extras::default()
             }
         };
-        let is_new = !self.0.mixer_file.exists();
+        let mut is_new = !self.0.mixer_file.exists();
         let (mut config, version) = match MixerConfig::load_versioned(&self.0.mixer_file) {
             Ok(loaded) => loaded,
             Err(error) => {
                 let lost = "The mixer started with new channels";
                 damaged(&self.0.mixer_file, &error, lost);
+                is_new = true;
+                if extras.forget_channels() {
+                    let lost = "The effects of the channels went with the old mixer";
+                    let reason = "They belong to channels that could not be read.";
+                    damaged(&self.0.extras_file, &reason, lost);
+                }
+                self.0.dirty.store(true, Ordering::Release);
                 (MixerConfig::default(), MixerConfig::VERSION)
             }
         };
@@ -290,6 +320,8 @@ impl Audio {
         }
         *lock(&self.0.extras) = extras;
         *lock(&self.0.known) = Some(config.clone());
+        let awaits_desktop = is_new && layout::HAS_DESKTOP;
+        (self.0.awaits_desktop).store(awaits_desktop, Ordering::Release);
         let mut commands = commands::Commands::new(self.clone(), registry, notifier);
         commands.sync(&config);
         let mut keeper = Keeper {
@@ -641,21 +673,29 @@ impl Audio {
 
     /// The source that a recording needs besides the stream mix to have all the computer plays:
     /// [`DESKTOP`], or nothing if a channel of the stream mix records an output or the desktop
-    /// already, which would then be heard twice.
+    /// already, which would then be heard twice. The mixer need not run.
     pub fn desktop_source(&self) -> Option<SourceId> {
-        self.mixer().ok()?;
         (!self.has_desktop_channel()).then(|| SourceId::new(DESKTOP))
     }
 
     /// Whether the stream mix has everything that the computer plays, through a channel that records
-    /// an output or the desktop.
+    /// an output or the desktop, or will have it as soon as the mixer runs for the first time.
     pub fn has_desktop_channel(&self) -> bool {
-        let Ok(mixer) = self.mixer() else {
-            return false;
-        };
-        let config = mixer.config();
-        let devices = mixer.devices();
-        config.channels.iter().any(|channel| {
+        self.has_desktop_beside(None)
+    }
+
+    /// The same without the channel `ignored`, for what would be true if that had another source.
+    pub fn has_desktop_beside(&self, ignored: Option<ChannelId>) -> bool {
+        if self.0.awaits_desktop.load(Ordering::Acquire) {
+            return true;
+        }
+        let config = self.config().unwrap_or_default();
+        let devices = (self.mixer().map(|mixer| mixer.devices())).unwrap_or_default();
+        let mut channels = config.channels.iter();
+        channels.any(|channel| {
+            if Some(channel.id) == ignored {
+                return false;
+            }
             let SourceConfig::Device { device } = &channel.source else {
                 return false;
             };
@@ -672,6 +712,73 @@ impl Audio {
                 && (is_desktop || device.is_some_and(is_output))
                 && self.app_channel(channel.id).is_none()
         })
+    }
+
+    /// The names of the voices and streams of a Discord call that the stream mix has from channels of
+    /// their own. Discord plays them as well.
+    pub fn discord_in_stream(&self) -> Vec<String> {
+        let channels = self.config().unwrap_or_default().channels.into_iter();
+        let is_heard = |channel: &deck_audio::ChannelConfig| {
+            !channel.muted
+                && !channel.stream.muted
+                && matches!(&channel.source, SourceConfig::Push { key }
+                    if DiscordChannels::is_played(key))
+        };
+        let heard = channels.filter(is_heard);
+        heard.map(|channel| channel.name).collect()
+    }
+
+    /// Where Discord itself plays: on the desktop, in the stream mix through a channel for
+    /// applications, or both. On the desktop if that cannot be told.
+    pub fn discord_place(&self) -> DiscordPlace {
+        let unknown = DiscordPlace {
+            on_desktop: true,
+            in_stream: false,
+        };
+        let Ok(graph) = self.0.routing.graph() else {
+            return unknown;
+        };
+        let is_discord = |node: &&deck_routing::Node| {
+            let names = [&node.app.name, &node.app.binary];
+            (names.iter()).any(|name| name.to_lowercase().contains("discord"))
+        };
+        let mut streams = graph
+            .streams(Direction::Playback)
+            .filter(is_discord)
+            .peekable();
+        if streams.peek().is_none() {
+            return unknown;
+        }
+        let config = self.config().unwrap_or_default();
+        let routes = lock(&self.0.extras).routes.clone();
+        // The outputs of the channels, and whether the stream mix has them. By their names, as the
+        // router may be busy, and this is asked while a page is drawn.
+        let routing: RoutingConfig = self.0.settings.get();
+        let specs = routing.device_specs(deck_routing::DEFAULT_NAMESPACE);
+        let own = |route: &str| {
+            let is_same =
+                |device: &DeckDevice| matches!(device, DeckDevice::Channel(id) if id == route);
+            let spec = specs.iter().find(|(device, _)| is_same(device));
+            spec.map(|(_, spec)| spec.name.as_str())
+        };
+        let channels: BTreeMap<_, _> = (routing.channels.iter())
+            .filter_map(|route| {
+                let name = route.device.as_deref().or_else(|| own(&route.id))?;
+                let output = graph.nodes.values().find(|node| node.name == name)?;
+                let channel = config.channel(*routes.get(&route.id)?)?;
+                Some((output.id, !channel.muted && !channel.stream.muted))
+            })
+            .collect();
+        let mut place = DiscordPlace::default();
+        for stream in streams {
+            let devices = graph.devices_of(stream.id);
+            let mut heard = devices.iter().filter_map(|device| channels.get(device));
+            match heard.next() {
+                Some(first) => place.in_stream |= *first || heard.any(|in_stream| *in_stream),
+                None => place.on_desktop = true,
+            }
+        }
+        place
     }
 
     /// Whether [`DESKTOP`] has what the mixer plays in it, too, because this system cannot tell them
@@ -714,7 +821,9 @@ impl Audio {
         devices
     }
 
-    fn write(&self, config: &MixerConfig) {
+    /// `is_furnished` is false for a new mixer that never ran. It is not written down, or the next
+    /// start would take it for one from which the user has removed the microphone.
+    fn write(&self, config: &MixerConfig, is_furnished: bool) {
         if self.0.is_locked.load(Ordering::Acquire) {
             return;
         }
@@ -730,7 +839,8 @@ impl Audio {
             extras.clone()
         };
         let extras = save_json(&self.0.extras_file, &extras).map_err(AudioError::File);
-        for result in [config.save(&self.0.mixer_file), extras] {
+        let mixer = is_furnished.then(|| config.save(&self.0.mixer_file));
+        for result in [mixer.unwrap_or(Ok(())), extras] {
             if let Err(error) = result {
                 let problem = format!("the mixer could not be saved: {error}");
                 let diagnostic = Diagnostic::warning(ServiceId::Audio, "save", problem);
@@ -929,7 +1039,7 @@ impl Keeper {
                 let mixer = engine.handle();
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
-                if cfg!(windows) && self.is_new {
+                if layout::HAS_DESKTOP && self.is_new {
                     layout::furnish_desktop(&mixer)?;
                 }
                 Ok(engine)
@@ -955,6 +1065,8 @@ impl Keeper {
         self.arrange();
         self.attach_chains(&mixer);
         let _ = self.service.0.slot.ready(mixer.clone());
+        // Its channel speaks for itself now.
+        (self.service.0.awaits_desktop).store(false, Ordering::Release);
         // Those that were edited for the first time a moment ago, when the mixer was not there yet.
         self.attach_chains(&mixer);
         if is_restart {
@@ -1222,7 +1334,7 @@ impl Keeper {
         if self.changed_at.take().is_some() {
             let mut config = self.config.clone();
             self.guard.restore(&mut config);
-            self.service.write(&config);
+            self.service.write(&config, !self.is_new);
         }
     }
 }

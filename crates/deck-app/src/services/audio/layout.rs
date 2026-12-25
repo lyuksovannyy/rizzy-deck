@@ -181,6 +181,9 @@ pub(super) fn split_microphone(
     was_microphone
 }
 
+/// Whether a new mixer has a channel with the sound of the desktop, see [`furnish_desktop`].
+pub(super) const HAS_DESKTOP: bool = cfg!(windows);
+
 /// The source of the channel with everything that applications play.
 fn desktop_sound() -> SourceConfig {
     SourceConfig::Device {

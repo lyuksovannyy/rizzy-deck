@@ -1615,6 +1615,126 @@ fn commands_reach_every_channel_and_mix(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn it_is_known_where_discord_plays(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let audio = mixer.services().audio.clone();
+    let place = || {
+        let place = audio.discord_place();
+        (place.on_desktop, place.in_stream)
+    };
+    assert_eq!(place(), (true, false), "it does not play yet");
+    let stream = mixer.sound.play("Discord");
+    settle(cx, "the application", |_| {
+        let graph = mixer.services().routing.graph().unwrap();
+        graph.node(stream).is_some()
+    });
+    assert_eq!(place(), (true, false));
+    mixer.show_applications(cx);
+    mixer.move_app(cx, "Voice Chat");
+    settle(cx, "the move", |_| place() == (false, true));
+    let handle = audio.mixer().unwrap();
+    let id = mixer.id("Voice Chat");
+    handle.set_send_muted(id, MixId::Stream, true).unwrap();
+    settle(cx, "the mute", |_| place() == (false, false));
+}
+
+/// Waits until the mixer has its channels and the outputs of its mixes.
+#[cfg(target_os = "linux")]
+fn wait_for_outputs(app: &Headless) -> deck_audio::MixerConfig {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let config = app.services.audio.config().unwrap();
+        let is_there = |mix| config.mix(mix).device != deck_audio::DeviceSelection::None;
+        if config.channels.len() >= 8 && is_there(MixId::Microphone) && is_there(MixId::Stream) {
+            return config;
+        }
+        assert!(Instant::now() < until, "{config:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mixer_that_cannot_be_read_starts_over_like_a_new_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _sound) = start(folder.path(), true);
+    let first = wait_for_outputs(&app);
+    let services = &app.services;
+    let add = |target| {
+        let add = |chain: &mut deck_dsp::ChainHandle| {
+            chain.add(EffectKind::Gain.default_config()).unwrap();
+        };
+        services.audio.with_chain(target, add).unwrap();
+    };
+    let game = first.channels.iter().find(|c| c.name == "Game").unwrap().id;
+    add(ChainTarget::Channel(game));
+    add(ChainTarget::Mix(MixId::Stream));
+    let config_dir = services.paths.config_dir.clone();
+    drop(app);
+
+    std::fs::write(config_dir.join("mixer.json"), "{ nonsense").unwrap();
+    for _ in 0..2 {
+        // The second time it is what was saved.
+        let (app, _sound) = start(folder.path(), true);
+        let now = wait_for_outputs(&app);
+        let names = |config: &deck_audio::MixerConfig| -> Vec<_> {
+            config.channels.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(names(&now), names(&first));
+        for mix in MixId::ALL {
+            assert_eq!(now.mix(mix).device, first.mix(mix).device);
+        }
+        // The effects of the old channels are in none of the new ones.
+        let effects = |target| {
+            let count = |chain: &mut deck_dsp::ChainHandle| chain.nodes().len();
+            app.services.audio.with_chain(target, count).unwrap()
+        };
+        for channel in &now.channels {
+            assert_eq!(effects(ChainTarget::Channel(channel.id)), 0);
+        }
+        assert_eq!(effects(ChainTarget::Mix(MixId::Stream)), 1);
+    }
+    let kept = |start: &str| {
+        let files = std::fs::read_dir(&config_dir).unwrap();
+        let mut names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        names.any(|name| name.starts_with(start))
+    };
+    assert!(kept("mixer.broken-") && kept("mixer-effects.broken-"));
+}
+
+#[test]
+fn a_new_mixer_that_was_only_switched_off_is_still_new() {
+    let folder = tempfile::tempdir().unwrap();
+    let run = |enabled: bool| {
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        app.services.settings.register::<AudioSettings>();
+        let settings = &app.services.settings;
+        settings
+            .update::<AudioSettings>(|audio| audio.enabled = enabled)
+            .unwrap();
+        let backends = Backends {
+            audio: Some(Arc::new(|| Ok(Box::new(FakeAudio)))),
+            ..app.backends()
+        };
+        app.run(backends).unwrap();
+        app
+    };
+    let app = run(false);
+    let mix = ChainTarget::Mix(MixId::Stream);
+    let add = |chain: &mut deck_dsp::ChainHandle| {
+        chain.add(EffectKind::Gain.default_config()).unwrap();
+    };
+    app.services.audio.with_chain(mix, add).unwrap();
+    drop(app);
+    let app = run(true);
+    let channels = app.services.audio.config().unwrap().channels;
+    assert!(channels.iter().any(|channel| channel.name == "Microphone"));
+    let count = |chain: &mut deck_dsp::ChainHandle| chain.nodes().len();
+    assert_eq!(app.services.audio.with_chain(mix, count).unwrap(), 1);
+}
+
+#[gpui_kit::test]
 fn a_damaged_voice_file_is_kept_and_a_failed_write_is_told(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let (app, _sound) = start(folder.path(), true);

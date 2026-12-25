@@ -18,6 +18,7 @@ use deck_recorder::{
     RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider, SourceSpec,
     UnreadableFile,
 };
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -56,7 +57,10 @@ impl Recorder {
     ) {
         self.slot.starting();
         let changes = self.settings.subscribe();
-        let is_new = !paths.data_dir.join("recorder").join("scenes.json").exists();
+        let folder = paths.data_dir.join("recorder");
+        let is_missing = |name: &str| !folder.join(name).exists();
+        let mut has_new_scenes = is_missing("scenes.json");
+        let mut has_new_setup = is_missing("setup.json");
         let sources: Arc<dyn SourceProvider> = Arc::new(BuiltinSources::new(media.provider()));
         let recorder = match Engine::start(paths, self.settings.get(), sources) {
             Ok(recorder) => recorder,
@@ -68,8 +72,16 @@ impl Recorder {
             }
         };
         let handle = recorder.handle();
-        if is_new {
-            furnish(&handle, media);
+        // One that could not be read starts over like a new one.
+        for file in handle.unreadable_files().iter().map(unreadable_name) {
+            has_new_scenes |= file == "scenes.json";
+            has_new_setup |= file == "setup.json";
+        }
+        if has_new_setup {
+            furnish_setup(&handle, media);
+        }
+        if has_new_scenes {
+            furnish_scenes(&handle);
         }
         self.report_unreadable(&handle, notifier);
         self.check_ffmpeg();
@@ -132,17 +144,15 @@ impl Recorder {
     /// Tells of files that could not be read. Without that, scenes would seem to be gone.
     fn report_unreadable(&self, handle: &RecorderHandle, notifier: &Notifier) {
         for found in handle.unreadable_files() {
-            let (UnreadableFile::SetAside(SetAside { file, .. })
-            | UnreadableFile::InPlace { file, .. }) = found;
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let name = unreadable_name(found);
             let (title, lost) = match &*name {
                 "scenes.json" => (
                     "The scenes could not be read",
-                    "The recorder started with new scenes",
+                    "The recorder started with a new scene",
                 ),
                 _ => (
                     "The choice of what is recorded could not be read",
-                    "The choice of what is recorded starts over",
+                    "The recorder has its usual sound again, and no separate files",
                 ),
             };
             let problem = match found {
@@ -237,13 +247,22 @@ fn linux_command(os_release: &str) -> Option<&'static str> {
     })
 }
 
-/// What a new user records: the screen, everything that is heard, and the microphone.
-fn furnish(recorder: &RecorderHandle, media: &Media) {
+/// The name of a file that could not be read.
+fn unreadable_name(found: &UnreadableFile) -> Cow<'_, str> {
+    let (UnreadableFile::SetAside(SetAside { file, .. }) | UnreadableFile::InPlace { file, .. }) =
+        found;
+    file.file_name().unwrap_or_default().to_string_lossy()
+}
+
+/// What a new user hears in a recording: everything that is heard, and the microphone.
+fn furnish_setup(recorder: &RecorderHandle, media: &Media) {
     let mut setup = recorder.setup();
-    if setup.audio.is_empty() {
-        setup.audio = media.default_tracks();
-        recorder.set_setup(setup);
-    }
+    setup.audio = media.default_tracks();
+    recorder.set_setup(setup);
+}
+
+/// What a new user records: the screen.
+fn furnish_scenes(recorder: &RecorderHandle) {
     let mut scene = Scene::new("Screen");
     let size = (scene.canvas.width as f32, scene.canvas.height as f32);
     let screen = SourceSpec::Display {

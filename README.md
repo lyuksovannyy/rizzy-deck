@@ -51,7 +51,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Mixer and soundpad | Works on PipeWire | Not run | Not run |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
-| Recording what the computer plays | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
+| Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |

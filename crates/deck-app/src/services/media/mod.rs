@@ -340,14 +340,17 @@ impl Media {
         let mut named = taps.iter().filter(|tap| tap.id == desktop);
         let name = named.next().map_or("Desktop Audio", |tap| &tap.name);
         let desktop = AudioTrackSpec::new(desktop, name);
-        if !audio.desktop_has_mixer() {
-            return vec![stream, desktop];
-        }
-        // Not the stream mix: the soundpad and the applications in it are heard on the desktop, too.
         let mut microphones = taps.iter().filter(|t| t.kind == SourceKind::Microphone);
-        let microphone = microphones.next();
-        let microphone = microphone.map(|tap| AudioTrackSpec::new(tap.id.clone(), &tap.name));
-        std::iter::once(desktop).chain(microphone).collect()
+        match microphones.next() {
+            // Not the stream mix: the soundpad and the applications in it are heard on the desktop,
+            // too.
+            Some(tap) if audio.desktop_has_mixer() => {
+                vec![desktop, AudioTrackSpec::new(tap.id.clone(), &tap.name)]
+            }
+            // While the mixer is off, only the stream mix is sure to have the microphone later.
+            _ if audio.desktop_has_mixer() && audio.mixer().is_ok() => vec![desktop],
+            _ => vec![stream, desktop],
+        }
     }
 
     /// The Discord call, its people and their sources.
