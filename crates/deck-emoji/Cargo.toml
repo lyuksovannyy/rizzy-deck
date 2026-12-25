@@ -1,0 +1,16 @@
+[package]
+name = "deck-emoji"
+description = "Emojis, symbols and text styles of the emoji picker"
+version.workspace = true
+edition.workspace = true
+# The names and aliases in data/ have licences of their own; see data/LICENSE-*.txt.
+license.workspace = true
+
+[dependencies]
+deck-core = { path = "../deck-core" }
+serde = { version = "1.0", features = ["derive"] }
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14"
+
+[dev-dependencies]
+tempfile = "3.27"
