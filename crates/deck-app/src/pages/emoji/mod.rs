@@ -11,6 +11,7 @@ use crate::services::{Request, Services};
 use crate::ui::{PageScaffold, Segmented};
 use deck_core::command::{Command, CommandId, category};
 use deck_core::keys::{Key, Modifiers};
+use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use deck_emoji::Catalog;
 use gpui_kit::*;
@@ -145,9 +146,14 @@ impl Render for EmojiPage {
     }
 }
 
-/// Super+., as on Windows and in Plasma.
+/// Super+., as on Windows and in Plasma. On macOS that is Command+., which cancels in many
+/// applications, so Control comes with it, as in the system's own Control+Command+Space.
 fn toggle_shortcut() -> Shortcut {
-    Shortcut::new(Modifiers::META, Key::Period)
+    let modifiers = match Platform::current() {
+        Platform::Linux | Platform::Windows => Modifiers::META,
+        Platform::MacOs => Modifiers::CTRL | Modifiers::META,
+    };
+    Shortcut::new(modifiers, Key::Period)
 }
 
 fn register(services: &Services) {
@@ -237,6 +243,10 @@ mod tests {
         let toggle = services.commands.get(TOGGLE).unwrap();
         let shortcut = toggle.default_shortcut.unwrap();
         assert_eq!(shortcut.is_valid_global(), Ok(()));
-        assert_eq!(shortcut, "Super+.".parse().unwrap());
+        let expected = match Platform::current() {
+            Platform::MacOs => "Ctrl+Super+.",
+            Platform::Linux | Platform::Windows => "Super+.",
+        };
+        assert_eq!(shortcut, expected.parse().unwrap());
     }
 }

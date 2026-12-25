@@ -94,6 +94,9 @@ const PAGE: usize = 6;
 const HOLD: Duration = Duration::from_millis(400);
 /// The most collected entries that are shown before the search field; the newest are.
 const SHOWN_COLLECTED: usize = 8;
+/// How often to look for the text to style, and how long to wait before each time.
+const TEXT_LOOKS: usize = 6;
+const TEXT_LOOK: Duration = Duration::from_millis(50);
 /// The longest text taken from the selection to be styled.
 const LONGEST_TEXT: usize = 200;
 
@@ -256,7 +259,7 @@ impl EmojiPicker {
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() && std::mem::take(&mut this.wants_text) {
-                this.take_text(window, cx);
+                this.wait_for_text(window, cx);
             }
         })
         .detach();
@@ -325,7 +328,7 @@ impl EmojiPicker {
         }
         if start.style_text {
             if window.is_window_active() {
-                self.take_text(window, cx);
+                self.wait_for_text(window, cx);
             } else {
                 // Wayland tells only the focused window what is on the clipboard.
                 self.wants_text = true;
@@ -381,7 +384,27 @@ impl EmojiPicker {
         cx.notify();
     }
 
-    fn take_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Takes the selected or copied text as soon as it is there: a Wayland desktop tells what there
+    /// is a moment after the window has got the keyboard.
+    fn wait_for_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..TEXT_LOOKS {
+                cx.background_executor().timer(TEXT_LOOK).await;
+                // Fails when the picker was closed meanwhile.
+                let done = this.update_in(cx, |this, window, cx| this.take_text(window, cx));
+                if done.unwrap_or(true) {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some("No text is selected or copied.".into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn take_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         #[cfg(target_os = "linux")]
         let selected = cx.read_from_primary().and_then(|item| item.text());
         #[cfg(not(target_os = "linux"))]
@@ -391,8 +414,7 @@ impl EmojiPicker {
             .filter(has_text)
             .or_else(|| cx.read_from_clipboard()?.text().filter(has_text));
         let Some(text) = text else {
-            self.notice = Some("No text is selected or copied.".into());
-            return cx.notify();
+            return false;
         };
         let words: Vec<&str> = text.split_whitespace().collect();
         let text: String = words.join(" ").chars().take(LONGEST_TEXT).collect();
@@ -400,6 +422,7 @@ impl EmojiPicker {
         if let Some(first) = self.layout.first_of(STYLES) {
             self.select(first, cx);
         }
+        true
     }
 
     fn is_selected_chosen(&self) -> bool {

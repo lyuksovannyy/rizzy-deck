@@ -12,6 +12,7 @@ use rizzy_deck::pages::emoji::{EmojiPage, STYLE_TEXT, TOGGLE, open_settings};
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{Delivery, EmojiSettings, StyleRows};
 use std::path::Path;
+use std::time::Duration;
 
 /// The services with a delivery that touches nothing but GPUI's clipboard for tests.
 fn start(folder: &Path, cx: &mut TestAppContext) -> Headless {
@@ -337,6 +338,8 @@ fn copied_text_is_styled(cx: &mut TestAppContext) {
     let (picker, window) = popup(cx).unwrap();
     act(window, cx, |window, _| window.activate_window());
     settle(cx, "taking the text", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
         chosen(&picker, cx) == "1\u{fe0f}\u{20e3}2\u{fe0f}\u{20e3}3\u{fe0f}\u{20e3}"
     });
 }
