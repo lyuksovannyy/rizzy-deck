@@ -17,8 +17,15 @@ pub(super) fn row_icon(icon: Option<&Icon>, fallback: &'static str) -> RowIcon {
             Some(path) => RowIcon::File(path),
             None => RowIcon::Named(fallback.into()),
         },
-        // Windows and macOS hand out the icons of files as bitmaps only, through calls that are not
-        // made here yet.
+        // There on the next key press, like those of a theme.
+        Some(Icon::FileIcon(path)) if cfg!(target_os = "macos") => {
+            match super::file_icon::find(path) {
+                Some(path) => RowIcon::File(path),
+                None => RowIcon::Named(fallback.into()),
+            }
+        }
+        // Windows hands out the icons of files as bitmaps only, through calls that are not made here
+        // yet.
         Some(Icon::Image(_) | Icon::FileIcon(_)) | None => RowIcon::Named(fallback.into()),
     }
 }

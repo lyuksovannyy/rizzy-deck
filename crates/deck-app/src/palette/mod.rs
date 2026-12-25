@@ -9,6 +9,7 @@
 mod about;
 mod details;
 mod engine;
+mod file_icon;
 mod icons;
 mod model;
 mod view;
