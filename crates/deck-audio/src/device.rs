@@ -75,7 +75,8 @@ pub struct DeviceInfo {
     pub direction: Direction,
     /// Whether it is the system's default for its direction.
     pub is_default: bool,
-    /// Whether it records what another device plays, as PulseAudio's monitor sources do.
+    /// Whether it records what another device plays, as PulseAudio's monitor sources do. On
+    /// Windows such an input has the id of the output; see also [`DESKTOP_SOUND`](crate::DESKTOP_SOUND).
     pub is_loopback: bool,
     /// The format it runs in, if it told.
     pub format: Option<AudioFormat>,
