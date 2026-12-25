@@ -312,19 +312,29 @@ impl Audio {
 
     /// Gives a mixer from before version 2 its microphone mix.
     fn split_microphone(&self, config: &mut MixerConfig, extras: &mut Extras) {
-        let routing: RoutingConfig = self.0.settings.get();
+        let routing = RoutingConfig {
+            // What the old mixer was connected to may be switched off now.
+            enabled: true,
+            microphone_device: true,
+            ..self.0.settings.get()
+        };
         let own = routing
             .device_specs(deck_routing::DEFAULT_NAMESPACE)
             .into_iter()
             .find(|(device, _)| *device == DeckDevice::MicrophoneFeed)
             .map(|(_, spec)| spec.name)
-            .or(routing.microphone_sink);
+            .or_else(|| routing.microphone_sink.clone());
         let was_connected = extras.microphone_connected;
         let is_feed = |id: &DeviceId| {
-            // Elsewhere an installed cable has the part, under whatever name.
-            was_connected && (!cfg!(target_os = "linux") || own.as_deref() == Some(id.name()))
+            if cfg!(target_os = "linux") {
+                // The name says it all, also when "mixer-effects.json" is lost.
+                own.as_deref() == Some(id.name())
+            } else {
+                // An installed cable has the part, under whatever name.
+                was_connected
+            }
         };
-        let voice_chat = extras.routes.get("voice-chat").copied();
+        let voice_chat = layout::voice_chat(config, &extras.routes, &routing);
         extras.microphone_connected = layout::split_microphone(config, voice_chat, is_feed);
         extras.stream_connected = false;
         extras.microphone = extras.stream.clone();

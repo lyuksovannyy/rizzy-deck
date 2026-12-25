@@ -1372,6 +1372,16 @@ fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
 
 #[test]
 fn a_mixer_from_before_the_microphone_mix_is_brought_up_to_date() {
+    bring_up_to_date(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_mixer_is_brought_up_to_date_without_its_other_file() {
+    bring_up_to_date(true);
+}
+
+fn bring_up_to_date(is_other_file_lost: bool) {
     let folder = tempfile::tempdir().unwrap();
     let (app, _sound) = start(folder.path(), true);
     let wait = |app: &Headless, what: &str, done: &dyn Fn(&deck_audio::MixerConfig) -> bool| {
@@ -1400,17 +1410,19 @@ fn a_mixer_from_before_the_microphone_mix_is_brought_up_to_date() {
         }
     }
     std::fs::write(&file, old.to_string()).unwrap();
+    if is_other_file_lost {
+        std::fs::remove_file(config_dir.join("mixer-effects.json")).unwrap();
+    }
 
     let (app, _sound) = start(folder.path(), true);
+    let on = |name: &str| {
+        deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new(format!("pulseaudio:{name}")))
+    };
     wait(&app, "the outputs", &|c| {
-        c.stream.device != deck_audio::DeviceSelection::None
+        c.stream.device == on("rizzy_deck.stream")
+            && c.microphone.device == on("rizzy_deck.microphone_feed")
     });
     let config = app.services.audio.config().unwrap();
-    let feed = deck_audio::DeviceId::new("pulseaudio:rizzy_deck.microphone_feed");
-    assert_eq!(
-        config.microphone.device,
-        deck_audio::DeviceSelection::Id(feed)
-    );
     assert_eq!(config.microphone.gain_db, -3.0);
     let is_sent = |name: &str| {
         let mut channels = config.channels.iter();

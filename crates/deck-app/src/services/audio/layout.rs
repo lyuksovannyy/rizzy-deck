@@ -109,6 +109,25 @@ pub(super) fn has_listener(graph: &Graph, nodes: &[NodeId]) -> bool {
     })
 }
 
+/// The channel with the application of a call. `known` says which channel belongs to which route; if
+/// that was lost, what the channel records tells, where devices are known by their names.
+pub(super) fn voice_chat(
+    config: &MixerConfig,
+    known: &BTreeMap<String, ChannelId>,
+    routing: &RoutingConfig,
+) -> Option<ChannelId> {
+    const ID: &str = "voice-chat";
+    if let Some(channel) = known.get(ID).and_then(|id| config.channel(*id)) {
+        return Some(channel.id);
+    }
+    let routes = routes(routing, &DeviceList::default());
+    let route = routes.into_iter().find(|route| route.id == ID)?;
+    let mut channels = config.channels.iter();
+    let channel = channels
+        .find(|channel| route.source != SourceConfig::None && channel.source == route.source)?;
+    Some(channel.id)
+}
+
 /// Brings a mixer from before there was a microphone mix up to date: what the stream mix was to the
 /// microphone is what the new mix is now. Returns whether the microphone has its output.
 /// [`MixerConfig::load_versioned`] has decided about the channels, except for the one with the
@@ -461,6 +480,24 @@ mod tests {
         assert_eq!(sent, ["Microphone", "Soundpad (Stream)"]);
         let call = config.channel(known["voice-chat"]).unwrap();
         assert!(!call.stream.muted, "the audience hears the call");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_channel_of_a_call_is_found_without_the_list() {
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish(&mixer, true).unwrap();
+        let mut known = BTreeMap::new();
+        let routing = RoutingConfig::default();
+        let routes = routes(&routing, &DeviceList::default());
+        sync_routes(&mixer, &mut known, &routes).unwrap();
+        let config = mixer.config();
+        let call = Some(known["voice-chat"]);
+        assert_eq!(voice_chat(&config, &known, &routing), call);
+        assert_eq!(voice_chat(&config, &BTreeMap::new(), &routing), call);
+        mixer.remove_channel(known["voice-chat"]).unwrap();
+        assert_eq!(voice_chat(&mixer.config(), &known, &routing), None);
     }
 
     #[test]
