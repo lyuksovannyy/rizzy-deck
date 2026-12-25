@@ -150,6 +150,16 @@ impl IsoSource {
             && owner(self) == owner(other)
     }
 
+    /// Whether it is a voice, camera or stream of somebody in a call.
+    pub(crate) fn is_of_call(&self) -> bool {
+        match &self.media {
+            IsoMedia::Video { source, .. } => source.user_id().is_some(),
+            IsoMedia::Audio { source, kind } => {
+                *kind == SourceKind::DiscordUserAudio || source.as_str().starts_with("discord:")
+            }
+        }
+    }
+
     pub(crate) fn kind(&self) -> TrackKind {
         match &self.media {
             IsoMedia::Video { source, .. } => TrackKind::of(source.kind()),
@@ -225,6 +235,37 @@ impl CallRule {
     }
 }
 
+/// How a recording is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderMode {
+    /// The scenes as one video, and files for single sources beside it if the settings say so.
+    #[default]
+    Standard,
+    /// No scenes: every screen, window, camera and source of sound in [`SplitSetup::sources`] gets a
+    /// file of its own.
+    Split,
+}
+
+/// What split mode records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitSetup {
+    /// The sources, each with a file of its own.
+    pub sources: Vec<IsoSource>,
+    /// The frame rate of every video that has none of its own.
+    pub fps: FrameRate,
+}
+
+impl Default for SplitSetup {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            fps: FrameRate::FPS_60,
+        }
+    }
+}
+
 /// The sound and the single sources to record.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -235,6 +276,10 @@ pub struct RecordingSetup {
     pub sources: Vec<IsoSource>,
     /// Who else in a call gets one.
     pub call: CallRule,
+    /// Whether scenes are recorded or every source by itself.
+    pub mode: RecorderMode,
+    /// What split mode records. It is kept while the other mode is on.
+    pub split: SplitSetup,
 }
 
 impl RecordingSetup {
@@ -261,8 +306,12 @@ impl RecordingSetup {
         Ok(setup)
     }
 
-    /// The selected sources, and those of the people in the call that the rule adds.
-    pub(crate) fn sources_with(&self, people: &[IsoSource]) -> Vec<IsoSource> {
+    /// What gets a file of its own in this mode: the selected sources, and in standard mode those of
+    /// the people in the call that the rule adds.
+    pub(crate) fn sources_in(&self, mode: RecorderMode, people: &[IsoSource]) -> Vec<IsoSource> {
+        if mode == RecorderMode::Split {
+            return self.split.sources.clone();
+        }
         let mut all = self.sources.clone();
         for source in people.iter().filter(|source| self.call.covers(source)) {
             if !all.iter().any(|other| other.same_media(source)) {
@@ -270,6 +319,11 @@ impl RecordingSetup {
             }
         }
         all
+    }
+
+    /// Whether a recording in this mode may get sources later that nobody selected.
+    pub(crate) fn expects_people(&self, mode: RecorderMode) -> bool {
+        mode == RecorderMode::Standard && self.call.is_any()
     }
 
     /// Saves it. A crash leaves the old file or the new one.
@@ -281,6 +335,21 @@ impl RecordingSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_what_belongs_to_a_call() {
+        let camera = SourceSpec::DiscordCamera {
+            user_id: "7".into(),
+        };
+        let screen = SourceSpec::Display { id: "a".into() };
+        assert!(IsoSource::video("Ann", camera).is_of_call());
+        assert!(
+            IsoSource::audio("Ann", "discord:7:voice", SourceKind::DiscordUserAudio).is_of_call()
+        );
+        assert!(IsoSource::audio("Ann", "discord:7:stream", SourceKind::AppAudio).is_of_call());
+        assert!(!IsoSource::video("Left", screen).is_of_call());
+        assert!(!IsoSource::audio("Me", "mic", SourceKind::Microphone).is_of_call());
+    }
 
     #[test]
     fn saves_and_loads() {
@@ -308,6 +377,14 @@ mod tests {
             call: CallRule {
                 voices: true,
                 ..CallRule::NOBODY
+            },
+            mode: RecorderMode::Split,
+            split: SplitSetup {
+                sources: vec![IsoSource::video(
+                    "Left",
+                    SourceSpec::Display { id: "a".into() },
+                )],
+                fps: FrameRate::whole(120),
             },
         };
         setup.save(&path).unwrap();
@@ -354,11 +431,11 @@ mod tests {
     fn a_rule_adds_everybody_in_the_call() {
         let people = [of("ann"), of("ben")].concat();
         let mut setup = RecordingSetup::default();
-        assert_eq!(setup.sources_with(&people), people);
-        assert!(setup.sources_with(&[]).is_empty());
+        assert_eq!(setup.sources_in(RecorderMode::Standard, &people), people);
+        assert!(setup.sources_in(RecorderMode::Standard, &[]).is_empty());
         // Whoever is selected as well has one file, and keeps it when the rule is off.
         setup.sources = vec![people[1].clone()];
-        assert_eq!(setup.sources_with(&people).len(), 6);
+        assert_eq!(setup.sources_in(RecorderMode::Standard, &people).len(), 6);
         setup.call = CallRule {
             cameras: true,
             ..CallRule::NOBODY
@@ -373,7 +450,29 @@ mod tests {
             own("ann", "Camera"),
             own("ben", "Camera"),
         ];
-        assert_eq!(names(setup.sources_with(&people)), wanted);
+        assert_eq!(
+            names(setup.sources_in(RecorderMode::Standard, &people)),
+            wanted
+        );
+    }
+
+    #[test]
+    fn split_mode_has_a_selection_of_its_own() {
+        let screen = IsoSource::video("Screen", SourceSpec::Display { id: "a".into() });
+        let mut setup = RecordingSetup {
+            sources: of("ann").to_vec(),
+            ..RecordingSetup::default()
+        };
+        setup.split.sources = vec![screen.clone()];
+        let split = setup.sources_in(RecorderMode::Split, &of("ben"));
+        assert_eq!(split, [screen]);
+        assert!(!setup.expects_people(RecorderMode::Split));
+        assert_eq!(setup.sources_in(RecorderMode::Standard, &[]), of("ann"));
+        // A file from before there were modes.
+        let old = serde_json::json!({ "audio": [], "sources": [], "call": CallRule::NOBODY });
+        let old: RecordingSetup = serde_json::from_value(old).unwrap();
+        assert_eq!(old.mode, RecorderMode::Standard);
+        assert_eq!(old.split, SplitSetup::default());
     }
 
     #[test]

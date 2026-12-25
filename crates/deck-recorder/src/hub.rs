@@ -9,6 +9,7 @@
 use crate::audio::{SampleGrid, Stereo};
 use crate::error::SourceError;
 use crate::events::{Events, RecorderEvent};
+use crate::rates::Arrivals;
 use crate::scene::SourceSpec;
 use crate::source::{SourceEnd, SourceProvider};
 use deck_core::media::{AudioChunk, MediaClock, SourceId, VideoFrame};
@@ -24,8 +25,10 @@ use std::time::Duration;
 pub(crate) const VIDEO_DELAY: Duration = Duration::from_millis(50);
 /// How far sound lags behind: more, because it cannot be repaired when it arrives too late.
 pub(crate) const AUDIO_DELAY: Duration = Duration::from_millis(300);
-/// How long pictures are kept: the delay, and some for a thread that wakes up late.
-const VIDEO_HISTORY: Duration = Duration::from_millis(120);
+/// How late a frame may be drawn and still get the right pictures.
+pub(crate) const CATCH_UP: Duration = Duration::from_millis(100);
+/// How long pictures are kept: the delay, and what a thread that is late may catch up on.
+const VIDEO_HISTORY: Duration = Duration::from_millis(170);
 /// Seconds of sound kept, for a file that is started after its sound.
 const AUDIO_HISTORY: u32 = 12;
 /// Wait this long before a source that ended or failed is opened again.
@@ -73,18 +76,24 @@ struct VideoState {
     /// When it last ended. What comes later cannot be shown before.
     ended: Duration,
     size: Option<(u32, u32)>,
+    arrivals: Arrivals,
     /// Why it could not be opened, until it delivers again.
     failure: Option<SourceError>,
 }
 
 /// How a source of pictures is doing; see
 /// [`RecorderHandle::source_status`](crate::RecorderHandle::source_status).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SourceStatus {
     /// The size of its pictures as far as known.
     pub size: Option<(u32, u32)>,
     /// Whether it delivers pictures now.
     pub live: bool,
+    /// The pictures per second it sent in the last two. A screen sends one only when something on it
+    /// changes. `None` if it sends none, or began a moment ago.
+    pub fps: Option<f64>,
+    /// The pictures it has sent.
+    pub captured: u64,
     /// Why it could not be opened, until it works again.
     pub error: Option<SourceError>,
 }
@@ -98,6 +107,10 @@ pub(crate) struct AudioSource {
 struct AudioState {
     grid: SampleGrid,
     heard: bool,
+    /// Whether it is open and has sent something since.
+    live: bool,
+    /// Why it could not be opened, until it delivers again.
+    failure: Option<SourceError>,
 }
 
 impl VideoState {
@@ -108,6 +121,7 @@ impl VideoState {
             self.shown.clear();
         }
         self.failure = None;
+        self.arrivals.add(MediaClock::now());
         self.size = Some((frame.width(), frame.height()));
         self.shown.push_back((from, Some(frame)));
         self.forget(MediaClock::now());
@@ -116,6 +130,7 @@ impl VideoState {
     /// Nothing is shown from `now` on.
     fn end(&mut self, now: Duration, failure: Option<SourceError>) {
         self.failure = failure;
+        self.arrivals.clear();
         if let Some((last, Some(_))) = self.shown.back() {
             self.ended = now.max(*last);
             self.shown.push_back((self.ended, None));
@@ -150,6 +165,8 @@ impl VideoSource {
         let state = self.state.lock();
         SourceStatus {
             size: state.size,
+            fps: state.arrivals.rate(MediaClock::now()),
+            captured: state.arrivals.total,
             live: matches!(state.shown.back(), Some((_, Some(_)))),
             error: state.failure.clone(),
         }
@@ -166,6 +183,12 @@ impl AudioSource {
     /// Adds its sound to `out`; `from` is a sample of the media clock. Returns whether there was any.
     pub fn add_to(&self, from: u64, gain: f32, out: &mut [Stereo]) -> bool {
         self.state.lock().grid.add_to(from, gain, out)
+    }
+
+    /// Whether it works now, and if not, why, if that is known.
+    pub fn health(&self) -> (bool, Option<SourceError>) {
+        let state = self.state.lock();
+        (state.live, state.failure.clone())
     }
 
     /// Whether it ever sent anything.
@@ -219,6 +242,8 @@ impl SourceHub {
             let state = Arc::new(Mutex::new(AudioState {
                 grid: SampleGrid::new(AUDIO_HISTORY),
                 heard: false,
+                live: false,
+                failure: None,
             }));
             let source = Arc::new(AudioSource {
                 state: state.clone(),
@@ -234,11 +259,18 @@ impl SourceHub {
                     let any = drain(&stream.chunks, wake, |chunk: AudioChunk| {
                         let mut state = state.lock();
                         state.heard |= chunk.frames() > 0;
+                        state.live = true;
+                        state.failure = None;
                         state.grid.push(&chunk);
                     });
                     Ok(End::of(any, wake, stream.end))
                 },
-                move |_| ending.lock().grid.end_input(),
+                move |failure| {
+                    let mut state = ending.lock();
+                    state.grid.end_input();
+                    state.live = false;
+                    state.failure = failure;
+                },
             );
             (source, ended)
         })

@@ -31,8 +31,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Video waiting for the encoder: over a second of 1080p60.
-const MAX_QUEUED_VIDEO: u64 = 256 << 20;
+/// How much video may wait for the encoder. The graphics card can take a second to start, and longer
+/// when the computer is busy.
+const VIDEO_QUEUE: Duration = Duration::from_millis(1500);
+/// The memory that takes at least and at most, for one encoder.
+const VIDEO_QUEUE_BYTES: std::ops::RangeInclusive<u64> = (256 << 20)..=(1 << 30);
 /// Sound waiting for the encoder. If this much piles up, ffmpeg does not work any more.
 const MAX_QUEUED_AUDIO: u64 = 64 << 20;
 /// An ffmpeg that takes nothing for this long is stuck.
@@ -112,6 +115,13 @@ struct Shared {
     messages: Mutex<VecDeque<String>>,
 }
 
+/// The bytes of pictures that may wait.
+fn queue_limit(raw: RawVideo) -> u64 {
+    let picture = f64::from(raw.width) * f64::from(raw.height) * 1.5;
+    let bytes = picture * raw.rate.as_f64() * VIDEO_QUEUE.as_secs_f64();
+    (bytes as u64).clamp(*VIDEO_QUEUE_BYTES.start(), *VIDEO_QUEUE_BYTES.end())
+}
+
 /// Measures whether the encoder keeps up: what part of the pictures of the last seconds it took.
 ///
 /// ffmpeg takes only a few pictures ahead of its encoder, so what it took is what it encoded, give or
@@ -168,6 +178,7 @@ impl Meter {
 pub(crate) struct Pipeline {
     input: Option<Sender<Input>>,
     shared: Arc<Shared>,
+    max_queued_video: u64,
     child: Child,
     writer: Option<JoinHandle<()>>,
     readers: Vec<JoinHandle<()>>,
@@ -346,6 +357,7 @@ impl Pipeline {
         Ok(Self {
             input: Some(tx),
             shared,
+            max_queued_video: video.map_or(0, |video| queue_limit(video.raw)),
             child,
             writer: Some(writer),
             readers,
@@ -363,7 +375,7 @@ impl Pipeline {
     pub fn push_video(&self, at: Duration, picture: Bytes) -> bool {
         let size = picture.len() as u64;
         let queued = self.shared.queued_video.fetch_add(size, Ordering::Relaxed);
-        let accepted = queued == 0 || queued + size <= MAX_QUEUED_VIDEO;
+        let accepted = queued == 0 || queued + size <= self.max_queued_video;
         self.shared.meter.lock().offer(at);
         if accepted {
             self.shared.accepted.fetch_add(1, Ordering::Relaxed);
@@ -407,6 +419,11 @@ impl Pipeline {
     /// Frames there was no room for.
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Frames ffmpeg took, nearly all of which are encoded.
+    pub fn taken(&self) -> u64 {
+        self.shared.meter.lock().now.taken
     }
 
     /// Something to ask, after [`Self::finish`], how many of the pictures it had room for are not in

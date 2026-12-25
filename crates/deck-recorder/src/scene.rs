@@ -339,6 +339,14 @@ impl SourceSpec {
         }
     }
 
+    /// Whether it is something that moves by itself: a screen, a window, a camera or a stream.
+    pub const fn is_live(&self) -> bool {
+        !matches!(
+            self,
+            Self::Image { .. } | Self::Color { .. } | Self::Text(_)
+        )
+    }
+
     /// The Discord user it belongs to.
     pub fn user_id(&self) -> Option<&str> {
         match self {

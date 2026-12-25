@@ -86,6 +86,8 @@ pub(crate) struct Track {
     begins: Vec<Duration>,
     /// Frames that are in no file. What failed encoders had taken is added when that is known.
     dropped: Arc<AtomicU64>,
+    /// Frames that failed encoders had taken.
+    taken: u64,
     /// Pipelines that failed and are completing what they have.
     closing: Vec<JoinHandle<()>>,
     problem: Option<String>,
@@ -129,6 +131,7 @@ impl Track {
             files: Vec::new(),
             begins: Vec::new(),
             dropped: Arc::default(),
+            taken: 0,
             closing: Vec::new(),
             problem: None,
             unsorted: false,
@@ -228,6 +231,7 @@ impl Track {
         if let Some(pipeline) = self.pipeline.take() {
             let dropped = self.dropped.clone();
             dropped.fetch_add(pipeline.dropped(), Ordering::Relaxed);
+            self.taken += pipeline.taken();
             let losses = pipeline.losses(self.files.last().cloned());
             let has_video = self.video.is_some();
             let finish = move || {
@@ -280,6 +284,16 @@ impl Track {
     pub fn dropped(&self) -> u64 {
         let gone = self.dropped.load(Ordering::Relaxed);
         gone + self.pipeline.as_ref().map_or(0, Pipeline::dropped)
+    }
+
+    /// Frames the encoders took, with those that failed later on.
+    pub fn taken(&self) -> u64 {
+        self.taken + self.pipeline.as_ref().map_or(0, Pipeline::taken)
+    }
+
+    /// Why it records nothing more.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
     }
 
     /// Whether sound of a file is so far behind its pictures that the file should be sorted.
