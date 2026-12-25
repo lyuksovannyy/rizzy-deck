@@ -1,0 +1,68 @@
+# macOS
+
+**Nothing here was run on a Mac yet.** The code passes the compiler for macOS, tests included, and was read
+against Apple's headers. Linking, starting and every feature below are still to be tried.
+
+The oldest supported version is **macOS 14.2**: the audio library (cpal) links to functions that are new
+there, so macOS refuses to start the program on older ones. The sound of applications needs 14.6, which is
+checked at run time.
+
+## Building
+
+| What | How |
+|---|---|
+| Type check, on Linux or Windows | `scripts/check-macos.sh`, or `scripts/check-macos.sh clippy -p <crate>` |
+| The application, on a Mac with Xcode | `scripts/bundle-macos.sh` |
+| Linking and tests | The workflow `macOS` on GitHub, for every push to `main` |
+
+The type check uses stand-ins for the C compiler that make empty files, in a target directory of its own.
+Never link from a directory that was used that way: `cargo clean --target aarch64-apple-darwin` first.
+
+### Signing
+
+macOS ties permissions to the signature. `scripts/bundle-macos.sh` explains its variables at the top:
+
+- Without any, the app is signed "ad hoc". It runs, but asks for every permission again after each build.
+- `SIGN_IDENTITY` with any lasting certificate, also a free one from Xcode, keeps the permissions.
+- A Developer ID and `NOTARY_PROFILE` are needed to give the app to others.
+- `CAMERA_PROFILE` and `TEAM` add our own virtual camera. That needs a paid developer account, the
+  entitlement `com.apple.developer.system-extension.install`, and the app in Applications.
+
+The app does not run in the App Sandbox: keys in other applications, global shortcuts, starting programs and
+the login item do not work inside of one. No entitlement for a JIT is set: no use of executable memory was
+found in the QuickJS that runs `.tsx` extensions, but this has to be tried in a signed app, because the
+hardened runtime ends a program that makes such memory. If it does, add `com.apple.security.cs.allow-jit`
+to `packaging/macos/entitlements*.plist`.
+
+## Permissions
+
+macOS asks when a feature is used for the first time. Where it was refused, the application says so, with
+a button that opens the right page of System Settings.
+
+| Permission | For | Applies |
+|---|---|---|
+| Microphone | The mixer, the recorder, virtual inputs such as BlackHole | at once |
+| Camera | Camera sources in scenes | at once |
+| Screen & System Audio Recording | Screens and windows in scenes | after a restart |
+| System Audio Recording Only | Applications on mixer channels, system sound | at once |
+| Accessibility | Macros and everything that presses keys; titles of windows | at once |
+| Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros | after a restart |
+
+## Features
+
+| Feature | What it needs | To try on a Mac |
+|---|---|---|
+| Palette, calculator, web search, settings | Nothing | Icons of applications; Command-Q, Command-W, copy and paste through the menus |
+| AI, HTTP and command line tools | Nothing | Tools installed with Homebrew or npm are found when started from the Finder |
+| Shortcuts with ordinary keys | Nothing (`RegisterEventHotKey`) | Press and release while another application has the focus |
+| Other shortcuts | Input Monitoring | A mouse button, a media key, a lone modifier |
+| Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
+| Mixer, effects, voice changer | Microphone | Devices that come and go |
+| Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops |
+| System sound as a source | macOS 14.6, System Audio Recording | Levels in the mixer; nothing of our own is in it |
+| Voice changer and soundpad as a microphone | [BlackHole](https://existential.audio/blackhole/) or another virtual device | Discord hears it |
+| Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
+| Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent |
+| Discord calls through the Sunbird plugin | The plugin | Only who is in the call. Voices, cameras and streams need code in the plugin that exists for 64-bit Linux alone. Use a window source and a mixer channel for Discord instead |
+| Extensions | Nothing | `.tsx` extensions in a signed app, see above |
+| Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |

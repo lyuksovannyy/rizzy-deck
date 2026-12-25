@@ -341,6 +341,12 @@ mod tests {
         Some(kilobytes >> 10)
     }
 
+    /// Not measured on other systems.
+    #[cfg(not(target_os = "linux"))]
+    fn peak_memory(_: u32) -> Option<u64> {
+        None
+    }
+
     /// Records three seconds of 1080p60 and a beep, from an hour after the start of the session on.
     #[test]
     #[ignore = "runs ffmpeg"]
@@ -411,7 +417,6 @@ mod tests {
                     track.push_video(at, white.clone());
                 }
                 track.push_audio(0, sample_at(start) + n * 800, &[[0.5; 2]; 800]);
-                #[cfg(target_os = "linux")]
                 if let Some(pipeline) = &track.pipeline {
                     peak = peak_memory(pipeline.process_id()).unwrap_or(peak).max(peak);
                 }

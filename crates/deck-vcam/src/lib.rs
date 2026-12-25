@@ -94,6 +94,7 @@ mod backend;
 mod camera;
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos/identity.rs"]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // for its tests, which run everywhere
 mod camera_identity;
 mod convert;
 mod error;
