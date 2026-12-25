@@ -16,8 +16,8 @@ use gpui_kit::{AnyView, App, AppContext as _, Context, FocusHandle, Render, Wind
 /// A page of the main window.
 ///
 /// The view is made when the page is first opened in a window, and stays with the window. State
-/// that must outlive it, such as a running back end, belongs in a global that [`Self::install`]
-/// sets up.
+/// that must outlive it belongs in a global that [`Self::install`] sets up. Back ends are in
+/// [`crate::services::Services`] already.
 pub trait Page: Render + Sized {
     /// Identifies the page: "mixer". The command `<id>.open` opens it.
     const ID: &'static str;
@@ -26,9 +26,9 @@ pub trait Page: Render + Sized {
     /// The Lucide name of the icon, such as "sliders-vertical".
     const ICON: &'static str;
 
-    /// Runs once when the application starts, before any window opens. Register the feature's
-    /// settings section and commands with [`crate::services::Services`] here, and start its back
-    /// end.
+    /// Runs once when the application starts, before any window opens and before the back ends
+    /// start. Register the feature's own commands and settings with [`crate::services::Services`]
+    /// here.
     fn install(cx: &mut App) {
         let _ = cx;
     }

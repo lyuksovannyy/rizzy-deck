@@ -2,14 +2,21 @@
 
 use super::control::SettingControl;
 use crate::keys;
+use crate::services::{CaptureError, CaptureUpdate, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{Keycaps, icon};
-use deck_core::shortcut::Shortcut;
+use deck_core::keys::Key;
+use deck_core::shortcut::{Shortcut, Trigger};
+use deck_hotkeys::HotkeyError;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::time::Duration;
+
+/// How long the service waits for the keys.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The state of a shortcut control.
 pub(super) struct Recorder {
@@ -19,6 +26,8 @@ pub(super) struct Recorder {
 }
 
 struct Recording {
+    /// Reads the keys that are recorded in the whole system, if that is how it is done.
+    global: Option<Task<()>>,
     _keystrokes: Subscription,
     _blur: Subscription,
 }
@@ -35,8 +44,11 @@ impl Recorder {
         &self.focus
     }
 
-    /// Takes every key press of the window from now on, before any key binding, until a shortcut
-    /// was pressed or the control loses the focus.
+    /// Takes every key press from now on, before any key binding, until a shortcut was pressed or
+    /// the control loses the focus.
+    ///
+    /// Where the system allows it, the keys come from the shortcuts service, which also gets the
+    /// ones that the desktop or another application would take. Otherwise they come from the window.
     pub(super) fn start(&mut self, window: &mut Window, cx: &mut Context<SettingControl>) {
         self.focus.focus(window, cx);
         let control = cx.weak_entity();
@@ -46,7 +58,7 @@ impl Recorder {
                 cx.stop_propagation();
                 // Fails only while the window is being closed.
                 let _ = control.update(cx, |control, cx| {
-                    control.record_keystroke(&event.keystroke, cx);
+                    control.record_keystroke(&event.keystroke, window, cx);
                 });
             }
         });
@@ -54,10 +66,28 @@ impl Recorder {
             control.stop_recording(cx);
         });
         self.recording = Some(Recording {
+            global: record_globally(window, cx),
             _keystrokes: keystrokes,
             _blur: blur,
         });
         cx.notify();
+    }
+
+    /// Whether the keys come from the shortcuts service, and those of the window do not count.
+    pub(super) fn is_global(&self) -> bool {
+        (self.recording.as_ref()).is_some_and(|recording| recording.global.is_some())
+    }
+
+    /// Goes on with the next keys, or with those of the window.
+    pub(super) fn go_on(
+        &mut self,
+        globally: bool,
+        window: &mut Window,
+        cx: &mut Context<SettingControl>,
+    ) {
+        if let Some(recording) = &mut self.recording {
+            recording.global = globally.then(|| record_globally(window, cx)).flatten();
+        }
     }
 
     pub(super) fn stop(&mut self) {
@@ -132,6 +162,53 @@ impl Recorder {
     }
 }
 
+/// Records with the shortcuts service, if it can.
+fn record_globally(window: &Window, cx: &mut Context<SettingControl>) -> Option<Task<()>> {
+    let shortcuts = &Services::global(cx).shortcuts;
+    if !shortcuts.can_capture() {
+        return None;
+    }
+    let capture = match shortcuts.start_capture(PATIENCE) {
+        Ok(capture) => capture,
+        Err(error) => {
+            log::warn!("recording in the window instead: {error}");
+            return None;
+        }
+    };
+    Some(cx.spawn_in(window, async move |control, cx| {
+        let result = loop {
+            match capture.updates().recv_async().await {
+                Ok(CaptureUpdate::Held(_)) => {}
+                Ok(CaptureUpdate::Done(result)) => break result,
+                Err(_) => break Err(CaptureError::Hotkey(HotkeyError::Cancelled)),
+            }
+        };
+        // Before another recording starts, which this would cancel otherwise.
+        drop(capture);
+        // Fails when the window was closed meanwhile.
+        let _ = control.update_in(cx, |control, window, cx| {
+            control.record_global(result, window, cx);
+        });
+    }))
+}
+
+/// What a shortcut from the service means.
+pub(super) fn read_global(
+    result: Result<Shortcut, CaptureError>,
+) -> Result<Recorded, CaptureError> {
+    match result {
+        Ok(shortcut) if shortcut.modifiers.is_empty() => Ok(match shortcut.trigger {
+            Trigger::Key(Key::Backspace | Key::Delete) => Recorded::Clear,
+            _ => Recorded::Shortcut(shortcut),
+        }),
+        Ok(shortcut) => Ok(Recorded::Shortcut(shortcut)),
+        Err(CaptureError::Hotkey(HotkeyError::Cancelled | HotkeyError::TimedOut)) => {
+            Ok(Recorded::Cancel)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// What a key press means while recording.
 #[derive(Debug, PartialEq)]
 pub(super) enum Recorded {
@@ -171,5 +248,15 @@ mod tests {
             Recorded::Shortcut("Ctrl+Alt+K".parse().unwrap())
         );
         assert!(matches!(read("ctrl-escape"), Recorded::Shortcut(_)));
+    }
+
+    #[test]
+    fn the_service_says_the_same_in_its_own_way() {
+        let keys = |keys: &str| read_global(Ok(keys.parse().unwrap())).unwrap();
+        assert_eq!(keys("Backspace"), Recorded::Clear);
+        assert!(matches!(keys("Ctrl+Backspace"), Recorded::Shortcut(_)));
+        let cancelled = read_global(Err(HotkeyError::Cancelled.into()));
+        assert_eq!(cancelled.unwrap(), Recorded::Cancel);
+        assert!(read_global(Err(HotkeyError::CaptureBusy.into())).is_err());
     }
 }

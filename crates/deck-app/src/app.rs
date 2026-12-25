@@ -3,7 +3,7 @@
 use crate::assets::Assets;
 use crate::cli::{Cli, HELP, RemoteCommand};
 use crate::ipc::{self, IpcError};
-use crate::services::{Request, Services};
+use crate::services::{Backends, Request, Services};
 use crate::system::{autostart, signals};
 use crate::{bridge, commands, logging, pages, palette, shell, theme};
 use deck_core::flume;
@@ -80,7 +80,8 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (services, requests) = Services::new(paths, settings);
+    let (services, requests) = Services::for_system(paths, settings);
+    let ending = services.clone();
 
     let remote = services.requests();
     let served = instance.serve(move |command| {
@@ -112,6 +113,15 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
     application.run(move |cx| {
         let first = first(command, minimized, &services.settings.get());
         install(services, requests, cx);
+        let services = Services::global(cx).clone();
+        services.start(Backends::system(&services));
+        cx.on_app_quit(move |_| {
+            // Not in the future, for which GPUI waits only a moment: recordings are completed here.
+            services.shutdown();
+            services.save_settings();
+            async {}
+        })
+        .detach();
         shell::show_tray(cx);
         follow_autostart(cx);
         match first {
@@ -120,6 +130,8 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             First::Tray => shell::open_without_tray(cx),
         }
     });
+    // Does nothing after a usual end.
+    ending.shutdown();
     log::info!("rizzy-deck ends");
     drop(instance);
     ExitCode::SUCCESS

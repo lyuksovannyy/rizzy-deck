@@ -8502,7 +8502,22 @@ dependencies = [
 name = "rizzy-deck"
 version = "0.1.0"
 dependencies = [
+ "deck-ai",
+ "deck-audio",
+ "deck-capture",
  "deck-core",
+ "deck-dsp",
+ "deck-ext",
+ "deck-hotkeys",
+ "deck-input",
+ "deck-macros",
+ "deck-math",
+ "deck-palette",
+ "deck-recorder",
+ "deck-routing",
+ "deck-soundpad",
+ "deck-sunbird",
+ "deck-vcam",
  "gpui-kit",
  "image",
  "interprocess",

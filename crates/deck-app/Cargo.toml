@@ -17,8 +17,31 @@ path = "src/main.rs"
 [[example]]
 name = "screenshots"
 
+[features]
+# Extensions written in TypeScript. On by default: without it every extension a user installs is
+# listed as broken, and only the built-in ones work. It needs libclang at build time (QuickJS
+# bindings), which a Linux build needs anyway for PipeWire. Build with --no-default-features to
+# leave it out.
+default = ["tsx"]
+tsx = ["deck-ext/tsx"]
+
 [dependencies]
+deck-ai = { path = "../deck-ai" }
+deck-audio = { path = "../deck-audio" }
+deck-capture = { path = "../deck-capture" }
 deck-core = { path = "../deck-core" }
+deck-dsp = { path = "../deck-dsp" }
+deck-ext = { path = "../deck-ext" }
+deck-hotkeys = { path = "../deck-hotkeys" }
+deck-input = { path = "../deck-input" }
+deck-macros = { path = "../deck-macros" }
+deck-math = { path = "../deck-math" }
+deck-palette = { path = "../deck-palette" }
+deck-recorder = { path = "../deck-recorder" }
+deck-routing = { path = "../deck-routing" }
+deck-soundpad = { path = "../deck-soundpad" }
+deck-sunbird = { path = "../deck-sunbird" }
+deck-vcam = { path = "../deck-vcam" }
 gpui-kit.workspace = true
 interprocess = "2.4"
 log = "0.4"

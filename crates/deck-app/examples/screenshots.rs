@@ -22,7 +22,7 @@ use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Pixels, Render,
 use image::{Rgb, RgbImage};
 use rizzy_deck::assets::Assets;
 use rizzy_deck::palette::{
-    Accessory, Action, BuiltinModel, Outcome, PaletteModel, PaletteView, Results, Row, RowIcon,
+    Accessory, Action, EngineModel, Outcome, PaletteModel, PaletteView, Results, Row, RowIcon,
     RowKind, Section as Group, Updates,
 };
 use rizzy_deck::services::Services;
@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "long",
         &[mod_key!("k"), "down"],
     )?;
-    cx.update(|cx| palette::set_model(BuiltinModel, cx));
+    cx.update(|cx| palette::set_model(EngineModel::new(Services::global(cx)), cx));
     shoot_page(&mut cx, &out, "main-window", "mixer")?;
     shoot_page(&mut cx, &out, "extensions", "extensions")?;
     shoot_settings(&mut cx, &out, "settings-general", "general")?;

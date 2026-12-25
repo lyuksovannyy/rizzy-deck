@@ -1,0 +1,301 @@
+//! Simulated keys and mouse, the focused window, and the clipboard.
+
+use super::diagnostics::Diagnostics;
+use super::state::{ServiceError, ServiceId, Slot, lock};
+use super::{Factory, Lifecycle, Request, STOP_LIMIT};
+use deck_core::bus::Bus;
+use deck_core::flume::{self, Receiver, Selector, Sender};
+use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
+use deck_input::{FocusedWindow, InputError, InputSimulator, WindowWatcher};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+
+/// The section "input" of the settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputSettings {
+    /// Type text through the desktop portal where nothing else can.
+    pub allow_portal: bool,
+    /// Type text by pasting it where nothing else can.
+    pub allow_clipboard: bool,
+}
+
+impl Section for InputSettings {
+    const NAME: &'static str = "input";
+
+    fn descriptors() -> Vec<SettingDescriptor> {
+        if !cfg!(target_os = "linux") {
+            return Vec::new();
+        }
+        let toggle =
+            |key, title| SettingDescriptor::new(Self::NAME, key, title, SettingKind::Toggle);
+        vec![
+            toggle("allow_portal", "Type through the desktop portal")
+                .with_description(
+                    "For characters that your keyboard layout does not have. The desktop asks for \
+                     permission the first time.",
+                )
+                .with_keywords(["macros", "text"]),
+            toggle("allow_clipboard", "Type through the clipboard")
+                .with_description(
+                    "The last resort for typing text: paste it, then put the old content back.",
+                )
+                .with_keywords(["macros", "text", "paste"]),
+        ]
+    }
+}
+
+/// Why a key was not pressed.
+#[derive(Debug, thiserror::Error)]
+pub enum InputServiceError {
+    /// The service does not run.
+    #[error(transparent)]
+    Service(#[from] ServiceError),
+    /// The system refused.
+    #[error(transparent)]
+    Input(#[from] InputError),
+}
+
+type Job = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
+
+/// The input service. Clones share it; any thread may use it.
+#[derive(Clone)]
+pub struct Input {
+    simulator: Slot<Sender<Job>>,
+    watcher: Slot<()>,
+    focused: Arc<Mutex<Option<FocusedWindow>>>,
+    focus_changes: Bus<Option<FocusedWindow>>,
+    settings: SettingsStore,
+    diagnostics: Diagnostics,
+    requests: Sender<Request>,
+}
+
+impl Input {
+    pub(super) fn new(
+        settings: &SettingsStore,
+        diagnostics: &Diagnostics,
+        requests: Sender<Request>,
+        states: &Bus<ServiceId>,
+    ) -> Self {
+        Self {
+            simulator: Slot::new(ServiceId::Input, states.clone()),
+            watcher: Slot::new(ServiceId::Windows, states.clone()),
+            focused: Arc::default(),
+            focus_changes: Bus::new(),
+            settings: settings.clone(),
+            diagnostics: diagnostics.clone(),
+            requests,
+        }
+    }
+
+    /// Opens the simulator on the thread that uses it. Opening takes a moment, so this returns
+    /// before.
+    pub(super) fn start_simulator(
+        &self,
+        open: &Factory<Box<dyn InputSimulator>>,
+        lifecycle: &Lifecycle,
+    ) {
+        self.simulator.starting();
+        let changes = self.settings.subscribe();
+        let (quit, ended) = flume::bounded::<()>(0);
+        let this = self.clone();
+        let open = open.clone();
+        let worker = std::thread::Builder::new()
+            .name("input".into())
+            .spawn(move || {
+                enum Next {
+                    Job(Job),
+                    Settings(String),
+                    End,
+                }
+                let (sender, mut jobs) = flume::unbounded::<Job>();
+                let mut simulator = this.open_simulator(&open, sender);
+                loop {
+                    let mut selector = Selector::new()
+                        .recv(&ended, |_| Next::End)
+                        .recv(&changes, |change| {
+                            change.map_or(Next::End, |change| Next::Settings(change.section))
+                        });
+                    if simulator.is_some() {
+                        selector = selector.recv(&jobs, |job| job.map_or(Next::End, Next::Job));
+                    }
+                    match selector.wait() {
+                        Next::Job(job) => {
+                            if let Some(simulator) = &mut simulator {
+                                job(&mut **simulator);
+                            }
+                        }
+                        Next::Settings(section) if section == InputSettings::NAME => {
+                            // Releases what is held, and removes the devices of the old one.
+                            drop(simulator.take());
+                            let (sender, receiver) = flume::unbounded::<Job>();
+                            jobs = receiver;
+                            simulator = this.open_simulator(&open, sender);
+                        }
+                        Next::Settings(_) => {}
+                        Next::End => break,
+                    }
+                }
+                if let Some(mut simulator) = simulator
+                    && let Err(error) = simulator.release_all()
+                {
+                    log::error!("a simulated key may still be held: {error}");
+                }
+            });
+        let this = self.clone();
+        lifecycle.on_stop(ServiceId::Input, STOP_LIMIT, move || {
+            this.simulator.stop();
+            drop(quit);
+            if let Ok(worker) = worker
+                && worker.join().is_err()
+            {
+                log::error!("the input thread panicked");
+            }
+        });
+    }
+
+    fn open_simulator(
+        &self,
+        open: &Factory<Box<dyn InputSimulator>>,
+        jobs: Sender<Job>,
+    ) -> Option<Box<dyn InputSimulator>> {
+        self.simulator.starting();
+        match open() {
+            Ok(simulator) => {
+                log::info!("keys are simulated with {}", simulator.backend());
+                self.diagnostics.clear_failure(ServiceId::Input);
+                self.simulator.ready(jobs).then_some(simulator)
+            }
+            Err(error) => {
+                self.diagnostics.report_failure(&error);
+                self.simulator.failed(error);
+                None
+            }
+        }
+    }
+
+    pub(super) fn start_watcher(
+        &self,
+        open: &Factory<Box<dyn WindowWatcher>>,
+        lifecycle: &Lifecycle,
+    ) {
+        self.watcher.starting();
+        let watching = open().and_then(|watcher| {
+            let events = watcher.watch();
+            let events = events.map_err(|error| input_error(ServiceId::Windows, &error))?;
+            log::info!("the focused window comes from {}", watcher.backend());
+            Ok((watcher, events))
+        });
+        let (watcher, events) = match watching {
+            Ok(watching) => watching,
+            Err(error) => {
+                self.diagnostics.report_failure(&error);
+                self.watcher.failed(error);
+                return;
+            }
+        };
+        if !self.watcher.ready(()) {
+            return;
+        }
+        let (quit, ended) = flume::bounded::<()>(0);
+        let this = self.clone();
+        let worker = std::thread::Builder::new()
+            .name("focused window".into())
+            .spawn(move || {
+                let _watcher = watcher;
+                loop {
+                    // `None` is the end, `Some(None)` that no window has the focus.
+                    let next = Selector::new()
+                        .recv(&ended, |_| None)
+                        .recv(events.receiver(), Result::ok)
+                        .wait();
+                    let Some(window) = next else { break };
+                    (*lock(&this.focused)).clone_from(&window);
+                    this.focus_changes.publish(window);
+                }
+            });
+        let this = self.clone();
+        lifecycle.on_stop(ServiceId::Windows, STOP_LIMIT, move || {
+            this.watcher.stop();
+            drop(quit);
+            if let Ok(worker) = worker
+                && worker.join().is_err()
+            {
+                log::error!("the window watcher panicked");
+            }
+        });
+    }
+
+    /// Whether keys can be simulated, and if not, why.
+    pub fn status(&self) -> Result<(), ServiceError> {
+        self.simulator.get().map(|_| ())
+    }
+
+    /// Lets `action` press keys and buttons and waits for its result. Actions run one after the
+    /// other, on a thread of their own. Blocks, so not on the main thread; see [`Self::send`].
+    pub fn simulate<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut dyn InputSimulator) -> Result<T, InputError> + Send + 'static,
+    ) -> Result<T, InputServiceError> {
+        let (reply, result) = flume::bounded(1);
+        self.queue(Box::new(move |simulator| {
+            // Fails when the caller is gone.
+            let _ = reply.send(action(simulator));
+        }))?;
+        let result = result.recv();
+        Ok(result.map_err(|_| ServiceError::Stopped(ServiceId::Input))??)
+    }
+
+    /// [`Self::simulate`] without waiting. What goes wrong is in the log.
+    pub fn send(
+        &self,
+        action: impl FnOnce(&mut dyn InputSimulator) -> Result<(), InputError> + Send + 'static,
+    ) -> Result<(), ServiceError> {
+        self.queue(Box::new(move |simulator| {
+            if let Err(error) = action(simulator) {
+                log::error!("a key or button could not be simulated: {error}");
+            }
+        }))
+    }
+
+    fn queue(&self, job: Job) -> Result<(), ServiceError> {
+        let jobs = self.simulator.get()?;
+        jobs.send(job)
+            .map_err(|_| ServiceError::Stopped(ServiceId::Input))
+    }
+
+    /// The window that has the focus; `None` if none has it. Cheap.
+    pub fn focused_window(&self) -> Result<Option<FocusedWindow>, ServiceError> {
+        self.watcher.get()?;
+        Ok(lock(&self.focused).clone())
+    }
+
+    /// The focused window after every change.
+    pub fn subscribe_focus(&self) -> Receiver<Option<FocusedWindow>> {
+        self.focus_changes.subscribe()
+    }
+
+    /// Copies text, also while none of our windows has the focus. May block for a moment, so not
+    /// on the main thread, which has `cx.write_to_clipboard`.
+    pub fn copy(&self, text: &str) -> Result<(), ServiceError> {
+        // Wayland gives the clipboard only to the focused window, except through data control.
+        match deck_input::copy_without_focus(text) {
+            Ok(()) => return Ok(()),
+            Err(InputError::Unsupported(_)) => {}
+            Err(error) => log::warn!("copying without a window did not work: {error}"),
+        }
+        self.requests
+            .send(Request::Copy(text.to_owned()))
+            .map_err(|_| ServiceError::Stopped(ServiceId::Input))
+    }
+}
+
+/// An error of `deck-input` as the reason that a service is not available.
+pub(super) fn input_error(service: ServiceId, error: &InputError) -> ServiceError {
+    match error {
+        InputError::Permission { what, fix } => {
+            ServiceError::unavailable(service, format!("no permission for {what}")).with_fix(fix)
+        }
+        other => ServiceError::unavailable(service, other),
+    }
+}

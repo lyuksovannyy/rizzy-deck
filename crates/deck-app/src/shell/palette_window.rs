@@ -10,9 +10,11 @@
 //! remembered for that.
 
 use super::{APP_ID, Shell, Slot};
-use crate::palette::{PaletteEvent, PaletteView};
+use crate::palette::{PaletteEvent, PaletteView, SubView};
+use crate::services::Services;
 use crate::system::native_window;
 use crate::theme::{self, radius};
+use deck_ext::{ExtensionSurface, Target};
 use gpui_kit::base::Root;
 use gpui_kit::*;
 
@@ -59,6 +61,41 @@ pub(super) fn show(cx: &mut App) {
         cx.update(|cx| cx.global_mut::<Shell>().palette = Slot::Closed);
     })
     .detach();
+}
+
+/// Shows a panel of an extension in the palette, which opens if it has to.
+pub(super) fn show_panel(target: Target, cx: &mut App) {
+    cx.global_mut::<Shell>().panel = Some(target);
+    if let Slot::Open(window) = &cx.global::<Shell>().palette {
+        // Fails when the window is closing already.
+        let _ = window.clone().update(cx, |root, window, cx| {
+            if let Ok(view) = root.view().clone().downcast::<PaletteView>() {
+                view.update(cx, |view, cx| push_panel(view, window, cx));
+            }
+        });
+    }
+    show(cx);
+}
+
+/// Shows the panel that waits, if any.
+fn push_panel(view: &mut PaletteView, window: &mut Window, cx: &mut Context<PaletteView>) {
+    let Some(target) = cx.global_mut::<Shell>().panel.take() else {
+        return;
+    };
+    let host = match Services::global(cx).extensions.host() {
+        Ok(host) => host,
+        Err(error) => {
+            log::warn!("a panel was not shown: {error}");
+            return;
+        }
+    };
+    let surface = cx.new(|cx| ExtensionSurface::new(host, target, window, cx));
+    let panel = SubView {
+        title: surface.read(cx).title(),
+        focus: Some(surface.focus_handle(cx)),
+        view: surface.into(),
+    };
+    view.push(panel, window, cx);
 }
 
 /// Closes the palette if it is open.
@@ -130,6 +167,7 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
         .detach();
         view.update(cx, |view, cx| {
             view.focus(window, cx);
+            push_panel(view, window, cx);
             // The first change is the window getting the focus.
             cx.observe_window_activation(window, |_, window, cx| {
                 if !window.is_window_active() {

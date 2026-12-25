@@ -1,8 +1,8 @@
 //! The control for one setting.
 
 use super::appearance;
-use super::shortcut::{Recorded, Recorder, read};
-use crate::services::Services;
+use super::shortcut::{Recorded, Recorder, read, read_global};
+use crate::services::{CaptureError, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{DISABLED, Segmented, icon, number};
 use deck_core::accent::Accent;
@@ -509,20 +509,70 @@ impl SettingControl {
         cx.notify();
     }
 
-    pub(super) fn record_keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
-        match read(keystroke) {
+    /// Why these keys cannot be used.
+    fn problem_with(&self, shortcut: Shortcut, cx: &App) -> Option<String> {
+        // Such a key would be taken from every other application.
+        if let Err(error) = shortcut.is_valid_global() {
+            return Some(format!("{error}."));
+        }
+        let value = self.value(cx);
+        if value.as_ref().and_then(Value::as_str) == Some(shortcut.to_string().as_str()) {
+            return None;
+        }
+        let other = Services::global(cx).shortcuts.taken_by(shortcut, None)?;
+        Some(format!("{} already has these keys.", other.title))
+    }
+
+    pub(super) fn record_keystroke(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Kind::Shortcut(recorder) = &self.kind
+            && !recorder.is_global()
+        {
+            self.record(read(keystroke), window, cx);
+        }
+    }
+
+    /// Takes what the shortcuts service recorded.
+    pub(super) fn record_global(
+        &mut self,
+        result: Result<Shortcut, CaptureError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match read_global(result) {
+            Ok(recorded) => self.record(recorded, window, cx),
+            Err(error) => {
+                log::warn!("recording in the window instead: {error}");
+                if let Kind::Shortcut(recorder) = &mut self.kind {
+                    recorder.go_on(false, window, cx);
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, recorded: Recorded, window: &mut Window, cx: &mut Context<Self>) {
+        match recorded {
             Recorded::Nothing => return,
             Recorded::Cancel => {}
             Recorded::Clear => self.commit("", cx),
             Recorded::Shortcut(shortcut) => {
-                // Such a key would be taken from every other application.
-                if let Err(error) = shortcut.is_valid_global() {
-                    self.error = Some(format!("{error}.").into());
-                    cx.notify();
-                    return;
+                let problem = self.problem_with(shortcut, cx);
+                if let Some(problem) = problem {
+                    self.error = Some(problem.into());
+                } else {
+                    self.commit(shortcut.to_string(), cx);
                 }
-                self.commit(shortcut.to_string(), cx);
                 if self.error.is_some() {
+                    if let Kind::Shortcut(recorder) = &mut self.kind
+                        && recorder.is_global()
+                    {
+                        recorder.go_on(true, window, cx);
+                    }
+                    cx.notify();
                     return;
                 }
             }

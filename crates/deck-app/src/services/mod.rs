@@ -1,18 +1,93 @@
-//! What the whole application shares.
+//! What the whole application shares: the settings, the commands, and every back end.
+//!
+//! [`Services`] is a GPUI global whose fields are handles. A handle is cheap to clone, may be used
+//! from any thread, and exists from the start, whether or not its back end runs: calls then return
+//! a [`ServiceError`] that says what is missing. Pages keep state of their own, never a back end.
+//!
+//! [`Services::start`] starts the back ends in the background, in this order, and
+//! [`Services::shutdown`] stops them in the reverse order:
+//!
+//! 1. [`Routing`]: the virtual devices, which the mixer plays into,
+//! 2. [`Soundpad`], whose player is a source of the mixer, then [`Audio`],
+//! 3. [`Media`]: the screens and Discord, then [`Recorder`], then [`VirtualCamera`],
+//! 4. [`Input`], then [`Macros`], which press keys through it,
+//! 5. [`Ai`] and [`Extensions`],
+//! 6. [`Shortcuts`], last, because the desktop is told of all of them at once.
+//!
+//! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
+//! stops. [`headless`] has back ends for tests, which touch no device.
+
+mod ai;
+mod audio;
+mod camera;
+mod diagnostics;
+mod extensions;
+mod finder;
+pub mod headless;
+mod input;
+mod keybindings;
+mod lifecycle;
+mod macros;
+mod media;
+mod notify;
+mod recorder;
+mod routing;
+mod shortcuts;
+mod soundpad;
+mod state;
+mod system;
+
+pub use ai::{Ai, AiNews, AiServiceError, Prompt};
+pub use audio::{
+    Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, Spectrum, tap_id,
+};
+pub use camera::{CameraError, CameraSettings, VirtualCamera};
+pub use diagnostics::{Diagnostic, Diagnostics, Severity};
+pub use extensions::Extensions;
+pub(crate) use extensions::ROW_PREFIX;
+pub use finder::{Calculator, Finder};
+pub use input::{Input, InputServiceError, InputSettings};
+pub use keybindings::{Binding, Bindings, Keybindings};
+pub use lifecycle::Stopped;
+pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
+pub use macros::{MacroServiceError, Macros, raw_input};
+pub use media::{
+    CaptureSettings, DeckSources, Discord, Media, MediaError, MediaSource, Stream, Subscription,
+    VideoSource,
+};
+pub use notify::{Level, Notice, Notifier};
+pub use recorder::Recorder;
+pub use routing::{Routing, RoutingServiceError};
+pub use shortcuts::{
+    BindError, BindingHealth, BindingId, BindingInfo, Capture, CaptureError, CaptureUpdate,
+    GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
+};
+pub use soundpad::Soundpad;
+pub use state::{ServiceError, ServiceId};
+pub use system::Backends;
 
 use crate::bridge;
 use crate::cli::RemoteCommand;
-use deck_core::command::CommandRegistry;
+use deck_core::bus::Bus;
+use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingsStore};
+use deck_palette::PaletteDeps;
 use gpui_kit::{App, AppContext as _, Global, Task};
+use state::lock;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long the settings must rest before they are written, so that dragging a slider writes once.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// How long the start waits for one service before it goes on with the next.
+const START_LIMIT: Duration = Duration::from_secs(20);
 
-/// Something for the main thread to do to the windows.
+/// Opens a back end. It may be called again, to open it anew.
+pub type Factory<T> = Arc<dyn Fn() -> Result<T, ServiceError> + Send + Sync>;
+
+/// Something for the main thread to do.
 ///
 /// Command handlers run on whatever thread invoked them (a hotkey hook, a macro, a tray menu), so
 /// they send one of these instead of touching GPUI.
@@ -32,6 +107,14 @@ pub enum Request {
     OpenPage(String),
     /// Open the settings, at a setting if one is given.
     OpenSetting(Option<String>),
+    /// Show a panel of an extension in the palette.
+    ShowPanel(deck_ext::Target),
+    /// Invoke a command, and tell the user if it fails.
+    Invoke(Invocation),
+    /// Tell the user something. [`Notifier`] sends these.
+    Notify(Notice),
+    /// Put a text on the clipboard.
+    Copy(String),
     /// End the process.
     Quit,
     /// Carry out a command of another process and tell it how it went.
@@ -39,10 +122,8 @@ pub enum Request {
 }
 
 /// The services every part of the application uses, installed as a GPUI global. Clones share the
-/// same state, and all of it may be used from any thread.
-///
-/// Back ends do not belong here: each page [installs](crate::pages::Page::install) its own, in a
-/// global of its own, so that features stay independent.
+/// same state, and all of it may be used from any thread. The [crate documentation](crate) has an
+/// overview.
 #[derive(Clone)]
 pub struct Services {
     /// Where files go.
@@ -51,23 +132,109 @@ pub struct Services {
     pub settings: SettingsStore,
     /// Everything that can be triggered.
     pub commands: CommandRegistry,
+    /// What does not work, and what the user can do about it.
+    pub diagnostics: Diagnostics,
+    /// Tells the user something.
+    pub notify: Notifier,
+    /// Global shortcuts: of commands, and of features.
+    pub shortcuts: Shortcuts,
+    /// Virtual devices, routing of applications, the microphone switch.
+    pub routing: Routing,
+    /// The mixer.
+    pub audio: Audio,
+    /// The sound library.
+    pub soundpad: Soundpad,
+    /// Live pictures and sounds.
+    pub media: Media,
+    /// Scenes and recordings.
+    pub recorder: Recorder,
+    /// The virtual camera.
+    pub camera: VirtualCamera,
+    /// Simulated keys, the focused window, the clipboard.
+    pub input: Input,
+    /// Macros.
+    pub macros: Macros,
+    /// Language models.
+    pub ai: Ai,
+    /// Extensions.
+    pub extensions: Extensions,
+    /// The search engine of the palette.
+    pub finder: Finder,
     /// The same sections as [`Self::settings`], never changed.
     defaults: SettingsStore,
     requests: Sender<Request>,
+    states: Bus<ServiceId>,
+    lifecycle: Lifecycle,
+    /// Disconnected once the start is through.
+    starting: Arc<Mutex<Option<Receiver<()>>>>,
 }
 
 impl Global for Services {}
 
 impl Services {
-    /// Services over `settings`, and the requests to carry out ([`crate::shell::install`]).
+    /// Services over `settings` with every back end off, and the requests to carry out
+    /// ([`crate::shell::install`]). The palette finds no programs and starts none. This is what
+    /// tests of the user interface use, with [`Self::start`] for the back ends they need.
     pub fn new(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
+        Self::build(paths, settings, headless::palette)
+    }
+
+    /// Services for a real run. [`Self::start`] starts them.
+    pub fn for_system(paths: Paths, settings: SettingsStore) -> (Self, Receiver<Request>) {
+        Self::build(paths, settings, PaletteDeps::system)
+    }
+
+    fn build(
+        paths: Paths,
+        settings: SettingsStore,
+        palette: impl FnOnce(SettingsStore, CommandRegistry, &Paths) -> PaletteDeps,
+    ) -> (Self, Receiver<Request>) {
         let (requests, receiver) = flume::unbounded();
+        let commands = CommandRegistry::new();
+        let states = Bus::with_capacity(256);
+        let diagnostics = Diagnostics::default();
+        let defaults = SettingsStore::in_memory();
+        register_sections(&settings, &defaults);
+
+        let shortcuts = Shortcuts::new(
+            &settings,
+            &commands,
+            requests.clone(),
+            &diagnostics,
+            &states,
+        );
+        let routing = Routing::new(&settings, &diagnostics, &states);
+        let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
+        let recorder = Recorder::new(&settings, &diagnostics, &states);
+        let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
+        // Registers the section "palette", with the engines and browsers there are.
+        let finder = Finder::new(
+            palette(settings.clone(), commands.clone(), &paths),
+            &extensions,
+        );
         let services = Self {
+            notify: Notifier::new(requests.clone()),
+            soundpad: Soundpad::new(&settings, &diagnostics, &states),
+            media: Media::new(&settings, &diagnostics, &audio, &states),
+            camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &states),
+            input: Input::new(&settings, &diagnostics, requests.clone(), &states),
+            macros: Macros::new(&diagnostics, &states),
+            ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
+            shortcuts,
+            routing,
+            audio,
+            recorder,
+            extensions,
+            finder,
             paths,
             settings,
-            commands: CommandRegistry::new(),
-            defaults: SettingsStore::in_memory(),
+            commands,
+            diagnostics,
+            defaults,
             requests,
+            states,
+            lifecycle: Lifecycle::default(),
+            starting: Arc::default(),
         };
         (services, receiver)
     }
@@ -85,6 +252,211 @@ impl Services {
     pub fn install(self, cx: &mut App) {
         save_when_settled(&self.settings, cx);
         cx.set_global(self);
+    }
+
+    /// Starts the back ends in the background and returns at once. Call it after every page was
+    /// [installed](crate::pages::Page::install), so that the shortcuts they own are there when the
+    /// desktop is told of them. Only the first call does something.
+    pub fn start(&self, backends: Backends) {
+        let (done, running) = flume::bounded::<()>(0);
+        {
+            let mut starting = lock(&self.starting);
+            if starting.is_some() {
+                log::warn!("the services were started twice");
+                return;
+            }
+            *starting = Some(running);
+        }
+        register_microphone(self);
+        let this = self.clone();
+        let spawned = spawn("services", move || {
+            let _done = done;
+            this.run_start(backends);
+        });
+        if let Err(error) = spawned {
+            log::error!("no service could be started: {error}");
+        }
+    }
+
+    fn run_start(&self, backends: Backends) {
+        let Backends {
+            routing,
+            soundpad,
+            audio,
+            capture,
+            discord,
+            recorder,
+            camera,
+            input,
+            windows,
+            macros,
+            ai,
+            extensions,
+            shortcuts,
+        } = backends;
+        if let Some(open) = routing {
+            self.step(ServiceId::Routing, move |all| {
+                all.routing.start(&open, &all.paths, &all.lifecycle);
+            });
+        }
+        if soundpad {
+            self.step(ServiceId::Soundpad, |all| {
+                all.soundpad.start(
+                    &all.paths,
+                    &all.audio,
+                    &all.shortcuts,
+                    &all.commands,
+                    &all.notify,
+                    &all.lifecycle,
+                );
+            });
+        }
+        if let Some(open) = audio {
+            self.step(ServiceId::Audio, move |all| {
+                all.audio.start(&open, &all.lifecycle);
+            });
+        }
+        if let Some(open) = discord {
+            self.step(ServiceId::Discord, move |all| {
+                all.media.discord().start(&open, &all.lifecycle);
+            });
+        }
+        if capture {
+            self.step(ServiceId::Capture, |all| {
+                all.media.start_capture(&all.paths, &all.lifecycle);
+            });
+        }
+        if recorder {
+            self.step(ServiceId::Recorder, |all| {
+                all.recorder.start(
+                    &all.paths,
+                    &all.media,
+                    &all.commands,
+                    &all.notify,
+                    &all.lifecycle,
+                );
+            });
+        }
+        if camera {
+            self.step(ServiceId::VirtualCamera, |all| {
+                (all.camera).launch(&all.commands, &all.notify, &all.lifecycle);
+            });
+        }
+        if let Some(open) = input {
+            self.step(ServiceId::Input, move |all| {
+                all.input.start_simulator(&open, &all.lifecycle);
+            });
+        }
+        if let Some(open) = windows {
+            self.step(ServiceId::Windows, move |all| {
+                all.input.start_watcher(&open, &all.lifecycle);
+            });
+        }
+        if macros {
+            self.step(ServiceId::Macros, |all| {
+                all.macros.start(
+                    &all.paths,
+                    &all.input,
+                    &all.routing,
+                    &all.shortcuts,
+                    &all.commands,
+                    &all.notify,
+                    &all.lifecycle,
+                );
+            });
+        }
+        if let Some(open) = ai {
+            self.step(ServiceId::Ai, move |all| match open() {
+                Ok(registry) => all.ai.start(registry, &all.lifecycle),
+                Err(error) => all.diagnostics.report_failure(&error),
+            });
+        }
+        if let Some(builtins) = extensions {
+            self.step(ServiceId::Extensions, move |all| {
+                all.extensions.start(
+                    &all.paths,
+                    &all.commands,
+                    &builtins,
+                    &all.input,
+                    all.finder.opener().clone(),
+                    &all.notify,
+                    &all.lifecycle,
+                );
+            });
+        }
+        if let Some(open) = shortcuts {
+            self.step(ServiceId::Shortcuts, move |all| {
+                all.shortcuts.start(&open, &all.lifecycle);
+            });
+        }
+    }
+
+    /// Starts one service on a thread of its own, so that one that hangs does not keep the others
+    /// from starting, and one that panics does not either.
+    fn step(&self, service: ServiceId, start: impl FnOnce(&Self) + Send + 'static) {
+        if self.lifecycle.is_stopping() {
+            return;
+        }
+        let begun = std::time::Instant::now();
+        let (done, ended) = flume::bounded::<()>(1);
+        let this = self.clone();
+        let spawned = spawn("service start", move || {
+            start(&this);
+            let _ = done.send(());
+        });
+        let problem = match spawned {
+            Err(error) => error.to_string(),
+            Ok(()) => match ended.recv_timeout(START_LIMIT) {
+                Ok(()) => {
+                    log::info!("{service} started in {} ms", begun.elapsed().as_millis());
+                    self.diagnostics.clear(service, "slow");
+                    return;
+                }
+                Err(flume::RecvTimeoutError::Timeout) => "it does not finish starting".to_owned(),
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    "it failed in a way it should not; the log says more".to_owned()
+                }
+            },
+        };
+        log::error!("{service}: {problem}");
+        let problem = format!("{service} did not start: {problem}");
+        self.diagnostics.report(
+            Diagnostic::warning(service, "slow", problem).with_fix("Start rizzy-deck again."),
+        );
+    }
+
+    /// Waits until everything has started or failed. False if that takes longer than `limit`.
+    pub fn wait_started(&self, limit: Duration) -> bool {
+        let starting = lock(&self.starting).clone();
+        starting.is_none_or(|starting| {
+            !matches!(
+                starting.recv_timeout(limit),
+                Err(flume::RecvTimeoutError::Timeout)
+            )
+        })
+    }
+
+    /// Stops every back end: recordings are completed, devices released, virtual devices removed,
+    /// child processes ended and held keys released. Blocks until that is done, or until a service
+    /// has used up its time. Another call finds nothing to do.
+    pub fn shutdown(&self) -> Vec<Stopped> {
+        let stopped = self.lifecycle.stop();
+        // What was starting undoes itself as soon as it has started.
+        if !self.wait_started(STOP_LIMIT) {
+            log::warn!("a service was still starting when the application quit");
+        }
+        stopped
+    }
+
+    /// Writes changed settings now instead of shortly after.
+    pub fn save_settings(&self) {
+        save(&self.settings);
+    }
+
+    /// The service whose state changed, that is, whether its handle works. Read the handle again
+    /// then.
+    pub fn changes(&self) -> Receiver<ServiceId> {
+        self.states.subscribe()
     }
 
     /// Adds a section to the settings: its values, and its page in the settings screen. Prefer this
@@ -116,6 +488,63 @@ impl Services {
     pub fn requests(&self) -> Sender<Request> {
         self.requests.clone()
     }
+}
+
+/// The settings of every back end, in the order of the settings screen.
+fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
+    for store in [settings, defaults] {
+        store.register::<Keybindings>();
+        store.register::<AudioSettings>();
+        store.register::<deck_routing::RoutingConfig>();
+        store.register::<deck_soundpad::SoundpadSettings>();
+        store.register::<CaptureSettings>();
+        store.register::<deck_recorder::RecorderSettings>();
+        store.register::<CameraSettings>();
+        store.register::<deck_sunbird::SunbirdSettings>();
+        store.register::<InputSettings>();
+        store.register::<deck_ai::AiSettings>();
+    }
+    // The palette adds its own to the real store, with the choices of this system.
+    deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);
+}
+
+/// Runs `job` on a thread of its own, for work that a command starts but must not wait for.
+pub(crate) fn spawn(name: &str, job: impl FnOnce() + Send + 'static) -> Result<(), CommandError> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(job)
+        .map(drop)
+        .map_err(CommandError::failed)
+}
+
+/// The commands that switch the microphone, in the system and so for every program.
+fn register_microphone(services: &Services) {
+    let register = |id: &str, title: &str, icon: &str, muted: Option<bool>| {
+        let command = Command::new(id, title)
+            .with_category("Audio")
+            .with_icon(icon)
+            .with_keywords(["mic", "microphone", "mute", "silence"]);
+        let (routing, notifier) = (services.routing.clone(), services.notify.clone());
+        let handler = move |_: &_| {
+            let (routing, notifier) = (routing.clone(), notifier.clone());
+            spawn("microphone switch", move || {
+                let notice = match routing.mute_microphone(muted) {
+                    Ok(true) => Notice::new(Level::Info, "Microphone muted", ""),
+                    Ok(false) => Notice::new(Level::Info, "Microphone on", ""),
+                    Err(error) => Notice::new(
+                        Level::Error,
+                        "The microphone could not be switched",
+                        error.to_string(),
+                    ),
+                };
+                notifier.show(notice.with_tag("microphone"));
+            })
+        };
+        services.commands.register(command, Arc::new(handler));
+    };
+    register("microphone.toggle_mute", "Toggle Microphone", "mic", None);
+    register("microphone.mute", "Mute Microphone", "mic-off", Some(true));
+    register("microphone.unmute", "Unmute Microphone", "mic", Some(false));
 }
 
 /// The pending write, restarted by every change.

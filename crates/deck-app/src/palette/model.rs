@@ -1,6 +1,6 @@
 //! What the palette's view and its search engine say to each other.
 
-use deck_core::flume::Sender;
+use deck_core::flume::{Receiver, Sender};
 use deck_core::shortcut::Shortcut;
 use gpui_kit::{AnyView, App, FocusHandle, Hsla, SharedString, Window};
 use std::ops::Range;
@@ -24,6 +24,11 @@ pub trait PaletteModel: 'static {
 
     /// Carries out an action of a row. `row` and `action` are the ids the model gave them.
     fn activate(&mut self, row: &str, action: &str, window: &mut Window, cx: &mut App) -> Outcome;
+
+    /// The palette was closed: nobody waits for results any more.
+    fn closed(&mut self, cx: &mut App) {
+        let _ = cx;
+    }
 }
 
 /// The way back for results that take a while. May be used from any thread.
@@ -35,6 +40,17 @@ pub struct Updates {
 }
 
 impl Updates {
+    /// The way back to nobody but the receiver, for testing a model.
+    pub fn channel() -> (Self, Receiver<(u64, Results)>) {
+        let (results, receiver) = deck_core::flume::unbounded();
+        let updates = Self {
+            search: 0,
+            current: Arc::default(),
+            results,
+        };
+        (updates, receiver)
+    }
+
     /// Replaces the results. Does nothing once the user has typed something else.
     pub fn send(&self, results: Results) {
         if self.is_wanted() {
@@ -117,6 +133,8 @@ pub enum RowIcon {
     Tinted(SharedString, Hsla),
     /// An image file, such as the icon of an application.
     File(Arc<Path>),
+    /// An emoji, or another character or two.
+    Emoji(SharedString),
 }
 
 /// How a [`Row`] looks.
@@ -200,7 +218,15 @@ pub enum Outcome {
     Failed(SharedString),
     /// It shows another view, with a way back.
     Push(SubView),
+    /// It stays and searches for something else, with the cursor at the end.
+    SetQuery(SharedString),
+    /// It stays until the work on another thread is done, and then does what that says. If it is
+    /// closed meanwhile, the end of the work goes unnoticed.
+    Later(Receiver<Finish>),
 }
+
+/// What is left to do on the main thread after an [`Outcome::Later`].
+pub type Finish = Box<dyn FnOnce(&mut Window, &mut App) -> Outcome + Send>;
 
 /// A view inside the palette, below a header with its title and a way back.
 ///
