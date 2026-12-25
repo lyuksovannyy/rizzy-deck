@@ -8,11 +8,14 @@ use super::{
     ServiceError, ServiceId, Services,
 };
 use crate::shell::APP_ID;
+use deck_capture::CaptureError;
 use deck_core::paths::HOME_ENV;
 use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
+use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::RoutingBackend;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// How the desktop knows the application where it wants a name in reverse domain notation.
@@ -108,15 +111,20 @@ impl Backends {
                 Arc::new(HotkeyManager::new(hotkeys().with_state_dir(&state_dir)));
             Ok(keys)
         };
-        let capture_paths = services.paths.clone();
+        let (capture_paths, recorder) = (services.paths.clone(), services.settings.clone());
+        let capture = move || {
+            let recorder = recorder.clone();
+            let capture = deck_capture::Capture::new(&capture_paths);
+            let capture: Arc<dyn CaptureBackend> =
+                Arc::new(capture.with_ffmpeg(move || find_ffmpeg(&recorder.get())));
+            Ok(capture)
+        };
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
             routing: Some(Arc::new(routing)),
             soundpad: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::CpalBackend::new())))),
-            capture: Some(Arc::new(move || {
-                Ok(Arc::new(deck_capture::Capture::new(&capture_paths)))
-            })),
+            capture: Some(Arc::new(capture)),
             discord: Some(Arc::new(discord)),
             recorder: true,
             camera: Some(Arc::new(SystemCamera)),
@@ -130,6 +138,18 @@ impl Backends {
             extensions: Some(vec![deck_ext::color_tools::BUILT_IN]),
             shortcuts: Some(Arc::new(shortcuts)),
         }
+    }
+}
+
+/// The ffmpeg of the recorder, for the sources that can only be captured with it.
+fn find_ffmpeg(settings: &RecorderSettings) -> Result<PathBuf, CaptureError> {
+    match Ffmpeg::locate(settings.ffmpeg()) {
+        Ok(ffmpeg) => Ok(ffmpeg.path().to_owned()),
+        Err(RecorderError::FfmpegMissing { hint }) => Err(CaptureError::MissingProgram {
+            program: "ffmpeg".into(),
+            hint,
+        }),
+        Err(error) => Err(CaptureError::Ffmpeg(error.to_string())),
     }
 }
 
@@ -161,5 +181,22 @@ fn hotkeys() -> HotkeyConfig {
             log::warn!("the desktop cannot be told where this program is: {error}");
             config
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_uses_the_ffmpeg_of_the_settings() {
+        let missing = RecorderSettings {
+            ffmpeg_path: "/nowhere/ffmpeg".into(),
+            ..RecorderSettings::default()
+        };
+        let Err(CaptureError::MissingProgram { hint, .. }) = find_ffmpeg(&missing) else {
+            panic!("it was found");
+        };
+        assert!(hint.contains("/nowhere/ffmpeg"), "{hint}");
     }
 }

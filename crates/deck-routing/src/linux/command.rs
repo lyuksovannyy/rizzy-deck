@@ -11,9 +11,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where a program is, if it is installed.
 pub(super) fn find(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let candidates = std::env::split_paths(&path).map(|dir| dir.join(program));
-    candidates.into_iter().find(|file| file.is_file())
+    deck_core::executables::find(program)
 }
 
 /// A command with untranslated messages and numbers.

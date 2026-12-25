@@ -302,8 +302,7 @@ mod platform {
     ];
 
     pub fn in_terminal(line: &CommandLine) -> Result<CommandLine, OpenError> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let dirs = deck_core::executables::directories();
         let favorite = std::env::var("TERMINAL").ok();
         wrap(line, favorite.as_deref(), |program| {
             crate::apps::xdg::find_program(program, &dirs).is_some()
