@@ -89,7 +89,7 @@ impl ShortcutField {
             own: None,
             error: None,
             shows_error: true,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             recording: None,
         }
     }

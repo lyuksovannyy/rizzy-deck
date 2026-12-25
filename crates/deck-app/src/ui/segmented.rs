@@ -87,7 +87,10 @@ impl RenderOnce for Segmented {
             .aria_label(self.label)
             .aria_disabled(disabled)
             .test_support()
-            .when_some(self.focus, |this, focus| this.track_focus(&focus))
+            .when_some(self.focus, |this, focus| {
+                // The element's own tab index counts for nothing beside a handle.
+                this.track_focus(&focus.tab_stop(!disabled))
+            })
             .when(!disabled, |this| this.tab_index(0))
             .when(disabled, |this| this.opacity(DISABLED))
             .flex()
