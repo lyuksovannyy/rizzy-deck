@@ -75,6 +75,14 @@ struct LastPlace {
 
 impl Global for LastPlace {}
 
+/// What is where on the page. The ring and what is beside it move when this changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    is_open: bool,
+    panel: Panel,
+    is_sheet: bool,
+}
+
 /// A text field of the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -166,9 +174,15 @@ pub struct RadialPage {
     settings_focus: FocusHandle,
     /// The keyboard goes to the list of menus as soon as it is drawn.
     wants_list: bool,
+    /// The selected menu is scrolled to as soon as the list is laid out below the ring.
+    wants_row: Rc<Cell<bool>>,
+    /// How the page was at the first click. The second of a double click is not for something that
+    /// has come there since.
+    clicked: Shape,
     menus_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     stage_scroll: ScrollHandle,
+    panel_scroll: ScrollHandle,
 }
 
 impl Page for RadialPage {
@@ -304,9 +318,16 @@ impl Page for RadialPage {
             menu_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             wants_list: false,
+            wants_row: Rc::default(),
+            clicked: Shape {
+                is_open: false,
+                panel: Panel::Closed,
+                is_sheet: false,
+            },
             menus_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             stage_scroll: ScrollHandle::new(),
+            panel_scroll: ScrollHandle::new(),
         };
         this.connect(cx);
         this
@@ -426,6 +447,14 @@ impl RadialPage {
         self.is_open
     }
 
+    fn shape(&self) -> Shape {
+        Shape {
+            is_open: self.is_open,
+            panel: self.panel,
+            is_sheet: self.is_sheet,
+        }
+    }
+
     /// What the panel shows.
     pub fn panel(&self) -> Panel {
         self.panel
@@ -504,6 +533,7 @@ impl RadialPage {
         self.is_open = true;
         self.settings_scroll.set_offset(Point::default());
         self.settings_focus.focus(window, cx);
+        self.reveal_settings(window, cx);
         cx.notify();
     }
 
@@ -515,7 +545,6 @@ impl RadialPage {
             name.focus(window, cx);
             name.select_all(window, cx);
         });
-        self.reveal_settings(window, cx);
     }
 
     /// Goes back to the list, at the menu that was open.
@@ -529,6 +558,7 @@ impl RadialPage {
         if let Some(index) = self.menu_index() {
             self.menus_scroll.scroll_to_item(index);
         }
+        self.wants_row.set(view::is_stacked(window));
         self.menu_focus.focus(window, cx);
         cx.notify();
     }
@@ -630,6 +660,7 @@ impl RadialPage {
         self.flush(cx);
         self.panel = panel;
         self.is_sheet = panel != Panel::Closed;
+        self.panel_scroll.set_offset(Point::default());
         if matches!(panel, Panel::Actions | Panel::Icons) {
             let placeholder = match panel {
                 Panel::Icons => "Search icons\u{2026}",

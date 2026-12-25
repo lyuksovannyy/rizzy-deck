@@ -10,9 +10,9 @@ use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
-    DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, SearchField, SectionHeader,
-    Segmented, Swatches, Switch, Unavailable, UndoBar, Weight, color_button, confirm, icon,
-    page_action, percent,
+    DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, RevealOnTab as _,
+    SearchField, SectionHeader, Segmented, Swatches, Switch, Unavailable, UndoBar, Weight,
+    color_button, confirm, icon, page_action, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -51,6 +51,8 @@ const RING_GAP: f64 = 4.0;
 const ROW: f32 = 36.0;
 /// The room for a shortcut in the list of menus, in design pixels.
 const KEYS: f32 = 94.0;
+/// How the ring makes room for the panel: in about a quarter of a second, without going too far.
+const MAKE_ROOM: SpringConfig = SpringConfig::new(900.0, 60.0, 1.0);
 /// The key that moves an item together with an arrow.
 const MOVE_KEY: &str = if cfg!(target_os = "macos") {
     "Option"
@@ -87,6 +89,11 @@ impl Room {
     fn panel(self) -> f32 {
         if self == Self::Panel { PANEL } else { MENUS }
     }
+}
+
+/// Whether everything is below the ring and scrolls with it.
+pub(super) fn is_stacked(window: &Window) -> bool {
+    Room::of(page_width(window)) == Room::Ring
 }
 
 /// The width of the ring with its outline, in design pixels.
@@ -306,8 +313,12 @@ impl RadialPage {
                 .position(index, count)
                 .track_focus(is_selected.then_some(&self.menu_focus))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_menu(&id, window, cx)));
+            let place = |row: ListRow| {
+                let is_wanted = is_selected && room == Room::Ring;
+                (div().child(row)).when(is_wanted, |this| self.reveal_row(this))
+            };
             let Some(shortcut) = menu.shortcut else {
-                return row;
+                return place(row);
             };
             // About as wide as the caps will be. They are never cut.
             let keys = shortcut.parts_for(Platform::current());
@@ -315,15 +326,17 @@ impl RadialPage {
                 .map(|key| (key.chars().count() as f32 * 6.3 + 10.0).max(20.0) + 4.0)
                 .sum();
             if wide - 4.0 <= KEYS {
-                return row.trailing(Keycaps::new(shortcut));
+                return place(row.trailing(Keycaps::new(shortcut)));
             }
-            row.trailing(
-                div()
-                    .max_w(u(KEYS))
-                    .truncate()
-                    .text_size(u(text::SMALL))
-                    .text_color(cx.tokens().text_secondary)
-                    .child(shortcut.display_for(Platform::current())),
+            place(
+                row.trailing(
+                    div()
+                        .max_w(u(KEYS))
+                        .truncate()
+                        .text_size(u(text::SMALL))
+                        .text_color(cx.tokens().text_secondary)
+                        .child(shortcut.display_for(Platform::current())),
+                ),
             )
         });
         let rows: Vec<_> = rows.collect();
@@ -359,7 +372,34 @@ impl RadialPage {
             .flex_none()
             // The title is on the same line as the one of the panel.
             .pt(u(16.0))
-            .child(scrolling(list.pb(u(16.0)), &self.menus_scroll))
+            .child(scrolling(list.pb(u(16.0)), &self.menus_scroll, cx))
+    }
+
+    /// Scrolls the page to the row of the selected menu when that is asked for. Where the row is
+    /// below the ring is only known once it is laid out.
+    fn reveal_row(&self, row: Div) -> Div {
+        let (wants, scroll) = (self.wants_row.clone(), self.stage_scroll.clone());
+        row.on_prepaint(move |row, window, cx| {
+            if !wants.take() {
+                return;
+            }
+            let (view, offset) = (scroll.bounds(), scroll.offset());
+            let space = u(MARGIN).to_pixels(window.rem_size());
+            let (above, below) = (
+                view.top() + space - row.top(),
+                row.bottom() + space - view.bottom(),
+            );
+            let by = if above > px(0.0) {
+                above
+            } else if below > px(0.0) {
+                -below
+            } else {
+                return;
+            };
+            let y = (offset.y + by).clamp(-scroll.max_offset().y, px(0.0));
+            scroll.set_offset(point(offset.x, y));
+            window.defer(cx, |window, _| window.refresh());
+        })
     }
 
     /// The arrow keys go through the menus, and the ring shows each. Enter clicks the row.
@@ -428,20 +468,20 @@ impl RadialPage {
             .id("settings-list")
             .test_support()
             .px(u(INSET))
-            .pt(u(8.0))
+            .pt(u(4.0))
             .pb(u(INSET))
             .child(settings);
         column
             .w(u(MENUS))
             .h_full()
             .flex_none()
-            .child(header.mx(u(INSET)).mt(u(INSET)).mb(u(8.0)))
-            .child(scrolling(body, &self.settings_scroll))
+            .child(header.mx(u(INSET)).mt(u(INSET)).mb(u(12.0)))
+            .child(scrolling(body, &self.settings_scroll, cx))
     }
 
     /// Scrolls to the settings of the menu where they are below the ring.
     pub(super) fn reveal_settings(&self, window: &Window, cx: &App) {
-        if Room::of(page_width(window)) == Room::Ring {
+        if is_stacked(window) {
             // After the ring, the warning if there is one, and the line.
             let has_warning = has_warning(cx);
             (self.stage_scroll).scroll_to_top_of_item(2 + usize::from(has_warning));
@@ -673,6 +713,7 @@ impl RadialPage {
                 ))
             })
             .children(options)
+            .reveal_on_tab()
     }
 
     fn hover(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
@@ -899,6 +940,8 @@ impl RadialPage {
                         this.rename_page(&id, window, cx);
                     } else {
                         this.select_page(&id, cx);
+                        // The pages stay where they are, so the second click is for this one.
+                        this.clicked = this.shape();
                     }
                 }))
                 .drag_over::<DraggedItem>(move |style, _, _, _| style.bg(fill).border_color(edge))
@@ -1037,12 +1080,7 @@ impl RadialPage {
 
     // The panel
 
-    fn panel_view(
-        &self,
-        menu: &RadialMenu,
-        room: Room,
-        cx: &mut Context<Self>,
-    ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
+    fn panel_view(&self, menu: &RadialMenu, room: Room, cx: &mut Context<Self>) -> Div {
         let is_list = matches!(self.panel, Panel::Actions | Panel::Icons);
         let content = match (self.panel, self.item()) {
             (Panel::Actions, _) => self.action_list(cx),
@@ -1054,19 +1092,53 @@ impl RadialPage {
         let is_beside = room > Room::Ring;
         // A list scrolls by itself and needs a height for that.
         let has_height = is_beside || self.is_sheet;
-        div()
+        let scrolls = has_height && !is_list;
+        let panel = div()
             .id("panel")
             .test_support()
             .flex()
             .flex_col()
-            .when(is_beside, |this| this.w(u(room.panel())).flex_none())
+            .w_full()
             .when(has_height, |this| this.h_full().p(u(INSET)))
-            .when(has_height && !is_list, |this| this.overflow_y_scroll())
+            .when(!has_height, |this| this.p(u(INSET - MARGIN)))
+            .when(scrolls, |this| {
+                this.overflow_y_scroll().track_scroll(&self.panel_scroll)
+            })
             // The keyboard was on the ring, which is not there now.
             .when(!is_beside && self.is_sheet, |this| {
                 this.track_focus(&self.focus)
             })
-            .child(content)
+            .child(content);
+        div()
+            .relative()
+            .child(panel)
+            .map(|this| {
+                if is_beside {
+                    this.w(u(room.panel())).flex_none()
+                } else {
+                    this.w_full()
+                }
+            })
+            .when(has_height, |this| this.h_full())
+            .when(scrolls, |this| this.vertical_scrollbar(&self.panel_scroll))
+    }
+
+    /// The panel beside the ring, which moves over to make room for it. It is also there without
+    /// one, to move the ring back.
+    fn panel_beside(&self, panel: Option<Div>, line: Div, cx: &App) -> impl IntoElement + use<> {
+        let rem = cx.global::<gpui_kit::component::Theme>().font_size;
+        let wide = u(PANEL).to_pixels(rem) + px(1.0);
+        let share = if panel.is_some() { 1.0 } else { 0.0 };
+        div()
+            .flex_none()
+            .h_full()
+            .overflow_hidden()
+            .children(panel.map(|panel| div().flex().h_full().w(wide).child(line).child(panel)))
+            .with_spring(
+                "panel-room",
+                SpringAnimation::new(MAKE_ROOM).to(share),
+                move |this, share| this.w(wide * share.clamp(0.0, 1.0)),
+            )
     }
 
     /// The first line of the panel and of the settings of a menu, with an arrow that leads back.
@@ -1371,7 +1443,12 @@ impl RadialPage {
             .flex_col()
             .gap(u(16.0))
             .child(row("Name", self.input(Field::MenuName, "Name"), None, cx))
-            .child(row("Shortcut", div().children(shortcut), None, cx))
+            .child(row(
+                "Shortcut",
+                div().min_w_0().children(shortcut),
+                None,
+                cx,
+            ))
             .child(row("Activation", activation, Some(how.into()), cx))
             // There is nothing to choose between with one page.
             .when(menu.pages.len() > 1, |this| {
@@ -1759,12 +1836,33 @@ fn is_escape(event: &KeyDownEvent) -> bool {
 fn scrolling(
     content: impl StatefulInteractiveElement + Styled + IntoElement,
     scroll: &ScrollHandle,
+    cx: &App,
 ) -> impl IntoElement {
+    let (separator, at) = (cx.tokens().separator, scroll.clone());
     div()
         .flex_1()
         .min_h_0()
         .relative()
+        // The line has the last pixel above what scrolls, so that nothing shows through it.
+        .mt(px(-1.0))
+        .pt(px(1.0))
         .child(content.size_full().overflow_y_scroll().track_scroll(scroll))
+        // Something is cut off below the title. Where it was scrolled to is known by now.
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    if at.offset().y < px(0.0) {
+                        window.paint_quad(fill(bounds, separator));
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h(px(1.0)),
+        )
         .vertical_scrollbar(scroll)
 }
 
@@ -1834,7 +1932,16 @@ impl Render for RadialPage {
         // The parts of the page that have a way back of their own come first.
         let whole = div()
             .id("radial")
+            .test_support()
             .size_full()
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.click_count < 2 {
+                    this.clicked = this.shape();
+                } else if this.clicked != this.shape() {
+                    // The first click moved something else under the pointer.
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if is_escape(event) {
                     this.leave(window, cx);
@@ -1851,7 +1958,7 @@ impl Render for RadialPage {
             (panel, None)
         };
         if let Some(sheet) = sheet {
-            return page.content(whole.child(sheet.size_full()));
+            return page.content(whole.child(sheet));
         }
         let separator = cx.tokens().separator;
         let stage = div()
@@ -1872,11 +1979,12 @@ impl Render for RadialPage {
                 .min_w_0()
                 .h_full()
                 .child(stage)
+                .vertical_scrollbar(&self.stage_scroll)
                 .children(bar)
         };
         if room == Room::Ring {
             let below = match panel {
-                Some(panel) => panel.p(u(INSET - MARGIN)).into_any_element(),
+                Some(panel) => panel.into_any_element(),
                 None => self.column(&menu, room, cx),
             };
             let stage = stage
@@ -1901,7 +2009,9 @@ impl Render for RadialPage {
                 .child(column)
                 .child(line())
                 .child(with_undo(stage.into_any_element(), bar))
-                .when_some(panel, |this, panel| this.child(line()).child(panel)),
+                .when(room == Room::Panel, |this| {
+                    this.child(self.panel_beside(panel, line(), cx))
+                }),
         )
     }
 }
