@@ -10,6 +10,7 @@ mod scaffold;
 mod section_header;
 mod segmented;
 mod shortcut_field;
+mod switch;
 
 pub use empty_state::EmptyState;
 pub use keycap::Keycaps;
@@ -18,6 +19,7 @@ pub use scaffold::PageScaffold;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};
 pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
+pub use switch::Switch;
 
 use crate::assets::icon_path;
 use crate::theme::u;

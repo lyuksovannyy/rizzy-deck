@@ -19,14 +19,15 @@ use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandId, CommandRegistry, Invocation};
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::keys::Modifiers;
+use deck_core::platform::Platform;
 use deck_core::settings::{Section, SettingsError, SettingsStore};
 use deck_core::shortcut::{InvalidGlobalShortcut, Shortcut};
 use deck_hotkeys::{
-    BindingState, BindingStatus, CaptureOptions, HotkeyError, HotkeyEvent, HotkeyManager,
-    HotkeySpec, HotkeyState, HotkeyStatus, RawEvent,
+    BackendKind, BindingState, BindingStatus, CaptureOptions, HotkeyError, HotkeyEvent,
+    HotkeyManager, HotkeySpec, HotkeyState, HotkeyStatus, RawEvent,
 };
 use deck_palette::PaletteSettings;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -154,6 +155,66 @@ impl BindingHealth {
     }
 }
 
+/// Why pressing the keys of a binding does nothing, by what helps against it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingFailure {
+    /// What is wrong, for the user.
+    pub reason: String,
+    /// What to do about it. May hold a command to copy.
+    pub fix: String,
+    /// Whether the keys can be set in the desktop's settings; see
+    /// [`Shortcuts::open_desktop_settings`].
+    pub desktop_settings: bool,
+}
+
+impl BindingFailure {
+    /// Explains a binding in the state [`BindingState::Failed`], which is a part of `status`.
+    pub fn of(binding: &BindingStatus, status: &HotkeyStatus) -> Self {
+        let backend = |kind| (status.backends.iter()).find(|found| found.backend == kind);
+        let attempt = |kind| {
+            let mut attempts = binding.attempts.iter();
+            attempts
+                .find(|attempt| attempt.backend == kind && attempt.state == BindingState::Failed)
+        };
+        // The desktop runs, but did not give out these keys.
+        if let Some(refusal) = attempt(BackendKind::Portal)
+            && backend(BackendKind::Portal).is_some_and(|portal| portal.available)
+        {
+            let (reason, rest) = match refusal.message.split_once(". ") {
+                Some((reason, rest)) => (format!("{reason}."), rest),
+                None => (super::sentence(&refusal.message), ""),
+            };
+            let or = "Or choose other keys.";
+            return Self {
+                reason,
+                fix: if rest.is_empty() {
+                    "Set them in the desktop's shortcut settings. ".to_owned() + or
+                } else {
+                    format!("{rest} {or}")
+                },
+                desktop_settings: true,
+            };
+        }
+        let needs_devices =
+            binding.shortcut.mouse().is_some() || attempt(BackendKind::Evdev).is_some();
+        if let Some(devices) = backend(BackendKind::Evdev)
+            && needs_devices
+            && !devices.available
+        {
+            return Self {
+                reason: "The input devices cannot be read.".to_owned(),
+                fix: devices.message.clone(),
+                desktop_settings: false,
+            };
+        }
+        Self {
+            reason: super::sentence(&binding.reason),
+            fix: "Choose other keys.".to_owned(),
+            desktop_settings: false,
+        }
+    }
+}
+
 /// A global shortcut that is in use or wants to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingInfo {
@@ -235,6 +296,8 @@ pub struct ShortcutEvent {
 
 struct Owner {
     shortcuts: Vec<OwnedShortcut>,
+    /// The ids whose keys the focused program should get, too.
+    pass_through: BTreeSet<String>,
     events: Sender<ShortcutEvent>,
 }
 
@@ -416,6 +479,16 @@ impl Shortcuts {
         commands.chain(owned).collect()
     }
 
+    /// Whether an owner wants the focused program to get the keys, too.
+    fn passes_through(&self, id: &BindingId) -> bool {
+        let BindingId::Owned { owner, id } = id else {
+            return false;
+        };
+        let owners = lock(&self.0.owners);
+        let owner = owners.get(owner);
+        owner.is_some_and(|owner| owner.pass_through.contains(id))
+    }
+
     /// Makes the system know exactly the bindings that are wanted.
     fn apply(&self, keys: &dyn GlobalKeys) {
         let (specs, mut rejected) = plan(self.wanted());
@@ -423,7 +496,11 @@ impl Shortcuts {
             .iter()
             .map(|(id, spec)| (spec.id.clone(), id.clone()))
             .collect();
-        let refused = keys.replace_all(specs.into_iter().map(|(_, spec)| spec).collect());
+        let specs = specs.into_iter().map(|(id, spec)| {
+            let pass_through = self.passes_through(&id);
+            spec.with_pass_through(pass_through)
+        });
+        let refused = keys.replace_all(specs.collect());
         for (spec, error) in refused {
             if let Some(id) = ids.get(&spec.id) {
                 rejected.insert(id.clone(), BindingHealth::Refused(error.to_string()));
@@ -441,22 +518,32 @@ impl Shortcuts {
             .iter()
             .filter(|binding| binding.state == BindingState::Failed)
             .map(|binding| {
+                let failure = BindingFailure::of(binding, status);
                 Diagnostic::warning(
                     ServiceId::Shortcuts,
                     format!("binding:{}", binding.id),
                     format!(
-                        "{} for \"{}\" does not work: {}",
-                        binding.shortcut, binding.description, binding.reason
+                        "{} for \"{}\" does not work. {}",
+                        binding.shortcut.display_for(Platform::current()),
+                        binding.description,
+                        failure.reason
                     ),
                 )
-                .with_fix("Choose other keys, or see how the desktop handles global shortcuts.")
+                .with_fix(failure.fix)
             })
             .collect();
+        let titles: BTreeMap<BindingId, String> = (self.wanted().into_iter())
+            .map(|(id, title, _)| (id, title))
+            .collect();
         problems.extend(lock(&self.0.rejected).iter().map(|(id, health)| {
+            let title = titles.get(id).cloned().unwrap_or_else(|| id.to_string());
             Diagnostic::warning(
                 ServiceId::Shortcuts,
                 format!("binding:{id}"),
-                format!("the shortcut of {id} is not in use: {}", health.text()),
+                format!(
+                    "the shortcut of \"{title}\" is not in use: {}",
+                    super::sentence(&health.text())
+                ),
             )
             .with_fix("Choose other keys.")
         }));
@@ -595,18 +682,44 @@ impl Shortcuts {
             .commands
             .get(command.as_str())
             .ok_or_else(|| BindError::UnknownCommand(command.clone()))?;
-        let default = if command.as_str() == TOGGLE_PALETTE {
-            PaletteSettings::default().toggle_shortcut
-        } else {
-            entry.default_shortcut
-        };
-        let mut choices = match default {
+        let mut choices = match default_of(&entry) {
             Some(shortcut) => self.make_room(command, shortcut, on_conflict)?,
             None => Vec::new(),
         };
         choices.push((entry, None));
         keybindings::store(&self.0.settings, choices)?;
         Ok(())
+    }
+
+    /// Gives every command its default shortcut back, in one step. A command whose default an owner
+    /// has by now is left without one; these are returned, each with who has its keys.
+    pub fn reset_all(&self) -> Result<Vec<(Command, BindingInfo)>, BindError> {
+        let owned: Vec<_> = (self.wanted().into_iter())
+            .filter(|(id, ..)| matches!(id, BindingId::Owned { .. }))
+            .collect();
+        let mut choices = Vec::new();
+        let mut left = Vec::new();
+        for (command, _, is_chosen) in self.commands() {
+            if !is_chosen {
+                continue;
+            }
+            let default = default_of(&command);
+            let holder = (owned.iter()).find(|(_, _, keys)| Some(*keys) == default);
+            if let Some((id, title, shortcut)) = holder.cloned() {
+                let holder = BindingInfo {
+                    id,
+                    title,
+                    shortcut,
+                    health: BindingHealth::Unknown,
+                };
+                left.push((command.clone(), holder));
+                choices.push((command, Some(Binding::Unbound)));
+            } else {
+                choices.push((command, None));
+            }
+        }
+        keybindings::store(&self.0.settings, choices)?;
+        Ok(left)
     }
 
     /// The commands that have to give up these keys for `command`, or who does not. Changes
@@ -651,6 +764,7 @@ impl Shortcuts {
         let (events, receiver) = flume::unbounded();
         let owner = Owner {
             shortcuts: Vec::new(),
+            pass_through: BTreeSet::new(),
             events: events.clone(),
         };
         lock(&self.0.owners).insert(name.to_owned(), owner);
@@ -723,6 +837,15 @@ impl Shortcuts {
     }
 }
 
+/// The shortcut a command has until the user chooses one.
+fn default_of(command: &Command) -> Option<Shortcut> {
+    if command.id.as_str() == TOGGLE_PALETTE {
+        PaletteSettings::default().toggle_shortcut
+    } else {
+        command.default_shortcut
+    }
+}
+
 struct Sources {
     events: Receiver<HotkeyEvent>,
     statuses: Receiver<BindingStatus>,
@@ -770,12 +893,22 @@ impl ShortcutOwner {
     }
 
     fn change(&self, change: impl FnOnce(&mut Vec<OwnedShortcut>)) {
+        self.change_owner(|owner| change(&mut owner.shortcuts));
+    }
+
+    fn change_owner(&self, change: impl FnOnce(&mut Owner)) {
         if let Some(owner) = lock(&self.service.0.owners).get_mut(&self.name)
             && owner.events.same_channel(&self.identity)
         {
-            change(&mut owner.shortcuts);
+            change(owner);
         }
         self.service.wake();
+    }
+
+    /// Says for which of its shortcuts the focused program should get the keys, too. That is up to
+    /// the system: [`BindingStatus::consumed`] tells whether it worked out.
+    pub fn set_pass_through(&self, ids: BTreeSet<String>) {
+        self.change_owner(|owner| owner.pass_through = ids);
     }
 
     /// Adds a shortcut, or changes the one with this id. An error means that the keys can never be
@@ -861,9 +994,70 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_hotkeys::{BackendAttempt, BackendStatus};
 
     fn keys(text: &str) -> Shortcut {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_failure_names_the_remedy_for_its_cause() {
+        let backend = |backend, available, message: &str| BackendStatus {
+            backend,
+            available,
+            message: message.into(),
+        };
+        let failed = |backend, message: &str| BackendAttempt {
+            backend,
+            state: BindingState::Failed,
+            message: message.into(),
+        };
+        let binding = |shortcut: &str, attempts: Vec<BackendAttempt>| BindingStatus {
+            id: "a:b".into(),
+            description: "B".into(),
+            shortcut: keys(shortcut),
+            effective_text: None,
+            effective: None,
+            state: BindingState::Failed,
+            backend: None,
+            consumed: false,
+            reason: "All of it".into(),
+            attempts,
+        };
+        let group = "It needs the \"input\" group. Run \"sudo usermod -aG input $USER\".";
+        let mut status = HotkeyStatus {
+            bindings: Vec::new(),
+            backends: vec![
+                backend(BackendKind::Portal, true, "Works."),
+                backend(BackendKind::Evdev, false, group),
+            ],
+            capture_problem: None,
+        };
+        let refusal = "It gave no keys. You can still set them.";
+        let refused = binding(
+            "Ctrl+Alt+X",
+            vec![
+                failed(BackendKind::Portal, refusal),
+                failed(BackendKind::Evdev, group),
+            ],
+        );
+        let found = BindingFailure::of(&refused, &status);
+        assert!(found.desktop_settings);
+        assert_eq!(found.reason, "It gave no keys.");
+        assert!(found.fix.starts_with("You can still set them. "));
+
+        let mouse = binding("Mouse4", vec![failed(BackendKind::Evdev, group)]);
+        let found = BindingFailure::of(&mouse, &status);
+        assert_eq!((found.fix.as_str(), found.desktop_settings), (group, false));
+
+        // Without the portal its settings have nothing to offer.
+        status.backends[0].available = false;
+        assert_eq!(BindingFailure::of(&refused, &status).fix, group);
+
+        status.backends.clear();
+        let found = BindingFailure::of(&refused, &status);
+        assert_eq!(found.reason, "All of it.");
+        assert_eq!(found.fix, "Choose other keys.");
     }
 
     #[test]

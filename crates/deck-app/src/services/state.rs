@@ -123,7 +123,15 @@ pub(crate) fn sentence(text: &str) -> String {
     let Some(first) = chars.next() else {
         return String::new();
     };
-    let mut result: String = first.to_uppercase().chain(chars).collect();
+    // Names that are written small stay so.
+    let mut result: String = if ["ffmpeg", "rizzy-deck"]
+        .iter()
+        .any(|name| text.starts_with(name))
+    {
+        text.to_owned()
+    } else {
+        first.to_uppercase().chain(chars).collect()
+    };
     if !result.ends_with(['.', '!', '?', '\u{2026}']) {
         result.push('.');
     }

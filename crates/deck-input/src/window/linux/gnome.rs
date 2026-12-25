@@ -71,20 +71,44 @@ impl Shell {
             .call_method(Some(SHELL), path, Some(interface), method, &())
     }
 
+    /// What `Introspect` says about every window.
+    fn introspect(&self) -> Result<HashMap<u64, Properties>> {
+        self.call(
+            "/org/gnome/Shell/Introspect",
+            "org.gnome.Shell.Introspect",
+            "GetWindows",
+        )
+        .and_then(|reply| reply.body().deserialize())
+        .map_err(|error| InputError::service("GNOME Shell", error))
+    }
+
+    /// What the extension "Window Calls" says about every window.
+    fn list(&self) -> Result<String> {
+        self.call(
+            "/org/gnome/Shell/Extensions/Windows",
+            "org.gnome.Shell.Extensions.Windows",
+            "List",
+        )
+        .and_then(|reply| reply.body().deserialize())
+        .map_err(|error| InputError::service("GNOME Shell", error))
+    }
+
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        match self.source {
+            Source::Introspect => Ok(all_introspected(&self.introspect()?)),
+            Source::WindowCalls => all_window_calls(&self.list()?),
+            Source::FocusedWindow => Err(InputError::unsupported(
+                "listing the open windows on GNOME",
+                "the extension \"Focused Window D-Bus\" only tells the focused one. \"Window \
+                 Calls\" (https://extensions.gnome.org/extension/4724/window-calls/) tells all",
+            )),
+        }
+    }
+
     fn current(&self) -> Result<Option<FocusedWindow>> {
         let service = |error: zbus::Error| InputError::service("GNOME Shell", error);
         match self.source {
-            Source::Introspect => {
-                let windows: HashMap<u64, HashMap<String, OwnedValue>> = self
-                    .call(
-                        "/org/gnome/Shell/Introspect",
-                        "org.gnome.Shell.Introspect",
-                        "GetWindows",
-                    )
-                    .and_then(|reply| reply.body().deserialize())
-                    .map_err(service)?;
-                Ok(introspected(&windows))
-            }
+            Source::Introspect => Ok(introspected(&self.introspect()?)),
             Source::FocusedWindow => {
                 let json: String = self
                     .call(
@@ -97,15 +121,7 @@ impl Shell {
                 focused_window(&json)
             }
             Source::WindowCalls => {
-                let json: String = self
-                    .call(
-                        "/org/gnome/Shell/Extensions/Windows",
-                        "org.gnome.Shell.Extensions.Windows",
-                        "List",
-                    )
-                    .and_then(|reply| reply.body().deserialize())
-                    .map_err(service)?;
-                let Some(mut window) = window_calls(&json)? else {
+                let Some(mut window) = window_calls(&self.list()?)? else {
                     return Ok(None);
                 };
                 if window.title.is_none() {
@@ -137,19 +153,37 @@ impl WindowWatcher for GnomeWatcher {
         self.0.current()
     }
 
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        self.0.windows()
+    }
+
     fn watch(&self) -> Result<WindowEvents> {
         let shell = self.0.clone();
         poll(INTERVAL, move || shell.current())
     }
 }
 
-fn introspected(windows: &HashMap<u64, HashMap<String, OwnedValue>>) -> Option<FocusedWindow> {
-    let window = windows.values().find(|window| {
+/// What `Introspect` says about a window.
+type Properties = HashMap<String, OwnedValue>;
+
+fn introspected(windows: &HashMap<u64, Properties>) -> Option<FocusedWindow> {
+    let has_focus = |window: &&Properties| {
         window
             .get("has-focus")
             .and_then(|value| bool::try_from(value).ok())
             .unwrap_or(false)
-    })?;
+    };
+    windows.values().find(has_focus).map(described)
+}
+
+/// Every window, in the order in which they were opened.
+fn all_introspected(windows: &HashMap<u64, Properties>) -> Vec<FocusedWindow> {
+    let mut ids: Vec<_> = windows.keys().collect();
+    ids.sort_unstable();
+    ids.into_iter().map(|id| described(&windows[id])).collect()
+}
+
+fn described(window: &Properties) -> FocusedWindow {
     let text = |key: &str| {
         window
             .get(key)
@@ -164,11 +198,11 @@ fn introspected(windows: &HashMap<u64, HashMap<String, OwnedValue>>) -> Option<F
         .map(|id| id.trim_end_matches(".desktop").to_owned())
         .filter(|id| !id.is_empty() && !id.starts_with("window:"))
         .or_else(|| text("wm-class"));
-    Some(with_process(
+    with_process(
         app_id.unwrap_or_default(),
         text("title").unwrap_or_default(),
         pid,
-    ))
+    )
 }
 
 /// A window as both extensions describe it.
@@ -212,6 +246,11 @@ fn window_calls(json: &str) -> Result<Option<ExtensionWindow>> {
     Ok(windows.into_iter().find(|window| window.focus))
 }
 
+fn all_window_calls(json: &str) -> Result<Vec<FocusedWindow>> {
+    let windows: Vec<ExtensionWindow> = serde_json::from_str(json).map_err(broken)?;
+    Ok(windows.into_iter().map(Into::into).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +274,9 @@ mod tests {
             (1, window("org.gnome.Nautilus.desktop", false)),
             (2, window("org.gnome.TextEditor.desktop", true)),
         ]);
+        let all = all_introspected(&windows);
+        let names: Vec<_> = all.iter().map(|window| &window.app_id[..]).collect();
+        assert_eq!(names, ["org.gnome.Nautilus", "org.gnome.TextEditor"]);
         let found = introspected(&windows).unwrap();
         assert_eq!(found.app_id, "org.gnome.TextEditor");
         assert_eq!(found.title, "Title");
@@ -252,6 +294,9 @@ mod tests {
         let list =
             r#"[{"wm_class":"a","id":1,"focus":false},{"wm_class":"b","id":2,"focus":true}]"#;
         assert_eq!(window_calls(list).unwrap().unwrap().id, 2);
+        let all = all_window_calls(list).unwrap();
+        let names: Vec<_> = all.iter().map(|window| &window.app_id[..]).collect();
+        assert_eq!(names, ["a", "b"]);
         assert!(window_calls("[]").unwrap().is_none());
         assert!(window_calls("nonsense").is_err());
     }

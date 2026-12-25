@@ -5,6 +5,7 @@ use crate::keys;
 use crate::services::{BindingId, BindingInfo, CaptureError, CaptureUpdate, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use deck_core::keys::Key;
+use deck_core::platform::Platform;
 use deck_core::shortcut::{Shortcut, Trigger};
 use deck_hotkeys::HotkeyError;
 use gpui_kit::base::TestSupportExt as _;
@@ -61,6 +62,10 @@ pub struct ShortcutField {
     own: Option<BindingId>,
     error: Option<SharedString>,
     shows_error: bool,
+    quiet: bool,
+    stops_when_taken: bool,
+    /// Keys that wait for an answer of the user, shown in place of the shortcut.
+    pending: Option<Shortcut>,
     focus: FocusHandle,
     /// Present while keys are recorded.
     recording: Option<Recording>,
@@ -76,6 +81,12 @@ struct Recording {
 impl EventEmitter<ShortcutFieldEvent> for ShortcutField {}
 
 impl ShortcutField {
+    /// The name of the hover group ([`InteractiveElement::group`]) of a row around a
+    /// [quiet](Self::quiet) field, which stands out more while the pointer is over that row.
+    pub const ROW: &'static str = "shortcut-row";
+    /// The space between the edge of the field and its content, in design pixels.
+    pub const INSET: f32 = 9.0;
+
     /// A field with this shortcut. The label says to screen readers what the shortcut is for.
     pub fn new(
         label: impl Into<SharedString>,
@@ -89,7 +100,11 @@ impl ShortcutField {
             own: None,
             error: None,
             shows_error: true,
-            focus: cx.focus_handle(),
+            quiet: false,
+            stops_when_taken: false,
+            pending: None,
+            // On the handle: an element that tracks one is no tab stop by itself.
+            focus: cx.focus_handle().tab_index(0).tab_stop(true),
             recording: None,
         }
     }
@@ -109,6 +124,23 @@ impl ShortcutField {
         self
     }
 
+    /// For a list in which most have no shortcut: those stay in the background, without an
+    /// outline, until the pointer is over the row (see [`Self::ROW`]). Everything ends at the
+    /// right edge, so that the rows line up.
+    #[must_use]
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    /// Ends the recording when something else has the keys, with [`ShortcutFieldEvent::Taken`] and
+    /// no error, for an owner that asks the user then: while it goes on, no key reaches a question.
+    #[must_use]
+    pub fn stops_when_taken(mut self) -> Self {
+        self.stops_when_taken = true;
+        self
+    }
+
     /// The shortcut shown.
     pub fn value(&self) -> Option<Shortcut> {
         self.value
@@ -118,6 +150,24 @@ impl ShortcutField {
     pub fn set_value(&mut self, value: Option<Shortcut>, cx: &mut Context<Self>) {
         self.value = value;
         self.stop_recording(cx);
+    }
+
+    /// Shows keys that are not the shortcut yet, while the owner asks the user about them. The next
+    /// recording ends that.
+    pub fn show_pending(&mut self, keys: Option<Shortcut>, cx: &mut Context<Self>) {
+        if self.pending != keys {
+            self.pending = keys;
+            cx.notify();
+        }
+    }
+
+    /// How to leave the recording, while there is one, for the owner to show beside the field.
+    pub fn hint(&self) -> Option<&'static str> {
+        self.is_recording().then_some(if self.value.is_some() {
+            "Esc cancels, Backspace removes"
+        } else {
+            "Esc cancels"
+        })
     }
 
     /// What is wrong with the keys that were pressed last.
@@ -140,6 +190,7 @@ impl ShortcutField {
     /// the field loses the focus.
     pub fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.pending = None;
         self.focus.focus(window, cx);
         let field = cx.weak_entity();
         let handle = window.window_handle();
@@ -202,6 +253,10 @@ impl ShortcutField {
             Recorded::Clear => self.change(None, cx),
             Recorded::Shortcut(shortcut) => {
                 if let Some(problem) = self.problem_with(shortcut, cx) {
+                    if self.stops_when_taken && shortcut.is_valid_global().is_ok() {
+                        self.stop_recording(cx);
+                        return;
+                    }
                     self.error = Some(problem.into());
                     // The service records one shortcut at a time.
                     if self.is_global() {
@@ -231,7 +286,7 @@ impl ShortcutField {
     fn problem_with(&self, shortcut: Shortcut, cx: &mut Context<Self>) -> Option<String> {
         // Such a key would be taken from every other application.
         if let Err(error) = shortcut.is_valid_global() {
-            return Some(format!("{error}."));
+            return Some(keys::why_not_global(error, Platform::current()));
         }
         if self.value == Some(shortcut) {
             return None;
@@ -252,29 +307,36 @@ impl Focusable for ShortcutField {
 }
 
 impl Render for ShortcutField {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens();
-        let (label, shortcut) = (self.label.clone(), self.value);
+        let (label, shortcut) = (self.label.clone(), self.pending.or(self.value));
         let recording = self.is_recording();
+        let is_faint = self.quiet && shortcut.is_none() && !recording;
+        let is_focused = self.focus.is_focused(window);
         let (hovered, pressed) = (tokens.pressed, tokens.selected);
         let field = div()
             .flex()
             .items_center()
             .gap(u(4.0))
-            .when(shortcut.is_some() && !recording, |this| {
-                this.child(
-                    Button::new("clear")
-                        .ghost()
-                        .small()
-                        .icon(icon("x", 14.0, tokens.text_secondary))
-                        .tooltip("Remove shortcut")
-                        .accessibility_label(format!("Remove the shortcut for {label}"))
-                        .on_click(cx.listener(|field, _, _, cx| {
-                            field.error = None;
-                            field.change(None, cx);
-                        })),
-                )
-            })
+            .when(
+                shortcut.is_some() && self.pending.is_none() && !recording,
+                |this| {
+                    this.child(
+                        Button::new("clear")
+                            .ghost()
+                            .small()
+                            .icon(icon("x", 14.0, tokens.text_secondary))
+                            .tooltip("Remove shortcut")
+                            .accessibility_label(format!("Remove the shortcut for {label}"))
+                            .on_click(cx.listener(|field, _, window, cx| {
+                                // This button goes away, and must not take the keyboard with it.
+                                field.focus.focus(window, cx);
+                                field.error = None;
+                                field.change(None, cx);
+                            })),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("record")
@@ -285,22 +347,40 @@ impl Render for ShortcutField {
                     })
                     .test_support()
                     .track_focus(&self.focus)
-                    .tab_index(0)
                     .h(u(32.0))
                     .min_w(u(136.0))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .px(u(8.0))
+                    .map(|this| {
+                        if self.quiet {
+                            this.justify_end()
+                        } else {
+                            this.justify_center()
+                        }
+                    })
+                    // With the border.
+                    .px(u(Self::INSET - 1.0))
                     .rounded(px(radius::CONTROL))
                     .border_1()
                     .border_color(if recording {
                         tokens.accent
+                    } else if is_faint && !is_focused {
+                        tokens.outline.opacity(0.0)
                     } else {
                         tokens.outline
                     })
                     .text_size(u(text::BODY))
-                    .text_color(tokens.text_secondary)
+                    .text_color(if is_faint && !is_focused {
+                        tokens.text_tertiary
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .when(is_faint && !is_focused, |this| {
+                        let (outline, color) = (tokens.outline, tokens.text_secondary);
+                        this.group_hover(Self::ROW, |style| {
+                            style.border_color(outline).text_color(color)
+                        })
+                    })
                     .when(!recording, |this| {
                         this.hover(|style| style.bg(hovered))
                             .active(|style| style.bg(pressed))
@@ -316,6 +396,8 @@ impl Render for ShortcutField {
                     })),
             );
         let error = self.error.clone().filter(|_| self.shows_error);
+        let hint = (self.hint()).filter(|_| self.shows_error && error.is_none());
+        let hint_color = tokens.text_tertiary;
         div()
             .flex()
             .flex_col()
@@ -332,6 +414,14 @@ impl Render for ShortcutField {
                         .text_size(u(text::SMALL))
                         .text_color(tokens.danger)
                         .child(error),
+                )
+            })
+            .when_some(hint, |this, hint| {
+                this.child(
+                    div()
+                        .text_size(u(text::SMALL))
+                        .text_color(hint_color)
+                        .child(hint),
                 )
             })
     }

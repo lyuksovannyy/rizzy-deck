@@ -58,6 +58,11 @@ pub struct RecorderState {
     pub marks: usize,
     /// Recordings that have been stopped and are being completed.
     pub finishing: usize,
+    /// The folders these are in. Nobody may delete them yet.
+    pub finishing_folders: Vec<PathBuf>,
+    /// The size and frame rate of the running recording of the program. A scene with others is
+    /// fitted into it until the recording ends.
+    pub format: Option<(CanvasSize, FrameRate)>,
     /// Free bytes where recordings go.
     pub disk_free: Option<u64>,
     /// Instant replay.

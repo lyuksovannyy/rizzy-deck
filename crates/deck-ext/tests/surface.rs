@@ -104,7 +104,7 @@ fn host(root: &tempfile::TempDir) -> ExtensionHost {
     ExtensionHost::new(
         &Paths::with_root(root.path()),
         CommandRegistry::new(),
-        &[color_tools::BUILT_IN, FRAGILE],
+        &[color_tools::BUILT_IN, FRAGILE, WIDE],
     )
     .unwrap()
 }
@@ -124,6 +124,7 @@ fn surfaces() {
     a_page_that_does_not_exist_is_an_error(&mut cx);
     a_surface_is_nobody_who_listens(&mut cx);
     a_panic_of_a_built_in_page_is_an_error(&mut cx);
+    it_is_as_large_as_the_app_is_drawn(&mut cx);
     #[cfg(feature = "tsx")]
     {
         it_survives_an_extension_that_stops_and_starts_again(&mut cx);
@@ -154,6 +155,43 @@ const FRAGILE: BuiltIn = BuiltIn {
            { "id": "a", "title": "Copy", "action": { "type": "copy", "text": "x" } }] } }"#,
 };
 
+mod wide {
+    use nsh_core::prelude::*;
+
+    /// Tells through a panic that it has little room.
+    #[component]
+    pub fn Wide() -> impl IntoElement {
+        effect(|| {
+            let width = f32::from(nsh_core::element::window().width);
+            assert!(width > 500.0, "no more than {width} points");
+        });
+        text("Hello")
+    }
+}
+
+const WIDE: BuiltIn = BuiltIn {
+    root: nsh_core::element::Root::of::<wide::Wide>,
+    manifest: r#"{ "manifest_version": 1, "id": "wide", "name": "Wide", "version": "1.0.0",
+         "entry": "wide.tsx", "pages": [{ "id": "main", "title": "Wide" }] }"#,
+};
+
+fn it_is_as_large_as_the_app_is_drawn(cx: &mut HeadlessAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let host = host(&root);
+    let mut f = show(cx, &host, Target::page("wide", "main"));
+    f.wait("start", ExtensionSurface::is_running);
+    // Half as large again leaves two thirds of the 600 points.
+    f.cx.update(|cx| {
+        gpui_kit::component::Theme::global_mut(cx).font_size = px(24.);
+        cx.refresh_windows();
+    });
+    f.wait("less room", |s| {
+        s.error()
+            .is_some_and(|e| e.contains("no more than 400 points"))
+    });
+    f.cx.update(|cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16.));
+}
+
 fn a_surface_is_nobody_who_listens(cx: &mut HeadlessAppContext) {
     let root = tempfile::tempdir().unwrap();
     let host = host(&root);
@@ -175,6 +213,12 @@ fn a_panic_of_a_built_in_page_is_an_error(cx: &mut HeadlessAppContext) {
     });
     f.reload();
     f.wait("the start", ExtensionSurface::is_running);
+    // An old error is not the reason any more once the extension is off.
+    f.wait("the error", |s| s.error().is_some());
+    host.disable("fragile").unwrap();
+    f.wait("the other reason", |s| {
+        s.error().is_some_and(|e| e.contains("not enabled"))
+    });
 }
 
 fn it_follows_its_extension_being_disabled_and_enabled(cx: &mut HeadlessAppContext) {

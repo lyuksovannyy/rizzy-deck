@@ -307,7 +307,11 @@ struct Keys {
     capture: Option<Sender<Result<Shortcut, HotkeyError>>>,
     /// The ids whose keys are down.
     held: BTreeSet<String>,
+    change: Option<StatusChange>,
+    settings_opened: usize,
 }
+
+type StatusChange = Box<dyn Fn(&mut HotkeyStatus) + Send>;
 
 /// Global shortcuts that a test presses. Clones share them.
 #[derive(Clone, Default)]
@@ -340,6 +344,21 @@ impl FakeKeys {
     /// Makes the system refuse a shortcut from now on.
     pub fn refuse(&self, shortcut: Shortcut) {
         lock(&self.keys).refused.push(shortcut);
+    }
+
+    /// Lets the system report something else than that all is well: `change` edits the status
+    /// from now on.
+    pub fn report(&self, change: impl Fn(&mut HotkeyStatus) + Send + 'static) {
+        lock(&self.keys).change = Some(Box::new(change));
+        // Which binding it names does not matter: whoever hears it asks for the whole status.
+        let any = Shortcut::new(Modifiers::NONE, deck_core::keys::Key::F13);
+        self.statuses
+            .publish(active(&HotkeySpec::new("any", any, "")));
+    }
+
+    /// How often the desktop's settings were opened.
+    pub fn settings_opened(&self) -> usize {
+        lock(&self.keys).settings_opened
     }
 
     /// Presses the keys of this shortcut.
@@ -423,27 +442,16 @@ impl GlobalKeys for FakeKeys {
     }
 
     fn status(&self) -> HotkeyStatus {
-        let bindings = lock(&self.keys)
-            .bound
-            .iter()
-            .map(|spec| BindingStatus {
-                id: spec.id.clone(),
-                description: spec.description.clone(),
-                shortcut: spec.shortcut,
-                effective_text: None,
-                effective: Some(spec.shortcut),
-                state: BindingState::Active,
-                backend: None,
-                consumed: true,
-                reason: String::new(),
-                attempts: Vec::new(),
-            })
-            .collect();
-        HotkeyStatus {
-            bindings,
+        let keys = lock(&self.keys);
+        let mut status = HotkeyStatus {
+            bindings: keys.bound.iter().map(active).collect(),
             backends: Vec::new(),
             capture_problem: None,
+        };
+        if let Some(change) = &keys.change {
+            change(&mut status);
         }
+        status
     }
 
     fn status_changes(&self) -> Receiver<BindingStatus> {
@@ -473,6 +481,23 @@ impl GlobalKeys for FakeKeys {
     }
 
     fn open_desktop_settings(&self) -> Result<(), HotkeyError> {
+        lock(&self.keys).settings_opened += 1;
         Ok(())
+    }
+}
+
+/// A shortcut that works.
+fn active(spec: &HotkeySpec) -> BindingStatus {
+    BindingStatus {
+        id: spec.id.clone(),
+        description: spec.description.clone(),
+        shortcut: spec.shortcut,
+        effective_text: None,
+        effective: Some(spec.shortcut),
+        state: BindingState::Active,
+        backend: None,
+        consumed: true,
+        reason: String::new(),
+        attempts: Vec::new(),
     }
 }

@@ -2,12 +2,14 @@
 
 use super::{APP_ID, Shell, Slot};
 use crate::mod_key;
+use crate::pages::shortcuts::{self, Indicator, Welcome, WelcomeDone};
 use crate::pages::{self, FOOTER_PAGES, OpenedPage, PageEntry};
 use crate::services::{Request, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, icon};
 use gpui_kit::base::Root;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -74,15 +76,26 @@ pub struct MainWindow {
     /// The pages that were opened. They stay, so that going back finds them as they were.
     views: HashMap<&'static str, OpenedPage>,
     focus: FocusHandle,
+    /// Leads to the diagnostics when something is wrong.
+    problems: Entity<Indicator>,
+    /// Scrolls the pages of the sidebar.
+    sidebar: ScrollHandle,
+    /// In place of the page until the user closes it, which any page that opens does, too.
+    welcome: Option<Entity<Welcome>>,
 }
 
 impl MainWindow {
     /// The window's view, at a page.
     pub fn new(page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let problems = cx.new(Indicator::new);
+        cx.observe(&problems, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             page: page.id,
             views: HashMap::new(),
             focus: cx.focus_handle(),
+            problems,
+            sidebar: ScrollHandle::new(),
+            welcome: None,
         };
         let mut least = min_size(cx);
         cx.observe_global_in::<Theme>(window, move |_, window, cx| {
@@ -99,12 +112,38 @@ impl MainWindow {
             }
         })
         .detach();
-        this.open(page, window, cx);
+        // Whoever asked for a page gets that one, and the welcome another time.
+        if shortcuts::welcome_is_due(cx) && !super::take_direct(cx) {
+            this.greet(page, window, cx);
+        } else {
+            this.open(page, window, cx);
+        }
         this
+    }
+
+    /// Shows the welcome, and the page after it.
+    fn greet(&mut self, page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let welcome = cx.new(|cx| Welcome::new(page.title, window, cx));
+        welcome.read(cx).initial_focus().focus(window, cx);
+        cx.subscribe_in(
+            &welcome,
+            window,
+            move |this, _, _: &WelcomeDone, window, cx| {
+                this.open(page, window, cx);
+            },
+        )
+        .detach();
+        self.welcome = Some(welcome);
+        if cx.has_global::<Shell>() {
+            cx.global_mut::<Shell>().greeted = true;
+        }
     }
 
     /// Shows a page.
     pub fn open(&mut self, page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.take().is_some() {
+            shortcuts::close_welcome(cx);
+        }
         let last = std::mem::replace(&mut self.page, page.id);
         let is_new = !self.views.contains_key(page.id);
         if last != page.id
@@ -132,6 +171,12 @@ impl MainWindow {
     /// The view of the page shown.
     pub fn current_view(&self) -> Option<AnyView> {
         self.views.get(self.page).map(|page| page.view.clone())
+    }
+
+    /// Whether the welcome is in place of the page.
+    #[cfg(test)]
+    pub(super) fn is_greeting(&self) -> bool {
+        self.welcome.is_some()
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -187,6 +232,10 @@ impl MainWindow {
                         }
                     }),
             );
+        let shortcuts_page = <shortcuts::ShortcutsPage as pages::Page>::ID;
+        let in_diagnostics = self.page == shortcuts_page
+            && self.welcome.is_none()
+            && self.problems.read(cx).is_open(cx);
         let row = |page: &'static PageEntry| {
             ListRow::new(SharedString::from(format!("page-{}", page.id)), page.title)
                 .icon(page.icon)
@@ -194,7 +243,7 @@ impl MainWindow {
                 .compact(compact)
                 .role(Role::Tab)
                 .tab_stop()
-                .selected(page.id == self.page)
+                .selected(page.id == self.page && self.welcome.is_none() && !in_diagnostics)
                 .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx)))
         };
         let (top, bottom) = pages::all().split_at(pages::all().len() - FOOTER_PAGES);
@@ -203,17 +252,44 @@ impl MainWindow {
             .role(Role::TabList)
             .aria_label("Pages")
             .w(u(width))
-            .overflow_y_scroll()
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .gap(u(2.0))
-            .p(u(8.0))
-            .child(div().flex_none().pb(u(8.0)).child(search))
-            .children(top.iter().map(row))
-            .child(div().flex_1())
-            .children(bottom.iter().map(row))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        div()
+                            .id("pages")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar)
+                            .flex()
+                            .flex_col()
+                            .gap(u(2.0))
+                            .p(u(8.0))
+                            .child(div().flex_none().pb(u(8.0)).child(search))
+                            .children(top.iter().map(row)),
+                    )
+                    .vertical_scrollbar(&self.sidebar),
+            )
+            // Always in sight, however low the window is.
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(u(2.0))
+                    .p(u(8.0))
+                    .children(
+                        (self.problems.read(cx).row(compact, cx))
+                            .map(|row| row.selected(in_diagnostics)),
+                    )
+                    .children(bottom.iter().map(row)),
+            )
     }
 }
 
@@ -251,7 +327,10 @@ impl Render for MainWindow {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .children(self.current_view()),
+                            .map(|this| match &self.welcome {
+                                Some(welcome) => this.child(welcome.clone()),
+                                None => this.children(self.current_view()),
+                            }),
                     ),
             )
     }
@@ -341,7 +420,11 @@ pub(super) fn hide(cx: &mut App) {
 }
 
 /// Closes the main window the way its close button does.
-fn close(window: &mut Window, cx: &mut App) {
+pub(super) fn close(window: &mut Window, cx: &mut App) {
+    // Closing the window is one way to be done with the welcome.
+    if cx.global::<Shell>().greeted && shortcuts::welcome_is_due(cx) {
+        shortcuts::close_welcome(cx);
+    }
     cx.global_mut::<Shell>().main = Slot::Closed;
     remember_and_remove(window, cx);
     super::main_window_closed(cx);

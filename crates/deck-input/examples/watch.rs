@@ -1,4 +1,4 @@
-//! Prints the focused window whenever it changes, for a number of seconds (10 by default).
+//! Prints the open windows, and then the focused window whenever it changes, for a number of seconds (10 by default).
 //!
 //! `cargo run -p deck-input --example watch -- 30`
 
@@ -14,6 +14,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         watcher.backend(),
         started.elapsed()
     );
+    match watcher.windows() {
+        Ok(windows) => println!("open: {windows:#?}"),
+        Err(error) => println!("{error}"),
+    }
     let events = watcher.watch()?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while let Ok(window) = events.recv_deadline(deadline) {

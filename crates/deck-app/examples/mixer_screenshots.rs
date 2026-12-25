@@ -1,0 +1,483 @@
+//! Renders the states of the Mixer page to PNG files without opening a window.
+//!
+//! ```sh
+//! cargo run -p rizzy-deck --example mixer_screenshots -- docs/screenshots
+//! ```
+//!
+//! The services are the application's own. The audio devices and the applications that play are
+//! made up: the inputs produce tones that rise and fall, and the outputs swallow what they get.
+//! With `--measure` it prints what a frame costs with twelve channels instead.
+
+#[path = "../tests/support/sound.rs"]
+mod sound;
+
+use deck_audio::{ChannelConfig, Meter, Meters, MixId};
+use deck_core::accent::Accent;
+use deck_core::settings::{Appearance, Theme};
+use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
+use deck_routing::{DeviceRef, Direction, MatchField, RouteMode, RoutingConfig, RoutingRule};
+use gpui_kit::base::Root;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, px, size,
+};
+use rizzy_deck::assets::Assets;
+use rizzy_deck::pages;
+use rizzy_deck::pages::mixer::effects::EffectsView;
+use rizzy_deck::pages::mixer::voice::VoiceChanger;
+use rizzy_deck::pages::mixer::{MixerPage, Tab};
+use rizzy_deck::services::headless::{FakeSound, Headless};
+use rizzy_deck::services::{Backends, ChainTarget, OnConflict, Services};
+use rizzy_deck::shell::MainWindow;
+use sound::{FakeAudio, fill_mixer};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
+
+const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
+
+struct Studio {
+    cx: HeadlessAppContext,
+    app: Headless,
+    out: PathBuf,
+}
+
+fn context() -> HeadlessAppContext {
+    let cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx
+}
+
+impl Studio {
+    /// An application with these back ends in a folder of its own.
+    fn open(folder: &Path, out: &Path, works: bool) -> Result<(Self, FakeSound)> {
+        let mut app = Headless::prepare(folder)?;
+        let system = FakeSound::default();
+        let apps = system.clone();
+        let backends = Backends {
+            routing: Some(Arc::new(move || Ok(Arc::new(apps.clone())))),
+            audio: Some(Arc::new(move || match works {
+                true => Ok(Box::new(FakeAudio)),
+                false => Err(sound::no_audio()),
+            })),
+            ..app.backends()
+        };
+        app.run(backends)?;
+        let mut cx = context();
+        let (services, requests) = (app.services.clone(), app.requests.clone());
+        cx.update(|cx| rizzy_deck::app::install(services, requests, cx));
+        let studio = Self {
+            cx,
+            app,
+            out: out.to_owned(),
+        };
+        studio.wear(Accent::Green, Theme::Dark, 1.0)?;
+        Ok((studio, system))
+    }
+
+    fn wear(&self, accent: Accent, theme: Theme, ui_scale: f64) -> Result<()> {
+        self.app.services.settings.set(&Appearance {
+            theme,
+            accent,
+            ui_scale,
+            glass: false,
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+
+    /// Lets the threads of the services work for a while.
+    fn wait(&mut self, time: Duration) {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            self.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn window(&mut self, size: Size<Pixels>) -> Result<(Entity<MixerPage>, AnyWindowHandle)> {
+        let entry = pages::find("mixer").ok_or("no mixer page")?;
+        let mut main = None;
+        let window = self.cx.open_window(size, |window, cx| {
+            let view = cx.new(|cx| MainWindow::new(entry, window, cx));
+            main = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })?;
+        let main = main.ok_or("the window has no view")?;
+        let page = self.cx.update(|cx| main.read(cx).current_view());
+        let page = page.ok_or("no page")?.downcast::<MixerPage>();
+        Ok((page.map_err(|_| "another page")?, window.into()))
+    }
+
+    fn shoot(&mut self, window: AnyWindowHandle, name: &str) -> Result<()> {
+        self.wait(Duration::from_millis(700));
+        let image = self.cx.capture_screenshot(window)?;
+        let path = self.out.join(format!("mixer-{name}.png"));
+        image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(image.width(), image.height(), image.into_raw())
+                .ok_or("not an image")?,
+        )
+        .into_rgb8()
+        .save(&path)?;
+        println!("{}", path.display());
+        Ok(())
+    }
+
+    /// Shows the effects of a channel, with the second one chosen.
+    fn open_effects(
+        &mut self,
+        page: &Entity<MixerPage>,
+        window: AnyWindowHandle,
+        target: ChainTarget,
+    ) -> Result<Entity<EffectsView>> {
+        let second = self
+            .app
+            .services
+            .audio
+            .with_chain(target, |chain| chain.nodes().get(1).map(|node| node.id))?;
+        let effects = self.cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.open_effects(target, window, cx);
+                page.effects().cloned()
+            })
+        })?;
+        let effects = effects.ok_or("no effects")?;
+        effects.update(&mut self.cx, |effects, cx| effects.select(second, cx));
+        Ok(effects)
+    }
+
+    fn close(&mut self, window: AnyWindowHandle) -> Result<()> {
+        self.cx
+            .update_window(window, |_, window, _| window.remove_window())?;
+        self.cx.run_until_parked();
+        Ok(())
+    }
+}
+
+fn main() -> Result<()> {
+    let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let measured = arguments.iter().any(|argument| argument == "--measure");
+    arguments.retain(|argument| argument != "--measure");
+    let mut arguments = arguments.into_iter();
+    let out = PathBuf::from(
+        arguments
+            .next()
+            .unwrap_or_else(|| "docs/screenshots".into()),
+    );
+    std::fs::create_dir_all(&out)?;
+    let folder = tempfile::tempdir()?;
+    if measured {
+        return measure(folder.path(), &out);
+    }
+
+    let (mut studio, system) = Studio::open(&folder.path().join("full"), &out, true)?;
+    system.play("Spotify");
+    system.play("Firefox");
+    system.play("Celeste");
+    system.record("OBS Studio");
+    fill_mixer(&studio.app.services)?;
+    route_applications(&mut studio)?;
+    // Paused: it is connected to nothing.
+    system.play("Podcast Player");
+    let (page, window) = studio.window(WINDOW)?;
+    studio.shoot(window, "channels")?;
+    page.update(&mut studio.cx, |page, cx| {
+        page.open_tab(Tab::Applications, cx)
+    });
+    studio.shoot(window, "apps")?;
+    page.update(&mut studio.cx, |page, cx| {
+        page.open_tab(Tab::Voice, cx);
+        page.voice().update(cx, |voice, cx| voice.apply(10, cx));
+    });
+    studio.shoot(window, "voice")?;
+    bind_voices(&studio.app.services)?;
+    studio.shoot(window, "voice-shortcuts")?;
+    fill_chain(&studio.app.services)?;
+    let microphone = find_channel(&studio.app.services, "Microphone")?;
+    let effects = studio.open_effects(&page, window, microphone)?;
+    studio.shoot(window, "effects")?;
+    let second = studio.app.services.audio.with_chain(microphone, |chain| {
+        let mut nodes = chain.nodes().iter();
+        nodes
+            .find(|node| node.config.kind() == EffectKind::ParametricEq)
+            .map(|node| node.id)
+    })?;
+    effects.update(&mut studio.cx, |effects, cx| effects.select(second, cx));
+    studio.shoot(window, "equalizer")?;
+    studio.cx.update_window(window, |_, window, cx| {
+        effects.update(cx, |effects, cx| effects.open_catalog(window, cx));
+    })?;
+    studio.shoot(window, "catalog")?;
+    studio.open_effects(&page, window, ChainTarget::Mix(MixId::Stream))?;
+    studio.shoot(window, "effects-empty")?;
+    studio.close(window)?;
+    // Only one view at a time gets the spectrum.
+    drop((page, effects));
+
+    let (_page, window) = studio.window(size(px(820.0), px(520.0)))?;
+    studio.shoot(window, "small")?;
+    studio.close(window)?;
+
+    // About 350 design pixels for the page.
+    let narrow = size(px(406.0), px(720.0));
+    let (page, window) = studio.window(narrow)?;
+    studio.shoot(window, "narrow")?;
+    page.update(&mut studio.cx, |page, cx| {
+        page.open_tab(Tab::Applications, cx)
+    });
+    studio.shoot(window, "narrow-apps")?;
+    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Voice, cx));
+    studio.shoot(window, "narrow-voice")?;
+    let effects = studio.open_effects(&page, window, microphone)?;
+    effects.update(&mut studio.cx, |effects, cx| effects.select(second, cx));
+    studio.shoot(window, "narrow-effects")?;
+    studio.close(window)?;
+    drop((page, effects));
+
+    studio.wear(Accent::Orange, Theme::Light, 1.0)?;
+    let (page, window) = studio.window(WINDOW)?;
+    studio.shoot(window, "orange-light")?;
+    studio.wear(Accent::Purple, Theme::Dark, 1.0)?;
+    let effects = studio.open_effects(&page, window, microphone)?;
+    effects.update(&mut studio.cx, |effects, cx| effects.select(second, cx));
+    studio.shoot(window, "purple")?;
+    studio.close(window)?;
+    drop((page, effects));
+
+    // What is hard: many channels, long names, silence, and the accent that warnings have too.
+    crowd(&studio.app.services)?;
+    studio.wear(Accent::Red, Theme::Dark, 1.0)?;
+    let (_page, window) = studio.window(WINDOW)?;
+    studio.shoot(window, "crowded")?;
+    studio.close(window)?;
+
+    let (mut studio, _) = Studio::open(&folder.path().join("empty"), &out, true)?;
+    studio
+        .app
+        .services
+        .settings
+        .update(|routing: &mut RoutingConfig| {
+            routing.channels.clear();
+        })?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        studio.wait(Duration::from_millis(50));
+        let config = studio.app.services.audio.config()?;
+        for channel in &config.channels {
+            // The one of the soundpad stays.
+            let _ = studio.app.services.audio.remove_channel(channel.id);
+        }
+    }
+    let (_page, window) = studio.window(WINDOW)?;
+    studio.shoot(window, "empty")?;
+    studio.close(window)?;
+
+    let (mut studio, _) = Studio::open(&folder.path().join("broken"), &out, false)?;
+    let (_page, window) = studio.window(WINDOW)?;
+    studio.shoot(window, "unavailable")?;
+    studio.close(window)?;
+    Ok(())
+}
+
+fn find_channel(services: &Services, name: &str) -> Result<ChainTarget> {
+    let channels = services.audio.config()?.channels;
+    let channel = channels.iter().find(|channel| channel.name == name);
+    let channel = channel.ok_or(format!("no {name}"))?;
+    Ok(ChainTarget::Channel(channel.id))
+}
+
+/// Puts the applications where somebody would, and keeps one of them there.
+fn route_applications(studio: &mut Studio) -> Result<()> {
+    let services = studio.app.services.clone();
+    studio.wait(Duration::from_millis(500));
+    let graph = services
+        .routing
+        .with_router(|router| router.backend().graph())?;
+    for (app, device) in [
+        ("Spotify", DeviceRef::Channel("music".into())),
+        ("Firefox", DeviceRef::Channel("browser".into())),
+        ("Celeste", DeviceRef::Channel("game".into())),
+        ("OBS Studio", DeviceRef::Microphone),
+    ] {
+        let streams = graph.nodes.values().filter(|node| node.app.name == app);
+        for stream in streams.map(|node| node.id) {
+            services
+                .routing
+                .with_router(|router| router.move_stream(stream, Some(&device)))??;
+        }
+    }
+    services.settings.update(|routing: &mut RoutingConfig| {
+        routing.rules.push(RoutingRule {
+            enabled: true,
+            direction: Direction::Playback,
+            field: MatchField::App,
+            pattern: "Spotify".into(),
+            mode: RouteMode::Move,
+            target: DeviceRef::Channel("music".into()),
+        });
+    })?;
+    Ok(())
+}
+
+/// Shortcuts for some of the voices, short and long.
+fn bind_voices(services: &Services) -> Result<()> {
+    for (voice, shortcut) in [("Robot", "Ctrl+1"), ("Alien Queen", "Ctrl+Alt+Shift+F11")] {
+        let command = VoiceChanger::command(voice);
+        (services.shortcuts).bind(&command, Some(shortcut.parse()?), OnConflict::Refuse)?;
+    }
+    Ok(())
+}
+
+/// Twelve channels: one with a long name, one silent, one alone, and one that is too loud.
+fn crowd(services: &Services) -> Result<()> {
+    let mixer = services.audio.mixer()?;
+    let mut names = [
+        "Friends in the living room",
+        "Guitar",
+        "Synthesizer",
+        "Line In",
+    ]
+    .into_iter();
+    while mixer.config().channels.len() < 12 {
+        let name = names.next().unwrap_or("Extra");
+        mixer.add_channel(ChannelConfig::new(name, sound::tone(440.0, -20.0)))?;
+    }
+    for channel in mixer.config().channels {
+        match channel.name.as_str() {
+            "Guitar" => mixer.set_source(channel.id, sound::tone(330.0, 6.0))?,
+            "Friends in the living room" => {
+                // Before the others, to be seen without scrolling.
+                mixer.move_channel(channel.id, 1)?;
+            }
+            "Game" => {
+                for mix in MixId::ALL {
+                    mixer.set_send_muted(channel.id, mix, true)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let guitar = mixer.config().channels;
+    if let Some(guitar) = guitar.iter().find(|channel| channel.name == "Guitar") {
+        mixer.move_channel(guitar.id, 2)?;
+        mixer.set_solo(guitar.id, true)?;
+    }
+    Ok(())
+}
+
+/// What a frame costs while twelve channels sound.
+fn measure(folder: &Path, out: &Path) -> Result<()> {
+    const FRAMES: u32 = 600;
+    let (mut studio, _) = Studio::open(folder, out, true)?;
+    fill_mixer(&studio.app.services)?;
+    let mixer = studio.app.services.audio.mixer()?;
+    for number in mixer.config().channels.len()..12 {
+        mixer.add_channel(ChannelConfig::new(
+            format!("Extra {number}"),
+            sound::tone(440.0, -20.0),
+        ))?;
+    }
+    let (page, window) = studio.window(size(px(1320.0), px(720.0)))?;
+    studio.wait(Duration::from_millis(700));
+    let channels = page.read_with(&studio.cx, |page, _| page.channels().clone());
+    // Its own levels from here on, so that every frame has something to move.
+    channels.update(&mut studio.cx, |channels, cx| channels.set_live(false, cx));
+    let ids: Vec<_> = mixer.config().channels.iter().map(|c| c.id).collect();
+    println!("{} channels, {FRAMES} frames each", ids.len());
+    let renders = |studio: &Studio| {
+        page.read_with(&studio.cx, |page, cx| {
+            let channels = channels.read(cx);
+            let strips = channels.strips().iter();
+            let strips = strips.map(|strip| strip.read(cx).renders).sum::<usize>();
+            (page.renders, channels.renders, strips)
+        })
+    };
+    for (what, whole) in [("only the meters", false), ("everything", true)] {
+        let before = renders(&studio);
+        let mut times = Vec::new();
+        for frame in 0..FRAMES {
+            let peak = |channel: usize| {
+                let wave = (frame as f32 * 0.3 + channel as f32).sin();
+                0.3 + 0.25 * wave
+            };
+            let level = |channel| Meter {
+                peak: [peak(channel), peak(channel + 3)],
+                rms: [peak(channel) * 0.6, peak(channel + 3) * 0.6],
+                ..Default::default()
+            };
+            let levels = Arc::new(Meters {
+                channels: (ids.iter().enumerate())
+                    .map(|(index, id)| (*id, level(index)))
+                    .collect(),
+                monitor: level(20),
+                stream: level(21),
+            });
+            let now = Instant::now() + Duration::from_millis(33) * frame;
+            let start = Instant::now();
+            channels.update(&mut studio.cx, |channels, cx| {
+                channels.follow(&levels, now, cx);
+            });
+            studio.cx.update_window(window, |_, window, cx| {
+                if whole {
+                    window.refresh();
+                }
+                window.draw(cx).clear(cx);
+            })?;
+            times.push(start.elapsed());
+        }
+        let after = renders(&studio);
+        times.sort();
+        let mean = times.iter().sum::<Duration>() / FRAMES;
+        println!(
+            "{what}: mean {mean:?}, median {:?}, 99th percentile {:?}; \
+             drawn again: page {}, list {}, strips {}",
+            times[times.len() / 2],
+            times[times.len() * 99 / 100],
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+        );
+    }
+    Ok(())
+}
+
+/// A chain as somebody with a microphone would build it.
+fn fill_chain(services: &Services) -> Result<()> {
+    let target = find_channel(services, "Microphone")?;
+    let equalizer = ParametricEqParams {
+        bands: vec![
+            EqBand::high_pass(80.0),
+            EqBand::bell(240.0, -4.0, 1.2),
+            EqBand::bell(3200.0, 5.0, 0.9),
+            EqBand::high_shelf(9000.0, 3.5),
+        ],
+        ..Default::default()
+    };
+    let slots: Vec<ChainSlot> = vec![
+        EffectKind::NoiseSuppression.default_config().into(),
+        EffectConfig::Compressor(CompressorParams {
+            threshold_db: -30.0,
+            ..Default::default()
+        })
+        .into(),
+        EffectConfig::ParametricEq(equalizer).into(),
+        ChainSlot {
+            effect: EffectKind::DeEsser.default_config(),
+            bypassed: true,
+        },
+        EffectKind::Limiter.default_config().into(),
+    ];
+    services.audio.with_chain(target, |chain| {
+        for (index, slot) in slots.into_iter().enumerate() {
+            chain.insert(index, slot)?;
+        }
+        Ok::<_, deck_dsp::ChainError>(())
+    })??;
+    Ok(())
+}

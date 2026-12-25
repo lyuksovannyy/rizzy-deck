@@ -85,6 +85,12 @@ pub trait InputSimulator: Send {
     /// Fractions scroll smoothly where the system can and add up to whole notches where it cannot.
     fn scroll(&mut self, dx: f64, dy: f64) -> Result<()>;
 
+    /// Where the pointer is, from the top left corner of a display: what brings it back there with
+    /// [`Self::move_abs`] and [`Position::Pixels`]. May take some milliseconds.
+    fn pointer(&mut self, display: &DisplaySelector) -> Result<Point> {
+        from_corner(&display::displays()?, display, crate::pointer_position()?)
+    }
+
     /// The keys that are held, oldest first.
     fn held_keys(&self) -> &[Key];
 
@@ -115,6 +121,10 @@ pub trait Backend: Send {
     /// The displays that [`Self::move_to`] works with.
     fn displays(&mut self) -> Result<Vec<Display>> {
         display::displays()
+    }
+    /// Where the pointer is, in the coordinates of [`Display::rect`].
+    fn pointer(&mut self) -> Result<Point> {
+        crate::pointer_position()
     }
 }
 
@@ -481,6 +491,11 @@ impl<B: Backend> InputSimulator for Simulator<B> {
         self.backend.scroll(dx, dy)
     }
 
+    fn pointer(&mut self, display: &DisplaySelector) -> Result<Point> {
+        let point = self.backend.pointer()?;
+        from_corner(self.displays()?, display, point)
+    }
+
     fn held_keys(&self) -> &[Key] {
         &self.keys
     }
@@ -499,6 +514,15 @@ impl<B: Backend> InputSimulator for Simulator<B> {
         }
         result
     }
+}
+
+/// A point of the desktop, counted from the top left corner of a display.
+fn from_corner(displays: &[Display], display: &DisplaySelector, point: Point) -> Result<Point> {
+    let corner = display::resolve(displays, display, Position::Pixels { x: 0.0, y: 0.0 })?;
+    Ok(Point {
+        x: point.x - corner.x,
+        y: point.y - corner.y,
+    })
 }
 
 impl<B: Backend> Drop for Simulator<B> {
@@ -578,6 +602,24 @@ mod tests {
         assert_eq!(
             s.backend_ref().events(),
             [K(Key::A, true), K(Key::A, false)]
+        );
+    }
+
+    #[test]
+    fn the_pointer_is_counted_from_the_corner_of_its_display() {
+        let mut s = simulator();
+        assert_eq!(
+            s.pointer(&DisplaySelector::Primary).unwrap(),
+            Point::default()
+        );
+        let there = Position::Pixels { x: 30.0, y: 40.0 };
+        let second = s.displays().unwrap()[1].clone();
+        let second = DisplaySelector::Named(second.name);
+        s.move_abs(&second, there).unwrap();
+        assert_eq!(s.pointer(&second).unwrap(), Point { x: 30.0, y: 40.0 });
+        assert_ne!(
+            s.pointer(&DisplaySelector::Primary).unwrap(),
+            Point { x: 30.0, y: 40.0 }
         );
     }
 

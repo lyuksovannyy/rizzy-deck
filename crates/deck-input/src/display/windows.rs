@@ -3,16 +3,31 @@
 //! The coordinates are pixels if the process is DPI-aware, which a GPUI application is. Otherwise
 //! Windows pretends that every display has a scale of 100 %.
 
-use super::{Display, Rect};
+use super::{Display, Point, Rect};
 use crate::error::{InputError, Result};
-use windows_sys::Win32::Foundation::{LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT, TRUE};
 use windows_sys::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFOEXW,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, MONITORINFOF_PRIMARY};
 use windows_sys::core::BOOL;
+
+pub(super) fn pointer() -> Result<Point> {
+    let mut point = POINT::default();
+    // SAFETY: the pointer is valid for writes.
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return Err(InputError::os(
+            "finding the pointer",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(Point {
+        x: point.x.into(),
+        y: point.y.into(),
+    })
+}
 
 pub(super) fn displays() -> Result<Vec<Display>> {
     let mut monitors: Vec<HMONITOR> = Vec::new();

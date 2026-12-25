@@ -21,6 +21,7 @@ mod ai;
 mod audio;
 mod camera;
 mod diagnostics;
+mod discord_channels;
 mod extensions;
 mod finder;
 pub mod headless;
@@ -46,6 +47,7 @@ pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
 };
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
+pub use discord_channels::DiscordChannels;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, Finder};
@@ -53,20 +55,21 @@ pub use input::{Copier, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
-pub use macros::{MacroServiceError, MacroSystem, Macros, raw_input};
+pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
 pub use media::{
-    CaptureBackend, CaptureSettings, DeckSources, Discord, Media, MediaError, MediaSource, Stream,
-    Subscription, VideoSource,
+    CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
+    MediaSource, Stream, Subscription, VideoSource,
 };
 pub use notify::{Level, Notice, Notifier};
 pub use radial::Radial;
-pub use recorder::Recorder;
+pub use recorder::{Recorder, ffmpeg_command};
 pub use routing::{Routing, RoutingServiceError};
 pub use shortcuts::{
-    BindError, BindingHealth, BindingId, BindingInfo, Capture, CaptureError, CaptureUpdate,
-    GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
+    BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
+    CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
 };
 pub use soundpad::Soundpad;
+pub(crate) use state::sentence;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
@@ -121,6 +124,8 @@ pub enum Request {
     Copy(String),
     /// End the process.
     Quit,
+    /// End the process and start it again, for a service that can only start with it.
+    Restart,
     /// Carry out a command of another process and tell it how it went.
     Remote(RemoteCommand, Sender<Result<(), String>>),
 }
@@ -331,6 +336,7 @@ impl Services {
         if let Some(open) = discord {
             self.step(ServiceId::Discord, move |all| {
                 all.media.discord().start(&open, &all.lifecycle);
+                DiscordChannels::start(&all.audio, &all.media, &all.lifecycle);
             });
         }
         if let Some(open) = capture {

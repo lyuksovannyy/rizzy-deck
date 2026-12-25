@@ -35,6 +35,8 @@ const MAX_FAILURES: usize = 5;
 /// A background instance with more uncaught errors than this in a [`WINDOW`] is stopped.
 const MAX_ERRORS: usize = 20;
 const MAX_JOBS: usize = 64;
+/// Settings are written this long after a change, so that dragging a slider is one write.
+const SAVE_DELAY: Duration = Duration::from_millis(300);
 
 /// A lock whose holder panicked still guards usable data: every write below is one assignment.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -76,11 +78,16 @@ pub(crate) struct Shared {
     /// That the extensions changed. Apart from `events`, and one message long: a subscriber with
     /// one waiting has nothing to gain from a second, and nothing else can take its place.
     pub(crate) changed: Bus<()>,
+    /// That a setting changed or a background instance failed. Apart from `changed`, which makes
+    /// surfaces look for another version of their extension.
+    pub(crate) activity: Bus<()>,
     pub(crate) theme: RwLock<HostTheme>,
     /// Invokes commands for extensions. Apart from `runtime`, so a slow one delays no event.
     pub(crate) commands: Worker,
     /// Starts background instances and sends them events.
     pub(crate) runtime: Worker,
+    /// Writes settings.
+    pub(crate) saver: Worker,
 }
 
 struct Background {
@@ -118,7 +125,11 @@ pub(crate) struct Extension {
     /// When a background instance failed or did not start, the last time. Not in `background`,
     /// whose lock is held while one starts.
     failed_at: Mutex<Option<Instant>>,
+    /// What the background instance reported last, for the list of extensions.
+    last_error: Mutex<Option<String>>,
     unloaded: AtomicBool,
+    /// Whether its settings are going to be written.
+    saving: AtomicBool,
 }
 
 impl Extension {
@@ -142,7 +153,9 @@ impl Extension {
             failures: RateLimit::new(MAX_FAILURES, WINDOW),
             background: Mutex::default(),
             failed_at: Mutex::default(),
+            last_error: Mutex::default(),
             unloaded: AtomicBool::new(false),
+            saving: AtomicBool::new(false),
         })
     }
 
@@ -190,7 +203,8 @@ impl Extension {
         }
     }
 
-    /// Ends the extension: its commands go, its instances get no more answers.
+    /// Ends the extension: its commands go, its instances get no more answers. Blocks while its
+    /// settings are written, if they have to be.
     pub(crate) fn unload(&self) {
         self.unloaded.store(true, Ordering::Release);
         self.shared
@@ -198,6 +212,15 @@ impl Extension {
             .unregister_prefix(&self.manifest.command_prefix());
         *lock(&self.query) = None;
         self.stop_background();
+        self.save_settings();
+    }
+
+    /// Writes what is not written yet of its settings. Blocks.
+    pub(crate) fn save_settings(&self) {
+        if let Err(error) = self.data.save_settings() {
+            // The next change tries again.
+            self.failed(&format!("its settings were not saved: {error}"));
+        }
     }
 
     /// Asks the app to show a page or panel.
@@ -228,15 +251,44 @@ impl Extension {
         self.data.values().get(&self.manifest.settings, key)
     }
 
-    /// Sets a setting, or resets it with `None`, and tells every instance.
-    pub(crate) fn set_setting(&self, key: &str, value: Option<Value>) -> Result<(), SettingError> {
+    /// Sets a setting, or resets it with `None`, and tells every instance. The file is written a
+    /// moment later, on another thread.
+    pub(crate) fn set_setting(
+        self: &Arc<Self>,
+        key: &str,
+        value: Option<Value>,
+    ) -> Result<(), SettingError> {
         // The event is sent under the lock, so that instances see changes in their order.
         let mut values = self.data.values();
-        if values.set(&self.manifest.settings, key, value)? {
+        let changed = values.set(&self.manifest.settings, key, value)?;
+        // A write that is still to come takes this change along.
+        let write = values.is_unsaved() && !self.saving.swap(true, Ordering::AcqRel);
+        if changed {
             let all = values.all(&self.manifest.settings);
             self.broadcast(event::SETTINGS, &Value::Object(all));
         }
+        drop(values);
+        if write {
+            self.save_soon();
+        }
+        if changed {
+            self.shared.activity.publish(());
+        }
         Ok(())
+    }
+
+    /// Writes the settings after a moment. `saving` is set until then.
+    fn save_soon(self: &Arc<Self>) {
+        let extension = self.clone();
+        let queued = self.shared.saver.run(move || {
+            std::thread::sleep(SAVE_DELAY);
+            extension.saving.store(false, Ordering::Release);
+            extension.save_settings();
+        });
+        if !queued {
+            self.saving.store(false, Ordering::Release);
+            self.save_settings();
+        }
     }
 
     // Instances.
@@ -357,7 +409,24 @@ impl Extension {
 
     /// Whether an instance failed so recently that none is started yet.
     fn is_resting(&self) -> bool {
-        lock(&self.failed_at).is_some_and(|at| at.elapsed() < RESTART_DELAY)
+        self.rests_for().is_some()
+    }
+
+    /// How long no background instance is started yet, because one failed.
+    pub(crate) fn rests_for(&self) -> Option<Duration> {
+        let left = RESTART_DELAY.checked_sub(lock(&self.failed_at).as_ref()?.elapsed())?;
+        (!left.is_zero()).then_some(left)
+    }
+
+    pub(crate) fn last_error(&self) -> Option<String> {
+        lock(&self.last_error).clone()
+    }
+
+    /// Forgets the last error, which the user has seen.
+    pub(crate) fn dismiss_error(&self) {
+        if lock(&self.last_error).take().is_some() {
+            self.shared.activity.publish(());
+        }
     }
 
     /// Stops the background instance if it failed.
@@ -471,6 +540,8 @@ impl Extension {
 
     pub(crate) fn failed(&self, message: &str) {
         log::warn!("extension {}: {message}", self.id());
+        *lock(&self.last_error) = Some(message.to_owned());
+        self.shared.activity.publish(());
         self.shared.events.publish(HostEvent::Failed {
             extension: self.id().to_owned(),
             message: message.to_owned(),

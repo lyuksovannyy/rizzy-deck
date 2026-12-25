@@ -9,6 +9,7 @@ use gpui_kit::*;
 #[derive(IntoElement)]
 pub struct PageScaffold {
     title: SharedString,
+    long_title: bool,
     actions: Vec<AnyElement>,
     toolbar: Option<AnyElement>,
     content: Option<AnyElement>,
@@ -19,10 +20,17 @@ impl PageScaffold {
     pub fn new(title: impl Into<SharedString>) -> Self {
         Self {
             title: title.into(),
+            long_title: false,
             actions: Vec::new(),
             toolbar: None,
             content: None,
         }
+    }
+
+    /// Cuts the title where there is no room for it. For one the user wrote.
+    pub fn long_title(mut self) -> Self {
+        self.long_title = true;
+        self
     }
 
     /// Adds a control at the right end of the header, such as a search field or the page's main
@@ -63,7 +71,13 @@ impl RenderOnce for PageScaffold {
                     .child(
                         div()
                             .flex_grow_1()
-                            .flex_shrink_0()
+                            .map(|this| {
+                                if self.long_title {
+                                    this.flex_basis(px(0.0)).min_w_0().truncate()
+                                } else {
+                                    this.flex_shrink_0()
+                                }
+                            })
                             .text_size(u(text::TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tokens.text)

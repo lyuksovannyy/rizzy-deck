@@ -9,7 +9,7 @@
 use super::{FocusedWindow, WindowEvents, WindowWatcher, poll};
 use crate::error::Result;
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_core_foundation::{CFRetained, CFString, CFType};
 use std::path::PathBuf;
 use std::ptr::NonNull;
@@ -45,6 +45,18 @@ impl WindowWatcher for WorkspaceWatcher {
         Ok(frontmost())
     }
 
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        Ok(autoreleasepool(|_| {
+            let apps = NSWorkspace::sharedWorkspace().runningApplications();
+            // The others are helpers without windows, or live in the menu bar.
+            let regular = NSApplicationActivationPolicy::Regular;
+            apps.iter()
+                .filter(|app| app.activationPolicy() == regular)
+                .map(|app| describe(&app, String::new()))
+                .collect()
+        }))
+    }
+
     fn watch(&self) -> Result<WindowEvents> {
         poll(INTERVAL, || Ok(frontmost()))
     }
@@ -53,25 +65,29 @@ impl WindowWatcher for WorkspaceWatcher {
 fn frontmost() -> Option<FocusedWindow> {
     autoreleasepool(|_| {
         let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-        let pid = app.processIdentifier();
-        let executable = app
-            .executableURL()
-            .and_then(|url| url.path())
-            .map(|path| PathBuf::from(path.to_string()));
-        Some(FocusedWindow {
-            app_id: app
-                .bundleIdentifier()
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-            title: title(pid).unwrap_or_default(),
-            pid: u32::try_from(pid).ok(),
-            process: executable
-                .as_ref()
-                .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
-                .or_else(|| app.localizedName().map(|name| name.to_string())),
-            executable,
-        })
+        let title = title(app.processIdentifier()).unwrap_or_default();
+        Some(describe(&app, title))
     })
+}
+
+fn describe(app: &NSRunningApplication, title: String) -> FocusedWindow {
+    let executable = app
+        .executableURL()
+        .and_then(|url| url.path())
+        .map(|path| PathBuf::from(path.to_string()));
+    FocusedWindow {
+        app_id: app
+            .bundleIdentifier()
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        title,
+        pid: u32::try_from(app.processIdentifier()).ok(),
+        process: executable
+            .as_ref()
+            .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .or_else(|| app.localizedName().map(|name| name.to_string())),
+        executable,
+    }
 }
 
 /// The title of the focused window of an application.

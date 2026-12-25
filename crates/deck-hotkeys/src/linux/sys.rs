@@ -1,9 +1,12 @@
 //! The few system calls the standard library lacks. All `unsafe` code for Linux is here.
 
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const EV_SYN: u16 = 0;
@@ -62,6 +65,19 @@ pub fn poll(files: &[BorrowedFd<'_>], timeout: Option<Duration>) -> io::Result<V
         return Ok(vec![false; files.len()]);
     }
     Ok(fds.iter().map(|fd| fd.revents != 0).collect())
+}
+
+/// Whether this process may read a file, without opening it.
+pub fn can_read(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the path is a string with a NUL at its end that outlives the call.
+    let result =
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::R_OK, libc::AT_EACCESS) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Tells when something in a directory appears or changes its permissions.

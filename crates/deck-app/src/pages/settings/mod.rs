@@ -7,7 +7,7 @@
 mod appearance;
 mod control;
 
-pub use control::SettingControl;
+pub use control::{SettingControl, SettingValues};
 
 use super::Page;
 use crate::bridge;

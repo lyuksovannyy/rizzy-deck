@@ -44,6 +44,10 @@ struct Shell {
     palette: Slot,
     /// The page the main window shows, or shows next.
     page: &'static str,
+    /// Whether the main window that is opening was asked to show that page, and not just to open.
+    direct: bool,
+    /// Whether the user has seen the welcome in this run.
+    greeted: bool,
     /// A panel of an extension for the palette that is opening.
     panel: Option<deck_ext::Target>,
     /// Where the main window was.
@@ -61,6 +65,8 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         main: Slot::Closed,
         palette: Slot::Closed,
         page: pages::all()[0].id,
+        direct: false,
+        greeted: false,
         panel: None,
         bounds: None,
         tray: None,
@@ -144,6 +150,7 @@ fn handle(request: Request, cx: &mut App) {
         Request::Notify(notice) => notices::show(notice, cx),
         Request::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
         Request::Quit => quit(cx),
+        Request::Restart => end(cx, App::restart),
         Request::Remote(command, reply) => {
             let result = carry_out(command, cx);
             if reply.send(result).is_err() {
@@ -184,7 +191,9 @@ fn open_page(id: &str, cx: &mut App) {
         log::warn!("there is no page {id:?}");
         return;
     };
-    cx.global_mut::<Shell>().page = page.id;
+    let shell = cx.global_mut::<Shell>();
+    shell.page = page.id;
+    shell.direct = !matches!(shell.main, Slot::Open(_));
     if let Slot::Open(window) = cx.global::<Shell>().main {
         // Fails when the window is closing, and then the next one opens at the page.
         let _ = window.update(cx, |root, window, cx| {
@@ -194,6 +203,11 @@ fn open_page(id: &str, cx: &mut App) {
         });
     }
     main_window::show(cx);
+}
+
+/// Whether the window that is being made was asked to show a page. That counts once.
+fn take_direct(cx: &mut App) -> bool {
+    cx.has_global::<Shell>() && std::mem::take(&mut cx.global_mut::<Shell>().direct)
 }
 
 /// Ends the application, or keeps it running in the tray, after the main window was closed.
@@ -208,6 +222,11 @@ fn main_window_closed(cx: &mut App) {
 }
 
 fn quit(cx: &mut App) {
+    end(cx, |cx| cx.quit());
+}
+
+/// Closes the windows, and then ends the process with `how`.
+fn end(cx: &mut App, how: fn(&mut App)) {
     // GPUI's Wayland client panics when quitting itself has to close a window that holds a Native
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
     palette_window::hide(cx);
@@ -216,7 +235,7 @@ fn quit(cx: &mut App) {
     let _ = Services::global(cx).radial.cancel();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(QUIT_DELAY).await;
-        cx.update(|cx| cx.quit());
+        cx.update(how);
     })
     .detach();
 }
@@ -227,7 +246,7 @@ mod tests {
     use crate::app;
     use deck_core::paths::Paths;
     use deck_core::settings::SettingsStore;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     fn start(cx: &mut TestAppContext) -> Services {
         let (services, requests) =
@@ -245,6 +264,62 @@ mod tests {
         cx.executor().advance_clock(TRAY_PATIENCE);
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    /// What the main window shows: the welcome, or a page by its id.
+    fn shown(cx: &mut TestAppContext) -> Option<&'static str> {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let shell = cx.global::<Shell>();
+            let (page, Slot::Open(window)) = (shell.page, &shell.main) else {
+                return None;
+            };
+            let view = window.read(cx).ok()?.view().clone();
+            let main = view.downcast::<MainWindow>().ok()?;
+            Some(if main.read(cx).is_greeting() {
+                "welcome"
+            } else {
+                page
+            })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_page_that_was_asked_for_comes_before_the_welcome(cx: &mut TestAppContext) {
+        start(cx);
+        cx.update(pages::shortcuts::greet);
+        let first = |request: Request, cx: &mut TestAppContext| {
+            cx.update(|cx| handle(request, cx));
+            shown(cx)
+        };
+        let page = first(Request::OpenPage("mixer".into()), cx);
+        assert_eq!(page, Some("mixer"));
+        cx.update(main_window::hide);
+        assert_eq!(first(Request::OpenSetting(None), cx), Some("settings"));
+        cx.update(main_window::hide);
+        // Nobody has seen it yet, so it is still to come.
+        assert_eq!(first(Request::ShowWindow, cx), Some("welcome"));
+        // Now that it is there, a page takes its place for good.
+        assert_eq!(first(Request::OpenPage("mixer".into()), cx), Some("mixer"));
+        cx.update(main_window::hide);
+        assert_eq!(first(Request::ShowWindow, cx), Some("mixer"));
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_closes_the_welcome(cx: &mut TestAppContext) {
+        let services = start(cx);
+        cx.update(pages::shortcuts::greet);
+        cx.update(|cx| handle(Request::ShowWindow, cx));
+        assert_eq!(shown(cx), Some("welcome"));
+        // Hiding all windows is not about the welcome.
+        cx.update(|cx| handle(Request::HideAll, cx));
+        cx.update(|cx| handle(Request::ShowWindow, cx));
+        assert_eq!(shown(cx), Some("welcome"));
+        let window = cx.windows()[0];
+        cx.update_window(window, |_, window, cx| main_window::close(window, cx))
+            .unwrap();
+        let settings = &services.settings;
+        assert!(settings.get::<pages::shortcuts::WelcomeSettings>().closed);
     }
 
     #[gpui_kit::test]

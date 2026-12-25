@@ -85,6 +85,16 @@ pub trait WindowWatcher: Send + Sync {
     /// Starts to report changes of the focus and of the focused window's title. The first item is
     /// the window that is focused now.
     fn watch(&self) -> Result<WindowEvents>;
+
+    /// The windows that are open now, for a list to choose a program from. On macOS these are the
+    /// applications with an icon in the Dock, without titles. A desktop that does not tell returns
+    /// [`InputError::Unsupported`](crate::InputError::Unsupported).
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        Err(crate::InputError::unsupported(
+            format!("listing the open windows with {}", self.backend()),
+            "this desktop only tells which window is focused",
+        ))
+    }
 }
 
 /// Opens the watcher for this desktop.
@@ -112,6 +122,14 @@ pub struct WindowEvents {
 }
 
 impl WindowEvents {
+    /// The events of a watcher of another kind, such as one for tests. The sender ends them.
+    pub fn from_receiver(receiver: Receiver<Option<FocusedWindow>>) -> Self {
+        Self {
+            receiver,
+            _stop: StopGuard(None),
+        }
+    }
+
     /// Waits for the next change.
     pub fn recv(&self) -> Result<Option<FocusedWindow>, RecvError> {
         self.receiver.recv()

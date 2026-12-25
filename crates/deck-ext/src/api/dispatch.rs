@@ -113,7 +113,6 @@ impl From<SettingError> for ApiError {
         let code = match &error {
             SettingError::Unknown(_) => ErrorCode::NotFound,
             SettingError::Invalid { .. } => ErrorCode::Invalid,
-            SettingError::File(_) => ErrorCode::Failed,
         };
         Self::new(code, error.to_string())
     }
@@ -172,7 +171,7 @@ impl Dispatcher {
     }
 }
 
-fn answer(extension: &Extension, method: &str, params: &Value) -> Result<Value, ApiError> {
+fn answer(extension: &Arc<Extension>, method: &str, params: &Value) -> Result<Value, ApiError> {
     let manifest = &extension.manifest;
     match method {
         "host.info" => Ok(json!({

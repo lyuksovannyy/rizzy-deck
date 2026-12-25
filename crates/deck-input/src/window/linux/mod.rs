@@ -4,6 +4,10 @@ mod gnome;
 mod hyprland;
 mod i3;
 mod kde;
+
+pub(crate) use hyprland::pointer as hyprland_pointer;
+pub(crate) use kde::pointer as kde_pointer;
+
 mod x11;
 
 pub use gnome::GnomeWatcher;

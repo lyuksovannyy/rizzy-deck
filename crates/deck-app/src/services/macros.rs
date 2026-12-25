@@ -5,32 +5,36 @@
 //! follow every change.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
-use super::shortcuts::OwnedShortcut;
+use super::shortcuts::{OwnedShortcut, ShortcutOwner};
 use super::state::{ServiceError, ServiceId, Slot};
 use super::{Input, Lifecycle, Notifier, Routing, STOP_LIMIT, Shortcuts};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::keys::{Key, MouseButton};
-use deck_core::paths::Paths;
+use deck_core::paths::{Paths, PathsError};
 use deck_core::shortcut::Trigger;
 use deck_hotkeys::{HotkeyState, RawEvent};
 use deck_input::{DisplaySelector, InputError, InputSimulator, Position};
 use deck_macros::{
     ActionError, EngineError, FocusedApp, ImportReport, InputSink, LibraryError, Macro,
     MacroEngine, MacroEvent, MacroHost, MacroId, MacroLibrary, MicMute, MicRules, RawInput,
-    RunningProgram,
+    RunningProgram, TriggerMode,
 };
 use deck_palette::open::Opener;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// How long running macros get for their release actions when the application quits.
 const WIND_DOWN: Duration = Duration::from_secs(2);
 /// What the commands that run one macro start with.
 const RUN_PREFIX: &str = "macros.run";
+/// What is between the id of a macro and the number of the run, in the id of one that is only
+/// tried out.
+const TRIAL_MARK: &str = "--trial-";
 
 /// Why a macro could not be changed or run.
 #[derive(Debug, thiserror::Error)]
@@ -126,7 +130,8 @@ impl Macros {
         let library = match MacroLibrary::open(paths) {
             Ok(library) => Arc::new(library),
             Err(error) => {
-                let error = ServiceError::unavailable(ServiceId::Macros, error);
+                log::error!("the macros cannot be opened: {error}");
+                let error = unusable(&error);
                 self.diagnostics.report_failure(&error);
                 self.slot.failed(error);
                 return;
@@ -149,7 +154,7 @@ impl Macros {
         register_commands(&engine, commands);
 
         let owner = shortcuts.owner("macros");
-        owner.replace_all(triggers(&engine.macros()));
+        register_triggers(&owner, &engine.macros());
         let (changed, changes) = flume::bounded(1);
         let parts = Parts {
             engine: engine.clone(),
@@ -186,6 +191,11 @@ impl Macros {
                             }
                         }
                         Next::Shortcut(event) => engine.deactivate(&event.id),
+                        Next::Event(MacroEvent::Finished { id, .. }) if is_trial(&id) => {
+                            engine.remove(id.as_str());
+                        }
+                        // Whoever tries it out shows this at the action.
+                        Next::Event(event) if is_trial(event.id()) => {}
                         Next::Event(MacroEvent::Error { id, error, .. }) => {
                             let name = engine.get(id.as_str()).map(|found| found.name.clone());
                             let name = name.unwrap_or_else(|| id.to_string());
@@ -193,7 +203,7 @@ impl Macros {
                         }
                         Next::Event(_) => {}
                         Next::Changed => {
-                            owner.replace_all(triggers(&engine.macros()));
+                            register_triggers(&owner, &engine.macros());
                             register_commands(&engine, &commands);
                             this.changes.publish(());
                         }
@@ -245,7 +255,7 @@ impl Macros {
     pub fn list(&self) -> Vec<Arc<Macro>> {
         let mut macros = self
             .engine()
-            .map(|engine| engine.macros())
+            .map(|engine| saved(&engine))
             .unwrap_or_default();
         macros.sort_by_key(|found| found.name.to_lowercase());
         macros
@@ -258,6 +268,19 @@ impl Macros {
         parts.engine.insert(changed);
         parts.announce();
         Ok(())
+    }
+
+    /// Prepares to run a macro once without saving it. Every trial has an id of its own, so what
+    /// the engine still has to say about an earlier one is not mistaken for this one.
+    pub fn trial(&self, draft: &Macro) -> Trial {
+        static NUMBER: AtomicU64 = AtomicU64::new(1);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        Trial {
+            id: MacroId::new(format!("{}{TRIAL_MARK}{number}", draft.id)),
+            draft: Arc::new(draft.clone()),
+            is_stopped: Arc::default(),
+            macros: self.clone(),
+        }
     }
 
     /// Deletes a macro. False if there is none with this id.
@@ -287,11 +310,111 @@ impl Macros {
     }
 }
 
+/// A macro that is tried out, see [`Macros::trial`]. Clones are the same run.
+#[derive(Clone)]
+pub struct Trial {
+    id: MacroId,
+    draft: Arc<Macro>,
+    is_stopped: Arc<AtomicBool>,
+    macros: Macros,
+}
+
+impl Trial {
+    /// The id under which [`MacroEngine::subscribe`] reports it.
+    pub fn id(&self) -> &MacroId {
+        &self.id
+    }
+
+    /// Runs the press actions, then the release actions if the mode has them, whatever the focused
+    /// application is. False if it was stopped before it started. May wait for the simulated
+    /// keyboard, so not on the main thread.
+    pub fn run(&self) -> Result<bool, MacroServiceError> {
+        let engine = self.macros.engine()?;
+        let mut trial = self.draft.as_ref().clone();
+        trial.id = self.id.clone();
+        trial.trigger.shortcut = None;
+        if !trial.trigger.mode.has_release_phase() {
+            trial.release.clear();
+        }
+        // Started by hand, this mode goes through once and ends.
+        trial.trigger.mode = TriggerMode::Hold { repeat: false };
+        if self.is_stopped.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        engine.insert(trial);
+        if let Err(error) = engine.run(self.id.as_str()) {
+            engine.remove(self.id.as_str());
+            return Err(error.into());
+        }
+        // Somebody may have stopped it before the engine knew it.
+        if self.is_stopped.load(Ordering::SeqCst) {
+            engine.stop(self.id.as_str());
+        }
+        Ok(true)
+    }
+
+    /// Ends it, also when it has not started yet. Waits until the keys it holds are up, so not on
+    /// the main thread.
+    pub fn stop(&self) {
+        self.is_stopped.store(true, Ordering::SeqCst);
+        if let Ok(engine) = self.macros.engine() {
+            engine.stop(self.id.as_str());
+        }
+    }
+}
+
 impl Parts {
     fn announce(&self) {
         // When it is full, the thread is about to look anyway.
         let _ = self.changed.try_send(());
     }
+}
+
+fn is_trial(id: &MacroId) -> bool {
+    let number = id
+        .as_str()
+        .rsplit_once(TRIAL_MARK)
+        .map(|(_, number)| number);
+    number.is_some_and(|number| number.parse::<u64>().is_ok())
+}
+
+/// Why there is no library, and what to do about it, for people who do not know error numbers.
+fn unusable(error: &LibraryError) -> ServiceError {
+    if let LibraryError::Paths(PathsError::Create { path, source }) = error {
+        let in_the_way = path
+            .ancestors()
+            .find(|part| part.symlink_metadata().is_ok());
+        let (problem, fix) = match in_the_way.filter(|part| !part.is_dir()) {
+            Some(file) => (
+                format!("A file is in the way at {}", file.display()),
+                "Move or delete it, then start rizzy-deck again.",
+            ),
+            None => {
+                let reason = source.to_string();
+                let reason = reason.split(" (os error").next().unwrap_or_default();
+                (
+                    format!("The folder {} cannot be made: {reason}", path.display()),
+                    "Make sure that you may write there, then start rizzy-deck again.",
+                )
+            }
+        };
+        return ServiceError::unavailable(ServiceId::Macros, problem).with_fix(fix);
+    }
+    ServiceError::unavailable(ServiceId::Macros, error)
+        .with_fix("Make sure that this folder can be used, then start rizzy-deck again.")
+}
+
+/// The macros of the library, without those that are only tried out.
+fn saved(engine: &MacroEngine) -> Vec<Arc<Macro>> {
+    let mut macros = engine.macros();
+    macros.retain(|found| !is_trial(&found.id));
+    macros
+}
+
+fn register_triggers(owner: &ShortcutOwner, macros: &[Arc<Macro>]) {
+    let passed_on = macros.iter().filter(|found| found.trigger.pass_through);
+    owner.set_pass_through(passed_on.map(|found| found.id.to_string()).collect());
+    owner.replace_all(triggers(macros));
 }
 
 fn triggers(macros: &[Arc<Macro>]) -> Vec<OwnedShortcut> {
@@ -317,7 +440,7 @@ struct Run {
 /// One command per macro for the palette, and two that take care of all.
 fn register_commands(engine: &Arc<MacroEngine>, commands: &CommandRegistry) {
     let failed = |error: EngineError| CommandError::failed(error);
-    let macros = engine.macros();
+    let macros = saved(engine);
     let wanted: Vec<String> = macros
         .iter()
         .map(|found| format!("{RUN_PREFIX}.{}", found.id))
@@ -359,8 +482,13 @@ fn register_commands(engine: &Arc<MacroEngine>, commands: &CommandRegistry) {
                 .with_category("Macros")
                 .with_icon("circle-stop"),
             Arc::new(move |_| {
-                engine.stop_all();
-                Ok(())
+                // Commands come from the main thread, too, and this waits for the keys to come up.
+                let engine = engine.clone();
+                std::thread::Builder::new()
+                    .name("stop macros".into())
+                    .spawn(move || engine.stop_all())
+                    .map(drop)
+                    .map_err(CommandError::failed)
             }),
         );
     }
@@ -511,6 +639,38 @@ fn routing_rules(rules: &MicRules) -> (deck_routing::MicRules, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trials_are_told_from_macros() {
+        for (id, expected) in [("a--trial-12", true), ("a--trial-b", false), ("a", false)] {
+            assert_eq!(is_trial(&MacroId::new(id)), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_used_is_explained_without_error_numbers() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("macros");
+        std::fs::write(&file, "").unwrap();
+        for path in [file.clone(), file.join("deeper")] {
+            let source = std::fs::create_dir_all(&path).unwrap_err();
+            let error = unusable(&PathsError::Create { path, source }.into());
+            let ServiceError::Unavailable { problem, fix, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(
+                problem,
+                format!("A file is in the way at {}.", file.display())
+            );
+            assert!(fix.unwrap().starts_with("Move or delete it"));
+        }
+        let error = PathsError::Create {
+            path: folder.path().join("new"),
+            source: std::io::Error::from_raw_os_error(13),
+        };
+        let error = unusable(&error.into()).to_string();
+        assert!(!error.contains("os error"), "{error}");
+    }
 
     #[test]
     fn both_crates_read_microphone_rules_the_same_way() {

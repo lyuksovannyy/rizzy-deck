@@ -63,6 +63,10 @@ pub struct Tokens {
     pub on_accent: Hsla,
     /// Errors and destructive actions.
     pub danger: Hsla,
+    /// Something that works only in part.
+    pub warning: Hsla,
+    /// Text on a fill of [`Self::danger`].
+    pub on_danger: Hsla,
 }
 
 impl Global for Tokens {}
@@ -165,6 +169,9 @@ impl Tokens {
             accent_text: text_on(accent.base, &[on(raised), on(hovered)]),
             on_accent: color(accent.on_accent),
             danger: text_on(pick(0xf4707a, 0xc42b36), &[on(selected_hover)]),
+            warning: text_on(pick(0xf5c242, 0x8f5f00), &[on(selected_hover)]),
+            // The danger color is light on dark and dark on light.
+            on_danger: color(pick(0x1a0608, 0xffffff)),
         }
     }
 
@@ -216,7 +223,24 @@ impl Tokens {
         theme.button_secondary_active = self.pressed;
         theme.button_secondary_foreground = self.text;
 
+        // Away from the text on it, so that this only gets easier to read.
+        let shift = |amount: f64| {
+            let danger = to_rgb(self.danger);
+            color(if self.dark {
+                danger.lighten(amount)
+            } else {
+                danger.darken(amount)
+            })
+        };
+        let (danger_hover, danger_active) = (shift(0.04), shift(0.08));
         theme.danger = self.danger;
+        theme.danger_hover = danger_hover;
+        theme.danger_active = danger_active;
+        theme.danger_foreground = self.on_danger;
+        theme.button_danger = self.danger;
+        theme.button_danger_hover = danger_hover;
+        theme.button_danger_active = danger_active;
+        theme.button_danger_foreground = self.on_danger;
         theme.link = self.accent_text;
         theme.link_hover = self.accent_text;
         theme.link_active = self.accent_text;
@@ -267,7 +291,7 @@ impl Tokens {
 }
 
 /// `color` as it looks on an opaque background.
-fn over(color: Hsla, background: Rgb) -> Rgb {
+pub fn over(color: Hsla, background: Rgb) -> Rgb {
     let (top, share) = (to_rgb(color), f64::from(color.a));
     // GPUI blends encoded values.
     let blend = |top: u8, bottom: u8| {
@@ -383,6 +407,7 @@ mod tests {
                     ("tertiary", tokens.text_tertiary),
                     ("accent", tokens.accent_text),
                     ("danger", tokens.danger),
+                    ("warning", tokens.warning),
                 ] {
                     assert_contrast(text, surface, 4.5, &format!("{name} {place}"));
                 }
@@ -421,6 +446,22 @@ mod tests {
             assert!(on >= 4.5, "thumb {place}: {on:.2}");
             let off = to_rgb(tokens.on_accent).contrast(over(tokens.control_off, surface));
             assert!(off >= 3.0, "thumb of an off switch {place}: {off:.2}");
+        });
+    }
+
+    #[test]
+    fn a_button_for_something_destructive_is_readable() {
+        everywhere(|tokens, surface, place| {
+            let mut theme = ThemeColor::default();
+            tokens.write_to(&mut theme);
+            for fill in [
+                theme.button_danger,
+                theme.button_danger_hover,
+                theme.button_danger_active,
+            ] {
+                assert_contrast(theme.button_danger_foreground, to_rgb(fill), 4.5, place);
+            }
+            assert_contrast(theme.button_danger, surface, 3.0, place);
         });
     }
 

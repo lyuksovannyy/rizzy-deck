@@ -8531,11 +8531,13 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
  "rizzy-deck",
+ "rustls",
  "serde",
  "signal-hook",
  "tempfile",
  "thiserror 2.0.24",
  "tray-icon",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 

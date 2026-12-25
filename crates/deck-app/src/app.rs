@@ -126,6 +126,7 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             async {}
         })
         .detach();
+        pages::shortcuts::greet(cx);
         shell::show_tray(cx);
         follow_autostart(cx);
         match first {

@@ -50,14 +50,20 @@ deck-soundpad = { path = "../deck-soundpad" }
 deck-sunbird = { path = "../deck-sunbird" }
 deck-vcam = { path = "../deck-vcam" }
 gpui-kit.workspace = true
+# Pictures for GPUI: frames of the recorder's preview, and avatars, which are PNG.
+image = { version = "0.25", default-features = false, features = ["png"] }
 interprocess = "2.4"
 log = "0.4"
 nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-platform-gpui.workspace = true
 raw-window-handle = "0.6"
+# With `ring`, like deck-palette.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
+# Avatars from Discord's server.
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
@@ -89,5 +95,4 @@ objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 # Turns the feature on for the tests in tests/ and the examples.
 rizzy-deck = { path = ".", features = ["test-support"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3.27"
