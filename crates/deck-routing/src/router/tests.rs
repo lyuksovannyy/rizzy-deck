@@ -18,6 +18,12 @@ struct Fake {
     /// There is always a chosen default, and it exists.
     is_strict: Mutex<bool>,
     call_microphone: Mutex<Option<String>>,
+    /// How many of the next changes of a default do not work.
+    refused_defaults: Mutex<usize>,
+    /// What the mixer records for the deck's microphone.
+    recorded: Mutex<Vec<String>>,
+    /// How often the router has left the deck's microphone with sound that comes back to it.
+    echoes: Mutex<usize>,
 }
 
 /// Marks a link that no session manager made.
@@ -50,6 +56,9 @@ impl Fake {
             failures: Mutex::default(),
             is_strict: Mutex::default(),
             call_microphone: Mutex::default(),
+            refused_defaults: Mutex::default(),
+            recorded: Mutex::default(),
+            echoes: Mutex::default(),
         };
         fake.boot();
         Arc::new(fake)
@@ -115,6 +124,57 @@ impl Fake {
 
     fn call(&self, text: String) {
         self.calls.lock().push(text);
+    }
+
+    /// A program that makes the input `name` out of `from`, or out of the default input.
+    fn add_filter(&self, name: &str, from: Option<&str>) {
+        self.add(name, NodeClass::Source);
+        let input = self.add(&format!("{name} input"), NodeClass::RecordingStream);
+        self.change(|g| {
+            let from = from.map(|from| g.node_by_name(from).unwrap().serial.to_string());
+            for node in g.nodes.values_mut().filter(|n| n.name.starts_with(name)) {
+                node.link_group = Some(name.to_owned());
+                node.is_virtual = true;
+            }
+            let node = g.nodes.get_mut(&input).unwrap();
+            node.is_filter = true;
+            node.target = from;
+            settle_filters(g);
+        });
+    }
+
+    /// Counts the echo that there would be after a change by the router.
+    fn listen(&self) {
+        let graph = self.live.get();
+        let find = |name: &str| graph.node_by_name(name).map(|n| n.id);
+        let pair = ["test.microphone_feed", "test.microphone"].map(find);
+        let [Some(feed), Some(ours)] = pair else {
+            return;
+        };
+        let recorded = self.recorded.lock();
+        let mut recorded = recorded.iter().filter_map(|name| find(name));
+        if graph.links_between(feed, ours).next().is_some()
+            && recorded.any(|input| graph.is_heard_in(ours, input))
+        {
+            *self.echoes.lock() += 1;
+        }
+    }
+}
+
+/// Filters follow the default input at once, but do not record themselves.
+fn settle_filters(g: &mut Graph) {
+    let inputs = g.nodes.values().filter(|n| n.is_filter);
+    let inputs: Vec<_> = inputs.map(|n| (n.id, n.link_group.clone())).collect();
+    for (input, group) in inputs {
+        settle(g, input);
+        let itself = |id| g.nodes[&id].link_group == group;
+        if g.devices_of(input).into_iter().any(itself) {
+            g.links.retain(|l| l.input_node != input);
+            let mic = g.node_by_name("mic").map(|n| n.id);
+            if let Some(mic) = mic {
+                link(g, mic, input);
+            }
+        }
     }
 }
 
@@ -250,6 +310,7 @@ impl RoutingBackend for Fake {
                 input_port: input,
             });
         });
+        self.listen();
         Ok(())
     }
     fn unlink_ports(&self, output: PortId, input: PortId) -> Result<()> {
@@ -314,6 +375,11 @@ impl RoutingBackend for Fake {
     }
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()> {
         self.call(format!("default {direction:?} {name:?}"));
+        let refused = &mut *self.refused_defaults.lock();
+        if *refused > 0 {
+            *refused -= 1;
+            return Err(RoutingError::NotApplied("no answer".into()));
+        }
         if *self.is_strict.lock() {
             let graph = self.live.get();
             let name = name.ok_or_else(|| RoutingError::Invalid("choose one".into()))?;
@@ -329,7 +395,9 @@ impl RoutingBackend for Fake {
             };
             let effective = name.unwrap_or(fallback);
             g.defaults.set(direction, Some(effective.to_owned()));
+            settle_filters(g);
         });
+        self.listen();
         Ok(())
     }
     fn default_call_microphone(&self) -> Option<String> {

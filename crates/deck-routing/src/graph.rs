@@ -422,6 +422,21 @@ impl Graph {
         false
     }
 
+    /// Whether a device gives what a program makes, such as a noise filter, which may record any
+    /// microphone for it. Programs that only play into it do not count.
+    pub fn is_made(&self, device: NodeId) -> bool {
+        let own = Some(std::process::id());
+        let records = |node: &&Node| {
+            let is_device = node.is_sink() || node.is_source();
+            !is_device
+                && node.app.process_id != own
+                && (node.link_group.is_some()
+                    || self.links.iter().any(|link| link.input_node == node.id))
+        };
+        let mut programs = self.nodes.values().filter(records);
+        programs.any(|node| self.is_heard_in(node.id, device))
+    }
+
     /// What is different in `newer`.
     pub fn diff(&self, newer: &Graph) -> GraphChange {
         // An id that now means another object counts as removed and added.

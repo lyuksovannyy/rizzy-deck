@@ -987,6 +987,161 @@ fn private_the_microphone_of_the_system_is_the_decks() {
     choose(None);
 }
 
+/// A noise filter as other programs make it: it records something and is an input itself.
+fn filter(name: &str, target: Option<&str>) -> Stream {
+    let source =
+        format!("{{ media.class = Audio/Source, node.name = {name}, node.description = {name} }}");
+    let mut command = Command::new("pw-loopback");
+    command.args(["--playback-props", &source]);
+    if let Some(target) = target {
+        command.args(["--capture", target]);
+    }
+    let child = command.stdin(Stdio::null()).spawn();
+    Stream(child.expect("pw-loopback is installed"))
+}
+
+/// The mixer records a filter, and that records the default input or a microphone of its own.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_filter_does_not_make_an_echo() {
+    require_private();
+    let backend = open("rizzy-test-echo");
+    let microphones = ["test.mic", "test.webcam"].map(Foreign::source);
+    let ours = "rizzy_test_echo.microphone";
+    let feed = "rizzy_test_echo.microphone_feed";
+    let node = |name: &str| backend.graph().node_by_name(name).cloned();
+    let choose = |name| backend.set_default(Direction::Recording, name).unwrap();
+    for microphone in &microphones {
+        eventually("the microphone", || node(microphone.0));
+    }
+    choose(Some("test.mic"));
+    let follower = filter("follower", None);
+    let pinned = filter("pinned", Some("test.webcam"));
+    let hears = |to: &str, from: &str| {
+        let graph = backend.graph();
+        let [from, to] = [from, to].map(|name| graph.node_by_name(name).map(|n| n.id));
+        from.zip(to)
+            .is_some_and(|(from, to)| graph.is_heard_in(from, to))
+    };
+    eventually("the filters", || {
+        (hears("follower", "test.mic") && hears("pinned", "test.webcam")).then_some(())
+    });
+    let source = || backend.snapshot().unwrap().defaults.source;
+    let records = |name: &str| RoutingConfig {
+        channels: Vec::new(),
+        recorded: vec![DeviceRef::Device(name.into())],
+        ..RoutingConfig::default()
+    };
+    let start = |name: &str| {
+        Router::start(backend.clone(), records(name), options("rizzy-test-echo")).unwrap()
+    };
+    let is_refused = |router: &Router| {
+        matches!(router.system_microphone().state, MicrophoneState::Failed(why)
+            if why.contains("follower"))
+    };
+    let router = start("follower");
+    // At no moment is there an echo.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_refused(&router) {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            router.system_microphone()
+        );
+        assert!(!(hears(ours, feed) && hears("follower", ours)));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(source().as_deref(), Some("test.mic"));
+    eventually("the sound again", || hears(ours, feed).then_some(()));
+    drop(router);
+
+    let router = start("pinned");
+    eventually("the takeover", || {
+        (router.system_microphone().state == MicrophoneState::Active).then_some(())
+    });
+    assert_eq!(source().as_deref(), Some(ours));
+    assert!(hears(ours, feed) && !hears("pinned", ours));
+    // The user goes over to the other one.
+    router.set_config(records("follower"));
+    eventually("the refusal", || is_refused(&router).then_some(()));
+    assert_eq!(source().as_deref(), Some("test.mic"));
+    assert_eq!(router.shutdown(), []);
+    drop((follower, pinned));
+    choose(None);
+}
+
+/// The headset that the user has chosen is connected after the start, and its mute goes with it.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_the_chosen_microphone_comes_later() {
+    require_private();
+    let backend = open("rizzy-test-later");
+    let mic = Foreign::source("test.mic");
+    eventually("the microphone", || {
+        backend.graph().node_by_name("test.mic").map(|_| ())
+    });
+    let choose = |name| backend.set_default(Direction::Recording, name).unwrap();
+    choose(Some("test.headset"));
+    eventually("the other one", || {
+        (backend.graph().defaults.source.as_deref() == Some("test.mic")).then_some(())
+    });
+    let config = RoutingConfig {
+        channels: Vec::new(),
+        ..RoutingConfig::default()
+    };
+    let start = || {
+        let router = Router::start(backend.clone(), config.clone(), options("rizzy-test-later"));
+        let router = router.unwrap();
+        assert_eq!(router.reconcile(), []);
+        router
+    };
+    let router = start();
+    let inherits = |router: &Router, name: &str| {
+        let inherited = router.system_microphone().inherited;
+        inherited.is_some_and(|m| m.name == name).then_some(())
+    };
+    eventually("the other one", || inherits(&router, "test.mic"));
+    let headset = Foreign::source("test.headset");
+    eventually("the headset", || inherits(&router, "test.headset"));
+    let graph = backend.snapshot().unwrap();
+    assert_eq!(
+        graph.defaults.source.as_deref(),
+        Some("rizzy_test_later.microphone")
+    );
+
+    // Muted in this run, and unmuted in the next.
+    let is_muted = |is: bool| {
+        eventually("the mute", || {
+            let graph = backend.graph();
+            let muted = |name| graph.node_by_name(name)?.volume.map(|v| v.muted);
+            let both = ["rizzy_test_later.microphone", "test.headset"].map(muted);
+            (both == [Some(is); 2]).then_some(())
+        });
+    };
+    is_muted(false);
+    let microphone = MicControl::new(backend.as_ref());
+    assert!(microphone.toggle().unwrap());
+    is_muted(true);
+    assert_eq!(router.shutdown(), []);
+    let graph = backend.snapshot().unwrap();
+    assert_eq!(graph.defaults.source.as_deref(), Some("test.headset"));
+    assert!(
+        graph
+            .node_by_name("test.headset")
+            .unwrap()
+            .volume
+            .unwrap()
+            .muted
+    );
+    let router = start();
+    is_muted(true);
+    assert!(!microphone.toggle().unwrap());
+    is_muted(false);
+    assert_eq!(router.shutdown(), []);
+    drop((mic, headset));
+    choose(None);
+}
+
 /// Ends without cleaning up. Only does so for the test above.
 #[test]
 #[ignore = "a helper of another test"]

@@ -540,3 +540,344 @@ fn a_new_session_manager_or_server_gets_the_default_again() {
     drop(router);
     assert_eq!(session.default(), "webcam");
 }
+
+/// Something changes without the router.
+fn choose_quietly(fake: &Fake, name: &str) {
+    fake.change(|g| {
+        g.defaults.source = Some(name.to_owned());
+        g.configured_defaults.source = Some(name.to_owned());
+        settle_filters(g);
+    });
+}
+
+fn records(name: &str) -> RoutingConfig {
+    RoutingConfig {
+        recorded: vec![DeviceRef::Device(name.into())],
+        ..RoutingConfig::default()
+    }
+}
+
+fn has_sound(fake: &Fake) -> bool {
+    let graph = fake.live.get();
+    let id = |name| graph.node_by_name(name).unwrap().id;
+    graph.is_linked(id("test.microphone_feed"), id(OURS))
+}
+
+/// The mixer records a noise filter, and that records the default input.
+#[test]
+fn a_filter_in_the_mixer_does_not_make_an_echo() {
+    let session = Session::new();
+    let fake = &session.fake;
+    session.choose("mic");
+    fake.add_filter("denoised", None);
+    *fake.recorded.lock() = vec!["denoised".into()];
+    let router = Router::start(fake.clone(), records("denoised"), session.options()).unwrap();
+    eventually(|| why(&router).contains("denoised records from the system microphone itself"));
+    eventually(|| session.default() == "mic");
+    assert!(!session.file().exists());
+    // Applications that use it by its name have it again.
+    eventually(|| has_sound(fake));
+    assert_eq!(*fake.echoes.lock(), 0, "nobody has heard one");
+    let calls = fake.calls("default Recording");
+    router.reconcile();
+    std::thread::sleep(Duration::from_millis(200));
+    router.reconcile();
+    assert_eq!(
+        fake.calls("default Recording"),
+        calls,
+        "it does not try again"
+    );
+
+    // With another microphone in the mixer there is none.
+    router.set_config(records("webcam"));
+    eventually(|| is_active(&router) && session.default() == OURS && has_sound(fake));
+    // The filter comes back into the mixer while it records the deck.
+    router.set_config(records("denoised"));
+    eventually(|| why(&router).contains("denoised records"));
+    eventually(|| session.default() == "mic");
+    drop(router);
+    assert_eq!(session.default(), "mic");
+}
+
+/// The way to use a filter: it has a microphone of its own.
+#[test]
+fn a_filter_with_its_own_microphone_is_used() {
+    for in_mixer in [true, false] {
+        let session = Session::new();
+        let fake = &session.fake;
+        fake.add_filter("denoised", Some("mic"));
+        *fake.recorded.lock() = vec!["denoised".into()];
+        session.choose("denoised");
+        let config = match in_mixer {
+            true => records("denoised"),
+            false => RoutingConfig::default(),
+        };
+        let router = session.start_with(config);
+        // Silent until it is clear that it does not follow the default.
+        assert!(!has_sound(fake) && !is_active(&router));
+        eventually(|| is_active(&router) && has_sound(fake));
+        assert_eq!(inherited(&router), "denoised");
+        assert_eq!(*fake.echoes.lock(), 0);
+        // Somebody lets it record the deck after all.
+        fake.change(|g| {
+            let input = node(g, "denoised input");
+            input.target = None;
+            settle_filters(g);
+        });
+        eventually(|| why(&router).contains("denoised records"));
+        drop(router);
+        assert_eq!(*fake.echoes.lock(), 0);
+    }
+}
+
+/// Not only as the default input: nobody hears an echo through a filter that was told to record the
+/// deck's microphone.
+#[test]
+fn an_echo_without_the_default_is_silent_and_reported() {
+    let session = Session::new();
+    let fake = &session.fake;
+    let router = session.start_with(RoutingConfig {
+        system_microphone: false,
+        ..records("denoised")
+    });
+    assert!(has_sound(fake));
+    let events = router.subscribe();
+    fake.add_filter("denoised", Some(OURS));
+    eventually(|| !has_sound(fake));
+    let is_told = |e: RouterEvent| matches!(e, RouterEvent::Failed { error, .. } if error.to_string().contains("denoised records"));
+    eventually(|| events.try_iter().any(is_told));
+    session.unplug("denoised input");
+    eventually(|| has_sound(fake));
+    assert_eq!(router.reconcile(), []);
+}
+
+/// Whatever is plugged in, filtered, recorded and chosen: after nothing that the router does is the
+/// deck's microphone heard in what is recorded for it.
+#[test]
+fn no_system_with_filters_makes_an_echo() {
+    let mut seed = 11_u64;
+    let mut below = |limit: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % limit
+    };
+    let (mut active, mut refused) = (0, 0);
+    for round in 0..60 {
+        let session = Session::new();
+        let fake = &session.fake;
+        let mut names = vec!["mic".to_owned(), "webcam".to_owned()];
+        for index in 0..below(4) {
+            let name = format!("filter{index}");
+            let from = match below(2) {
+                0 => None,
+                _ => Some(names[below(names.len())].clone()),
+            };
+            fake.add_filter(&name, from.as_deref());
+            names.push(name);
+        }
+        choose_quietly(fake, &names[below(names.len())]);
+        let mut pick = |names: &[String]| -> Vec<DeviceRef> {
+            let count = 1 + below(2);
+            let mut one = || match below(3) {
+                0 => DeviceRef::Default,
+                _ => DeviceRef::Device(names[below(names.len())].clone()),
+            };
+            (0..count).map(|_| one()).collect()
+        };
+        let watch = |recorded: &[DeviceRef]| {
+            let name = |device: &DeviceRef| match device {
+                DeviceRef::Device(name) => Some(name.clone()),
+                _ => None,
+            };
+            *fake.recorded.lock() = recorded.iter().filter_map(name).collect();
+        };
+        let recorded = pick(&names);
+        watch(&recorded);
+        let config = RoutingConfig {
+            channels: Vec::new(),
+            recorded,
+            ..RoutingConfig::default()
+        };
+        let router = Router::start(fake.clone(), config.clone(), session.options()).unwrap();
+        let settled = || !matches!(&*why(&router), "Waiting" | "Off");
+        eventually(settled);
+        match is_active(&router) {
+            true => active += 1,
+            false => refused += 1,
+        }
+        assert_eq!(*fake.echoes.lock(), 0, "round {round}");
+        // At rest there is none, whoever is to blame.
+        let recorded = pick(&names);
+        watch(&recorded);
+        *fake.echoes.lock() = 0;
+        router.set_config(RoutingConfig { recorded, ..config });
+        router.reconcile();
+        std::thread::sleep(Duration::from_millis(100));
+        eventually(settled);
+        *fake.echoes.lock() = 0;
+        fake.listen();
+        assert_eq!(*fake.echoes.lock(), 0, "round {round}, at rest");
+        drop(router);
+        assert_ne!(session.default(), OURS);
+    }
+    assert!(active > 10 && refused > 5, "{active} {refused}");
+}
+
+/// The headset that the user has chosen is connected after the start.
+#[test]
+fn the_chosen_microphone_is_inherited_when_it_is_plugged_in() {
+    let session = Session::new();
+    // The system falls back to another one meanwhile.
+    session.fake.change(|g| {
+        g.configured_defaults.source = Some("headset".into());
+        g.defaults.source = Some("mic".into());
+    });
+    let follow = |follow_system_microphone| RoutingConfig {
+        follow_system_microphone,
+        ..RoutingConfig::default()
+    };
+    let router = session.start();
+    assert_eq!(inherited(&router), "mic");
+    let headset = session.fake.add("headset", NodeClass::Source);
+    eventually(|| inherited(&router) == "headset");
+    assert_eq!(session.default(), OURS);
+    // It goes and comes, also between two runs.
+    for _ in 0..2 {
+        session.unplug("headset");
+        eventually(|| inherited(&router) == "mic");
+        session.fake.add("headset", NodeClass::Source);
+        eventually(|| inherited(&router) == "headset");
+    }
+    let _ = headset;
+    drop(router);
+    assert_eq!(session.configured().as_deref(), Some("headset"));
+    session.unplug("headset");
+    session
+        .fake
+        .change(|g| g.defaults.source = Some("mic".into()));
+    let router = session.start_with(follow(false));
+    assert_eq!(inherited(&router), "mic");
+    session.fake.add("headset", NodeClass::Source);
+    router.reconcile();
+    assert_eq!(inherited(&router), "mic", "the system is not followed");
+    router.set_config(follow(true));
+    eventually(|| inherited(&router) == "headset");
+}
+
+fn muted(fake: &Fake, name: &str) -> bool {
+    let graph = fake.live.get();
+    graph.node_by_name(name).unwrap().volume.unwrap().muted
+}
+
+#[test]
+fn a_mute_is_carried_over_both_ways() {
+    let session = Session::new();
+    let fake = &session.fake;
+    let toggle = || MicControl::new(fake.as_ref()).toggle().unwrap();
+    let both = |is: bool| eventually(|| muted(fake, OURS) == is && muted(fake, "mic") == is);
+    let router = session.start();
+    router.reconcile();
+    assert!(!muted(fake, "mic"));
+    // Muted in one run and unmuted in the next.
+    assert!(toggle());
+    both(true);
+    drop(router);
+    assert!(muted(fake, "mic"));
+    let router = session.start();
+    both(true);
+    assert!(!toggle());
+    both(false);
+
+    // A run that is killed leaves the real one as the user wanted it.
+    assert!(toggle());
+    both(true);
+    assert!(!toggle());
+    both(false);
+
+    // One that is muted before the first start, and chosen meanwhile.
+    let id = |name: &str| fake.live.get().node_by_name(name).unwrap().id;
+    fake.set_mute(id("webcam"), true).unwrap();
+    session.choose("webcam");
+    eventually(|| inherited(&router) == "webcam" && muted(fake, OURS));
+    assert!(!muted(fake, "mic") && muted(fake, "webcam"));
+    assert!(!toggle());
+    eventually(|| !muted(fake, "webcam"));
+
+    // A switch on the microphone itself mutes only that, and the way back works.
+    fake.set_mute(id("webcam"), true).unwrap();
+    router.reconcile();
+    assert!(!muted(fake, OURS));
+    assert!(router.system_microphone().inherited.unwrap().is_muted);
+    assert!(toggle());
+    router.reconcile();
+    assert!(!toggle());
+    eventually(|| !muted(fake, "webcam"));
+}
+
+/// The deck's microphone is made anew, and is not muted then.
+#[test]
+fn a_new_device_does_not_unmute_the_user() {
+    let session = Session::new();
+    let fake = &session.fake;
+    let router = session.start();
+    router.reconcile();
+    MicControl::new(fake.as_ref()).set_muted(true).unwrap();
+    eventually(|| muted(fake, "mic"));
+    let before = fake.live.get().node_by_name(OURS).unwrap().serial;
+    session.unplug(OURS);
+    eventually(|| {
+        let graph = fake.live.get();
+        graph.node_by_name(OURS).is_some_and(|n| n.serial != before)
+    });
+    eventually(|| muted(fake, OURS));
+    assert!(muted(fake, "mic"));
+    drop(router);
+}
+
+#[test]
+fn a_default_that_cannot_be_given_back_is_not_forgotten() {
+    // At the end: the next run does it.
+    let session = Session::new();
+    session.choose("webcam");
+    let router = session.start();
+    router.reconcile();
+    *session.fake.refused_defaults.lock() = 1;
+    assert_eq!(router.shutdown().len(), 1);
+    assert_eq!(session.configured().as_deref(), Some(OURS));
+    assert!(session.file().exists());
+    // Which cannot at first either.
+    *session.fake.refused_defaults.lock() = 1;
+    let off = RoutingConfig {
+        system_microphone: false,
+        ..RoutingConfig::default()
+    };
+    let start = |config| Router::start(session.fake.clone(), config, session.options()).unwrap();
+    let router = start(off.clone());
+    assert_eq!(router.reconcile().len(), 1);
+    assert_eq!(session.configured().as_deref(), Some(OURS));
+    assert!(session.file().exists());
+    // It tries again by itself, a second later.
+    eventually(|| session.configured().as_deref() == Some("webcam"));
+    eventually(|| !session.file().exists());
+    assert_eq!(router.reconcile(), []);
+
+    // The option is switched off.
+    router.set_config(RoutingConfig::default());
+    eventually(|| session.default() == OURS);
+    *session.fake.refused_defaults.lock() = 1;
+    router.set_config(off);
+    router.reconcile();
+    assert!(session.file().exists());
+    eventually(|| session.default() == "webcam" && !session.file().exists());
+
+    // At the start, and the deck takes it again: what the user had is still known.
+    router.set_config(RoutingConfig::default());
+    eventually(|| session.default() == OURS);
+    *session.fake.refused_defaults.lock() = 1;
+    router.shutdown();
+    *session.fake.refused_defaults.lock() = 1;
+    let router = start(RoutingConfig::default());
+    eventually(|| is_active(&router));
+    assert_eq!(inherited(&router), "webcam");
+    assert_eq!(router.shutdown(), []);
+    assert_eq!(session.configured().as_deref(), Some("webcam"));
+}

@@ -95,6 +95,14 @@ pub struct RoutingConfig {
     pub fixed_microphone: Option<String>,
     /// Move the applications that record from a real microphone by name to the deck's as well.
     pub move_direct_recorders: bool,
+    /// Be the microphone of the system although no real microphone is heard in it. The router does
+    /// not look at this: whoever has the mixer decides before.
+    pub sounds_only: bool,
+    /// What is recorded for the deck's microphone: names of inputs, and [`DeviceRef::Default`] for
+    /// the inherited one. If the deck's microphone is heard in one of them, everybody would hear an
+    /// echo, so it stays silent then and is not the default. Not a setting: the mixer says so.
+    #[serde(skip)]
+    pub recorded: Vec<DeviceRef>,
 }
 
 impl Default for RoutingConfig {
@@ -126,6 +134,8 @@ impl Default for RoutingConfig {
             follow_system_microphone: true,
             fixed_microphone: None,
             move_direct_recorders: false,
+            sounds_only: false,
+            recorded: vec![DeviceRef::Default],
         }
     }
 }
@@ -309,6 +319,12 @@ impl Section for RoutingConfig {
                  it quits.",
             )
             .with_keywords(["pinned", "discord", "obs"]),
+            toggle("sounds_only", "System microphone with sounds only")
+                .with_description(
+                    "Rizzy Deck Microphone is the system microphone also when the mixer sends no \
+                     real one to it, so calls do not hear you.",
+                )
+                .with_keywords(["default", "soundboard"]),
             new("stream_endpoint", "Stream device", SettingKind::Text)
                 .with_description("An existing output to use as the stream output."),
             new(

@@ -34,6 +34,15 @@ const SETTLE: Duration = Duration::from_millis(30);
 const PAUSE: Duration = Duration::from_millis(100);
 /// How often to try to move a stream. One that still refuses is not meant to be moved.
 const STREAM_TRIES: u32 = 3;
+const DIRECTIONS: [Direction; 2] = [Direction::Playback, Direction::Recording];
+
+/// Where a default that could not be put back is noted.
+const fn restore_key(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Playback => "restore the output",
+        Direction::Recording => "restore the input",
+    }
+}
 
 /// How to run a [`Router`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,8 +171,11 @@ struct State {
     moves: HashMap<StreamKey, Moved>,
     /// By the serials of the output and input node.
     copies: HashMap<(u64, u64), Copied>,
+    /// The defaults to put back. Stays until that has worked.
     defaults: SavedDefaults,
     takeover: Takeover,
+    /// The input through which the deck's microphone would hear itself, and since when.
+    echo: Option<(String, Instant)>,
 }
 
 /// What a move is remembered by.
@@ -475,6 +487,7 @@ impl Inner {
                 state.failed.clear();
                 state.check_defaults = true;
                 state.takeover.lose();
+                state.echo = None;
             }
             if again {
                 self.state.lock().failures().for_each(Failure::retry_now);
@@ -490,8 +503,9 @@ impl Inner {
             return Some(Instant::now());
         }
         let takeover = state.takeover.wake_at();
+        let echo = state.echo_at();
         let failures = state.failures().filter_map(|f| f.retry_at());
-        failures.chain(takeover).min()
+        failures.chain(takeover).chain(echo).min()
     }
 
     fn reconcile(&self) -> Vec<RoutingError> {
@@ -529,12 +543,12 @@ impl Inner {
         let mut errors = Vec::new();
         if !state.started {
             state.started = true;
-            self.recover(&mut errors);
+            self.recover(state, &mut errors);
         }
         // Each step stops when the system does not keep up, and lets others have the state before
         // it goes on.
         let finished = self.sync_devices(&config, state)
-            && self.sync_defaults(&config, state, &mut errors)
+            && self.sync_defaults(&config, state)
             && self.sync_routes(&config, state, &mut errors);
         state.unfinished = !finished && !self.is_stopping();
         if finished {
@@ -598,12 +612,12 @@ impl Inner {
     }
 
     /// Cleans up after a run that did not end properly.
-    fn recover(&self, errors: &mut Vec<RoutingError>) {
+    fn recover(&self, state: &mut State, errors: &mut Vec<RoutingError>) {
         if let Some(file) = &self.options.state_file {
             match deck_core::fs::load_json_or_set_aside::<SavedDefaults>(file) {
-                Ok(Loaded::Read(mut saved)) => {
-                    self.restore_defaults(&mut saved, errors);
-                    self.save_defaults(&saved);
+                Ok(Loaded::Read(saved)) => {
+                    state.defaults = saved;
+                    self.restore_defaults(&DIRECTIONS, state);
                 }
                 Ok(Loaded::Missing | Loaded::SetAside(_)) => {}
                 Err(error) => log::warn!("ignoring the saved default devices: {error}"),
@@ -715,26 +729,7 @@ impl Inner {
         }
         self.check_devices(config, state, &names);
 
-        let pair = [DeckDevice::MicrophoneFeed, DeckDevice::Microphone];
-        let [Some(feed), Some(microphone)] = pair.map(|d| state.devices.get(&d).map(|d| d.node))
-        else {
-            return true;
-        };
-        const LINK: &str = "microphone link";
-        if self.backend.graph().is_linked(feed, microphone) {
-            state.failed.remove(LINK);
-        } else if !state.failed.get(LINK).is_some_and(Failure::blocks) {
-            match self.backend.link_nodes(feed, microphone) {
-                Ok(()) => drop(state.failed.remove(LINK)),
-                Err(error) => {
-                    let timeout = is_timeout(&error);
-                    let action = "connect the virtual microphone";
-                    self.note(&mut state.failed, LINK, action, error);
-                    return !timeout;
-                }
-            }
-        }
-        true
+        self.link_microphone(config, state)
     }
 
     /// Reports the existing devices that are to be used in place of virtual ones and are missing.
@@ -781,12 +776,7 @@ impl Inner {
     }
 
     /// Changes and restores the default devices. Returns `false` if it had to stop early.
-    fn sync_defaults(
-        &self,
-        config: &RoutingConfig,
-        state: &mut State,
-        errors: &mut Vec<RoutingError>,
-    ) -> bool {
+    fn sync_defaults(&self, config: &RoutingConfig, state: &mut State) -> bool {
         for (direction, wanted) in [
             (Direction::Playback, &config.default_sink),
             (Direction::Recording, &config.default_source),
@@ -796,24 +786,23 @@ impl Inner {
             }
             if direction == Direction::Recording {
                 if config.takes_microphone() {
-                    if !self.sync_microphone(config, state, errors) {
+                    if !self.sync_microphone(config, state) {
                         return false;
                     }
                     continue;
                 }
+                let was_on_trial = state.takeover.is_on_trial();
                 state.takeover = Takeover::default();
+                if was_on_trial && !self.link_microphone(config, state) {
+                    return false;
+                }
             }
             let graph = self.backend.graph();
             let wanted = wanted
                 .as_ref()
                 .filter(|device| config.enabled && **device != DeviceRef::Default);
             let Some(wanted) = wanted else {
-                if state.defaults.slot(direction).is_some() {
-                    let mut saved = SavedDefaults::default();
-                    *saved.slot(direction) = state.defaults.slot(direction).take();
-                    self.restore_defaults(&mut saved, errors);
-                    self.save_defaults(&state.defaults);
-                }
+                self.restore_defaults(&[direction], state);
                 continue;
             };
             let missing = format!("default device {direction:?}");
@@ -872,7 +861,10 @@ impl Inner {
                 self.save_defaults(&state.defaults);
             }
             match self.backend.set_default(direction, Some(&node.name)) {
-                Ok(()) => drop(state.failed.remove(&key)),
+                Ok(()) => {
+                    state.failed.remove(&key);
+                    self.forget_restoring(direction, state);
+                }
                 Err(error) => {
                     let timeout = is_timeout(&error);
                     let action = format!("make {} the default", node.label());
@@ -887,16 +879,38 @@ impl Inner {
         true
     }
 
-    /// Puts back the defaults that are still the ones the router set, and empties `saved`.
-    fn restore_defaults(&self, saved: &mut SavedDefaults, errors: &mut Vec<RoutingError>) {
-        for direction in [Direction::Playback, Direction::Recording] {
-            let Some(default) = saved.slot(direction).take() else {
+    /// Puts back the defaults that are still the ones the router set. What does not work stays noted,
+    /// for the next attempt and the next run.
+    fn restore_defaults(&self, directions: &[Direction], state: &mut State) {
+        for direction in directions {
+            let key = restore_key(*direction);
+            let Some(saved) = state.defaults.slot(*direction).clone() else {
+                state.failed.remove(key);
                 continue;
             };
-            if let Err(error) = self.restore_default(direction, &default) {
-                self.fail("restore the default audio device", error, errors);
+            if state.failed.get(key).is_some_and(Failure::blocks) {
+                continue;
             }
+            match self.restore_default(*direction, &saved) {
+                Ok(()) => {
+                    *state.defaults.slot(*direction) = None;
+                    state.failed.remove(key);
+                }
+                Err(error) => {
+                    let action = "restore the default audio device";
+                    self.note(&mut state.failed, key, action, error);
+                    if let Some(failure) = state.failed.get_mut(key) {
+                        failure.keep_trying();
+                    }
+                }
+            }
+            self.save_defaults(&state.defaults);
         }
+    }
+
+    /// The default to put back is another matter now.
+    fn forget_restoring(&self, direction: Direction, state: &mut State) {
+        state.failed.remove(restore_key(direction));
     }
 
     fn save_defaults(&self, defaults: &SavedDefaults) {
@@ -1499,10 +1513,12 @@ impl Inner {
                 state.defaults.sink = None;
                 state.defaults.source.take_if(|_| !takes_microphone);
             }
-            if state.defaults != SavedDefaults::default() {
-                let mut saved = std::mem::take(&mut state.defaults);
-                self.restore_defaults(&mut saved, &mut errors);
-                self.save_defaults(&saved);
+            for direction in DIRECTIONS {
+                // Whenever it was tried last, this is the last time.
+                self.forget_restoring(direction, state);
+                self.restore_defaults(&[direction], state);
+                let failure = state.failed.get(restore_key(direction));
+                errors.extend(failure.map(|failure| failure.error.clone()));
             }
             let streams = self.streams(&graph);
             for (key, moved) in state.moves.drain() {
@@ -1534,6 +1550,15 @@ impl Inner {
 }
 
 impl State {
+    /// When an echo has lasted long enough to be reported.
+    fn echo_at(&self) -> Option<Instant> {
+        let at = self
+            .echo
+            .as_ref()
+            .map(|(_, since)| *since + microphone::FOLLOWING);
+        at.filter(|at| *at > Instant::now())
+    }
+
     /// What does not work.
     fn failures(&mut self) -> impl Iterator<Item = &mut Failure> {
         let moves = self.moves.values_mut().map(|m| &mut m.failure);
