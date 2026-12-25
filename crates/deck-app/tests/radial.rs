@@ -164,8 +164,14 @@ fn commands_open_turn_and_close() {
     commands.invoke(&Invocation::new(own.as_str())).unwrap();
     assert_eq!(opened(&news).page, 0);
     // Escape goes to the focused application, and we hear it as well.
-    app.keys.raw(Trigger::Key(Key::Escape), true);
-    assert_eq!(next(&news), RadialNews::Closed(CloseReason::Cancelled));
+    // Listening starts a moment after the menu opened.
+    soon("closing with Escape", || {
+        app.keys.raw(Trigger::Key(Key::Escape), true);
+        match news.recv_timeout(Duration::from_millis(20)) {
+            Ok(news) => news == RadialNews::Closed(CloseReason::Cancelled),
+            Err(_) => false,
+        }
+    });
     assert!(!app.radial.pointer().unwrap().is_captured());
 
     let error = run("radial.open", json!({ "menu": "other" })).unwrap_err();

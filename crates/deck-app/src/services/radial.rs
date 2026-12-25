@@ -189,6 +189,31 @@ impl Radial {
             Ok(thread) => thread,
             Err(error) => return fail(ServiceError::unavailable(ServiceId::Radial, error)),
         };
+        // Not on the thread with the mouse: reading every key means opening every device again,
+        // which took Linux 0.4 seconds.
+        let (listen, menus) = flume::unbounded::<u64>();
+        let (heard, keyboards) = flume::unbounded();
+        let keys = shortcuts.clone();
+        let listening = std::thread::Builder::new()
+            .name("radial keys".into())
+            .spawn(move || {
+                for session in &menus {
+                    // Only the menu that is open now matters.
+                    let session = menus.try_iter().last().unwrap_or(session);
+                    match keys.raw_events() {
+                        Ok(keyboard) => {
+                            let _ = heard.send((session, keyboard));
+                        }
+                        Err(error) => {
+                            log::debug!("Escape does not close the radial menu: {error}");
+                        }
+                    }
+                }
+            });
+        let listening = match listening {
+            Ok(thread) => thread,
+            Err(error) => return fail(ServiceError::unavailable(ServiceId::Radial, error)),
+        };
         register_commands(self, &store, commands);
         let (quit, ended) = flume::bounded::<()>(0);
         let mut worker = Worker {
@@ -199,9 +224,9 @@ impl Radial {
             this: self.clone(),
             store: store.clone(),
             open_capture: system.capture,
-            shortcuts: shortcuts.clone(),
             commands: commands.clone(),
             questions,
+            listen,
             session: 0,
             is_shown: false,
             waiting: None,
@@ -216,6 +241,7 @@ impl Radial {
             ended,
             orders: inbox,
             answers,
+            keyboards,
             settings: settings_changes,
             library: library_changes,
         };
@@ -236,6 +262,9 @@ impl Radial {
             }
             if locating.join().is_err() {
                 log::error!("the thread that finds the pointer panicked");
+            }
+            if listening.join().is_err() {
+                log::error!("the thread that listens for Escape panicked");
             }
         });
         let _ = self.slot.ready(Parts { store, orders });
@@ -294,6 +323,7 @@ struct Sources {
     ended: Receiver<()>,
     orders: Receiver<Order>,
     answers: Receiver<(u64, Option<Located>)>,
+    keyboards: Receiver<(u64, Receiver<RawEvent>)>,
     settings: Receiver<deck_core::settings::SettingsChange>,
     library: Receiver<deck_radial::LibraryChange>,
 }
@@ -304,6 +334,7 @@ enum Next {
     Key(RawEvent),
     Order(Order),
     Located(u64, Option<Located>),
+    Keyboard(u64, Receiver<RawEvent>),
     Settings(String),
     Library,
     /// A source other than ours is gone, or the time is up.
@@ -320,9 +351,11 @@ struct Worker {
     this: Radial,
     store: RadialStore,
     open_capture: Arc<dyn Fn(CaptureOptions) -> Box<dyn PointerCapture> + Send + Sync>,
-    shortcuts: Shortcuts,
     commands: CommandRegistry,
+    /// Asks where the pointer is, for this menu.
     questions: Sender<u64>,
+    /// Asks for the keyboard, for this menu.
+    listen: Sender<u64>,
     /// Counts the menus that were opened.
     session: u64,
     /// Whether the overlay knows of the open menu.
@@ -358,6 +391,9 @@ impl Worker {
                     })
                     .recv(&sources.answers, |answer| {
                         answer.map_or(Next::End, |(session, found)| Next::Located(session, found))
+                    })
+                    .recv(&sources.keyboards, |answer| {
+                        answer.map_or(Next::End, |(session, keys)| Next::Keyboard(session, keys))
                     })
                     .recv(&sources.settings, |change| {
                         change.map_or(Next::End, |change| Next::Settings(change.section))
@@ -408,6 +444,11 @@ impl Worker {
             Next::Located(session, found) => {
                 if session == self.session && self.waiting.is_some() {
                     self.show(found);
+                }
+            }
+            Next::Keyboard(session, keyboard) => {
+                if session == self.session && self.controller.session().is_some() {
+                    self.keyboard = Some(keyboard);
                 }
             }
             Next::Settings(section) => {
@@ -495,13 +536,8 @@ impl Worker {
         if self.questions.send(self.session).is_err() {
             self.waiting = Some(now);
         }
-        self.keyboard = match self.shortcuts.raw_events() {
-            Ok(keyboard) => Some(keyboard),
-            Err(error) => {
-                log::debug!("Escape does not close the radial menu: {error}");
-                None
-            }
-        };
+        // Fails when the application quits.
+        let _ = self.listen.send(self.session);
         self.tell_about_capture();
         self.apply(effects);
     }
