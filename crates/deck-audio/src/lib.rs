@@ -114,6 +114,7 @@ mod priority;
 mod processor;
 #[cfg(target_os = "linux")]
 mod pulse;
+mod relay;
 mod ring;
 mod source;
 mod supervisor;
@@ -138,6 +139,7 @@ pub use handle::{
 pub use loopback::DESKTOP_SOUND;
 pub use meter::{METER_RATE, Meter};
 pub use processor::Processor;
+pub use relay::{Relay, RelayInput};
 pub use source::{PushSource, PushSpec};
 pub use system::SystemBackend;
 pub use tap::{Tap, TapPoint};
