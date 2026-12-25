@@ -1,0 +1,678 @@
+//! Shortcuts from an X11 server.
+//!
+//! Keys are grabbed (`XGrabKey`), so the focused program does not get them. Mouse buttons and lone
+//! modifiers are only watched, through the raw events of XInput 2, which also serve recordings
+//! and [`raw_events`](crate::HotkeyManager::raw_events). None of this needs a permission.
+//!
+//! Under Wayland the X11 server only hears of input while one of its own windows has the focus, so
+//! this backend is not used there unless the configuration asks for it.
+
+use super::sys;
+use super::worker::{Mailbox, News, Worker};
+use crate::hub::{Backend, Hub, Observe};
+use crate::matcher::Matcher;
+use crate::router::{BackendState, Binding};
+use crate::types::{BackendStatus, is_observed_only};
+use crate::{BackendKind, HotkeyError};
+use deck_core::keys::{Key, Modifiers, MouseButton};
+use deck_core::shortcut::{Shortcut, Trigger};
+use std::collections::HashMap;
+use std::os::fd::AsFd;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection as _;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, GrabStatus, ModMask, Window};
+use x11rb::protocol::{ErrorKind, Event};
+use x11rb::rust_connection::RustConnection;
+
+const KIND: BackendKind = BackendKind::X11;
+/// X11 counts evdev codes from 8.
+const CODE_OFFSET: u16 = 8;
+const RECONNECT: Duration = Duration::from_secs(5);
+/// After an exclusive recording the keyboard is kept until the recorded keys are up, but not for
+/// longer than this.
+const LET_GO: Duration = Duration::from_secs(10);
+/// How often the keys are looked at meanwhile, in case a release goes unseen.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+/// The backend. Its thread and connection start with the first binding.
+pub(super) struct X11 {
+    worker: Worker,
+    /// Why there is no server to talk to.
+    problem: Option<String>,
+}
+
+impl X11 {
+    pub fn new(hub: &Arc<Hub>) -> Self {
+        let problem = Server::connect().err();
+        let for_thread = Arc::clone(hub);
+        Self {
+            worker: Worker::new(hub, KIND, "hotkeys-x11", move |mailbox| {
+                Client::new(Arc::clone(&for_thread), mailbox).run();
+            }),
+            problem: problem.map(|error| format!("The X11 server cannot be used: {error}.")),
+        }
+    }
+}
+
+impl Backend for X11 {
+    fn kind(&self) -> BackendKind {
+        KIND
+    }
+
+    fn supports(&self, shortcut: Shortcut) -> bool {
+        match shortcut.trigger {
+            Trigger::Key(key) => keycode(key).is_some(),
+            Trigger::Mouse(button) => button.to_x11().is_some(),
+        }
+    }
+
+    fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) -> Result<(), String> {
+        self.worker.apply(bindings)
+    }
+
+    fn status(&self) -> BackendStatus {
+        BackendStatus {
+            backend: KIND,
+            available: self.problem.is_none(),
+            message: self.problem.clone().unwrap_or_else(|| {
+                "Grabs keys from the X11 server and watches mouse buttons.".to_owned()
+            }),
+        }
+    }
+
+    fn can_observe(&self) -> Result<(), HotkeyError> {
+        match &self.problem {
+            None => Ok(()),
+            Some(problem) => Err(HotkeyError::System(
+                problem.trim_end_matches('.').to_owned(),
+            )),
+        }
+    }
+
+    fn observe(&mut self, observe: Observe) -> Result<(), String> {
+        self.worker.observe(observe)
+    }
+}
+
+fn keycode(key: Key) -> Option<u8> {
+    u8::try_from(key.to_evdev() + CODE_OFFSET).ok()
+}
+
+fn key_of(code: u32) -> Option<Key> {
+    let code = u16::try_from(code).ok()?.checked_sub(CODE_OFFSET)?;
+    Key::from_evdev(code)
+}
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Which bits of the modifier state mean what on this server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModifierBits {
+    bits: [(Modifiers, u16); 4],
+    /// Num Lock, Scroll Lock and Caps Lock, which must not matter.
+    locks: Vec<u16>,
+}
+
+impl ModifierBits {
+    /// `keycodes` lists `per_modifier` keys for each of Shift, Lock, Control and Mod1 to Mod5.
+    fn new(keycodes: &[u8], per_modifier: u8) -> Self {
+        let bit_of = |keys: &[Key]| {
+            (keycodes
+                .chunks(usize::from(per_modifier.max(1)))
+                .zip(0u16..8))
+            .filter(|(codes, _)| {
+                let mut wanted = keys.iter().filter_map(|key| keycode(*key));
+                wanted.any(|code| codes.contains(&code))
+            })
+            .map(|(_, index)| 1 << index)
+            // Shift, Lock and Control always have the same bits.
+            .find(|bit| *bit > u16::from(ModMask::CONTROL))
+        };
+        let locks = [bit_of(&[Key::NumLock]), bit_of(&[Key::ScrollLock])];
+        Self {
+            bits: [
+                (Modifiers::SHIFT, u16::from(ModMask::SHIFT)),
+                (Modifiers::CTRL, u16::from(ModMask::CONTROL)),
+                (
+                    Modifiers::ALT,
+                    bit_of(&[Key::AltLeft]).unwrap_or(u16::from(ModMask::M1)),
+                ),
+                (
+                    Modifiers::META,
+                    bit_of(&[Key::MetaLeft, Key::MetaRight]).unwrap_or(u16::from(ModMask::M4)),
+                ),
+            ],
+            locks: std::iter::once(u16::from(ModMask::LOCK))
+                .chain(locks.into_iter().flatten())
+                .collect(),
+        }
+    }
+
+    fn mask_of(&self, modifiers: Modifiers) -> u16 {
+        let held = self.bits.iter().filter(|(one, _)| modifiers.contains(*one));
+        held.fold(0, |mask, (_, bit)| mask | bit)
+    }
+
+    fn modifiers_in(&self, state: u16) -> Modifiers {
+        let held = self.bits.iter().filter(|(_, bit)| state & bit != 0);
+        held.fold(Modifiers::NONE, |all, (one, _)| all | *one)
+    }
+
+    /// Every way the locks can be on. A grab is for one exact state.
+    fn lock_states(&self) -> Vec<u16> {
+        self.locks.iter().fold(vec![0], |states, lock| {
+            let with = states.iter().map(|state| state | lock);
+            let mut all: Vec<u16> = states.iter().copied().chain(with).collect();
+            all.sort_unstable();
+            all.dedup();
+            all
+        })
+    }
+}
+
+struct Server {
+    connection: RustConnection,
+    /// For the raw events. The server keeps them from a client while that client has a key or the
+    /// keyboard grabbed, so this must not be the connection that grabs.
+    raw: RustConnection,
+    roots: Vec<Window>,
+    modifiers: ModifierBits,
+}
+
+impl Server {
+    fn connect() -> Result<Self, Error> {
+        let (connection, _) = x11rb::connect(None)?;
+        let roots = connection.setup().roots.iter().map(|screen| screen.root);
+        let roots = roots.collect();
+        connection.xkb_use_extension(1, 0)?.reply()?;
+        // Without it, a held key looks as if it were released before every repeat.
+        let repeat = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+        let keyboard = u16::from(xkb::ID::USE_CORE_KBD);
+        let none = xkb::BoolCtrl::default();
+        connection
+            .xkb_per_client_flags(keyboard, repeat, repeat, none, none, none)?
+            .reply()?;
+        let (raw, _) = x11rb::connect(None)?;
+        // Since 2.1, raw events also come while another client has a grab.
+        raw.xinput_xi_query_version(2, 2)?.reply()?;
+        let modifiers = Self::read_modifiers(&connection)?;
+        Ok(Self {
+            connection,
+            raw,
+            roots,
+            modifiers,
+        })
+    }
+
+    fn read_modifiers(connection: &RustConnection) -> Result<ModifierBits, Error> {
+        let mapping = connection.get_modifier_mapping()?.reply()?;
+        let per_modifier = mapping.keycodes_per_modifier();
+        Ok(ModifierBits::new(&mapping.keycodes, per_modifier))
+    }
+
+    /// Takes a key on every screen. The error is for the user.
+    fn grab(&self, code: u8, mask: u16) -> Result<(), String> {
+        for &root in &self.roots {
+            for locks in self.modifiers.lock_states() {
+                let mask = ModMask::from(mask | locks);
+                let result = (self.connection)
+                    .grab_key(false, root, mask, code, GrabMode::ASYNC, GrabMode::ASYNC)
+                    .map_err(ReplyError::from)
+                    .and_then(|cookie| cookie.check());
+                match result {
+                    Ok(()) => {}
+                    Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Access => {
+                        return Err("Another program already has this shortcut.".to_owned());
+                    }
+                    Err(error) => return Err(format!("The X11 server refused it: {error}.")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ungrab(&self, code: u8, mask: u16) -> Result<(), Error> {
+        for &root in &self.roots {
+            for locks in self.modifiers.lock_states() {
+                let mask = ModMask::from(mask | locks);
+                self.connection.ungrab_key(code, root, mask)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn watch(&self, on: bool) -> Result<(), Error> {
+        use xinput::XIEventMask as Mask;
+        let mask = if on {
+            Mask::RAW_KEY_PRESS
+                | Mask::RAW_KEY_RELEASE
+                | Mask::RAW_BUTTON_PRESS
+                | Mask::RAW_BUTTON_RELEASE
+        } else {
+            Mask::default()
+        };
+        for &root in &self.roots {
+            let masks = [xinput::EventMask {
+                deviceid: xinput::Device::ALL_MASTER.into(),
+                mask: vec![mask],
+            }];
+            // Waited for, so that a look at the keys after this misses nothing in between.
+            self.raw.xinput_xi_select_events(root, &masks)?.check()?;
+        }
+        Ok(())
+    }
+
+    fn codes_down(&self) -> Result<Vec<u8>, Error> {
+        let map = self.connection.query_keymap()?.reply()?.keys;
+        let is_down = |code: &u8| map[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+        Ok((0..=u8::MAX).filter(is_down).collect())
+    }
+
+    fn grab_keyboard(&self) -> Result<bool, Error> {
+        let (root, mode) = (self.roots[0], GrabMode::ASYNC);
+        let grab = (self.connection).grab_keyboard(false, root, x11rb::CURRENT_TIME, mode, mode)?;
+        let status = grab.reply()?.status;
+        if status != GrabStatus::SUCCESS {
+            log::debug!("cannot grab the keyboard: {status:?}");
+        }
+        Ok(status == GrabStatus::SUCCESS)
+    }
+}
+
+struct Grab {
+    code: u8,
+    mask: u16,
+    modifiers: Modifiers,
+    token: u64,
+}
+
+/// Keys that were down when they were grabbed. They repeat into the new grab, which must not look
+/// like a press: whoever records a shortcut still holds it when it is registered.
+#[derive(Debug, Default)]
+struct HeldBefore(HashMap<u8, Option<u32>>);
+
+impl HeldBefore {
+    /// `time` is the server's, in milliseconds.
+    fn released(&mut self, code: u8, time: u32) {
+        if let Some(release) = self.0.get_mut(&code) {
+            release.get_or_insert(time);
+        }
+    }
+
+    /// Whether a press is a repeat from before the release, which comes on another connection and
+    /// can be read first.
+    fn hides(&mut self, code: u8, time: u32) -> bool {
+        let hides = match self.0.get(&code) {
+            None => false,
+            Some(None) => true,
+            // The clock wraps around after 49 days.
+            Some(Some(release)) => release.wrapping_sub(time).cast_signed() > 0,
+        };
+        if !hides {
+            self.0.remove(&code);
+        }
+        hides
+    }
+
+    /// Whether the raw events are needed to learn of a release.
+    fn is_waiting(&self) -> bool {
+        self.0.values().any(Option::is_none)
+    }
+}
+
+/// Whether the keyboard is taken from the other programs.
+#[derive(Debug, Default)]
+enum KeyboardGrab {
+    #[default]
+    Off,
+    On,
+    /// Kept until these keys are up: the focused program would get their repeats.
+    Ending {
+        codes: Vec<u8>,
+        until: Instant,
+    },
+}
+
+/// The thread's side.
+struct Client {
+    hub: Arc<Hub>,
+    mailbox: Mailbox,
+    bindings: Vec<Binding>,
+    observe: Observe,
+    /// For what is watched rather than grabbed.
+    matcher: Matcher,
+}
+
+/// What belongs to one connection.
+struct Session {
+    server: Server,
+    grabs: Vec<Grab>,
+    /// The binding each grabbed key pressed.
+    pressed: HashMap<u8, u64>,
+    held_before: HeldBefore,
+    watching: bool,
+    keyboard: KeyboardGrab,
+}
+
+impl Client {
+    fn new(hub: Arc<Hub>, mailbox: Mailbox) -> Self {
+        Self {
+            hub,
+            mailbox,
+            bindings: Vec::new(),
+            observe: Observe::default(),
+            matcher: Matcher::default(),
+        }
+    }
+
+    /// Takes over new orders: whether the bindings are new, or `None` to stop.
+    fn obey(&mut self) -> Option<bool> {
+        let News { bindings, observe } = self.mailbox.read()?;
+        self.observe = observe;
+        let is_new = bindings.is_some();
+        if let Some(bindings) = bindings {
+            self.bindings = bindings;
+        }
+        Some(is_new)
+    }
+
+    fn run(mut self) {
+        loop {
+            match Server::connect() {
+                Ok(server) => match self.serve(server) {
+                    Ok(()) => return,
+                    Err(error) => self.fail(&format!("The X11 server is gone: {error}.")),
+                },
+                Err(error) => {
+                    self.fail(&format!("The X11 server cannot be used: {error}."));
+                }
+            }
+            let deadline = Instant::now() + RECONNECT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                if let Err(error) = sys::poll(&[self.mailbox.as_fd()], Some(left)) {
+                    let why = format!("Waiting for the X11 server failed: {error}.");
+                    self.mailbox.give_up(self.bindings, &why);
+                    return;
+                }
+                match self.obey() {
+                    None => return,
+                    Some(true) => self.fail("The X11 server cannot be used."),
+                    Some(false) => {}
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, why: &str) {
+        for binding in &self.bindings {
+            (self.hub).report(KIND, binding.token, BackendState::Failed(why.to_owned()));
+        }
+        self.matcher.reset();
+    }
+
+    /// Runs until it is stopped, which is no error, or the connection ends.
+    fn serve(&mut self, server: Server) -> Result<(), Error> {
+        let mut session = Session {
+            server,
+            grabs: Vec::new(),
+            pressed: HashMap::new(),
+            held_before: HeldBefore::default(),
+            watching: false,
+            keyboard: KeyboardGrab::Off,
+        };
+        self.grab_all(&mut session)?;
+        self.watch(&mut session)?;
+        loop {
+            // Handled before every wait: events can already be read while the socket is empty.
+            // Raw events first, so that a recording gets a key before the binding it may have.
+            // Waiting for a reply can bring in more of either.
+            self.let_go(&mut session)?;
+            let mut is_idle = false;
+            while !is_idle {
+                is_idle = true;
+                while let Some(event) = session.server.raw.poll_for_event()? {
+                    self.handle(&mut session, &event)?;
+                    is_idle = false;
+                }
+                while let Some(event) = session.server.connection.poll_for_event()? {
+                    self.handle(&mut session, &event)?;
+                    is_idle = false;
+                }
+            }
+            session.server.raw.flush()?;
+            session.server.connection.flush()?;
+            let ready = {
+                let raw = session.server.raw.stream().as_fd();
+                let socket = session.server.connection.stream().as_fd();
+                let is_ending = matches!(session.keyboard, KeyboardGrab::Ending { .. });
+                let wait = is_ending.then_some(LOOK_EVERY);
+                sys::poll(&[self.mailbox.as_fd(), socket, raw], wait)?
+            };
+            if ready[0] {
+                match self.obey() {
+                    // Closing the connection gives everything back.
+                    None => return Ok(()),
+                    Some(true) => self.grab_all(&mut session)?,
+                    Some(false) => {}
+                }
+                self.watch(&mut session)?;
+            }
+        }
+    }
+
+    /// Brings the grabs in line with the bindings.
+    fn grab_all(&mut self, session: &mut Session) -> Result<(), Error> {
+        let Session { server, grabs, .. } = session;
+        let is_wanted = |grab: &Grab| self.bindings.iter().any(|it| it.token == grab.token);
+        for grab in grabs.iter().filter(|grab| !is_wanted(grab)) {
+            server.ungrab(grab.code, grab.mask)?;
+        }
+        grabs.retain(is_wanted);
+        let mut new = Vec::new();
+        let mut reports = Vec::new();
+        for binding in &self.bindings {
+            let shortcut = binding.shortcut;
+            let state = match shortcut.key().and_then(keycode) {
+                Some(code) if !is_observed_only(shortcut) => {
+                    if grabs.iter().any(|grab| grab.token == binding.token) {
+                        continue;
+                    }
+                    let mask = server.modifiers.mask_of(shortcut.modifiers);
+                    match server.grab(code, mask) {
+                        Ok(()) => {
+                            new.push(code);
+                            grabs.push(Grab {
+                                code,
+                                mask,
+                                modifiers: shortcut.modifiers,
+                                token: binding.token,
+                            });
+                            BackendState::Active(None)
+                        }
+                        Err(why) => {
+                            // Some of the lock states may have worked.
+                            server.ungrab(code, mask)?;
+                            BackendState::Failed(why)
+                        }
+                    }
+                }
+                _ => BackendState::Active(None),
+            };
+            reports.push((binding.token, state));
+        }
+        let watched = self
+            .bindings
+            .iter()
+            .filter(|it| is_observed_only(it.shortcut));
+        self.matcher
+            .set_bindings(watched.map(|it| (it.shortcut, it.token)));
+        // The release of a key that already pressed another binding is still to come.
+        new.retain(|code| !session.pressed.contains_key(code));
+        self.note_held(session, &new)?;
+        for (token, state) in reports {
+            self.hub.report(KIND, token, state);
+        }
+        Ok(())
+    }
+
+    /// Finds out which of the keys grabbed just now are down.
+    fn note_held(&mut self, session: &mut Session, codes: &[u8]) -> Result<(), Error> {
+        let down = session.server.codes_down()?;
+        let held: Vec<u8> = (codes.iter().copied())
+            .filter(|code| down.contains(code))
+            .collect();
+        if held.is_empty() {
+            return Ok(());
+        }
+        // A key that is released before it repeats never activates its grab, so only the raw
+        // events tell.
+        let waiting = held.into_iter().map(|code| (code, None));
+        session.held_before.0.extend(waiting);
+        self.watch(session)?;
+        // Released before anyone listened.
+        let down = session.server.codes_down()?;
+        (session.held_before.0).retain(|code, release| release.is_some() || down.contains(code));
+        Ok(())
+    }
+
+    /// Turns the raw events on while something needs them.
+    fn watch(&mut self, session: &mut Session) -> Result<(), Error> {
+        let watched = self.bindings.iter().any(|it| is_observed_only(it.shortcut));
+        let wanted = self.observe.all || watched || session.held_before.is_waiting();
+        if wanted != session.watching {
+            session.server.watch(wanted)?;
+            session.watching = wanted;
+            for (token, down) in self.matcher.reset() {
+                self.hub.input(KIND, token, down, Instant::now());
+            }
+            if wanted {
+                for code in session.server.codes_down()? {
+                    if let Some(key) = key_of(code.into()) {
+                        self.matcher.assume_held(key.into());
+                    }
+                }
+            }
+        }
+        match (self.observe.exclusive, &session.keyboard) {
+            (true, KeyboardGrab::Off) => {
+                if session.server.grab_keyboard()? {
+                    session.keyboard = KeyboardGrab::On;
+                }
+            }
+            (true, KeyboardGrab::Ending { .. }) => session.keyboard = KeyboardGrab::On,
+            (false, KeyboardGrab::On) => {
+                session.keyboard = KeyboardGrab::Ending {
+                    codes: session.server.codes_down()?,
+                    until: Instant::now() + LET_GO,
+                };
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Gives the keyboard back once the recorded keys are up.
+    fn let_go(&mut self, session: &mut Session) -> Result<(), Error> {
+        if let KeyboardGrab::Ending { codes, until } = &session.keyboard {
+            let down = session.server.codes_down()?;
+            let is_held = codes.iter().any(|code| down.contains(code));
+            if !is_held || Instant::now() >= *until {
+                (session.server.connection).ungrab_keyboard(x11rb::CURRENT_TIME)?;
+                session.keyboard = KeyboardGrab::Off;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, session: &mut Session, event: &Event) -> Result<(), Error> {
+        let now = Instant::now();
+        match event {
+            Event::KeyPress(event) => {
+                if session.held_before.hides(event.detail, event.time) {
+                    return Ok(());
+                }
+                let held = session.server.modifiers.modifiers_in(event.state.into());
+                let grab = (session.grabs.iter())
+                    .find(|grab| grab.code == event.detail && grab.modifiers == held);
+                if let Some(grab) = grab
+                    && !session.pressed.contains_key(&event.detail)
+                {
+                    session.pressed.insert(event.detail, grab.token);
+                    self.hub.input(KIND, grab.token, true, now);
+                }
+            }
+            Event::KeyRelease(event) => {
+                if let Some(token) = session.pressed.remove(&event.detail) {
+                    self.hub.input(KIND, token, false, now);
+                }
+            }
+            Event::XinputRawKeyPress(event) => self.raw_key(event.detail, true, now),
+            Event::XinputRawKeyRelease(event) => {
+                self.raw_key(event.detail, false, now);
+                if session.held_before.is_waiting()
+                    && let Ok(code) = u8::try_from(event.detail)
+                {
+                    session.held_before.released(code, event.time);
+                    // The raw events may no longer be needed.
+                    self.watch(session)?;
+                }
+            }
+            Event::XinputRawButtonPress(event) => self.raw_button(event.detail, true, now),
+            Event::XinputRawButtonRelease(event) => self.raw_button(event.detail, false, now),
+            Event::MappingNotify(_) => {
+                let modifiers = Server::read_modifiers(&session.server.connection)?;
+                if modifiers != session.server.modifiers {
+                    for grab in std::mem::take(&mut session.grabs) {
+                        session.server.ungrab(grab.code, grab.mask)?;
+                    }
+                    session.server.modifiers = modifiers;
+                    self.grab_all(session)?;
+                    self.watch(session)?;
+                }
+            }
+            Event::Error(error) => log::debug!("X11 error: {error:?}"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn raw_key(&mut self, code: u32, down: bool, at: Instant) {
+        if let Some(key) = key_of(code) {
+            self.raw(key.into(), down, at);
+        }
+    }
+
+    fn raw_button(&mut self, button: u32, down: bool, at: Instant) {
+        let button = u8::try_from(button).ok().and_then(MouseButton::from_x11);
+        if let Some(button) = button {
+            self.raw(button.into(), down, at);
+        }
+    }
+
+    fn raw(&mut self, trigger: Trigger, down: bool, at: Instant) {
+        let Some(hits) = self.matcher.input(trigger, down, None) else {
+            return;
+        };
+        let taken = self.observe.all && {
+            let modifiers = self.matcher.modifiers(Some(trigger));
+            self.hub.observed(KIND, trigger, down, at, modifiers)
+        };
+        for (token, down) in hits {
+            if !(taken && down) {
+                self.hub.input(KIND, token, down, at);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "x11_tests.rs"]
+mod tests;

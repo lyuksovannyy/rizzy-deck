@@ -1,0 +1,539 @@
+//! Decides which backend serves each binding, and turns what the backends report into events.
+//!
+//! Every binding has its backends in order of preference. The first one is offered the binding;
+//! the next one only if that fails, or while the desktop still waits for the user's answer. Only
+//! the first backend that has the binding working counts, so one press is never reported twice.
+//!
+//! Nothing in here talks to the system, which is what makes it testable.
+
+use crate::types::{BackendAttempt, BindingState, BindingStatus, HotkeyEvent, HotkeyState};
+use crate::{BackendKind, HotkeyError, HotkeySpec};
+use deck_core::shortcut::Shortcut;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+/// A binding as a backend gets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Binding {
+    /// Never used twice, so that a late report about replaced keys is recognized.
+    pub token: u64,
+    pub id: String,
+    pub shortcut: Shortcut,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub description: String,
+}
+
+/// The keys the desktop has for a binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Effective {
+    pub text: String,
+    pub shortcut: Option<Shortcut>,
+}
+
+/// What a backend reports about a binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum BackendState {
+    Starting,
+    /// The user is being asked; the next backend serves it until then.
+    Waiting(String),
+    Active(Option<Effective>),
+    /// The user does not want it to work, so no other backend may serve it.
+    Disabled(String),
+    Failed(String),
+}
+
+impl BackendState {
+    /// Whether the next backend in line gets the binding too.
+    fn passes_on(&self) -> bool {
+        matches!(self, Self::Waiting(_) | Self::Failed(_))
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    binding: Binding,
+    candidates: Vec<BackendKind>,
+    /// Of the backends it is offered to.
+    states: BTreeMap<BackendKind, BackendState>,
+    pressed: Option<BackendKind>,
+}
+
+impl Entry {
+    /// The backend whose presses count.
+    fn serving(&self) -> Option<BackendKind> {
+        let working =
+            |kind: &&BackendKind| matches!(self.states.get(kind), Some(BackendState::Active(_)));
+        self.candidates.iter().find(working).copied()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Router {
+    entries: BTreeMap<String, Entry>,
+    next_token: u64,
+    /// Backends whose list of bindings changed.
+    dirty: BTreeSet<BackendKind>,
+    /// Ids whose status changed.
+    changed: BTreeSet<String>,
+    events: Vec<HotkeyEvent>,
+}
+
+impl Router {
+    /// Checks a binding against the ones there are.
+    pub fn check(&self, spec: &HotkeySpec, allow_any: bool) -> Result<(), HotkeyError> {
+        use deck_core::shortcut::InvalidGlobalShortcut::{ModifierOnly, Reserved};
+        if spec.id.is_empty() {
+            return Err(HotkeyError::EmptyId);
+        }
+        let valid = match spec.shortcut.is_valid_global() {
+            Ok(()) if switches_terminal(spec.shortcut) => Err(Reserved(spec.shortcut)),
+            valid => valid,
+        };
+        match valid {
+            // Fine here: these are only watched, never taken away from other programs.
+            Ok(()) | Err(ModifierOnly(_)) => {}
+            Err(_) if allow_any => {}
+            Err(problem) => return Err(problem.into()),
+        }
+        let taken = self
+            .entries
+            .values()
+            .find(|entry| entry.binding.shortcut == spec.shortcut && entry.binding.id != spec.id);
+        match taken {
+            Some(entry) => Err(HotkeyError::AlreadyUsed {
+                shortcut: spec.shortcut,
+                id: entry.binding.id.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Adds a binding or replaces the one with its id. One that is there already is left alone.
+    pub fn insert(&mut self, spec: HotkeySpec, candidates: Vec<BackendKind>) {
+        if let Some(entry) = self.entries.get(&spec.id)
+            && entry.binding.shortcut == spec.shortcut
+            && entry.binding.description == spec.description
+        {
+            return;
+        }
+        self.remove(&spec.id);
+        self.next_token += 1;
+        self.changed.insert(spec.id.clone());
+        let mut entry = Entry {
+            binding: Binding {
+                token: self.next_token,
+                id: spec.id.clone(),
+                shortcut: spec.shortcut,
+                description: spec.description,
+            },
+            candidates,
+            states: BTreeMap::new(),
+            pressed: None,
+        };
+        offer(&mut entry, &mut self.dirty);
+        self.entries.insert(spec.id, entry);
+    }
+
+    /// Removes a binding, releasing it first. False if there is none.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let Some(mut entry) = self.entries.remove(id) else {
+            return false;
+        };
+        release(&mut entry, &mut self.events);
+        self.dirty.extend(entry.states.into_keys());
+        self.changed.insert(id.to_owned());
+        true
+    }
+
+    /// Removes every binding whose id is not in `keep`.
+    pub fn retain(&mut self, keep: &BTreeSet<String>) {
+        let gone: Vec<String> = (self.entries.keys())
+            .filter(|id| !keep.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.remove(&id);
+        }
+    }
+
+    /// Releases what is pressed.
+    pub fn release_all(&mut self) {
+        for entry in self.entries.values_mut() {
+            release(entry, &mut self.events);
+        }
+    }
+
+    /// Releases what this backend pressed, as it may miss that itself.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn release_backend(&mut self, kind: BackendKind) {
+        for entry in self.entries.values_mut() {
+            if entry.pressed == Some(kind) {
+                release(entry, &mut self.events);
+            }
+        }
+    }
+
+    /// A backend says how a binding is doing.
+    pub fn report(&mut self, kind: BackendKind, token: u64, state: BackendState) {
+        let Some(entry) = by_token(&mut self.entries, token) else {
+            return;
+        };
+        // Only what it was offered: it may have been taken back a moment ago.
+        let Some(known) = entry.states.get_mut(&kind) else {
+            return;
+        };
+        if *known == state {
+            return;
+        }
+        *known = state;
+        self.changed.insert(entry.binding.id.clone());
+        offer(entry, &mut self.dirty);
+        if entry.pressed.is_some() && entry.pressed != entry.serving() {
+            release(entry, &mut self.events);
+        }
+    }
+
+    /// A backend saw a binding go down or up. Presses do not count while `muted`.
+    pub fn input(&mut self, kind: BackendKind, token: u64, down: bool, at: Instant, muted: bool) {
+        let Some(entry) = by_token(&mut self.entries, token) else {
+            return;
+        };
+        if down {
+            if !muted && entry.pressed.is_none() && entry.serving() == Some(kind) {
+                entry.pressed = Some(kind);
+                self.events.push(HotkeyEvent {
+                    id: entry.binding.id.clone(),
+                    state: HotkeyState::Pressed,
+                    at,
+                });
+            }
+        } else if entry.pressed == Some(kind) {
+            entry.pressed = None;
+            self.events.push(HotkeyEvent {
+                id: entry.binding.id.clone(),
+                state: HotkeyState::Released,
+                at,
+            });
+        }
+    }
+
+    /// The bindings a backend is offered.
+    pub fn bindings_of(&self, kind: BackendKind) -> Vec<Binding> {
+        self.entries
+            .values()
+            .filter(|entry| entry.states.contains_key(&kind))
+            .map(|entry| entry.binding.clone())
+            .collect()
+    }
+
+    pub fn take_events(&mut self) -> Vec<HotkeyEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn take_dirty(&mut self) -> BTreeSet<BackendKind> {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// The new status of what changed. Removed bindings have none.
+    pub fn take_changed(&mut self) -> Vec<BindingStatus> {
+        std::mem::take(&mut self.changed)
+            .iter()
+            .filter_map(|id| self.entries.get(id).map(status_of))
+            .collect()
+    }
+
+    pub fn status(&self) -> Vec<BindingStatus> {
+        self.entries.values().map(status_of).collect()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        let starting = |entry: &Entry| {
+            entry.serving().is_none()
+                && (entry.states.values()).any(|state| *state == BackendState::Starting)
+        };
+        !self.entries.values().any(starting)
+    }
+}
+
+/// Ctrl+Alt+F1 to F12 on Linux. The display server takes them before any shortcut.
+fn switches_terminal(shortcut: Shortcut) -> bool {
+    use deck_core::keys::{Key, Modifiers};
+    let is_terminal = |key| (Key::F1..=Key::F12).contains(&key);
+    cfg!(target_os = "linux")
+        && shortcut.modifiers == Modifiers::CTRL | Modifiers::ALT
+        && shortcut.key().is_some_and(is_terminal)
+}
+
+fn by_token(entries: &mut BTreeMap<String, Entry>, token: u64) -> Option<&mut Entry> {
+    entries
+        .values_mut()
+        .find(|entry| entry.binding.token == token)
+}
+
+fn release(entry: &mut Entry, events: &mut Vec<HotkeyEvent>) {
+    if entry.pressed.take().is_some() {
+        events.push(HotkeyEvent {
+            id: entry.binding.id.clone(),
+            state: HotkeyState::Released,
+            at: Instant::now(),
+        });
+    }
+}
+
+/// Offers the binding to the backends whose turn it is and takes it back from the others.
+fn offer(entry: &mut Entry, dirty: &mut BTreeSet<BackendKind>) {
+    let mut whose_turn = true;
+    for kind in &entry.candidates {
+        if !whose_turn {
+            if entry.states.remove(kind).is_some() {
+                dirty.insert(*kind);
+            }
+            continue;
+        }
+        let state = entry.states.entry(*kind).or_insert_with(|| {
+            dirty.insert(*kind);
+            BackendState::Starting
+        });
+        whose_turn = state.passes_on();
+    }
+}
+
+fn status_of(entry: &Entry) -> BindingStatus {
+    let shortcut = entry.binding.shortcut;
+    let attempts: Vec<BackendAttempt> = entry
+        .candidates
+        .iter()
+        .filter_map(|kind| Some((*kind, entry.states.get(kind)?)))
+        .map(|(backend, state)| {
+            let (state, message) = match state {
+                BackendState::Starting => (BindingState::Starting, String::new()),
+                BackendState::Waiting(why) => (BindingState::WaitingForUser, why.clone()),
+                BackendState::Active(_) => (BindingState::Active, serves(backend, shortcut)),
+                BackendState::Disabled(why) => (BindingState::Disabled, why.clone()),
+                BackendState::Failed(why) => (BindingState::Failed, why.clone()),
+            };
+            BackendAttempt {
+                backend,
+                state,
+                message,
+            }
+        })
+        .collect();
+    let backend = entry.serving();
+    let effective = backend.and_then(|kind| match entry.states.get(&kind) {
+        Some(BackendState::Active(effective)) => effective.clone(),
+        _ => None,
+    });
+    let has = |state| attempts.iter().any(|attempt| attempt.state == state);
+    let state = [
+        BindingState::Active,
+        BindingState::Disabled,
+        BindingState::Starting,
+        BindingState::WaitingForUser,
+    ]
+    .into_iter()
+    .find(|state| has(*state))
+    .unwrap_or(BindingState::Failed);
+    // What did not work comes first, as it explains the rest.
+    let reasons: Vec<&str> = attempts
+        .iter()
+        .map(|attempt| attempt.message.as_str())
+        .filter(|message| !message.is_empty())
+        .collect();
+    BindingStatus {
+        id: entry.binding.id.clone(),
+        description: entry.binding.description.clone(),
+        shortcut,
+        effective: match &effective {
+            Some(effective) => effective.shortcut,
+            None => backend.map(|_| shortcut),
+        },
+        effective_text: effective.map(|effective| effective.text),
+        state,
+        backend,
+        consumed: backend.is_some_and(|kind| kind.consumes(shortcut)),
+        reason: reasons.join(" "),
+        attempts,
+    }
+}
+
+fn serves(kind: BackendKind, shortcut: Shortcut) -> String {
+    let how = match kind {
+        BackendKind::Portal => "Registered with the desktop, which can also change its keys.",
+        BackendKind::Evdev => {
+            "Read from the input devices. The focused program sees the press as well."
+        }
+        BackendKind::X11 if kind.consumes(shortcut) => "Grabbed from the X11 server.",
+        BackendKind::X11 => {
+            "Watched on the X11 server. The focused program sees the press as well."
+        }
+        BackendKind::WindowsHotkey => "Registered with Windows.",
+        BackendKind::WindowsHook => {
+            "Watched with an input hook. The focused program sees the press as well."
+        }
+        BackendKind::MacHotkey => "Registered with macOS.",
+        BackendKind::MacEventTap => {
+            "Watched with an event tap. The focused program sees the press as well."
+        }
+    };
+    how.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use BackendKind::{Evdev, Portal, X11};
+
+    fn spec(id: &str, keys: &str) -> HotkeySpec {
+        HotkeySpec::new(id, keys.parse().unwrap(), "test")
+    }
+
+    fn router(candidates: &[BackendKind]) -> (Router, u64) {
+        let mut router = Router::default();
+        router.insert(spec("a", "Ctrl+F9"), candidates.to_vec());
+        let token = router.next_token;
+        (router, token)
+    }
+
+    fn events(router: &mut Router) -> Vec<(String, bool)> {
+        let events = router.take_events().into_iter();
+        events
+            .map(|event| (event.id, event.state == HotkeyState::Pressed))
+            .collect()
+    }
+
+    fn press(router: &mut Router, kind: BackendKind, token: u64, down: bool) {
+        router.input(kind, token, down, Instant::now(), false);
+    }
+
+    fn dirty(router: &mut Router) -> Vec<BackendKind> {
+        router.take_dirty().into_iter().collect()
+    }
+
+    #[test]
+    fn a_failure_moves_on_to_the_next_backend() {
+        let (mut r, t) = router(&[Portal, Evdev]);
+        assert_eq!(dirty(&mut r), [Portal]);
+        assert!(r.bindings_of(Evdev).is_empty() && !r.is_settled());
+        r.report(Portal, t, BackendState::Failed("No portal.".into()));
+        assert_eq!(dirty(&mut r), [Evdev]);
+        r.report(Evdev, t, BackendState::Active(None));
+        let status = &r.status()[0];
+        assert_eq!(
+            (status.state, status.backend),
+            (BindingState::Active, Some(Evdev))
+        );
+        assert!(!status.consumed && status.reason.starts_with("No portal. Read from"));
+        assert!(r.is_settled());
+    }
+
+    #[test]
+    fn the_next_backend_fills_in_while_the_user_is_asked() {
+        let (mut r, t) = router(&[Portal, Evdev]);
+        r.report(Portal, t, BackendState::Waiting("Asking.".into()));
+        r.report(Evdev, t, BackendState::Active(None));
+        press(&mut r, Evdev, t, true);
+        press(&mut r, Portal, t, true);
+        assert_eq!(events(&mut r), [("a".into(), true)]);
+        r.take_dirty();
+        // The answer comes while it is held: the other backend is stopped and released.
+        r.report(Portal, t, BackendState::Active(None));
+        assert_eq!(dirty(&mut r), [Evdev]);
+        assert_eq!(events(&mut r), [("a".into(), false)]);
+        press(&mut r, Evdev, t, true);
+        press(&mut r, Portal, t, true);
+        press(&mut r, Portal, t, false);
+        assert_eq!(events(&mut r), [("a".into(), true), ("a".into(), false)]);
+    }
+
+    #[test]
+    fn what_the_user_disabled_is_not_served_by_another_backend() {
+        let (mut r, t) = router(&[Portal, Evdev]);
+        r.report(Portal, t, BackendState::Disabled("Off.".into()));
+        assert!(r.bindings_of(Evdev).is_empty());
+        assert_eq!(r.status()[0].state, BindingState::Disabled);
+    }
+
+    #[test]
+    fn never_releases_without_a_press() {
+        let (mut r, t) = router(&[X11]);
+        press(&mut r, X11, t, true);
+        press(&mut r, X11, t, false);
+        assert!(events(&mut r).is_empty(), "not active yet");
+        r.report(X11, t, BackendState::Active(None));
+        press(&mut r, X11, t, false);
+        r.input(X11, t, true, Instant::now(), true);
+        press(&mut r, X11, t, false);
+        assert!(events(&mut r).is_empty(), "muted");
+        press(&mut r, X11, t, true);
+        press(&mut r, X11, t, true);
+        press(&mut r, X11, t, false);
+        press(&mut r, X11, t, false);
+        assert_eq!(events(&mut r), [("a".into(), true), ("a".into(), false)]);
+    }
+
+    #[test]
+    fn removing_and_failing_release_what_is_held() {
+        let (mut r, t) = router(&[X11]);
+        r.report(X11, t, BackendState::Active(None));
+        press(&mut r, X11, t, true);
+        r.report(X11, t, BackendState::Failed("Gone.".into()));
+        assert_eq!(events(&mut r).len(), 2);
+        r.report(X11, t, BackendState::Active(None));
+        press(&mut r, X11, t, true);
+        assert!(r.remove("a") && !r.remove("a"));
+        assert_eq!(events(&mut r), [("a".into(), true), ("a".into(), false)]);
+        // Late news about it does nothing.
+        r.report(X11, t, BackendState::Active(None));
+        press(&mut r, X11, t, true);
+        assert!(events(&mut r).is_empty());
+    }
+
+    #[test]
+    fn the_same_binding_again_changes_nothing() {
+        let (mut r, t) = router(&[X11]);
+        r.report(X11, t, BackendState::Active(None));
+        r.take_dirty();
+        r.insert(spec("a", "Ctrl+F9"), vec![X11]);
+        assert!(r.take_dirty().is_empty());
+        r.insert(spec("a", "Ctrl+F10"), vec![X11]);
+        assert_eq!(dirty(&mut r), [X11]);
+        assert_eq!(r.status()[0].state, BindingState::Starting);
+    }
+
+    #[test]
+    fn refuses_what_would_break_typing_and_duplicates() {
+        let (r, _) = router(&[X11]);
+        let check = |id: &str, keys: &str, any| r.check(&spec(id, keys), any);
+        assert!(matches!(
+            check("b", "A", false),
+            Err(HotkeyError::Invalid(_))
+        ));
+        assert_eq!(check("b", "A", true), Ok(()));
+        assert_eq!(check("b", "ControlRight", false), Ok(()));
+        assert_eq!(check("a", "Ctrl+F9", false), Ok(()));
+        assert!(matches!(
+            check("b", "Ctrl+F9", false),
+            Err(HotkeyError::AlreadyUsed { .. })
+        ));
+        let switch = check("b", "Ctrl+Alt+F9", false);
+        assert_eq!(switch.is_err(), cfg!(target_os = "linux"));
+        assert_eq!(check("", "F9", false), Err(HotkeyError::EmptyId));
+    }
+
+    #[test]
+    fn the_desktops_own_keys_show_in_the_status() {
+        let (mut r, t) = router(&[Portal]);
+        let effective = Effective {
+            text: "Meta+K".into(),
+            shortcut: "Meta+K".parse().ok(),
+        };
+        r.report(Portal, t, BackendState::Active(Some(effective)));
+        let status = &r.take_changed()[0];
+        assert_eq!(status.effective, "Meta+K".parse().ok());
+        assert_eq!(status.effective_text.as_deref(), Some("Meta+K"));
+        assert!(status.consumed);
+        assert!(r.take_changed().is_empty());
+    }
+}

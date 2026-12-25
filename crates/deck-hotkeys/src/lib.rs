@@ -1,0 +1,116 @@
+//! System-wide shortcuts for Linux (Wayland and X11), Windows and macOS.
+//!
+//! ```no_run
+//! use deck_hotkeys::{HotkeyConfig, HotkeyManager, HotkeyState};
+//!
+//! let manager = HotkeyManager::new(HotkeyConfig::new("io.github.someone.App", "App"));
+//! let events = manager.events();
+//! manager.register("talk", "Mouse4".parse()?, "Push to talk")?;
+//! for event in events {
+//!     match event.state {
+//!         HotkeyState::Pressed => println!("{} is down", event.id),
+//!         HotkeyState::Released => println!("{} is up", event.id),
+//!     }
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Guarantees
+//!
+//! - [`HotkeyState::Pressed`] and [`HotkeyState::Released`] alternate for every binding, starting
+//!   with a press. Key repeat, a second device that reports the same key, and two backends that
+//!   see the same press are filtered out.
+//! - What is held is released when its binding is removed or changed, when its device or backend
+//!   goes away, when a recording starts, and when the manager is dropped.
+//! - Keys need exactly the modifiers of the shortcut. Mouse buttons and lone modifiers also work
+//!   with more held, so that Mouse4 still works while Shift is held to run in a game, unless
+//!   another binding fits better.
+//!
+//! # Design
+//!
+//! Each way to get shortcuts is a backend on a thread of its own, behind one trait. A binding is
+//! offered to the best backend that can express it, and to the next one if that fails. While a
+//! desktop still waits for the user's answer, the next backend serves the binding in the meantime.
+//! If the user took the keys away in the desktop's settings, no other backend brings them back.
+//! [`HotkeyManager::status`] has the outcome of every attempt in words for the user.
+//!
+//! | System | Keys | Mouse buttons, lone modifiers | Recording, raw events |
+//! |---|---|---|---|
+//! | Wayland | [`Portal`], then [`Evdev`] | [`Evdev`] | [`Evdev`] |
+//! | X11 | [`X11`], then [`Evdev`] | [`X11`], then [`Evdev`] | [`X11`], then [`Evdev`] |
+//! | Windows | [`WindowsHotkey`], then [`WindowsHook`] | [`WindowsHook`] | [`WindowsHook`] |
+//! | macOS | [`MacHotkey`], then [`MacEventTap`] | [`MacEventTap`] | [`MacEventTap`] |
+//!
+//! The first backend for keys keeps them from the focused program. The others only watch, so that
+//! program gets the key or click too ([`BindingStatus::consumed`]).
+//!
+//! [`Portal`]: BackendKind::Portal
+//! [`Evdev`]: BackendKind::Evdev
+//! [`X11`]: BackendKind::X11
+//! [`WindowsHotkey`]: BackendKind::WindowsHotkey
+//! [`WindowsHook`]: BackendKind::WindowsHook
+//! [`MacHotkey`]: BackendKind::MacHotkey
+//! [`MacEventTap`]: BackendKind::MacEventTap
+//!
+//! # What the systems need
+//!
+//! - **Linux, portal**: an installed desktop entry `<app_id>.desktop`
+//!   ([`HotkeyConfig::desktop_entry`] can create it), and the user's yes in a dialog of the
+//!   desktop, once per shortcut. The desktop then lists the shortcuts in its settings, and keys
+//!   changed there are taken over ([`BindingStatus::effective`]).
+//! - **Linux, evdev**: membership of the `input` group. Without it, Wayland has no mouse buttons
+//!   and no recording outside the app's own window. Desktops open some gamepads to every program;
+//!   that is not enough, so one keyboard or mouse that cannot be read counts as no access.
+//! - **Windows**: nothing.
+//! - **macOS**: nothing for keys, as long as the app runs an event loop on its main thread. The
+//!   rest needs the Input Monitoring permission; an exclusive recording needs Accessibility.
+//!
+//! # Status
+//!
+//! - Linux ran on KDE Plasma 6.8: evdev with `/dev/uinput` devices, the portal with KDE's own
+//!   services in a virtual Wayland session (asking, refusing, changing and removing keys), and X11
+//!   on Xwayland. Not run on GNOME, Hyprland or an X11 session.
+//! - Windows and macOS are complete, but were only compiled. They have not run yet.
+//!
+//! # Privacy
+//!
+//! No backend listens to more than it needs. The Linux kernel is asked for the keys of the
+//! shortcuts and the modifiers only, and the hook and tap of Windows and macOS exist only while a
+//! binding, a recording or a receiver of [`HotkeyManager::raw_events`] needs them.
+
+#![warn(missing_docs)]
+
+mod error;
+mod hub;
+mod manager;
+mod matcher;
+mod router;
+mod types;
+
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos/mod.rs"]
+mod platform;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[path = "unsupported.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod platform;
+
+pub use error::HotkeyError;
+pub use manager::HotkeyManager;
+pub use types::{
+    BackendAttempt, BackendKind, BackendStatus, BindingState, BindingStatus, CaptureOptions,
+    DesktopEntry, HotkeyConfig, HotkeyEvent, HotkeySpec, HotkeyState, HotkeyStatus, RawEvent,
+};
+
+/// Marks simulated input that must not trigger shortcuts, or macros could trigger each other.
+///
+/// Set it as `dwExtraInfo` with `SendInput` on Windows, and as the event's
+/// `kCGEventSourceUserData` on macOS. The hook and the event tap then skip it. `RegisterHotKey`
+/// and `RegisterEventHotKey` do not know such marks. On Linux, devices are left out by name, see
+/// [`HotkeyConfig::ignored_devices`].
+pub const INJECTED_MARKER: usize = 0x727a_646b;
