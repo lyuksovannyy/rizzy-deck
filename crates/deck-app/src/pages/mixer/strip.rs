@@ -661,9 +661,7 @@ impl Strip {
                         let checked = choice == wanted;
                         let item = PopupMenuItem::new(name).checked(checked);
                         menu = menu.item(does(&source, item, move |this, _, cx| {
-                            let choice = choice.clone();
-                            this.act(cx, |mixer, id| mixer.set_source(id, choice));
-                            cx.emit(StripEvent::Rearranged);
+                            this.choose_source(choice.clone(), cx);
                         }));
                     }
                     menu
@@ -744,6 +742,38 @@ impl Strip {
                 |this, window, cx| this.remove(window, cx),
             )),
         })
+    }
+
+    /// Records something else in this channel, and says which mixes it left because of that.
+    fn choose_source(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
+        if source == self.state.config.source {
+            return;
+        }
+        let audio = self.services.audio.clone();
+        let is_loopback = is_loopback(&self.services, &source);
+        let has_desktop = audio.has_desktop_beside(Some(self.id()));
+        let before = self.state.config.clone();
+        self.act(cx, |mixer, id| {
+            set_source(mixer, id, source, is_loopback, has_desktop)
+        });
+        let now = &self.state.config;
+        let has_left = |mix| !before.send(mix).muted && now.send(mix).muted;
+        if MixId::ALL.into_iter().any(has_left) {
+            let stream = match (has_desktop, now.stream.muted) {
+                (true, _) => " The stream mix has it from the channel with the desktop.",
+                (false, false) => " The stream mix has it.",
+                (false, true) => "",
+            };
+            self.services.notify.info(
+                format!("{} has what the computer plays now", now.name),
+                format!(
+                    "You hear that already, so the channel is muted for you. The virtual \
+                     microphone does not get it, or the people of a call would hear \
+                     themselves.{stream}"
+                ),
+            );
+        }
+        cx.emit(StripEvent::Rearranged);
     }
 
     /// The icon and the name, by which the strip is dragged.
@@ -1051,12 +1081,47 @@ impl Played {
     }
 }
 
-/// A new channel that records this input. `is_loopback` is what the list of devices says of it, and
-/// `has_desktop` tells whether the stream mix has everything
-/// that the computer plays already.
+/// Whether the list of devices says that this input is something the computer plays.
+pub fn is_loopback(services: &Services, source: &SourceConfig) -> bool {
+    let SourceConfig::Device { device } = source else {
+        return false;
+    };
+    let devices = services.audio.foreign_devices();
+    let input = devices.resolve(Direction::Input, device);
+    input.is_some_and(|input| input.is_loopback)
+}
+
+/// The mixes that a channel with this source must not be in. `is_loopback` is what the list of
+/// devices says of it, and `has_desktop` tells whether another channel brings everything that the
+/// computer plays into the stream mix.
 ///
 /// What the computer plays is not in the monitor mix, because the user hears it already, nor in the
 /// microphone, because the people of a call would hear themselves. It is in the stream mix once.
+fn unwanted_sends(source: &SourceConfig, is_loopback: bool, has_desktop: bool) -> &'static [MixId] {
+    match (Played::of(source, is_loopback), has_desktop) {
+        (None, _) => &[],
+        (Some(_), false) => &[MixId::Microphone, MixId::Monitor],
+        (Some(_), true) => &[MixId::Microphone, MixId::Monitor, MixId::Stream],
+    }
+}
+
+/// Gives a channel another source, after it was taken out of the mixes that must not have it; see
+/// [`unwanted_sends`]. Otherwise the mixes stay as the user set them.
+fn set_source(
+    mixer: &MixerHandle,
+    id: ChannelId,
+    source: SourceConfig,
+    is_loopback: bool,
+    has_desktop: bool,
+) -> Result<(), AudioError> {
+    for mix in unwanted_sends(&source, is_loopback, has_desktop) {
+        mixer.set_send_muted(id, *mix, true)?;
+    }
+    mixer.set_source(id, source)
+}
+
+/// A new channel that records this input, in the mixes that may have it. For the other arguments see
+/// [`unwanted_sends`].
 pub fn input_channel(
     name: &str,
     source: SourceConfig,
@@ -1065,10 +1130,10 @@ pub fn input_channel(
 ) -> ChannelConfig {
     let mut channel = ChannelConfig::new(name, source);
     channel.icon = Some(input_icon(&channel.source, is_loopback).into());
-    let is_played = Played::of(&channel.source, is_loopback).is_some();
-    channel.monitor.muted = is_played;
-    channel.stream.muted = is_played && has_desktop;
-    channel.to_microphone = !is_played;
+    let unwanted = unwanted_sends(&channel.source, is_loopback, has_desktop);
+    channel.monitor.muted = unwanted.contains(&MixId::Monitor);
+    channel.stream.muted = unwanted.contains(&MixId::Stream);
+    channel.to_microphone = !unwanted.contains(&MixId::Microphone);
     channel
 }
 
@@ -1238,6 +1303,35 @@ mod tests {
         }
         for microphone in ["wasapi:{0.0.1.00000000}.{mic}", "pulseaudio:mic"] {
             assert_eq!(made(microphone, true), [true; 3], "{microphone}");
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_becomes_the_desktop_leaves_the_call() {
+        let offline = deck_audio::OfflineMixer::new(deck_audio::EngineConfig::default()).unwrap();
+        let mixer = offline.handle();
+        let on = |id: &str| SourceConfig::Device {
+            device: DeviceSelection::Id(deck_audio::DeviceId::new(id)),
+        };
+        let microphone = input_channel("a", on("pulseaudio:mic"), false, false);
+        let sends = |id| {
+            let channel = mixer.channel(id).unwrap();
+            MixId::ALL.map(|mix| !channel.send(mix).muted)
+        };
+        let only = |mixes: &[MixId]| MixId::ALL.map(|mix| mixes.contains(&mix));
+        for (has_desktop, left) in [(false, &[MixId::Stream][..]), (true, &[])] {
+            let id = mixer.add_channel(microphone.clone()).unwrap();
+            assert_eq!(sends(id), [true; 3]);
+            // Another microphone changes nothing.
+            set_source(&mixer, id, on("pulseaudio:line"), false, has_desktop).unwrap();
+            assert_eq!(sends(id), [true; 3]);
+            let desktop = on(deck_audio::DESKTOP_SOUND);
+            set_source(&mixer, id, desktop.clone(), true, has_desktop).unwrap();
+            assert_eq!(mixer.channel(id).unwrap().source, desktop);
+            assert_eq!(sends(id), only(left), "{has_desktop}");
+            // What the user mutes stays muted.
+            set_source(&mixer, id, on("pulseaudio:mic"), false, has_desktop).unwrap();
+            assert_eq!(sends(id), only(left));
         }
     }
 
