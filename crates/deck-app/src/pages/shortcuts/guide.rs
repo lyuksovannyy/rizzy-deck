@@ -2,7 +2,8 @@
 //!
 //! Errors carry their fix as one text. The commands in it are quoted, follow a colon or stand on
 //! indented lines of their own; [`read`] takes them out, and [`Advice`] shows each with a button
-//! that copies it.
+//! that copies it. Of the commands of several package managers, only the one of this system is
+//! shown.
 
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
@@ -10,6 +11,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::*;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// How long a copy button says that it has copied.
@@ -28,18 +30,95 @@ const PROGRAMS: [&str; 9] = [
     "usermod ",
 ];
 
+/// A family of Linux distributions with the same package manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Distro {
+    Arch,
+    Debian,
+    Fedora,
+    Suse,
+}
+
+impl Distro {
+    const ALL: [Self; 4] = [Self::Arch, Self::Debian, Self::Fedora, Self::Suse];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Arch => "Arch",
+            Self::Debian => "Debian or Ubuntu",
+            Self::Fedora => "Fedora",
+            Self::Suse => "openSUSE",
+        }
+    }
+
+    /// The names in `/etc/os-release`.
+    const fn ids(self) -> &'static [&'static str] {
+        match self {
+            Self::Arch => &["arch"],
+            Self::Debian => &["debian", "ubuntu"],
+            Self::Fedora => &["fedora", "rhel"],
+            Self::Suse => &["suse", "opensuse"],
+        }
+    }
+
+    /// The distribution whose package manager this command calls.
+    fn of_command(command: &str) -> Option<Self> {
+        let command = command.strip_prefix("sudo ").unwrap_or(command);
+        Some(match command.split_whitespace().next()? {
+            "pacman" => Self::Arch,
+            "apt" | "apt-get" => Self::Debian,
+            "dnf" | "yum" => Self::Fedora,
+            "zypper" => Self::Suse,
+            _ => return None,
+        })
+    }
+
+    /// Reads the content of `/etc/os-release`.
+    fn of_release(content: &str) -> Option<Self> {
+        let value = |name: &str| {
+            let line = content.lines().find_map(|line| line.strip_prefix(name))?;
+            Some(line.trim_matches(['"', '\'']).to_owned())
+        };
+        // The names of the relatives come after the own one, the nearest first.
+        let names = [value("ID="), value("ID_LIKE=")].map(Option::unwrap_or_default);
+        (names.iter().flat_map(|names| names.split_whitespace())).find_map(|name| {
+            let mut all = Self::ALL.into_iter();
+            all.find(|distro| distro.ids().contains(&name))
+        })
+    }
+
+    /// The one that runs here.
+    fn current() -> Option<Self> {
+        static CURRENT: LazyLock<Option<Distro>> = LazyLock::new(|| {
+            // Missing on other systems.
+            let content = std::fs::read_to_string("/etc/os-release").ok()?;
+            Distro::of_release(&content)
+        });
+        *CURRENT
+    }
+}
+
 /// A part of an advice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Part {
     /// Something to read.
     Text(String),
     /// Something to copy: a command, or the content of a file.
-    Command(String),
+    Command {
+        /// The command.
+        text: String,
+        /// Which of several it is, or what it is for.
+        name: Option<String>,
+    },
 }
 
-/// Takes the commands out of `advice`. In the sentence, "the command below" or a number stands for
+/// Takes the commands out of `advice`. In the sentence, "the command below" or its name stands for
 /// each.
 pub(super) fn read(advice: &str) -> Vec<Part> {
+    read_on(advice, Distro::current())
+}
+
+fn read_on(advice: &str, distro: Option<Distro>) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
     let total: usize = (advice.lines().filter(|line| !is_block(line)))
         .map(|line| inline(line, 0, 2).1.len())
@@ -49,27 +128,72 @@ pub(super) fn read(advice: &str) -> Vec<Part> {
     for line in advice.lines().filter(|line| !line.trim().is_empty()) {
         if is_block(line) {
             match parts.last_mut() {
-                Some(Part::Command(block)) if in_block => {
-                    block.push('\n');
-                    block.push_str(line.trim());
+                Some(Part::Command { text, .. }) if in_block => {
+                    text.push('\n');
+                    text.push_str(line.trim());
                 }
-                _ => parts.push(Part::Command(line.trim().to_owned())),
+                _ => parts.push(Part::Command {
+                    text: line.trim().to_owned(),
+                    name: None,
+                }),
             }
             in_block = true;
             continue;
         }
         in_block = false;
+        if let Some(found) = alternatives(line, distro) {
+            parts.extend(found);
+            continue;
+        }
         let (prose, commands) = inline(line, count, total);
-        count += commands.len();
         parts.push(Part::Text(prose));
-        parts.extend(commands.into_iter().map(Part::Command));
+        for text in commands {
+            count += 1;
+            let name = (total > 1).then(|| format!("Command {count}"));
+            parts.push(Part::Command { text, name });
+        }
     }
     parts
 }
 
+/// Reads a line that ends with the same command for several package managers, such as "Install it,
+/// for example with `sudo pacman -S a` or `sudo apt install a`." Of these, the one of `distro` is
+/// enough; if it is not among them, each says what it is for.
+fn alternatives(line: &str, distro: Option<Distro>) -> Option<Vec<Part>> {
+    let (_, commands) = inline(line, 0, 2);
+    let named: Vec<(Distro, String)> = (commands.into_iter())
+        .map(|command| Some((Distro::of_command(&command)?, command)))
+        .collect::<Option<_>>()?;
+    if named.len() < 2 {
+        return None;
+    }
+    let (start, ..) = next_command(line)?;
+    let before = &line[..start];
+    let lead = (before.to_lowercase().rfind("for example")).map_or(before, |at| &before[..at]);
+    let lead = lead.trim_end_matches([' ', ',', ':', '"', '`']);
+    let lead = lead.strip_suffix(" with").unwrap_or(lead);
+    let mut parts = Vec::new();
+    if !lead.is_empty() {
+        parts.push(Part::Text(crate::services::sentence(lead)));
+    }
+    let ours = named.iter().find(|(found, _)| Some(*found) == distro);
+    if let Some((_, command)) = ours {
+        parts.push(Part::Command {
+            text: command.clone(),
+            name: None,
+        });
+    } else {
+        parts.extend(named.into_iter().map(|(distro, text)| Part::Command {
+            text,
+            name: Some(distro.name().to_owned()),
+        }));
+    }
+    Some(parts)
+}
+
 /// Whether there is a command to copy in `text`.
 pub(super) fn has_commands(text: &str) -> bool {
-    (read(text).iter()).any(|part| matches!(part, Part::Command(_)))
+    (read(text).iter()).any(|part| matches!(part, Part::Command { .. }))
 }
 
 fn is_block(line: &str) -> bool {
@@ -147,6 +271,7 @@ pub(super) fn labeled(button: Button, label: impl Into<SharedString>) -> Button 
 
 /// A button that copies a text and says so.
 pub(super) struct CopyButton {
+    /// What it copies, as in "Copy command".
     label: SharedString,
     value: SharedString,
     copied: Option<Task<()>>,
@@ -171,9 +296,9 @@ impl Render for CopyButton {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens();
         let (name, color, tooltip) = if self.copied.is_some() {
-            ("check", tokens.accent_text, "Copied")
+            ("check", tokens.accent_text, "Copied".into())
         } else {
-            ("copy", tokens.text_secondary, "Copy")
+            ("copy", tokens.text_secondary, self.label.clone())
         };
         Button::new("copy")
             .ghost()
@@ -185,7 +310,7 @@ impl Render for CopyButton {
     }
 }
 
-/// A [`CopyButton`] for `value`. The label is for screen readers.
+/// A [`CopyButton`] for `value`. The label says what that is, as in "Copy command".
 pub(super) fn copy_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -235,15 +360,18 @@ impl RenderOnce for Advice {
                     .test_support()
                     .child(prose)
                     .into_any_element(),
-                Part::Command(command) => {
+                Part::Command {
+                    text: command,
+                    name,
+                } => {
                     let copy = copy_button(
                         SharedString::from(format!("copy-{id}-{index}")),
-                        "Copy the command",
+                        "Copy command",
                         command.clone(),
                         window,
                         cx,
                     );
-                    command_line(command, copy, cx).into_any_element()
+                    command_line(command, name, copy, cx).into_any_element()
                 }
             })
             .collect();
@@ -259,7 +387,12 @@ impl RenderOnce for Advice {
     }
 }
 
-fn command_line(command: String, copy: impl IntoElement, cx: &App) -> impl IntoElement {
+fn command_line(
+    command: String,
+    name: Option<String>,
+    copy: impl IntoElement,
+    cx: &App,
+) -> impl IntoElement {
     let tokens = cx.tokens();
     div()
         .w_full()
@@ -277,10 +410,14 @@ fn command_line(command: String, copy: impl IntoElement, cx: &App) -> impl IntoE
                 .flex_1()
                 .min_w_0()
                 .py(u(2.0))
-                .font_family(cx.theme().mono_font_family.clone())
                 .text_size(u(text::SMALL))
-                .text_color(tokens.text)
-                .child(command),
+                .children(name.map(|name| div().text_color(tokens.text_tertiary).child(name)))
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(tokens.text)
+                        .child(command),
+                ),
         )
         .child(copy)
 }
@@ -296,7 +433,17 @@ mod tests {
     }
 
     fn command(text: &str) -> Part {
-        Part::Command(text.into())
+        Part::Command {
+            text: text.into(),
+            name: None,
+        }
+    }
+
+    fn named(name: &str, text: &str) -> Part {
+        Part::Command {
+            text: text.into(),
+            name: Some(name.into()),
+        }
     }
 
     #[test]
@@ -313,15 +460,44 @@ mod tests {
     }
 
     #[test]
-    fn numbers_several_commands() {
+    fn only_the_package_manager_of_this_system_is_named() {
+        // The real text for a missing ffmpeg.
+        let hint = deck_recorder::ffmpeg_install_hint(deck_core::platform::Platform::Linux);
+        let lead = prose("Install it with your package manager.");
         assert_eq!(
-            read("For example `sudo pacman -S ffmpeg` or `sudo apt install ffmpeg`."),
-            [
-                prose("For example command 1 or command 2."),
-                command("sudo pacman -S ffmpeg"),
-                command("sudo apt install ffmpeg"),
-            ]
+            read_on(hint, Some(Distro::Fedora)),
+            [lead.clone(), command("sudo dnf install ffmpeg")]
         );
+        for unknown in [None, Some(Distro::Suse)] {
+            assert_eq!(
+                read_on(hint, unknown),
+                [
+                    lead.clone(),
+                    named("Arch", "sudo pacman -S ffmpeg"),
+                    named("Debian or Ubuntu", "sudo apt install ffmpeg"),
+                    named("Fedora", "sudo dnf install ffmpeg"),
+                ]
+            );
+        }
+        assert_eq!(
+            read_on(
+                "For example `sudo pacman -S a` or `sudo dnf install a`.",
+                None
+            )
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_distribution_is_known_by_its_relatives() {
+        let of = Distro::of_release;
+        assert_eq!(of("NAME=\"Arch Linux\"\nID=arch\n"), Some(Distro::Arch));
+        let mint = "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"";
+        assert_eq!(of(mint), Some(Distro::Debian));
+        let leap = "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"";
+        assert_eq!(of(leap), Some(Distro::Suse));
+        assert_eq!(of("ID=nixos"), None);
     }
 
     #[test]
@@ -333,11 +509,12 @@ mod tests {
             read(advice),
             [
                 prose("Allow it with command 1. Or add yourself with command 2, and log in again."),
-                command(
+                named(
+                    "Command 1",
                     "echo 'KERNEL==\"uinput\"' | sudo tee /etc/a.rules && \
                      sudo udevadm trigger /dev/uinput"
                 ),
-                command("sudo usermod -aG input \"$USER\""),
+                named("Command 2", "sudo usermod -aG input \"$USER\""),
             ]
         );
         assert_eq!(

@@ -10,7 +10,9 @@
 use deck_core::accent::Accent;
 use deck_core::command::Command;
 use deck_core::settings::{Appearance, Theme};
-use deck_hotkeys::{BackendKind, BackendStatus, BindingState, HotkeyError, HotkeyStatus};
+use deck_hotkeys::{
+    BackendAttempt, BackendKind, BackendStatus, BindingState, HotkeyError, HotkeyStatus,
+};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, Window, px, size};
@@ -93,9 +95,7 @@ fn main() -> Result<()> {
 fn usual(studio: &mut Studio) -> Result<()> {
     let services = studio.headless.services.clone();
     services.commands.register(
-        Command::new("recorder.mark", "Mark this moment")
-            .with_category("Recorder")
-            .with_shortcut("Ctrl+F10".parse()?),
+        Command::new("recorder.mark", "Mark this moment").with_category("Recorder"),
         Arc::new(|_: &_| Ok(())),
     );
     let shortcuts = &services.shortcuts;
@@ -108,6 +108,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
         let refuse = rizzy_deck::services::OnConflict::Refuse;
         shortcuts.bind(&id.into(), keys.parse().ok(), refuse)
     };
+    bind("recorder.mark", "Ctrl+F10")?;
     bind("recorder.toggle", "Ctrl+F9")?;
     bind("microphone.toggle_mute", "Ctrl+Alt+M")?;
     bind("mixer.open", "Ctrl+Alt+X")?;
@@ -130,7 +131,18 @@ fn usual(studio: &mut Studio) -> Result<()> {
         window.input("coffee", cx);
     })?;
     studio.page("shortcuts-diagnostics-none", WINDOW, show_diagnostics)?;
-    studio.conflict("shortcuts-conflict")?;
+    studio.recording(
+        "shortcuts-conflict",
+        WINDOW,
+        "microphone.mute",
+        Some("Ctrl+Alt+M"),
+    )?;
+    studio.recording(
+        "shortcuts-recording",
+        WINDOW,
+        "microphone.toggle_mute",
+        None,
+    )?;
 
     studio.headless.keys.report(|status| {
         wayland(status, false);
@@ -143,10 +155,12 @@ fn usual(studio: &mut Studio) -> Result<()> {
                 }
                 "command:mixer.open" => {
                     binding.state = BindingState::Failed;
-                    binding.reason = "The desktop gave it no keys: you did not allow it, or \
-                                      something else has them. You can still set them in the \
-                                      desktop's shortcut settings, under rizzy-deck."
-                        .into();
+                    binding.attempts = failed(
+                        BackendKind::Portal,
+                        "The desktop gave it no keys: you did not allow it, or something else has \
+                         them. You can still set them in the desktop's shortcut settings, under \
+                         rizzy-deck.",
+                    );
                 }
                 _ => {}
             }
@@ -171,11 +185,44 @@ fn usual(studio: &mut Studio) -> Result<()> {
         });
     })?;
     studio.page("shortcuts-narrow-diagnostics", SMALLEST, show_diagnostics)?;
+    let mark = "recorder.mark";
+    let replace = rizzy_deck::services::OnConflict::Refuse;
+    let long = "Meta+Ctrl+Alt+Shift+Backspace".parse().ok();
+    services.commands.register(
+        Command::new(
+            mark,
+            "Start or stop recording the microphone and the selected window",
+        )
+        .with_category("Recorder"),
+        Arc::new(|_: &_| Ok(())),
+    );
+    shortcuts.bind(&mark.into(), long, replace)?;
+    macros.register(
+        "desk",
+        "Meta+Ctrl+Alt+Shift+PageDown".parse()?,
+        "Macro: Tidy the desk and close everything that is still open",
+    )?;
+    studio.page("shortcuts-narrow-long", SMALLEST, |page, window, cx| {
+        page.update(cx, |page, cx| page.show_only_bound(true, cx));
+        window.press(rizzy_deck::mod_key!("f"), cx);
+        window.input("backspace", cx);
+    })?;
+    studio.recording(
+        "shortcuts-narrow-conflict",
+        SMALLEST,
+        mark,
+        Some("Ctrl+Alt+M"),
+    )?;
 
     studio.cx.update(greet);
     studio.welcome("shortcuts-welcome-narrow", SMALLEST)?;
     studio.wear(Theme::Dark, Accent::Green, 1.0)?;
     studio.welcome("shortcuts-welcome-problems", WINDOW)?;
+    for service in [ServiceId::Capture, ServiceId::VirtualCamera] {
+        let error = ServiceError::unavailable(service, "no session bus");
+        services.diagnostics.report_failure(&error);
+    }
+    studio.welcome("shortcuts-welcome-small", size(px(820.0), px(520.0)))?;
     for problem in services.diagnostics.list() {
         services.diagnostics.clear(problem.service, &problem.key);
     }
@@ -217,11 +264,17 @@ fn wayland(status: &mut HotkeyStatus, input: bool) {
         });
         if is_mouse && !input {
             binding.state = BindingState::Failed;
-            binding.reason = "The desktop has no mouse buttons for shortcuts, and the input \
-                              devices cannot be read."
-                .into();
+            binding.attempts = failed(BackendKind::Evdev, NEEDS_GROUP);
         }
     }
+}
+
+fn failed(backend: BackendKind, message: &str) -> Vec<BackendAttempt> {
+    vec![BackendAttempt {
+        backend,
+        state: BindingState::Failed,
+        message: message.into(),
+    }]
 }
 
 /// Problems as the back ends word them.
@@ -240,14 +293,6 @@ fn report_problems(diagnostics: &rizzy_deck::services::Diagnostics) {
         "ffmpeg was not found. Install it with your package manager, for example `sudo pacman -S \
          ffmpeg`, `sudo apt install ffmpeg` or `sudo dnf install ffmpeg`",
     ));
-    diagnostics.report(
-        Diagnostic::warning(
-            ServiceId::Shortcuts,
-            "binding:command:mixer.open",
-            "Ctrl+Alt+X for \"Open Mixer\" does not work: The desktop gave it no keys",
-        )
-        .with_fix("Choose other keys, or see how the desktop handles global shortcuts."),
-    );
 }
 
 struct Studio {
@@ -315,15 +360,45 @@ impl Studio {
         self.shoot(name, window)
     }
 
-    /// Records keys that another command has.
-    fn conflict(&mut self, name: &str) -> Result<()> {
-        let (_, window) = self.open(WINDOW)?;
+    /// The page while a shortcut for `command` is recorded, or after these keys were pressed, which
+    /// another command has.
+    fn recording(
+        &mut self,
+        name: &str,
+        size: Size<Pixels>,
+        command: &str,
+        taken: Option<&str>,
+    ) -> Result<()> {
+        let (_, window) = self.open(size)?;
+        let row = format!("command-{command}");
         self.cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.within("command-microphone.mute").click("record", cx);
+            window.within(row.clone()).find("record");
+            // From the search field, since a row below the edge cannot be clicked.
+            window.press(rizzy_deck::mod_key!("f"), cx);
+            for _ in 0..100 {
+                if window.within(row.clone()).find("record").focused() == Some(true) {
+                    break;
+                }
+                window.press("down", cx);
+                window.render_frame(cx);
+            }
+            window.press("enter", cx);
         })?;
+        // Without access to the input devices the window records the keys itself.
+        if let Some(taken) = taken
+            && !self.headless.services.shortcuts.can_capture()
+        {
+            let keys = taken.to_lowercase().replace('+', "-");
+            self.cx
+                .update_window(window, |_, window, cx| window.press(&keys, cx))?;
+        }
         for _ in 0..100 {
-            let taken: std::result::Result<_, HotkeyError> = Ok("Ctrl+Alt+M".parse()?);
+            let Some(taken) = taken else { break };
+            if !self.headless.services.shortcuts.can_capture() {
+                break;
+            }
+            let taken: std::result::Result<_, HotkeyError> = Ok(taken.parse()?);
             if self.headless.keys.finish_capture(taken) {
                 break;
             }

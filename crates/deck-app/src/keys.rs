@@ -2,7 +2,7 @@
 
 use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::Platform;
-use deck_core::shortcut::Shortcut;
+use deck_core::shortcut::{InvalidGlobalShortcut, Shortcut};
 use gpui_kit::Keystroke;
 
 /// The characters Shift gives on a US keyboard, and the keys they are on. Some systems report the
@@ -74,6 +74,34 @@ pub fn parse(shortcut: &str) -> Option<Shortcut> {
     shortcut
 }
 
+/// Why a shortcut cannot be used from every application, with the keys named as on the keyboards of
+/// `platform`.
+pub fn why_not_global(error: InvalidGlobalShortcut, platform: Platform) -> String {
+    let name = |shortcut: Shortcut| shortcut.display_for(platform);
+    let add = || {
+        let [ctrl, alt, meta] = [Modifiers::CTRL, Modifiers::ALT, Modifiers::META]
+            .map(|modifier| modifier.display_for(platform));
+        format!("add {ctrl}, {alt} or {meta}")
+    };
+    match error {
+        InvalidGlobalShortcut::Typing(keys) => {
+            format!("{} is used for typing; {}.", name(keys), add())
+        }
+        InvalidGlobalShortcut::Navigation(keys) => {
+            format!("{} is needed by every window; {}.", name(keys), add())
+        }
+        InvalidGlobalShortcut::Click(keys) => {
+            format!("{} is needed for clicking; {}.", name(keys), add())
+        }
+        InvalidGlobalShortcut::ModifierOnly(keys) => {
+            format!("{} is only a modifier; add another key.", name(keys))
+        }
+        InvalidGlobalShortcut::Reserved(keys) => {
+            format!("{} is reserved by the system.", name(keys))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +131,24 @@ mod tests {
     fn a_modifier_alone_is_no_shortcut() {
         assert_eq!(shortcut("shift"), None);
         assert_eq!(shortcut("ctrl-ß"), None);
+    }
+
+    #[test]
+    fn refusals_name_the_keys_of_the_keyboard() {
+        let a = "A".parse::<Shortcut>().unwrap();
+        let error = a.is_valid_global().unwrap_err();
+        for (platform, expected) in [
+            (
+                Platform::Linux,
+                "A is used for typing; add Ctrl, Alt or Super.",
+            ),
+            (
+                Platform::Windows,
+                "A is used for typing; add Ctrl, Alt or Win.",
+            ),
+        ] {
+            assert_eq!(why_not_global(error, platform), expected);
+        }
     }
 
     #[test]

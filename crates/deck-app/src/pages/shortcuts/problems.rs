@@ -3,6 +3,8 @@
 
 use super::editor::home;
 use super::guide::{Advice, copy_button, has_commands, labeled};
+use super::system::Remedy;
+use super::{Shown, View};
 use crate::bridge;
 use crate::pages;
 use crate::services::{
@@ -17,6 +19,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashSet;
 
 /// Where a service is looked after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,22 +55,37 @@ pub(super) enum Action {
     ShowCommand(CommandId),
     /// Open the page that owns the shortcut.
     OpenPage(&'static str),
+    /// Open the desktop's list of our shortcuts.
+    DesktopSettings,
     /// Turn the virtual camera on again.
     StartCamera,
 }
 
 impl Action {
-    fn of(problem: &Diagnostic) -> Option<Self> {
+    /// The best first. `refused` has the bindings that can be set in the desktop's settings.
+    fn of(problem: &Diagnostic, refused: &HashSet<String>) -> Vec<Self> {
         match problem.service {
             ServiceId::Shortcuts => {
-                let binding = problem.key.strip_prefix("binding:")?;
-                match binding.split_once(':')? {
-                    ("command", id) => Some(Self::ShowCommand(id.into())),
-                    (owner, _) => Some(Self::OpenPage(home(owner)?.id)),
-                }
+                let Some(binding) = problem.key.strip_prefix("binding:") else {
+                    return Vec::new();
+                };
+                let settings = refused.contains(binding).then_some(Self::DesktopSettings);
+                let change = match binding.split_once(':') {
+                    Some(("command", id)) => Some(Self::ShowCommand(id.into())),
+                    Some((owner, _)) => home(owner).map(|page| Self::OpenPage(page.id)),
+                    None => None,
+                };
+                settings.into_iter().chain(change).collect()
             }
-            ServiceId::VirtualCamera => Some(Self::StartCamera),
-            _ => None,
+            ServiceId::VirtualCamera => vec![Self::StartCamera],
+            _ => Vec::new(),
+        }
+    }
+
+    const fn id(&self) -> &'static str {
+        match self {
+            Self::DesktopSettings => "desktop-settings",
+            _ => "fix",
         }
     }
 
@@ -78,6 +96,7 @@ impl Action {
                 let title = pages::find(id).map_or(*id, |page| page.title);
                 format!("Open {title}")
             }
+            Self::DesktopSettings => Remedy::DesktopSettings.label().into(),
             Self::StartCamera => "Try again".into(),
         }
     }
@@ -109,6 +128,17 @@ fn start_camera(cx: &App) {
             Err(error) => {
                 (services.notify).error("The virtual camera did not start", error);
             }
+        }
+    });
+    job.detach();
+}
+
+/// Opens the desktop's list of our shortcuts, away from the main thread.
+fn open_desktop_settings(cx: &App) {
+    let services = Services::global(cx).clone();
+    let job = cx.background_spawn(async move {
+        if let Err(error) = services.shortcuts.open_desktop_settings() {
+            (services.notify).error("The desktop settings did not open", error);
         }
     });
     job.detach();
@@ -163,6 +193,7 @@ pub(super) fn report(list: &[Diagnostic]) -> String {
 /// The list, or nothing when there is no problem.
 pub(super) fn render_list(
     list: Vec<Diagnostic>,
+    refused: &HashSet<String>,
     on_command: impl Fn(&CommandId, &mut Window, &mut App) + Clone + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -193,17 +224,19 @@ pub(super) fn render_list(
                         .into_any_element(),
                 );
             }
-            let action = Action::of(&problem).map(|action| {
+            let actions = Action::of(&problem, refused).into_iter().map(|action| {
                 let on_command = on_command.clone();
-                labeled(Button::new("fix").outline().small(), action.label()).on_click(
+                labeled(Button::new(action.id()).outline().small(), action.label()).on_click(
                     move |_, window, cx| match &action {
                         Action::ShowCommand(id) => on_command(id, window, cx),
                         Action::OpenPage(id) => open(Place::Page(id), cx),
+                        Action::DesktopSettings => open_desktop_settings(cx),
                         Action::StartCamera => start_camera(cx),
                     },
                 )
             });
-            rows.push(row(&problem, action, window, cx).into_any_element());
+            let actions = actions.collect();
+            rows.push(row(&problem, false, actions, window, cx).into_any_element());
         }
     }
     rows
@@ -228,13 +261,50 @@ pub(super) fn header(
         .children(trailing.map(|trailing| div().flex_none().px(u(4.0)).child(trailing)))
 }
 
-/// A quiet button for a [`header`].
+/// A link for a [`header`]: as quiet as the header, with an arrow that says that it leads away.
 pub(super) fn header_link(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     on_click: impl Fn(&mut App) + 'static,
-) -> Button {
-    labeled(Button::new(id.into()).ghost().small(), label).on_click(move |_, _, cx| on_click(cx))
+) -> impl IntoElement {
+    HeaderLink {
+        id: id.into(),
+        label: label.into(),
+        on_click: Box::new(on_click),
+    }
+}
+
+#[derive(IntoElement)]
+struct HeaderLink {
+    id: SharedString,
+    label: SharedString,
+    on_click: Box<dyn Fn(&mut App)>,
+}
+
+impl RenderOnce for HeaderLink {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tokens = cx.tokens();
+        let (rest, hovered) = (tokens.text_secondary, tokens.text);
+        let group = SharedString::from(format!("link-{}", self.id));
+        let on_click = self.on_click;
+        let label = div()
+            .flex()
+            .items_center()
+            .gap(u(4.0))
+            .text_size(u(text::BODY))
+            .text_color(rest)
+            .group_hover(group.clone(), |style| style.text_color(hovered))
+            .child(self.label.clone())
+            .child(icon("chevron-right", 12.0, tokens.text_tertiary));
+        div().group(group).child(
+            Button::new(self.id)
+                .ghost()
+                .small()
+                .accessibility_label(self.label)
+                .child(label)
+                .on_click(move |_, _, cx| on_click(cx)),
+        )
+    }
 }
 
 /// The problem and its fix. Some errors have both in one text; there the fix is what follows the
@@ -249,32 +319,47 @@ fn split(problem: &Diagnostic) -> (String, Option<String>) {
     (problem.problem.clone(), problem.fix.clone())
 }
 
-/// One problem: how bad it is, what it is, how to fix it.
+/// One problem: how bad it is, what it is, how to fix it. `named` says which service has it, where
+/// no header does.
 pub(super) fn row(
     problem: &Diagnostic,
-    action: Option<Button>,
+    named: bool,
+    actions: Vec<Button>,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement + use<> {
     let tokens = cx.tokens();
+    let words_color = if named {
+        tokens.text_secondary
+    } else {
+        tokens.text
+    };
     let id = SharedString::from(format!("problem-{:?}-{}", problem.service, problem.key));
     let (name, color, level) = match problem.severity {
         Severity::Info => ("info", tokens.text_tertiary, "Note"),
         Severity::Warning => ("triangle-alert", tokens.text_secondary, "Warning"),
         Severity::Error => ("circle-alert", tokens.danger, "Error"),
     };
-    let copy = copy_button(
-        SharedString::from(format!("copy-{id}")),
-        "Copy this problem",
-        as_text(problem),
-        window,
-        cx,
-    );
     let (words, fix) = split(problem);
+    // A command has a button of its own, and one for the same line would look just like it.
+    let copy = (!named && !fix.as_deref().is_some_and(has_commands)).then(|| {
+        copy_button(
+            SharedString::from(format!("copy-{id}")),
+            "Copy problem",
+            as_text(problem),
+            window,
+            cx,
+        )
+    });
+    let service = problem.service.title();
     div()
         .id(id.clone())
         .role(Role::ListItem)
-        .aria_label(format!("{level}: {}", problem.problem))
+        .aria_label(if named {
+            format!("{level}: {service}: {}", problem.problem)
+        } else {
+            format!("{level}: {}", problem.problem)
+        })
         .test_support()
         .flex()
         .items_start()
@@ -291,14 +376,25 @@ pub(super) fn row(
                 .flex()
                 .flex_col()
                 .gap(u(4.0))
-                .child(words)
+                .when(named, |this| this.child(service))
+                .child(div().text_color(words_color).child(words))
                 .children(
                     fix.as_deref()
                         .map(|fix| Advice::new(SharedString::from(format!("fix-{id}")), fix)),
                 )
-                .children(action.map(|action| div().flex().pt(u(4.0)).child(action))),
+                .when(!actions.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(u(8.0))
+                            .pt(u(4.0))
+                            .children(actions),
+                    )
+                }),
         )
-        .child(copy)
+        // Under the buttons in the command blocks.
+        .children(copy.map(|copy| copy.mr(u(4.0))))
 }
 
 /// Follows the problems for the sidebar.
@@ -306,6 +402,7 @@ pub struct Indicator {
     problems: usize,
     has_error: bool,
     _changes: Task<()>,
+    _view: Subscription,
 }
 
 impl Indicator {
@@ -319,6 +416,7 @@ impl Indicator {
                 this.count(cx);
                 cx.notify();
             }),
+            _view: cx.observe_global::<Shown>(|_, cx| cx.notify()),
         };
         this.count(cx);
         this
@@ -329,6 +427,13 @@ impl Indicator {
         let serious = |found: &&Diagnostic| found.severity >= Severity::Warning;
         self.problems = list.iter().filter(serious).count();
         self.has_error = list.iter().any(|found| found.severity == Severity::Error);
+    }
+
+    /// Whether the Shortcuts page shows the Diagnostics view, so that [`Self::row`] is the one to
+    /// mark in the sidebar while that page is open. Without a problem there is no such row.
+    pub fn is_open(&self, cx: &App) -> bool {
+        self.problems > 0
+            && (cx.try_global::<Shown>()).is_some_and(|shown| shown.0 == View::Diagnostics)
     }
 
     /// The row that opens the Diagnostics view, if something is wrong.
@@ -410,14 +515,25 @@ mod tests {
 
     #[test]
     fn a_shortcut_that_does_not_work_leads_to_where_it_is_set() {
-        let of = |key: &str| Action::of(&Diagnostic::warning(ServiceId::Shortcuts, key, "x"));
+        let refused = HashSet::from(["command:mixer.open".to_owned()]);
+        let of = |key: &str| {
+            let problem = Diagnostic::warning(ServiceId::Shortcuts, key, "x");
+            Action::of(&problem, &refused)
+        };
         assert_eq!(
             of("binding:command:recorder.toggle"),
-            Some(Action::ShowCommand("recorder.toggle".into()))
+            [Action::ShowCommand("recorder.toggle".into())]
         );
-        assert_eq!(of("binding:macros:abc"), Some(Action::OpenPage("macros")));
-        assert_eq!(of("binding:voices:robot"), Some(Action::OpenPage("mixer")));
-        assert_eq!(of("slow"), None);
+        assert_eq!(
+            of("binding:command:mixer.open"),
+            [
+                Action::DesktopSettings,
+                Action::ShowCommand("mixer.open".into())
+            ]
+        );
+        assert_eq!(of("binding:macros:abc"), [Action::OpenPage("macros")]);
+        assert_eq!(of("binding:voices:robot"), [Action::OpenPage("mixer")]);
+        assert_eq!(of("slow"), []);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use super::editor::Editor;
 use super::guide::labeled;
 use super::health::note;
-use super::problems::{self, header};
+use super::problems::{self, header, header_link};
 use crate::bridge;
 use crate::commands::TOGGLE_PALETTE;
 use crate::pages::settings::SettingControl;
@@ -19,6 +19,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+/// How many problems are shown in full. There may be more, and this is not the place for all.
+const MOST_PROBLEMS: usize = 2;
 /// The width of the text, in design pixels.
 const WIDTH: f32 = 560.0;
 
@@ -142,10 +144,11 @@ impl Welcome {
         let list = cx.background_spawn(async move {
             let id = BindingId::Command(TOGGLE_PALETTE.into());
             let found = shortcuts.list().into_iter().find(|info| info.id == id);
-            found.map_or(BindingHealth::Unknown, |info| info.health)
+            let health = found.map_or(BindingHealth::Unknown, |info| info.health);
+            (health, shortcuts.system_status().ok())
         });
         self.checking = Some(cx.spawn(async move |this, cx| {
-            let health = list.await;
+            let (health, system) = list.await;
             // Fails when the welcome was closed meanwhile.
             let _ = this.update(cx, |this, cx| {
                 let shortcuts = &Services::global(cx).shortcuts;
@@ -154,7 +157,7 @@ impl Welcome {
                     .find(|(command, ..)| command.id == id)
                     .map(|(_, value, chosen)| (value, chosen));
                 let (value, chosen) = entry.unwrap_or_default();
-                let note = value.and_then(|value| note(&health, value));
+                let note = value.and_then(|value| note(&health, value, system.as_ref()));
                 this.palette.update(cx, |palette, cx| {
                     palette.sync(None, value, chosen, note, cx);
                 });
@@ -169,15 +172,20 @@ impl Render for Welcome {
         let tokens = cx.tokens().clone();
         let line = || div().h(px(1.0)).mx(u(ROW_INSET)).bg(tokens.separator);
         let failures = problems::failures(cx);
-        let problems: Vec<AnyElement> = (failures.iter())
-            .map(|problem| problems::row(problem, None, window, cx).into_any_element())
+        let problems: Vec<AnyElement> = (failures.iter().take(MOST_PROBLEMS))
+            .map(|problem| problems::row(problem, true, Vec::new(), window, cx).into_any_element())
             .collect();
+        let more = (failures.len() > MOST_PROBLEMS).then(|| {
+            let label = format!("Show all {} problems", failures.len());
+            header_link("all-problems", label, super::open_diagnostics)
+        });
         let done = Button::new("done").primary();
         let done = labeled(done, format!("Continue to {}", self.next))
             .track_focus(&self.focus)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Done)));
-        div()
-            .size_full()
+        let content = div()
+            .flex_1()
+            .min_h_0()
             .relative()
             .child(
                 div()
@@ -214,8 +222,8 @@ impl Render for Welcome {
                                             .child("Welcome to rizzy-deck"),
                                     )
                                     .child(div().text_color(tokens.text_secondary).child(
-                                        "Everything here is a command. Open the palette, type a \
-                                         word of it and press Enter.",
+                                        "Press the palette shortcut in any app, type what you \
+                                         want to do and press Enter.",
                                     )),
                             )
                             .child(div().py(u(8.0)).child(self.palette.clone()))
@@ -241,26 +249,44 @@ impl Render for Welcome {
                             }))
                             .when(!problems.is_empty(), |this| {
                                 this.child(line())
-                                    .child(header("Could not start", None::<Button>, true))
+                                    .child(header("Could not start", more, true))
                                     .children(problems)
-                            })
-                            .child(
-                                div()
-                                    .px(u(ROW_INSET))
-                                    .pt(u(24.0))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(u(12.0))
-                                    .child(done)
-                                    .child(
-                                        div().text_color(tokens.text_tertiary).child(
-                                            "All of this is in Settings and Shortcuts, too.",
-                                        ),
-                                    ),
-                            ),
+                            }),
                     ),
             )
-            .vertical_scrollbar(&self.scroll)
+            .vertical_scrollbar(&self.scroll);
+        // Below the scrolled part, so that the way out is always in sight.
+        let footer = div()
+            .flex_none()
+            .border_t_1()
+            .border_color(tokens.separator)
+            .text_size(u(text::BODY))
+            .line_height(u(20.0))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(u(WIDTH))
+                    .mx_auto()
+                    .px(u(8.0 + ROW_INSET))
+                    .py(u(12.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(u(12.0))
+                    .gap_y(u(4.0))
+                    .child(done)
+                    .child(
+                        div()
+                            .max_w_full()
+                            .text_color(tokens.text_tertiary)
+                            .child("You can change these later in Settings and Shortcuts."),
+                    ),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(content)
+            .child(footer)
     }
 }

@@ -502,3 +502,318 @@ fn opening_a_page_closes_the_welcome(cx: &mut TestAppContext) {
     assert!(find(cx, window, "welcome", None).is_none());
     assert!(app.services.settings.get::<WelcomeSettings>().closed);
 }
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+    act(cx, window, |window, cx| window.press(key, cx));
+}
+
+fn is_focused(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    row: &str,
+    id: &'static str,
+) -> bool {
+    let found = find(cx, window, row, Some(id));
+    found.is_some_and(|found| found.focused() == Some(true))
+}
+
+fn bind(app: &Headless, id: &str, to: Option<&str>) {
+    let refuse = rizzy_deck::services::OnConflict::Refuse;
+    let shortcuts = &app.services.shortcuts;
+    shortcuts.bind(&id.into(), to.map(keys), refuse).unwrap();
+}
+
+#[gpui_kit::test]
+fn tab_stops_at_every_field(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (_app, _owner, _page, window) = open(cx, folder.path());
+    // The first row has a shortcut and so a button to remove it; the second row has none.
+    press(cx, window, "down");
+    assert!(is_focused(cx, window, "command-aaa.one", "record"));
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, "command-aaa.three", "record"));
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, "command-aaa.two", "clear"));
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, "command-aaa.two", "record"));
+    // From a button of a row the arrows go on, too.
+    press(cx, window, "shift-tab");
+    press(cx, window, "up");
+    assert!(is_focused(cx, window, "command-aaa.three", "record"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_stays_in_the_row_when_a_button_goes_away(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, window) = open(cx, folder.path());
+    press(cx, window, "down");
+    press(cx, window, "shift-tab");
+    assert!(is_focused(cx, window, "command-aaa.one", "clear"));
+    press(cx, window, "enter");
+    assert_eq!(bound(&app, "aaa.one"), None);
+    assert!(is_focused(cx, window, "command-aaa.one", "record"));
+    settle(cx, "the reset button", |cx| {
+        find(cx, window, "command-aaa.one", Some("reset")).is_some()
+    });
+    press(cx, window, "shift-tab");
+    assert!(is_focused(cx, window, "command-aaa.one", "reset"));
+    press(cx, window, "enter");
+    assert_eq!(bound(&app, "aaa.one"), Some(keys("Ctrl+F1")));
+    assert!(is_focused(cx, window, "command-aaa.one", "record"));
+}
+
+#[gpui_kit::test]
+fn a_question_below_the_last_row_scrolls_into_view(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, window) = open(cx, folder.path());
+    for at in 0..12 {
+        let command = Command::new(format!("aab.{at:02}"), format!("Extra {at}"));
+        let handler = Arc::new(|_: &_| Ok(()));
+        (app.services.commands).register(command.with_category("AAB"), handler);
+    }
+    settle(cx, "the commands", |cx| {
+        find(cx, window, "command-aab.11", None).is_some()
+    });
+    // Going down keeps the row at the lower edge.
+    for _ in 0..15 {
+        press(cx, window, "down");
+    }
+    let row = "command-aab.11";
+    assert!(is_focused(cx, window, row, "record"));
+    press(cx, window, "enter");
+    settle(cx, "the recording", |_| {
+        app.keys.finish_capture(Ok(keys("Ctrl+F1")))
+    });
+    settle(cx, "the question", |cx| {
+        find(cx, window, row, Some("conflict")).is_some()
+    });
+    let list = find(cx, window, "shortcuts-list", None).map(|list| list.bounds());
+    let question = find(cx, window, row, Some("conflict")).unwrap();
+    assert!(question.visible());
+    let viewport = act(cx, window, |window, _| window.viewport_size());
+    let lower_edge = list.map_or(viewport.height, |list| list.bottom());
+    assert!(
+        question.bounds().bottom() <= lower_edge,
+        "{:?} in {lower_edge:?}",
+        question.bounds()
+    );
+}
+
+#[gpui_kit::test]
+fn a_question_follows_the_keys_to_another_command(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, window) = open(cx, folder.path());
+    let row = "command-aaa.three";
+    let ask = |cx: &mut TestAppContext, shortcut: &str| {
+        record(cx, &app, window, row, shortcut);
+        settle(cx, "the question", |cx| {
+            find(cx, window, row, Some("conflict")).is_some()
+        });
+    };
+    ask(cx, "Ctrl+F1");
+    // The keys asked about are the ones shown.
+    assert!(label(cx, window, row, "record").contains("Ctrl+F1"));
+    bind(&app, "aaa.one", None);
+    bind(&app, "aaa.two", Some("Ctrl+F1"));
+    settle(cx, "the other name", |cx| {
+        label(cx, window, row, "conflict").contains("\u{201c}Second\u{201d} will have no")
+    });
+
+    // Changed in the moment of the click, before the page has heard of it.
+    let replaced = act(cx, window, |window, cx| {
+        bind(&app, "aaa.two", Some("Ctrl+F2"));
+        bind(&app, "aaa.one", Some("Ctrl+F1"));
+        window.within(row).click("replace", cx);
+        bound(&app, "aaa.three")
+    });
+    assert_eq!(replaced, None);
+    assert!(label(cx, window, row, "conflict").contains("First"));
+
+    // Nobody has them any more, so there is nothing to ask, and the keyboard is not lost.
+    bind(&app, "aaa.one", None);
+    settle(cx, "the end of the question", |cx| {
+        find(cx, window, row, Some("conflict")).is_none()
+    });
+    assert!(is_focused(cx, window, row, "record"));
+    assert_eq!(
+        label(cx, window, row, "record"),
+        "Record a shortcut for Third"
+    );
+}
+
+#[gpui_kit::test]
+fn a_row_that_no_longer_matches_stays_while_it_has_the_keyboard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, window) = open(cx, folder.path());
+    let row = "command-aaa.one";
+    act(cx, window, |window, cx| window.click("only-bound", cx));
+    click(cx, window, row, "record");
+    settle(cx, "the recording", |_| {
+        app.keys.finish_capture(Ok(keys("Backspace")))
+    });
+    settle(cx, "the change", |_| bound(&app, "aaa.one").is_none());
+    assert!(is_focused(cx, window, row, "record"));
+    press(cx, window, "down");
+    assert!(is_focused(cx, window, "command-aaa.two", "record"));
+    assert!(find(cx, window, row, None).is_none());
+
+    // The same with a search for the keys.
+    let row = "command-aaa.two";
+    act(cx, window, |window, cx| {
+        window.press(rizzy_deck::mod_key!("f"), cx);
+        window.input("ctrl f2", cx);
+    });
+    press(cx, window, "down");
+    record(cx, &app, window, row, "Ctrl+F7");
+    settle(cx, "the change", |_| {
+        bound(&app, "aaa.two") == Some(keys("Ctrl+F7"))
+    });
+    assert!(is_focused(cx, window, row, "record"));
+    press(cx, window, rizzy_deck::mod_key!("f"));
+    act(cx, window, |window, _| {
+        assert_eq!(window.find("shortcuts-search").focused(), Some(true));
+    });
+    assert!(find(cx, window, row, None).is_none());
+}
+
+#[gpui_kit::test]
+fn the_filter_takes_out_the_row_that_was_used_last(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (_app, _owner, _page, window) = open(cx, folder.path());
+    press(cx, window, "down");
+    press(cx, window, "down");
+    assert!(is_focused(cx, window, "command-aaa.three", "record"));
+    act(cx, window, |window, cx| window.click("only-bound", cx));
+    assert!(find(cx, window, "command-aaa.three", None).is_none());
+}
+
+#[gpui_kit::test]
+fn a_recording_says_how_to_leave_it(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, window) = open(cx, folder.path());
+    click(cx, window, "command-aaa.one", "record");
+    let note = label(cx, window, "command-aaa.one", "note");
+    assert_eq!(note, "Esc cancels, Backspace removes");
+    settle(cx, "the recording", |_| {
+        app.keys.finish_capture(Ok(keys("A")))
+    });
+    if cfg!(target_os = "linux") {
+        settle(cx, "the reason", |cx| {
+            label(cx, window, "command-aaa.one", "note").ends_with("add Ctrl, Alt or Super.")
+        });
+    }
+    click(cx, window, "command-aaa.three", "record");
+    let note = label(cx, window, "command-aaa.three", "note");
+    assert_eq!(note, "Esc cancels");
+}
+
+#[gpui_kit::test]
+fn a_dialog_of_the_desktop_does_not_unfold_the_explanation(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, _page, window) = open(cx, folder.path());
+    app.keys.report(|status| {
+        wayland(status);
+        status.bindings[0].state = BindingState::WaitingForUser;
+    });
+    settle(cx, "the question", |cx| {
+        label(cx, window, "system-panel", "system").contains("dialog")
+    });
+    act(cx, window, |window, cx| {
+        assert!(window.try_find("Desktop shortcuts").is_none());
+        window.click("system", cx);
+        let desktop = window.find("Desktop shortcuts");
+        assert_eq!(desktop.label(), Some("Desktop shortcuts: Waiting for you"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_refusal_of_the_desktop_leads_to_its_settings(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _owner, page, window) = open(cx, folder.path());
+    app.keys.report(|status| {
+        wayland(status);
+        for binding in &mut status.bindings {
+            if ["command:aaa.one", "voices:robot"].contains(&binding.id.as_str()) {
+                binding.state = BindingState::Failed;
+                let backend = if binding.id == "command:aaa.one" {
+                    BackendKind::Portal
+                } else {
+                    BackendKind::Evdev
+                };
+                binding.attempts = vec![deck_hotkeys::BackendAttempt {
+                    backend,
+                    state: BindingState::Failed,
+                    message: "The desktop gave it no keys.".into(),
+                }];
+            }
+        }
+    });
+    cx.update(open_diagnostics);
+    settle(cx, "the view", |cx| {
+        page.read_with(cx, |page, _| page.view() == View::Diagnostics)
+    });
+    let refused = "problem-Shortcuts-binding:command:aaa.one";
+    settle(cx, "the way to the settings", |cx| {
+        find(cx, window, refused, Some("desktop-settings")).is_some()
+    });
+    click(cx, window, refused, "desktop-settings");
+    settle(cx, "the settings", |_| app.keys.settings_opened() == 1);
+
+    // Here the input group helps, and the desktop does not.
+    let unreadable = "problem-Shortcuts-binding:voices:robot";
+    assert!(find(cx, window, unreadable, Some("desktop-settings")).is_none());
+    act(cx, window, |window, cx| {
+        let copy = format!("copy-fix-{unreadable}-1");
+        window.within(copy).click("copy", cx);
+    });
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("sudo usermod -aG input $USER"));
+
+    // The sidebar marks what is open.
+    let is_marked = |cx: &mut TestAppContext, id: &'static str| {
+        act(cx, window, |window, _| window.find(id).selected()) == Some(true)
+    };
+    assert!(is_marked(cx, "problems") && !is_marked(cx, "page-shortcuts"));
+    page.update(cx, |page, cx| page.show(View::Shortcuts, cx));
+    cx.run_until_parked();
+    assert!(!is_marked(cx, "problems") && is_marked(cx, "page-shortcuts"));
+}
+
+#[gpui_kit::test]
+fn a_low_window_shows_the_problems_and_the_way_out_of_the_welcome(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    for service in [ServiceId::Input, ServiceId::Audio, ServiceId::Capture] {
+        let error = ServiceError::unavailable(service, "it is missing");
+        app.services
+            .diagnostics
+            .report_failure(&error.with_fix("Run \"sudo modprobe a\", then start it again"));
+    }
+    cx.update(greet);
+    let page = pages::find("mixer").unwrap();
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(820.0), px(330.0)), |window, cx| {
+            let view = cx.new(|cx| MainWindow::new(page, window, cx));
+            Root::new(view, window, cx)
+        })
+        .into();
+    act(cx, window, |window, _| {
+        for id in ["done", "problems", "page-settings"] {
+            let found = window.find(id);
+            assert!(found.visible(), "{id}");
+            assert!(found.bounds().bottom() <= px(330.0), "{id}: {found:?}");
+        }
+        // Each says what it is about, and the rest is one click away.
+        let row = window.find("problem-Audio-start");
+        assert!(row.label().unwrap().contains("Audio mixer"), "{row:?}");
+    });
+    // From the button that has the keyboard, round to the field of the palette.
+    press(cx, window, "shift-tab");
+    let mut presses = 0;
+    while !is_focused(cx, window, "command-palette.toggle", "record") {
+        press(cx, window, "shift-tab");
+        presses += 1;
+        assert!(presses < 40, "Tab does not reach the field");
+    }
+}

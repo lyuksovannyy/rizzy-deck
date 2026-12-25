@@ -25,14 +25,33 @@ impl Remedy {
 pub(super) const INPUT_MONITORING: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
 
+/// Whether a [`Part`] works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    On,
+    Off,
+    /// The desktop has asked the user something.
+    Waiting,
+}
+
+impl State {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::On => "On",
+            Self::Off => "Off",
+            Self::Waiting => "Waiting for you",
+        }
+    }
+}
+
 /// One way to get shortcuts, and what it is good for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Part {
     pub title: &'static str,
-    pub available: bool,
+    pub state: State,
+    /// What it is good for, and if it is off, what is missing and how to get it. May hold commands;
+    /// see [`super::guide`].
     pub text: String,
-    /// What is missing and how to get it; see [`super::guide`].
-    pub advice: Option<String>,
     pub remedy: Option<Remedy>,
 }
 
@@ -41,27 +60,31 @@ pub(super) struct Part {
 pub(super) struct Situation {
     /// All of it in a sentence or two.
     pub summary: String,
-    /// Whether the user has to do something before shortcuts work.
+    /// Whether the user has to do something before all shortcuts work.
     pub urgent: bool,
+    /// Whether nothing works, so that the parts are what the user needs to read now.
+    pub broken: bool,
     pub parts: Vec<Part>,
 }
 
 /// Explains what the shortcuts service found. `separate` says that this instance keeps away from
 /// the desktop's list of shortcuts, because it runs beside the usual one.
 pub(super) fn explain(status: &HotkeyStatus, separate: bool) -> Situation {
-    let mut parts: Vec<Part> = status.backends.iter().map(part).collect();
+    let is_waiting = (status.bindings.iter()).any(|it| it.state == BindingState::WaitingForUser);
+    let mut parts: Vec<Part> = (status.backends.iter())
+        .map(|backend| part(backend, is_waiting))
+        .collect();
     let find = |kind| (status.backends.iter()).find(|backend| backend.backend == kind);
     if separate && find(BackendKind::Evdev).is_some() && find(BackendKind::Portal).is_none() {
         parts.insert(
             0,
             Part {
                 title: "Desktop shortcuts",
-                available: false,
+                state: State::Off,
                 text: "Not used by this window: it runs from a folder of its own \
                        (RIZZY_DECK_HOME), and the desktop keeps one list of shortcuts for the \
                        usual rizzy-deck."
                     .into(),
-                advice: None,
                 remedy: None,
             },
         );
@@ -73,29 +96,29 @@ pub(super) fn explain(status: &HotkeyStatus, separate: bool) -> Situation {
     {
         parts.push(Part {
             title: "Recording",
-            available: false,
-            text: "New shortcuts are recorded only while this window has the keyboard.".into(),
-            advice: Some(problem.clone()),
+            state: State::Off,
+            text: format!(
+                "New shortcuts are recorded only while this window has the keyboard. {problem}"
+            ),
             remedy: None,
         });
     }
 
-    let waiting = (status.bindings.iter())
-        .filter(|binding| binding.state == BindingState::WaitingForUser)
-        .count();
-    let works = status.backends.iter().any(|backend| backend.available);
-    let summary = if waiting > 0 {
+    let broken =
+        !status.backends.is_empty() && !status.backends.iter().any(|backend| backend.available);
+    let summary = if is_waiting {
         "Your desktop asks whether to allow the shortcuts. Look for its dialog.".into()
     } else if status.backends.is_empty() {
-        "Shortcuts are registered with the system.".into()
-    } else if !works {
-        "Shortcuts do not work here yet.".into()
+        "Global shortcuts work in every app.".into()
+    } else if broken {
+        "Global shortcuts do not work here yet.".into()
     } else {
         summary(status)
     };
     Situation {
         summary,
-        urgent: waiting > 0 || !works && !status.backends.is_empty(),
+        urgent: is_waiting || broken,
+        broken,
         parts,
     }
 }
@@ -118,63 +141,68 @@ fn summary(status: &HotkeyStatus) -> String {
     let available =
         |kind| (status.backends.iter()).any(|backend| backend.backend == kind && backend.available);
     use BackendKind::{Evdev, MacEventTap, MacHotkey, Portal, WindowsHook, WindowsHotkey, X11};
-    let text = if available(Portal) && available(Evdev) {
-        "Your desktop passes the keys on. Mouse buttons work as well."
-    } else if available(Portal) {
-        "Your desktop passes the keys on. Mouse buttons need access to the input devices."
-    } else if available(X11) {
-        "The X11 server passes keys and mouse buttons on."
+    let mouse = "Mouse buttons work too.";
+    let more = if available(Portal) && !available(Evdev) {
+        "Mouse buttons need access to the input devices."
+    } else if available(Portal) || available(X11) || available(WindowsHook) {
+        mouse
     } else if available(Evdev) {
-        "Keys are read from the input devices, and the app in front gets them, too."
-    } else if available(WindowsHotkey) || available(WindowsHook) {
-        "Windows passes the keys on."
+        "The app in front gets the keys, too."
     } else if available(MacEventTap) {
-        "macOS passes the keys on. Mouse buttons work as well."
+        mouse
     } else if available(MacHotkey) {
-        "macOS passes the keys on. Mouse buttons need the Input Monitoring permission."
+        "Mouse buttons need the Input Monitoring permission."
+    } else if available(WindowsHotkey) {
+        "Mouse buttons do not."
     } else {
         ""
     };
-    text.to_owned()
+    format!("Global shortcuts work in every app. {more}")
+        .trim_end()
+        .to_owned()
 }
 
-fn part(backend: &BackendStatus) -> Part {
+fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
     let (title, text, remedy) = match backend.backend {
         BackendKind::Portal => (
             "Desktop shortcuts",
-            "Your desktop asks once for each new shortcut; allow it there, and it works from \
-             then on. The app in front does not get the keys. You can also change the keys in the \
-             desktop's settings, and those are the ones that count.",
+            "Your desktop asks once before it allows a new shortcut. If you change the keys in the \
+             desktop's settings, those keys apply.",
             Some(Remedy::DesktopSettings),
         ),
         BackendKind::Evdev => (
             "Input devices",
-            "Reading the keyboard and mouse directly makes mouse buttons and single modifier keys \
-             work as shortcuts, records macros, and records a shortcut even when another app uses \
-             it. The app in front gets these keys, too.",
+            if backend.available {
+                "Mouse buttons and single modifier keys work as shortcuts, and macros can be \
+                 recorded. The app in front gets these keys, too."
+            } else {
+                "With access to them, mouse buttons and single modifier keys work as shortcuts, \
+                 macros can be recorded, and you can record keys that another app uses."
+            },
             None,
         ),
         BackendKind::X11 => (
             "X11",
-            "Keys and mouse buttons come from the X11 server. This needs no permission.",
+            "The X11 server reports keys and mouse buttons. This needs no permission.",
             None,
         ),
         BackendKind::WindowsHotkey => (
             "Windows shortcuts",
-            "Windows passes the keys on, and the app in front does not get them. This needs no \
-             permission. Keys that Windows or another app has already are refused.",
+            "The app in front does not get the keys. This needs no permission. Windows refuses \
+             keys that it or another app has already.",
             None,
         ),
         BackendKind::WindowsHook => (
             "Windows input hook",
-            "Used for mouse buttons, for single modifier keys and for recording. It hears nothing \
-             while an app that runs as administrator is in front, unless rizzy-deck does, too.",
+            "Used for mouse buttons, for single modifier keys and for recording. It does not work \
+             while an app that runs as administrator is in front, unless rizzy-deck runs as \
+             administrator, too.",
             None,
         ),
         BackendKind::MacHotkey => (
             "macOS shortcuts",
-            "macOS passes the keys on, and the app in front does not get them. This needs no \
-             permission, but has no mouse buttons and no media keys.",
+            "The app in front does not get the keys. This needs no permission, but mouse buttons \
+             and media keys do not work this way.",
             None,
         ),
         BackendKind::MacEventTap => (
@@ -187,9 +215,19 @@ fn part(backend: &BackendStatus) -> Part {
     };
     Part {
         title,
-        available: backend.available,
-        text: text.into(),
-        advice: (!backend.available).then(|| backend.message.clone()),
+        state: match backend.backend {
+            _ if !backend.available => State::Off,
+            BackendKind::Portal if is_waiting => State::Waiting,
+            _ => State::On,
+        },
+        text: if backend.available {
+            text.into()
+        } else {
+            // The sentence before has just said what for.
+            let missing =
+                (backend.message).replacen("Reading keys and mouse buttons needs", "This needs", 1);
+            format!("{text} {missing}")
+        },
         remedy: match remedy {
             // Nothing is listed there without the portal.
             Some(Remedy::DesktopSettings) if !backend.available => None,
@@ -228,8 +266,8 @@ mod tests {
         assert!(found.summary.contains("need access to the input devices"));
         assert_eq!(found.parts.len(), 2, "the missing group is told once");
         assert_eq!(found.parts[0].remedy, Some(Remedy::DesktopSettings));
-        assert_eq!(found.parts[0].advice, None);
-        assert_eq!(found.parts[1].advice.as_deref(), Some("Why."));
+        assert_eq!(found.parts[0].state, State::On);
+        assert!(found.parts[1].text.ends_with(" Why."));
     }
 
     #[test]
@@ -241,13 +279,15 @@ mod tests {
             .push(sample(keys, BindingState::WaitingForUser));
         let found = explain(&status, false);
         assert!(found.urgent && found.summary.contains("dialog"));
+        assert!(!found.broken, "the dialog is all there is to see to");
+        assert_eq!(found.parts[0].state, State::Waiting);
     }
 
     #[test]
     fn says_when_nothing_works() {
         let status = status(&[(BackendKind::Portal, false), (BackendKind::Evdev, false)]);
         let found = explain(&status, false);
-        assert!(found.urgent);
+        assert!(found.urgent && found.broken);
         assert_eq!(found.parts[0].remedy, None, "there is nothing to open");
     }
 
