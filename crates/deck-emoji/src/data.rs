@@ -417,11 +417,16 @@ impl Catalog {
         self.categories.iter().find(|category| category.id == id)
     }
 
+    /// The ids and titles of all categories in their order, without reading the catalog.
+    pub fn category_titles() -> impl Iterator<Item = (&'static str, &'static str)> {
+        let known = EMOJI_CATEGORIES.iter().chain(&SYMBOL_CATEGORIES);
+        (known.chain(&KAOMOJI_CATEGORY)).map(|(_, id, title)| (*id, *title))
+    }
+
     /// The title of the category with this id, without reading the catalog.
     pub fn category_title(id: &str) -> Option<&'static str> {
-        let known = EMOJI_CATEGORIES.iter().chain(&SYMBOL_CATEGORIES);
-        let found = known.chain(&KAOMOJI_CATEGORY).find(|(_, it, _)| *it == id);
-        found.map(|(.., title)| *title)
+        let found = Self::category_titles().find(|(it, _)| *it == id);
+        found.map(|(_, title)| title)
     }
 
     /// The category of an entry.

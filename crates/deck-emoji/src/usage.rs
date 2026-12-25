@@ -123,6 +123,11 @@ impl Usage {
         self.used.is_empty()
     }
 
+    /// Whether a form was chosen for a single emoji.
+    pub fn has_forms(&self) -> bool {
+        !self.forms.is_empty()
+    }
+
     /// Forgets the skin tones chosen for single emojis, so that the general one counts again.
     pub fn clear_forms(&mut self) {
         self.forms.clear();

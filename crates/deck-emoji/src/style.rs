@@ -153,11 +153,12 @@ static LETTERS: LazyLock<HashMap<&str, Letters>> = LazyLock::new(|| {
 fn pairs(table: &str) -> Letters {
     let chars: Vec<char> = table.chars().collect();
     let mut letters = Letters::new();
-    for pair in chars.chunks_exact(2) {
-        letters.insert(pair[0], pair[1]);
+    let (pairs, _) = chars.as_chunks::<2>();
+    for [from, to] in pairs {
+        letters.insert(*from, *to);
     }
-    for pair in chars.chunks_exact(2) {
-        letters.entry(pair[1]).or_insert(pair[0]);
+    for [from, to] in pairs {
+        letters.entry(*to).or_insert(*from);
     }
     letters
 }
