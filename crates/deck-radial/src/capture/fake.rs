@@ -49,8 +49,6 @@ impl FakeCapture {
 
 impl PointerCapture for FakeCapture {
     fn begin(&mut self) -> Result<CaptureReport, CaptureError> {
-        let delay = self.state.lock().delay;
-        std::thread::sleep(delay);
         let mut state = self.state.lock();
         if let Some(error) = &state.fail {
             return Err(error.clone());
@@ -58,8 +56,12 @@ impl PointerCapture for FakeCapture {
         state.is_captured = true;
         state.begun += 1;
         self.events.drain();
+        // The first mouse is taken and moves, while the others take their time.
+        let (delay, level) = (state.delay, state.level);
+        drop(state);
+        std::thread::sleep(delay);
         Ok(CaptureReport {
-            level: state.level.unwrap_or(CaptureLevel::Exclusive),
+            level: level.unwrap_or(CaptureLevel::Exclusive),
             devices: vec!["Fake mouse".to_owned()],
             skipped: Vec::<SkippedDevice>::new(),
             note: None,

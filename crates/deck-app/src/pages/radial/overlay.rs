@@ -32,6 +32,8 @@ const APPEAR: Duration = Duration::from_millis(140);
 const LINES: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
 /// How far a touchpad scrolls for one page, in pixels.
 const PAGE: f32 = 60.0;
+/// A ring this close to the pointer, in pixels, is at the pointer.
+const SAME_PLACE: f64 = 4.0;
 
 /// The open overlay.
 #[derive(Default)]
@@ -103,6 +105,12 @@ fn open(menu: OpenMenu, cx: &mut App) {
                     Slot::Opening(current, missed) if *current == session => {
                         let missed = std::mem::take(missed);
                         *slot = Slot::Open(window);
+                        // The desktop may close it, for example with its screen. The mouse must
+                        // not stay with a menu that nobody sees. After a menu it says nothing new.
+                        let _ = window.update(cx, |_, _, cx| {
+                            cx.on_release(|view, cx| view.report(SessionEvent::FocusLost, cx))
+                                .detach();
+                        });
                         for news in missed {
                             follow(news, cx);
                         }
@@ -136,6 +144,8 @@ struct Frame {
     bounds: Bounds<Pixels>,
     /// The middle of the ring in the window. `None` is the middle of the window.
     center: Option<gpui_kit::Point<Pixels>>,
+    /// Whether that is where the pointer was when the menu opened.
+    is_at_pointer: bool,
     is_click_through: bool,
 }
 
@@ -147,6 +157,14 @@ fn center_on(placement: &Placement, area: Rect, reach: f64) -> gpui_kit::Point<P
         px((center.x - area.x) as f32),
         px((center.y - area.y) as f32),
     )
+}
+
+/// Whether the ring can be where the pointer is without leaving the screen.
+fn is_at_pointer(placement: &Placement, area: Rect, reach: f64) -> bool {
+    placement.is_at_pointer
+        && placement.center.is_some_and(|wanted| {
+            (keep_on_screen(wanted, reach, area) - wanted).length() < SAME_PLACE
+        })
 }
 
 /// What to try, best first.
@@ -187,6 +205,7 @@ fn wayland_frames(menu: &OpenMenu, reach: f64, cx: &App) -> Vec<Frame> {
     let square = Bounds::new(Point::default(), size(side, side));
     let center = screen.map(|(_, area)| center_on(&menu.placement, area, reach));
     let display = screen.map(|(id, _)| id);
+    let is_at_pointer = screen.is_some_and(|(_, area)| is_at_pointer(&menu.placement, area, reach));
     let best = if menu.needs_pointer {
         // Anchored to every edge, the desktop makes it as large as the screen.
         let area = screen.map_or(square.size, |(_, area)| {
@@ -197,6 +216,7 @@ fn wayland_frames(menu: &OpenMenu, reach: f64, cx: &App) -> Vec<Frame> {
             display,
             bounds: Bounds::new(Point::default(), area),
             center,
+            is_at_pointer,
             is_click_through: false,
         }
     } else {
@@ -218,6 +238,7 @@ fn wayland_frames(menu: &OpenMenu, reach: f64, cx: &App) -> Vec<Frame> {
             display,
             bounds: square,
             center: None,
+            is_at_pointer,
             is_click_through: true,
         }
     };
@@ -226,6 +247,8 @@ fn wayland_frames(menu: &OpenMenu, reach: f64, cx: &App) -> Vec<Frame> {
         display: None,
         bounds: square,
         center: None,
+        // The desktop puts it somewhere.
+        is_at_pointer: false,
         is_click_through: !menu.needs_pointer,
     };
     vec![best, normal]
@@ -263,6 +286,7 @@ fn popup_frame(menu: &OpenMenu, reach: f64, cx: &App) -> Frame {
     let placement = Placement {
         center: wanted,
         screen: None,
+        is_at_pointer: menu.placement.is_at_pointer,
     };
     let center = center_on(&placement, area, reach);
     let corner = point(px(area.x as f32), px(area.y as f32));
@@ -279,6 +303,7 @@ fn popup_frame(menu: &OpenMenu, reach: f64, cx: &App) -> Frame {
         display: display.map(|display| display.id()),
         bounds,
         center,
+        is_at_pointer: is_at_pointer(&placement, area, reach),
         is_click_through: !menu.needs_pointer,
     }
 }
@@ -305,6 +330,10 @@ fn open_window(
     };
     let view = OverlayView::of(menu, frame.center);
     let is_click_through = frame.is_click_through;
+    let placed = SessionEvent::Placed {
+        at_pointer: frame.is_at_pointer,
+    };
+    view.report(placed, cx);
     let asked = Instant::now();
     cx.open_window(options, move |window, cx| {
         window.on_next_frame(move |window, _| {
@@ -508,7 +537,7 @@ impl RenderOnce for Animated {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINES, PAGE, center_on, notches};
+    use super::{LINES, PAGE, center_on, is_at_pointer, notches};
     use crate::services::radial::Placement;
     use deck_radial::Rect;
     use gpui_kit::{ScrollDelta, point, px};
@@ -519,7 +548,11 @@ mod tests {
         let at = |x, y| Placement {
             center: Some(deck_radial::Point::new(x, y)),
             screen: None,
+            is_at_pointer: true,
         };
+        assert!(is_at_pointer(&at(2800.0, 300.0), area, 200.0));
+        assert!(!is_at_pointer(&at(2161.0, 719.0), area, 200.0));
+        assert!(!is_at_pointer(&Placement::default(), area, 200.0));
         let middle = |placement| center_on(&placement, area, 200.0);
         assert_eq!(middle(at(2800.0, 300.0)), point(px(640.0), px(300.0)));
         assert_eq!(middle(at(2161.0, 719.0)), point(px(200.0), px(520.0)));

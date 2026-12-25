@@ -29,7 +29,7 @@ use deck_palette::PaletteSettings;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long changes must rest before the system hears of them, so that a list of commands that is
 /// built up one by one is registered once.
@@ -229,6 +229,8 @@ pub struct ShortcutEvent {
     pub id: String,
     /// Whether it went down.
     pub pressed: bool,
+    /// When. It may be read much later.
+    pub at: Instant,
 }
 
 struct Owner {
@@ -481,6 +483,7 @@ impl Shortcuts {
             let _ = owner.events.send(ShortcutEvent {
                 id: id.to_owned(),
                 pressed,
+                at: event.at,
             });
         }
     }

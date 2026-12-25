@@ -8,6 +8,10 @@
 //! The mouse is taken and picking works from the moment the shortcut goes down. The overlay
 //! follows as soon as the desktop has said where the pointer is, which takes it some milliseconds,
 //! or after [`LOCATE_LIMIT`]. A flick that ends before then picks without a picture.
+//!
+//! Taking the mouse blocks this thread, for longer than a flick on a bad day. So everything that
+//! happens carries its time, and is dealt with in the order it happened: letting go right after a
+//! flick must not overtake the flick, and waiting for the mouse is not holding the shortcut.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::shortcuts::{OwnedShortcut, ShortcutEvent, ShortcutOwner};
@@ -21,13 +25,14 @@ use deck_core::paths::Paths;
 use deck_core::settings::{Appearance, Section as _, SettingsStore};
 use deck_core::shortcut::Trigger;
 use deck_hotkeys::{HotkeyState, RawEvent};
-use deck_radial::capture::{NoCapture, PointerCapture, PointerEvent};
+use deck_radial::capture::{NoCapture, PointerCapture, TimedEvent};
 use deck_radial::{
     Activation, CaptureLevel, CaptureMode, CaptureOptions, CaptureReport, CloseReason, Effect,
     Located, MenuId, OpenAt, PageId, Point, PointerLocator, RadialController, RadialLibrary,
     RadialMenu, RadialSettings, RadialStore, Screen, SessionEvent, StartPage,
 };
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +44,9 @@ pub const OPEN: &str = "radial.open";
 const LOCATE_LIMIT: Duration = Duration::from_millis(300);
 /// The key of the diagnostic about the mouse.
 const CAPTURE: &str = "capture";
+/// How many news the overlay may be behind. The closing of a menu must not get lost, or it would
+/// stay on the screen, and a mouse cannot report as much as this in the minute a menu may last.
+const NEWS: usize = 1 << 20;
 
 /// What radial menus need from the system.
 #[derive(Clone)]
@@ -73,6 +81,8 @@ pub struct Placement {
     pub center: Option<Point>,
     /// The screen, if the desktop names it.
     pub screen: Option<Screen>,
+    /// Whether the pointer was at `center` when the menu opened.
+    pub is_at_pointer: bool,
 }
 
 /// A menu that should appear.
@@ -126,7 +136,7 @@ enum Order {
 #[derive(Clone)]
 struct Parts {
     store: RadialStore,
-    orders: Sender<Order>,
+    orders: Sender<(Order, Instant)>,
 }
 
 /// The radial menus. Clones share them; any thread may use them.
@@ -151,7 +161,7 @@ impl Radial {
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             requests,
-            news: Bus::with_capacity(256),
+            news: Bus::with_capacity(NEWS),
         }
     }
 
@@ -232,6 +242,7 @@ impl Radial {
             waiting: None,
             last: None,
             keyboard: None,
+            pending: VecDeque::new(),
         };
         let library_changes = store.subscribe();
         let settings_changes = self.settings.subscribe();
@@ -314,14 +325,14 @@ impl Radial {
 
     fn order(&self, order: Order) -> Result<(), ServiceError> {
         (self.slot.get()?.orders)
-            .send(order)
+            .send((order, Instant::now()))
             .map_err(|_| ServiceError::Stopped(ServiceId::Radial))
     }
 }
 
 struct Sources {
     ended: Receiver<()>,
-    orders: Receiver<Order>,
+    orders: Receiver<(Order, Instant)>,
     answers: Receiver<(u64, Option<Located>)>,
     keyboards: Receiver<(u64, Receiver<RawEvent>)>,
     settings: Receiver<deck_core::settings::SettingsChange>,
@@ -330,9 +341,9 @@ struct Sources {
 
 enum Next {
     Shortcut(ShortcutEvent),
-    Pointer(PointerEvent),
+    Pointer(TimedEvent),
     Key(RawEvent),
-    Order(Order),
+    Order(Order, Instant),
     Located(u64, Option<Located>),
     Keyboard(u64, Receiver<RawEvent>),
     Settings(String),
@@ -340,6 +351,19 @@ enum Next {
     /// A source other than ours is gone, or the time is up.
     Time,
     End,
+}
+
+impl Next {
+    /// When it happened, if that matters.
+    fn at(&self) -> Option<Instant> {
+        match self {
+            Self::Shortcut(event) => Some(event.at),
+            Self::Pointer(event) => Some(event.at),
+            Self::Key(event) => Some(event.at),
+            Self::Order(_, at) => Some(*at),
+            _ => None,
+        }
+    }
 }
 
 struct Worker {
@@ -366,6 +390,8 @@ struct Worker {
     last: Option<Located>,
     /// Every key, while a menu is open. For Escape.
     keyboard: Option<Receiver<RawEvent>>,
+    /// What has happened and is still to be dealt with, the oldest first.
+    pending: VecDeque<Next>,
 }
 
 impl Worker {
@@ -380,14 +406,15 @@ impl Worker {
             let keys = keys.unwrap_or_else(|| no_keys.clone());
             let deadline = [self.waiting, self.controller.deadline()];
             let deadline = deadline.into_iter().flatten().min();
-            let next = {
+            let is_idle = self.pending.is_empty();
+            if is_idle {
                 let selector = Selector::new()
                     .recv(&sources.ended, |_| Next::End)
                     .recv(self.owner.events(), |event| {
                         event.map_or(Next::End, Next::Shortcut)
                     })
                     .recv(&sources.orders, |order| {
-                        order.map_or(Next::End, Next::Order)
+                        order.map_or(Next::End, |(order, at)| Next::Order(order, at))
                     })
                     .recv(&sources.answers, |answer| {
                         answer.map_or(Next::End, |(session, found)| Next::Located(session, found))
@@ -403,15 +430,25 @@ impl Worker {
                     })
                     .recv(&pointer, |event| event.map_or(Next::Time, Next::Pointer))
                     .recv(&keys, |event| event.map_or(Next::Time, Next::Key));
-                match deadline {
+                self.pending.push_back(match deadline {
                     Some(deadline) => selector.wait_deadline(deadline).unwrap_or(Next::Time),
                     None => selector.wait(),
-                }
-            };
-            if matches!(next, Next::End) {
-                break;
+                });
             }
-            self.carry_out(next, sources);
+            // The selector takes any that is ready, and more may have come since.
+            (self.pending).extend(self.owner.events().try_iter().map(Next::Shortcut));
+            self.pending.extend(pointer.try_iter().map(Next::Pointer));
+            self.pending.extend(keys.try_iter().map(Next::Key));
+            let orders = sources.orders.try_iter();
+            (self.pending).extend(orders.map(|(order, at)| Next::Order(order, at)));
+            // What has no time goes first.
+            self.pending.make_contiguous().sort_by_key(Next::at);
+            let is_over = sources.ended.is_disconnected();
+            match self.pending.pop_front() {
+                None | Some(Next::End) => break,
+                Some(_) if is_over => break,
+                Some(next) => self.carry_out(next, sources),
+            }
         }
         let effects = self.controller.close();
         self.apply(effects);
@@ -420,27 +457,29 @@ impl Worker {
 
     fn carry_out(&mut self, next: Next, sources: &Sources) {
         let now = Instant::now();
+        // Neither clock can be ahead, but then a menu would seem held for longer.
+        let at = next.at().map_or(now, |at| at.min(now));
         match next {
             Next::Shortcut(event) => {
                 let id = MenuId::new(event.id);
                 if !event.pressed {
-                    let effects = self.controller.release(&id, now);
+                    let effects = self.controller.release(&id, at);
                     self.apply(effects);
                 } else if let Some(menu) = self.store.snapshot().menu(&id) {
-                    self.open(menu, now);
+                    self.open(menu, at);
                 }
             }
             Next::Pointer(event) => {
-                let effects = self.controller.pointer(event, now);
+                let effects = self.controller.pointer(event.event, at);
                 self.apply(effects);
             }
             Next::Key(event) => {
                 if event.input == Trigger::Key(Key::Escape) && event.state == HotkeyState::Pressed {
-                    let effects = self.controller.handle(SessionEvent::Escape, now);
+                    let effects = self.controller.handle(SessionEvent::Escape, at);
                     self.apply(effects);
                 }
             }
-            Next::Order(order) => self.obey(order, now),
+            Next::Order(order, _) => self.obey(order, at),
             Next::Located(session, found) => {
                 if session == self.session && self.waiting.is_some() {
                     self.show(found);
@@ -510,11 +549,11 @@ impl Worker {
         }
     }
 
-    /// Opens a menu, or tells it that it was opened again.
-    fn open(&mut self, menu: &RadialMenu, now: Instant) {
+    /// Opens a menu, or tells it that it was opened again. `at` is when somebody asked for it.
+    fn open(&mut self, menu: &RadialMenu, at: Instant) {
         let current = self.controller.session().map(|session| session.menu_id());
         if current == Some(&menu.id) {
-            let effects = self.controller.press(menu, None, now);
+            let effects = self.controller.press(menu, None, at);
             self.apply(effects);
             return;
         }
@@ -531,7 +570,11 @@ impl Worker {
         }
         self.session += 1;
         // The overlay reports positions relative to the middle of the ring, wherever that is.
-        let effects = self.controller.press(&menu, Some(Point::ZERO), now);
+        let effects = self.controller.press(&menu, Some(Point::ZERO), at);
+        // The end of another capture says nothing about this one.
+        self.pending
+            .retain(|next| !matches!(next, Next::Pointer(_)));
+        let now = Instant::now();
         self.waiting = Some(now + LOCATE_LIMIT);
         if self.questions.send(self.session).is_err() {
             self.waiting = Some(now);
@@ -553,7 +596,10 @@ impl Worker {
             OpenAt::LastPosition => self.last.clone().or(found.clone()),
             OpenAt::ScreenCenter => None,
         };
+        let is_at_pointer = (place.as_ref().zip(found.as_ref()))
+            .is_some_and(|(place, found)| place.pointer == found.pointer);
         let placement = Placement {
+            is_at_pointer,
             center: place.as_ref().map(|place| place.pointer),
             screen: match &place {
                 Some(place) => place.screen.clone(),

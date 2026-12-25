@@ -130,11 +130,71 @@ fn holding_the_shortcut_opens_turns_and_picks() {
     assert_eq!(next(&news), RadialNews::Highlight(None));
     hand.send(PointerEvent::Moved(Point::new(0.0, -200.0)));
     assert_eq!(next(&news), RadialNews::Highlight(Some(0)));
+    // The same slot has an item on the other page, and stays highlighted.
+    for (index, direction) in [(0, -1), (1, 1)] {
+        let dy = f64::from(direction);
+        hand.send(PointerEvent::Scrolled { dx: 0.0, dy });
+        assert_eq!(next(&news), RadialNews::Page { index, direction });
+        assert_eq!(next(&news), RadialNews::Highlight(Some(0)));
+    }
     std::thread::sleep(HOLD);
     app.keys.release(&binding);
     assert_eq!(next(&news), RadialNews::Closed(CloseReason::Picked));
     assert!(!hand.is_captured());
     assert_eq!(invoked(&app), [Invocation::new("test.three")]);
+}
+
+/// Taking the mouse can take longer than a press or a flick.
+#[test]
+fn a_slow_capture_changes_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _, binding) = start(folder.path(), Activation::Hold);
+    let hand = app.radial.pointer().unwrap();
+    hand.delay(Duration::from_millis(250));
+
+    // Brushed over the keys while the hand was moving.
+    app.keys.press(&binding);
+    std::thread::sleep(Duration::from_millis(15));
+    hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    std::thread::sleep(Duration::from_millis(15));
+    app.keys.release(&binding);
+    soon("the end of the first", || hand.counts() == (1, 1));
+    assert_eq!(invoked(&app), []);
+
+    // A flick, over before the mouse was taken.
+    app.keys.press(&binding);
+    std::thread::sleep(Duration::from_millis(20));
+    hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    std::thread::sleep(HOLD);
+    app.keys.release(&binding);
+    soon("the end of the second", || hand.counts() == (2, 2));
+    // It runs once the mouse is free.
+    let picked = app.requests.recv_timeout(PATIENCE);
+    let one = Invocation::new("test.one");
+    assert!(matches!(picked, Ok(Request::Invoke(run)) if run == one));
+}
+
+/// The main thread hangs while somebody turns the pointer in circles.
+#[test]
+fn the_end_of_a_menu_is_never_lost() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, id, _) = start(folder.path(), Activation::Tap);
+    let hand = app.radial.pointer().unwrap();
+    let news = app.services.radial.news();
+    app.services.radial.open(&id, None).unwrap();
+    soon("taking the mouse", || hand.is_captured());
+    for turn in 0..2000 {
+        let y = if turn % 2 == 0 { -90.0 } else { 180.0 };
+        hand.send(PointerEvent::Moved(Point::new(0.0, y)));
+        hand.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
+    }
+    app.services.radial.cancel().unwrap();
+    soon("letting go", || !hand.is_captured());
+    let all: Vec<_> = news.try_iter().collect();
+    assert!(all.len() > 1000, "{}", all.len());
+    assert!(matches!(all[0], RadialNews::Opened(_)));
+    let last = RadialNews::Closed(CloseReason::Cancelled);
+    assert_eq!(all.last(), Some(&last));
 }
 
 #[test]
@@ -156,6 +216,7 @@ fn commands_open_turn_and_close() {
         .invoke(&Invocation::new("radial.previous_page"))
         .unwrap();
     assert!(matches!(next(&news), RadialNews::Page { index: 0, .. }));
+    assert_eq!(next(&news), RadialNews::Highlight(None));
     commands.invoke(&Invocation::new("radial.cancel")).unwrap();
     assert_eq!(next(&news), RadialNews::Closed(CloseReason::Cancelled));
 
@@ -619,6 +680,11 @@ fn trying_a_menu_shows_the_overlay_and_a_click_closes_it(cx: &mut TestAppContext
     settle(hand.cx, "the highlight", |cx| {
         overlay_state(cx) == Some((0, Some(0)))
     });
+    // The same slot of the next page.
+    mouse.send(PointerEvent::Scrolled { dx: 0.0, dy: 1.0 });
+    settle(hand.cx, "turning with a highlight", |cx| {
+        overlay_state(cx) == Some((1, Some(0)))
+    });
     std::thread::sleep(HOLD);
     mouse.send(PointerEvent::Button {
         button: deck_core::keys::MouseButton::Left,
@@ -632,4 +698,27 @@ fn trying_a_menu_shows_the_overlay_and_a_click_closes_it(cx: &mut TestAppContext
         hand.see(|editor| editor.page().unwrap().name.clone()),
         "More"
     );
+}
+
+/// The desktop closes the window, for example with its screen.
+#[gpui_kit::test]
+fn without_its_window_a_menu_is_over(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Tap);
+    let mut hand = Hand::new(&app, cx);
+    soon("opening the capture", || app.radial.pointer().is_some());
+    let mouse = app.radial.pointer().unwrap();
+    for _ in 0..2 {
+        hand.click("try");
+        settle(hand.cx, "opening the overlay", is_open);
+        assert!(mouse.is_captured());
+        let windows = hand.cx.windows();
+        let overlay = windows.iter().find_map(|it| it.downcast::<OverlayView>());
+        overlay
+            .unwrap()
+            .update(hand.cx, |_, window, _| window.remove_window())
+            .unwrap();
+        settle(hand.cx, "letting go of the mouse", |_| !mouse.is_captured());
+    }
 }
