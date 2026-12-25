@@ -1,7 +1,7 @@
 # rizzy-deck
 
 A desktop deck for Windows, macOS and Linux: a universal command palette (math, settings search, web
-search, AI), global shortcuts, a macro builder, a soundpad, an audio mixer with effects and voice changing,
+search, AI), global shortcuts, a macro builder, a soundboard, an audio mixer with effects and voice changing,
 and a scene recorder with per-source recording, a virtual camera and Discord sources through a Sunbird plugin.
 
 ## Stack
@@ -35,7 +35,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-dsp` | Effects, voice changers, meters, spectrum (pure DSP, no I/O) |
 | `deck-audio` | Devices, streams, resampling, the mixer graph (channels; monitor, stream and microphone mixes), meters |
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
-| `deck-soundpad` | Sound library, decoding, playback voices |
+| `deck-soundboard` | Sound library, decoding, playback voices |
 | `deck-capture` | Screen, window, camera and audio capture per OS |
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay |
 | `deck-vcam` | Virtual camera output |
