@@ -18,14 +18,24 @@ start it.
 | AI through a command-line tool | That tool, such as `claude` or `codex` | The HTTP providers work |
 
 Not possible on Windows so far: the voices, cameras and streams of a Discord call one by one, as the plugin
-reads them from Discord's Linux build. Who is in the call and who speaks works. For the rest, capture
-Discord's window, and add "Sound of Discord" to the mixer, which has the whole call.
+reads them from Discord's Linux build. Who is in the call is shown. Who is speaking is not, because that is
+worked out from the same sound. For the rest, capture Discord's window, and add "The whole call" to the
+mixer and that channel to the recording.
 
 ## Sound of the computer
 
 A new mixer has a "Desktop" channel. It records what programs play on any device, except for the deck
 itself and programs that a macro of the deck started: Windows leaves out a process with all that it
 started. The palette starts programs through Explorer, so those are heard.
+
+The channel is muted in both mixes, and a new recording takes it as a track of its own next to the stream
+mix. **Do not unmute it in the stream mix while a call uses the deck as its microphone**: the stream mix is
+that microphone, so the people in the call would hear themselves and everything else the computer plays.
+The same goes for the whole call and for the sound of a device, which start muted too.
+
+A program that was moved to a channel of its own is in the stream mix and in the Desktop sound, so a
+recording with both tracks has it twice. Remove the Desktop track from the recording, or mute the program's
+channel in the stream mix.
 
 ## The installer
 
@@ -50,7 +60,10 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    method type normally, and are not recorded as nonsense.
 4. The Desktop channel, "Sound of" a device and of a program: silence between sounds, a program that quits
    and comes back, and another default device in the middle of it.
-5. A program moved to a channel with VB-CABLE is heard in the recording and in the headphones, once.
+5. With VB-CABLE as the microphone in a Discord call and a new mixer, the others hear the user's microphone
+   and the soundpad, and neither themselves nor a video that plays. The recording has all of it.
+   A program moved to a channel with a second cable is heard once in the headphones, and once in the
+   recording after the Desktop track was removed.
 6. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
 7. Capturing displays, windows and a camera, with two displays of the same model.
 8. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
