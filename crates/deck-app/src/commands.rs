@@ -1,0 +1,271 @@
+//! The commands of the application itself.
+//!
+//! Every feature registers its own in [`crate::pages::Page::install`]. A command's
+//! `default_shortcut` is a global one, which works while other applications have the focus, so
+//! only the palette has one here. Keys that work inside the windows are bound in
+//! [`crate::shell`].
+
+use crate::pages;
+use crate::services::{Request, Services};
+use deck_core::accent::Accent;
+use deck_core::command::{Command, CommandError, Invocation};
+use deck_core::flume::Sender;
+use deck_core::platform::Platform;
+use deck_core::settings::{Appearance, SettingsStore, Theme};
+use serde::Deserialize;
+use std::sync::Arc;
+
+/// Opens the palette, or closes it.
+pub const TOGGLE_PALETTE: &str = "palette.toggle";
+/// Opens the main window.
+pub const SHOW_WINDOW: &str = "window.show";
+/// Closes every window.
+pub const HIDE_WINDOWS: &str = "window.hide";
+/// Opens the settings. Takes `{"id": "appearance.accent"}` to go to one.
+pub const OPEN_SETTINGS: &str = "settings.open";
+/// Ends the process.
+pub const QUIT: &str = "app.quit";
+
+/// The category of the commands that open a page.
+pub const PAGE_CATEGORY: &str = "Page";
+
+/// The arguments of [`OPEN_SETTINGS`].
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct OpenSettings {
+    id: Option<String>,
+}
+
+/// Registers the commands.
+pub fn register(services: &Services) {
+    let request = |command: Command, request: fn() -> Request| {
+        let requests = services.requests();
+        services.commands.register(
+            command,
+            Arc::new(move |_| {
+                send(&requests, request());
+                Ok(())
+            }),
+        );
+    };
+    request(
+        Command::new(TOGGLE_PALETTE, "Toggle Palette")
+            .with_category("Window")
+            .with_icon("command")
+            .with_shortcut(palette_shortcut()),
+        || Request::TogglePalette,
+    );
+    request(
+        Command::new(SHOW_WINDOW, "Open Main Window")
+            .with_category("Window")
+            .with_icon("app-window")
+            .with_keywords(["show", "rizzy-deck"]),
+        || Request::ShowWindow,
+    );
+    request(
+        Command::new(HIDE_WINDOWS, "Hide All Windows")
+            .with_category("Window")
+            .with_icon("eye-off")
+            .with_keywords(["close", "tray", "minimize"]),
+        || Request::HideAll,
+    );
+    request(
+        Command::new(QUIT, "Quit rizzy-deck")
+            .with_category("Application")
+            .with_icon("power")
+            .with_keywords(["exit", "close"]),
+        || Request::Quit,
+    );
+
+    let requests = services.requests();
+    services.commands.register(
+        Command::new(OPEN_SETTINGS, "Open Settings")
+            .with_category(PAGE_CATEGORY)
+            .with_icon("settings")
+            .with_keywords(["preferences", "options"]),
+        Arc::new(move |invocation: &Invocation| {
+            let args: OpenSettings = if invocation.args.is_null() {
+                OpenSettings::default()
+            } else {
+                invocation.parse_args()?
+            };
+            send(&requests, Request::OpenSetting(args.id));
+            Ok(())
+        }),
+    );
+    for page in pages::all() {
+        let id = format!("{}.open", page.id);
+        if id == OPEN_SETTINGS {
+            continue;
+        }
+        let requests = services.requests();
+        services.commands.register(
+            Command::new(id, format!("Open {}", page.title))
+                .with_category(PAGE_CATEGORY)
+                .with_icon(page.icon),
+            Arc::new(move |_| {
+                send(&requests, Request::OpenPage(page.id.to_owned()));
+                Ok(())
+            }),
+        );
+    }
+
+    let appearance = |command: Command, change: fn(&mut Appearance)| {
+        let settings = services.settings.clone();
+        services.commands.register(
+            command.with_category("Appearance"),
+            Arc::new(move |_| update(&settings, change)),
+        );
+    };
+    let accent_words = ["color", "colour", "theme", "highlight"];
+    appearance(
+        Command::new("appearance.accent.next", "Next Accent Color")
+            .with_icon("swatch-book")
+            .with_keywords(accent_words),
+        |appearance| appearance.accent = neighbor(appearance.accent, 1),
+    );
+    appearance(
+        Command::new("appearance.accent.previous", "Previous Accent Color")
+            .with_icon("swatch-book")
+            .with_keywords(accent_words),
+        |appearance| appearance.accent = neighbor(appearance.accent, -1),
+    );
+    appearance(
+        Command::new("appearance.theme.system", "Use System Theme")
+            .with_icon("sun-moon")
+            .with_keywords(["dark mode", "light mode", "automatic"]),
+        |appearance| appearance.theme = Theme::System,
+    );
+    appearance(
+        Command::new("appearance.theme.dark", "Use Dark Theme")
+            .with_icon("moon")
+            .with_keywords(["dark mode", "night"]),
+        |appearance| appearance.theme = Theme::Dark,
+    );
+    appearance(
+        Command::new("appearance.theme.light", "Use Light Theme")
+            .with_icon("sun")
+            .with_keywords(["light mode", "day"]),
+        |appearance| appearance.theme = Theme::Light,
+    );
+    appearance(
+        Command::new("appearance.glass.toggle", "Toggle Translucent Window")
+            .with_icon("blend")
+            .with_keywords(["glass", "blur", "transparency"]),
+        |appearance| appearance.glass = !appearance.glass,
+    );
+}
+
+/// The keys that open the palette from anywhere. KDE has its own launcher on Alt+Space, and GNOME
+/// the window menu.
+fn palette_shortcut() -> deck_core::shortcut::Shortcut {
+    use deck_core::keys::{Key, Modifiers};
+    let modifiers = match Platform::current() {
+        Platform::Linux => Modifiers::CTRL | Modifiers::ALT,
+        Platform::Windows | Platform::MacOs => Modifiers::ALT,
+    };
+    deck_core::shortcut::Shortcut::new(modifiers, Key::Space)
+}
+
+fn send(requests: &Sender<Request>, request: Request) {
+    if requests.send(request).is_err() {
+        log::warn!("a command ran after the application had quit");
+    }
+}
+
+fn update(settings: &SettingsStore, change: fn(&mut Appearance)) -> Result<(), CommandError> {
+    settings
+        .update::<Appearance>(change)
+        .map_err(CommandError::failed)
+}
+
+/// The preset `by` places from this one; a custom color counts as the place before the first.
+fn neighbor(accent: Accent, by: isize) -> Accent {
+    let presets = Accent::presets();
+    let next = match presets.iter().position(|preset| *preset == accent) {
+        Some(index) => index as isize + by,
+        None if by > 0 => 0,
+        None => -1,
+    };
+    presets[next.rem_euclid(presets.len() as isize) as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::{Assets, icon_path};
+    use deck_core::paths::Paths;
+    use deck_core::serde_json::json;
+    use gpui_kit::AssetSource as _;
+
+    fn services() -> (Services, deck_core::flume::Receiver<Request>) {
+        let (services, requests) =
+            Services::new(Paths::with_root("/nowhere"), SettingsStore::in_memory());
+        register(&services);
+        (services, requests)
+    }
+
+    #[test]
+    fn commands_are_well_formed_and_have_icons() {
+        let (services, _requests) = services();
+        let commands = services.commands.list();
+        assert!(commands.len() > pages::all().len());
+        for command in commands {
+            assert!(command.id.is_well_formed(), "{}", command.id);
+            let icon = command.icon.unwrap();
+            assert!(Assets.load(&icon_path(&icon)).unwrap().is_some(), "{icon}");
+            if let Some(shortcut) = command.default_shortcut {
+                assert_eq!(shortcut.is_valid_global(), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_open_takes_a_setting() {
+        let (services, requests) = services();
+        let open = |args| {
+            services
+                .commands
+                .invoke(&Invocation::with_args(OPEN_SETTINGS, args))
+        };
+        open(json!({"id": "appearance.accent"})).unwrap();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::OpenSetting(Some(id))) if id == "appearance.accent"
+        ));
+        services
+            .commands
+            .invoke(&Invocation::new(OPEN_SETTINGS))
+            .unwrap();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::OpenSetting(None))
+        ));
+        assert!(matches!(
+            open(json!({"name": 1})),
+            Err(CommandError::InvalidArgs { .. })
+        ));
+    }
+
+    #[test]
+    fn accents_go_around() {
+        let (services, _requests) = services();
+        let accent = || services.settings.get::<Appearance>().accent;
+        let count = Accent::presets().len();
+        for _ in 0..count {
+            services
+                .commands
+                .invoke(&Invocation::new("appearance.accent.next"))
+                .unwrap();
+        }
+        assert_eq!(accent(), Accent::Green);
+        services
+            .commands
+            .invoke(&Invocation::new("appearance.accent.previous"))
+            .unwrap();
+        assert_eq!(accent(), Accent::presets()[count - 1]);
+        let custom = Accent::Custom(deck_core::color::Rgb::WHITE);
+        assert_eq!(neighbor(custom, 1), Accent::presets()[0]);
+        assert_eq!(neighbor(custom, -1), Accent::presets()[count - 1]);
+    }
+}

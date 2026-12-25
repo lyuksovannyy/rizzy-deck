@@ -1,0 +1,343 @@
+//! The main window: title bar, sidebar and the open page.
+
+use super::{APP_ID, Shell, Slot};
+use crate::mod_key;
+use crate::pages::{self, FOOTER_PAGES, PageEntry};
+use crate::services::{Request, Services};
+use crate::theme::{self, ActiveTokens as _, text, u};
+use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, icon};
+use gpui_kit::base::Root;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Sizable as _, Theme, TitleBar};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::HashMap;
+
+/// The first size of the window, in design pixels.
+const SIZE: (f32, f32) = (1080.0, 720.0);
+const MIN_SIZE: (f32, f32) = (820.0, 520.0);
+const SIDEBAR_WIDTH: f32 = 200.0;
+/// The sidebar with icons only.
+const COMPACT_SIDEBAR_WIDTH: f32 = 56.0;
+/// The width of the window, in design pixels, below which the sidebar is compact.
+const COMPACT_BELOW: f32 = 720.0;
+
+const CONTEXT: &str = "Main";
+
+actions!(
+    main_window,
+    [
+        /// Opens the palette.
+        OpenPalette,
+        /// Opens the settings.
+        OpenSettings,
+        /// Closes the window.
+        CloseWindow,
+        /// Ends the application.
+        Quit,
+        /// Opens the next page of the sidebar.
+        NextPage,
+        /// Opens the previous page of the sidebar.
+        PreviousPage,
+    ]
+);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    let context = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new(mod_key!("k"), OpenPalette, context),
+        KeyBinding::new(mod_key!(","), OpenSettings, context),
+        KeyBinding::new(mod_key!("w"), CloseWindow, context),
+        KeyBinding::new(mod_key!("q"), Quit, context),
+        KeyBinding::new("ctrl-tab", NextPage, context),
+        KeyBinding::new("ctrl-shift-tab", PreviousPage, context),
+    ]);
+}
+
+fn sidebar_width(window: &Window) -> f32 {
+    if theme::design_width(window) < COMPACT_BELOW {
+        COMPACT_SIDEBAR_WIDTH
+    } else {
+        SIDEBAR_WIDTH
+    }
+}
+
+/// The width a page has in the main window, in design pixels. At a large interface scale this gets
+/// as small as 350, so a page needs a layout for that.
+pub fn page_width(window: &Window) -> f32 {
+    theme::design_width(window) - sidebar_width(window)
+}
+
+/// The view of the main window.
+pub struct MainWindow {
+    page: &'static str,
+    /// The pages that were opened. They stay, so that going back finds them as they were.
+    views: HashMap<&'static str, (AnyView, Option<FocusHandle>)>,
+    focus: FocusHandle,
+}
+
+impl MainWindow {
+    /// The window's view, at a page.
+    pub fn new(page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            page: page.id,
+            views: HashMap::new(),
+            focus: cx.focus_handle(),
+        };
+        let mut least = min_size(cx);
+        cx.observe_global_in::<Theme>(window, move |_, window, cx| {
+            // GPUI cannot change the minimum of an open window, but it can make room.
+            if least != min_size(cx) {
+                least = min_size(cx);
+                let size = window.viewport_size();
+                if !window.is_maximized()
+                    && !window.is_fullscreen()
+                    && (size.width < least.width || size.height < least.height)
+                {
+                    window.resize(size.max(&least));
+                }
+            }
+        })
+        .detach();
+        this.open(page, window, cx);
+        this
+    }
+
+    /// Shows a page.
+    pub fn open(&mut self, page: &'static PageEntry, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page.id;
+        let (_, focus) = self
+            .views
+            .entry(page.id)
+            .or_insert_with(|| (page.build)(window, cx));
+        // What had the focus may be on the page that is gone, and keys need a focus inside the
+        // window to arrive.
+        focus.as_ref().unwrap_or(&self.focus).focus(window, cx);
+        if cx.has_global::<Shell>() {
+            cx.global_mut::<Shell>().page = page.id;
+        }
+        cx.notify();
+    }
+
+    /// The view of the page shown.
+    pub fn current_view(&self) -> Option<AnyView> {
+        self.views.get(self.page).map(|(view, _)| view.clone())
+    }
+
+    fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let pages = pages::all();
+        let current = pages.iter().position(|page| page.id == self.page);
+        let next = (current.unwrap_or(0) as isize + by).rem_euclid(pages.len() as isize);
+        self.open(&pages[next as usize], window, cx);
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = cx.tokens();
+        TitleBar::new()
+            .on_close_window(|_, window, cx| close(window, cx))
+            .bg(tokens.window.opacity(0.0))
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .text_size(u(text::BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.text_secondary)
+                    .child("rizzy-deck"),
+            )
+    }
+
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let width = sidebar_width(window);
+        let compact = width < SIDEBAR_WIDTH;
+        let tokens = cx.tokens();
+        let search = Button::new("search")
+            .outline()
+            .small()
+            .w_full()
+            .h(u(32.0))
+            .px(u(if compact { 0.0 } else { ROW_INSET }))
+            .tooltip("Search commands and settings")
+            .accessibility_label("Search")
+            .on_click(|_, _, cx| Services::global(cx).request(Request::ShowPalette))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(u(ICON_GAP))
+                    .text_size(u(text::BODY))
+                    .text_color(tokens.text_tertiary)
+                    .child(icon("search", 16.0, tokens.text_tertiary))
+                    .map(|this| {
+                        if compact {
+                            this.justify_center()
+                        } else {
+                            this.child(div().flex_1().child("Search"))
+                                .child(Keycaps::parse("Mod+K"))
+                        }
+                    }),
+            );
+        let row = |page: &'static PageEntry| {
+            ListRow::new(SharedString::from(format!("page-{}", page.id)), page.title)
+                .icon(page.icon)
+                .height(32.0)
+                .compact(compact)
+                .role(Role::Tab)
+                .tab_stop()
+                .selected(page.id == self.page)
+                .on_click(cx.listener(move |this, _, window, cx| this.open(page, window, cx)))
+        };
+        let (top, bottom) = pages::all().split_at(pages::all().len() - FOOTER_PAGES);
+        div()
+            .id("sidebar")
+            .role(Role::TabList)
+            .aria_label("Pages")
+            .w(u(width))
+            .overflow_y_scroll()
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(u(2.0))
+            .p(u(8.0))
+            .child(div().flex_none().pb(u(8.0)).child(search))
+            .children(top.iter().map(row))
+            .child(div().flex_1())
+            .children(bottom.iter().map(row))
+    }
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (text_color, separator) = (cx.tokens().text, cx.tokens().separator);
+        div()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(|_: &OpenPalette, _, cx| {
+                Services::global(cx).request(Request::ShowPalette);
+            })
+            .on_action(|_: &OpenSettings, _, cx| {
+                Services::global(cx).request(Request::OpenSetting(None));
+            })
+            .on_action(|_: &Quit, _, cx| Services::global(cx).request(Request::Quit))
+            .on_action(|_: &CloseWindow, window, cx| close(window, cx))
+            .on_action(cx.listener(|this, _: &NextPage, window, cx| this.step(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousPage, window, cx| this.step(-1, window, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(u(text::BODY))
+            .text_color(text_color)
+            .child(self.render_title_bar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.render_sidebar(window, cx))
+                    .child(div().w(px(1.0)).h_full().bg(separator))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .children(self.current_view()),
+                    ),
+            )
+    }
+}
+
+/// The least size of the window at the current interface scale.
+fn min_size(cx: &App) -> Size<Pixels> {
+    theme::window_size(MIN_SIZE, cx)
+}
+
+/// The options the main window opens with.
+pub(super) fn options(cx: &App) -> WindowOptions {
+    let bounds = cx
+        .global::<Shell>()
+        .bounds
+        .unwrap_or_else(|| WindowBounds::centered(None, theme::window_size(SIZE, cx), cx));
+    WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(min_size(cx)),
+        window_background: theme::window_background(cx),
+        app_id: Some(APP_ID.to_owned()),
+        window_decorations: Some(WindowDecorations::Client),
+        ..TitleBar::window_options()
+    }
+}
+
+/// Opens the main window, or brings it to the front.
+pub(super) fn show(cx: &mut App) {
+    match &cx.global::<Shell>().main {
+        Slot::Closed => {}
+        Slot::Opening => return,
+        Slot::Open(window) => {
+            // Fails when the window is closing already.
+            let _ = window
+                .clone()
+                .update(cx, |_, window, _| window.activate_window());
+            cx.activate(true);
+            return;
+        }
+    }
+    cx.global_mut::<Shell>().main = Slot::Opening;
+    let options = options(cx);
+    let opened = cx.open_window(options, |window, cx| {
+        window.set_window_title("rizzy-deck");
+        theme::follow_system(window);
+        window.on_window_should_close(cx, |window, cx| {
+            close(window, cx);
+            // It is on its way already.
+            false
+        });
+        let page = pages::find(cx.global::<Shell>().page).unwrap_or(&pages::all()[0]);
+        let view = cx.new(|cx| MainWindow::new(page, window, cx));
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let opened = opened.await;
+        cx.update(|cx| {
+            let slot = &mut cx.global_mut::<Shell>().main;
+            match opened {
+                Ok(window) if matches!(slot, Slot::Opening) => {
+                    *slot = Slot::Open(window);
+                    cx.activate(true);
+                }
+                // Asked to hide while it was opening, or even to show again, and then another
+                // window was faster.
+                Ok(window) => {
+                    // Fails when the system closed the window first.
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+                Err(error) => {
+                    *slot = Slot::Closed;
+                    log::error!("the main window did not open: {error:#}");
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// Closes the main window and keeps running.
+pub(super) fn hide(cx: &mut App) {
+    let slot = std::mem::replace(&mut cx.global_mut::<Shell>().main, Slot::Closed);
+    if let Slot::Open(window) = slot {
+        // Fails when the window is closing already.
+        let _ = window.update(cx, |_, window, cx| remember_and_remove(window, cx));
+    }
+}
+
+/// Closes the main window the way its close button does.
+fn close(window: &mut Window, cx: &mut App) {
+    cx.global_mut::<Shell>().main = Slot::Closed;
+    remember_and_remove(window, cx);
+    super::main_window_closed(cx);
+}
+
+fn remember_and_remove(window: &mut Window, cx: &mut App) {
+    cx.global_mut::<Shell>().bounds = Some(window.window_bounds());
+    window.remove_window();
+}

@@ -1,0 +1,169 @@
+//! Logging to stderr and to the log file.
+
+use deck_core::paths::Paths;
+use log::{Level, LevelFilter, Log, Metadata, Record};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The variable that sets the level.
+pub const LEVEL_ENV: &str = "RIZZY_DECK_LOG";
+
+/// A file larger than this is moved to `<name>.old` when the application starts.
+const MAX_SIZE: u64 = 2 * 1024 * 1024;
+
+struct Logger {
+    level: LevelFilter,
+    file: Option<Mutex<File>>,
+}
+
+impl Log for Logger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.level() <= self.level_for(metadata.target())
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let line = format!(
+            "{} {:<5} {}: {}\n",
+            timestamp(SystemTime::now()),
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        // Nothing useful can be done when the log itself cannot be written.
+        let _ = io::stderr().lock().write_all(line.as_bytes());
+        if let Some(file) = &self.file
+            && let Ok(mut file) = file.lock()
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+impl Logger {
+    /// The chosen level for this project's crates, and only warnings of everything else unless the
+    /// user asked for more than usual.
+    fn level_for(&self, target: &str) -> LevelFilter {
+        let ours = target.starts_with("rizzy_deck") || target.starts_with("deck_");
+        if ours || self.level > LevelFilter::Debug {
+            self.level
+        } else {
+            self.level.min(LevelFilter::Warn)
+        }
+    }
+}
+
+/// Installs the logger, and a panic hook that logs. Only the first call has an effect.
+pub fn init(paths: &Paths) {
+    let level = std::env::var(LEVEL_ENV)
+        .ok()
+        .and_then(|level| level.parse().ok())
+        .unwrap_or(LevelFilter::Info);
+    let (file, problem) = match open(&paths.log_file()) {
+        Ok(file) => (Some(Mutex::new(file)), None),
+        Err(error) => (None, Some(error)),
+    };
+    if log::set_boxed_logger(Box::new(Logger { level, file })).is_err() {
+        return;
+    }
+    log::set_max_level(level);
+    if let Some(error) = problem {
+        log::warn!(
+            "logging to stderr only: {}: {error}",
+            paths.log_file().display()
+        );
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::log!(target: "rizzy_deck", Level::Error, "{info}");
+        previous(info);
+    }));
+}
+
+fn open(path: &Path) -> io::Result<File> {
+    if fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_SIZE) {
+        fs::rename(path, path.with_extension("log.old"))?;
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// `time` in UTC, as "2026-01-31 23:59:59.123".
+fn timestamp(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (days, seconds) = (since.as_secs() / 86_400, since.as_secs() % 86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        since.subsec_millis()
+    )
+}
+
+/// The Gregorian date `days` after 1970-01-01 (Howard Hinnant's algorithm, for dates after 1970).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_819), (2027, 1, 1));
+        let time = UNIX_EPOCH + Duration::from_millis(951_782_399_123);
+        assert_eq!(timestamp(time), "2000-02-28 23:59:59.123");
+    }
+
+    #[test]
+    fn dependencies_are_quieter_than_the_application() {
+        let logger = |level| Logger { level, file: None };
+        let info = logger(LevelFilter::Info);
+        assert_eq!(info.level_for("rizzy_deck::app"), LevelFilter::Info);
+        assert_eq!(info.level_for("gpui::window"), LevelFilter::Warn);
+        assert_eq!(
+            logger(LevelFilter::Trace).level_for("gpui::window"),
+            LevelFilter::Trace
+        );
+        assert_eq!(
+            logger(LevelFilter::Error).level_for("gpui"),
+            LevelFilter::Error
+        );
+    }
+
+    #[test]
+    fn a_large_file_is_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rizzy-deck.log");
+        fs::write(&path, vec![b'x'; MAX_SIZE as usize + 1]).unwrap();
+        open(&path).unwrap().write_all(b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(dir.path().join("rizzy-deck.log.old").exists());
+    }
+}

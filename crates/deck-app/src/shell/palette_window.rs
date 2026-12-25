@@ -1,0 +1,148 @@
+//! The window around the palette.
+//!
+//! - **Linux, Wayland**: a layer above every window, centered on the active screen by the
+//!   compositor. Where the compositor has no layers (GNOME), a normal borderless window.
+//! - **Linux, X11**: a floating window. Not run yet.
+//! - **Windows and macOS**: a popup above other windows; on macOS a panel that leaves the previous
+//!   application active. Not run on these systems yet.
+//!
+//! Closing a window gives the focus back to the previous one on every system, so nothing has to be
+//! remembered for that.
+
+use super::{APP_ID, Shell, Slot};
+use crate::palette::{PaletteEvent, PaletteView};
+use crate::system::native_window;
+use crate::theme::{self, radius};
+use gpui_kit::base::Root;
+use gpui_kit::*;
+
+/// The size of the palette, in design pixels.
+const SIZE: (f32, f32) = (750.0, 480.0);
+/// The shadow that the Kit draws around client-decorated windows on Linux, inside the window.
+const SHADOW: f32 = if cfg!(target_os = "linux") { 20.0 } else { 0.0 };
+
+/// Opens the palette unless it is open.
+pub(super) fn show(cx: &mut App) {
+    match &cx.global::<Shell>().palette {
+        Slot::Closed => {}
+        Slot::Opening => return,
+        Slot::Open(window) => {
+            // Fails when the window is closing already.
+            let _ = window
+                .clone()
+                .update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+    }
+    cx.global_mut::<Shell>().palette = Slot::Opening;
+    cx.spawn(async move |cx| {
+        let kinds = cx.update(|cx| window_kinds(cx));
+        for kind in kinds {
+            let opened = cx.update(|cx| open(kind.clone(), cx)).await;
+            match opened {
+                Ok(window) => {
+                    cx.update(|cx| {
+                        let slot = &mut cx.global_mut::<Shell>().palette;
+                        if matches!(slot, Slot::Opening) {
+                            *slot = Slot::Open(window);
+                        } else {
+                            // Asked to hide while it was opening, or even to show again, and then
+                            // another window was faster.
+                            close(window, cx);
+                        }
+                    });
+                    return;
+                }
+                Err(error) => log::warn!("the palette did not open as {kind:?}: {error:#}"),
+            }
+        }
+        cx.update(|cx| cx.global_mut::<Shell>().palette = Slot::Closed);
+    })
+    .detach();
+}
+
+/// Closes the palette if it is open.
+pub(super) fn hide(cx: &mut App) {
+    let slot = std::mem::replace(&mut cx.global_mut::<Shell>().palette, Slot::Closed);
+    if let Slot::Open(window) = slot {
+        close(window, cx);
+    }
+}
+
+fn close(window: WindowHandle<Root>, cx: &mut App) {
+    // The palette hides itself while its window is being updated.
+    cx.defer(move |cx| {
+        // Fails when the system closed the window first.
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    });
+}
+
+/// The kinds of window to try, best first.
+#[cfg(not(target_os = "linux"))]
+fn window_kinds(_: &App) -> Vec<WindowKind> {
+    vec![WindowKind::PopUp]
+}
+
+/// The kinds of window to try, best first.
+#[cfg(target_os = "linux")]
+fn window_kinds(cx: &App) -> Vec<WindowKind> {
+    use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+
+    if cx.compositor_name() != "Wayland" {
+        // An X11 popup bypasses the window manager and never gets the keyboard.
+        return vec![WindowKind::Floating];
+    }
+    let layer = LayerShellOptions {
+        namespace: APP_ID.to_owned(),
+        layer: Layer::Overlay,
+        // Anchored nowhere is centered.
+        anchor: Anchor::empty(),
+        keyboard_interactivity: KeyboardInteractivity::OnDemand,
+        ..Default::default()
+    };
+    vec![WindowKind::LayerShell(layer), WindowKind::Normal]
+}
+
+fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
+    let size = theme::window_size(SIZE, cx) + size(px(2.0 * SHADOW), px(2.0 * SHADOW));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size, cx)),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: theme::window_background(cx),
+        app_id: Some(APP_ID.to_owned()),
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    };
+    cx.open_window(options, |window, cx| {
+        window.set_window_title("rizzy-deck palette");
+        native_window::round_corners(window, radius::PANEL);
+        theme::follow_system(window);
+        let view = cx.new(|cx| PaletteView::new(window, cx));
+        cx.subscribe(&view, |_, event, cx| match event {
+            PaletteEvent::Dismiss => hide(cx),
+        })
+        .detach();
+        view.update(cx, |view, cx| {
+            view.focus(window, cx);
+            // The first change is the window getting the focus.
+            cx.observe_window_activation(window, |_, window, cx| {
+                if !window.is_window_active() {
+                    log::debug!("the palette lost the focus");
+                    cx.defer(hide);
+                }
+            })
+            .detach();
+        });
+        window.on_window_should_close(cx, |_, cx| {
+            cx.defer(hide);
+            false
+        });
+        cx.new(|cx| Root::new(view, window, cx))
+    })
+}
