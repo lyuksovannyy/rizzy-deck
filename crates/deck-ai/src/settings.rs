@@ -89,23 +89,17 @@ impl Section for AiSettings {
 
     fn descriptors() -> Vec<SettingDescriptor> {
         let new = |key, title, kind| SettingDescriptor::new(Self::NAME, key, title, kind);
-        let presets = ProviderConfig::presets();
-        let ids: Vec<_> = presets.iter().map(|preset| preset.id.as_str()).collect();
         vec![
             // Text rather than a choice, because the user can add providers.
-            new("default_provider", "AI provider", SettingKind::Text)
-                .with_description(format!(
-                    "Which provider answers. Leave empty to use the first one that is ready. \
-                     Built in: {}.",
-                    ids.join(", ")
-                ))
+            new("default_provider", "Default provider", SettingKind::Text)
+                .with_description("Answers new chats and questions from the palette.")
                 .with_keywords(["ask ai", "claude", "chatgpt", "ollama", "backend"]),
-            new("default_model", "AI model", SettingKind::Text)
-                .with_description("Leave empty to use the provider's model.")
+            new("default_model", "Default model", SettingKind::Text)
+                .with_description("For the default provider only.")
                 .with_keywords(["llm"]),
-            new("system_prompt", "System prompt", SettingKind::Text)
-                .with_description("Instructions sent with every question.")
-                .with_keywords(["instructions", "persona"]),
+            new("system_prompt", "Instructions", SettingKind::Text)
+                .with_description("Sent with every question, before the chat.")
+                .with_keywords(["system prompt", "persona"]),
             new(
                 "max_tokens",
                 "Longest answer",
@@ -132,9 +126,9 @@ impl Section for AiSettings {
                 SettingKind::number_in(0.0, 86_400.0, 1.0, "s"),
             )
             .with_description("Give up when an answer takes this long. 0 means never."),
-            new("providers", "AI providers", SettingKind::List)
+            new("providers", "Providers", SettingKind::Entries)
                 .with_description("HTTP APIs, local servers and command line tools.")
-                .with_keywords(["api", "endpoint", "harness", "cli"]),
+                .with_keywords(["ai", "api", "endpoint", "harness", "cli"]),
         ]
     }
 }

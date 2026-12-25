@@ -226,7 +226,7 @@ impl Section for RoutingConfig {
                 .with_keywords(["sink", "wave link", "routing"]),
             new("device_prefix", "Device name", SettingKind::Text)
                 .with_description("What the names of the deck's devices start with."),
-            new("channels", "Mixer channels", SettingKind::List)
+            new("channels", "Mixer channels", SettingKind::Entries)
                 .with_description("Each channel is an output that applications can play into."),
             toggle("stream_device", "Stream output")
                 .with_description("An output with the mix for streaming software.")
@@ -241,9 +241,7 @@ impl Section for RoutingConfig {
                 "Microphone cable input",
                 SettingKind::Text,
             )
-            .with_description(
-                "Where to play the microphone, such as CABLE Input. Empty uses an installed cable.",
-            )
+            .with_description("Where to play the microphone, such as CABLE Input.")
             .with_keywords(["vb-cable", "blackhole"]),
             new(
                 "microphone_source",
@@ -252,7 +250,7 @@ impl Section for RoutingConfig {
             )
             .with_description("What applications record from, such as CABLE Output.")
             .with_keywords(["vb-cable", "blackhole"]),
-            new("rules", "Routing rules", SettingKind::List)
+            new("rules", "Routing rules", SettingKind::Entries)
                 .with_description("Which application plays into which channel.")
                 .with_keywords(["application", "spotify", "move"]),
             toggle("auto_capture", "Share all applications")
@@ -261,11 +259,10 @@ impl Section for RoutingConfig {
             toggle("auto_streaming", "Microphone for everyone")
                 .with_description("Give the virtual microphone to every application that records.")
                 .with_keywords(["auto streaming"]),
-            new("default_sink", "Default output", SettingKind::Text).with_description(
-                "The default output while the deck runs, such as channel:system.",
-            ),
+            new("default_sink", "Default output", SettingKind::Text)
+                .with_description("What applications play into by default while the deck runs."),
             new("default_source", "Default input", SettingKind::Text)
-                .with_description("The default input while the deck runs, such as microphone."),
+                .with_description("What applications record from by default while the deck runs."),
             toggle("restore_defaults", "Restore defaults on exit")
                 .with_description("Put the previous default devices back when the deck quits."),
         ]

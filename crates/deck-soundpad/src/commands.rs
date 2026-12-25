@@ -121,20 +121,27 @@ impl Soundpad {
         let needs = |what: &str| format!("Needs the id or name of a {what}");
         let mut commands = vec![
             (
-                command("soundpad.play", "Play a sound", &["sound"]).with_subtitle(needs("sound")),
+                command("soundpad.play", "Play a sound", &["sound"])
+                    .with_subtitle(needs("sound"))
+                    .needing_args(),
                 Action::Play,
             ),
             (
-                command("soundpad.press", "Hold a sound", &["sound"]).with_subtitle(needs("sound")),
+                command("soundpad.press", "Hold a sound", &["sound"])
+                    .with_subtitle(needs("sound"))
+                    .needing_args(),
                 Action::Press,
             ),
             (
                 command("soundpad.release", "Let go of a sound", &["sound"])
-                    .with_subtitle(needs("sound")),
+                    .with_subtitle(needs("sound"))
+                    .needing_args(),
                 Action::Release,
             ),
             (
-                command("soundpad.stop", "Stop a sound", &["sound"]).with_subtitle(needs("sound")),
+                command("soundpad.stop", "Stop a sound", &["sound"])
+                    .with_subtitle(needs("sound"))
+                    .needing_args(),
                 Action::Stop,
             ),
             (
@@ -176,7 +183,8 @@ impl Soundpad {
             ),
             (
                 command("soundpad.board.open", "Open a soundpad board", &["page"])
-                    .with_subtitle(needs("board")),
+                    .with_subtitle(needs("board"))
+                    .needing_args(),
                 Action::OpenBoard,
             ),
         ];
