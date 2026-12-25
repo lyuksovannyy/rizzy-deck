@@ -31,6 +31,16 @@ struct ActiveWindow {
     title: String,
     #[serde(default)]
     pid: i64,
+    /// Whether it is on a screen or a workspace.
+    #[serde(default)]
+    mapped: Option<bool>,
+}
+
+impl ActiveWindow {
+    fn describe(self) -> Option<FocusedWindow> {
+        (!self.address.is_empty())
+            .then(|| with_process(self.class, self.title, u32::try_from(self.pid).ok()))
+    }
 }
 
 impl HyprlandWatcher {
@@ -87,6 +97,10 @@ impl WindowWatcher for HyprlandWatcher {
         parse(&self.ask("j/activewindow")?)
     }
 
+    fn windows(&self) -> Result<Vec<FocusedWindow>> {
+        parse_all(&self.ask("j/clients")?)
+    }
+
     fn watch(&self) -> Result<WindowEvents> {
         // Connect first, so that no change is lost between the question and the first event.
         let socket = self.connect(".socket2.sock")?;
@@ -136,8 +150,19 @@ fn concerns_focus(line: &[u8]) -> bool {
 fn parse(answer: &str) -> Result<Option<FocusedWindow>> {
     let window: ActiveWindow =
         serde_json::from_str(answer).map_err(|error| InputError::service(SERVICE, error))?;
-    Ok((!window.address.is_empty())
-        .then(|| with_process(window.class, window.title, u32::try_from(window.pid).ok())))
+    Ok(window.describe())
+}
+
+/// The answer to `clients`.
+fn parse_all(answer: &str) -> Result<Vec<FocusedWindow>> {
+    let windows: Vec<ActiveWindow> =
+        serde_json::from_str(answer).map_err(|error| InputError::service(SERVICE, error))?;
+    let windows = windows.into_iter();
+    // Hyprland also lists windows that are about to appear, which have no class yet.
+    Ok(windows
+        .filter(|window| window.mapped != Some(false))
+        .filter_map(ActiveWindow::describe)
+        .collect())
 }
 
 #[cfg(test)]
@@ -158,6 +183,30 @@ mod tests {
         assert_eq!(window.title, "a, b");
         assert_eq!(parse("{}").unwrap(), None);
         assert!(parse("unknown request").is_err());
+    }
+
+    #[test]
+    fn open_windows_are_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let questions = UnixListener::bind(directory.path().join(".socket.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = questions.accept().unwrap();
+            let mut request = [0; 9];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"j/clients");
+            let answer = br#"[{"address":"0x1","mapped":true,"class":"firefox","title":"Home"},
+                {"address":"0x2","mapped":false,"class":"","title":""},
+                {"address":"0x3","class":"kitty","title":"sh","pid":-1}]"#;
+            stream.write_all(answer).unwrap();
+        });
+        let watcher = HyprlandWatcher {
+            directory: directory.path().into(),
+        };
+        let windows = watcher.windows().unwrap();
+        let names: Vec<_> = windows.iter().map(|window| &window.app_id[..]).collect();
+        assert_eq!(names, ["firefox", "kitty"]);
+        server.join().unwrap();
+        assert!(parse_all("unknown request").is_err());
     }
 
     #[test]

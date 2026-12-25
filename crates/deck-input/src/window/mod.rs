@@ -86,12 +86,13 @@ pub trait WindowWatcher: Send + Sync {
     /// the window that is focused now.
     fn watch(&self) -> Result<WindowEvents>;
 
-    /// The windows that are open now, for a list to choose a program from. Only KDE Plasma can tell
-    /// so far; the others return [`InputError::Unsupported`](crate::InputError::Unsupported).
+    /// The windows that are open now, for a list to choose a program from. On macOS these are the
+    /// applications with an icon in the Dock, without titles. A desktop that does not tell returns
+    /// [`InputError::Unsupported`](crate::InputError::Unsupported).
     fn windows(&self) -> Result<Vec<FocusedWindow>> {
         Err(crate::InputError::unsupported(
             format!("listing the open windows with {}", self.backend()),
-            "only KDE Plasma can do it so far",
+            "this desktop only tells which window is focused",
         ))
     }
 }
