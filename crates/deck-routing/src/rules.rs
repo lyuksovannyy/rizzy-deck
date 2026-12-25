@@ -65,6 +65,8 @@ pub enum DeviceRef {
     /// The deck's microphone. For playback this is the side to play into, for recording the side
     /// applications record from.
     Microphone,
+    /// The deck's copy of what plays outside its channels.
+    Desktop,
     /// Any device, by name or description.
     Device(String),
 }
@@ -76,6 +78,7 @@ impl fmt::Display for DeviceRef {
             Self::Channel(id) => write!(f, "channel:{id}"),
             Self::Stream => f.write_str("stream"),
             Self::Microphone => f.write_str("microphone"),
+            Self::Desktop => f.write_str("desktop"),
             Self::Device(name) => write!(f, "device:{name}"),
         }
     }
@@ -96,6 +99,7 @@ impl FromStr for DeviceRef {
             None if text == "default" => Self::Default,
             None if text == "stream" => Self::Stream,
             None if text == "microphone" => Self::Microphone,
+            None if text == "desktop" => Self::Desktop,
             _ => return Err(ParseDeviceError(text.to_owned())),
         })
     }

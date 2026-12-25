@@ -849,7 +849,18 @@ impl Inner {
         });
         let (moves, copies): (Vec<_>, Vec<_>) =
             plan.into_iter().partition(|r| r.mode == RouteMode::Move);
-        let copies = self.wanted_copies(&graph, &moves, &copies, state);
+        let mut copies = self.wanted_copies(&graph, &moves, &copies, state);
+        // What plays into a channel is in the mixer already.
+        if let Some(desktop) = resolve(
+            &graph,
+            config,
+            state,
+            &DeviceRef::Desktop,
+            Direction::Playback,
+        ) {
+            let mixed = self.in_channels(&graph, &moves, config, state);
+            copies.retain(|copy| copy.device != desktop || !mixed.contains(&copy.stream));
+        }
         // The session manager can only connect a moved stream to ports that no copy has taken, and
         // the links of a move are not to be taken for those of a copy.
         self.undo_copies(&graph, &copies, state, errors);
@@ -1136,6 +1147,41 @@ impl Inner {
         let moved = Moved::new(target, previous, Some(device.clone()));
         state.moves.insert(key, moved);
         Ok(outcome)
+    }
+
+    /// The streams that play into a channel or are about to.
+    fn in_channels(
+        &self,
+        graph: &Graph,
+        moves: &[PlannedRoute],
+        config: &RoutingConfig,
+        state: &State,
+    ) -> BTreeSet<NodeId> {
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let channels: BTreeSet<NodeId> = config
+            .channels
+            .iter()
+            .filter_map(|channel| {
+                let device = DeviceRef::Channel(channel.id.clone());
+                resolve(graph, config, state, &device, Direction::Playback)
+            })
+            .collect();
+        let is_mixed = |stream: &&Node| {
+            let known = state.moves.get(&self.key_of(stream, by_process));
+            let by_hand = known.filter(|m| m.manual.is_some());
+            if let Some(moved) = by_hand.filter(|m| !m.is_overridden(stream)) {
+                let device = graph.node_by_serial(moved.device);
+                return device.is_some_and(|device| channels.contains(&device.id));
+            }
+            let is_overridden = known.is_some_and(|m| m.is_overridden(stream));
+            let planned = moves.iter().find(|m| m.stream == stream.id);
+            if let Some(planned) = planned.filter(|_| !is_overridden) {
+                return channels.contains(&planned.device);
+            }
+            !graph.devices_of(stream.id).is_disjoint(&channels)
+        };
+        let streams = graph.streams(Direction::Playback);
+        streams.filter(is_mixed).map(|stream| stream.id).collect()
     }
 
     /// The copies the plan asks for, without those to a device that the stream is moved to.
