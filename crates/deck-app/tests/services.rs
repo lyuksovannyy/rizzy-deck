@@ -739,3 +739,81 @@ fn a_notice_reaches_a_window_or_the_system(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(toasts(cx), 1, "the second takes the place of the first");
 }
+
+#[test]
+fn damaged_settings_are_kept_and_reported() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = {
+        let app = Headless::start(folder.path()).unwrap();
+        app.services.settings.save().unwrap();
+        app.services.settings.path().unwrap().to_owned()
+    };
+    std::fs::write(&file, "[general\nbroken").unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let problems = app.services.diagnostics.of(ServiceId::Settings);
+    let [problem] = problems.as_slice() else {
+        panic!("{problems:?}");
+    };
+    assert!(problem.problem.contains("default settings"), "{problem:?}");
+    let kept = std::fs::read_to_string(problem.kept_file().unwrap()).unwrap();
+    assert_eq!(kept, "[general\nbroken");
+}
+
+#[gpui_kit::test]
+fn the_empty_palette_starts_with_what_the_deck_is_for(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let mut model = EngineModel::new(&app.services);
+    let results = cx.update(|cx| search(&mut model, "", cx));
+    let shown = ids(&results);
+    assert_eq!(
+        shown[..7],
+        [
+            "command:recorder.start",
+            "command:soundpad.open",
+            "command:macros.open",
+            "command:ai.ask",
+            "command:microphone.toggle_mute",
+            "command:settings.open",
+            "calculator:example",
+        ],
+        "{shown:#?}"
+    );
+    assert_eq!(shown[7], "command:recorder.open", "{shown:#?}");
+    for unwanted in [
+        "command:voice.set",
+        "command:soundpad.play",
+        "command:macros.run",
+    ] {
+        assert!(!shown.iter().any(|id| id == unwanted), "{unwanted}");
+    }
+    assert!(!shown.iter().any(|id| id.starts_with("command:voice.set.")));
+    // They are a search away.
+    let found = cx.update(|cx| ids(&search(&mut model, "voice robot", cx)));
+    assert!(
+        found.iter().any(|id| id.starts_with("command:voice.set.")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn commands_that_need_arguments_take_no_shortcut() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let services = &app.services;
+    let all = services.commands.list();
+    let needy: Vec<_> = all.iter().filter(|command| command.needs_args).collect();
+    assert!(!needy.is_empty());
+    let offered: Vec<_> = services.shortcuts.commands();
+    for command in needy {
+        assert!(
+            offered.iter().all(|(other, ..)| other.id != command.id),
+            "{}",
+            command.id
+        );
+        // The palette and the command line still can.
+        assert!(services.commands.get(command.id.as_str()).is_some());
+    }
+}

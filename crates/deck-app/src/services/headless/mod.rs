@@ -77,9 +77,9 @@ use deck_hotkeys::{
     HotkeyStatus, RawEvent,
 };
 use deck_input::Simulator;
-use deck_palette::PaletteDeps;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
+use deck_palette::{PaletteDeps, Start};
 use deck_recorder::RecorderSettings;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -237,6 +237,7 @@ pub(super) fn palette(
         apps: Catalog::fixed(Vec::new()),
         browsers: Catalog::fixed(Vec::new()),
         usage_file: None,
+        start: Start::default(),
     }
 }
 

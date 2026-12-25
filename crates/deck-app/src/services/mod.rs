@@ -31,6 +31,7 @@ mod lifecycle;
 mod macros;
 mod media;
 mod notify;
+mod rates;
 mod recorder;
 mod routing;
 mod shortcuts;
@@ -45,11 +46,12 @@ pub use audio::{
 pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
 };
+pub(crate) use deck_core::text::sentence;
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
-pub use finder::{Calculator, Finder};
+pub use finder::{Calculator, CalculatorSettings, Finder};
 pub use input::{Copier, Input, InputServiceError, InputSettings};
 pub use keybindings::{Binding, Bindings, Keybindings};
 pub use lifecycle::Stopped;
@@ -67,7 +69,6 @@ pub use shortcuts::{
     CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
 };
 pub use soundpad::Soundpad;
-pub(crate) use state::sentence;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
@@ -200,6 +201,11 @@ impl Services {
         let commands = CommandRegistry::new();
         let states = Bus::with_capacity(256);
         let diagnostics = Diagnostics::default();
+        if let Some(file) = settings.set_aside() {
+            let lost = "rizzy-deck started with the default settings, because the file with yours \
+                        is damaged";
+            diagnostics.report(Diagnostic::set_aside(ServiceId::Settings, file, lost));
+        }
         let defaults = SettingsStore::in_memory();
         register_sections(&settings, &defaults);
 
@@ -218,6 +224,7 @@ impl Services {
         let finder = Finder::new(
             palette(settings.clone(), commands.clone(), &paths),
             &extensions,
+            &paths,
         );
         let services = Self {
             notify: Notifier::new(requests.clone()),
@@ -508,6 +515,7 @@ impl Services {
 fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
     for store in [settings, defaults] {
         store.register::<Keybindings>();
+        store.register::<CalculatorSettings>();
         store.register::<AudioSettings>();
         store.register::<deck_routing::RoutingConfig>();
         store.register::<deck_soundpad::SoundpadSettings>();

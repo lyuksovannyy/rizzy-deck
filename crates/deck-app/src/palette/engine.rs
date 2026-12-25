@@ -1,8 +1,10 @@
 //! The search engine behind the palette.
 
 use super::model::*;
+use super::view::Back;
 use super::{about, icons};
 use crate::commands::TOGGLE_PALETTE;
+use crate::pages::settings::{EntryForm, EntryFormEvent};
 use crate::services::{Chosen, Finder, Prompt, ROW_PREFIX, Request, Services, spawn};
 use deck_core::command::CommandId;
 use deck_core::flume;
@@ -10,17 +12,23 @@ use deck_math::Evaluation;
 use deck_palette::item as engine;
 use deck_palette::item::Section as Group;
 use deck_palette::{Accessory as Extra, Item, Performed, Results as Found, View};
-use gpui_kit::{App, ClipboardItem, Global, SharedString, Window};
+use gpui_kit::{App, AppContext as _, ClipboardItem, Entity, Global, SharedString, Window};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const COMMAND: &str = "command:";
 const SETTING: &str = "setting:";
+/// The row that opens an address that was typed.
+const ADDRESS: &str = "web:address";
 /// The row with the result of a calculation.
 const CALCULATION: &str = "calculator:result";
 /// The action that the palette adds to commands and settings.
 const DETAILS: &str = "details";
+/// The action that keeps an address as a quick link.
+const LINK: &str = "link";
+/// The action that gives a row a short name.
+const ALIAS: &str = "alias";
 
 /// Takes a question from the palette, to answer it somewhere: in a [`SubView`], or on a page.
 pub type AskHandler = Rc<dyn Fn(Prompt, &mut Window, &mut App) -> Outcome>;
@@ -153,7 +161,7 @@ impl PaletteModel for EngineModel {
         current.take_in(&found, &self.0.finder)
     }
 
-    fn activate(&mut self, row: &str, action: &str, _: &mut Window, cx: &mut App) -> Outcome {
+    fn activate(&mut self, row: &str, action: &str, window: &mut Window, cx: &mut App) -> Outcome {
         let services = Services::global(cx).clone();
         if row.starts_with(ROW_PREFIX) {
             // A panel comes in place of the results, by a request.
@@ -176,6 +184,21 @@ impl PaletteModel for EngineModel {
             return details(row, &services, cx);
         }
         let item = lock(&self.0.current).items.get(row).cloned();
+        match (action, &item) {
+            (LINK, Some(item)) => {
+                if let engine::Action::OpenUrl { url, .. } = &item.primary.action {
+                    let url = url.clone();
+                    let form = cx.new(|cx| EntryForm::link_to(url, window, cx));
+                    return push_form("Create Quick Link", form, window, cx);
+                }
+            }
+            (ALIAS, Some(item)) => {
+                let title = SharedString::from(item.title.clone());
+                let form = cx.new(|cx| EntryForm::alias_of(&item.id, title, window, cx));
+                return push_form("Set Alias", form, window, cx);
+            }
+            _ => {}
+        }
         let chosen = item.and_then(|item| {
             let index: usize = action.parse().ok()?;
             let entry = std::iter::once(&item.primary).chain(&item.secondary);
@@ -275,6 +298,24 @@ fn conclude(performed: Performed, window: &mut Window, cx: &mut App) -> Outcome 
     }
 }
 
+/// Shows a form in the palette, which goes back to the results when it is done.
+fn push_form(
+    title: &'static str,
+    form: Entity<EntryForm>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Outcome {
+    let done = window.subscribe(&form, cx, |_, _: &EntryFormEvent, window, cx| {
+        window.dispatch_action(Box::new(Back), cx);
+    });
+    done.detach();
+    Outcome::Push(SubView {
+        title: title.into(),
+        focus: form.read(cx).first_focus(cx),
+        view: form.into(),
+    })
+}
+
 fn details(row: &str, services: &Services, cx: &mut App) -> Outcome {
     if let Some(id) = row.strip_prefix(COMMAND) {
         return match services.commands.get(id) {
@@ -336,12 +377,24 @@ fn row(section: &Group, item: &Item) -> Row {
     if item.id.starts_with(COMMAND) || item.id.starts_with(SETTING) {
         actions.push(Action::new(DETAILS, "Show Details").with_shortcut("Mod+D"));
     }
+    // The address that was typed, not a search, which would keep what was searched for.
+    if item.id == ADDRESS {
+        actions.push(Action::new(LINK, "Create Quick Link\u{2026}"));
+    }
+    // What the next query makes anew cannot have a name.
+    if item.tracked && !item.id.starts_with(ROW_PREFIX) {
+        actions.push(Action::new(ALIAS, "Set Alias\u{2026}"));
+    }
     let kind = if item.id == CALCULATION {
         RowKind::Calculation {
             input: item.subtitle.clone().into(),
             input_label: "Calculation".into(),
             output: item.title.clone().into(),
-            output_label: "Result".into(),
+            // Such as the day of the exchange rates.
+            output_label: match accessory(&item.accessories) {
+                Accessory::Text(note) => note,
+                _ => "Result".into(),
+            },
         }
     } else {
         RowKind::Item

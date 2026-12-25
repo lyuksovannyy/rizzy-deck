@@ -182,11 +182,11 @@ mod tests {
             parse(&[
                 "invoke",
                 "settings.open",
-                r#"{"id":"general.check_updates"}"#
+                r#"{"id":"general.close_to_tray"}"#
             ]),
             send(RemoteCommand::Invoke {
                 id: "settings.open".into(),
-                args: json!({"id": "general.check_updates"})
+                args: json!({"id": "general.close_to_tray"})
             })
         );
     }
