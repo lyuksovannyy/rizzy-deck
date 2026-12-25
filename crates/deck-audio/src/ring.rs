@@ -137,6 +137,10 @@ impl RingStats {
     }
 
     /// Sets what wakes a sleeping reader; only the first call counts.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the Linux client pauses outputs")
+    )]
     pub fn set_alarm(&self, alarm: impl Fn() + Send + Sync + 'static) {
         let _ = self.alarm.0.set(Box::new(alarm));
     }
@@ -430,6 +434,10 @@ pub(crate) struct RingReader {
 impl RingReader {
     /// Lets go of the silence in the ring and sleeps until there is sound, see
     /// [`RingWriter::write_or_wake`]. Returns false if there is sound already.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the Linux client pauses outputs")
+    )]
     pub fn sleep(&mut self) -> bool {
         self.discard(self.fill());
         self.state = State::Filling;
@@ -446,6 +454,10 @@ impl RingReader {
     }
 
     /// Ends a [sleep](Self::sleep).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the Linux client pauses outputs")
+    )]
     pub fn wake(&mut self) {
         self.waking = true;
         self.stats.asleep.store(false, Ordering::SeqCst);
