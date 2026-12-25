@@ -9,7 +9,7 @@ mod shell;
 
 use crate::host::ActionError;
 #[cfg(windows)]
-use deck_core::programs;
+use deck_core::executables;
 use std::io;
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
@@ -45,17 +45,10 @@ impl Exit {
 /// for, and it counts as done.
 pub fn spawn(program: &str, args: &[String]) -> Result<Box<dyn RunningProgram>, ActionError> {
     #[cfg(windows)]
-    let found = {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let extensions = std::env::var("PATHEXT");
-        let extensions = extensions
-            .as_deref()
-            .unwrap_or(programs::DEFAULT_EXTENSIONS);
-        match programs::find(program, std::env::split_paths(&path), extensions) {
-            Some(found) if programs::is_program(&found) => found,
-            Some(found) => return shell::open(&found.to_string_lossy(), args),
-            None => return shell::open(program, args),
-        }
+    let found = match executables::find_for_shell(program) {
+        Some(found) if executables::is_program(&found) => found,
+        Some(found) => return shell::open(&found.to_string_lossy(), args),
+        None => return shell::open(program, args),
     };
     #[cfg(windows)]
     let mut command = Command::new(found);

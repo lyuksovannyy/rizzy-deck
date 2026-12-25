@@ -102,7 +102,7 @@ fn open_through_explorer(file: &HSTRING, arguments: &str, directory: &str) -> Re
 /// Starts the program in this file as Explorer would. `false` if there is no Explorer to do it.
 pub fn start(program: &Path, args: &[String], directory: Option<&Path>) -> bool {
     let file = HSTRING::from(program);
-    let arguments = deck_core::programs::join_arguments(args);
+    let arguments = deck_core::executables::join_arguments(args);
     let directory = directory.map_or(String::new(), |dir| dir.to_string_lossy().into_owned());
     let started = in_apartment(move || open_through_explorer(&file, &arguments, &directory));
     match started {

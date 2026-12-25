@@ -51,7 +51,7 @@
 //!   groups and file modes with Linux. Programs are also searched where Homebrew and npm install
 //!   them, because applications started from the Finder have a short `PATH`.
 //! - **Windows**: type-checked, but not linked or run on this OS yet. Children live in a job object.
-//!   npm's `.cmd` launchers are found through `PATHEXT` and started by the standard library, which
+//!   npm's `.cmd` launchers are found by their ending and started by the standard library, which
 //!   refuses arguments it cannot quote safely for `cmd.exe`, such as line breaks; the built-in tools
 //!   get none, but a user's command with `{prompt}` can. The secrets file is protected by the access
 //!   list it inherits.

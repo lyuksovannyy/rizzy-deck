@@ -3,7 +3,7 @@
 
 use super::{Exit, RunningProgram};
 use crate::host::ActionError;
-use deck_core::programs::join_arguments;
+use deck_core::executables::join_arguments;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND, GetLastError, WAIT_OBJECT_0,

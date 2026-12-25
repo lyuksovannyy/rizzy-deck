@@ -9,13 +9,12 @@
 //! | [`platform`] | Which OS this is, and the shared "this machine lacks X, here is how to get it" error |
 //! | [`paths`] | Where config, data, cache and state live, per OS convention |
 //! | [`fs`] | Atomic writes and typed JSON/TOML load and save, with errors that name the file; keeping a copy of what cannot be read |
-//! | [`executables`] | Finding programs that others have installed |
+//! | [`executables`] | Finding programs that others have installed, and joining their arguments for Windows |
 //! | [`settings`] | The thread-safe settings store, its typed sections and the descriptors a settings UI is generated from |
 //! | [`color`] | sRGB colors, hex parsing, WCAG contrast and perceptual (OKLCH) adjustments |
 //! | [`accent`] | The accent color choices and the button/tint/text palette derived from each |
 //! | [`keys`] | Physical keys, mouse buttons and modifiers, with evdev, Windows, macOS, X11 and portal codes |
 //! | [`injected`] | Telling the input the deck simulates from the user's |
-//! | [`programs`] | Finding programs by name as Windows does, and joining their arguments |
 //! | [`shortcut`] | A modifier set plus a key or mouse button: parsing, display per OS, validity as a global hotkey |
 //! | [`fuzzy`] | Fuzzy matching and ranking for the command palette |
 //! | [`command`] | The command registry through which hotkeys, macros and the palette trigger every feature |
@@ -51,7 +50,6 @@ pub mod keys;
 pub mod media;
 pub mod paths;
 pub mod platform;
-pub mod programs;
 pub mod settings;
 pub mod shortcut;
 pub mod text;

@@ -9,6 +9,7 @@ use super::HarnessKind;
 use super::process::{self, Program};
 use crate::chat::CancelToken;
 use crate::settings::Timeouts;
+use deck_core::executables::program_at;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -83,13 +84,13 @@ impl Detector {
             // A relative path would depend on the current directory.
             return program
                 .is_absolute()
-                .then(|| executable(&program))
+                .then(|| program_at(&program))
                 .flatten();
         }
         self.0
             .dirs
             .iter()
-            .find_map(|dir| executable(&dir.join(&program)))
+            .find_map(|dir| program_at(&dir.join(&program)))
     }
 
     /// Find a harness and ask it for its version.
@@ -244,36 +245,6 @@ fn newest_nvm_node(home: &Path) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .max_by_key(key)?;
     Some(newest.join("bin"))
-}
-
-#[cfg(unix)]
-fn executable(path: &Path) -> Option<PathBuf> {
-    deck_core::executables::is_program(path).then(|| path.to_owned())
-}
-
-/// npm installs `tool` (a script for Unix shells) next to `tool.cmd`, so the extension decides.
-#[cfg(not(unix))]
-fn executable(path: &Path) -> Option<PathBuf> {
-    let known = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    let known: Vec<String> = known
-        .split(';')
-        .map(|ext| ext.trim().trim_start_matches('.').to_lowercase())
-        // The others need an interpreter.
-        .filter(|ext| matches!(ext.as_str(), "com" | "exe" | "bat" | "cmd"))
-        .collect();
-    let has_known = path
-        .extension()
-        .is_some_and(|ext| known.contains(&ext.to_string_lossy().to_lowercase()));
-    if has_known && path.is_file() {
-        return Some(path.to_owned());
-    }
-    known.iter().find_map(|ext| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".");
-        name.push(ext);
-        let path = PathBuf::from(name);
-        path.is_file().then_some(path)
-    })
 }
 
 #[cfg(test)]
