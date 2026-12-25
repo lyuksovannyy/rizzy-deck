@@ -158,7 +158,7 @@ fn has_display(_: impl Fn(&str) -> Option<OsString>) -> bool {
 
 /// What the window needs: the theme, over default settings that are never written.
 pub fn install(cx: &mut App) {
-    gpui_kit::init(cx);
+    theme::install_kit(cx);
     let nowhere = Paths::with_root(std::env::temp_dir().join("rizzy-deck-without-settings"));
     let (services, _) = Services::new(nowhere, SettingsStore::in_memory());
     services.install(cx);

@@ -229,7 +229,7 @@ fn for_running_instance(command: Option<RemoteCommand>, minimized: bool) -> Opti
 /// Sets up everything but the tray icon and the windows. The Kit must not be initialized yet. The
 /// UI tests and the screenshots start here, too.
 pub fn install(services: Services, requests: flume::Receiver<Request>, cx: &mut App) {
-    gpui_kit::init(cx);
+    theme::install_kit(cx);
     commands::register(&services);
     services.install(cx);
     theme::install(cx);

@@ -243,7 +243,8 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    let is_layer = is_layer(&options.kind);
+    cx.open_window(options, move |window, cx| {
         window.set_window_title("Rizzy Deck palette");
         native_window::round_corners(window, radius::PANEL);
         theme::follow_system(window);
@@ -274,6 +275,22 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
             cx.defer(hide);
             false
         });
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| {
+            let root = Root::new(view, window, cx);
+            if is_layer {
+                theme::Frame::set_layer(&root, cx);
+            }
+            root
+        })
     })
+}
+
+#[cfg(target_os = "linux")]
+fn is_layer(kind: &WindowKind) -> bool {
+    matches!(kind, WindowKind::LayerShell(_))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_layer(_: &WindowKind) -> bool {
+    false
 }

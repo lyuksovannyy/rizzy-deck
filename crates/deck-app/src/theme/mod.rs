@@ -6,8 +6,11 @@
 //!
 //! Sizes are in [`u`]: design pixels that follow the interface scale.
 
+mod frame;
+pub(crate) mod rounded;
 mod tokens;
 
+pub use frame::{Frame, install_kit};
 pub use tokens::{Tokens, over};
 
 use crate::bridge;
@@ -69,6 +72,13 @@ impl ActiveTokens for App {
 /// Applies the settings, and again whenever they change. Needs [`Services`] and an initialized Kit.
 pub fn install(cx: &mut App) {
     let changes = Services::global(cx).settings.subscribe();
+    #[cfg(target_os = "linux")]
+    frame::install_blur(
+        current_desktops()
+            .split(':')
+            .any(|desktop| desktop == "KDE"),
+        cx,
+    );
     apply(cx);
     bridge::deliver_to_app(changes, cx, |changes, cx| {
         if changes.iter().any(|change| change.section == "appearance") {
@@ -135,10 +145,11 @@ pub fn apply(cx: &mut App) {
 
 /// How the system should treat what is behind a window with the current theme.
 pub fn window_background(cx: &App) -> WindowBackgroundAppearance {
-    if cx.tokens().glass {
+    if cx.tokens().glass && !frame::owns_blur(cx) {
         WindowBackgroundAppearance::Blurred
     } else if cfg!(target_os = "linux") {
-        // The round corners and the shadow GPUI draws around the window need it.
+        // The round corners and the shadow around the window need it, and so does a blur that
+        // [`Frame`] asks for.
         WindowBackgroundAppearance::Transparent
     } else {
         WindowBackgroundAppearance::Opaque
@@ -167,8 +178,12 @@ pub fn blur_supported(cx: &App) -> bool {
     if !cfg!(target_os = "linux") {
         return true;
     }
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    cx.is_test() || (cx.compositor_name() == "Wayland" && desktop_blurs(&desktop))
+    cx.is_test() || (cx.compositor_name() == "Wayland" && desktop_blurs(&current_desktops()))
+}
+
+/// What the desktop calls itself, with colons between the names.
+fn current_desktops() -> String {
+    std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
 }
 
 fn desktop_blurs(desktops: &str) -> bool {
