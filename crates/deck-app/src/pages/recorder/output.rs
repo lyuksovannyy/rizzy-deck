@@ -1063,15 +1063,12 @@ impl RecorderPage {
             let (text, fix) = (problem.problem.clone(), problem.fix.clone().map(Into::into));
             rows.push(note(id, Tone::Problem, text, fix, None, cx));
         }
-        let missing: Vec<&BackendInfo> = (self.output.cameras.iter())
-            .filter(|backend| !backend.availability.is_available())
-            .collect();
+        let missing = missing_ways(&self.output.cameras);
         let shows_ways = self.output.shows_ways;
         let has_one = is_on || usable.is_some();
         let hidden = if has_one {
             &missing[..]
         } else if let Some((best, others)) = missing.split_first() {
-            // The first is the one that works with the most programs.
             rows.push(render_way(best, Tone::Problem, cx));
             others
         } else {
@@ -1238,6 +1235,17 @@ fn is_pick(source: &MediaSource) -> bool {
     source.video && Media::is_picker(&source.info.id)
 }
 
+/// The ways to a virtual camera that do not work yet, the best to set up first: those that work with
+/// more programs come before others, but one that nothing can be done about here is no advice.
+fn missing_ways(ways: &[BackendInfo]) -> Vec<&BackendInfo> {
+    let has_setup = |way: &BackendInfo| matches!(&way.availability, Availability::Unavailable { setup, .. } if setup.is_some());
+    let mut missing: Vec<_> = (ways.iter())
+        .filter(|way| !way.availability.is_available())
+        .collect();
+    missing.sort_by_key(|way| !has_setup(way));
+    missing
+}
+
 /// The name, with a number if another has it already.
 fn free_name(name: &str, sources: &[IsoSource]) -> String {
     let is_free = |name: &String| !sources.iter().any(|source| source.name == *name);
@@ -1356,5 +1364,40 @@ mod tests {
         let sources = ["Screen", "Screen 2"].map(|name| IsoSource::video(name, spec(name)));
         assert_eq!(free_name("Screen", &sources), "Screen 3");
         assert_eq!(free_name("Window", &sources), "Window");
+    }
+
+    #[test]
+    fn a_camera_that_can_be_set_up_is_the_first_advice() {
+        use deck_vcam::BackendKind;
+        let way = |kind, availability| BackendInfo {
+            kind,
+            availability,
+            devices: Vec::new(),
+        };
+        let missing = |summary: Option<&str>| Availability::Unavailable {
+            reason: "missing".into(),
+            setup: summary.map(|summary| Setup {
+                summary: summary.into(),
+                commands: Vec::new(),
+                files: Vec::new(),
+            }),
+        };
+        let kinds = |ways: &[BackendInfo]| -> Vec<_> {
+            missing_ways(ways).iter().map(|way| way.kind).collect()
+        };
+        let obs = way(BackendKind::ObsCamera, missing(Some("Install OBS Studio.")));
+        // This copy of the program came without its component.
+        let own = way(BackendKind::MediaFoundation, missing(None));
+        assert_eq!(
+            kinds(&[own, obs.clone()]),
+            [BackendKind::ObsCamera, BackendKind::MediaFoundation]
+        );
+        let own = way(BackendKind::MediaFoundation, missing(Some("Register it.")));
+        assert_eq!(
+            kinds(&[own, obs.clone()]),
+            [BackendKind::MediaFoundation, BackendKind::ObsCamera]
+        );
+        let own = way(BackendKind::MediaFoundation, Availability::Available);
+        assert_eq!(kinds(&[own, obs]), [BackendKind::ObsCamera]);
     }
 }
