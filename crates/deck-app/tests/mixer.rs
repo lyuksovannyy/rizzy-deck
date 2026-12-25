@@ -1210,3 +1210,219 @@ fn somebody_in_a_call_becomes_a_channel(cx: &mut TestAppContext) {
         meters.any(|(id, meter)| *id == ann.id && meter.peak[0] > 0.1)
     });
 }
+
+/// The names of what others hear through the virtual microphone.
+fn sent(mixer: &Mixer) -> Vec<String> {
+    let config = mixer.services().audio.config().unwrap();
+    let sent = config.channels.into_iter().filter(|c| c.to_microphone);
+    sent.map(|channel| channel.name).collect()
+}
+
+#[gpui_kit::test]
+fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    assert_eq!(sent(&mixer), ["Microphone", "Soundpad (Stream)"]);
+    let audio = mixer.services().audio.clone();
+    let output = |mix| audio.config().unwrap().mix(mix).device.clone();
+    let on = |name: &str| {
+        deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new(format!("pulseaudio:{name}")))
+    };
+    settle(cx, "the outputs", |_| {
+        output(MixId::Microphone) == on("rizzy_deck.microphone_feed")
+            && output(MixId::Stream) == on("rizzy_deck.stream")
+    });
+
+    mixer.click(cx, "Music", "to-microphone");
+    assert!(mixer.channel("Music").to_microphone);
+    mixer.click(cx, "Music", "stream-mute");
+    let music = mixer.channel("Music");
+    assert!(music.stream.muted && music.to_microphone, "two decisions");
+    mixer.click(cx, "Music", "stream-fader");
+    press(cx, window, &["v"]);
+    assert!(!mixer.channel("Music").to_microphone);
+
+    // Out of a mute for all, a channel comes back into one mix only.
+    let id = mixer.id("Microphone");
+    audio.mixer().unwrap().set_muted(id, true).unwrap();
+    settle_quietly(cx, Duration::from_millis(300));
+    mixer.click(cx, "Microphone", "monitor-mute");
+    let microphone = mixer.channel("Microphone");
+    assert!(!microphone.muted && !microphone.monitor.muted);
+    assert!(microphone.stream.muted && !microphone.to_microphone);
+
+    act(cx, window, |window, cx| {
+        click_label(window, "Mute the virtual microphone", cx);
+    });
+    let config = audio.config().unwrap();
+    assert!(config.microphone.muted && !config.stream.muted);
+}
+
+#[test]
+fn a_mixer_from_before_the_microphone_mix_is_brought_up_to_date() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _sound) = start(folder.path(), true);
+    let wait = |app: &Headless, what: &str, done: &dyn Fn(&deck_audio::MixerConfig) -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !app.services.audio.config().is_ok_and(|c| done(&c)) {
+            assert!(Instant::now() < until, "{what} did not happen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&app, "the channels", &|c| c.channels.len() >= 8);
+    let config_dir = app.services.paths.config_dir.clone();
+    drop(app);
+
+    // What the version before wrote.
+    let file = config_dir.join("mixer.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+    old["version"] = 1.into();
+    old["stream"] = old["microphone"].take();
+    old["stream"]["gain_db"] = (-3.0).into();
+    old.as_object_mut().unwrap().remove("microphone");
+    for channel in old["channels"].as_array_mut().unwrap() {
+        channel.as_object_mut().unwrap().remove("to_microphone");
+        if channel["name"] == "Music" {
+            channel["stream"]["muted"] = true.into();
+        }
+    }
+    std::fs::write(&file, old.to_string()).unwrap();
+
+    let (app, _sound) = start(folder.path(), true);
+    wait(&app, "the outputs", &|c| {
+        c.stream.device != deck_audio::DeviceSelection::None
+    });
+    let config = app.services.audio.config().unwrap();
+    let feed = deck_audio::DeviceId::new("pulseaudio:rizzy_deck.microphone_feed");
+    assert_eq!(
+        config.microphone.device,
+        deck_audio::DeviceSelection::Id(feed)
+    );
+    assert_eq!(config.microphone.gain_db, -3.0);
+    let is_sent = |name: &str| {
+        let mut channels = config.channels.iter();
+        channels.find(|c| c.name == name).unwrap().to_microphone
+    };
+    assert!(is_sent("Microphone") && is_sent("Game"), "as it was");
+    assert!(
+        !is_sent("Voice Chat"),
+        "the people of a call heard themselves"
+    );
+    assert!(!is_sent("Music"));
+    drop(app);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("to_microphone"), "it is saved");
+}
+
+#[gpui_kit::test]
+fn the_devices_go_when_the_mixer_is_off(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let routing = mixer.services().routing.clone();
+    settle(cx, "the devices", |_| routing.devices().len() == 8);
+    let enable = |on: bool| {
+        let change = |audio: &mut AudioSettings| audio.enabled = on;
+        mixer.services().settings.update(change).unwrap();
+    };
+    enable(false);
+    settle(cx, "the end of the devices", |_| {
+        routing.devices().is_empty()
+    });
+    let kept: RoutingConfig = mixer.services().settings.get();
+    assert!(kept.enabled, "that is no setting of the user");
+    enable(true);
+    settle(cx, "the devices again", |_| routing.devices().len() == 8);
+}
+
+#[test]
+fn applications_play_on_when_the_mixer_cannot_start() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _sound) = start(folder.path(), false);
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.services.audio.mixer().is_ok() || !app.services.routing.devices().is_empty() {
+        assert!(Instant::now() < until, "the devices are still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui_kit::test]
+fn everything_is_sent_through_the_mixer_with_one_click(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    mixer
+        .page
+        .update(cx, |page, cx| page.open_tab(Tab::Applications, cx));
+    settle(cx, "the switch", |cx| {
+        cx.update_window(mixer.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("send-all-on").is_some()
+        })
+        .unwrap()
+    });
+    let sink = || {
+        let config: RoutingConfig = mixer.services().settings.get();
+        config.default_sink
+    };
+    act(cx, mixer.window, |window, cx| {
+        window.click("send-all-on", cx)
+    });
+    assert_eq!(sink(), Some(DeviceRef::Channel("system".into())));
+    act(cx, mixer.window, |window, cx| {
+        window.click("send-all-on", cx)
+    });
+    assert_eq!(sink(), None);
+}
+
+#[gpui_kit::test]
+fn the_desktop_can_be_recorded(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let services = mixer.services().clone();
+    let desktop = services.audio.desktop_source().unwrap();
+    let listed = services.media.sources().into_iter();
+    let found = listed.into_iter().find(|source| source.info.id == desktop);
+    assert!(found.is_some_and(|source| source.audio));
+    let sound = services.media.open_audio(&desktop).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < until, "the desktop is silent");
+        let chunk = sound.items().recv_timeout(Duration::from_secs(5)).unwrap();
+        if chunk.samples().iter().any(|sample| sample.abs() > 0.01) {
+            break;
+        }
+    }
+    // It is no channel of the mixer.
+    assert!(mixer.names().iter().all(|name| !name.contains("esktop")));
+
+    // Once a channel has it, the stream mix has it, too.
+    let mut channel = ChannelConfig::new(
+        "Everything",
+        deck_audio::SourceConfig::Device {
+            device: deck_audio::DeviceSelection::DefaultLoopback,
+        },
+    );
+    assert!(!channel.to_microphone, "a call would hear itself");
+    channel.monitor.muted = true;
+    services
+        .audio
+        .mixer()
+        .unwrap()
+        .add_channel(channel)
+        .unwrap();
+    assert_eq!(services.audio.desktop_source(), None);
+}
+
+#[gpui_kit::test]
+fn the_decks_own_devices_are_no_sources(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    act(cx, mixer.window, |window, cx| {
+        window.click("add-channel", cx)
+    });
+    act(cx, mixer.window, |window, _| {
+        assert!(window.try_find_by_label("Scarlett 2i2 Line In").is_some());
+        assert!(window.try_find_by_label("Rizzy Deck Microphone").is_none());
+    });
+}

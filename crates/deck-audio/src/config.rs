@@ -101,6 +101,26 @@ pub enum SourceConfig {
 }
 
 impl SourceConfig {
+    /// Whether this records a device that is not known to hear what the computer plays. The rest is
+    /// told by its id, which has these forms on Linux, Windows and macOS.
+    pub fn is_microphone(&self) -> bool {
+        let Self::Device { device } = self else {
+            return false;
+        };
+        let DeviceSelection::Id(id) = device else {
+            return *device != DeviceSelection::DefaultLoopback;
+        };
+        const PLAYED: [&str; 5] = [
+            "wasapi:{0.0.0.",
+            "wasapi-loopback:",
+            "wasapi-process:",
+            "coreaudio-tap:",
+            "coreaudio:rizzy-deck-tap/",
+        ];
+        let id = id.as_str();
+        !id.ends_with(".monitor") && !PLAYED.iter().any(|start| id.starts_with(start))
+    }
+
     /// The device the system considers its default microphone.
     pub fn default_input() -> Self {
         Self::Device {
@@ -165,12 +185,12 @@ impl ChannelConfig {
         let muted = matches!(source, SourceConfig::Device { .. });
         Self {
             name: name.into(),
-            source,
             monitor: SendConfig {
                 gain_db: 0.0,
                 muted,
             },
-            to_microphone: muted,
+            to_microphone: source.is_microphone(),
+            source,
             ..Self::default()
         }
     }
@@ -564,6 +584,21 @@ mod tests {
     fn only_inputs_start_in_the_microphone() {
         assert!(ChannelConfig::new("", SourceConfig::default_input()).to_microphone);
         assert!(!ChannelConfig::new("", SourceConfig::push("discord:1")).to_microphone);
+        let of = |id: &str| {
+            let device = DeviceSelection::Id(DeviceId::new(id));
+            ChannelConfig::new("", SourceConfig::Device { device }).to_microphone
+        };
+        for microphone in ["pulseaudio:usb_mic", "wasapi:{0.0.1.00000000}.{a}"] {
+            assert!(of(microphone), "{microphone}");
+        }
+        for played in [
+            "pulseaudio:speakers.monitor",
+            "wasapi:{0.0.0.00000000}.{a}",
+            "wasapi-process:game.exe",
+            "coreaudio-tap:system",
+        ] {
+            assert!(!of(played), "{played}");
+        }
         let mut channel = ChannelConfig::new("", SourceConfig::default_input());
         channel.stream.gain_db = -6.0;
         assert_eq!(channel.send(MixId::Microphone).gain_db, -6.0);

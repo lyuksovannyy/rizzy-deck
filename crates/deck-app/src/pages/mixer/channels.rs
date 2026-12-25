@@ -270,7 +270,18 @@ impl Channels {
     fn add_input(&mut self, name: &str, source: SourceConfig, cx: &mut Context<Self>) {
         let mut channel = ChannelConfig::new(name, source);
         channel.icon = Some("mic".into());
+        // A call would hear itself in what the computer plays.
+        channel.to_microphone &= !self.is_loopback(&channel.source);
         self.add_channel(channel, cx);
+    }
+
+    fn is_loopback(&self, source: &SourceConfig) -> bool {
+        let SourceConfig::Device { device } = source else {
+            return false;
+        };
+        let devices = self.services.audio.foreign_devices();
+        let input = devices.resolve(deck_audio::Direction::Input, device);
+        input.is_some_and(|input| input.is_loopback)
     }
 
     /// Adds somebody of the Discord call.

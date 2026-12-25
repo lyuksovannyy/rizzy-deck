@@ -92,6 +92,7 @@ objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindo
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [dev-dependencies]
+serde_json = "1"
 gpui-kit = { workspace = true, features = ["test-support"] }
 # Turns the feature on for the tests in tests/ and the examples.
 rizzy-deck = { path = ".", features = ["test-support"] }

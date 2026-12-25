@@ -316,6 +316,7 @@ impl Audio {
         };
         let voice_chat = extras.routes.get("voice-chat").copied();
         extras.microphone_connected = layout::split_microphone(config, voice_chat, is_feed);
+        extras.stream_connected = false;
         extras.microphone = extras.stream.clone();
         self.0.dirty.store(true, Ordering::Release);
     }
