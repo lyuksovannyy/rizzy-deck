@@ -49,7 +49,9 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
+use deck_core::bus::Bus;
 use deck_macos::tap::{self, ProcessTap, Scope, TapError};
+use deck_macos::{Access, Permission};
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::mem::{MaybeUninit, size_of};
@@ -295,9 +297,13 @@ impl From<TapError> for NoTap {
         match error {
             TapError::Asking | TapError::NotReady => Self::NotYet,
             TapError::TooOld => Self::Failed(too_old()),
-            TapError::Denied | TapError::CannotAsk(_) => Self::Failed(RoutingError::unsupported(
+            TapError::Denied => Self::Failed(RoutingError::Permission {
+                what: "record what other applications play".to_owned(),
+                hint: Permission::SystemAudio.advice(),
+            }),
+            TapError::CannotAsk(reason) => Self::Failed(RoutingError::unsupported(
                 "playing applications into mixer channels",
-                error.to_string(),
+                reason,
             )),
             TapError::Os { call, status } => Self::Failed(RoutingError::Os {
                 call,
@@ -334,6 +340,10 @@ impl TapMaker for ProcessTaps {
     fn change(&self, tap: &ProcessTap, contents: &Contents) -> std::result::Result<(), NoTap> {
         Ok(tap.set_scope(&scope_of(contents))?)
     }
+
+    fn is_allowed(&self) -> bool {
+        Permission::SystemAudio.access() != Access::Denied
+    }
 }
 
 fn too_old() -> RoutingError {
@@ -359,10 +369,10 @@ impl CoreAudio {
     pub fn open(namespace: &str) -> Result<Self> {
         let live = Arc::new(LiveGraph::default());
         let taps: SharedTaps = Arc::new(Mutex::new(Taps::new(ProcessTaps, process_start)));
-        live.update(|| read_graph(&taps))?;
+        live.update(|| read_graph(&taps, &live.events))?;
         let read = {
-            let taps = taps.clone();
-            move || read_graph(&taps)
+            let (taps, live) = (taps.clone(), live.clone());
+            move || read_graph(&taps, &live.events)
         };
         let poller =
             Poller::start(live.clone(), POLL_INTERVAL, read).map_err(|e| RoutingError::Os {
@@ -378,7 +388,7 @@ impl CoreAudio {
     }
 
     fn refresh(&self) -> Result<Arc<Graph>> {
-        self.live.update(|| read_graph(&self.taps))
+        self.live.update(|| self.snapshot())
     }
 
     fn node(&self, id: NodeId) -> Result<Node> {
@@ -504,7 +514,7 @@ impl RoutingBackend for CoreAudio {
     }
 
     fn snapshot(&self) -> Result<Graph> {
-        read_graph(&self.taps)
+        read_graph(&self.taps, &self.live.events)
     }
 
     fn subscribe(&self) -> flume::Receiver<GraphEvent> {
@@ -658,6 +668,10 @@ impl RoutingBackend for CoreAudio {
         })
     }
 
+    fn device_problem(&self, device: NodeId) -> Option<RoutingError> {
+        self.taps.lock().problem_of(device)
+    }
+
     fn set_volume(&self, node: NodeId, level: f32) -> Result<()> {
         let level = check_level(level, 1.0)?;
         let (device, scope, node) = self.volume_device(node)?;
@@ -731,7 +745,8 @@ impl RoutingBackend for CoreAudio {
     }
 }
 
-fn read_graph(taps: &Mutex<Taps<ProcessTaps>>) -> Result<Graph> {
+/// Reads the graph, and tells `events` if there is something new about the permission for taps.
+fn read_graph(taps: &Mutex<Taps<ProcessTaps>>, events: &Bus<GraphEvent>) -> Result<Graph> {
     let mut graph = Graph {
         has_session_manager: true,
         ..Graph::default()
@@ -771,7 +786,9 @@ fn read_graph(taps: &Mutex<Taps<ProcessTaps>>) -> Result<Graph> {
         }
     }
     let mut taps = taps.lock();
-    taps.follow(processes);
+    if taps.follow(processes) {
+        events.publish(GraphEvent::ProblemsChanged);
+    }
     taps.show(&mut graph);
     Ok(graph)
 }

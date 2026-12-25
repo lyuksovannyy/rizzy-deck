@@ -200,6 +200,6 @@ pub(super) fn with_setting(error: RoutingError, device: &DeckDevice) -> RoutingE
     RoutingError::Unsupported(PlatformError::Unsupported {
         feature,
         os,
-        hint: format!("{hint}. In the routing settings: {setting}"),
+        hint: format!("{hint}. In the routing settings: {setting}, or switch it off"),
     })
 }

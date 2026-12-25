@@ -12,7 +12,7 @@ use crate::ownership::{DEFAULT_NAMESPACE, process_start};
 use crate::rules::{DeviceRef, PlannedRoute, RouteMode, RoutingRule, plan_routes};
 use deck_core::bus::Bus;
 use deck_core::paths::Paths;
-use failure::{Failure, is_timeout};
+use failure::{Failure, is_temporary, is_timeout};
 use parking_lot::Mutex;
 use resolve::{device_key, own_node, resolve, unresolved, with_setting};
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,11 @@ pub enum RouterEvent {
         /// Why it failed.
         error: RoutingError,
     },
+    /// What was reported as [`Failed`](Self::Failed) works now, or is not asked for any more.
+    Resolved {
+        /// What was attempted, in the same words.
+        action: String,
+    },
 }
 
 /// Creates the deck's devices, applies the rules to streams as they appear, and puts everything
@@ -143,6 +148,8 @@ struct State {
     devices_paused: Option<Instant>,
     /// What does not work, by a name for the attempt.
     failed: BTreeMap<String, Failure>,
+    /// The attempts among them, as they were reported.
+    reported: BTreeSet<String>,
     moves: HashMap<StreamKey, Moved>,
     /// By the serials of the output and input node.
     copies: HashMap<(u64, u64), Copied>,
@@ -208,6 +215,11 @@ impl Moved {
     fn is_overridden(&self, stream: &Node) -> bool {
         stream.target.as_ref().is_some_and(|t| !self.is_target(t))
     }
+}
+
+/// How a failure to move a stream is reported.
+fn move_action(stream: &Node, device: &Node) -> String {
+    format!("move {} to {}", stream.label(), device.label())
 }
 
 /// Whether a [`Node::target`] means the device with this serial and name.
@@ -330,6 +342,16 @@ impl Router {
         errors
     }
 
+    /// What does not work at present, each with what was attempted, in the words of
+    /// [`RouterEvent::Failed`]. For those who subscribed late.
+    pub fn failures(&self) -> Vec<(String, RoutingError)> {
+        let mut state = self.inner.state.lock();
+        let failures = state.failures();
+        failures
+            .map(|f| (f.action.clone(), f.error.clone()))
+            .collect()
+    }
+
     /// The virtual devices that exist.
     pub fn devices(&self) -> BTreeMap<DeckDevice, VirtualDevice> {
         self.inner.state.lock().devices.clone()
@@ -414,9 +436,11 @@ impl Inner {
             }
             std::thread::sleep(SETTLE);
             let mut lost = matches!(input, Input::Graph(GraphEvent::Disconnected));
+            let mut again = matches!(input, Input::Graph(GraphEvent::ProblemsChanged));
             let _ = woken.try_recv();
             for event in graph_events.try_iter() {
                 lost |= event == GraphEvent::Disconnected;
+                again |= event == GraphEvent::ProblemsChanged;
             }
             if self.is_stopping() {
                 return;
@@ -430,6 +454,9 @@ impl Inner {
                 state.copies.clear();
                 state.failed.clear();
                 state.check_defaults = true;
+            }
+            if again {
+                self.state.lock().failures().for_each(Failure::retry_now);
             }
             self.reconcile();
         }
@@ -467,6 +494,7 @@ impl Inner {
                 "no session manager such as WirePlumber is running".to_owned()
             });
             self.note(&mut state.failed, MANAGER, "route audio", error);
+            self.tell_resolved(state);
             return state.errors(Vec::new());
         }
         state.failed.remove(MANAGER);
@@ -489,7 +517,18 @@ impl Inner {
         if finished {
             state.failures().for_each(Failure::postpone);
         }
+        self.tell_resolved(state);
         state.errors(errors)
+    }
+
+    /// Reports what was a failure at the last look and is none now.
+    fn tell_resolved(&self, state: &mut State) {
+        let now = state.failures().map(|f| f.action.clone()).collect();
+        let before = std::mem::replace(&mut state.reported, now);
+        for action in before.difference(&state.reported) {
+            let action = action.clone();
+            self.events.publish(RouterEvent::Resolved { action });
+        }
     }
 
     /// Reports a failure, unless it is the same as before.
@@ -505,7 +544,7 @@ impl Inner {
         } else {
             self.report(action, &error);
         }
-        Failure::new(error, earlier, limit)
+        Failure::new(action, error, earlier, limit)
     }
 
     /// Keeps a failure in mind under a name for the attempt.
@@ -764,6 +803,18 @@ impl Inner {
             let failure = state.failed.get(&key);
             let configured = graph.configured_defaults.get(direction);
             let saved = state.defaults.slot(direction).as_ref();
+            // Agreed to at first, and then the user has refused the permission it takes.
+            let problem = match saved.is_some_and(|s| s.set == node.name) {
+                true => self.backend.device_problem(node.id),
+                false => None,
+            };
+            if let Some(error) = problem {
+                if failure.is_none_or(|f| f.error != error || !f.blocks()) {
+                    let action = format!("make {} the default", node.label());
+                    self.note(&mut state.failed, &key, &action, error);
+                }
+                continue;
+            }
             // Set once: a choice the user makes afterwards stays.
             let is_set = saved.is_some_and(|s| s.set == node.name)
                 && failure.is_none()
@@ -950,6 +1001,16 @@ impl Inner {
             };
             runs || streams.contains_key(key)
         });
+        for (key, moved) in &mut state.moves {
+            // An application that is silent now cannot try again. It does when it plays.
+            let failure = moved.failure.as_ref();
+            if failure.is_some_and(|f| !f.blocks() && !is_temporary(&f.error))
+                && !streams.contains_key(key)
+            {
+                moved.failure = None;
+                moved.check |= !moved.pending;
+            }
+        }
 
         // Where each stream belongs. What the user did comes first, then the rules in their order.
         let mut wanted: Vec<(StreamKey, NodeId)> = Vec::new();
@@ -1048,6 +1109,22 @@ impl Inner {
             known.failure = None;
             return stays;
         }
+        if known.pending {
+            // The system may have agreed to the move before the user refused the permission for it.
+            // It still goes there by itself if they change their mind.
+            match self.backend.device_problem(device.id) {
+                Some(error) => {
+                    let earlier = known.failure.as_ref();
+                    if earlier.is_none_or(|f| f.error != error || !f.blocks()) {
+                        let action = move_action(stream, device);
+                        let failure = self.failure(earlier, STREAM_TRIES, &action, error);
+                        known.failure = Some(failure);
+                    }
+                    return true;
+                }
+                None => known.failure = None,
+            }
+        }
         if let Some(failure) = &known.failure {
             if is_overridden && stream.target != known.previous {
                 known.failure = None;
@@ -1088,7 +1165,7 @@ impl Inner {
             Err(_) if self.has_ended(stream) => true,
             Err(error) => {
                 let in_time = !is_timeout(&error);
-                let action = format!("move {} to {}", stream.label(), device.label());
+                let action = move_action(stream, device);
                 let earlier = moved.failure.take();
                 let failure = self.failure(earlier.as_ref(), STREAM_TRIES, &action, error);
                 moved.failure = Some(failure);
@@ -1136,7 +1213,8 @@ impl Inner {
             Some(moved) => moved.previous,
             None => node.target.clone(),
         };
-        let moved = Moved::new(target, previous, Some(device.clone()));
+        let mut moved = Moved::new(target, previous, Some(device.clone()));
+        moved.pending = outcome == MoveOutcome::Pending;
         state.moves.insert(key, moved);
         Ok(outcome)
     }

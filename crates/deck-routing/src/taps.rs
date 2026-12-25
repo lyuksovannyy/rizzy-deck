@@ -10,7 +10,8 @@
 //! system.
 //!
 //! A tap is made when the first application is moved, since that is when macOS asks the user, and
-//! then the question makes sense to them. Until they answer the application goes on as before.
+//! then the question makes sense to them. Until they answer the application goes on as before, and
+//! also after they have refused. Who belongs where is kept, so a later change of mind is enough.
 
 use crate::device::DeviceSpec;
 use crate::error::{Result, RoutingError};
@@ -45,6 +46,8 @@ pub(crate) trait TapMaker {
     fn make(&self, spec: &DeviceSpec, contents: &Contents)
     -> std::result::Result<Self::Tap, NoTap>;
     fn change(&self, tap: &Self::Tap, contents: &Contents) -> std::result::Result<(), NoTap>;
+    /// Whether the user lets us make taps, as far as is known. Asks nobody.
+    fn is_allowed(&self) -> bool;
 }
 
 /// A process that uses sound.
@@ -60,6 +63,8 @@ struct Sink<T> {
     spec: DeviceSpec,
     owner: OwnerTag,
     tap: Option<(T, Contents)>,
+    /// Why it does not get what it should contain.
+    problem: Option<RoutingError>,
 }
 
 impl<T> Sink<T> {
@@ -86,8 +91,10 @@ pub(crate) struct Taps<M: TapMaker> {
     /// The sink of every process that belongs to no other.
     default: Option<u32>,
     processes: Vec<AudioProcess>,
-    /// Why taps do not work, once that is known.
-    problem: Option<RoutingError>,
+    /// Why the last request was turned down.
+    refused: Option<RoutingError>,
+    /// The problem that [`Self::follow`] has told of.
+    told: Option<RoutingError>,
 }
 
 impl<M: TapMaker> Taps<M> {
@@ -101,7 +108,8 @@ impl<M: TapMaker> Taps<M> {
             assigned: BTreeMap::new(),
             default: None,
             processes: Vec::new(),
-            problem: None,
+            refused: None,
+            told: None,
         }
     }
 
@@ -112,7 +120,17 @@ impl<M: TapMaker> Taps<M> {
 
     /// Why applications cannot be moved, if it was tried.
     pub fn problem(&self) -> Option<&RoutingError> {
-        self.problem.as_ref()
+        self.sink_problem().or(self.refused.as_ref())
+    }
+
+    fn sink_problem(&self) -> Option<&RoutingError> {
+        self.sinks.iter().find_map(|sink| sink.problem.as_ref())
+    }
+
+    /// Why nobody is heard through this output, although somebody was to play into it.
+    pub fn problem_of(&self, id: NodeId) -> Option<RoutingError> {
+        let sink = self.sinks.iter().find(|sink| sink.id() == id)?;
+        sink.problem.clone()
     }
 
     pub fn create(&mut self, spec: &DeviceSpec, owner: &OwnerTag) -> NodeId {
@@ -124,6 +142,7 @@ impl<M: TapMaker> Taps<M> {
             spec: spec.clone(),
             owner: owner.clone(),
             tap: None,
+            problem: None,
         };
         // Never used twice, because the id is the serial.
         self.next += 1;
@@ -144,7 +163,7 @@ impl<M: TapMaker> Taps<M> {
             self.default = None;
         }
         // One less to be left out of the default.
-        self.update_logged();
+        self.update();
     }
 
     /// Lets a process play into an output, or with `None` where it does by itself. Tells whether it
@@ -152,7 +171,7 @@ impl<M: TapMaker> Taps<M> {
     pub fn assign(&mut self, pid: u32, sink: Option<NodeId>) -> Result<bool> {
         let before = self.assigned.remove(&pid);
         let Some(id) = sink else {
-            self.update_logged();
+            self.update();
             return Ok(true);
         };
         let index = self.index_of(id)?;
@@ -161,33 +180,34 @@ impl<M: TapMaker> Taps<M> {
             started: (self.started)(pid),
         };
         self.assigned.insert(pid, assigned);
-        self.problem = None;
-        match self.update() {
-            Ok(()) => Ok(self.is_ready(index)),
-            Err(error) => {
-                self.assigned.remove(&pid);
-                self.assigned.extend(before.map(|to| (pid, to)));
-                self.update_logged();
-                self.problem = Some(error.clone());
-                Err(error)
-            }
-        }
+        self.update();
+        self.refused = self.problem_of(id);
+        let Some(error) = self.refused.clone() else {
+            return Ok(self.is_ready(index));
+        };
+        self.assigned.remove(&pid);
+        self.assigned.extend(before.map(|to| (pid, to)));
+        self.update();
+        Err(error)
     }
 
     /// Makes an output that of every process that is in no other, or none.
     pub fn set_default(&mut self, sink: Option<NodeId>) -> Result<()> {
         let new = sink.map(|id| self.index_of(id)).transpose()?;
         let before = std::mem::replace(&mut self.default, new);
-        self.problem = None;
-        self.update().inspect_err(|error| {
-            self.default = before;
-            self.update_logged();
-            self.problem = Some(error.clone());
-        })
+        self.update();
+        self.refused = sink.and_then(|id| self.problem_of(id));
+        let Some(error) = self.refused.clone() else {
+            return Ok(());
+        };
+        self.default = before;
+        self.update();
+        Err(error)
     }
 
-    /// Follows the processes of the system, and tries again what waited for the user.
-    pub fn follow(&mut self, processes: Vec<AudioProcess>) {
+    /// Follows the processes of the system, and tries again what did not work or waited for the
+    /// user. Tells whether there is another problem than before, or none any more.
+    pub fn follow(&mut self, processes: Vec<AudioProcess>) -> bool {
         let started = self.started;
         self.assigned.retain(|pid, to| match started(*pid) {
             // 0 stands for a time that is not known.
@@ -197,14 +217,23 @@ impl<M: TapMaker> Taps<M> {
             None => false,
         });
         self.processes = processes;
-        if let Err(error) = self.update() {
-            // Without taps nothing is moved, and saying so once is enough.
-            log::warn!("applications are not moved any more: {error}");
-            self.assigned.clear();
-            self.default = None;
-            self.update_logged();
-            self.problem = Some(error);
+        self.update();
+        let is_permission = |error: &RoutingError| matches!(error, RoutingError::Permission { .. });
+        if self.refused.as_ref().is_some_and(is_permission) && self.maker.is_allowed() {
+            self.refused = None;
         }
+        // Whoever was turned down for another reason knows, and nothing here will change it.
+        let refused = self.refused.as_ref().filter(|error| is_permission(error));
+        let now = self.sink_problem().or(refused).cloned();
+        if now == self.told {
+            return false;
+        }
+        match &now {
+            Some(error) => log::warn!("applications cannot be moved: {error}"),
+            None => log::info!("applications can be moved again"),
+        }
+        self.told = now;
+        true
     }
 
     /// Adds the outputs to a graph, and puts the streams where they are heard.
@@ -247,7 +276,10 @@ impl<M: TapMaker> Taps<M> {
         }
         if let Some(sink) = self.default.and_then(|index| self.sink(index)) {
             let name = Some(sink.spec.name.clone());
-            graph.defaults.set(Direction::Playback, name.clone());
+            // Until there is a tap, everybody is heard where they were.
+            if sink.tap.is_some() {
+                graph.defaults.set(Direction::Playback, name.clone());
+            }
             graph.configured_defaults.set(Direction::Playback, name);
         }
     }
@@ -278,8 +310,9 @@ impl<M: TapMaker> Taps<M> {
         objects
     }
 
-    /// Brings the taps in line with who belongs where.
-    fn update(&mut self) -> Result<()> {
+    /// Brings the taps in line with who belongs where. What fails is noted with the output, and
+    /// does not keep the others from working.
+    fn update(&mut self) {
         for position in 0..self.sinks.len() {
             let index = self.sinks[position].index;
             let contents = match self.default == Some(index) {
@@ -288,30 +321,23 @@ impl<M: TapMaker> Taps<M> {
             };
             let sink = &mut self.sinks[position];
             let result = match &mut sink.tap {
-                Some((_, current)) if *current == contents => continue,
+                Some((_, current)) if *current == contents => Ok(()),
                 Some((tap, current)) => {
                     let changed = self.maker.change(tap, &contents);
                     changed.map(|()| *current = contents)
                 }
                 // Not before somebody plays into it, because it makes macOS ask the user. After
                 // that it stays, so that the mixer does not lose its source with every pause.
-                None if contents == Contents::Only(Vec::new()) => continue,
+                None if contents == Contents::Only(Vec::new()) => Ok(()),
                 None => {
                     let made = self.maker.make(&sink.spec, &contents);
                     made.map(|tap| sink.tap = Some((tap, contents)))
                 }
             };
-            match result {
-                Ok(()) | Err(NoTap::NotYet) => {}
-                Err(NoTap::Failed(error)) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    fn update_logged(&mut self) {
-        if let Err(error) = self.update() {
-            log::warn!("cannot change what an output contains: {error}");
+            sink.problem = match result {
+                Ok(()) | Err(NoTap::NotYet) => None,
+                Err(NoTap::Failed(error)) => Some(error),
+            };
         }
     }
 }
@@ -359,6 +385,17 @@ mod tests {
             let mut world = self.0.borrow_mut();
             world.taps.insert(tap.1.clone(), contents.clone());
             Ok(())
+        }
+
+        fn is_allowed(&self) -> bool {
+            !matches!(self.0.borrow().refusal, Some(NoTap::Failed(_)))
+        }
+    }
+
+    fn denied() -> RoutingError {
+        RoutingError::Permission {
+            what: "record".into(),
+            hint: "allow it".into(),
         }
     }
 
@@ -502,7 +539,7 @@ mod tests {
     #[test]
     fn a_refusal_is_told_and_moves_nothing() {
         let mut rig = Rig::new();
-        let denied = RoutingError::Invalid("denied".into());
+        let denied = denied();
         rig.refuse(Some(NoTap::Failed(denied.clone())));
         let result = rig.taps.assign(SPOTIFY.pid, Some(rig.music));
         assert_eq!(result, Err(denied.clone()));
@@ -511,13 +548,50 @@ mod tests {
         assert_eq!(rig.taps.set_default(Some(rig.system)), Err(denied.clone()));
         assert_eq!(rig.graph().defaults.sink.as_deref(), Some("speakers"));
 
-        // Asked first, and refused then.
+        assert_eq!(
+            rig.taps.problem_of(rig.music),
+            None,
+            "nothing is to be there"
+        );
+        assert!(rig.taps.follow(vec![SPOTIFY, GAME]));
+        assert!(!rig.taps.follow(vec![SPOTIFY, GAME]), "told once");
+        rig.refuse(None);
+        assert!(rig.taps.follow(vec![SPOTIFY, GAME]), "worth another try");
+        assert_eq!(rig.taps.problem(), None);
+    }
+
+    #[test]
+    fn a_late_refusal_is_told_and_can_be_taken_back() {
+        let mut rig = Rig::new();
         rig.refuse(Some(NoTap::NotYet));
         rig.taps.assign(SPOTIFY.pid, Some(rig.music)).unwrap();
+        rig.taps.set_default(Some(rig.system)).unwrap();
+        assert!(!rig.taps.follow(vec![SPOTIFY, GAME]));
+        assert_eq!(rig.graph().defaults.sink.as_deref(), Some("speakers"));
+
+        rig.refuse(Some(NoTap::Failed(denied())));
+        assert!(rig.taps.follow(vec![SPOTIFY, GAME]));
+        assert_eq!(rig.taps.problem(), Some(&denied()));
+        assert_eq!(rig.taps.problem_of(rig.music), Some(denied()));
+        assert_eq!(rig.taps.problem_of(rig.system), Some(denied()));
+        assert_eq!(rig.device_of(SPOTIFY), NodeId(1), "heard as before");
+        assert!(!rig.taps.follow(vec![SPOTIFY, GAME]));
+
+        rig.refuse(None);
+        assert!(rig.taps.follow(vec![SPOTIFY, GAME]));
         assert_eq!(rig.taps.problem(), None);
-        rig.refuse(Some(NoTap::Failed(denied.clone())));
-        rig.taps.follow(vec![SPOTIFY]);
-        assert_eq!(rig.taps.problem(), Some(&denied));
-        assert_eq!(rig.graph().nodes[&NodeId(70)].target, None);
+        assert_eq!(rig.taps.problem_of(rig.music), None);
+        assert_eq!(rig.device_of(SPOTIFY), rig.music);
+        assert_eq!(rig.device_of(GAME), rig.system);
+    }
+
+    #[test]
+    fn a_request_that_fails_for_good_does_not_ask_for_another_try() {
+        let mut rig = Rig::new();
+        let broken = RoutingError::Invalid("broken".into());
+        rig.refuse(Some(NoTap::Failed(broken.clone())));
+        assert!(rig.taps.assign(SPOTIFY.pid, Some(rig.music)).is_err());
+        assert!(!rig.taps.follow(vec![SPOTIFY]));
+        assert_eq!(rig.taps.problem(), Some(&broken));
     }
 }
