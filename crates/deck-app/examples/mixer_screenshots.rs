@@ -214,6 +214,16 @@ fn main() -> Result<()> {
         effects.update(cx, |effects, cx| effects.open_catalog(window, cx));
     })?;
     studio.shoot(window, "catalog")?;
+    if let Some(second) = second {
+        effects.update(&mut studio.cx, |effects, cx| {
+            effects.select(Some(second), cx);
+            effects.remove(second, cx);
+        });
+        studio.shoot(window, "effects-undo")?;
+        studio.cx.update_window(window, |_, window, cx| {
+            effects.update(cx, |effects, cx| effects.undo(window, cx));
+        })?;
+    }
     studio.open_effects(&page, window, ChainTarget::Mix(MixId::Stream))?;
     studio.shoot(window, "effects-empty")?;
     studio.close(window)?;

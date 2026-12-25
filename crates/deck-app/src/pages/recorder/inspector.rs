@@ -532,7 +532,7 @@ impl RecorderPage {
         let mirror = [across.into_any_element(), down.into_any_element()];
         let opacity = [
             div()
-                .w(u(if is_wide { 124.0 } else { 160.0 }))
+                .w(u(if is_wide { 116.0 } else { 152.0 }))
                 .when(is_locked, |this| this.opacity(DISABLED))
                 .child(
                     Slider::new(&fields.opacity)
@@ -543,7 +543,9 @@ impl RecorderPage {
             // As wide as "100 %", so that nothing moves with the number.
             div()
                 .ml(u(8.0))
-                .w(u(36.0))
+                .w(u(44.0))
+                .flex_none()
+                .whitespace_nowrap()
                 .text_right()
                 .text_color(tokens.text_secondary)
                 .child(percent(item.opacity.into()))

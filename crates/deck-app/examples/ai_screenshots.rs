@@ -223,7 +223,7 @@ mod unix {
                         let problem = "The settings of the providers cannot be read.";
                         let error = ServiceError::unavailable(ServiceId::Ai, problem);
                         return Err(error.with_fix(
-                            "Correct the [ai] section of settings.toml, then start rizzy-deck again.",
+                            "Correct the [ai] section of settings.toml, then start Rizzy Deck again.",
                         ));
                     }
                     let secrets = Secrets::with_env(&paths, |_| None);
