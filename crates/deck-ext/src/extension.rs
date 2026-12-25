@@ -76,6 +76,9 @@ pub(crate) struct Shared {
     /// That the extensions changed. Apart from `events`, and one message long: a subscriber with
     /// one waiting has nothing to gain from a second, and nothing else can take its place.
     pub(crate) changed: Bus<()>,
+    /// That a setting changed or a background instance failed. Apart from `changed`, which makes
+    /// surfaces look for another version of their extension.
+    pub(crate) activity: Bus<()>,
     pub(crate) theme: RwLock<HostTheme>,
     /// Invokes commands for extensions. Apart from `runtime`, so a slow one delays no event.
     pub(crate) commands: Worker,
@@ -118,6 +121,8 @@ pub(crate) struct Extension {
     /// When a background instance failed or did not start, the last time. Not in `background`,
     /// whose lock is held while one starts.
     failed_at: Mutex<Option<Instant>>,
+    /// What the background instance reported last, for the list of extensions.
+    last_error: Mutex<Option<String>>,
     unloaded: AtomicBool,
 }
 
@@ -142,6 +147,7 @@ impl Extension {
             failures: RateLimit::new(MAX_FAILURES, WINDOW),
             background: Mutex::default(),
             failed_at: Mutex::default(),
+            last_error: Mutex::default(),
             unloaded: AtomicBool::new(false),
         })
     }
@@ -235,6 +241,8 @@ impl Extension {
         if values.set(&self.manifest.settings, key, value)? {
             let all = values.all(&self.manifest.settings);
             self.broadcast(event::SETTINGS, &Value::Object(all));
+            drop(values);
+            self.shared.activity.publish(());
         }
         Ok(())
     }
@@ -357,7 +365,17 @@ impl Extension {
 
     /// Whether an instance failed so recently that none is started yet.
     fn is_resting(&self) -> bool {
-        lock(&self.failed_at).is_some_and(|at| at.elapsed() < RESTART_DELAY)
+        self.rests_for().is_some()
+    }
+
+    /// How long no background instance is started yet, because one failed.
+    pub(crate) fn rests_for(&self) -> Option<Duration> {
+        let left = RESTART_DELAY.checked_sub(lock(&self.failed_at).as_ref()?.elapsed())?;
+        (!left.is_zero()).then_some(left)
+    }
+
+    pub(crate) fn last_error(&self) -> Option<String> {
+        lock(&self.last_error).clone()
     }
 
     /// Stops the background instance if it failed.
@@ -471,6 +489,8 @@ impl Extension {
 
     pub(crate) fn failed(&self, message: &str) {
         log::warn!("extension {}: {message}", self.id());
+        *lock(&self.last_error) = Some(message.to_owned());
+        self.shared.activity.publish(());
         self.shared.events.publish(HostEvent::Failed {
             extension: self.id().to_owned(),
             message: message.to_owned(),

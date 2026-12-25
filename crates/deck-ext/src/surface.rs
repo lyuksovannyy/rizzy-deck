@@ -19,6 +19,8 @@ use crate::theme::HostTheme;
 /// How much of an error's text is shown.
 const MAX_ERROR_LINES: usize = 12;
 const STOPPED: &str = "The extension stopped";
+/// The font size of the GPUI Kit theme at which a point is a point.
+const BASE_REM: f32 = 16.;
 
 enum State {
     /// Its code is being read and compiled.
@@ -370,7 +372,10 @@ fn appearance(look: &HostTheme) -> Appearance {
 /// Gives the view the app's look, at once and in place.
 fn dress(view: &Entity<AppView>, look: &HostTheme, cx: &mut App) {
     let overrides = look.overrides();
+    // The Kit draws everything in rems, so this is the app's interface scale.
+    let scale = f32::from(cx.theme().font_size) / BASE_REM;
     view.update(cx, |view, cx| {
+        view.set_ui_scale(scale, cx);
         view.set_appearance(appearance(look), cx);
         if let Err(error) = view.set_theme_overrides(Some(&overrides), cx) {
             log::error!("the theme does not fit extensions: {error}");

@@ -180,6 +180,16 @@ impl ExtensionInfo {
     }
 }
 
+/// How an extension that runs is doing, see [`ExtensionHost::health`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Health {
+    /// Its background instance failed, and none is started for this long. Until then its commands
+    /// fail and it adds nothing to the palette for what is typed.
+    pub rests_for: Option<Duration>,
+    /// The last error of its background instance since the extension was loaded.
+    pub last_error: Option<String>,
+}
+
 /// A palette row and whose it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtensionRow {
@@ -312,6 +322,7 @@ impl ExtensionHost {
                 registry,
                 events: Bus::new(),
                 changed: Bus::with_capacity(1),
+                activity: Bus::with_capacity(1),
                 theme: RwLock::default(),
                 commands: worker("ext-commands")?,
                 runtime: worker("ext-runtime")?,
@@ -338,6 +349,24 @@ impl ExtensionHost {
     /// is lost.
     pub fn changes(&self) -> Receiver<()> {
         self.0.shared.changed.subscribe()
+    }
+
+    /// Receives a message after a setting of an extension changed, whoever changed it, and after a
+    /// background instance failed: read [`ExtensionHost::settings`] and [`ExtensionHost::health`]
+    /// again then. Several of them may come as one message.
+    pub fn activity(&self) -> Receiver<()> {
+        self.0.shared.activity.subscribe()
+    }
+
+    /// How the extension's background instance is doing. All is well for one that is not enabled.
+    pub fn health(&self, id: &str) -> Health {
+        self.loaded(id).map_or_else(
+            |_| Health::default(),
+            |extension| Health {
+                rests_for: extension.rests_for(),
+                last_error: extension.last_error(),
+            },
+        )
     }
 
     /// The directory extensions are installed in.
@@ -965,7 +994,8 @@ mod tests {
                     {"id": "go", "title": "Go"}
                 ]
             }));
-            let events = f.host.events();
+            let (events, activity) = (f.host.events(), f.host.activity());
+            assert_eq!(f.host.health("demo"), Health::default());
             let invoke = |id: &str| {
                 f.registry
                     .invoke(&Invocation::new(format!("ext.demo.{id}").as_str()))
@@ -981,8 +1011,15 @@ mod tests {
             assert!(refused.contains("a moment ago"), "{refused}");
             assert!(f.host.query_palette("x").recv().is_none());
             assert!(events.is_empty());
+            assert_eq!(activity.drain().count(), 1);
+            let health = f.host.health("demo");
+            assert!(health.rests_for.is_some());
+            assert!(health.last_error.unwrap().contains("dropped it"));
 
             std::thread::sleep(crate::extension::RESTART_DELAY);
+            let health = f.host.health("demo");
+            assert_eq!(health.rests_for, None);
+            assert!(health.last_error.is_some(), "what happened is still known");
             invoke("go").unwrap();
             let event = events.recv_timeout(TIMEOUT).unwrap();
             assert!(
@@ -1172,6 +1209,21 @@ mod tests {
         assert!(host.has_background("color-tools"));
         host.trim_background(Duration::ZERO);
         assert!(!host.has_background("color-tools"));
+    }
+
+    #[test]
+    fn a_changed_setting_is_told_once() {
+        let (_root, _, host) = color_tools();
+        let (activity, changes) = (host.activity(), host.changes());
+        let set = |on: bool| {
+            let value = Some(json!(on));
+            host.set_setting("color-tools", "uppercase", value).unwrap();
+        };
+        set(false);
+        assert!(activity.is_empty(), "it was off");
+        set(true);
+        assert_eq!(activity.drain().count(), 1);
+        assert!(changes.is_empty(), "the extension is the same");
     }
 
     #[test]
