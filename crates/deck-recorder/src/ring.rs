@@ -56,6 +56,14 @@ struct Segment {
 }
 
 impl Segment {
+    /// Whether it has sound from this time on. That is so for a segment before it if the encoder kept
+    /// its pictures back for long.
+    fn has_sound_from(&self, at_ms: u64, has_video: bool) -> bool {
+        let is_sound = |entry: &Entry| !(has_video && entry.track == 1);
+        let mut entries = self.entries.iter().rev();
+        entries.any(|entry| is_sound(entry) && entry.at_ms >= at_ms)
+    }
+
     fn len(&self) -> u64 {
         match &self.data {
             Data::Memory(data) => data.len() as u64,
@@ -141,8 +149,9 @@ impl Ring {
             self.close_segment(&mut state);
         }
         if state.open.entries.is_empty() {
-            if self.has_video && !begins {
-                // Nothing before the first key frame can be shown.
+            if self.has_video && track == 1 && !begins {
+                // It cannot be shown without a key frame before. Sound can come first: encoders keep
+                // pictures back for longer.
                 return;
             }
             state.open.start_ms = at_ms;
@@ -176,8 +185,12 @@ impl Ring {
         }));
         // The second segment has to reach far enough back for the first to be useless, with a
         // whole segment to spare as replays begin at a multiple of the interval.
-        let needed = state.end_ms.saturating_sub(self.keep_ms + SEGMENT_MS);
-        while state.segments.get(1).is_some_and(|s| s.start_ms <= needed) {
+        let Some(needed) = state.end_ms.checked_sub(self.keep_ms + SEGMENT_MS) else {
+            return;
+        };
+        while state.segments.get(1).is_some_and(|s| s.start_ms <= needed)
+            && !state.segments[0].has_sound_from(needed, self.has_video)
+        {
             state.segments.pop_front();
         }
     }
@@ -255,7 +268,9 @@ impl Ring {
             .cloned()
             .chain((!open.entries.is_empty()).then(|| Arc::new(open)))
             .filter(|segment| {
-                segment.start_ms + SLACK_MS >= cutoff_ms && segment.start_ms <= end_ms
+                segment.start_ms <= end_ms
+                    && (segment.start_ms + SLACK_MS >= cutoff_ms
+                        || segment.has_sound_from(cutoff_ms, self.has_video))
             })
             .collect();
         (!segments.is_empty()).then_some(Snapshot {
@@ -296,11 +311,15 @@ impl Snapshot {
                     &read
                 }
             };
+            let is_before = segment.start_ms + SLACK_MS < self.cutoff_ms;
             for entry in &segment.entries {
                 // Sound that belongs to the frames before the first key frame, or after the end.
                 // Frames after it stay, as earlier ones may depend on them.
-                let early = entry.at_ms + SLACK_MS < self.cutoff_ms;
                 let is_picture = self.has_video && entry.track == 1;
+                let early = match is_before {
+                    true => is_picture || entry.at_ms < self.cutoff_ms,
+                    false => entry.at_ms + SLACK_MS < self.cutoff_ms,
+                };
                 let late = !is_picture && entry.at_ms > self.end_ms;
                 if early || late {
                     continue;
@@ -395,6 +414,46 @@ mod tests {
         assert_eq!(ring.buffered(), (Duration::ZERO, 0));
         fill(&ring, 3);
         assert!(ring.snapshot(0, 3000).is_some());
+    }
+
+    #[test]
+    fn sound_may_come_out_of_the_encoder_before_its_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Ring::new(Duration::from_secs(30), true, Storage::Memory).unwrap();
+        ring.push(Item::Tracks(Vec::new()));
+        let push = |track, at_ms, key| {
+            ring.push(Item::Packet(Packet {
+                track,
+                at_ms,
+                key,
+                data: vec![1],
+            }));
+        };
+        push(1, 0, false);
+        for n in 0..100 {
+            push(2, n * 40, true);
+        }
+        push(1, 0, true);
+        push(2, 4000, true);
+        push(1, 40, false);
+        push(1, 5000, true);
+        push(1, 6000, true);
+        let path = dir.path().join("out.mkv");
+        ring.snapshot(0, 7000).unwrap().write(&path).unwrap();
+        let packets = read(&path);
+        let count = |track| packets.iter().filter(|p| p.track == track).count();
+        assert_eq!((count(1), count(2)), (4, 101));
+
+        // Also when a replay begins in the middle of it.
+        push(1, 32_500, true);
+        push(1, 33_000, true);
+        let cutoff = Ring::cutoff_ms(33_000, Duration::from_secs(30));
+        assert_eq!(cutoff, 2000);
+        let snapshot = ring.snapshot(cutoff, 33_000).unwrap();
+        snapshot.write(&path).unwrap();
+        let packets = read(&path);
+        let count = |track| packets.iter().filter(|p| p.track == track).count();
+        assert_eq!((count(1), count(2)), (4, 51));
     }
 
     #[test]

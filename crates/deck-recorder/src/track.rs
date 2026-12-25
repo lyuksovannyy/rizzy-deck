@@ -346,7 +346,6 @@ mod tests {
     #[ignore = "runs ffmpeg"]
     fn a_track_that_starts_after_an_hour_is_complete() {
         const SECONDS: u64 = 3;
-        let start = Duration::from_secs(3600);
         let rate = FrameRate::FPS_60;
         let ffmpeg = Ffmpeg::locate(None).unwrap();
         let catalog = EncoderCatalog::new(ffmpeg.clone());
@@ -360,11 +359,14 @@ mod tests {
             rate,
         };
         let dir = tempfile::tempdir().unwrap();
-        for (name, encoders) in [
-            ("best", Some(pick(EncoderPreference::Auto))),
-            ("software", Some(pick(EncoderPreference::Software))),
-            ("sound", None),
+        for (name, hours, encoders) in [
+            ("best", 1.0, Some(pick(EncoderPreference::Auto))),
+            ("software", 1.0, Some(pick(EncoderPreference::Software))),
+            // The silence is complete while pictures still come in.
+            ("sooner", 0.03, Some(pick(EncoderPreference::Software))),
+            ("sound", 1.0, None),
         ] {
+            let start = Duration::from_secs_f64(3600.0 * hours);
             let has_video = encoders.is_some();
             let path = dir.path().join(match has_video {
                 true => format!("{name}.mkv"),
@@ -436,10 +438,13 @@ mod tests {
             let first = sound
                 .iter()
                 .position(|v| i16::from_le_bytes(*v).unsigned_abs() > 8000);
-            let away = first.unwrap() as i64 - i64::from(SAMPLE_RATE) * 3600;
+            let away = first.unwrap() as i64 - sample_at(start) as i64;
             assert!(away.abs() < 1100, "{name}: {away} samples away");
             let length = sound.len() as f64 / f64::from(SAMPLE_RATE);
-            assert!((length - 3603.0).abs() < 0.05, "{length}");
+            assert!(
+                (length - start.as_secs_f64() - 3.0).abs() < 0.05,
+                "{length}"
+            );
             if has_video {
                 let pictures = ["-map", "0:v", "-vf", "scale=1:1,format=gray"];
                 let pictures = decode(

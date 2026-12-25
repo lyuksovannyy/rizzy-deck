@@ -63,6 +63,17 @@
 //!   was on *at a time*, slightly in the past, and never what came last. So all tracks agree, a
 //!   source that starts late, pauses or ends is black or silent for exactly that long, and every
 //!   file of a session starts at its beginning. [`Timeline`] takes out the pauses.
+//! - **Late sources.** The part of a file before its source came is two black frames and silence
+//!   that is written between the live frames, so that starting hours into a recording costs neither
+//!   memory nor frames. If a camera comes after its microphone, the sound is recorded by itself
+//!   until the first picture shows the native size, and then becomes the beginning of the video
+//!   file. A camera that never comes leaves a sound file.
+//! - **Sources** are opened once however many use them, and again when they fail, after a growing
+//!   time. One that was refused ([`SourceError::Denied`]) waits for
+//!   [`RecorderHandle::retry_source`].
+//! - **Size and frame rate** of the program are fixed while it is recorded. The replay buffer starts
+//!   again when the scene gets others; a recording keeps its own
+//!   ([`RecorderEvent::FormatDeferred`]).
 //! - **Pacing.** [`Pacer`] computes every due time from the frame number: no drift, and after a
 //!   stall no burst.
 //! - **ffmpeg** gets pictures and sound of a file as one Matroska stream with exact times through
@@ -103,8 +114,9 @@
 //! | Hardware encoders | NVENC tested; VAAPI only by the test encode; Quick Sync, AMF not run yet | NVENC, AMF, Quick Sync: not run yet | VideoToolbox: not run yet |
 //! | ffmpeg | `PATH` | `PATH`, or beside the program | `PATH`, Homebrew, MacPorts |
 //!
-//! ffmpeg is a program the user installs; without it everything but recording works, and that fails
-//! with [`RecorderError::FfmpegMissing`], which says how to get it on this system.
+//! ffmpeg 5.1 or newer is a program the user installs; without it everything but recording works, and
+//! that fails with [`RecorderError::FfmpegMissing`] or [`RecorderError::FfmpegTooOld`], which say how
+//! to get it on this system.
 
 #![warn(missing_docs)]
 

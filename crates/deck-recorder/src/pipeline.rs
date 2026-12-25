@@ -5,12 +5,12 @@
 //! and counted, never sound.
 //!
 //! The sound of an output has no holes. What is missing before the first sound of a track that starts
-//! late, or later on, is written as silence by that thread, a second at a time and only between what
-//! is live: an hour of silence takes the encoder a few seconds, during which no picture may wait. The
-//! file then has some of its sound further back than its pictures, which
-//! [`SOUND_DELAY`] is about. ffmpeg could fill the hole itself (`aresample=async=1`), but makes the
-//! silence in one piece in memory, 3 GB for an hour, and fails to beyond 46 minutes. It only gets to
-//! correct rounded times.
+//! late, or later on, is written as silence by that thread, a second at a time between what is live
+//! and no faster than [`PIECE_EVERY`] allows: ffmpeg would take an hour of silence much faster than
+//! it can encode it, and then nothing else until it has, while pictures get lost. The file then has
+//! some of its sound further back than its pictures, which [`SOUND_DELAY`] is about. ffmpeg could
+//! fill the hole itself (`aresample=async=1`), but makes the silence in one piece in memory, 3 GB for
+//! an hour, and fails to beyond 46 minutes. It only gets to correct rounded times.
 
 use crate::audio::Stereo;
 use crate::encoder::{AudioFileFormat, Encoder, INPUT_ARGS, Quality};
@@ -38,6 +38,9 @@ const MAX_QUEUED_AUDIO: u64 = 64 << 20;
 const STALL: Duration = Duration::from_secs(20);
 /// Samples of silence written at once.
 const SILENCE: u64 = SAMPLE_RATE as u64;
+/// How often such a piece of old sound is written while live things come in: a hundred times as fast
+/// as it plays, so an hour takes 36 seconds. Every encoder is several times faster.
+const PIECE_EVERY: Duration = Duration::from_millis(10);
 /// The bytes of a sample of a raw stream.
 pub(crate) const SAMPLE_BYTES: usize = size_of::<Stereo>();
 /// If there was more silence to write than this, the sound can be so far behind the pictures in the
@@ -495,9 +498,27 @@ impl SoundWriter {
         Ok(())
     }
 
+    /// Writes up to a second of what is waiting or missing. Waits up to `patience` for earlier sound.
+    fn catch_up(
+        &mut self,
+        at_end: bool,
+        patience: Duration,
+        out: &mut impl Write,
+        shared: &Shared,
+    ) -> Written {
+        let begin = self.position;
+        while self.is_behind(at_end) && self.write_piece(patience, out, shared)? {
+            let written = self.position.unwrap_or(0) - begin.unwrap_or(0);
+            if begin.is_none() || written >= SILENCE {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the next piece of what is waiting or missing. Returns whether there was one; if not,
     /// it has waited up to `patience` for earlier sound.
-    fn catch_up(
+    fn write_piece(
         &mut self,
         patience: Duration,
         out: &mut impl Write,
@@ -559,11 +580,17 @@ fn write_input(
         out.write_all(header)?;
         out.flush()?;
         let mut open = true;
+        let mut next_piece = Instant::now();
         loop {
             let behind = sounds.iter().any(|sound| sound.is_behind(!open));
             shared.filling.store(behind, Ordering::Relaxed);
             let item = match (open, behind) {
-                (true, true) => input.try_recv(),
+                (true, true) => input
+                    .recv_deadline(next_piece)
+                    .map_err(|error| match error {
+                        RecvTimeoutError::Timeout => TryRecvError::Empty,
+                        RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                    }),
                 (true, false) => {
                     // Waiting for the next live thing is no stall.
                     *shared.progress.lock() = None;
@@ -591,11 +618,12 @@ fn write_input(
                 }
                 Err(_) => {}
             }
-            // One piece after each live thing, so that both get on whatever the load.
-            let patience = Duration::from_millis(if live { 0 } else { 5 });
-            for sound in &mut sounds {
-                if sound.is_behind(!open) {
-                    sound.catch_up(patience, &mut out, shared)?;
+            // At the end nothing has to wait for it any more.
+            if !open || Instant::now() >= next_piece {
+                next_piece = Instant::now() + PIECE_EVERY;
+                let patience = Duration::from_millis(if live { 0 } else { 5 });
+                for sound in &mut sounds {
+                    sound.catch_up(!open, patience, &mut out, shared)?;
                 }
             }
             if input.is_empty() {
@@ -795,7 +823,7 @@ mod tests {
         writer.push(100_960, live(960), &mut out, &shared).unwrap();
         assert!(out.is_empty());
         while writer.is_behind(false) {
-            assert!(writer.catch_up(none, &mut out, &shared).unwrap());
+            assert!(writer.write_piece(none, &mut out, &shared).unwrap());
         }
         writer.push(101_920, live(960), &mut out, &shared).unwrap();
         assert_eq!(
@@ -826,13 +854,13 @@ mod tests {
             let mut writer = sound(Some(0), Some(rx));
             assert!(!writer.is_behind(false), "live pictures come first");
             writer.push(50_000, live(960), &mut out, &shared).unwrap();
-            assert!(!writer.catch_up(none, &mut out, &shared).unwrap());
+            assert!(!writer.write_piece(none, &mut out, &shared).unwrap());
             for _ in 0..blocks {
                 tx.send(vec![5; 40_000 * SAMPLE_BYTES]).unwrap();
             }
             drop(tx);
             while writer.is_behind(true) {
-                writer.catch_up(none, &mut out, &shared).unwrap();
+                writer.write_piece(none, &mut out, &shared).unwrap();
             }
             assert_eq!(written(&out), want);
         }
@@ -844,7 +872,7 @@ mod tests {
         tx.send(vec![5; 40_000 * SAMPLE_BYTES]).unwrap();
         drop(tx);
         while writer.is_behind(true) {
-            writer.catch_up(none, &mut out, &shared).unwrap();
+            writer.write_piece(none, &mut out, &shared).unwrap();
         }
         assert_eq!(written(&out), [(0, 40_000, 5)]);
     }

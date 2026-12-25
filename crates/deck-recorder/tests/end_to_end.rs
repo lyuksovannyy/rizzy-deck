@@ -191,6 +191,28 @@ fn times(file: &Path, stream: &str) -> Vec<f64> {
     text.lines().filter_map(time).collect()
 }
 
+/// How far packets are behind others that come before them in the file, at most.
+fn disorder(file: &Path) -> f64 {
+    let args = [
+        "-v",
+        "error",
+        "-show_entries",
+        "packet=dts_time",
+        "-of",
+        "csv=p=0",
+    ];
+    let text = String::from_utf8(run("ffprobe", &args, file)).unwrap();
+    let (mut latest, mut worst) = (0f64, 0f64);
+    for time in text
+        .lines()
+        .filter_map(|line| line.trim_end_matches(',').parse().ok())
+    {
+        latest = latest.max(time);
+        worst = worst.max(latest - time);
+    }
+    worst
+}
+
 /// Time and brightness of every picture.
 fn pictures(file: &Path) -> Vec<(f64, u8)> {
     let output = Command::new("ffmpeg")
@@ -749,7 +771,7 @@ struct Cameras {
     open: Arc<AtomicUsize>,
 }
 
-const HD_AFTER: Duration = Duration::from_millis(8500);
+const HD_AFTER: Duration = Duration::from_millis(14_500);
 
 struct Open(Arc<AtomicUsize>);
 
@@ -835,7 +857,7 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
         folder.join("hd/camera.flac").exists(),
         "the sound by itself"
     );
-    sleep(ms(5500));
+    sleep(ms(11_500));
     let replay = handle.save_replay(None).wait().unwrap();
     let saved = handle.stop().wait().unwrap();
     handle.stop_replay().wait().unwrap();
@@ -860,7 +882,14 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
         let first = pictures(&file).iter().find(|p| p.1 > 200).unwrap().0;
         let seen = track("hd/camera").start_offset_ms as f64 / 1000.0;
         assert!((first - seen).abs() <= FRAME + 0.002, "{first} {seen}");
-        assert!(first > 5.0, "{first}");
+        assert!(first > 11.0, "{first}");
+        if manifest.kind == "recording" {
+            let disorder = disorder(&file);
+            assert!(
+                disorder < 1.0,
+                "packets are {disorder} s away from their place"
+            );
+        }
 
         // This one never had a picture.
         let sound = track("slow/camera");
@@ -930,6 +959,8 @@ fn a_replay_buffer_closes_removed_sources() {
     // Another name is another file, but not another camera or a second encoder at the same time.
     let mut changed = setup.clone();
     changed.sources[1].name = "c".into();
+    let tone = IsoSource::audio("Tone", "test:tone:440", SourceKind::SystemAudio);
+    changed.sources.push(tone);
     handle.set_setup(changed.clone());
     sleep(ms(1500));
     assert_eq!(count(), 2);
@@ -946,12 +977,20 @@ fn a_replay_buffer_closes_removed_sources() {
         files.sort_unstable();
         files
     };
-    let all = ["a/camera.mkv", "b/camera.mkv", "c/camera.mkv"];
+    let tone = "Tone/stream audio.flac";
+    let all = [tone, "a/camera.mkv", "b/camera.mkv", "c/camera.mkv"];
     assert_eq!(files(&saved.folder), all);
+    // Sound that came in the middle is where it was.
+    let sound = sound(&saved.folder.join(tone), 0);
+    let begin = sound.iter().position(|v| v.abs() > 0.1).unwrap() as f64 / 48_000.0;
+    let length = Manifest::load(&saved.folder).unwrap().duration_ms as f64 / 1000.0;
+    println!("the tone begins at {begin} of {length}");
+    assert!((sound.len() as f64 / 48_000.0 - length).abs() < 0.12);
+    assert!((length - begin - 2.2).abs() < 0.4);
     assert!(duration(&probe(&saved.folder.join("a/camera.mkv"))) > 2.0);
     sleep(ms(10_000));
     let saved = handle.save_replay(None).wait().unwrap();
-    assert_eq!(files(&saved.folder), ["c/camera.mkv"]);
+    assert_eq!(files(&saved.folder), [tone, "c/camera.mkv"]);
     assert_eq!(failures(&events), []);
 }
 
