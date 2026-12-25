@@ -1,5 +1,6 @@
 //! The recorder as the application sees it, and the thread that runs it.
 
+use crate::commands::Bindings;
 use crate::disk;
 use crate::encoder::{Encoder, EncoderCatalog, VideoCodec};
 use crate::error::RecorderError;
@@ -13,14 +14,12 @@ use crate::program::{PreviewOptions, Program};
 use crate::scene::{CanvasSize, Scene, SceneCollection, SceneId, SourceSpec};
 use crate::session::{Destination, Saved, Session, SessionPlan, separate_streams};
 use crate::settings::{RecorderSettings, ReplayStorage};
-use crate::setup::RecordingSetup;
+use crate::setup::{IsoSource, RecordingSetup};
 use crate::source::SourceProvider;
-use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
 use deck_core::media::{MediaClock, SourceId, VideoRx};
 use deck_core::paths::Paths;
 use flume::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
-use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,15 +36,6 @@ const ROSTER_SLACK_MS: u64 = 60_000;
 /// A session that was stopped holds the format of the program for a moment, but not longer than
 /// this if all is well.
 const UNLOCK_PATIENCE: Duration = Duration::from_secs(1);
-
-const START: &str = "recorder.start";
-const STOP: &str = "recorder.stop";
-const TOGGLE: &str = "recorder.toggle";
-const PAUSE: &str = "recorder.pause";
-const MARK: &str = "recorder.mark";
-const SAVE_REPLAY: &str = "recorder.save_replay";
-const TOGGLE_REPLAY: &str = "recorder.toggle_replay";
-const SWITCH: &str = "scene.switch";
 
 /// The result of something the recorder does in the background.
 ///
@@ -90,11 +80,17 @@ pub struct SavedRecording {
     pub folder: PathBuf,
     /// The program recording, if there is one.
     pub program: Option<PathBuf>,
+    /// Files the program goes on in, in order, if its encoder had to be replaced.
+    pub more_files: Vec<PathBuf>,
 }
 
 impl From<Saved> for SavedRecording {
-    fn from(Saved { folder, program }: Saved) -> Self {
-        Self { folder, program }
+    fn from(saved: Saved) -> Self {
+        Self {
+            folder: saved.folder,
+            program: saved.program,
+            more_files: saved.more_files,
+        }
     }
 }
 
@@ -143,6 +139,8 @@ struct Shared {
     /// pausing, marking and stopping has to happen when it is asked for.
     recording: Mutex<Option<Arc<Session>>>,
     replay: Mutex<Option<Arc<Session>>>,
+    commands: Bindings,
+    unreadable: Vec<UnreadableFile>,
 }
 
 impl Shared {
@@ -187,8 +185,23 @@ impl Recorder {
         let data = paths.data_dir.join("recorder");
         let scenes_file = data.join("scenes.json");
         let setup_file = data.join("setup.json");
-        let scenes = load_or_keep(&scenes_file, |file| SceneCollection::load(file));
-        let setup = load_or_keep(&setup_file, |file| RecordingSetup::load(file));
+        let mut unreadable = Vec::new();
+        let scenes = load_or_keep(
+            &scenes_file,
+            |file| SceneCollection::load(file),
+            &mut unreadable,
+        );
+        let setup = load_or_keep(
+            &setup_file,
+            |file| RecordingSetup::load(file),
+            &mut unreadable,
+        );
+        // What could not be moved away must not be written over.
+        let writable = |file: PathBuf| {
+            let mut lost = unreadable.iter().filter(|file| file.kept_as.is_none());
+            (!lost.any(|other| other.file == file)).then_some(file)
+        };
+        let (scenes_file, setup_file) = (writable(scenes_file), writable(setup_file));
         let events = Events::new();
         let hub = SourceHub::new(sources, events.clone());
         let scene = scenes
@@ -213,6 +226,8 @@ impl Recorder {
             hub: hub.clone(),
             recording: Mutex::default(),
             replay: Mutex::default(),
+            commands: Bindings::default(),
+            unreadable,
         });
         let replay_cache = paths.cache_dir.join("recorder").join("replay");
         // Left behind by a crash.
@@ -225,6 +240,7 @@ impl Recorder {
             catalog: None,
             call: None,
             roster: Roster::default(),
+            people: Vec::new(),
             recording: None,
             replay: None,
             finishing: Vec::new(),
@@ -234,6 +250,7 @@ impl Recorder {
             setup_file,
             disk_free: None,
             deferred: None,
+            memory: disk::memory_for_replay(),
         };
         let thread = thread::Builder::new()
             .name("deck-recorder".into())
@@ -254,22 +271,57 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         let _ = self.handle.shared.requests.send(Request::Shutdown);
+        // The commands keep the handle, and it the registries.
+        self.handle.shared.commands.clear();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
+/// A file of the recorder that could not be read, so that it started with an empty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableFile {
+    /// Where it was.
+    pub file: PathBuf,
+    /// Where it is now. If absent it could not be moved; then it stays as it is and nothing is saved.
+    pub kept_as: Option<PathBuf>,
+    /// What is wrong with it.
+    pub reason: String,
+}
+
 /// Loads a file; one that cannot be read is put aside rather than overwritten.
-fn load_or_keep<T: Default>(file: &Path, load: impl Fn(&Path) -> Result<T, RecorderError>) -> T {
+fn load_or_keep<T: Default>(
+    file: &Path,
+    load: impl Fn(&Path) -> Result<T, RecorderError>,
+    unreadable: &mut Vec<UnreadableFile>,
+) -> T {
     load(file).unwrap_or_else(|error| {
-        let aside = file.with_extension("broken.json");
-        log::error!("{error}; it is kept as {}", aside.display());
-        if let Err(error) = fs::rename(file, &aside) {
-            log::error!("cannot rename {}: {error}", file.display());
-        }
+        let kept_as = put_aside(file)
+            .inspect_err(|error| log::error!("cannot rename {}: {error}", file.display()))
+            .ok();
+        log::error!("{error}; it is kept as {kept_as:?}");
+        unreadable.push(UnreadableFile {
+            file: file.to_owned(),
+            kept_as,
+            reason: error.to_string(),
+        });
         T::default()
     })
+}
+
+/// Renames a file to a name that no earlier one has.
+fn put_aside(file: &Path) -> std::io::Result<PathBuf> {
+    let stamp = unix_ms();
+    let mut names = (0..).map(|n| match n {
+        0 => file.with_extension(format!("broken-{stamp}.json")),
+        n => file.with_extension(format!("broken-{stamp}-{n}.json")),
+    });
+    // The numbers do not end.
+    let free = names.find(|name| !name.exists());
+    let aside = free.unwrap_or_else(|| file.with_extension("broken.json"));
+    fs::rename(file, &aside)?;
+    Ok(aside)
 }
 
 impl RecorderHandle {
@@ -282,6 +334,16 @@ impl RecorderHandle {
         let (tx, rx) = flume::bounded(1);
         self.send(request(tx));
         Reply(rx)
+    }
+
+    /// Files that could not be read when the recorder started: the user has to know that their
+    /// scenes are not gone.
+    pub fn unreadable_files(&self) -> &[UnreadableFile] {
+        &self.shared.unreadable
+    }
+
+    pub(crate) fn bindings(&self) -> &Bindings {
+        &self.shared.commands
     }
 
     /// The state as last published.
@@ -485,6 +547,7 @@ impl RecorderHandle {
             Some(scene) => self.show(scene, None),
             None => self.send(Request::SaveScenes),
         }
+        self.sync_commands();
         Ok(())
     }
 
@@ -530,152 +593,6 @@ impl RecorderHandle {
     pub fn frames(&self, options: PreviewOptions) -> VideoRx {
         self.shared.program.subscribe(options)
     }
-
-    /// Adds the recorder's commands: `recorder.start`, `.stop`, `.toggle`, `.pause`, `.mark`
-    /// (`{"label": "…"}`), `.save_replay` (`{"seconds": 30}`), `.toggle_replay`, and `scene.switch`
-    /// (`{"scene": "id or name", "transition_ms": 300}`; without a scene it goes to the next one).
-    pub fn register_commands(&self, registry: &CommandRegistry) {
-        let add = |command: Command, run: fn(&Self, &Invocation) -> Result<(), CommandError>| {
-            let handle = self.clone();
-            registry.register(
-                command,
-                Arc::new(move |invocation| run(&handle, invocation)),
-            );
-        };
-        let command = |id: &str, title: &str, keywords: &[&str], icon: &str| {
-            Command::new(id, title)
-                .with_category("Recorder")
-                .with_keywords(keywords.iter().copied())
-                .with_icon(icon)
-        };
-        add(
-            command(START, "Start recording", &["capture", "record"], "circle"),
-            |handle, _| {
-                if handle.is_recording() {
-                    return Err(CommandError::failed(RecorderError::AlreadyRecording));
-                }
-                drop(handle.start(StartOptions::default()));
-                Ok(())
-            },
-        );
-        add(
-            command(
-                STOP,
-                "Stop recording",
-                &["capture", "record", "end"],
-                "square",
-            ),
-            |handle, _| {
-                handle.needs_recording()?;
-                drop(handle.stop());
-                Ok(())
-            },
-        );
-        add(
-            command(TOGGLE, "Toggle recording", &["capture", "record"], "circle"),
-            |handle, _| {
-                handle.toggle();
-                Ok(())
-            },
-        );
-        add(
-            command(PAUSE, "Pause or resume recording", &["continue"], "pause"),
-            |handle, _| {
-                handle.needs_recording()?;
-                drop(handle.toggle_pause());
-                Ok(())
-            },
-        );
-        add(
-            command(MARK, "Set a mark", &["chapter", "bookmark"], "bookmark"),
-            |handle, invocation| {
-                let args: Option<MarkArgs> = invocation.parse_args()?;
-                let replay = handle.shared.state.lock().replay.active;
-                if !replay {
-                    handle.needs_recording()?;
-                }
-                drop(handle.mark(args.and_then(|args| args.label)));
-                Ok(())
-            },
-        );
-        add(
-            command(
-                SAVE_REPLAY,
-                "Save replay",
-                &["clip", "instant replay"],
-                "history",
-            ),
-            |handle, invocation| {
-                let args: Option<ReplayArgs> = invocation.parse_args()?;
-                if !handle.shared.state.lock().replay.active {
-                    return Err(CommandError::failed(RecorderError::ReplayOff));
-                }
-                let seconds = args.and_then(|args| args.seconds);
-                drop(handle.save_replay(seconds.map(Duration::from_secs)));
-                Ok(())
-            },
-        );
-        add(
-            command(
-                TOGGLE_REPLAY,
-                "Toggle instant replay",
-                &["clip", "buffer"],
-                "history",
-            ),
-            |handle, _| {
-                let active = handle.shared.state.lock().replay.active;
-                drop(handle.ask(|reply| Request::Replay(!active, reply)));
-                Ok(())
-            },
-        );
-        add(
-            command(
-                SWITCH,
-                "Switch scene",
-                &["next scene", "transition"],
-                "layers",
-            ),
-            |handle, invocation| {
-                let args: Option<SwitchArgs> = invocation.parse_args()?;
-                let Some(SwitchArgs {
-                    scene,
-                    transition_ms,
-                }) = args
-                else {
-                    handle.next_scene();
-                    return Ok(());
-                };
-                let transition = transition_ms.map(Duration::from_millis);
-                handle
-                    .switch_scene(&scene, transition)
-                    .map_err(CommandError::failed)?;
-                Ok(())
-            },
-        );
-    }
-
-    fn needs_recording(&self) -> Result<(), CommandError> {
-        match self.is_recording() {
-            true => Ok(()),
-            false => Err(CommandError::failed(RecorderError::NotRecording)),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct MarkArgs {
-    label: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ReplayArgs {
-    seconds: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct SwitchArgs {
-    scene: String,
-    transition_ms: Option<u64>,
 }
 
 /// A session in use.
@@ -705,6 +622,8 @@ struct Control {
     catalog: Option<(String, EncoderCatalog)>,
     call: Option<CallInfo>,
     roster: Roster,
+    /// What can be recorded of the people in the call now.
+    people: Vec<IsoSource>,
     recording: Option<Running>,
     replay: Option<Running>,
     /// Threads that complete recordings and save replays.
@@ -712,11 +631,22 @@ struct Control {
     /// The number of the next one.
     next_finishing: u64,
     replay_cache: PathBuf,
-    scenes_file: PathBuf,
-    setup_file: PathBuf,
+    /// `None` if the old one is there and can neither be read nor moved.
+    scenes_file: Option<PathBuf>,
+    setup_file: Option<PathBuf>,
     disk_free: Option<u64>,
     /// The format of the scene that has to wait for the end of the recording.
     deferred: Option<(CanvasSize, FrameRate)>,
+    /// The most a replay buffer may take of the memory.
+    memory: u64,
+}
+
+/// Saves, unless that would destroy a file somebody may want to repair.
+fn save(
+    file: &Option<PathBuf>,
+    save: impl FnOnce(&Path) -> Result<(), RecorderError>,
+) -> Result<(), RecorderError> {
+    file.as_deref().map_or(Err(RecorderError::NotSaved), save)
 }
 
 fn now_ms() -> u64 {
@@ -758,6 +688,7 @@ impl Control {
             if now >= next_disk {
                 next_disk = now + DISK_INTERVAL;
                 self.check_disk();
+                self.check_memory();
                 self.save_draft();
             }
             if now >= next_state {
@@ -818,10 +749,20 @@ impl Control {
                     let keep = self.settings.replay_length().as_millis() as u64;
                     self.roster.forget(now, keep + ROSTER_SLACK_MS);
                 }
+                let sources = people.into_iter().flat_map(|person| person.sources);
+                let sources: Vec<_> = sources.collect();
+                if self.people != sources {
+                    let before = self.sources();
+                    self.people = sources;
+                    if self.sources() != before {
+                        self.follow_sources();
+                    }
+                }
             }
             Request::SaveScenes => {
                 let scenes = self.shared.scenes.lock().clone();
-                self.report("saving the scenes", scenes.save(&self.scenes_file));
+                let result = save(&self.scenes_file, |file| scenes.save(file));
+                self.report("saving the scenes", result);
                 self.follow_format();
             }
             Request::Encoders(codec, reply) => {
@@ -846,6 +787,24 @@ impl Control {
             }
             // Handled by the loop.
             Request::Shutdown => {}
+        }
+    }
+
+    /// Everything with a file of its own: what is selected, and what the rule for the call adds.
+    fn sources(&self) -> Vec<IsoSource> {
+        self.setup.sources_with(&self.people)
+    }
+
+    /// Makes what is running record [`Self::sources`].
+    fn follow_sources(&self) {
+        let sources = self.sources();
+        for running in self.recording.iter().chain(&self.replay) {
+            if !running.sources {
+                continue;
+            }
+            for (name, error) in running.session.set_sources(&sources) {
+                self.report(&format!("recording {name}"), Err(error));
+            }
         }
     }
 
@@ -901,9 +860,10 @@ impl Control {
             program,
             audio: self.setup.audio.clone(),
             sources: match sources {
-                true => self.setup.sources.clone(),
+                true => self.sources(),
                 false => Vec::new(),
             },
+            expects_sources: sources && self.waits_for_people(),
             rate: {
                 let scenes = self.shared.scenes.lock();
                 scenes
@@ -911,6 +871,11 @@ impl Control {
                     .map_or(FrameRate::FPS_60, |scene| scene.fps)
             },
         })
+    }
+
+    /// Whether somebody who joins or turns on a camera would be recorded.
+    fn waits_for_people(&self) -> bool {
+        self.setup.call.is_any() && self.call.is_some()
     }
 
     /// Creates a folder for a recording.
@@ -951,7 +916,8 @@ impl Control {
         self.publish_state(Some(Phase::Starting));
         let program = options.program.unwrap_or(self.settings.record_program);
         let sources = options.sources.unwrap_or(self.settings.record_sources);
-        if !program && (!sources || self.setup.sources.is_empty()) {
+        let has_sources = self.waits_for_people() || !self.sources().is_empty();
+        if !program && (!sources || !has_sources) {
             return Err(RecorderError::NothingToRecord);
         }
         // Without ffmpeg there should be no folder either.
@@ -1036,6 +1002,7 @@ impl Control {
                 events.publish(RecorderEvent::Finished {
                     folder: saved.folder.clone(),
                     program: saved.program.clone(),
+                    more_files: saved.more_files.clone(),
                 });
             }
             answer(&events, "completing the recording", result, &reply);
@@ -1074,7 +1041,7 @@ impl Control {
     fn replay_has_program(&self) -> bool {
         self.settings.record_program
             || !self.settings.replay_sources
-            || self.setup.sources.is_empty()
+            || (self.sources().is_empty() && !self.waits_for_people())
     }
 
     fn restart_replay(&mut self) {
@@ -1168,17 +1135,25 @@ impl Control {
         let old = std::mem::replace(&mut self.settings, settings);
         if concerns_replay(&old, &self.settings) && self.replay.is_some() {
             self.restart_replay();
-        } else if let Some(running) = &self.replay {
+        } else if let Some(running) = &mut self.replay {
+            running.warned = false;
             running.session.set_length(self.settings.replay_length());
         }
     }
 
     fn set_setup(&mut self, setup: RecordingSetup) {
+        let selected = |setup: &RecordingSetup| (setup.sources.clone(), setup.call);
+        let same_sources = selected(&self.setup) == selected(&setup);
         self.setup = setup;
-        self.report("saving the setup", self.setup.save(&self.setup_file));
+        let result = save(&self.setup_file, |file| self.setup.save(file));
+        self.report("saving the setup", result);
         // The streams of a buffer cannot change while it runs.
         let restart = self.replay.as_ref().is_some_and(|running| {
-            let program = self.replay_has_program();
+            // Who is in the call has changed since, but that is no reason to begin anew.
+            let program = match same_sources {
+                true => running.session.has_program(),
+                false => self.replay_has_program(),
+            };
             let mut streams = separate_streams(&self.setup.audio);
             let mut now = running.session.separate_streams();
             streams.sort();
@@ -1188,16 +1163,11 @@ impl Control {
         let kept = self.replay.as_ref().filter(|_| !restart);
         for running in self.recording.iter().chain(kept) {
             running.session.set_audio(&self.setup.audio);
-            if !running.sources {
-                continue;
-            }
-            for (name, error) in running.session.set_sources(&self.setup.sources) {
-                self.report(&format!("recording {name}"), Err(error));
-            }
         }
         if restart {
             self.restart_replay();
         }
+        self.follow_sources();
     }
 
     fn check_disk(&mut self) {
@@ -1232,6 +1202,29 @@ impl Control {
         {
             self.report("instant replay", Err(error));
             self.stop_replay();
+        }
+    }
+
+    /// Shortens a replay buffer that takes too much of the memory. Without that, a long one ends with
+    /// the whole application being killed, and the recording with it.
+    fn check_memory(&mut self) {
+        let Some(running) = &mut self.replay else {
+            return;
+        };
+        if self.settings.replay_storage != ReplayStorage::Memory {
+            return;
+        }
+        let stats = running.session.stats();
+        let Some(length) = shorter(stats.bytes, stats.buffered, self.memory) else {
+            return;
+        };
+        running.session.set_length(length);
+        if !running.warned {
+            running.warned = true;
+            let bytes = stats.bytes;
+            log::warn!("the replay buffer takes {bytes} bytes and is shortened to {length:?}");
+            let event = RecorderEvent::ReplayShortened { length, bytes };
+            self.shared.events.publish(event);
         }
     }
 
@@ -1313,6 +1306,16 @@ fn answer<T>(events: &Events, what: &str, result: Result<T, RecorderError>, repl
     let _ = reply.send(result);
 }
 
+/// How long a buffer can be that holds so many bytes and so much time now, if it is too large. A
+/// little shorter than would just fit, as pictures differ.
+fn shorter(bytes: u64, held: Duration, limit: u64) -> Option<Duration> {
+    if bytes <= limit || held.is_zero() {
+        return None;
+    }
+    let length = held.mul_f64(limit as f64 / bytes as f64 * 0.8);
+    Some(length.max(Duration::from_secs(5)))
+}
+
 /// Whether the replay buffer has to start again after a change.
 fn concerns_replay(old: &RecorderSettings, new: &RecorderSettings) -> bool {
     let relevant = |s: &RecorderSettings| {
@@ -1353,6 +1356,7 @@ fn call_folder(output: &Path, call: &CallInfo) -> Result<PathBuf, RecorderError>
 mod tests {
     use super::*;
     use crate::source::NoSources;
+    use deck_core::command::{CommandError, CommandRegistry, Invocation};
     use serde_json::json;
 
     fn recorder(change: impl FnOnce(&mut RecorderSettings)) -> (tempfile::TempDir, Recorder) {
@@ -1456,10 +1460,30 @@ mod tests {
         let handle = recorder.handle();
         let registry = CommandRegistry::new();
         handle.register_commands(&registry);
-        assert_eq!(registry.list().len(), 8);
+        let of_scenes = || {
+            let commands = registry.list().into_iter();
+            let commands = commands.filter(|c| c.id.as_str().starts_with("scene.switch."));
+            commands.map(|c| c.title).collect::<Vec<_>>()
+        };
+        assert_eq!(registry.list().len(), 8 + 1);
         let mut scenes = SceneCollection::of(Scene::new("One"));
         scenes.scenes.push(Scene::new("Two"));
         let second = scenes.scenes[1].id.clone();
+        handle.set_scenes(scenes.clone()).unwrap();
+        assert_eq!(of_scenes(), ["Switch to One", "Switch to Two"]);
+        // Each has a command that a shortcut can be given to.
+        let to_second = format!("scene.switch.{second}");
+        registry.invoke(&Invocation::new(&*to_second)).unwrap();
+        assert_eq!(handle.scenes().active, second);
+        handle.switch_scene("one", None).unwrap();
+        let mut renamed = handle.scenes();
+        renamed.scenes[1].name = "Break".into();
+        handle.set_scenes(renamed).unwrap();
+        assert_eq!(registry.get(&to_second).unwrap().title, "Switch to Break");
+        let mut fewer = handle.scenes();
+        fewer.scenes.remove(1);
+        handle.set_scenes(fewer).unwrap();
+        assert_eq!(of_scenes(), ["Switch to One"]);
         handle.set_scenes(scenes.clone()).unwrap();
         let switch = |args| registry.invoke(&Invocation::with_args("scene.switch", args));
         switch(json!({ "scene": "two", "transition_ms": 0 })).unwrap();
@@ -1499,11 +1523,51 @@ mod tests {
         let paths = Paths::with_root(dir.path());
         let data = dir.path().join("data/recorder");
         fs::create_dir_all(&data).unwrap();
-        fs::write(data.join("scenes.json"), "{").unwrap();
-        let settings = RecorderSettings::default();
-        let recorder = Recorder::start(&paths, settings, Arc::new(NoSources)).unwrap();
-        assert_eq!(recorder.handle().scenes().scenes.len(), 1);
-        assert_eq!(fs::read(data.join("scenes.broken.json")).unwrap(), b"{");
+        let start = || {
+            let settings = RecorderSettings::default();
+            Recorder::start(&paths, settings, Arc::new(NoSources)).unwrap()
+        };
+        let mut kept = Vec::new();
+        // The second one does not replace the first.
+        for text in ["{", "[1"] {
+            fs::write(data.join("scenes.json"), text).unwrap();
+            let recorder = start();
+            let handle = recorder.handle();
+            assert_eq!(handle.scenes().scenes.len(), 1);
+            let [file] = handle.unreadable_files() else {
+                panic!("{:?}", handle.unreadable_files());
+            };
+            assert_eq!(file.file, data.join("scenes.json"));
+            kept.push((file.kept_as.clone().unwrap(), text));
+        }
+        for (file, text) in kept {
+            assert_eq!(fs::read_to_string(file).unwrap(), text);
+        }
+        fs::remove_file(data.join("scenes.json")).ok();
+        assert!(start().handle().unreadable_files().is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_moved_is_not_written_over() {
+        let saved = save(&None, |_| panic!("it was"));
+        assert!(matches!(saved, Err(RecorderError::NotSaved)));
+        let missing = tempfile::tempdir().unwrap().path().join("no/scenes.json");
+        assert!(put_aside(&missing).is_err());
+        let mut unreadable = Vec::new();
+        let failing = |_: &Path| Err::<u8, _>(RecorderError::Closed);
+        load_or_keep(&missing, failing, &mut unreadable);
+        assert_eq!(unreadable[0].kept_as, None);
+    }
+
+    #[test]
+    fn a_buffer_is_shortened_to_what_the_memory_takes() {
+        let second = Duration::from_secs(1);
+        assert_eq!(shorter(100, second * 60, 100), None);
+        assert_eq!(shorter(200, second * 60, 100), Some(second * 24));
+        assert_eq!(shorter(1 << 40, second * 60, 1), Some(second * 5));
+        assert_eq!(shorter(200, Duration::ZERO, 100), None);
+        let memory = disk::memory_for_replay();
+        assert!(memory >= 256 << 20, "{memory}");
     }
 
     #[test]

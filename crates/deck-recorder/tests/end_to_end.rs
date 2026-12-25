@@ -323,6 +323,7 @@ fn program_with_separate_tracks() {
     separate_beep.record_separately = true;
     let studio = studio(
         RecordingSetup {
+            call: CallRule::NOBODY,
             audio: vec![separate_beep, tone],
             sources: vec![],
         },
@@ -388,6 +389,7 @@ fn program_with_separate_tracks() {
 fn pause_marks_and_mp4() {
     let studio = studio(
         RecordingSetup {
+            call: CallRule::NOBODY,
             audio: vec![beep()],
             sources: vec![],
         },
@@ -438,6 +440,7 @@ fn sources_in_their_own_files() {
     };
     let studio = studio(
         RecordingSetup {
+            call: CallRule::NOBODY,
             audio: vec![],
             sources: vec![
                 IsoSource::video("Screen", flash()).with_audio("test:beep"),
@@ -552,6 +555,7 @@ fn sources_in_their_own_files() {
 fn replay(storage: ReplayStorage) {
     let studio = studio(
         RecordingSetup {
+            call: CallRule::NOBODY,
             audio: vec![beep()],
             sources: vec![
                 IsoSource::video("Screen", flash()).with_audio("test:beep"),
@@ -655,6 +659,7 @@ fn every_codec_with_the_best_encoder() {
         (VideoCodec::Av1, "av1"),
     ] {
         let setup = RecordingSetup {
+            call: CallRule::NOBODY,
             audio: vec![beep()],
             sources: vec![],
         };
@@ -731,6 +736,7 @@ fn kill_writer(file: &Path) {
 #[ignore = "runs ffmpeg"]
 fn a_dead_encoder_is_replaced() {
     let setup = RecordingSetup {
+        call: CallRule::NOBODY,
         audio: vec![beep()],
         sources: vec![],
     };
@@ -741,14 +747,35 @@ fn a_dead_encoder_is_replaced() {
     sleep(ms(4000));
     kill_writer(&folder.join("program.mkv"));
     sleep(ms(4500));
+    let dropped = handle.state().dropped_frames;
     let saved = handle.stop().wait().unwrap();
     let events: Vec<_> = events.try_iter().collect();
-    let replaced = |e: &RecorderEvent| matches!(e, RecorderEvent::EncoderReplaced { .. });
+    let replaced = |e: &RecorderEvent| {
+        matches!(e, RecorderEvent::EncoderReplaced { file: Some(file), encoder: Some(_), .. }
+            if file == "program_2.mkv")
+    };
     assert!(events.iter().any(replaced), "{events:?}");
+    assert_eq!(saved.more_files, [saved.folder.join("program_2.mkv")]);
 
     let manifest = Manifest::load(&saved.folder).unwrap();
     assert!(manifest.complete);
     assert_eq!(manifest.program.unwrap().more_files, ["program_2.mkv"]);
+    // A viewer that knows only tracks finds both, one after the other.
+    let [one, two] = &manifest.tracks[..] else {
+        panic!("{:?}", manifest.tracks);
+    };
+    assert_eq!((&*one.file, &*two.file), ("program.mkv", "program_2.mkv"));
+    assert_eq!(one.start_offset_ms, 0);
+    assert_eq!(one.duration_ms, two.start_offset_ms);
+    assert_eq!(two.start_offset_ms + two.duration_ms, manifest.duration_ms);
+    // What the dead one had not written is counted.
+    let kept = times(&folder.join("program.mkv"), "v:0").len() as f64;
+    let lost = two.start_offset_ms as f64 / 1000.0 * FPS - kept;
+    println!("{dropped} frames counted, {lost} missing");
+    assert!(
+        dropped > 0 && (dropped as f64) > lost - 3.0,
+        "{dropped} {lost}"
+    );
     // What was written before is there, without an end or an index.
     let first = folder.join("program.mkv");
     let before = times(&first, "v:0").len();
@@ -791,11 +818,13 @@ impl SourceProvider for Cameras {
             "slow" => Instant::now() + ms(3_600_000),
             _ => Instant::now(),
         };
-        let (width, height) = if id.as_str() == "hd" {
-            (1920, 1080)
-        } else {
-            (64, 48)
+        let (width, height) = match id.as_str() {
+            "hd" => (1920, 1080),
+            "grows" => (320, 180),
+            _ => (64, 48),
         };
+        let grows_at = Instant::now() + ms(4500);
+        let grows = id.as_str() == "grows";
         self.open.fetch_add(1, Ordering::SeqCst);
         let guard = Open(self.open.clone());
         let (tx, rx) = video_channel();
@@ -803,9 +832,15 @@ impl SourceProvider for Cameras {
             let white: Vec<u8> = vec![255; width as usize * height as usize * 4];
             let white =
                 VideoFrame::packed(width, height, PixelFormat::Bgra8, white, ms(0)).unwrap();
+            let larger = vec![255; 640 * 360 * 4];
+            let larger = VideoFrame::packed(640, 360, PixelFormat::Bgra8, larger, ms(0)).unwrap();
             loop {
                 sleep(ms(20));
-                let frame = white.clone().with_pts(MediaClock::now());
+                let picture = match grows && Instant::now() > grows_at {
+                    true => &larger,
+                    false => &white,
+                };
+                let frame = picture.clone().with_pts(MediaClock::now());
                 let sent =
                     Instant::now() < from || tx.try_send(frame).is_ok() || !tx.is_disconnected();
                 if !sent || tx.is_disconnected() {
@@ -835,6 +870,7 @@ fn failures(events: &flume::Receiver<RecorderEvent>) -> Vec<RecorderEvent> {
 #[ignore = "runs ffmpeg"]
 fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
     let setup = RecordingSetup {
+        call: CallRule::NOBODY,
         audio: vec![],
         sources: vec![
             camera("hd").with_audio("test:beep"),
@@ -899,6 +935,137 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
     }
 }
 
+/// A stream begins small and gets better.
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_source_that_grows_goes_on_in_a_larger_file() {
+    let setup = RecordingSetup {
+        call: CallRule::NOBODY,
+        audio: vec![],
+        sources: vec![camera("grows").with_audio("test:beep")],
+    };
+    let studio = studio_with(Cameras::default(), setup, |settings| {
+        settings.record_program = false;
+        settings.record_sources = true;
+        settings.replay_sources = true;
+        settings.replay_seconds = 30;
+    });
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    handle.start_replay().wait().unwrap();
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(9000));
+    let replay = handle.save_replay(None).wait().unwrap();
+    let saved = handle.stop().wait().unwrap();
+    assert_eq!(failures(&events), []);
+    for folder in [saved.folder, replay.folder] {
+        let manifest = Manifest::load(&folder).unwrap();
+        println!("{:#?}", manifest.tracks);
+        let [small, large] = &manifest.tracks[..] else {
+            panic!("{:?}", manifest.tracks);
+        };
+        assert_eq!(large.file, "grows/camera 2.mkv");
+        let size = |file: &str| {
+            let info = probe(&folder.join(file));
+            let stream = &info["streams"][0];
+            (stream["width"].as_i64(), stream["height"].as_i64())
+        };
+        assert_eq!(size(&small.file), (Some(320), Some(180)));
+        assert_eq!(size(&large.file), (Some(640), Some(360)));
+        // One goes on where the other ends, and both have their sound.
+        let end = small.start_offset_ms + small.duration_ms;
+        assert!(end.abs_diff(large.start_offset_ms) <= 40, "{end}");
+        assert!(large.duration_ms > 1500);
+        let file = folder.join(&large.file);
+        let first = pictures(&file).iter().find(|p| p.1 > 200).unwrap().0;
+        let start = large.start_offset_ms as f64 / 1000.0;
+        assert!((first - start).abs() <= 2.0 * FRAME, "{first} {start}");
+        assert!(!beeps(&file, 0).is_empty() && !beeps(&folder.join(&small.file), 0).is_empty());
+    }
+}
+
+/// Stopped before it was clear that there would be no picture.
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_short_recording_keeps_the_sound_of_a_source_without_a_picture() {
+    let setup = RecordingSetup {
+        call: CallRule::NOBODY,
+        audio: vec![],
+        sources: vec![camera("slow").with_audio("test:beep")],
+    };
+    let studio = studio_with(Cameras::default(), setup, |settings| {
+        settings.record_sources = true;
+    });
+    let handle = studio.recorder.handle();
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(2200));
+    let saved = handle.stop().wait().unwrap();
+    let manifest = Manifest::load(&saved.folder).unwrap();
+    let [sound] = &manifest.tracks[..] else {
+        panic!("{:?}", manifest.tracks);
+    };
+    let file = saved.folder.join(&sound.file);
+    let length = manifest.duration_ms as f64 / 1000.0;
+    assert!((duration(&probe(&file)) - length).abs() < 0.1);
+    assert!(!beeps(&file, 0).is_empty());
+}
+
+/// Nobody is selected: whoever is in the call or joins it is recorded.
+#[test]
+#[ignore = "runs ffmpeg"]
+fn everyone_in_the_call_is_recorded_without_being_selected() {
+    let studio = studio_with(Cameras::default(), RecordingSetup::default(), |settings| {
+        settings.record_program = false;
+        settings.record_sources = true;
+    });
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    let somebody = |name: &str| {
+        let sound = match name {
+            "ann" => "test:tone:440",
+            _ => "test:tone:660",
+        };
+        let person = Person {
+            user_id: name.into(),
+            name: name.into(),
+            ..Person::default()
+        };
+        let voice = IsoSource::audio("Voice", sound, SourceKind::DiscordUserAudio);
+        let video = camera(name);
+        ParticipantState {
+            sources: vec![
+                voice.owned_by(person.clone()),
+                video.owned_by(person.clone()),
+            ],
+            person,
+            ..ParticipantState::default()
+        }
+    };
+    handle.set_call(Some(CallInfo::default()));
+    // It can begin while nobody else is there.
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(500));
+    handle.set_participants(vec![somebody("ann")]);
+    sleep(ms(2500));
+    handle.set_participants(vec![somebody("ann"), somebody("ben")]);
+    sleep(ms(3000));
+    handle.set_participants(vec![somebody("ben")]);
+    sleep(ms(1500));
+    let saved = handle.stop().wait().unwrap();
+    assert_eq!(failures(&events), []);
+    let manifest = Manifest::load(&saved.folder).unwrap();
+    let mut files: Vec<_> = manifest.tracks.iter().map(|t| t.file.as_str()).collect();
+    files.sort_unstable();
+    println!("{:#?}", manifest.tracks);
+    let wanted = [
+        "ann (ann)/audio.flac",
+        "ann (ann)/camera.mkv",
+        "ben (ben)/audio.flac",
+    ];
+    assert_eq!(files[..3], wanted);
+    assert_eq!(files[3..], ["ben (ben)/camera.mkv"]);
+}
+
 #[test]
 #[ignore = "runs ffmpeg"]
 fn sound_can_be_added_while_it_runs() {
@@ -943,6 +1110,7 @@ fn a_replay_buffer_closes_removed_sources() {
     let open = cameras.open.clone();
     let count = || open.load(Ordering::SeqCst);
     let setup = RecordingSetup {
+        call: CallRule::NOBODY,
         audio: vec![],
         sources: vec![camera("a"), camera("b")],
     };
@@ -1049,6 +1217,7 @@ fn a_new_format_of_the_scene_is_used() {
 #[ignore = "runs ffmpeg"]
 fn marks_and_pauses_are_taken_when_asked_for() {
     let setup = RecordingSetup {
+        call: CallRule::NOBODY,
         audio: vec![beep()],
         sources: vec![camera("slow")],
     };
@@ -1089,6 +1258,7 @@ fn marks_and_pauses_are_taken_when_asked_for() {
 #[ignore = "runs ffmpeg"]
 fn the_speed_is_one_when_nothing_is_behind() {
     let setup = RecordingSetup {
+        call: CallRule::NOBODY,
         audio: vec![beep()],
         sources: vec![],
     };

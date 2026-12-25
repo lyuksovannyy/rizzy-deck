@@ -10,6 +10,7 @@
 
 use crate::error::RecorderError;
 use crate::scene::SourceSpec;
+use crate::setup::IsoSource;
 use deck_core::media::{SourceId, SourceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -430,6 +431,9 @@ pub struct ParticipantState {
     pub muted: bool,
     /// Whether they are deafened.
     pub deafened: bool,
+    /// Everything of them that can be recorded into files of its own now: their voice, and their
+    /// stream and camera while these are on. See [`CallRule`](crate::CallRule).
+    pub sources: Vec<IsoSource>,
 }
 
 /// A shorter absence is a hiccup of the connection, not somebody leaving.
@@ -465,6 +469,7 @@ impl Roster {
             person,
             muted,
             deafened,
+            ..
         } in people
         {
             let known = self
@@ -722,6 +727,7 @@ mod tests {
     #[test]
     fn roster_keeps_joins_and_states() {
         let state = |id: &str, muted| ParticipantState {
+            sources: Vec::new(),
             person: Person {
                 user_id: id.into(),
                 name: format!("n{id}"),
