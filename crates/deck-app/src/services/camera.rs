@@ -11,15 +11,17 @@ use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry};
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::media::{VideoFrame, VideoRx};
-use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
+use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsChange, SettingsStore};
 use deck_recorder::{CanvasSize, FrameRate, PreviewOptions};
 use deck_vcam::{
     BackendInfo, Fit, VcamConfig, VcamError, VcamEvent, VcamStatus, VirtualCamera as Device,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
-/// The section "virtual_camera" of the settings.
+/// The section "virtual_camera" of the settings. While the camera is on, it restarts with what is
+/// changed here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraSettings {
@@ -76,7 +78,10 @@ impl Section for CameraSettings {
                 .with_keywords(["webcam", "vcam"]),
             new("name", "Camera name", SettingKind::Text)
                 .with_description("What other programs call it, where the system lets us choose."),
-            new("width", "Width", side()),
+            new("width", "Width", side()).with_description(
+                "A change of the picture restarts a camera that is on. Some programs have to \
+                 choose it again then.",
+            ),
             new("height", "Height", side()),
             new(
                 "fps",
@@ -157,8 +162,15 @@ impl CameraOutput for Device {
     }
 }
 
+/// How long the settings rest before a camera that is on follows them: a size is typed in steps.
+const SETTLE: Duration = Duration::from_millis(800);
+
 /// The camera while it is on.
 struct Running {
+    /// What it was opened with.
+    config: VcamConfig,
+    /// It shows the program of the recorder, and so can be started again.
+    is_program: bool,
     device: Mutex<Option<Box<dyn CameraOutput>>>,
     /// Dropped to end the thread that feeds it.
     quit: Mutex<Option<flume::Sender<()>>>,
@@ -240,8 +252,18 @@ impl VirtualCamera {
             }
             this.start()
         });
+        let changes = self.0.settings.subscribe();
+        let (quit, ended) = flume::bounded::<()>(0);
+        let (this, notices) = (self.clone(), notifier.clone());
+        let follower = std::thread::Builder::new()
+            .name("virtual camera settings".into())
+            .spawn(move || this.follow_settings(&changes, &ended, &notices));
+        if let Err(error) = follower {
+            log::error!("the virtual camera does not follow its settings: {error}");
+        }
         let this = self.clone();
         lifecycle.on_stop(ServiceId::VirtualCamera, STOP_LIMIT, move || {
+            drop(quit);
             let _switching = lock(&this.0.switching);
             lock(&this.0.backend).take();
             if let Some(running) = this.0.slot.stop() {
@@ -253,6 +275,54 @@ impl VirtualCamera {
         {
             notifier.error("The virtual camera did not start", error);
         }
+    }
+
+    /// Starts a camera that is on again when its settings are others and have come to rest.
+    fn follow_settings(
+        &self,
+        changes: &Receiver<SettingsChange>,
+        ended: &Receiver<()>,
+        notifier: &Notifier,
+    ) {
+        enum Next {
+            Changed,
+            Other,
+            End,
+        }
+        let mut changed_at: Option<Instant> = None;
+        loop {
+            let selector = Selector::new()
+                .recv(ended, |_| Next::End)
+                .recv(changes, |change| match change {
+                    Ok(change) if change.section == CameraSettings::NAME => Next::Changed,
+                    Ok(_) => Next::Other,
+                    Err(_) => Next::End,
+                });
+            let next = match changed_at {
+                Some(at) => selector.wait_deadline(at + SETTLE).ok(),
+                None => Some(selector.wait()),
+            };
+            match next {
+                Some(Next::End) => return,
+                Some(Next::Changed) => changed_at = Some(Instant::now()),
+                Some(Next::Other) => {}
+                None => {
+                    changed_at = None;
+                    if self.is_outdated()
+                        && let Err(error) = self.start()
+                    {
+                        notifier.error("The virtual camera did not restart", error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether it is on with other settings than there are now.
+    fn is_outdated(&self) -> bool {
+        let wanted = self.0.settings.get::<CameraSettings>().config();
+        let running = self.0.slot.get();
+        running.is_ok_and(|running| running.is_program && running.config != wanted)
     }
 
     /// What makes the camera, or why the service cannot turn one on.
@@ -273,11 +343,21 @@ impl VirtualCamera {
             max_size: Some(CanvasSize::new(settings.width, settings.height)),
             max_fps: Some(FrameRate::whole(settings.fps.max(1))),
         });
-        self.start_with(frames)
+        self.open(frames, &settings, true)
     }
 
     /// Turns it on with this picture, or changes to it. Blocks for up to 5 s.
     pub fn start_with(&self, frames: VideoRx) -> Result<(), CameraError> {
+        self.open(frames, &self.0.settings.get(), false)
+    }
+
+    fn open(
+        &self,
+        frames: VideoRx,
+        settings: &CameraSettings,
+        is_program: bool,
+    ) -> Result<(), CameraError> {
+        let config = settings.config();
         let _switching = lock(&self.0.switching);
         let backend = self.backend()?;
         if let Ok(running) = self.0.slot.get() {
@@ -285,7 +365,7 @@ impl VirtualCamera {
         }
         let slot = &self.0.slot;
         slot.starting();
-        let device = match backend.open(self.0.settings.get::<CameraSettings>().config()) {
+        let device = match backend.open(config.clone()) {
             Ok(device) => device,
             Err(error) => {
                 let mut failure = ServiceError::unavailable(ServiceId::VirtualCamera, &error);
@@ -307,6 +387,8 @@ impl VirtualCamera {
         let events = device.events();
         let (quit, ended) = flume::bounded::<()>(0);
         let running = Arc::new(Running {
+            config,
+            is_program,
             device: Mutex::new(Some(device)),
             quit: Mutex::new(Some(quit)),
         });

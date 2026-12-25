@@ -227,6 +227,11 @@ impl FakeCamera {
         lock(&self.state).config.is_some()
     }
 
+    /// What it was turned on with last.
+    pub fn config(&self) -> Option<VcamConfig> {
+        lock(&self.state).config.clone()
+    }
+
     /// How many pictures it got since it was turned on last.
     pub fn frames(&self) -> u64 {
         lock(&self.state).frames
