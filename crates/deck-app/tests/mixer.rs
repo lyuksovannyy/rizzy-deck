@@ -444,6 +444,8 @@ fn voices_change_by_click_and_by_command_and_survive_a_restart(cx: &mut TestAppC
         settle(cx, "the next voice", |cx| {
             current(cx).as_deref() == Some("Android")
         });
+        let shown = (mixer.page).read_with(cx, |page, cx| page.voice().read(cx).shown().to_owned());
+        assert_eq!(shown, "Android", "the details follow the voice");
         run(&services, "voice.off").unwrap();
         settle(cx, "the own voice", |cx| current(cx).is_none());
         assert!(mixer.chain("Microphone").is_empty());

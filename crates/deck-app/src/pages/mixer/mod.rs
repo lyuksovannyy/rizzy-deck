@@ -365,12 +365,13 @@ impl Render for MixerPage {
                         })),
                 )
             })
+            .when(shows_channels, |this| {
+                this.action(Channels::add_button(&self.channels, narrow, cx))
+            })
+            // Last, so that the tabs stay in place when the button before them comes and goes.
             .map(|this| match narrow {
                 true => this.toolbar(self.tabs(cx)),
                 false => this.action(self.tabs(cx)),
-            })
-            .when(shows_channels, |this| {
-                this.action(Channels::add_button(&self.channels, narrow, cx))
             })
             .content(
                 div()

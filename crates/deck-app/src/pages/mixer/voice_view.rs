@@ -85,15 +85,17 @@ impl VoiceView {
             _tasks: tasks,
         };
         this.refresh(cx);
-        if let Some(at) = this.index_of_current() {
-            this.cursor = at;
-        }
         this
     }
 
     /// The voice that is on.
     pub fn current(&self) -> Option<&str> {
         self.current.as_deref()
+    }
+
+    /// The voice whose details are shown.
+    pub fn shown(&self) -> &str {
+        &self.voice.presets()[self.cursor].name
     }
 
     /// The width of the page, in design pixels, which says how many tiles stand in a row.
@@ -145,7 +147,11 @@ impl VoiceView {
             || self.heard != heard
             || self.shortcuts != shortcuts
         {
+            let changed = self.current != current;
             self.current = current;
+            if changed && let Some(at) = self.index_of_current() {
+                self.cursor = at;
+            }
             self.channels = channels;
             self.channel = channel;
             self.heard = heard;
@@ -277,9 +283,6 @@ impl VoiceView {
                         };
                         report("The voice was not changed", result, &this.services);
                         this.refresh(cx);
-                        if let Some(at) = this.index_of_current() {
-                            this.cursor = at;
-                        }
                         cx.notify();
                     })))
                     .child(on_label),
