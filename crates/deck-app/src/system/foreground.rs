@@ -36,7 +36,8 @@ pub fn claim() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, SendInput,
         };
-        if is_ours() || std::env::var_os(NO_INPUT).is_some() {
+        let forbidden = std::env::var_os(NO_INPUT).is_some_and(|set| !set.is_empty() && set != "0");
+        if is_ours() || forbidden {
             return;
         }
         let nothing = INPUT {
