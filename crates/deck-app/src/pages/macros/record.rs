@@ -5,7 +5,7 @@ use super::look::Words as _;
 use crate::bridge;
 use crate::services::{Input, Services, raw_input};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{ROW_INSET, icon};
+use crate::ui::{ROW_INSET, Switch, icon};
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::keys::Key;
 use deck_core::shortcut::Trigger;
@@ -15,7 +15,6 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -53,6 +52,8 @@ enum State {
         stop: Sender<Stop>,
         last: SharedString,
         count: usize,
+        /// Keeps the keys that are recorded from doing something in this window.
+        _keystrokes: Subscription,
         _updates: Task<()>,
     },
     Review(Vec<Recorded>),
@@ -80,7 +81,7 @@ impl EventEmitter<RecordEvent> for RecordPanel {}
 
 impl RecordPanel {
     /// Starts to record at once.
-    pub fn new(has_actions: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(has_actions: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             state: State::Review(Vec::new()),
             keep_waits: true,
@@ -88,11 +89,11 @@ impl RecordPanel {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         };
-        this.start(cx);
+        this.start(window, cx);
         this
     }
 
-    fn start(&mut self, cx: &mut Context<Self>) {
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         let services = Services::global(cx);
         let input = services.input.clone();
@@ -133,10 +134,19 @@ impl RecordPanel {
             }
             cx.notify();
         });
+        let handle = window.window_handle();
+        let keystrokes = cx.intercept_keystrokes(move |_, window, cx| {
+            if window.window_handle() == handle {
+                cx.stop_propagation();
+            }
+        });
+        // The button that was clicked is gone with the state it belongs to.
+        self.focus.focus(window, cx);
         self.state = State::Recording {
             stop,
             last: SharedString::default(),
             count: 0,
+            _keystrokes: keystrokes,
             _updates: updates,
         };
     }
@@ -383,176 +393,183 @@ impl Render for RecordPanel {
                 .text_color(tokens.text_tertiary)
                 .child(text)
         };
-        let content =
-            match &self.state {
-                State::Impossible(problem) => line()
+        let content = match &self.state {
+            State::Impossible(problem) => line()
+                .child(
+                    div()
+                        .id("record-problem")
+                        .role(Role::Alert)
+                        .aria_label(problem.clone())
+                        .test_support()
+                        .flex_1()
+                        .min_w(u(200.0))
+                        .flex()
+                        .flex_col()
+                        .line_height(u(20.0))
+                        .child("The keyboard and mouse cannot be recorded.")
+                        .child(
+                            div()
+                                .text_color(tokens.text_secondary)
+                                .child(problem.clone()),
+                        ),
+                )
+                .child(
+                    Button::new("record-again")
+                        .outline()
+                        .small()
+                        .words("Try again")
+                        .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                )
+                .child(close("Close", cx))
+                .into_any_element(),
+            State::Recording { last, count, .. } => {
+                let status: SharedString = match count {
+                    0 => "Press keys and click, in any window. Movement and scrolling are not \
+                              recorded."
+                        .into(),
+                    1 => format!("1 press, {last}").into(),
+                    count => format!("{count} presses, last {last}").into(),
+                };
+                line()
+                    .child(icon("circle-dot", 16.0, tokens.accent_text))
                     .child(
                         div()
-                            .id("record-problem")
-                            .role(Role::Alert)
-                            .aria_label(problem.clone())
+                            .id("recording")
+                            .role(Role::Status)
+                            .aria_label(format!("Recording. {status}"))
                             .test_support()
                             .flex_1()
                             .min_w(u(200.0))
                             .flex()
                             .flex_col()
                             .line_height(u(20.0))
-                            .child("The keyboard and mouse cannot be recorded.")
+                            .child("Recording. Press Esc to stop.")
+                            .child(div().text_color(tokens.text_secondary).child(status)),
+                    )
+                    .child(
+                        Button::new("stop-recording")
+                            .outline()
+                            .small()
+                            .icon(icon("square", 12.0, tokens.text))
+                            .words("Stop")
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, _| {
+                                this.stop(if event.is_keyboard() {
+                                    Stop::ButtonKey
+                                } else {
+                                    Stop::Click
+                                });
+                            })),
+                    )
+                    .child(close("Cancel", cx))
+                    .into_any_element()
+            }
+            State::Review(recorded) if recorded.is_empty() => line()
+                .child(div().flex_1().min_w(u(200.0)).child("Nothing was pressed."))
+                .child(
+                    Button::new("record-again")
+                        .outline()
+                        .small()
+                        .words("Record again")
+                        .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                )
+                .child(close("Close", cx))
+                .into_any_element(),
+            State::Review(recorded) => {
+                let count = self.kept().len();
+                let rows: Vec<_> = recorded
+                    .iter()
+                    .enumerate()
+                    .map(|(index, recorded)| self.render_recorded(index, recorded, window, cx))
+                    .collect();
+                let has_waits = recorded.iter().any(|recorded| is_wait(&recorded.action));
+                let take = |id: &'static str, replace: bool, cx: &mut Context<Self>| {
+                    Button::new(id)
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let actions = this.kept();
+                            if !actions.is_empty() {
+                                cx.emit(RecordEvent::Use { actions, replace });
+                            }
+                        }))
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        line()
                             .child(
                                 div()
-                                    .text_color(tokens.text_secondary)
-                                    .child(problem.clone()),
-                            ),
-                    )
-                    .child(
-                        Button::new("record-again")
-                            .outline()
-                            .small()
-                            .words("Try again")
-                            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
-                    )
-                    .child(close("Close", cx))
-                    .into_any_element(),
-                State::Recording { last, count, .. } => {
-                    let status: SharedString = match count {
-                        0 => "Press the keys and buttons, in any window.".into(),
-                        1 => format!("1 press, {last}").into(),
-                        count => format!("{count} presses, last {last}").into(),
-                    };
-                    line()
-                        .child(icon("circle-dot", 16.0, tokens.accent_text))
-                        .child(
-                            div()
-                                .id("recording")
-                                .role(Role::Status)
-                                .aria_label(format!("Recording. {status}"))
-                                .test_support()
-                                .flex_1()
-                                .min_w(u(200.0))
-                                .flex()
-                                .flex_col()
-                                .line_height(u(20.0))
-                                .child("Recording. Press Esc to stop.")
-                                .child(div().text_color(tokens.text_secondary).child(status)),
-                        )
-                        .child(
-                            Button::new("stop-recording")
-                                .outline()
-                                .small()
-                                .icon(icon("square", 12.0, tokens.text))
-                                .words("Stop")
-                                .on_click(cx.listener(|this, event: &ClickEvent, _, _| {
-                                    this.stop(if event.is_keyboard() {
-                                        Stop::ButtonKey
-                                    } else {
-                                        Stop::Click
-                                    });
-                                })),
-                        )
-                        .child(close("Cancel", cx))
-                        .into_any_element()
-                }
-                State::Review(recorded) if recorded.is_empty() => line()
-                    .child(div().flex_1().min_w(u(200.0)).child("Nothing was pressed."))
-                    .child(
-                        Button::new("record-again")
-                            .outline()
-                            .small()
-                            .words("Record again")
-                            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
-                    )
-                    .child(close("Close", cx))
-                    .into_any_element(),
-                State::Review(recorded) => {
-                    let count = self.kept().len();
-                    let rows: Vec<_> = recorded
-                        .iter()
-                        .enumerate()
-                        .map(|(index, recorded)| self.render_recorded(index, recorded, window, cx))
-                        .collect();
-                    let has_waits = recorded.iter().any(|recorded| is_wait(&recorded.action));
-                    let take = |id: &'static str, replace: bool, cx: &mut Context<Self>| {
-                        Button::new(id)
-                            .small()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let actions = this.kept();
-                                if !actions.is_empty() {
-                                    cx.emit(RecordEvent::Use { actions, replace });
-                                }
-                            }))
-                    };
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            line()
-                                .child(
+                                    .flex_1()
+                                    .min_w(u(160.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child("Recorded")
+                                    .child(quiet(
+                                        "Keys and clicks are recorded, not movement or scrolling. \
+                                              Leave out what does not belong."
+                                            .into(),
+                                    )),
+                            )
+                            .when(has_waits, |this| {
+                                this.child(
                                     div()
-                                        .flex_1()
-                                        .min_w(u(160.0))
                                         .flex()
-                                        .flex_col()
-                                        .child("Recorded")
-                                        .child(quiet("Leave out what does not belong.".into())),
+                                        .items_center()
+                                        .gap(u(8.0))
+                                        .child("Keep waits")
+                                        .child(
+                                            Switch::new("keep-waits")
+                                                .small()
+                                                .checked(self.keep_waits)
+                                                .accessibility_label("Keep waits")
+                                                .on_click(cx.listener(
+                                                    |this, keep: &bool, _, cx| {
+                                                        this.keep_waits = *keep;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
                                 )
-                                .when(has_waits, |this| {
-                                    this.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(u(8.0))
-                                            .child("Keep waits")
-                                            .child(
-                                                Switch::new("keep-waits")
-                                                    .small()
-                                                    .checked(self.keep_waits)
-                                                    .accessibility_label("Keep waits")
-                                                    .on_click(cx.listener(
-                                                        |this, keep: &bool, _, cx| {
-                                                            this.keep_waits = *keep;
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("recorded-list")
-                                .role(Role::List)
-                                .aria_label("Recorded actions")
-                                .max_h(u(320.0))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .flex()
-                                .flex_col()
-                                .children(rows),
-                        )
-                        .child(
-                            line()
-                                .child(div().flex_1().child(quiet(
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("recorded-list")
+                            .role(Role::List)
+                            .aria_label("Recorded actions")
+                            .max_h(u(320.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .flex()
+                            .flex_col()
+                            .children(rows),
+                    )
+                    .child(
+                        line()
+                            .child(
+                                div().flex_1().child(quiet(
                                     format!("{count} of {} kept", recorded.len()).into(),
-                                )))
-                                .child(close("Discard", cx))
-                                .when(self.has_actions, |this| {
-                                    this.child(
-                                        take("replace-actions", true, cx)
-                                            .outline()
-                                            .words("Replace all actions"),
-                                    )
-                                })
-                                .child(take("use-recording", false, cx).primary().words(
-                                    if self.has_actions {
-                                        "Add to the end"
-                                    } else {
-                                        "Use these actions"
-                                    },
                                 )),
-                        )
-                        .into_any_element()
-                }
-            };
+                            )
+                            .child(close("Discard", cx))
+                            .when(self.has_actions, |this| {
+                                this.child(
+                                    take("replace-actions", true, cx)
+                                        .outline()
+                                        .words("Replace all actions"),
+                                )
+                            })
+                            .child(take("use-recording", false, cx).primary().words(
+                                if self.has_actions {
+                                    "Add to the end"
+                                } else {
+                                    "Use these actions"
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            }
+        };
         div()
             .track_focus(&self.focus)
             .rounded(px(crate::theme::radius::CONTROL))

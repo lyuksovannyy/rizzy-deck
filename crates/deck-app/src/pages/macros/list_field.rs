@@ -42,10 +42,13 @@ pub struct ListField {
     /// Waits for the user to change to the application meant.
     waiting: Option<Task<()>>,
     problem: Option<SharedString>,
+    /// Whether it stands at the right end of a row.
+    at_end: bool,
 }
 
 impl EventEmitter<ListChanged> for ListField {}
 
+const EVERYONE_ELSE: &str = "Everyone else";
 const NEXT_WINDOW: &str = "\u{0}next window";
 
 impl ListField {
@@ -59,12 +62,10 @@ impl ListField {
         cx: &mut Context<Self>,
     ) -> Self {
         let typed = cx.new(|cx| InputState::new(window, cx).placeholder("Add, then press Enter"));
-        cx.subscribe_in(&typed, window, |this, typed, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let text = typed.read(cx).value().to_string();
-                if !text.is_empty() {
-                    typed.update(cx, |typed, cx| typed.set_value("", window, cx));
-                    this.entries.push(text);
+        cx.subscribe_in(&typed, window, |this, _, event, window, cx| {
+            // Leaving the field takes the text as well, which would be lost otherwise.
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                if this.take_typed(window, cx).is_some() {
                     this.changed(cx);
                 }
             }
@@ -79,7 +80,33 @@ impl ListField {
             picker: None,
             waiting: None,
             problem: None,
+            at_end: false,
         }
+    }
+
+    /// Aligns it with the right end of the row it is in.
+    #[must_use]
+    pub fn at_end(mut self) -> Self {
+        self.at_end = true;
+        self
+    }
+
+    /// Adds what is typed and not added yet. Returns the entries then, without an event, or `None`
+    /// if nothing was typed.
+    pub fn take_typed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<String>> {
+        let text = self.typed.read(cx).value().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        self.typed
+            .update(cx, |typed, cx| typed.set_value("", window, cx));
+        self.entries.push(text);
+        cx.notify();
+        Some(self.entries.clone())
     }
 
     /// Shows other entries, without an event.
@@ -146,12 +173,16 @@ impl ListField {
         }
         self.problem = None;
         let first = self.fixed_choices();
+        let note = match self.kind {
+            ListKind::MicRules => {
+                "Or type a process name. \u{201c}!\u{201d} in front silences it, as in pushie."
+            }
+            _ => "Or type a process name. * stands for any text.",
+        };
         let picker = cx.new(|cx| {
             Picker::new("Search apps", first.clone(), window, cx)
                 .with_free_text("Add")
-                .with_note(Some(
-                    "Or type a process name. * stands for any text.".into(),
-                ))
+                .with_note(Some(note.into()))
         });
         cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
             this.picker = None;
@@ -170,7 +201,11 @@ impl ListField {
             let found = found.await;
             // Fails when the list was closed meanwhile.
             let _ = list.update(cx, |list, cx| {
-                list.set_choices(first.into_iter().chain(found).collect(), cx);
+                list.set_choices(first.into_iter().chain(found.choices).collect(), cx);
+                if let Some(problem) = found.problem {
+                    let problem = super::editor::sentence(&problem);
+                    list.set_note(format!("Open windows are not listed. {problem} {note}"), cx);
+                }
             });
         })
         .detach();
@@ -187,7 +222,7 @@ impl ListField {
         if self.kind == ListKind::MicRules {
             choices.push(Choice {
                 id: "all".into(),
-                title: "Everyone else".into(),
+                title: EVERYONE_ELSE.into(),
                 detail: "all".into(),
                 icon: "users".into(),
                 ..Default::default()
@@ -222,7 +257,7 @@ impl ListField {
         let entry = self.entries[index].clone();
         let is_silent = entry.starts_with('!');
         let name = SharedString::from(match (self.kind, bare(&entry)) {
-            (ListKind::MicRules, "all") => "Everyone else".to_owned(),
+            (ListKind::MicRules, "all") => EVERYONE_ELSE.to_owned(),
             (ListKind::MicRules, name) => name.to_owned(),
             _ => entry.clone(),
         });
@@ -238,23 +273,32 @@ impl ListField {
             .pl(u(8.0))
             .rounded(px(radius::SMALL))
             .bg(tokens.keycap)
+            .child(div().min_w_0().truncate().child(name.clone()))
             .when(self.kind == ListKind::MicRules, |this| {
-                let (name, label, color) = if is_silent {
-                    ("mic-off", "gets silence", tokens.text_tertiary)
-                } else {
-                    ("mic", "hears you", tokens.accent_text)
+                let is_all = name.as_ref() == EVERYONE_ELSE;
+                let (icon_name, label, tooltip) = match (is_silent, is_all) {
+                    (true, true) => ("mic-off", "Silent", "Let everyone else hear you"),
+                    (true, false) => ("mic-off", "Silent", "Let this app hear you"),
+                    (false, true) => ("mic", "Hears you", "Silence everyone else"),
+                    (false, false) => ("mic", "Hears you", "Silence this app"),
                 };
-                this.pl(u(2.0)).child(
+                let (color, text_color) = if is_silent {
+                    (tokens.text_secondary, tokens.text_secondary)
+                } else {
+                    (tokens.accent_text, tokens.accent_text)
+                };
+                this.child(
                     Button::new(("flip", index))
                         .ghost()
                         .xsmall()
-                        .icon(icon(name, 12.0, color))
+                        .icon(icon(icon_name, 12.0, color))
+                        .text_color(text_color)
                         .words(label)
-                        .tooltip("Change")
+                        .accessibility_label(format!("{name}: {label}. {tooltip}"))
+                        .tooltip(tooltip)
                         .on_click(cx.listener(move |this, _, _, cx| this.flip(index, cx))),
                 )
             })
-            .child(div().min_w_0().truncate().child(name.clone()))
             .child(
                 Button::new(("remove", index))
                     .ghost()
@@ -326,6 +370,8 @@ impl Render for ListField {
                     .xsmall()
                     .icon(icon("plus", 12.0, tokens.text_secondary))
                     .words("Add app")
+                    // Its text ends where the row does.
+                    .mr(u(if self.at_end { -4.0 } else { 0.0 }))
                     .accessibility_label(format!("Add an app to {}", self.label)),
                 self.picker.clone(),
                 move |open, window, cx| {
@@ -349,13 +395,14 @@ impl Render for ListField {
                     .min_h(u(24.0))
                     .flex()
                     .flex_wrap()
+                    .when(self.at_end, |this| this.justify_end())
                     .items_center()
                     .gap(u(4.0))
                     .when(is_empty && !self.empty.is_empty(), |this| {
                         this.child(
                             div()
                                 .mr(u(4.0))
-                                .text_color(tokens.text_tertiary)
+                                .text_color(tokens.text_secondary)
                                 .child(self.empty.clone()),
                         )
                     })

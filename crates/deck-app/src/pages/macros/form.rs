@@ -6,7 +6,7 @@ use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use crate::keys;
 use crate::services::{Input as InputService, Services};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{Keycaps, Segmented, icon, number};
+use crate::ui::{Keycaps, Segmented, Switch, icon, number};
 use deck_core::keys::{Key, Modifiers, MouseButton as Button_};
 use deck_core::platform::Platform;
 use deck_core::serde_json::{self, Value, json};
@@ -14,13 +14,10 @@ use deck_core::shortcut::{Shortcut, Trigger};
 use deck_hotkeys::{HotkeyState, RawEvent};
 use deck_macros::{Action, ActionKind, FieldInfo, FieldKind, MacroId, MoveTarget, RepeatCount};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{
-    Input, InputEvent, InputState, NumberInput, Textarea, TextareaState,
-};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -55,15 +52,28 @@ struct Field {
     control: Control,
 }
 
-/// Waits for a key.
+/// How long the window's own press of a key that was captured may come after the raw events said
+/// that the key is up again.
+const LATE_PRESS: Duration = Duration::from_millis(100);
+/// How long to keep the window's presses back when the raw events never say that the key is up.
+const LOST_RELEASE: Duration = Duration::from_secs(3);
+
+/// Waits for a key, and then for its end: the raw events are faster than the window, whose press
+/// would otherwise do something here.
 struct Capture {
     /// The modifiers held so far.
     held: Vec<Key>,
     /// Whether the keys come from the whole system and those of the window do not count.
     is_global: bool,
+    /// The key that was pressed. The window's presses are kept back until it is up again.
+    taken: Option<Key>,
+    /// Whether the window's press of it has come.
+    is_seen: bool,
+    is_up: bool,
     _keystrokes: Subscription,
     _blur: Subscription,
     _events: Option<Task<()>>,
+    _end: Option<Task<()>>,
 }
 
 /// Edits one action.
@@ -79,6 +89,8 @@ pub struct ActionForm {
     capture_focus: FocusHandle,
     /// The seconds left until the position of the pointer is read, and what counts them.
     pointer: Option<(u32, Task<()>)>,
+    /// Whether the field for the arguments of a command is shown while it is empty.
+    shows_arguments: bool,
 }
 
 impl EventEmitter<FormChanged> for ActionForm {}
@@ -98,8 +110,9 @@ impl ActionForm {
             errors: HashMap::new(),
             picker: None,
             capture: None,
-            capture_focus: cx.focus_handle(),
+            capture_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             pointer: None,
+            shows_arguments: false,
         };
         this.build(window, cx);
         this
@@ -113,7 +126,25 @@ impl ActionForm {
 
     /// Whether it waits for a key.
     pub fn is_capturing(&self) -> bool {
-        self.capture.is_some()
+        (self.capture.as_ref()).is_some_and(|capture| capture.taken.is_none())
+    }
+
+    /// Takes over what is typed but not confirmed yet, before the form goes away. Returns the
+    /// action with it, without an event, or `None` if there is nothing of the kind.
+    pub fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Action> {
+        let mut action = None;
+        for field in &self.fields {
+            if let Control::List(list) = &field.control
+                && let Some(entries) = list.update(cx, |list, cx| list.take_typed(window, cx))
+            {
+                let current = action.as_ref().unwrap_or(&self.action);
+                action = current.with_field(field.info.key, json!(entries)).ok();
+            }
+        }
+        if let Some(action) = &action {
+            self.action.clone_from(action);
+        }
+        action
     }
 
     /// Shows the action as it was changed elsewhere.
@@ -158,18 +189,7 @@ impl ActionForm {
         };
         match info.kind {
             FieldKind::Integer { .. } | FieldKind::Number { .. } | FieldKind::RepeatCount => {
-                let (min, max, step) = match info.kind {
-                    FieldKind::Integer { min, max, .. } => (min as f64, max as f64, 1.0),
-                    FieldKind::Number { min, max, step } => (min, max, step),
-                    _ => (1.0, f64::from(u32::MAX), 1.0),
-                };
-                let field = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .default_value(text)
-                        .min(min)
-                        .max(max)
-                        .step(step)
-                });
+                let field = cx.new(|cx| InputState::new(window, cx).default_value(text));
                 Self::watch(&field, info, window, cx);
                 Control::Line(field)
             }
@@ -246,7 +266,11 @@ impl ActionForm {
                 String::new()
             }
             Some(Value::String(text)) => text,
-            Some(Value::Number(value)) => value.as_f64().map(number).unwrap_or_default(),
+            Some(Value::Number(value)) => {
+                let factor = if is_percent(info) { 100.0 } else { 1.0 };
+                let value = value.as_f64().map(|value| number(value * factor));
+                value.unwrap_or_default()
+            }
             Some(value) if info.kind == FieldKind::Json => {
                 serde_json::to_string_pretty(&value).unwrap_or_default()
             }
@@ -392,15 +416,30 @@ impl ActionForm {
         self.capture = Some(Capture {
             held: Vec::new(),
             is_global: events.is_some(),
+            taken: None,
+            is_seen: false,
+            is_up: false,
             _keystrokes: keystrokes,
             _blur: blur,
             _events: events,
+            _end: None,
         });
         cx.notify();
     }
 
+    /// Ends the capture after a while, whatever happens.
+    fn end_capture_after(&mut self, time: Duration, cx: &mut Context<Self>) {
+        if let Some(capture) = &mut self.capture {
+            capture._end = Some(cx.spawn(async move |form, cx| {
+                cx.background_executor().timer(time).await;
+                // Fails when the form is gone.
+                let _ = form.update(cx, |form, cx| form.stop_capture(cx));
+            }));
+        }
+    }
+
     /// Stops waiting for a key.
-    fn stop_capture(&mut self, cx: &mut Context<Self>) {
+    pub fn stop_capture(&mut self, cx: &mut Context<Self>) {
         self.capture = None;
         cx.notify();
     }
@@ -411,7 +450,14 @@ impl ActionForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if (self.capture.as_ref()).is_none_or(|capture| capture.is_global) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        if capture.is_global {
+            capture.is_seen = true;
+            if capture.taken.is_some() && capture.is_up {
+                self.stop_capture(cx);
+            }
             return;
         }
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
@@ -419,6 +465,8 @@ impl ActionForm {
         } else if let Some(shortcut) = keys::shortcut_of(keystroke)
             && let Trigger::Key(key) = shortcut.trigger
         {
+            // The window's press was the one that is taken.
+            self.stop_capture(cx);
             self.captured(key, shortcut.modifiers, window, cx);
         }
     }
@@ -427,6 +475,17 @@ impl ActionForm {
         let (Some(capture), Trigger::Key(key)) = (&mut self.capture, event.input) else {
             return;
         };
+        if let Some(taken) = capture.taken {
+            if key == taken && event.state == HotkeyState::Released {
+                capture.is_up = true;
+                if capture.is_seen {
+                    self.stop_capture(cx);
+                } else {
+                    self.end_capture_after(LATE_PRESS, cx);
+                }
+            }
+            return;
+        }
         let modifiers = |held: &[Key]| {
             let held = held.iter().filter_map(|key| key.as_modifier());
             held.fold(Modifiers::NONE, Modifiers::union)
@@ -435,9 +494,10 @@ impl ActionForm {
             HotkeyState::Pressed if key.as_modifier().is_some() => capture.held.push(key),
             HotkeyState::Pressed => {
                 let modifiers = modifiers(&capture.held);
-                if key == Key::Escape && modifiers.is_empty() {
-                    self.stop_capture(cx);
-                } else {
+                capture.taken = Some(key);
+                self.end_capture_after(LOST_RELEASE, cx);
+                cx.notify();
+                if key != Key::Escape || !modifiers.is_empty() {
                     self.captured(key, modifiers, window, cx);
                 }
             }
@@ -445,6 +505,7 @@ impl ActionForm {
             HotkeyState::Released if capture.held.contains(&key) => {
                 capture.held.retain(|held| *held != key);
                 let modifiers = modifiers(&capture.held);
+                self.stop_capture(cx);
                 self.captured(key, modifiers, window, cx);
             }
             HotkeyState::Released => {}
@@ -458,7 +519,6 @@ impl ActionForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.capture = None;
         let action = match &self.action {
             Action::KeyTap { hold_ms, .. } => Action::KeyTap {
                 key,
@@ -637,15 +697,16 @@ impl ActionForm {
                     if is_endless {
                         div().into_any_element()
                     } else {
-                        number_field(info, state, "").into_any_element()
+                        number_field(info, state, "", cx).into_any_element()
                     },
                 ])
             }
             (FieldKind::Integer { unit, .. }, Control::Line(state)) => {
-                number_field(info, state, unit).into_any_element()
+                number_field(info, state, unit, cx).into_any_element()
             }
             (FieldKind::Number { .. }, Control::Line(state)) => {
-                number_field(info, state, "").into_any_element()
+                let unit = if is_percent(info) { "%" } else { "" };
+                number_field(info, state, unit, cx).into_any_element()
             }
             (_, Control::Line(state)) => div()
                 .flex()
@@ -696,10 +757,17 @@ impl ActionForm {
                 row_of(all.map(|modifier| {
                     let label = modifier.display_for(Platform::current());
                     let is_on = held.contains(modifier);
+                    let text = if is_on {
+                        tokens.text
+                    } else {
+                        tokens.text_secondary
+                    };
                     Button::new(SharedString::from(label.clone()))
                         .outline()
                         .small()
                         .words(label)
+                        .text_color(text)
+                        .selected(is_on)
                         .toggled(is_on)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut held = held;
@@ -723,7 +791,6 @@ impl ActionForm {
                 self.render_menu(info, label.into(), options.collect(), cx)
             }
             (FieldKind::Toggle, _) => Switch::new(key)
-                .small()
                 .checked(value.as_ref().and_then(Value::as_bool).unwrap_or_default())
                 .accessibility_label(info.title)
                 .on_click(cx.listener(move |this, on: &bool, window, cx| {
@@ -753,9 +820,10 @@ impl ActionForm {
                         ))
                         .into_any_element()
                 } else {
-                    let label = selected.map_or("", |index| options[index].1);
+                    let label = selected.map_or("", |index| option_label(options[index]));
                     let options = options.iter();
-                    let options = options.map(|(value, label)| (json!(value), (*label).into()));
+                    let options =
+                        options.map(|option| (json!(option.0), option_label(*option).into()));
                     let menu = self.render_menu(info, label.into(), options.collect(), cx);
                     if self.action.kind() == ActionKind::MouseMove {
                         row_of([menu, self.render_pointer(cx)])
@@ -769,7 +837,7 @@ impl ActionForm {
                 let label = match Services::global(cx).commands.get(id) {
                     Some(command) => command.title,
                     None if id.is_empty() => "Choose a command".to_owned(),
-                    None => id.to_owned(),
+                    None => "Unknown command".to_owned(),
                 };
                 let button = Button::new("choose-command")
                     .outline()
@@ -895,19 +963,71 @@ impl ActionForm {
         div().flex().child(menu).into_any_element()
     }
 
+    /// Whether the command that is chosen is known to have no arguments.
+    fn takes_nothing(&self) -> bool {
+        let Action::InvokeCommand(invocation) = &self.action else {
+            return false;
+        };
+        let id = invocation.command.as_str();
+        id.is_empty()
+            || id == "macros.stop_all"
+            || ["macros.run.", "appearance.", "palette.", "window.", "app."]
+                .iter()
+                .any(|prefix| id.starts_with(prefix))
+            || (id.ends_with(".open") && id != crate::commands::OPEN_SETTINGS)
+    }
+
+    fn render_add_arguments(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = Button::new("add-arguments")
+            .ghost()
+            .small()
+            .icon(icon("plus", 14.0, cx.tokens().text_secondary))
+            .words("Add arguments")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.shows_arguments = true;
+                let field = this.fields.iter().find_map(|field| match &field.control {
+                    Control::Area(area) if field.info.kind == FieldKind::Json => Some(area.clone()),
+                    _ => None,
+                });
+                if let Some(field) = field {
+                    // It is drawn first.
+                    window.defer(cx, move |window, cx| {
+                        field.update(cx, |field, cx| field.focus(window, cx));
+                    });
+                }
+                cx.notify();
+            }));
+        div().flex().child(button).into_any_element()
+    }
+
     fn render_pointer(&self, cx: &mut Context<Self>) -> AnyElement {
         if matches!(self.action, Action::MouseMove(MoveTarget::Relative { .. })) {
             return div().into_any_element();
         }
-        let label = match &self.pointer {
-            Some((seconds, _)) => format!("Put the pointer there: {seconds}").into(),
-            None => SharedString::from("Use the pointer\u{2019}s position"),
-        };
+        if let Some((seconds, _)) = &self.pointer {
+            let text = format!("Move the pointer there. Reading in {seconds}");
+            return row_of([
+                div()
+                    .id("pointer-status")
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .test_support()
+                    .text_color(cx.tokens().text_secondary)
+                    .child(text)
+                    .into_any_element(),
+                Button::new("cancel-pointer")
+                    .outline()
+                    .small()
+                    .words("Cancel")
+                    .on_click(cx.listener(|this, _, window, cx| this.capture_pointer(window, cx)))
+                    .into_any_element(),
+            ]);
+        }
         Button::new("capture-pointer")
             .outline()
             .small()
             .icon(icon("crosshair", 14.0, cx.tokens().text_secondary))
-            .words(label)
+            .words("Use the pointer\u{2019}s position")
             .tooltip("Reads the position 3 seconds after the click")
             .on_click(cx.listener(|this, _, window, cx| this.capture_pointer(window, cx)))
             .into_any_element()
@@ -995,7 +1115,7 @@ impl Render for ActionForm {
         }
         for field in &self.fields {
             let info = field.info;
-            let (mut title, mut description) = (info.title, info.description);
+            let (mut title, mut description) = (info.title, description_of(info));
             if let Some((_, is_random)) = random {
                 description = "";
                 match (info.key, is_random) {
@@ -1004,8 +1124,15 @@ impl Render for ActionForm {
                     _ => {}
                 }
             }
-            if info.kind == FieldKind::MicRuleList {
-                description = MIC_RULES;
+            if info.kind == FieldKind::Json && self.action.field(info.key).is_none() {
+                if self.takes_nothing() {
+                    continue;
+                }
+                if !self.shows_arguments && !self.errors.contains_key(info.key) {
+                    let button = self.render_add_arguments(cx);
+                    rows.push(self.render_row("".into(), "".into(), info.key, button, cx));
+                    continue;
+                }
             }
             let control = self.render_field(field, cx);
             rows.push(self.render_row(title.into(), description.into(), info.key, control, cx));
@@ -1021,9 +1148,34 @@ impl Render for ActionForm {
     }
 }
 
-const MIC_RULES: &str = "Everyone hears you unless a rule says otherwise. As in pushie, \
-    \u{201c}discord\u{201d} hears you, \u{201c}!discord\u{201d} gets silence, and \
-    \u{201c}!all\u{201d} silences everyone without a rule. Click the microphone of a rule to turn it around.";
+/// What to say about a field: what the catalog says, in the words and units of this form.
+fn description_of(info: &FieldInfo) -> &'static str {
+    match (info.kind, info.key) {
+        (FieldKind::MicRuleList, _) => {
+            "Everyone hears you unless a rule silences them. Click \u{201c}Hears you\u{201d} or \
+             \u{201c}Silent\u{201d} to change a rule."
+        }
+        (FieldKind::Json, _) => {
+            "Extra values for the command, written as JSON, for example {\"id\": \"intro\"}"
+        }
+        (_, "volume") => "100 is unchanged.",
+        (_, "x") if is_percent(info) => "0 is left, 100 is right.",
+        (_, "y") if is_percent(info) => "0 is top, 100 is bottom.",
+        _ => info.description,
+    }
+}
+
+fn option_label((value, label): (&'static str, &'static str)) -> &'static str {
+    match value {
+        "fraction" => "Percent of the display",
+        _ => label,
+    }
+}
+
+/// Whether the action has a part of something, which people know as a percentage.
+fn is_percent(info: &FieldInfo) -> bool {
+    matches!(info.kind, FieldKind::Number { min, max, .. } if min == 0.0 && max <= 2.0)
+}
 
 /// Controls next to each other, and below where there is no room.
 fn row_of(controls: impl IntoIterator<Item = AnyElement>) -> AnyElement {
@@ -1040,14 +1192,19 @@ fn number_field(
     info: &'static FieldInfo,
     state: &Entity<InputState>,
     unit: &'static str,
+    cx: &App,
 ) -> impl IntoElement + use<> {
-    div().w(u(128.0)).child(
-        NumberInput::new(state)
+    let unit_color = cx.tokens().text_tertiary;
+    div().w(u(112.0)).child(
+        Input::new(state)
+            .id(info.key)
             .text_size(u(text::BODY))
             .small()
-            .stepper(false)
-            .accessibility_label(info.title)
-            .when(!unit.is_empty(), |this| this.suffix(unit)),
+            .aria_label(info.title)
+            .when(!unit.is_empty(), |this| {
+                let label = div().text_size(u(text::BODY)).text_color(unit_color);
+                this.suffix(label.child(unit))
+            }),
     )
 }
 
@@ -1079,6 +1236,21 @@ fn parse(info: &FieldInfo, text: &str) -> Result<Value, String> {
             }
             let limits = format!("Enter a whole number from {min} to {max} {unit}");
             let value: i64 = trimmed.parse().map_err(|_| sentence(&limits))?;
+            (min..=max)
+                .contains(&value)
+                .then(|| json!(value))
+                .ok_or_else(|| sentence(&limits))
+        }
+        FieldKind::Number { min, max, .. } if is_percent(info) => {
+            let limits = format!("Enter a percentage from {} to {}", min * 100.0, max * 100.0);
+            let value: f64 = (trimmed
+                .trim_end_matches('%')
+                .trim_end()
+                .replace(',', ".")
+                .parse())
+            .map_err(|_| sentence(&limits))?;
+            // Without the noise of a division by 100.
+            let value = (value * 10_000.0).round() / 1_000_000.0;
             (min..=max)
                 .contains(&value)
                 .then(|| json!(value))
@@ -1197,8 +1369,11 @@ mod tests {
             Ok(Value::Null)
         );
         let volume = field(ActionKind::MicRules, "volume");
-        assert_eq!(parse(volume, "0,5"), Ok(json!(0.5)));
-        assert!(parse(volume, "nan").is_err() && parse(volume, "3").is_err());
+        assert_eq!(parse(volume, "55"), Ok(json!(0.55)));
+        assert_eq!(parse(volume, "12,5 %"), Ok(json!(0.125)));
+        assert!(parse(volume, "nan").is_err() && parse(volume, "201").is_err());
+        let notches = field(ActionKind::Scroll, "dy");
+        assert_eq!(parse(notches, "-0,5"), Ok(json!(-0.5)));
         let times = field(ActionKind::Repeat, "count");
         assert!(parse(times, "0").is_err());
         assert_eq!(parse(times, "3"), Ok(json!(3)));

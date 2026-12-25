@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 
 /// How long typing must rest before it is saved.
 const TYPING_PAUSE: Duration = Duration::from_millis(600);
+/// How long to wait before trying again what could not be written. It doubles each time, up to
+/// [`RETRY_MOST`].
+const RETRY_FIRST: Duration = Duration::from_secs(2);
+const RETRY_MOST: Duration = Duration::from_secs(60);
 /// How long quitting waits for the last changes.
 const QUIT_LIMIT: Duration = Duration::from_secs(3);
 
@@ -192,51 +196,60 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn run(jobs: &Receiver<Job>, pending: &Pending, macros: &Macros, written: &Bus<Written>) {
-    let write = |id: MacroId| {
-        let Some((number, change)) = lock(pending).get(&id).cloned() else {
-            return;
+    // Whether it is on the disk.
+    let write = |id: &MacroId| {
+        let Some((number, change)) = lock(pending).get(id).cloned() else {
+            return true;
         };
         let result = match change {
             Some(makro) => macros.save(makro),
-            None => macros.delete(&id).map(drop),
+            None => macros.delete(id).map(drop),
         };
-        if result.is_ok() {
+        let is_written = result.is_ok();
+        if is_written {
             let mut pending = lock(pending);
-            if pending
-                .get(&id)
-                .is_some_and(|(latest, _)| *latest == number)
-            {
-                pending.remove(&id);
+            if pending.get(id).is_some_and(|(latest, _)| *latest == number) {
+                pending.remove(id);
             }
         }
         let error = result.err().map(|error| error.to_string());
-        written.publish(Written { id, error });
+        written.publish(Written {
+            id: id.clone(),
+            error,
+        });
+        is_written
     };
-    let mut waiting: HashMap<MacroId, Instant> = HashMap::new();
+    // When to write what, and how often that has failed.
+    let mut waiting: HashMap<MacroId, (Instant, u32)> = HashMap::new();
     loop {
-        let next = match waiting.values().min() {
-            Some(due) => jobs.recv_deadline(*due),
+        let next = match waiting.values().map(|(due, _)| *due).min() {
+            Some(due) => jobs.recv_deadline(due),
             None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let mut flush = None;
         let mut end = false;
         match next {
             Ok(Job::Write { id, due }) => {
-                waiting.insert(id, due);
+                waiting.insert(id, (due, 0));
             }
             Ok(Job::Flush(done)) => flush = Some(done),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => end = true,
         }
         let now = Instant::now();
-        let all = end || flush.is_some();
-        waiting.retain(|id, due| {
-            let is_due = all || *due <= now;
-            if is_due {
-                write(id.clone());
+        let due: Vec<MacroId> = if end || flush.is_some() {
+            // Everything, whether or not its time has come.
+            lock(pending).keys().cloned().collect()
+        } else {
+            let due = waiting.iter().filter(|(_, (due, _))| *due <= now);
+            due.map(|(id, _)| id.clone()).collect()
+        };
+        for id in due {
+            let failures = waiting.remove(&id).map_or(0, |(_, failures)| failures);
+            if !write(&id) {
+                waiting.insert(id, (Instant::now() + pause(failures), failures + 1));
             }
-            !is_due
-        });
+        }
         if let Some(done) = flush {
             // Fails when the one who asked has given up.
             let _ = done.send(());
@@ -245,6 +258,13 @@ fn run(jobs: &Receiver<Job>, pending: &Pending, macros: &Macros, written: &Bus<W
             break;
         }
     }
+}
+
+/// How long to wait after a macro could not be written, when that has failed this often before.
+fn pause(failures: u32) -> Duration {
+    RETRY_FIRST
+        .saturating_mul(2_u32.saturating_pow(failures))
+        .min(RETRY_MOST)
 }
 
 #[cfg(test)]
@@ -306,11 +326,42 @@ mod tests {
         assert!(writer.flush(Duration::from_secs(20)));
         assert!(written.try_iter().any(|written| written.error.is_some()));
         writer.overlay(&mut seen);
-        assert_eq!(seen, [makro]);
+        assert_eq!(seen, [makro.clone()]);
+        // A flush tries all of it again, which is the last chance when the application quits.
+        let other = Macro::new("B");
+        writer.save(other.clone(), false);
+        assert!(writer.flush(Duration::from_secs(20)));
+        let failed: Vec<_> = written.try_iter().map(|written| written.id).collect();
+        assert!(failed.contains(&makro.id) && failed.contains(&other.id));
         std::fs::remove_file(&files).unwrap();
         std::fs::rename(&place, &files).unwrap();
-        writer.retry();
         assert!(writer.flush(Duration::from_secs(20)));
-        assert_eq!(names(), ["Ab"]);
+        assert_eq!(names(), ["Ab", "B"]);
+        let mut rest = Vec::new();
+        writer.overlay(&mut rest);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn what_failed_is_tried_again_by_itself() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let macros = app.services.macros.clone();
+        let writer = Writer::start(macros.clone());
+        let written = writer.subscribe();
+        let files = app.services.paths.data_subdir("macros").unwrap();
+        std::fs::remove_dir(&files).unwrap();
+        std::fs::write(&files, "in the way").unwrap();
+        writer.save(Macro::new("A"), false);
+        let patience = Duration::from_secs(20);
+        assert!(written.recv_timeout(patience).unwrap().error.is_some());
+        std::fs::remove_file(&files).unwrap();
+        // Nobody asks.
+        assert_eq!(written.recv_timeout(patience).unwrap().error, None);
+        assert_eq!(macros.list().len(), 1);
+
+        assert_eq!(pause(0), RETRY_FIRST);
+        assert_eq!(pause(1), RETRY_FIRST * 2);
+        assert_eq!(pause(1000), RETRY_MOST);
     }
 }

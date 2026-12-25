@@ -13,7 +13,7 @@ use gpui_kit::*;
 use std::ops::Range;
 
 /// How wide the list is, in design pixels.
-const WIDTH: f32 = 304.0;
+const WIDTH: f32 = 344.0;
 /// How high its rows may get together.
 const MAX_HEIGHT: f32 = 288.0;
 const ROW: f32 = 32.0;
@@ -134,6 +134,12 @@ impl Picker {
     pub fn with_note(mut self, note: Option<SharedString>) -> Self {
         self.note = note;
         self
+    }
+
+    /// Changes the quiet line at the bottom.
+    pub fn set_note(&mut self, note: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.note = Some(note.into());
+        cx.notify();
     }
 
     /// Replaces the entries, such as when a slow list has arrived.
@@ -353,6 +359,10 @@ impl Render for Picker {
             .children(self.note.clone().map(|note| {
                 div()
                     .flex_none()
+                    .id("note")
+                    .role(Role::Label)
+                    .aria_label(note.clone())
+                    .test_support()
                     .border_t_1()
                     .border_color(tokens.separator)
                     .px(u(ROW_INSET + 4.0))

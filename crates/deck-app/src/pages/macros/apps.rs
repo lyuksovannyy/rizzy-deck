@@ -25,9 +25,16 @@ pub fn is_own(window: &FocusedWindow) -> bool {
     window.pid == Some(std::process::id()) || window.app_id == APP_ID
 }
 
-/// The applications that have a window or make a sound. Asks the desktop, so not on the main
-/// thread.
-pub fn running(services: &Services) -> Vec<Choice> {
+/// The applications that are running.
+pub struct Running {
+    /// Those that have a window or make a sound.
+    pub choices: Vec<Choice>,
+    /// Why those with a window are missing.
+    pub problem: Option<String>,
+}
+
+/// The applications that are running. Asks the desktop, so not on the main thread.
+pub fn running(services: &Services) -> Running {
     let mut choices: Vec<Choice> = Vec::new();
     let mut add = |id: String, detail: String, icon: &'static str, section: &'static str| {
         let known = |choice: &Choice| choice.id.eq_ignore_ascii_case(&id);
@@ -41,10 +48,10 @@ pub fn running(services: &Services) -> Vec<Choice> {
             });
         }
     };
-    let windows = services.input.windows().unwrap_or_else(|error| {
-        log::info!("the open windows are not known: {error}");
-        Vec::new()
-    });
+    let (windows, problem) = match services.input.windows() {
+        Ok(windows) => (windows, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
     for window in &windows {
         if let Some(name) = name_of(window).filter(|_| !is_own(window)) {
             add(name, window.title.clone(), "app-window", "Open windows");
@@ -72,7 +79,7 @@ pub fn running(services: &Services) -> Vec<Choice> {
         let place = |choice: &Choice| choice.section != "Open windows";
         (place(a), a.title.to_lowercase()).cmp(&(place(b), b.title.to_lowercase()))
     });
-    choices
+    Running { choices, problem }
 }
 
 #[cfg(test)]

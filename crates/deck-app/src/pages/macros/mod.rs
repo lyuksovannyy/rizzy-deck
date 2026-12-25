@@ -26,28 +26,35 @@ use crate::mod_key;
 use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, Keycaps, PageScaffold, ROW_INSET, icon};
+use crate::ui::{EmptyState, Keycaps, PageScaffold, ROW_INSET, Switch, icon};
+use deck_core::platform::Platform;
 use deck_macros::{
     ActiveMacro, AppFilter, ImportReport, Macro, MacroEvent, MacroId, Phase, TriggerMode, pushie,
 };
-use editor::{DragLabel, EditorEvent};
+use editor::{DragLabel, EditorEvent, drop_mark, mode_text};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use history::History;
 use look::Words as _;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use store::{MacroOrder, Writer, Written};
 
 /// The width of the page, in design pixels, below which the list and the editor take turns.
 const SINGLE_BELOW: f32 = 640.0;
 const LIST_WIDTH: f32 = 272.0;
-const ROW: f32 = 56.0;
+/// The heights of a macro in the list: with its name and keys, and with a line about how it is run
+/// and where.
+const ROW: f32 = 36.0;
+const TALL_ROW: f32 = 52.0;
+/// Shortcuts with more keys than this go to the second line.
+const FEW_KEYS: usize = 2;
 /// How long a deleted macro can be brought back.
 const UNDO_DELETE: Duration = Duration::from_secs(10);
 
@@ -98,8 +105,10 @@ pub struct MacrosPage {
     active: Vec<ActiveMacro>,
     import: Option<Import>,
     deleted: Option<Deleted>,
-    /// Why the last change is not on the disk.
-    unsaved: Option<SharedString>,
+    /// Which macros are not on the disk as they are here, and why.
+    unsaved: BTreeMap<MacroId, SharedString>,
+    /// What can be undone in the macros that the editor does not show now.
+    histories: HashMap<MacroId, History>,
     focus: FocusHandle,
     list_focus: FocusHandle,
     scroll: ScrollHandle,
@@ -182,8 +191,11 @@ impl Page for MacrosPage {
             },
         );
         follow(writer.subscribe(), window, cx, |this, written, _, cx| {
-            for Written { error, .. } in written {
-                this.unsaved = error.map(Into::into);
+            for Written { id, error } in written {
+                match error {
+                    Some(error) => this.unsaved.insert(id, error.into()),
+                    None => this.unsaved.remove(&id),
+                };
             }
             cx.notify();
         });
@@ -196,14 +208,21 @@ impl Page for MacrosPage {
             active: Vec::new(),
             import: None,
             deleted: None,
-            unsaved: None,
+            unsaved: BTreeMap::new(),
+            histories: HashMap::new(),
             focus: cx.focus_handle(),
-            list_focus: cx.focus_handle(),
+            list_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             scroll: ScrollHandle::new(),
             events: None,
         };
         this.reload(window, cx);
         this
+    }
+
+    fn shown(&mut self, visible: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !visible && let Some(editor) = &self.editor {
+            editor.update(cx, |editor, cx| editor.hide(cx));
+        }
     }
 
     fn initial_focus(&self) -> Option<FocusHandle> {
@@ -276,7 +295,7 @@ impl MacrosPage {
                 }
             }
             None => {
-                self.editor = None;
+                self.close_editor(window, cx);
                 if let Some(first) = self.macros.first().map(|makro| makro.id.clone()) {
                     self.show(&first, window, cx);
                 } else {
@@ -346,12 +365,17 @@ impl MacrosPage {
         let Some(index) = self.place(id) else {
             return;
         };
-        self.scroll.scroll_to_item(index);
+        // The rows are those that match the search.
+        if let Some(row) = self.found(cx).iter().position(|makro| makro.id == *id) {
+            self.scroll.scroll_to_item(row);
+        }
         if self.current(cx).as_ref() == Some(id) {
             return;
         }
+        self.close_editor(window, cx);
         let makro = self.macros[index].clone();
-        let editor = cx.new(|cx| MacroEditor::new(makro, window, cx));
+        let history = self.histories.remove(id).unwrap_or_default();
+        let editor = cx.new(|cx| MacroEditor::new(makro, history, window, cx));
         cx.subscribe_in(&editor, window, |this, editor, event, window, cx| {
             let id = editor.read(cx).draft().id.clone();
             match event {
@@ -360,11 +384,31 @@ impl MacrosPage {
                 }
                 EditorEvent::Duplicate => this.duplicate(&id, window, cx),
                 EditorEvent::Delete => this.delete(&id, window, cx),
+                EditorEvent::Back => {
+                    this.in_editor = false;
+                    this.list_focus.focus(window, cx);
+                    cx.notify();
+                }
+                EditorEvent::StopAll => stop_all(cx),
             }
         })
         .detach();
         self.editor = Some(editor);
         cx.notify();
+    }
+
+    /// Puts the editor away, without losing what was typed or done in it.
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let (draft, history) = editor.update(cx, |editor, cx| editor.leave(window, cx));
+        if let Some(place) = self.place(&draft.id) {
+            self.histories.insert(draft.id.clone(), history);
+            if self.macros[place] != draft {
+                self.store(draft, false, cx);
+            }
+        }
     }
 
     /// Shows a macro in the editor, and the editor where there is only room for one thing.
@@ -376,9 +420,11 @@ impl MacrosPage {
 
     /// Takes a change into the list and saves it.
     fn store(&mut self, makro: Macro, typing: bool, cx: &mut Context<Self>) {
-        if let Some(place) = self.place(&makro.id) {
-            self.macros[place] = makro.clone();
-        }
+        // A macro that was deleted meanwhile stays deleted.
+        let Some(place) = self.place(&makro.id) else {
+            return;
+        };
+        self.macros[place] = makro.clone();
         cx.global::<Writer>().save(makro, typing);
         cx.notify();
     }
@@ -429,11 +475,14 @@ impl MacrosPage {
         let Some(index) = self.place(id) else {
             return;
         };
+        let was_shown = self.current(cx).as_ref() == Some(id);
+        if was_shown {
+            self.close_editor(window, cx);
+        }
         let makro = self.macros.remove(index);
         cx.global::<Writer>().delete(id.clone());
         self.store_order(cx);
-        if self.current(cx).as_ref() == Some(id) {
-            self.editor = None;
+        if was_shown {
             self.in_editor = false;
             let next = self.macros.get(index).or(self.macros.last());
             if let Some(next) = next.map(|makro| makro.id.clone()) {
@@ -445,16 +494,24 @@ impl MacrosPage {
             cx.background_executor().timer(UNDO_DELETE).await;
             // Fails when the page is gone.
             let _ = this.update(cx, |this, cx| {
-                this.deleted = None;
+                this.forget_deleted();
                 cx.notify();
             });
         });
+        self.forget_deleted();
         self.deleted = Some(Deleted {
             makro,
             index,
             _forget: forget,
         });
         cx.notify();
+    }
+
+    /// Gives up what is left of the macro that was deleted last.
+    fn forget_deleted(&mut self) {
+        if let Some(deleted) = self.deleted.take() {
+            self.histories.remove(&deleted.makro.id);
+        }
     }
 
     /// Brings back the macro that was deleted last.
@@ -472,12 +529,22 @@ impl MacrosPage {
             }
         } else if let Some(place) = self.place(id) {
             let mut makro = self.macros[place].clone();
+            let history = self.histories.entry(id.clone()).or_default();
+            history.record(makro.clone(), "", Instant::now());
             makro.enabled = enabled;
             self.store(makro, false, cx);
         }
     }
 
-    /// Moves a macro to where another one is.
+    /// Moves a macro in front of the one that is at `before` now, or behind the last one.
+    fn drop_at(&mut self, id: &MacroId, before: usize, cx: &mut Context<Self>) {
+        if let Some(from) = self.place(id) {
+            // Without it, those behind it move up.
+            self.move_to(id, if from < before { before - 1 } else { before }, cx);
+        }
+    }
+
+    /// Moves a macro to a place in the list.
     fn move_to(&mut self, id: &MacroId, to: usize, cx: &mut Context<Self>) {
         if let Some(from) = self.place(id)
             && to < self.macros.len()
@@ -599,23 +666,15 @@ impl MacrosPage {
 
     // Drawing.
 
-    /// What the macro does right now, or how it is started and where.
-    fn state_of(&self, makro: &Macro) -> (SharedString, bool) {
-        let active = self.active.iter().find(|active| active.id == makro.id);
-        if let Some(active) = active {
-            let holds = matches!(makro.trigger.mode, TriggerMode::Hold { .. });
-            let held = holds && active.phase == Phase::Press;
-            return (if held { "Held" } else { "Running" }.into(), true);
-        }
-        let mode = match makro.trigger.mode {
-            TriggerMode::Once { .. } => "Once",
-            TriggerMode::Hold { .. } => "While held",
-            TriggerMode::Toggle => "Toggle",
-        };
-        match apps_text(&makro.target_apps) {
-            Some(apps) => (format!("{mode} \u{b7} {apps}").into(), false),
-            None => (mode.into(), false),
-        }
+    /// What the macro does right now.
+    fn state_of(&self, makro: &Macro) -> Option<&'static str> {
+        let active = self.active.iter().find(|active| active.id == makro.id)?;
+        let holds = matches!(makro.trigger.mode, TriggerMode::Hold { .. });
+        Some(if holds && active.phase == Phase::Press {
+            "Held"
+        } else {
+            "Running"
+        })
     }
 
     fn render_row(
@@ -629,7 +688,7 @@ impl MacrosPage {
         let id = makro.id.clone();
         let name = name_of(makro);
         let is_current = self.current(cx).as_ref() == Some(&id);
-        let (state, is_active) = self.state_of(makro);
+        let state = self.state_of(makro);
         let (rest, hovered, pressed) = if is_current && focused {
             (
                 tokens.selected,
@@ -641,35 +700,97 @@ impl MacrosPage {
         } else {
             (tokens.hovered.opacity(0.0), tokens.hovered, tokens.pressed)
         };
-        let (click, switch, drop) = (id.clone(), id.clone(), id.clone());
+        // The faintest text would be lost on the background of the selected row.
+        let quiet = if is_current {
+            tokens.text_secondary
+        } else {
+            tokens.text_tertiary
+        };
+        let details = details_of(makro);
+        let has_many_keys = (makro.trigger.shortcut)
+            .is_some_and(|shortcut| shortcut.parts_for(Platform::current()).len() > FEW_KEYS);
+        let is_tall = details.is_some() || has_many_keys;
+        let mut spoken = vec![name.clone()];
+        spoken.extend(state.map(str::to_owned));
+        spoken.extend(details.clone());
+        spoken.extend((!makro.enabled).then(|| "off".to_owned()));
+        let (click, switch) = (id.clone(), id.clone());
         let label = name.clone();
-        let accent = tokens.accent;
         let can_move = position.1 == self.macros.len();
+        let drop = position.0;
+        let row = SharedString::from(format!("macro-{id}-row"));
+        let group = SharedString::from(format!("macro-{id}-drop"));
+        let keys = || makro.trigger.shortcut.map(Keycaps::new);
+        let first = div()
+            .h(u(20.0))
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(!makro.enabled, |this| this.text_color(quiet))
+                    .child(name),
+            )
+            .children(state.map(|state| {
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(u(4.0))
+                    .text_size(u(text::SMALL))
+                    .text_color(tokens.accent_text)
+                    .child(
+                        div()
+                            .size(u(6.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(tokens.accent),
+                    )
+                    .child(state)
+            }))
+            .when(!is_tall, |this| this.children(keys()));
+        // The keys come first, so that where there is no room for a few letters next to them the
+        // text goes to a line of its own, which is not seen.
+        let second = is_tall.then(|| {
+            div()
+                .h(u(20.0))
+                .overflow_hidden()
+                .flex()
+                .flex_row_reverse()
+                .flex_wrap()
+                .gap_x(u(8.0))
+                .text_size(u(text::SMALL))
+                .text_color(quiet)
+                .children(keys())
+                .child(div().flex_1().min_w(u(48.0)).truncate().children(details))
+        });
         div()
             .flex_none()
-            .border_t_2()
-            .border_color(accent.opacity(0.0))
-            .drag_over::<Dragged>(move |style, _, _, _| style.border_color(accent))
+            .group(group.clone())
+            .relative()
+            .pb(px(2.0))
             .on_drop(cx.listener(move |this, Dragged(from), _, cx| {
-                if let Some(to) = this.place(&drop) {
-                    this.move_to(from, to, cx);
-                }
+                this.drop_at(from, drop, cx);
             }))
             .child(
                 div()
                     .id(SharedString::from(format!("macro-{id}")))
                     .role(Role::ListBoxOption)
-                    .aria_label(format!("{name}, {state}"))
+                    .aria_label(spoken.join(", "))
                     .aria_selected(is_current)
                     .aria_position_in_set(position.0 + 1)
                     .aria_size_of_set(position.1)
                     .test_support()
-                    .h(u(ROW))
+                    .group(row.clone())
+                    .h(u(if is_tall { TALL_ROW } else { ROW }))
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(u(4.0))
-                    .px(u(ROW_INSET))
+                    .items_center()
+                    .gap(u(8.0))
+                    .pl(u(ROW_INSET))
+                    .pr(u(8.0))
                     .rounded(px(radius::CONTROL))
                     .bg(rest)
                     .hover(|style| style.bg(hovered))
@@ -677,62 +798,35 @@ impl MacrosPage {
                     .line_height(u(20.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(u(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .when(!makro.enabled, |this| {
-                                        this.text_color(tokens.text_tertiary)
-                                    })
-                                    .child(name),
-                            )
-                            .child(
-                                // A click on it is not one on the row.
-                                div()
-                                    .id("switch")
-                                    .flex_none()
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(
-                                        Switch::new(SharedString::from(format!("enable-{id}")))
-                                            .small()
-                                            .tab_stop(false)
-                                            .checked(makro.enabled)
-                                            .accessibility_label(format!("Enable {label}"))
-                                            .on_click(cx.listener(
-                                                move |this, on: &bool, _, cx| {
-                                                    this.set_enabled(&switch, *on, cx);
-                                                },
-                                            )),
-                                    ),
-                            ),
+                            .flex_col()
+                            .gap(u(4.0))
+                            .child(first)
+                            .children(second),
                     )
                     .child(
+                        // A click on it is not one on the row.
                         div()
-                            .h(u(20.0))
-                            .flex()
-                            .items_center()
-                            .gap(u(8.0))
-                            .text_size(u(text::SMALL))
-                            .text_color(if is_active {
-                                tokens.accent_text
-                            } else {
-                                tokens.text_tertiary
+                            .id("switch")
+                            .flex_none()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            // That a macro is on is not worth a mark in every row.
+                            .when(makro.enabled && !is_current, |this| {
+                                this.opacity(0.0)
+                                    .group_hover(row, |style| style.opacity(1.0))
                             })
-                            .when(is_active, |this| {
-                                this.child(
-                                    div()
-                                        .size(u(6.0))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(tokens.accent),
-                                )
-                            })
-                            .child(div().flex_1().min_w_0().truncate().child(state))
-                            .children(makro.trigger.shortcut.map(Keycaps::new)),
+                            .child(
+                                Switch::new(SharedString::from(format!("enable-{id}")))
+                                    .small()
+                                    .tab_stop(false)
+                                    .checked(makro.enabled)
+                                    .accessibility_label(format!("Enable {label}"))
+                                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                        this.set_enabled(&switch, *on, cx);
+                                    })),
+                            ),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.list_focus.focus(window, cx);
@@ -745,7 +839,24 @@ impl MacrosPage {
                         })
                     }),
             )
+            .child(drop_mark::<Dragged>(group, 0.0, tokens.accent))
             .into_any_element()
+    }
+
+    /// The space below the last macro, to drop one there.
+    fn render_end(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let group = SharedString::from("macros-end");
+        div()
+            .id("macros-end")
+            .test_support()
+            .group(group.clone())
+            .relative()
+            .flex_1()
+            .min_h(u(24.0))
+            .on_drop(cx.listener(|this, Dragged(from), _, cx| {
+                this.drop_at(from, this.macros.len(), cx);
+            }))
+            .child(drop_mark::<Dragged>(group, 0.0, cx.tokens().accent))
     }
 
     fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -786,12 +897,12 @@ impl MacrosPage {
                             .aria_label("Macros")
                             .test_support()
                             .track_focus(&self.list_focus)
-                            .tab_index(0)
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
+                            .flex()
+                            .flex_col()
                             .px(u(8.0))
-                            .pb(u(8.0))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                                 if this.list_focus.is_focused(window)
                                     && this.press(&event.keystroke, window, cx)
@@ -811,7 +922,8 @@ impl MacrosPage {
                                         )),
                                 )
                             })
-                            .children(rows),
+                            .children(rows)
+                            .child(self.render_end(cx)),
                     )
                     .vertical_scrollbar(&self.scroll),
             )
@@ -850,26 +962,36 @@ impl MacrosPage {
             }))
     }
 
+    /// Which macros are not saved, and why.
+    fn unsaved_text(&self) -> (SharedString, Vec<SharedString>) {
+        let name = |id: &MacroId| match self.place(id) {
+            Some(place) => format!("\u{201c}{}\u{201d}", name_of(&self.macros[place])),
+            None => "The deletion of a macro".to_owned(),
+        };
+        if let (1, Some((id, error))) = (self.unsaved.len(), self.unsaved.first_key_value()) {
+            let title = format!("{} is not saved.", name(id));
+            return (title.into(), vec![editor::sentence(error).into()]);
+        }
+        let title = format!("{} macros are not saved.", self.unsaved.len());
+        let details = self.unsaved.iter().map(|(id, error)| {
+            let error = editor::sentence(error);
+            format!("{}: {error}", name(id)).into()
+        });
+        (title.into(), details.collect())
+    }
+
     /// Lines above everything about what does not work or has just happened.
     fn render_notices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let services = Services::global(cx).clone();
         let mut notices = Vec::new();
-        if let Some(problem) = &self.unsaved {
+        if !self.unsaved.is_empty() {
             let retry = Button::new("save-again")
                 .outline()
                 .small()
                 .words("Save again")
                 .on_click(cx.listener(|_, _, _, cx| cx.global::<Writer>().retry()));
-            let title = "The last change is not saved.";
-            let details = vec![editor::sentence(problem).into()];
-            notices.push(notice(
-                "unsaved",
-                title.into(),
-                details,
-                true,
-                Some(retry),
-                cx,
-            ));
+            let (title, details) = self.unsaved_text();
+            notices.push(notice("unsaved", title, details, true, Some(retry), cx));
         }
         if let Err(ServiceError::Unavailable { problem, fix, .. }) = services.input.status() {
             let title = "Macros cannot press keys or move the mouse.";
@@ -1031,6 +1153,29 @@ fn name_of(makro: &Macro) -> String {
     }
 }
 
+/// How a macro is run and where, unless that is once and everywhere.
+fn details_of(makro: &Macro) -> Option<String> {
+    let mode = makro.trigger.mode;
+    let apps = apps_text(&makro.target_apps);
+    match (matches!(mode, TriggerMode::Once { .. }), apps) {
+        (true, None) => None,
+        (true, Some(apps)) => Some(apps),
+        (false, None) => Some(mode_text(mode).to_owned()),
+        (false, Some(apps)) => Some(format!("{} \u{b7} {apps}", mode_text(mode))),
+    }
+}
+
+/// Stops every macro. That waits for the keys to come up, which is not for the main thread.
+fn stop_all(cx: &App) {
+    let macros = Services::global(cx).macros.clone();
+    cx.background_spawn(async move {
+        if let Ok(engine) = macros.engine() {
+            engine.stop_all();
+        }
+    })
+    .detach();
+}
+
 /// Where a macro works, if not everywhere.
 fn apps_text(apps: &AppFilter) -> Option<String> {
     match (apps.allow.is_empty(), apps.deny.is_empty()) {
@@ -1053,6 +1198,7 @@ impl Render for MacrosPage {
                 .small()
                 .icon(icon("plus", 14.0, tokens.on_accent))
                 .words("New macro")
+                .tooltip_with_action("Make a new macro", &New, Some("Macros"))
                 .on_click(cx.listener(|this, _, window, cx| this.create(window, cx)))
         };
         let import = |id: &'static str, cx: &mut Context<Self>| {
@@ -1062,6 +1208,24 @@ impl Render for MacrosPage {
                 .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)))
         };
         let any_active = !self.active.is_empty();
+        let is_empty = self.macros.is_empty();
+        // Then the editor has a header of its own with the way back.
+        let is_alone = is_ready && !is_empty && is_single && self.in_editor;
+        if let Some(editor) = self.editor.clone() {
+            let in_list = self.list_focus.is_focused(window)
+                || self.search.focus_handle(cx).is_focused(window);
+            // The list is not there to take the keys.
+            if is_alone && in_list {
+                let editor = editor.clone();
+                window.defer(cx, move |window, cx| {
+                    editor.update(cx, |editor, cx| editor.focus_actions(window, cx));
+                });
+            }
+            editor.update(cx, |editor, _| {
+                editor.is_alone = is_alone;
+                editor.is_any_active = any_active;
+            });
+        }
         let mut page = PageScaffold::new(Self::TITLE);
         if any_active {
             page = page.action(
@@ -1071,28 +1235,10 @@ impl Render for MacrosPage {
                     .icon(icon("square", 12.0, tokens.text))
                     .words("Stop all")
                     .tooltip("Stop All Macros is also a command that can have a shortcut")
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        if let Ok(engine) = Services::global(cx).macros.engine() {
-                            engine.stop_all();
-                        }
-                    })),
+                    .on_click(cx.listener(|_, _, _, cx| stop_all(cx))),
             );
         }
-        let is_empty = self.macros.is_empty();
-        if is_ready && !is_empty && is_single && self.in_editor {
-            page = page.action(
-                Button::new("back")
-                    .ghost()
-                    .small()
-                    .icon(icon("chevron-left", 14.0, tokens.text_secondary))
-                    .words("All macros")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.in_editor = false;
-                        this.list_focus.focus(window, cx);
-                        cx.notify();
-                    })),
-            );
-        } else if is_ready && !is_empty {
+        if is_ready && !is_empty {
             let button = import("import", cx).ghost();
             page = page
                 .action(if is_single {
@@ -1115,11 +1261,21 @@ impl Render for MacrosPage {
             Some(error) => {
                 let text = match error {
                     ServiceError::Unavailable { problem, fix, .. } => {
-                        fix.map_or(problem.clone(), |fix| format!("{problem} {fix}"))
+                        fix.map_or(problem.clone(), |fix| format!("{problem}\n{fix}"))
                     }
                     error => editor::sentence(&error.to_string()),
                 };
                 EmptyState::new("triangle-alert", "Macros are not available", text)
+                    .action(
+                        Button::new("open-folder")
+                            .outline()
+                            .small()
+                            .words("Open the folder")
+                            .on_click(|_, _, cx| {
+                                let folder = Services::global(cx).paths.data_dir.clone();
+                                cx.open_with_system(&folder);
+                            }),
+                    )
                     .into_any_element()
             }
             None if is_empty => EmptyState::new(
@@ -1138,7 +1294,7 @@ impl Render for MacrosPage {
             None => {
                 let list = self.render_list(window, cx);
                 let editor = div().flex_1().min_w_0().h_full().children(self.editor.clone());
-                if is_single && self.in_editor {
+                if is_alone {
                     editor.into_any_element()
                 } else if is_single {
                     list.into_any_element()
@@ -1195,16 +1351,19 @@ impl Render for MacrosPage {
             .size_full()
             .text_size(u(text::BODY))
             .text_color(tokens.text)
-            .child(
-                page.content(
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .children(notices)
-                        .child(div().flex_1().min_h_0().child(content)),
-                ),
-            )
+            .child({
+                let content = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .children(notices)
+                    .child(div().flex_1().min_h_0().child(content));
+                if is_alone {
+                    content.into_any_element()
+                } else {
+                    page.content(content).into_any_element()
+                }
+            })
     }
 }
 
@@ -1247,6 +1406,16 @@ mod tests {
         let (text, details, failed) = said(&report);
         assert!(text.ends_with("1 could not be read.") && failed);
         assert!(details[0].starts_with("broken.yaml: "), "{}", details[0]);
+    }
+
+    #[test]
+    fn a_row_only_has_a_second_line_for_what_is_unusual() {
+        let mut makro = Macro::new("A");
+        assert_eq!(details_of(&makro), None);
+        makro.target_apps.allow = vec!["kate".into()];
+        assert_eq!(details_of(&makro).as_deref(), Some("kate"));
+        makro.trigger.mode = TriggerMode::Toggle;
+        assert_eq!(details_of(&makro).as_deref(), Some("Toggle \u{b7} kate"));
     }
 
     #[test]

@@ -3,12 +3,17 @@
 use deck_core::command::{Command, Invocation};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
-use deck_input::{FocusedWindow, WindowEvents, WindowWatcher};
+use deck_input::{
+    Backend, FocusedWindow, Point, Recorder, Rect, SimulatedEvent, Simulator, WindowEvents,
+    WindowWatcher,
+};
 use deck_macros::{
     Action, ActionPath, Macro, MacroId, PathSegment, Phase, RepeatCount, TriggerMode,
 };
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, px, size};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext, Window, px, size,
+};
 use rizzy_deck::pages::macros::{MacroEditor, MacrosPage};
 use rizzy_deck::services::Backends;
 use rizzy_deck::services::headless::{Headless, settle};
@@ -161,6 +166,24 @@ impl Stage {
         });
     }
 
+    /// Whether the list of actions has the keyboard.
+    fn is_in_actions(&self, cx: &mut TestAppContext) -> bool {
+        let editor = self.editor(cx);
+        let mut is_focused = false;
+        self.act(cx, |window, cx| {
+            is_focused = editor.focus_handle(cx).is_focused(window);
+        });
+        is_focused
+    }
+
+    /// Lets the countdown of a test run pass.
+    fn count_down(&self, cx: &mut TestAppContext) {
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+    }
+
     fn draft(&self, cx: &mut TestAppContext) -> Macro {
         self.editor(cx)
             .read_with(cx, |editor, _| editor.draft().clone())
@@ -242,13 +265,19 @@ fn actions_are_added_and_filled_in_from_the_catalog(cx: &mut TestAppContext) {
 
     // The new action is open: its key comes from the raw events, so any key does.
     stage.click(cx, "capture-key");
-    stage.app.keys.raw(Trigger::Key(Key::F20), true);
+    for down in [true, false] {
+        stage.app.keys.raw(Trigger::Key(Key::F20), down);
+    }
     settle(cx, "the key", |cx| {
         matches!(
             stage.draft(cx).press.as_slice(),
             [Action::KeyTap { key: Key::F20, .. }]
         )
     });
+
+    // The keyboard is the page's again a moment after the key is up.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
 
     // From the keyboard alone, behind the selected action.
     stage.select(cx, 0);
@@ -503,6 +532,11 @@ fn a_test_run_counts_down_runs_once_and_can_be_stopped(cx: &mut TestAppContext) 
     settle(cx, "the click", |_| stage.app.typed.events().len() == 2);
     settle(cx, "the end", |cx| !is_testing(&stage, cx));
     assert!(stage.shows(cx, "test-status"));
+    // The description comes back by itself.
+    assert!(!stage.shows(cx, "macro-description"));
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    assert!(!stage.shows(cx, "test-status") && stage.shows(cx, "macro-description"));
 
     // Stopped during the countdown, nothing runs.
     stage.click(cx, "test-run");
@@ -595,6 +629,7 @@ fn apps_come_from_the_next_window_and_from_those_that_are_open(cx: &mut TestAppC
     stage.open(cx, "one");
     settle(cx, "the watcher", |_| !desktop.0.lock().unwrap().is_empty());
 
+    stage.click(cx, "trigger-summary");
     stage.act(cx, |window, cx| window.within("Works in").click("add", cx));
     // The first entry is the next window.
     stage.press(cx, "enter");
@@ -703,4 +738,491 @@ fn nested_actions_are_chosen_with_the_keyboard(cx: &mut TestAppContext) {
     stage.press(cx, "end");
     stage.press(cx, "delete");
     assert_eq!(stage.draft(cx).press.len(), 1);
+}
+
+#[gpui_kit::test]
+fn tab_reaches_the_list_and_the_actions(cx: &mut TestAppContext) {
+    let macros = vec![
+        makro("one", "F13", vec![wait(1), wait(2)]),
+        makro("two", "F14", Vec::new()),
+    ];
+    let stage = Stage::new(cx, macros);
+    stage.open(cx, "one");
+    stage.click(cx, "macro-name");
+    let mut steps = 0;
+    while !stage.is_in_actions(cx) {
+        stage.press(cx, "tab");
+        steps += 1;
+        assert!(steps < 20, "Tab never came to the actions");
+    }
+    // The arrow keys go on from the first action.
+    let selected = |stage: &Stage, cx: &mut TestAppContext| {
+        stage.editor(cx).read_with(cx, |e, _| e.selected().cloned())
+    };
+    assert_eq!(selected(&stage, cx), Some(top(0)));
+    stage.press(cx, "down");
+    assert_eq!(selected(&stage, cx), Some(top(1)));
+
+    // On to the list, where the arrow keys choose a macro.
+    let mut steps = 0;
+    while stage.draft(cx).id.as_str() == "one" {
+        stage.press(cx, "tab");
+        if !stage.is_in_actions(cx) {
+            stage.press(cx, "down");
+        }
+        steps += 1;
+        assert!(steps < 20, "Tab never came to the list");
+    }
+
+    // A macro without actions has nothing to choose there, so Tab goes to the button.
+    stage.click(cx, "macro-name");
+    for _ in 0..30 {
+        stage.press(cx, "tab");
+        assert!(!stage.is_in_actions(cx));
+    }
+}
+
+#[gpui_kit::test]
+fn a_macro_is_dropped_where_the_line_shows(cx: &mut TestAppContext) {
+    let macros = ["alpha", "beta", "gamma"]
+        .iter()
+        .zip(["F13", "F14", "F15"])
+        .map(|(id, keys)| makro(id, keys, vec![wait(1)]))
+        .collect();
+    let stage = Stage::new(cx, macros);
+    stage.act(cx, |window, cx| {
+        window.drag_to("macro-alpha", "macro-gamma", cx);
+    });
+    assert_eq!(stage.names(cx), ["beta", "alpha", "gamma"]);
+    stage.act(cx, |window, cx| {
+        window.drag_to("macro-beta", "macros-end", cx);
+    });
+    assert_eq!(stage.names(cx), ["alpha", "gamma", "beta"]);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_is_the_pages_again_after_a_recording(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1)])]);
+    stage.open(cx, "one");
+    stage.click(cx, "record-actions");
+    // What is recorded in this window does nothing in it.
+    stage.press(cx, "secondary-n");
+    stage.press(cx, "delete");
+    assert_eq!(stage.names(cx), ["one"]);
+    for key in [Key::H, Key::Escape] {
+        for down in [true, false] {
+            stage.app.keys.raw(Trigger::Key(key), down);
+        }
+    }
+    settle(cx, "the end of the recording", |cx| {
+        stage.shows(cx, "use-recording")
+    });
+    stage.click(cx, "use-recording");
+    assert_eq!(stage.draft(cx).press.len(), 2);
+    assert!(stage.is_in_actions(cx));
+    stage.press(cx, "secondary-z");
+    assert_eq!(stage.draft(cx).press, [wait(1)]);
+
+    // Another page takes its place: nobody listens any more.
+    stage.click(cx, "record-actions");
+    assert!(stage.shows(cx, "recording"));
+    let page = stage.page.clone();
+    stage.act(cx, |window, cx| {
+        page.update(cx, |page, cx| {
+            rizzy_deck::pages::Page::shown(page, false, window, cx);
+        });
+    });
+    assert!(!stage.shows(cx, "recording"));
+}
+
+#[gpui_kit::test]
+fn a_captured_key_does_nothing_else(cx: &mut TestAppContext) {
+    let actions = vec![wait(1), tap(Key::A)];
+    let stage = Stage::new(cx, vec![makro("one", "F13", actions)]);
+    stage.open(cx, "one");
+    // Something to undo.
+    stage.select(cx, 0);
+    stage.press(cx, "secondary-d");
+    let editor = stage.editor(cx);
+    stage.act(cx, |window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.select(Some(top(2)), true, window, cx);
+        });
+    });
+    for (keys, key) in [
+        ("enter", Key::Enter),
+        ("space", Key::Space),
+        ("secondary-z", Key::Z),
+    ] {
+        stage.click(cx, "capture-key");
+        let is_combined = key == Key::Z;
+        // The raw events come first, and the window's press after the key is up already.
+        let mut raw = vec![(key, true), (key, false)];
+        if is_combined {
+            raw.insert(0, (Key::ControlLeft, true));
+            raw.push((Key::ControlLeft, false));
+        }
+        for (key, down) in raw {
+            stage.app.keys.raw(Trigger::Key(key), down);
+        }
+        settle(
+            cx,
+            "the key",
+            |cx| matches!(stage.draft(cx).press.as_slice(), [_, _, Action::KeyTap { key: now, .. }] if *now == key),
+        );
+        stage.press(cx, keys);
+        let is_capturing = stage.editor(cx).read_with(cx, |editor, cx| {
+            editor
+                .form()
+                .is_some_and(|form| form.read(cx).is_capturing())
+        });
+        assert!(!is_capturing, "{keys} pressed the button again");
+        assert_eq!(stage.draft(cx).press.len(), 3, "{keys} undid something");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    // Once it is over, the keys work.
+    stage.press(cx, "secondary-z");
+    let Action::KeyTap { key, .. } = stage.draft(cx).press[2].clone() else {
+        panic!("another action");
+    };
+    assert_eq!(key, Key::Space);
+}
+
+/// A keyboard that takes long to let go of a key.
+struct Slow(Recorder);
+
+const SLOWNESS: Duration = Duration::from_millis(1500);
+
+impl Backend for Slow {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+
+    fn key(&mut self, key: Key, down: bool) -> deck_input::Result<()> {
+        if !down {
+            std::thread::sleep(SLOWNESS);
+        }
+        self.0.key(key, down)
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) -> deck_input::Result<()> {
+        self.0.button(button, down)
+    }
+
+    fn move_to(&mut self, point: Point, desktop: Rect) -> deck_input::Result<()> {
+        self.0.move_to(point, desktop)
+    }
+
+    fn move_by(&mut self, dx: i32, dy: i32) -> deck_input::Result<()> {
+        self.0.move_by(dx, dy)
+    }
+
+    fn scroll(&mut self, dx: f64, dy: f64) -> deck_input::Result<()> {
+        self.0.scroll(dx, dy)
+    }
+
+    fn type_text(&mut self, text: &str) -> deck_input::Result<()> {
+        self.0.type_text(text)
+    }
+}
+
+#[gpui_kit::test]
+fn stopping_does_not_hold_up_the_window(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let typed = app.typed.clone();
+    let backends = Backends {
+        input: Some(Arc::new(move || {
+            let slow = Slow(typed.clone());
+            Ok(Box::new(Simulator::new(slow, Duration::ZERO)) as _)
+        })),
+        ..app.backends()
+    };
+    app.run(backends).unwrap();
+    let hold = Action::KeyDown {
+        key: Key::ShiftLeft,
+    };
+    let one = makro("one", "F13", vec![hold, wait(600_000)]);
+    let stage = Stage::with(cx, folder, app, vec![one]);
+    stage.open(cx, "one");
+    // Drawn before, so that only the click is measured.
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        let mut took = Duration::MAX;
+        cx.update_window(stage.window, |_, window, cx| {
+            window.render_frame(cx);
+            let start = std::time::Instant::now();
+            window.click(id, cx);
+            took = start.elapsed();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        took
+    };
+    for id in ["test-run", "stop-all"] {
+        stage.click(cx, "test-run");
+        stage.count_down(cx);
+        settle(cx, "the key", |_| {
+            let events = stage.app.typed.events();
+            events.last() == Some(&SimulatedEvent::Key(Key::ShiftLeft, true))
+        });
+        settle(cx, "the button", |cx| stage.shows(cx, id));
+        let took = click(cx, id);
+        assert!(took < SLOWNESS, "{id} took {took:?}");
+        settle(cx, "the stop", |_| active(&stage).is_empty());
+        settle(cx, "the result", |cx| {
+            !stage.editor(cx).read_with(cx, |e, _| e.is_testing())
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_test_run_ends_with_its_editor(cx: &mut TestAppContext) {
+    let macros = vec![
+        makro("one", "F13", vec![wait(600_000)]),
+        makro("two", "F14", vec![wait(1)]),
+    ];
+    let stage = Stage::new(cx, macros);
+    stage.open(cx, "one");
+    stage.click(cx, "test-run");
+    stage.count_down(cx);
+    settle(cx, "the run", |_| !active(&stage).is_empty());
+    stage.open(cx, "two");
+    settle(cx, "the stop", |_| active(&stage).is_empty());
+
+    // With the window it ends as well.
+    stage.open(cx, "one");
+    stage.click(cx, "test-run");
+    stage.count_down(cx);
+    settle(cx, "another run", |_| !active(&stage).is_empty());
+    let Stage {
+        app,
+        page,
+        window,
+        folder: _folder,
+    } = stage;
+    drop(page);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    settle(cx, "the end", |_| {
+        app.services.macros.engine().unwrap().active().is_empty()
+    });
+}
+
+#[gpui_kit::test]
+fn the_editor_has_the_keyboard_where_it_is_alone(cx: &mut TestAppContext) {
+    let stage = Stage::new(cx, vec![makro("one", "F13", vec![wait(1), wait(2)])]);
+    cx.simulate_window_resize(stage.window, size(px(560.0), px(520.0)));
+    stage.click(cx, "macro-one");
+    assert!(stage.is_in_actions(cx));
+    // It acts on what is seen, not on the list behind it.
+    stage.press(cx, "delete");
+    assert_eq!(stage.names(cx), ["one"]);
+    assert_eq!(stage.draft(cx).press, [wait(2)]);
+    stage.press(cx, "secondary-n");
+    stage.input(cx, "Two");
+    assert_eq!(stage.names(cx), ["one", "Two"]);
+}
+
+#[gpui_kit::test]
+fn a_new_macro_is_scrolled_to_whatever_is_searched_for(cx: &mut TestAppContext) {
+    let macros = (0..60)
+        .map(|index| {
+            let mut makro = Macro::new(format!("Macro {index:02}"));
+            makro.id = MacroId::new(format!("m{index:02}"));
+            makro
+        })
+        .collect();
+    let stage = Stage::new(cx, macros);
+    let is_seen = |stage: &Stage, cx: &mut TestAppContext, id: &str| {
+        let id = gpui_kit::SharedString::from(format!("macro-{id}"));
+        let mut is_seen = false;
+        stage.act(cx, |window, _| {
+            let list = window.find("macros-list").bounds();
+            is_seen = window.try_find(id).is_some_and(|row| {
+                row.bounds().top() >= list.top() && row.bounds().bottom() <= list.bottom()
+            });
+        });
+        is_seen
+    };
+    assert!(!is_seen(&stage, cx, "m59"));
+    stage.open(cx, "m59");
+    assert!(is_seen(&stage, cx, "m59"));
+
+    // Among those that are found, it is the place there that counts.
+    stage.click(cx, "macros-search");
+    stage.input(cx, "macro 5");
+    stage.open(cx, "m50");
+    assert!(is_seen(&stage, cx, "m50"));
+    stage.press(cx, "secondary-n");
+    let id = stage.draft(cx).id.to_string();
+    assert!(is_seen(&stage, cx, &id));
+}
+
+#[gpui_kit::test]
+fn what_was_typed_and_undone_survives_another_macro(cx: &mut TestAppContext) {
+    let program = Action::RunProgram {
+        program: "gimp".into(),
+        args: Vec::new(),
+        wait: false,
+    };
+    let macros = vec![
+        makro("one", "F13", vec![program.clone()]),
+        makro("two", "F14", vec![wait(1)]),
+    ];
+    let stage = Stage::new(cx, macros);
+    stage.open(cx, "one");
+    let editor = stage.editor(cx);
+    stage.act(cx, |window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.select(Some(top(0)), true, window, cx);
+        });
+    });
+    stage.act(cx, |window, cx| {
+        window.within("action-form").click("add", cx);
+    });
+    stage.input(cx, "--new");
+    // Without Enter.
+    drop(editor);
+    stage.click(cx, "macro-two");
+    stage.saved(
+        cx,
+        "the argument",
+        |macros| matches!(&macros[0].press[0], Action::RunProgram { args, .. } if args == &["--new"]),
+    );
+
+    // Its history is still there, and that of the other one is its own.
+    stage.press(cx, "secondary-z");
+    assert_eq!(stage.draft(cx).press, [wait(1)]);
+    stage.click(cx, "macro-one");
+    stage.press(cx, "secondary-z");
+    assert_eq!(stage.draft(cx).press, [program]);
+    // So is what was done from the list meanwhile.
+    stage.act(cx, |window, cx| {
+        window.hover("macro-two", cx);
+        window.click("enable-two", cx);
+    });
+    stage.click(cx, "macro-two");
+    assert!(!stage.draft(cx).enabled);
+    stage.press(cx, "secondary-z");
+    assert!(stage.draft(cx).enabled);
+}
+
+#[gpui_kit::test]
+fn every_macro_that_is_not_saved_is_named(cx: &mut TestAppContext) {
+    let macros = vec![
+        makro("one", "F13", vec![wait(1)]),
+        makro("two", "F14", vec![wait(1)]),
+    ];
+    let stage = Stage::new(cx, macros);
+    let files = stage.app.services.paths.data_subdir("macros").unwrap();
+    let place = stage.folder.path().join("moved");
+    std::fs::rename(&files, &place).unwrap();
+    std::fs::write(&files, "in the way").unwrap();
+    let notice = |stage: &Stage, cx: &mut TestAppContext| {
+        let mut label = None;
+        stage.act(cx, |window, _| {
+            let found = window.try_find("notice-unsaved");
+            label = found.and_then(|found| found.label().map(str::to_owned));
+        });
+        label.unwrap_or_default()
+    };
+    stage.click(cx, "macro-one");
+    stage.press(cx, "space");
+    settle(cx, "the first", |cx| {
+        notice(&stage, cx) == "\u{201c}one\u{201d} is not saved."
+    });
+    stage.click(cx, "macro-two");
+    stage.press(cx, "space");
+    settle(cx, "the second", |cx| {
+        notice(&stage, cx) == "2 macros are not saved."
+    });
+    std::fs::remove_file(&files).unwrap();
+    std::fs::rename(&place, &files).unwrap();
+    stage.click(cx, "save-again");
+    settle(cx, "both", |cx| notice(&stage, cx).is_empty());
+}
+
+/// A desktop that does not tell which windows are open.
+struct Silent;
+
+impl WindowWatcher for Silent {
+    fn backend(&self) -> &'static str {
+        "a test"
+    }
+
+    fn current(&self) -> deck_input::Result<Option<FocusedWindow>> {
+        Ok(None)
+    }
+
+    fn watch(&self) -> deck_input::Result<WindowEvents> {
+        let (_, receiver) = deck_core::flume::unbounded();
+        Ok(WindowEvents::from_receiver(receiver))
+    }
+
+    fn windows(&self) -> deck_input::Result<Vec<FocusedWindow>> {
+        Err(deck_core::platform::PlatformError::unsupported(
+            "listing windows",
+            "this desktop does not tell",
+        )
+        .into())
+    }
+}
+
+#[gpui_kit::test]
+fn the_picker_says_why_no_window_is_listed(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let backends = Backends {
+        windows: Some(Arc::new(|| Ok(Box::new(Silent) as _))),
+        ..app.backends()
+    };
+    app.run(backends).unwrap();
+    let stage = Stage::with(cx, folder, app, vec![makro("one", "F13", vec![wait(1)])]);
+    stage.click(cx, "trigger-summary");
+    stage.act(cx, |window, cx| window.within("Works in").click("add", cx));
+    settle(cx, "the reason", |cx| {
+        let mut said = false;
+        stage.act(cx, |window, _| {
+            let note = window.try_find("note");
+            said = note.is_some_and(|note| {
+                (note.label()).is_some_and(|text| text.contains("this desktop does not tell"))
+            });
+        });
+        said
+    });
+}
+
+#[gpui_kit::test]
+fn a_test_run_is_followed_through_a_long_macro(cx: &mut TestAppContext) {
+    let mut actions = vec![wait(0); 40];
+    actions.push(wait(600_000));
+    let stage = Stage::new(cx, vec![makro("one", "F13", actions)]);
+    stage.open(cx, "one");
+    stage.select(cx, 0);
+    // The arrow keys bring an action into view as well.
+    let is_seen = |stage: &Stage, cx: &mut TestAppContext, id: &'static str| {
+        let mut is_seen = false;
+        stage.act(cx, |window, _| {
+            let view = window.find("macro-content").bounds();
+            let row = window.find(id).bounds();
+            is_seen = row.top() >= view.top() && row.bottom() <= view.bottom();
+        });
+        is_seen
+    };
+    assert!(!is_seen(&stage, cx, "press.40"));
+    stage.press(cx, "end");
+    assert!(is_seen(&stage, cx, "press.40"));
+    stage.press(cx, "home");
+    assert!(is_seen(&stage, cx, "press.0"));
+
+    // The steps before the last one are over in an instant.
+    stage.click(cx, "test-run");
+    stage.count_down(cx);
+    settle(cx, "the last step", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        is_seen(&stage, cx, "press.40")
+    });
 }

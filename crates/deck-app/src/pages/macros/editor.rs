@@ -8,21 +8,26 @@ use super::look;
 use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use super::record::{RecordEvent, RecordPanel};
-use crate::services::{BindingHealth, BindingId, Services};
+use super::{Redo, TestRun, Undo};
+use crate::services::{BindingHealth, BindingId, Services, Trial};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent, icon};
+use crate::ui::{
+    DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent,
+    Switch, icon,
+};
 use deck_hotkeys::BindingState;
 use deck_macros::{
     Action, ActionKind, ActionPath, Issue, IssueKind, Macro, MacroEvent, MacroId, Outcome,
     PathSegment, Phase, RepeatCount, Severity, TriggerMode, WhileRunning, validate,
 };
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, spinner::Spinner};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,6 +36,11 @@ use std::time::{Duration, Instant};
 
 /// How long the user has to change to the window that a test run is for, in seconds.
 const COUNTDOWN: u32 = 3;
+/// How long the result of a test run without errors is shown.
+const SHOW_RESULT: Duration = Duration::from_secs(5);
+/// The least time between two actions of a test run that are brought into view, so that a fast one
+/// does not make the list jump about.
+const FOLLOW_PAUSE: Duration = Duration::from_millis(250);
 /// How far a block is indented, in design pixels.
 const INDENT: f32 = 20.0;
 const ROW: f32 = 36.0;
@@ -48,14 +58,33 @@ pub enum EditorEvent {
     Duplicate,
     /// The user wants it gone.
     Delete,
+    /// The user wants to see the list again.
+    Back,
+    /// The user wants every macro to stop.
+    StopAll,
 }
 
 /// A test run.
-enum Trial {
+enum Test {
     None,
-    Countdown { left: u32, _task: Task<()> },
-    Running { id: MacroId, trace: Trace },
-    Ended { text: SharedString, trace: Trace },
+    Countdown {
+        left: u32,
+        _task: Task<()>,
+    },
+    Running {
+        trial: Trial,
+        trace: Trace,
+        /// The action that was last brought into view.
+        followed: Option<ActionPath>,
+        /// Waits until the next one may be.
+        pause: Option<Task<()>>,
+    },
+    Ended {
+        text: SharedString,
+        trace: Trace,
+        /// Puts the result away after a while.
+        _forget: Option<Task<()>>,
+    },
 }
 
 /// What a test run did so far.
@@ -105,7 +134,13 @@ pub struct MacroEditor {
     /// The list that a new action goes into, its place there, and the menu of actions.
     adding: Option<(ActionPath, usize, Entity<Picker>)>,
     recording: Option<Entity<RecordPanel>>,
-    trial: Trial,
+    test: Test,
+    /// Whether the settings of the trigger are shown and not only their summary.
+    shows_trigger: bool,
+    /// Whether the editor has the whole page, and with it the way back to the list.
+    pub(super) is_alone: bool,
+    /// Whether any macro runs.
+    pub(super) is_any_active: bool,
     actions_focus: FocusHandle,
     scroll: ScrollHandle,
     /// The action to bring into view with the next frame.
@@ -119,8 +154,13 @@ pub struct MacroEditor {
 impl EventEmitter<EditorEvent> for MacroEditor {}
 
 impl MacroEditor {
-    /// An editor for this macro.
-    pub fn new(makro: Macro, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// An editor for this macro, with what was changed before.
+    pub fn new(
+        makro: Macro,
+        history: History,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Untitled macro")
@@ -165,7 +205,7 @@ impl MacroEditor {
                     cx: &mut App,
                     window: &mut Window| {
             let entries = entries.clone();
-            cx.new(|cx| ListField::new(ListKind::Apps, label, empty, entries, window, cx))
+            cx.new(|cx| ListField::new(ListKind::Apps, label, empty, entries, window, cx).at_end())
         };
         let allow = list("Works in", "Every app", allowed, cx, window);
         cx.subscribe(&allow, |this, _, ListChanged(apps), cx| {
@@ -178,9 +218,13 @@ impl MacroEditor {
         })
         .detach();
 
+        let actions_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        cx.on_release(|this, cx| this.stop_trial(cx)).detach();
+
+        let is_new = makro.trigger.shortcut.is_none() && makro.press.is_empty();
         let mut this = Self {
             draft: makro,
-            history: History::default(),
+            history,
             issues: Vec::new(),
             name,
             description,
@@ -192,8 +236,11 @@ impl MacroEditor {
             form: None,
             adding: None,
             recording: None,
-            trial: Trial::None,
-            actions_focus: cx.focus_handle(),
+            test: Test::None,
+            shows_trigger: is_new,
+            is_alone: false,
+            is_any_active: false,
+            actions_focus,
             scroll: ScrollHandle::new(),
             reveal: None,
             reveal_recording: false,
@@ -241,7 +288,45 @@ impl MacroEditor {
         cx.notify();
     }
 
+    /// Takes over what is typed but not confirmed, and ends what goes on. Returns the macro and
+    /// its history: when the editor is dropped right after this, its events reach nobody.
+    #[must_use]
+    pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Macro, History) {
+        self.commit_form(window, cx);
+        self.adding = None;
+        self.recording = None;
+        self.stop_trial(cx);
+        self.test = Test::None;
+        (self.draft.clone(), std::mem::take(&mut self.history))
+    }
+
+    /// Stops to listen to the keyboard, because the page is not on the screen anymore.
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        let is_recording = |panel: &Entity<RecordPanel>| panel.read(cx).is_recording();
+        if self.recording.as_ref().is_some_and(is_recording) {
+            self.recording = None;
+        }
+        if let Some((_, form)) = &self.form {
+            form.update(cx, |form, cx| form.stop_capture(cx));
+        }
+        cx.notify();
+    }
+
     // Changes.
+
+    /// Adds what is typed in the open form and not confirmed yet to the macro.
+    fn commit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, form)) = &self.form else {
+            return;
+        };
+        let path = path.clone();
+        if let Some(action) = form.update(cx, |form, cx| form.commit(window, cx)) {
+            self.change("", cx, |makro| {
+                // The form goes with its action, so this is always there.
+                let _ = edit::replace(makro, &path, with_lists_of(makro, &path, action));
+            });
+        }
+    }
 
     /// Changes the macro. `kind` names what is typed into; it is empty for everything else.
     fn change(&mut self, kind: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut Macro)) {
@@ -255,8 +340,8 @@ impl MacroEditor {
     }
 
     fn after_change(&mut self, typing: bool, cx: &mut Context<Self>) {
-        if matches!(self.trial, Trial::Ended { .. }) {
-            self.trial = Trial::None;
+        if matches!(self.test, Test::Ended { .. }) {
+            self.test = Test::None;
         }
         self.check(cx);
         cx.emit(EditorEvent::Changed {
@@ -392,6 +477,7 @@ impl MacroEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_form(window, cx);
         self.form = None;
         if open
             && let Some(path) = &path
@@ -429,6 +515,7 @@ impl MacroEditor {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Macro) -> Option<ActionPath>,
     ) {
+        self.commit_form(window, cx);
         let was_open = self.form.is_some();
         let mut selected = None;
         self.change("", cx, |makro| {
@@ -480,6 +567,7 @@ impl MacroEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_form(window, cx);
         let is_one = actions.len() == 1;
         let mut added = None;
         self.change("", cx, |makro| {
@@ -581,10 +669,11 @@ impl MacroEditor {
             return;
         }
         let has_actions = !self.draft.press.is_empty();
-        let panel = cx.new(|cx| RecordPanel::new(has_actions, cx));
+        let panel = cx.new(|cx| RecordPanel::new(has_actions, window, cx));
         cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
             this.recording = None;
             if let RecordEvent::Use { actions, replace } = event {
+                this.commit_form(window, cx);
                 let list = ActionPath::root(Phase::Press);
                 let actions = actions.clone();
                 let mut first = None;
@@ -596,6 +685,8 @@ impl MacroEditor {
                 });
                 this.select(first, false, window, cx);
             }
+            // The panel had the keyboard, and undo needs it on the page.
+            this.actions_focus.focus(window, cx);
             cx.notify();
         })
         .detach();
@@ -619,27 +710,28 @@ impl MacroEditor {
 
     /// Whether a test run is about to start or going on.
     pub fn is_testing(&self) -> bool {
-        matches!(self.trial, Trial::Countdown { .. } | Trial::Running { .. })
+        matches!(self.test, Test::Countdown { .. } | Test::Running { .. })
     }
 
     /// Runs the macro once after a countdown, or stops that.
     pub fn toggle_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
-        match &self.trial {
-            Trial::Countdown { .. } => self.trial = Trial::None,
-            Trial::Running { id, .. } => {
-                if let Ok(engine) = Services::global(cx).macros.engine() {
-                    engine.stop(id.as_str());
+        match &self.test {
+            Test::Countdown { .. } => self.test = Test::None,
+            Test::Running { .. } => self.stop_trial(cx),
+            Test::None if self.draft.press.is_empty() => {}
+            Test::None | Test::Ended { .. } => {
+                // The status takes its place.
+                if self.description.focus_handle(cx).is_focused(window) {
+                    self.actions_focus.focus(window, cx);
                 }
-            }
-            Trial::None | Trial::Ended { .. } => {
-                let task = cx.spawn_in(window, async move |this, cx| {
+                let task = cx.spawn(async move |this, cx| {
                     for left in (0..COUNTDOWN).rev() {
                         cx.background_executor().timer(Duration::from_secs(1)).await;
                         let update = this.update(cx, |this, cx| {
                             if left == 0 {
                                 this.start_test(cx);
-                            } else if let Trial::Countdown { left: shown, .. } = &mut this.trial {
+                            } else if let Test::Countdown { left: shown, .. } = &mut this.test {
                                 *shown = left;
                             }
                             cx.notify();
@@ -649,7 +741,7 @@ impl MacroEditor {
                         }
                     }
                 });
-                self.trial = Trial::Countdown {
+                self.test = Test::Countdown {
                     left: COUNTDOWN,
                     _task: task,
                 };
@@ -657,25 +749,53 @@ impl MacroEditor {
         }
     }
 
+    /// Ends the test run if there is one. That waits for the keys to come up, which is not for the
+    /// main thread.
+    fn stop_trial(&self, cx: &App) {
+        if let Test::Running { trial, .. } = &self.test {
+            let trial = trial.clone();
+            cx.background_spawn(async move { trial.stop() }).detach();
+        }
+    }
+
     fn start_test(&mut self, cx: &mut Context<Self>) {
-        self.trial = match Services::global(cx).macros.try_out(&self.draft) {
-            Ok(id) => Trial::Running {
-                id,
-                trace: Trace::default(),
-            },
-            Err(error) => Trial::Ended {
-                text: format!("The test did not start: {error}.").into(),
-                trace: Trace::default(),
-            },
+        let trial = Services::global(cx).macros.trial(&self.draft);
+        let running = trial.clone();
+        let started = cx.background_spawn(async move { running.run() });
+        let id = trial.id().clone();
+        cx.spawn(async move |this, cx| {
+            let text = match started.await {
+                Ok(true) => return,
+                Ok(false) => "The test was stopped.".to_owned(),
+                Err(error) => sentence(&format!("The test did not start: {error}")),
+            };
+            // Fails when the editor is gone.
+            let _ = this.update(cx, |this, cx| {
+                if matches!(&this.test, Test::Running { trial, .. } if *trial.id() == id) {
+                    this.test = Test::Ended {
+                        text: text.into(),
+                        trace: Trace::default(),
+                        _forget: None,
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        self.test = Test::Running {
+            trial,
+            trace: Trace::default(),
+            followed: None,
+            pause: None,
         };
     }
 
     /// Follows the test run.
     pub fn on_engine_event(&mut self, event: &MacroEvent, cx: &mut Context<Self>) {
-        let Trial::Running { id, trace } = &mut self.trial else {
+        let Test::Running { trial, trace, .. } = &mut self.test else {
             return;
         };
-        if event.id() != id {
+        if event.id() != trial.id() {
             return;
         }
         match event {
@@ -683,6 +803,7 @@ impl MacroEditor {
                 if let Some(last) = trace.step.replace(path.clone()) {
                     trace.done.insert(last);
                 }
+                self.follow_step(cx);
             }
             MacroEvent::Error { path, error, .. } => {
                 let known = trace.errors.iter().any(|(known, _)| known == path);
@@ -699,9 +820,17 @@ impl MacroEditor {
                     (Outcome::Completed, _) => "The test ran through, with errors.",
                     (Outcome::Stopped | Outcome::Cancelled, _) => "The test was stopped.",
                 };
-                self.trial = Trial::Ended {
+                let forget = trace.errors.is_empty().then(|| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(SHOW_RESULT).await;
+                        // Fails when the editor is gone.
+                        let _ = this.update(cx, |this, cx| this.close_test(cx));
+                    })
+                });
+                self.test = Test::Ended {
                     text: text.into(),
                     trace,
+                    _forget: forget,
                 };
             }
             MacroEvent::Started { .. } | MacroEvent::Skipped { .. } => {}
@@ -709,16 +838,57 @@ impl MacroEditor {
         cx.notify();
     }
 
+    /// Brings the current step into view, or after a pause if another one was only just.
+    fn follow_step(&mut self, cx: &mut Context<Self>) {
+        let Test::Running {
+            trace,
+            followed,
+            pause,
+            ..
+        } = &mut self.test
+        else {
+            return;
+        };
+        if pause.is_some() || trace.step == *followed {
+            return;
+        }
+        followed.clone_from(&trace.step);
+        self.reveal.clone_from(&trace.step);
+        *pause = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FOLLOW_PAUSE).await;
+            // Fails when the editor is gone.
+            let _ = this.update(cx, |this, cx| {
+                if let Test::Running { pause, .. } = &mut this.test {
+                    // It is this task, which has nothing left to do.
+                    if let Some(task) = pause.take() {
+                        task.detach();
+                    }
+                }
+                this.follow_step(cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Puts the result of the last test run away.
+    fn close_test(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.test, Test::Ended { .. }) {
+            self.test = Test::None;
+            cx.notify();
+        }
+    }
+
     fn trace(&self) -> Option<&Trace> {
-        match &self.trial {
-            Trial::Running { trace, .. } | Trial::Ended { trace, .. } => Some(trace),
-            Trial::None | Trial::Countdown { .. } => None,
+        match &self.test {
+            Test::Running { trace, .. } | Test::Ended { trace, .. } => Some(trace),
+            Test::None | Test::Countdown { .. } => None,
         }
     }
 
     // Drawing.
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The buttons and the switch of the macro.
+    fn render_controls(&self, cx: &mut Context<Self>) -> Div {
         let tokens = cx.tokens().clone();
         let editor = cx.weak_entity();
         let menu = Button::new("macro-menu")
@@ -729,120 +899,187 @@ impl MacroEditor {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let item = |label: &'static str, name: &'static str, event: EditorEvent| {
                     let editor = editor.clone();
-                    PopupMenuItem::new(label)
-                        .icon(crate::ui::icon(name, 14.0, tokens.text_secondary))
-                        .on_click(move |_, _, cx| {
-                            // Fails when the page is gone.
-                            let _ = editor.update(cx, |_, cx| cx.emit(event.clone()));
-                        })
+                    let is_danger = event == EditorEvent::Delete;
+                    look::menu_item(label, name, "", is_danger).on_click(move |_, _, cx| {
+                        // Fails when the page is gone.
+                        let _ = editor.update(cx, |_, cx| cx.emit(event.clone()));
+                    })
                 };
                 menu.item(item("Duplicate macro", "copy", EditorEvent::Duplicate))
-                    .item(item("Delete macro", "trash-2", EditorEvent::Delete).danger())
+                    .separator()
+                    .item(item("Delete macro", "trash-2", EditorEvent::Delete))
             });
-        let tokens = cx.tokens().clone();
-        let step = |id: &'static str, name: &'static str, label: &'static str, can: bool| {
+        let step = |id: &'static str,
+                    name: &'static str,
+                    label: &'static str,
+                    action: &dyn gpui_kit::Action,
+                    can: bool| {
+            let strength = if can { 1.0 } else { DISABLED };
             Button::new(id)
                 .ghost()
                 .small()
-                .icon(icon(name, 16.0, tokens.text_secondary))
-                .tooltip(label)
+                .icon(icon(name, 16.0, tokens.text_secondary.opacity(strength)))
+                .tooltip_with_action(label, action, Some("Macros"))
                 .accessibility_label(label)
                 .disabled(!can)
         };
-        let (test_label, test_icon): (SharedString, _) = match &self.trial {
-            Trial::Countdown { left, .. } => (format!("Starts in {left}").into(), "square"),
-            Trial::Running { .. } => ("Stop".into(), "square"),
-            Trial::None | Trial::Ended { .. } => ("Test run".into(), "play"),
+        let (test_label, test_icon) = match &self.test {
+            Test::Countdown { .. } => ("Cancel", "x"),
+            Test::Running { .. } => ("Stop", "square"),
+            Test::None | Test::Ended { .. } => ("Test run", "play"),
         };
         let can_test = self.is_testing() || !self.draft.press.is_empty();
+        let strength = if can_test { 1.0 } else { DISABLED };
         div()
             .flex_none()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(u(4.0))
-            .px(u(8.0))
-            .py(u(8.0))
+            .when(self.is_alone && self.is_any_active, |this| {
+                this.child(
+                    Button::new("stop-all")
+                        .ghost()
+                        .small()
+                        .icon(icon("circle-stop", 16.0, tokens.danger))
+                        .accessibility_label("Stop all macros")
+                        .tooltip("Stop all macros")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::StopAll))),
+                )
+            })
             .child(
-                div()
-                    .flex_1()
-                    .min_w(u(176.0))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        Input::new(&self.name)
-                            .id("macro-name")
-                            .aria_label("Name")
-                            .appearance(false)
-                            .h(u(28.0))
-                            .px(u(ROW_INSET))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(u(text::TITLE)),
-                    )
-                    .child(
-                        Input::new(&self.description)
-                            .id("macro-description")
-                            .aria_label("Description")
-                            .appearance(false)
-                            .h(u(24.0))
-                            .px(u(ROW_INSET))
-                            .text_color(tokens.text_secondary)
-                            .text_size(u(text::BODY)),
-                    ),
+                step("undo", "undo-2", "Undo", &Undo, self.history.can_undo())
+                    .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))),
             )
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(u(4.0))
-                    .pl(u(4.0))
-                    .pr(u(ROW_INSET))
-                    .child(
-                        step("undo", "undo-2", "Undo", self.history.can_undo())
-                            .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))),
+                step("redo", "redo-2", "Redo", &Redo, self.history.can_redo())
+                    .on_click(cx.listener(|this, _, window, cx| this.redo(window, cx))),
+            )
+            .child(
+                Button::new("test-run")
+                    .outline()
+                    .small()
+                    .min_w(u(88.0))
+                    .icon(icon(test_icon, 12.0, tokens.text.opacity(strength)))
+                    .words(test_label)
+                    .disabled(!can_test)
+                    .tooltip_with_action(
+                        "Runs the macro once, 3 seconds after the click",
+                        &TestRun,
+                        Some("Macros"),
                     )
-                    .child(
-                        step("redo", "redo-2", "Redo", self.history.can_redo())
-                            .on_click(cx.listener(|this, _, window, cx| this.redo(window, cx))),
-                    )
-                    .child(
-                        Button::new("test-run")
-                            .outline()
-                            .small()
-                            .icon(icon(test_icon, 12.0, tokens.text))
-                            .words(test_label)
-                            .disabled(!can_test)
-                            .tooltip("Runs the macro once, 3 seconds after the click")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_test(window, cx);
-                            })),
-                    )
-                    .child(menu)
-                    .child(
-                        div().ml(u(4.0)).child(
-                            Switch::new("macro-enabled")
-                                .small()
-                                .checked(self.draft.enabled)
-                                .accessibility_label("Enabled")
-                                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                    this.set_enabled(*on, cx);
-                                })),
-                        ),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_test(window, cx);
+                    })),
+            )
+            .child(menu)
+            .child(
+                div().ml(u(4.0)).child(
+                    Switch::new("macro-enabled")
+                        .checked(self.draft.enabled)
+                        .accessibility_label("Enabled")
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            this.set_enabled(*on, cx);
+                        })),
+                ),
             )
     }
 
-    /// A line about the test run.
-    fn render_trial(&self, cx: &App) -> Option<AnyElement> {
-        let tokens = cx.tokens();
-        let (text, mark): (SharedString, AnyElement) = match &self.trial {
-            Trial::None => return None,
-            Trial::Countdown { left, .. } => (
-                format!("Starts in {left}. Focus the window that should get the keys.").into(),
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = cx.tokens().clone();
+        // Quiet like a title, until the pointer or the keyboard is there.
+        let field =
+            |state: &Entity<InputState>, id: &'static str, label: &'static str, cx: &App| {
+                let is_focused = state.focus_handle(cx).is_focused(window);
+                let hovered = tokens.hovered;
+                let input = Input::new(state)
+                    .id(id)
+                    .aria_label(label)
+                    .appearance(false)
+                    .h_full()
+                    // With the border, its text starts where that of the rows does.
+                    .px(u(ROW_INSET - 1.0));
+                let place = div()
+                    .id(SharedString::from(format!("{id}-field")))
+                    .test_support()
+                    .rounded(px(radius::CONTROL))
+                    .border_1()
+                    .border_color(tokens.accent.opacity(if is_focused { 1.0 } else { 0.0 }))
+                    .when(!is_focused, |this| {
+                        this.hover(move |style| style.bg(hovered))
+                    });
+                (place, input)
+            };
+        let (name_place, name) = field(&self.name, "macro-name", "Name", cx);
+        let size = if self.is_alone {
+            text::TITLE
+        } else {
+            text::BODY
+        };
+        let texts = div()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                name_place
+                    .h(u(28.0))
+                    .child(name.font_weight(FontWeight::SEMIBOLD).text_size(u(size))),
+            )
+            .child(self.render_test(cx).unwrap_or_else(|| {
+                let (place, input) =
+                    field(&self.description, "macro-description", "Description", cx);
+                place
+                    .h(u(28.0))
+                    .child(
+                        input
+                            .text_color(tokens.text_secondary)
+                            .text_size(u(text::BODY)),
+                    )
+                    .into_any_element()
+            }));
+        let controls = self.render_controls(cx).pr(u(ROW_INSET));
+        let header = div().flex_none().px(u(8.0)).py(u(8.0));
+        if self.is_alone {
+            let bar = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(u(4.0))
+                .pb(u(4.0))
+                .child(
+                    div().flex_1().flex().child(
+                        Button::new("back")
+                            .ghost()
+                            .small()
+                            .icon(icon("chevron-left", 16.0, tokens.text_secondary))
+                            .words("Macros")
+                            .accessibility_label("Back to the list of macros")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Back))),
+                    ),
+                )
+                .child(controls);
+            header.child(bar).child(texts).into_any_element()
+        } else {
+            header
+                .flex()
+                .items_center()
+                .gap(u(8.0))
+                .child(texts.flex_1())
+                .child(controls)
+                .into_any_element()
+        }
+    }
+
+    /// How the test run goes, in the place of the description.
+    fn render_test(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tokens = cx.tokens().clone();
+        let (text, mark): (SharedString, AnyElement) = match &self.test {
+            Test::None => return None,
+            Test::Countdown { left, .. } => (
+                format!("Starts in {left}. Focus its window now.").into(),
                 icon("timer", 14.0, tokens.accent_text).into_any_element(),
             ),
-            Trial::Running { trace, .. } => {
+            Test::Running { trace, .. } => {
                 let step = trace.step.as_ref().and_then(|path| self.action_at(path));
                 let step = step.map(|action| look::summary(action, cx));
                 (
@@ -853,43 +1090,124 @@ impl MacroEditor {
                         .into_any_element(),
                 )
             }
-            Trial::Ended { text, trace } => {
+            Test::Ended { text, trace, .. } => {
                 let (name, color) = if trace.errors.is_empty() {
                     ("check", tokens.accent_text)
                 } else {
                     ("triangle-alert", tokens.danger)
                 };
-                (text.clone(), icon(name, 14.0, color).into_any_element())
+                // Errors that belong to no action are shown nowhere else.
+                let errors = trace.errors.iter().filter(|(path, _)| path.is_none());
+                let mut text = text.to_string();
+                for (_, error) in errors {
+                    text = format!("{text} {}", sentence(error));
+                }
+                (text.into(), icon(name, 14.0, color).into_any_element())
             }
         };
-        // Errors that belong to no action.
-        let errors = self.trace().into_iter().flat_map(|trace| &trace.errors);
-        let errors: Vec<_> = errors
-            .filter(|(path, _)| path.is_none())
-            .map(|(_, error)| div().text_color(tokens.danger).child(error.clone()))
-            .collect();
+        let is_over = matches!(self.test, Test::Ended { .. });
+        let full = text.clone();
         Some(
             div()
                 .id("test-status")
                 .role(Role::Status)
                 .aria_label(text.clone())
                 .test_support()
-                .flex_none()
+                .h(u(28.0))
                 .flex()
                 .items_center()
                 .gap(u(8.0))
-                .px(u(8.0 + ROW_INSET))
-                .py(u(8.0))
-                .border_t_1()
-                .border_color(tokens.separator)
+                .pl(u(ROW_INSET))
                 .text_color(tokens.text_secondary)
                 .child(mark)
-                .child(div().min_w_0().truncate().child(text))
-                .children(errors)
+                .child(
+                    div()
+                        .id("test-text")
+                        .min_w_0()
+                        .truncate()
+                        .child(text)
+                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)),
+                )
+                .when(is_over, |this| {
+                    this.child(
+                        Button::new("close-test")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon("x", 12.0, tokens.text_secondary))
+                            .accessibility_label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_test(cx))),
+                    )
+                })
                 .into_any_element(),
         )
     }
 
+    /// When the macro runs, in a line. A click shows the settings.
+    fn render_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = cx.tokens().clone();
+        let is_open = self.shows_trigger;
+        let mode = mode_text(self.draft.trigger.mode);
+        let apps = super::apps_text(&self.draft.target_apps);
+        let (caps, keys) = match self.draft.trigger.shortcut {
+            Some(shortcut) => (Some(Keycaps::new(shortcut)), shortcut.to_string()),
+            None => (None, "No shortcut".to_owned()),
+        };
+        let rest = match &apps {
+            Some(apps) => format!("{mode} \u{b7} {apps}"),
+            None => mode.to_owned(),
+        };
+        let label = format!("Trigger: {keys}, {rest}");
+        div()
+            .id("trigger-summary")
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_expanded(is_open)
+            .test_support()
+            .tab_index(0)
+            .flex_none()
+            .min_h(u(ROW))
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .px(u(ROW_INSET - 1.0))
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .hover(|style| style.bg(tokens.hovered))
+            .active(|style| style.bg(tokens.pressed))
+            .child(
+                icon(
+                    if is_open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    14.0,
+                    tokens.text_secondary,
+                )
+                .flex_none(),
+            )
+            .child(match caps {
+                Some(caps) => caps.into_any_element(),
+                None => div().flex_none().child(keys).into_any_element(),
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tokens.text_secondary)
+                    .child(rest),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.shows_trigger = !this.shows_trigger;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The settings of the trigger and the apps.
     fn render_trigger(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mode = self.draft.trigger.mode;
         let editor = cx.weak_entity();
@@ -911,7 +1229,8 @@ impl MacroEditor {
         let explained = match mode {
             TriggerMode::Once { .. } => "A press runs the actions once.",
             TriggerMode::Hold { .. } => {
-                "Pressing runs the first list, letting go the second. Keys stay down in between."
+                "Runs \u{201c}When pressed\u{201d} while you hold the keys and \u{201c}When \
+                 released\u{201d} when you let go."
             }
             TriggerMode::Toggle => "A press starts a loop, the next press ends it.",
         };
@@ -956,7 +1275,6 @@ impl MacroEditor {
             }
             TriggerMode::Hold { repeat } => {
                 let control = Switch::new("repeat")
-                    .small()
                     .checked(repeat)
                     .accessibility_label("Loop while held")
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -970,7 +1288,6 @@ impl MacroEditor {
             TriggerMode::Toggle => {}
         }
         let control = Switch::new("pass-through")
-            .small()
             .checked(self.draft.trigger.pass_through)
             .accessibility_label("Pass the keys on")
             .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -983,7 +1300,18 @@ impl MacroEditor {
             control,
             cx,
         ));
-        rows
+        rows.push(row("Works in", None, self.allow.clone(), cx));
+        rows.push(row("Never in", None, self.deny.clone(), cx));
+        let separator = cx.tokens().separator;
+        let mut lines = Vec::with_capacity(rows.len() * 2);
+        for (index, row) in rows.into_iter().enumerate() {
+            if index > 0 {
+                let line = div().flex_none().h(px(1.0)).mx(u(ROW_INSET)).bg(separator);
+                lines.push(line.into_any_element());
+            }
+            lines.push(row);
+        }
+        lines
     }
 
     /// What to say about the shortcut, and whether it is a problem.
@@ -1049,6 +1377,14 @@ impl MacroEditor {
         let form = form.map(|(_, form)| form.clone());
         let has_fields = ActionForm::has_fields(action);
         let summary = look::summary(action, cx);
+        // The background of these is lighter, and the faintest text would be lost on it.
+        let quiet = |is_marked: bool| {
+            if is_marked {
+                tokens.text_secondary
+            } else {
+                tokens.text_tertiary
+            }
+        };
         let trace = self.trace();
         let is_step = trace.is_some_and(|trace| trace.step.as_ref() == Some(path));
         let is_done = trace.is_some_and(|trace| trace.done.contains(path));
@@ -1057,7 +1393,7 @@ impl MacroEditor {
             .iter()
             .filter(|issue| issue.path.as_ref() == Some(path))
             .map(|issue| {
-                let text = sentence(&issue.kind.to_string());
+                let text = look::issue_text(&issue.kind);
                 (text.into(), issue.severity() == Severity::Error)
             })
             .collect();
@@ -1121,7 +1457,8 @@ impl MacroEditor {
                     .min_w_0()
                     .truncate()
                     .when(!enabled, |this| {
-                        this.line_through().text_color(tokens.text_tertiary)
+                        this.line_through()
+                            .text_color(quiet(is_selected || is_step))
                     })
                     .when(matches!(action, Action::Comment { .. }), |this| {
                         this.text_color(tokens.text_secondary)
@@ -1152,11 +1489,11 @@ impl MacroEditor {
                 cx.stop_propagation();
                 cx.new(|_| DragLabel(summary.clone()))
             });
-        let to = path.clone();
         let is_open = form.is_some();
         let body = div()
             .flex_1()
             .min_w_0()
+            .mb(px(2.0))
             .rounded(px(radius::CONTROL))
             .when(is_open, |this| this.bg(tokens.raised))
             .child(row)
@@ -1191,21 +1528,61 @@ impl MacroEditor {
                     .pb(u(12.0))
                     .child(form)
             }));
-        self.drop_target(edit::split(&to), cx)
-            .flex()
-            .children(guides(depth, tokens.separator))
-            .child(body)
-            .into_any_element()
+        let is_wanted = self.reveal.as_ref() == Some(path);
+        let line = self.line(&id, depth, body, edit::split(path), cx);
+        if is_wanted {
+            line.on_prepaint(self.revealing()).into_any_element()
+        } else {
+            line.into_any_element()
+        }
     }
 
-    /// Something that an action can be dropped on, to go to this place of a list.
-    fn drop_target(&self, place: Option<(ActionPath, usize)>, cx: &mut Context<Self>) -> Div {
-        let accent = cx.tokens().accent;
+    /// What brings an element into view once its place is known. The scroll handle can only do this
+    /// for its own children, and the actions are one level deeper.
+    fn revealing(&self) -> impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static {
+        let scroll = self.scroll.clone();
+        move |bounds, window, cx| {
+            window.defer(cx, move |window, _| {
+                let space = u(8.0).to_pixels(window.rem_size());
+                let view = scroll.bounds();
+                let above = view.top() + space - bounds.top();
+                let below = bounds.bottom() + space - view.bottom();
+                let by = if above > px(0.0) {
+                    above
+                } else if below > px(0.0) {
+                    // Not so far that its beginning goes.
+                    -below.min(-above)
+                } else {
+                    return;
+                };
+                let mut offset = scroll.offset();
+                offset.y = (offset.y + by).min(px(0.0));
+                scroll.set_offset(offset);
+                window.refresh();
+            });
+        }
+    }
+
+    /// A line of the list of actions, on which one can be dropped to go to this place of a list.
+    fn line(
+        &self,
+        id: &str,
+        depth: usize,
+        content: impl IntoElement,
+        place: Option<(ActionPath, usize)>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tokens = cx.tokens();
+        let (accent, separator) = (tokens.accent, tokens.separator);
+        let group = SharedString::from(format!("{id}-drop"));
         div()
+            .group(group.clone())
+            .relative()
             .flex_none()
-            .border_t_2()
-            .border_color(accent.opacity(0.0))
-            .drag_over::<Dragged>(move |style, _, _, _| style.border_color(accent))
+            .flex()
+            .children(guides(depth, separator))
+            .child(content)
+            .child(drop_mark::<Dragged>(group, INDENT * depth as f32, accent))
             .on_drop(cx.listener(move |this, Dragged(from), window, cx| {
                 if let Some((list, index)) = &place {
                     let (from, list, index) = (from.clone(), list.clone(), *index);
@@ -1233,30 +1610,35 @@ impl MacroEditor {
             .icon(icon("ellipsis", 14.0, tokens.text_secondary))
             .accessibility_label("Change this action")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let item = |label: &'static str, name: &'static str, change: Change| {
+                let item = |label: &'static str,
+                            name: &'static str,
+                            keys: &'static str,
+                            change: Change| {
                     let (editor, path) = (editor.clone(), path.clone());
-                    PopupMenuItem::new(label)
-                        .icon(crate::ui::icon(name, 14.0, tokens.text_secondary))
-                        .on_click(move |_, window, cx| {
+                    look::menu_item(label, name, keys, label == "Delete").on_click(
+                        move |_, window, cx| {
                             // Fails when the editor is gone.
                             let _ = editor.update(cx, |this, cx| change(this, &path, window, cx));
-                        })
+                        },
+                    )
                 };
                 let toggle = if enabled {
-                    item("Turn off", "eye-off", Self::toggle_enabled)
+                    item("Turn off", "eye-off", "Space", Self::toggle_enabled)
                 } else {
-                    item("Turn on", "eye", Self::toggle_enabled)
+                    item("Turn on", "eye", "Space", Self::toggle_enabled)
                 };
-                menu.item(item("Duplicate", "copy", Self::duplicate))
+                let up: Change = |this, path, window, cx| {
+                    this.rearrange(window, cx, |makro| edit::step(makro, path, false));
+                };
+                let down: Change = |this, path, window, cx| {
+                    this.rearrange(window, cx, |makro| edit::step(makro, path, true));
+                };
+                menu.item(item("Duplicate", "copy", "Mod+D", Self::duplicate))
                     .item(toggle)
-                    .item(item("Move up", "arrow-up", |this, path, window, cx| {
-                        this.rearrange(window, cx, |makro| edit::step(makro, path, false));
-                    }))
-                    .item(item("Move down", "arrow-down", |this, path, window, cx| {
-                        this.rearrange(window, cx, |makro| edit::step(makro, path, true));
-                    }))
+                    .item(item("Move up", "arrow-up", "Alt+Up", up))
+                    .item(item("Move down", "arrow-down", "Alt+Down", down))
                     .separator()
-                    .item(item("Delete", "trash-2", Self::remove).danger())
+                    .item(item("Delete", "trash-2", "Delete", Self::remove))
             })
     }
 
@@ -1276,8 +1658,17 @@ impl MacroEditor {
         let button = Button::new(SharedString::from(id.clone()))
             .ghost()
             .small()
-            .icon(icon("plus", 14.0, tokens.text_secondary))
-            .words("Add action");
+            .px(u(8.0))
+            .accessibility_label("Add action")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .text_size(u(text::BODY))
+                    .child(icon("plus", 14.0, tokens.text_secondary))
+                    .child("Add action"),
+            );
         let menu = picker_button(
             SharedString::from(format!("{id}-list")),
             button,
@@ -1289,14 +1680,18 @@ impl MacroEditor {
             },
             cx,
         );
-        self.drop_target(Some((list.clone(), index)), cx)
+        // Its icon is below those of the actions.
+        let content = div()
             .flex()
-            .children(guides(depth, tokens.separator))
-            .child(div().flex().items_center().h(u(ROW)).pl(u(4.0)).child(menu))
+            .items_center()
+            .h(u(ROW))
+            .pl(u(ROW_INSET - 8.0))
+            .child(menu);
+        self.line(&id, depth, content, Some((list.clone(), index)), cx)
             .into_any_element()
     }
 
-    /// The lines of a phase, and where the selected action is among them if it is to be shown.
+    /// The lines of a phase.
     fn render_phase(
         &self,
         phase: Phase,
@@ -1311,12 +1706,7 @@ impl MacroEditor {
                     depth,
                     action,
                     enabled,
-                } => {
-                    if self.reveal.as_ref() == Some(&path) {
-                        self.scroll.scroll_to_item(lines.len());
-                    }
-                    self.render_action(&path, depth, action, enabled, focused, cx)
-                }
+                } => self.render_action(&path, depth, action, enabled, focused, cx),
                 Line::Branch { title, depth } => {
                     let tokens = cx.tokens();
                     div()
@@ -1339,27 +1729,41 @@ impl MacroEditor {
         } else {
             "When pressed"
         };
-        let hint = "Arrows select, Enter opens, Alt and arrows move, Space turns off, A adds";
+        let strength = if self.recording.is_some() {
+            DISABLED
+        } else {
+            1.0
+        };
         div()
             .flex_none()
             .pt(u(16.0))
             .flex()
             .items_end()
+            // The text of the last button ends where that of the rows does.
+            .pr(u(4.0))
             .child(div().flex_1().min_w_0().child(SectionHeader::new(title)))
             .child(
-                Button::new("keys-hint")
-                    .ghost()
-                    .small()
-                    .tab_stop(false)
-                    .icon(icon("circle-question-mark", 14.0, tokens.text_tertiary))
-                    .accessibility_label("Keys for this list")
-                    .tooltip(hint),
+                Popover::new("keys")
+                    .anchor(Anchor::TopRight)
+                    .trigger(
+                        Button::new("keys-hint")
+                            .ghost()
+                            .small()
+                            .icon(icon("circle-question-mark", 14.0, tokens.text_secondary))
+                            .accessibility_label("Keyboard shortcuts")
+                            .tooltip("Keyboard shortcuts"),
+                    )
+                    .content(|_, _, cx| render_keys(cx)),
             )
             .child(
                 Button::new("record-actions")
                     .ghost()
                     .small()
-                    .icon(icon("circle-dot", 14.0, tokens.text_secondary))
+                    .icon(icon(
+                        "circle-dot",
+                        14.0,
+                        tokens.text_secondary.opacity(strength),
+                    ))
                     .words("Record")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_recording(window, cx)))
                     .disabled(self.recording.is_some()),
@@ -1377,56 +1781,40 @@ impl Focusable for MacroEditor {
 impl Render for MacroEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.actions_focus.contains_focused(window, cx);
-        let header = |title: &'static str| {
-            div()
-                .flex_none()
-                .pt(u(16.0))
-                .child(SectionHeader::new(title))
-                .into_any_element()
-        };
-        let mut lines = vec![SectionHeader::new("Trigger").into_any_element()];
-        lines.extend(self.render_trigger(cx));
-        lines.push(header("Apps"));
-        lines.push(row("Works in", None, self.allow.clone(), cx));
-        lines.push(row("Never in", None, self.deny.clone(), cx));
-        lines.push(self.render_actions_header(cx));
+        // Coming with Tab, the arrow keys need a place to start from.
+        if self.selected.is_none()
+            && self.actions_focus.is_focused(window)
+            && window.last_input_was_keyboard()
+        {
+            self.selected = self.paths().into_iter().next();
+        }
         let tokens = cx.tokens().clone();
+        let mut lines = vec![self.render_summary(cx)];
+        if self.shows_trigger {
+            lines.extend(self.render_trigger(cx));
+        } else if let Some((text, true)) = self.shortcut_note(cx) {
+            lines.push(problem("trigger-problem", text, tokens.danger));
+        }
+        lines.push(self.render_actions_header(cx));
         // What is wrong with the macro as a whole.
         for issue in self.issues.iter().filter(|issue| issue.path.is_none()) {
-            let text = SharedString::from(sentence(&issue.kind.to_string()));
             let color = match issue.severity() {
                 Severity::Error => tokens.danger,
                 Severity::Warning => tokens.text_secondary,
             };
-            lines.push(
-                div()
-                    .id(SharedString::from(format!("issue-{}", lines.len())))
-                    .role(Role::Alert)
-                    .aria_label(text.clone())
-                    .test_support()
-                    .flex_none()
-                    .flex()
-                    .gap(u(8.0))
-                    .px(u(ROW_INSET))
-                    .pb(u(4.0))
-                    .text_color(color)
-                    .child(icon("triangle-alert", 14.0, color).flex_none().mt(u(2.0)))
-                    .child(div().flex_1().min_w_0().child(text))
-                    .into_any_element(),
-            );
+            let id = format!("issue-{}", lines.len());
+            lines.push(problem(id, look::issue_text(&issue.kind).into(), color));
         }
         if let Some(recording) = &self.recording {
-            if self.reveal_recording {
-                self.scroll.scroll_to_item(lines.len());
-            }
-            lines.push(
-                div()
-                    .flex_none()
-                    .pb(u(8.0))
-                    .child(recording.clone())
-                    .into_any_element(),
-            );
+            let place = div().flex_none().relative().pb(u(8.0));
+            let place = place.child(recording.clone());
+            lines.push(if self.reveal_recording {
+                place.on_prepaint(self.revealing()).into_any_element()
+            } else {
+                place.into_any_element()
+            });
         }
+        let is_empty = self.paths().is_empty();
         if self.draft.press.is_empty() && self.recording.is_none() {
             lines.push(
                 div()
@@ -1441,14 +1829,49 @@ impl Render for MacroEditor {
                     .into_any_element(),
             );
         }
+        let mut actions = Vec::new();
         for phase in self.phases() {
             if phase == Phase::Release {
-                lines.push(header("When released"));
+                actions.push(
+                    div()
+                        .flex_none()
+                        .pt(u(16.0))
+                        .child(SectionHeader::new("When released"))
+                        .into_any_element(),
+                );
             }
-            self.render_phase(phase, focused, &mut lines, cx);
+            self.render_phase(phase, focused, &mut actions, cx);
         }
         self.reveal = None;
         self.reveal_recording = false;
+        // Without actions there is nothing to do here with the keyboard but to add one, and the
+        // button for that comes next.
+        let focus = self.actions_focus.clone().tab_stop(!is_empty);
+        let actions = div()
+            .id("macro-actions")
+            .role(Role::Tree)
+            .aria_label("Actions")
+            .test_support()
+            .track_focus(&focus)
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            // The selected action shows where the keyboard is, if there is one.
+            .when(self.selected.is_none(), |this| {
+                this.focus_visible(|style| style.border_color(tokens.accent))
+            })
+            // The border takes no room.
+            .m(px(-1.0))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.actions_focus.is_focused(window) && this.press(&event.keystroke, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .children(actions);
 
         div()
             .size_full()
@@ -1456,8 +1879,7 @@ impl Render for MacroEditor {
             .flex_col()
             .text_size(u(text::BODY))
             .text_color(tokens.text)
-            .child(self.render_header(cx))
-            .children(self.render_trial(cx))
+            .child(self.render_header(window, cx))
             .child(div().h(px(1.0)).flex_none().bg(tokens.separator))
             .child(
                 div()
@@ -1466,12 +1888,8 @@ impl Render for MacroEditor {
                     .relative()
                     .child(
                         div()
-                            .id("macro-actions")
-                            .role(Role::Tree)
-                            .aria_label("Actions")
+                            .id("macro-content")
                             .test_support()
-                            .track_focus(&self.actions_focus)
-                            .tab_index(0)
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
@@ -1480,18 +1898,105 @@ impl Render for MacroEditor {
                             .pb(u(24.0))
                             .flex()
                             .flex_col()
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                if this.actions_focus.is_focused(window)
-                                    && this.press(&event.keystroke, window, cx)
-                                {
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .children(lines),
+                            .children(lines)
+                            .child(actions),
                     )
                     .vertical_scrollbar(&self.scroll),
             )
     }
+}
+
+/// How a macro is run, in a word or two.
+pub(super) fn mode_text(mode: TriggerMode) -> &'static str {
+    match mode {
+        TriggerMode::Once { .. } => "Once",
+        TriggerMode::Hold { .. } => "While held",
+        TriggerMode::Toggle => "Toggle",
+    }
+}
+
+/// A line about something that is wrong.
+fn problem(id: impl Into<SharedString>, text: SharedString, color: Hsla) -> AnyElement {
+    div()
+        .id(id.into())
+        .role(Role::Alert)
+        .aria_label(text.clone())
+        .test_support()
+        .flex_none()
+        .flex()
+        .gap(u(8.0))
+        .px(u(ROW_INSET))
+        .py(u(4.0))
+        .line_height(u(20.0))
+        .text_color(color)
+        .child(icon("triangle-alert", 14.0, color).flex_none().mt(u(3.0)))
+        .child(div().flex_1().min_w_0().child(text))
+        .into_any_element()
+}
+
+/// The line that shows where something of the type `T` goes when it is dropped on the element with
+/// this group. It takes no room, so that nothing moves.
+pub(super) fn drop_mark<T: 'static>(group: SharedString, left: f32, accent: Hsla) -> Div {
+    div()
+        .absolute()
+        .top(px(-2.0))
+        .h(px(2.0))
+        .left(u(left))
+        .right_0()
+        .rounded_full()
+        .group_drag_over::<T>(group, move |style| style.bg(accent))
+}
+
+/// What the keys do in the two lists.
+fn render_keys(cx: &App) -> impl IntoElement + use<> {
+    let tokens = cx.tokens();
+    let line = |text: &'static str, keys: &[&str]| {
+        div()
+            .h(u(28.0))
+            .flex()
+            .items_center()
+            .gap(u(24.0))
+            .child(div().flex_1().whitespace_nowrap().child(text))
+            .child(
+                div()
+                    .flex()
+                    .gap(u(8.0))
+                    .children(keys.iter().map(|keys| Keycaps::parse(keys))),
+            )
+    };
+    let title = |text: &'static str| {
+        div()
+            .text_size(u(text::SMALL))
+            .line_height(u(16.0))
+            .text_color(tokens.text_tertiary)
+            .child(text)
+    };
+    div()
+        .id("keys-list")
+        .test_support()
+        .flex()
+        .flex_col()
+        .text_size(u(text::BODY))
+        .text_color(tokens.text)
+        .child(title("Actions"))
+        .child(line("Select", &["Up", "Down"]))
+        .child(line("Open or close", &["Enter"]))
+        .child(line("Add below", &["A"]))
+        .child(line("Turn on or off", &["Space"]))
+        .child(line("Duplicate", &["Mod+D"]))
+        .child(line("Delete", &["Delete"]))
+        .child(line("Move", &["Alt+Up", "Alt+Down"]))
+        .child(line(
+            "Move out of or into a block",
+            &["Alt+Left", "Alt+Right"],
+        ))
+        .child(div().h(u(8.0)))
+        .child(title("List of macros"))
+        .child(line("Edit", &["Enter"]))
+        .child(line("Turn on or off", &["Space"]))
+        .child(line("Duplicate", &["Mod+D"]))
+        .child(line("Delete", &["Delete"]))
+        .child(line("Move", &["Alt+Up", "Alt+Down"]))
 }
 
 fn binding_of(id: &MacroId) -> BindingId {
@@ -1514,15 +2019,15 @@ fn row(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_x(u(16.0))
-        .gap_y(u(4.0))
-        .min_h(u(40.0))
+        .justify_end()
+        .gap_x(u(24.0))
+        .gap_y(u(8.0))
         .px(u(ROW_INSET))
-        .py(u(6.0))
+        .py(u(12.0))
         .child(
             div()
                 .flex_1()
-                .min_w(u(168.0))
+                .min_w(u(200.0))
                 .flex()
                 .flex_col()
                 .line_height(u(20.0))
@@ -1533,12 +2038,10 @@ fn row(
                         .role(Role::Label)
                         .aria_label(note.clone())
                         .test_support()
-                        .text_size(u(text::SMALL))
-                        .line_height(u(16.0))
                         .text_color(if is_problem {
                             tokens.danger
                         } else {
-                            tokens.text_tertiary
+                            tokens.text_secondary
                         })
                         .child(note)
                 })),
@@ -1567,8 +2070,8 @@ fn action_choices() -> Vec<Choice> {
     kinds.sort_by_key(|info| info.category as usize);
     let choice = |info: &deck_macros::ActionInfo| Choice {
         id: info.id.into(),
-        title: info.title.into(),
-        detail: info.description.into(),
+        title: look::title_of(info.kind).into(),
+        detail: look::detail_of(info.kind).into(),
         icon: look::icon_of(info.kind).into(),
         section: info.category.title().into(),
     };
