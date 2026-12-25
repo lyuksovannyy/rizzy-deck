@@ -599,7 +599,7 @@ impl ThreadView {
                         let hub = super::hub::hub(cx);
                         let name = hub.read(cx).provider(id).map(|known| known.title());
                         match name {
-                            Some(name) => format!("Open {name} Settings").into(),
+                            Some(name) => format!("Open {name} settings").into(),
                             None => SharedString::from("Open providers"),
                         }
                     }
