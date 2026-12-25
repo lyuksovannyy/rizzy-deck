@@ -10,7 +10,7 @@
 //! | Claude Code | `claude -p --output-format stream-json --include-partial-messages --verbose` | 2.1.354 |
 //! | Codex | `codex exec --json --ephemeral -` | 0.179.0 |
 //! | omp | `omp -p --mode json --no-session` | 19.8.14 |
-//! | opencode | `opencode run --format json` | 2.6.7 |
+//! | opencode | `opencode run --format json --standalone` | 2.6.7 |
 //! | Ollama | `ollama run MODEL --hidethinking --nowordwrap` | 0.40.25 |
 //! | pi | `pi -p --mode json --no-session` | not run, from its documentation |
 //! | Gemini CLI | `gemini --output-format stream-json` | not run, from its documentation and source |
@@ -25,14 +25,17 @@
 //! Some tools repeat a failed request by themselves. omp did so for minutes while its model server was
 //! down, and sent nothing meanwhile; cancelling works during that time too.
 //!
-//! By default a tool may only read files, see [`ToolAccess`], and runs in an empty directory.
+//! By default a tool may only read, see [`ToolAccess`] and the `access` module for how that is
+//! enforced, and runs in an empty directory.
 
+mod access;
 mod command;
 mod detect;
 mod parse;
 mod process;
 mod text;
 
+pub use command::{check_command_line, join_command_line, split_command_line};
 pub use detect::{Detector, Install};
 
 use crate::chat::CancelToken;
@@ -75,9 +78,12 @@ pub enum HarnessKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolAccess {
-    /// Use no tools. Codex, opencode and Gemini cannot turn them all off and are limited to reading.
+    /// Use no tools.
     None,
     /// Read and search files, but change nothing and run nothing that changes something.
+    ///
+    /// Not every tool can be held to this or to [`None`](Self::None): see
+    /// [`HarnessKind::access_levels`].
     #[default]
     ReadOnly,
     /// Whatever the tool's own configuration allows, including commands and MCP servers.
@@ -216,6 +222,8 @@ fn arguments(
     model: &str,
     system_file: Option<&std::path::Path>,
     show_thinking: bool,
+    // The MCP servers Codex has to leave out.
+    servers: &[String],
 ) -> Vec<OsString> {
     use ToolAccess::{Configured, None as NoTools, ReadOnly};
     let mut args: Vec<OsString> = Vec::new();
@@ -264,6 +272,12 @@ fn arguments(
             ]);
             if access != Configured {
                 add(&["--sandbox", "read-only"]);
+                // Rules of the user let commands out of the sandbox, and a reviewer could, too.
+                add(&["--ignore-rules", "-c", "approval_policy=never"]);
+                add(&access::CODEX_DISABLED);
+                if let Some(without) = access::codex_without(servers) {
+                    add(&["-c", &without]);
+                }
             }
             if !model.is_empty() {
                 add(&["--model", model]);
@@ -295,8 +309,9 @@ fn arguments(
             if show_thinking {
                 add(&["--thinking"]);
             }
-            if access != Configured {
-                add(&["--agent", "plan"]);
+            if let Some(agent) = access::opencode_agent(access) {
+                // A server of its own, for one that runs already may not know the agent.
+                add(&["--standalone", "--agent", agent]);
             }
             if !model.is_empty() {
                 add(&["--model", model]);
@@ -304,9 +319,6 @@ fn arguments(
         }
         HarnessKind::Gemini => {
             add(&["--output-format", "stream-json", "--skip-trust"]);
-            if access != Configured {
-                add(&["--approval-mode", "plan"]);
-            }
             if !model.is_empty() {
                 add(&["--model", model]);
             }
@@ -374,6 +386,7 @@ impl Runner {
         self,
         path: PathBuf,
         args: impl FnOnce(&Self, &CancelToken) -> Result<Vec<OsString>, AiError> + Send + 'static,
+        env: Vec<(&'static str, String)>,
         stdin: Option<String>,
         format: OutputFormat,
         // Kept until the program is done with it.
@@ -387,6 +400,7 @@ impl Runner {
                 path,
                 args: args(&self, cancel)?,
                 path_var: self.detector.path_var(),
+                env,
                 dir,
                 stdin,
             };
@@ -424,6 +438,7 @@ impl Runner {
             path,
             args: args.iter().map(OsString::from).collect(),
             path_var: self.detector.path_var(),
+            env: Vec::new(),
             dir: Some(self.dir()?),
             stdin: None,
         };
@@ -482,6 +497,35 @@ impl Harness {
             hint: kind.install_hint().to_owned(),
         })
     }
+
+    /// The access it gets, unless it cannot be held to what the settings say.
+    fn access(&self) -> Result<ToolAccess, AiError> {
+        let kind = self.config.harness;
+        kind.effective_access(self.config.tools)
+            .ok_or_else(|| AiError::NotRestrictable {
+                provider: self.runner.name.clone(),
+                note: kind.access_note(self.config.tools).to_owned(),
+            })
+    }
+}
+
+/// The MCP servers Codex would have in this run. An error if that cannot be told.
+fn codex_servers(
+    runner: &Runner,
+    path: &std::path::Path,
+    config: &HarnessConfig,
+    cancel: &CancelToken,
+) -> Result<Vec<String>, AiError> {
+    let own = access::codex_config_args(&config.extra_args);
+    let mut args: Vec<&str> = own.iter().map(String::as_str).collect();
+    args.extend(["mcp", "list", "--json"]);
+    args.extend(access::CODEX_DISABLED);
+    let list = runner.output(path.to_owned(), &args, cancel)?;
+    access::codex_servers(&list).ok_or_else(|| {
+        AiError::Protocol(
+            "Codex did not list its MCP servers, so they cannot be turned off".to_owned(),
+        )
+    })
 }
 
 /// The names in the output of `ollama list`.
@@ -540,13 +584,13 @@ impl Provider for Harness {
         Capabilities {
             max_tokens: false,
             temperature: false,
-            tools: kind != HarnessKind::Ollama && self.config.tools != ToolAccess::None,
+            tools: kind.effective_access(self.config.tools) != Some(ToolAccess::None),
             streams_words: !matches!(kind, HarnessKind::Codex | HarnessKind::OpenCode),
         }
     }
 
     fn readiness(&self) -> Readiness {
-        match self.find() {
+        match self.find().and_then(|path| self.access().map(|_| path)) {
             Ok(path) => Readiness::Installed(path),
             Err(error) => Readiness::NotReady(error),
         }
@@ -594,6 +638,21 @@ impl Provider for Harness {
         request.validate()?;
         let path = self.find()?;
         let kind = self.config.harness;
+        let access = self.access()?;
+        let env = match kind {
+            HarnessKind::OpenCode => {
+                let existing = std::env::var_os(access::OPENCODE_CONFIG);
+                let existing = existing.as_ref().map(|text| text.to_string_lossy());
+                access::opencode_config(access, existing.as_deref()).map_err(|reason| {
+                    AiError::InvalidConfig {
+                        provider: self.runner.name.clone(),
+                        reason,
+                    }
+                })?
+            }
+            _ => None,
+        };
+        let env = env.map(|config| (access::OPENCODE_CONFIG, config));
         let model = request.model().unwrap_or(&self.model);
         if model.starts_with('-') {
             return Err(AiError::InvalidRequest(format!("{model:?} is not a model")));
@@ -602,25 +661,40 @@ impl Provider for Harness {
             Some(system) => Some(write_temp(system)?),
             None => None,
         };
-        let args = arguments(
-            kind,
-            &self.config,
-            model,
-            system_file.as_ref().map(|file| file.path()),
-            self.runner.show_thinking,
-        );
-        let needs_model = kind == HarnessKind::Ollama && model.is_empty();
-        let (program, config) = (path.clone(), self.config.clone());
+        let (program, config, model) = (path.clone(), self.config.clone(), model.to_owned());
+        let instructions = system_file.as_ref().map(|file| file.path().to_owned());
         let args = move |runner: &Runner, cancel: &CancelToken| {
-            if !needs_model {
-                return Ok(args);
-            }
-            let model = first_ollama_model(runner, &program, cancel)?;
-            Ok(arguments(kind, &config, &model, None, runner.show_thinking))
+            let model = match kind {
+                HarnessKind::Ollama if model.is_empty() => {
+                    first_ollama_model(runner, &program, cancel)?
+                }
+                _ => model,
+            };
+            let servers = match kind {
+                HarnessKind::Codex if access != ToolAccess::Configured => {
+                    codex_servers(runner, &program, &config, cancel)?
+                }
+                _ => Vec::new(),
+            };
+            Ok(arguments(
+                kind,
+                &config,
+                &model,
+                instructions.as_deref(),
+                runner.show_thinking,
+                &servers,
+            ))
         };
         let prompt = prompt_text(&request, !kind.takes_system_file());
         let runner = self.runner.clone();
-        runner.chat(path, args, Some(prompt), kind.output_format(), system_file)
+        runner.chat(
+            path,
+            args,
+            env.into_iter().collect(),
+            Some(prompt),
+            kind.output_format(),
+            system_file,
+        )
     }
 }
 
@@ -669,10 +743,7 @@ impl CustomCommand {
             provider: self.runner.name.clone(),
             reason: reason.to_owned(),
         };
-        let mut words = command::split(&self.config.command).map_err(|e| invalid(&e))?;
-        if words.is_empty() {
-            return Err(invalid("the command is empty"));
-        }
+        let mut words = check_command_line(&self.config.command).map_err(|e| invalid(&e))?;
         let program = words.remove(0);
         let path = self.runner.detector.find(&program);
         let path = path.ok_or_else(|| AiError::NotInstalled {
@@ -744,7 +815,14 @@ impl Provider for CustomCommand {
             .collect::<Vec<OsString>>();
         let stdin = (!has("{prompt}")).then(|| prompt.clone());
         let runner = self.runner.clone();
-        runner.chat(path, |_, _| Ok(args), stdin, self.config.format, None)
+        runner.chat(
+            path,
+            |_, _| Ok(args),
+            Vec::new(),
+            stdin,
+            self.config.format,
+            None,
+        )
     }
 }
 
@@ -765,7 +843,9 @@ mod tests {
 
     fn args(kind: HarnessKind, tools: ToolAccess, model: &str) -> String {
         let file = std::path::Path::new("/s.md");
-        let args = arguments(kind, &config(kind, tools), model, Some(file), true);
+        let servers = ["a.b".to_owned()];
+        let config = config(kind, tools);
+        let args = arguments(kind, &config, model, Some(file), true, &servers);
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
         args.join(" ")
     }
@@ -784,7 +864,8 @@ mod tests {
         assert_eq!(
             args(Codex, read, ""),
             "exec --json --ephemeral --skip-git-repo-check --color never --sandbox read-only \
-             --extra -"
+             --ignore-rules -c approval_policy=never --disable apps --disable plugins \
+             -c mcp_servers={'a.b'={enabled=false}} --extra -"
         );
         assert_eq!(
             args(Omp, ToolAccess::None, ""),
@@ -792,7 +873,8 @@ mod tests {
         );
         assert_eq!(
             args(OpenCode, read, "a/b"),
-            "run --format json --archived --thinking --agent plan --model a/b --extra"
+            "run --format json --archived --thinking --standalone --agent rizzy-deck-read-only \
+             --model a/b --extra"
         );
         assert_eq!(
             args(Ollama, read, "m"),
@@ -802,6 +884,7 @@ mod tests {
             // The dangerous switches are the user's to add.
             let args = args(kind, ToolAccess::Configured, "m");
             assert!(!args.contains("yolo") && !args.contains("auto"), "{args}");
+            assert!(!args.contains("mcp") && !args.contains("--agent"), "{args}");
         }
     }
 
