@@ -11,6 +11,7 @@ use deck_radial::{
     RadialPage, RadialSettings, Rect, Screen, SessionEvent,
 };
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::slider::{SliderEvent, SliderValue};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 use rizzy_deck::pages::radial::overlay::OverlayView;
@@ -182,7 +183,7 @@ fn the_end_of_a_menu_is_never_lost() {
     let hand = app.radial.pointer().unwrap();
     let news = app.services.radial.news();
     app.services.radial.open(&id, None).unwrap();
-    soon("taking the mouse", || hand.is_captured());
+    opened(&news);
     for turn in 0..2000 {
         let y = if turn % 2 == 0 { -90.0 } else { 180.0 };
         hand.send(PointerEvent::Moved(Point::new(0.0, y)));
@@ -192,7 +193,6 @@ fn the_end_of_a_menu_is_never_lost() {
     soon("letting go", || !hand.is_captured());
     let all: Vec<_> = news.try_iter().collect();
     assert!(all.len() > 1000, "{}", all.len());
-    assert!(matches!(all[0], RadialNews::Opened(_)));
     let last = RadialNews::Closed(CloseReason::Cancelled);
     assert_eq!(all.last(), Some(&last));
 }
@@ -446,6 +446,37 @@ impl<'a> Hand<'a> {
         self.act(|window, cx| window.drag_to(from, to, cx));
     }
 
+    fn press(&mut self, key: &str) {
+        self.act(|window, cx| window.press(key, cx));
+    }
+
+    /// At this many default radii of the ring to the right of its center, and below it.
+    fn click_ring(&mut self, x: f32, y: f32) {
+        self.act(|window, cx| {
+            let ring = window.find("ring").bounds();
+            let radius = deck_radial::Appearance::default().radius as f32;
+            let place = |along: f32| gpui_kit::px(along * radius);
+            let offset = gpui_kit::point(
+                ring.size.width / 2.0 + place(x),
+                ring.size.height / 2.0 + place(y),
+            );
+            window.click_at("ring", offset, cx);
+        });
+    }
+
+    /// Takes an entry of the menu of the page that is shown. The first is already on it, and disabled ones do not count.
+    fn page_menu(&mut self, entry: usize) {
+        self.click("page-menu");
+        for _ in 0..entry {
+            self.press("down");
+        }
+        self.press("enter");
+    }
+
+    fn selected(&mut self) -> (Option<usize>, Option<String>) {
+        self.see(|editor| (editor.slot(), editor.item().map(|item| item.label.clone())))
+    }
+
     /// Replaces what is in a field, and leaves it.
     fn write(&mut self, field: &'static str, text: &str) {
         self.act(|window, cx| {
@@ -560,6 +591,13 @@ fn a_slot_gets_an_action_a_label_and_an_icon(cx: &mut TestAppContext) {
 
     hand.write("Label", "Find");
     assert_eq!(hand.labels()[1].as_deref(), Some("Find"));
+    // This one takes nothing.
+    assert!(!hand.act(|window, _| window.try_find("Arguments").is_some()));
+    hand.click("action");
+    hand.act(|window, cx| {
+        window.input("open radial menu", cx);
+        window.press("enter", cx);
+    });
     let args = |hand: &mut Hand| hand.see(|editor| editor.item().unwrap().action.args.clone());
     hand.write("Arguments", "{\"text\": ");
     assert_eq!(args(&mut hand), json!(null));
@@ -632,12 +670,17 @@ fn items_and_pages_are_moved_with_the_mouse(cx: &mut TestAppContext) {
         "More"
     );
 
-    hand.write("Name of the page", "Extras");
-    hand.click("initial");
+    hand.act(|window, cx| window.double_click(("page", 1usize), cx));
+    hand.act(|window, cx| {
+        window.input("Extras", cx);
+        window.press("enter", cx);
+    });
+    // Rename, initial, left, copy, delete.
+    hand.page_menu(1);
     let menu = hand.menu();
     assert_eq!(menu.pages[1].name, "Extras");
     assert_eq!(menu.initial_page, menu.pages[1].id);
-    hand.click("page-left");
+    hand.page_menu(1);
     assert_eq!(hand.menu().pages[0].name, "Extras");
     hand.drag(("page", 0), ("page", 1));
     assert_eq!(hand.menu().pages[1].name, "Extras");
@@ -650,10 +693,188 @@ fn items_and_pages_are_moved_with_the_mouse(cx: &mut TestAppContext) {
     hand.click("more");
     assert_eq!(slots(&mut hand), (before + 1).min(deck_radial::MAX_SLOTS));
 
-    hand.click("copy-page");
+    // Rename, left, copy, delete: it is the initial page, and the last.
+    hand.page_menu(2);
+    assert_eq!(hand.menu().pages.len(), 3);
     hand.click("add-page");
     assert_eq!(hand.menu().pages.len(), 4);
     assert_eq!(hand.labels().iter().flatten().count(), 0);
+}
+
+#[gpui_kit::test]
+fn a_slot_is_selected_anywhere_on_it(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let menu = add_menu(&app, Activation::Hold);
+    let store = app.services.radial.store().unwrap();
+    let (first, second) = store
+        .edit(|library| {
+            let pages = &library.menu(&menu).unwrap().pages;
+            let (first, second) = (pages[0].id.clone(), pages[1].id.clone());
+            library.page_mut(&first)?.slots = deck_radial::Slots::empty(2).unwrap();
+            library.page_mut(&second)?.slots = deck_radial::Slots::empty(3).unwrap();
+            for slot in 0..2 {
+                let item = RadialItem::new("one", Invocation::new("test.one"));
+                library.add_item(&first, Some(slot), item)?;
+            }
+            for slot in 0..3 {
+                let item = RadialItem::new("one", Invocation::new("test.one"));
+                library.add_item(&second, Some(slot), item)?;
+            }
+            Ok((first, second))
+        })
+        .unwrap();
+    let mut hand = Hand::new(&app, cx);
+    let page = hand.page.clone();
+
+    // The ends of the upper half, far from its label.
+    for x in [-0.97, 0.97] {
+        hand.act(|_, cx| page.update(cx, |page, cx| page.select_page(&first, cx)));
+        hand.click_ring(x, -0.15);
+        assert_eq!(hand.selected().0, Some(0), "{x}");
+        hand.click_ring(x, 0.15);
+        assert_eq!(hand.selected().0, Some(1), "{x}");
+    }
+    hand.act(|_, cx| page.update(cx, |page, cx| page.select_page(&second, cx)));
+    hand.click_ring(0.85, 0.35);
+    assert_eq!(hand.selected().0, Some(1));
+    hand.click_ring(0.15, 0.95);
+    assert_eq!(hand.selected().0, Some(1));
+    hand.click_ring(-0.15, 0.95);
+    assert_eq!(hand.selected().0, Some(2));
+}
+
+#[gpui_kit::test]
+fn everything_on_the_ring_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let item = |slot: usize, label: &str| (Some(slot), Some(label.to_owned()));
+
+    hand.click_nth("slot", 0);
+    assert_eq!(hand.selected(), item(0, "one"));
+    hand.act(|window, cx| {
+        let ring = window.find("ring").bounds();
+        assert!(ring.size.width > gpui_kit::px(300.0));
+        window.press("alt-right", cx);
+    });
+    assert_eq!(hand.selected(), item(1, "one"));
+    // Exchanged with what is there, and around the end.
+    hand.press("alt-right");
+    assert_eq!(hand.selected(), item(2, "one"));
+    assert_eq!(hand.labels()[1].as_deref(), Some("missing"));
+    for _ in 0..3 {
+        hand.press("alt-left");
+    }
+    let last = hand.labels().len() - 1;
+    assert_eq!(hand.selected(), item(last, "one"));
+
+    hand.press("alt-pagedown");
+    assert_eq!(hand.selected(), item(1, "one"));
+    assert_eq!(hand.labels()[0].as_deref(), Some("three"));
+    // There is no page after it.
+    hand.press("alt-pagedown");
+    assert_eq!(hand.selected(), item(1, "one"));
+    hand.press("alt-pageup");
+    assert_eq!(hand.selected(), item(0, "one"));
+
+    // Removed, and brought back to where it was.
+    hand.press("delete");
+    assert_eq!(hand.selected(), (None, None));
+    assert_eq!(hand.labels()[0], None);
+    hand.click("undo");
+    assert_eq!(hand.selected(), item(0, "one"));
+    assert!(!hand.act(|window, _| window.try_find("undo").is_some()));
+
+    hand.click_nth("slot", 0);
+    hand.press("escape");
+    assert_eq!(hand.selected(), (None, None));
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+}
+
+#[gpui_kit::test]
+fn the_icons_are_a_grid_for_the_arrow_keys(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let all = rizzy_deck::pages::radial::choices::search_icons("");
+    let pick = |hand: &mut Hand, keys: &[&str]| {
+        hand.click("icon");
+        for key in keys {
+            hand.press(key);
+        }
+        hand.press("enter");
+        assert_eq!(hand.see(|editor| editor.panel()), Panel::Item);
+        hand.see(|editor| editor.item().unwrap().icon.clone())
+    };
+    hand.click_nth("slot", 0);
+    // The first entry is to have none.
+    let third = pick(&mut hand, &["right", "right", "right"]);
+    assert_eq!(third.as_ref(), Some(&all[2]));
+    // It opens on the icon that the item has.
+    let below = pick(&mut hand, &["down", "left"]);
+    assert_eq!(below.as_ref(), Some(&all[8]));
+    // The search field has a use for these keys as well.
+    let ninth = pick(&mut hand, &["pagedown", "pageup", "left", "right"]);
+    assert_eq!(ninth.as_ref(), Some(&all[8]));
+    assert_eq!(pick(&mut hand, &["end", "home"]), None);
+}
+
+#[gpui_kit::test]
+fn the_middle_can_have_an_action(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let choose = |hand: &mut Hand, name: &str| {
+        hand.click("action");
+        hand.act(|window, cx| {
+            window.input(name, cx);
+            window.press("enter", cx);
+        });
+        assert_eq!(hand.see(|editor| editor.panel()), Panel::Center);
+        hand.menu().center
+    };
+    hand.click_ring(0.0, 0.0);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Center);
+    let two = Some(Invocation::new("test.two"));
+    assert_eq!(choose(&mut hand, "test.two"), two);
+    assert_eq!(choose(&mut hand, "cancel"), None);
+    hand.press("escape");
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+}
+
+#[gpui_kit::test]
+fn the_size_is_saved_when_the_slider_rests(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let size = hand.see(|editor| editor.size_slider().clone());
+    let before = hand.menu().appearance;
+    let changes = app.services.radial.store().unwrap().subscribe();
+    for step in 1..=20 {
+        let value = 1.0 + 0.05 * step as f32;
+        size.update(hand.cx, |_, cx| {
+            cx.emit(SliderEvent::Change(SliderValue::Single(value)));
+        });
+    }
+    hand.cx.run_until_parked();
+    assert_eq!(hand.menu().appearance, before);
+    assert_eq!(changes.try_iter().count(), 0);
+    // The keyboard does not say when it is done.
+    hand.cx.executor().advance_clock(Duration::from_millis(500));
+    hand.cx.run_until_parked();
+    assert!((hand.menu().appearance.radius / before.radius - 2.0).abs() < 0.01);
+    assert_eq!(changes.try_iter().count(), 1);
+
+    let release = SliderValue::Single(1.5);
+    size.update(hand.cx, |_, cx| cx.emit(SliderEvent::Change(release)));
+    size.update(hand.cx, |_, cx| cx.emit(SliderEvent::Release(release)));
+    hand.cx.run_until_parked();
+    assert!((hand.menu().appearance.radius / before.radius - 1.5).abs() < 0.01);
 }
 
 #[gpui_kit::test]

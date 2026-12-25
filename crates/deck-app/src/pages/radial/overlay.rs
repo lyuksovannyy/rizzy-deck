@@ -379,6 +379,7 @@ impl OverlayView {
                 highlighted: menu.highlighted,
                 selected: None,
                 hovered: None,
+                is_center_selected: false,
                 is_editor: false,
             },
             turns: 0,

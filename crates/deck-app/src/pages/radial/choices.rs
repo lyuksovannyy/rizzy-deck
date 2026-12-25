@@ -56,6 +56,17 @@ impl Action {
     }
 }
 
+/// What the middle of a ring does if it has no action.
+pub fn cancel() -> Action {
+    Action {
+        title: "Cancel".into(),
+        detail: "Closes the menu".into(),
+        icon: Some("x".into()),
+        invocation: Invocation::new("radial.cancel"),
+        words: "Cancel close nothing".into(),
+    }
+}
+
 /// Everything an item can do, by category. Sounds, boards and macros have commands of their own;
 /// the scenes, which are arguments of one, are added here.
 pub fn actions(services: &Services) -> Vec<Action> {

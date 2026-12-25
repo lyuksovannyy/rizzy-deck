@@ -1,44 +1,123 @@
 //! How the page looks.
 
 use super::choices;
-use super::ring::{self, Look, Motion, symbol};
-use super::{Field, Panel, RadialPage, size_of};
+use super::ring::{self, Look, Motion, Part, symbol};
+use super::{COLUMNS, Field, Panel, RadialPage, arguments_form, next_choice, page_name, size_of};
 use crate::pages::Page as _;
 use crate::services::{Request, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
-use crate::ui::{EmptyState, ListRow, PageScaffold, SectionHeader, Segmented, icon};
+use crate::ui::{
+    DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, SectionHeader, Segmented,
+    Swatches, Switch, color_button, icon,
+};
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
 use deck_core::settings::Appearance as Looks;
 use deck_radial::{
-    Activation, Icon, MAX_SLOTS, OpenAt, PageId, Paging, RadialItem, RadialMenu, RadialSettings,
-    StartPage,
+    Activation, Appearance, Icon, MAX_SLOTS, OpenAt, PageId, Paging, RadialItem, RadialMenu,
+    RadialSettings, StartPage,
 };
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{
+    Input, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight,
+};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The width of the list of menus, in design pixels.
 const MENUS: f32 = 200.0;
 /// The width of the panel, in design pixels.
 const PANEL: f32 = 292.0;
-/// With less room than this the three parts are below each other.
-const SIDE_BY_SIDE: f32 = 780.0;
-/// How many icons are in a row of the list.
-const COLUMNS: usize = 7;
+/// The space inside the panel, in design pixels.
+const INSET: f32 = 20.0;
+/// The space around the ring, in design pixels.
+const MARGIN: f32 = 12.0;
+/// From the disc to the outline that shows the keyboard focus, in design pixels.
+const RING_GAP: f64 = 4.0;
+/// The height of a row in the lists, in design pixels.
+const ROW: f32 = 36.0;
+/// The room for a shortcut in the list of menus, in design pixels.
+const KEYS: f32 = 94.0;
+/// The key that moves an item together with an arrow.
+const MOVE_KEY: &str = if cfg!(target_os = "macos") {
+    "Option"
+} else {
+    "Alt"
+};
 
-/// An item on its way to another slot or page.
+/// What fits next to each other. The ring is always as large as in an open menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Room {
+    /// The ring. The panel is below it, and in its place while something is edited.
+    Ring,
+    /// The ring and the panel. The menus are in the header.
+    Panel,
+    /// All three.
+    Menus,
+}
+
+impl Room {
+    fn of(width: f32) -> Self {
+        // One pixel for each line between two parts.
+        let ring = 2.0 * (ring_side() / 2.0 + f64::from(MARGIN)) as f32 + 1.0;
+        if width >= MENUS + PANEL + ring + 1.0 {
+            Self::Menus
+        } else if width >= PANEL + ring {
+            Self::Panel
+        } else {
+            Self::Ring
+        }
+    }
+}
+
+/// The width of the ring with its outline, in design pixels.
+fn ring_side() -> f64 {
+    2.0 * (ring::disc(&Appearance::default()) + RING_GAP)
+}
+
+/// Finds what is at a place of the window. Clones are the same.
 #[derive(Clone)]
+struct Aim {
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    appearance: Appearance,
+    slots: usize,
+}
+
+impl Aim {
+    fn part(&self, at: gpui_kit::Point<Pixels>) -> Option<Part> {
+        let from = at - self.bounds.get().center();
+        let offset = deck_radial::Point::new(from.x.into(), from.y.into());
+        ring::part_at(&self.appearance, self.slots, offset)
+    }
+
+    fn slot(&self, at: gpui_kit::Point<Pixels>) -> Option<usize> {
+        match self.part(at)? {
+            Part::Slot(slot) => Some(slot),
+            Part::Center => None,
+        }
+    }
+}
+
+/// An item on its way to another slot or page. GPUI wants it before it is known where the mouse
+/// goes down, so it is looked up when it is needed.
 struct DraggedItem {
-    item: RadialItem,
+    items: Vec<Option<RadialItem>>,
+    from: Rc<Cell<Option<usize>>>,
+}
+
+impl DraggedItem {
+    fn item(&self) -> Option<&RadialItem> {
+        self.items.get(self.from.get()?)?.as_ref()
+    }
 }
 
 /// A page on its way to another place.
@@ -58,6 +137,9 @@ impl Render for Ghost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens();
         let length = u(16.0).to_pixels(cx.global::<gpui_kit::component::Theme>().font_size);
+        if self.label.is_empty() && self.icon.is_none() {
+            return div();
+        }
         div()
             .flex()
             .items_center()
@@ -76,13 +158,6 @@ impl Render for Ghost {
     }
 }
 
-fn page_name(menu: &RadialMenu, index: usize) -> SharedString {
-    match menu.pages.get(index) {
-        Some(page) if !page.name.is_empty() => page.name.clone().into(),
-        _ => format!("Page {}", index + 1).into(),
-    }
-}
-
 /// A title above a control, and what there is to say below it.
 fn row(
     title: &'static str,
@@ -94,7 +169,7 @@ fn row(
     div()
         .flex()
         .flex_col()
-        .gap(u(5.0))
+        .gap(u(4.0))
         .text_size(u(text::BODY))
         .child(div().text_color(tokens.text_secondary).child(title))
         .child(div().flex().child(control))
@@ -105,6 +180,32 @@ fn row(
                 .text_color(tokens.text_tertiary)
                 .child(hint)
         }))
+}
+
+/// Buttons at the end of a panel.
+fn buttons() -> Div {
+    div().flex().gap(u(8.0))
+}
+
+/// A button that shows a choice and opens a list of others.
+///
+/// A button with a menu is as wide as it says, so this is what the panel has room for.
+fn choice_button(id: &'static str, label: &'static str, shown: SharedString, cx: &App) -> Button {
+    Button::new(id)
+        .outline()
+        .w(u(PANEL - 2.0 * INSET))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(u(8.0))
+                .text_size(u(text::BODY))
+                .child(div().min_w_0().truncate().child(shown.clone()))
+                .child(icon("chevrons-up-down", 14.0, cx.tokens().text_tertiary)),
+        )
+        .accessibility_label(format!("{label}: {shown}"))
 }
 
 /// A title in front of a control at the other end.
@@ -129,12 +230,33 @@ impl RadialPage {
         cx: &mut Context<Self>,
         run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
+        self.small_button_if(true, id, name, what, cx, run)
+    }
+
+    /// A small button that may not be of use right now. `what` says why then.
+    fn small_button_if(
+        &self,
+        is_enabled: bool,
+        id: &'static str,
+        name: &'static str,
+        what: &'static str,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Button {
+        let ink = cx.tokens().text_secondary;
+        // The Kit dims its own colors only.
+        let ink = if is_enabled {
+            ink
+        } else {
+            ink.opacity(DISABLED)
+        };
         Button::new(id)
             .ghost()
             .small()
-            .icon(icon(name, 15.0, cx.tokens().text_secondary))
+            .icon(icon(name, 15.0, ink))
             .tooltip(what)
             .accessibility_label(what)
+            .disabled(!is_enabled)
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
     }
 
@@ -145,30 +267,44 @@ impl RadialPage {
             .text_size(u(text::BODY))
     }
 
-    // The list of menus
+    // The menus
 
-    fn menus(&self, is_wide: bool, cx: &mut Context<Self>) -> Div {
+    fn menus(&self, cx: &mut Context<Self>) -> Div {
         let count = self.library.menus.len();
         let rows = self.library.menus.iter().enumerate().map(|(index, menu)| {
-            let keys = menu.shortcut.map_or_else(
-                || "No shortcut".to_owned(),
-                |shortcut| shortcut.display_for(Platform::current()),
-            );
             let id = menu.id.clone();
-            ListRow::new(("menu", index), menu.name.clone())
-                .height(34.0)
-                .subtitle(keys)
+            let row = ListRow::new(("menu", index), menu.name.clone())
+                .height(ROW)
                 .selected(self.menu.as_ref() == Some(&menu.id))
                 .position(index, count)
                 .tab_stop()
-                .on_click(cx.listener(move |this, _, _, cx| this.select_menu(&id, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_menu(&id, cx)));
+            let Some(shortcut) = menu.shortcut else {
+                return row;
+            };
+            // About as wide as the caps will be. They are never cut.
+            let keys = shortcut.parts_for(Platform::current());
+            let wide: f32 = (keys.iter())
+                .map(|key| (key.chars().count() as f32 * 6.3 + 10.0).max(20.0) + 4.0)
+                .sum();
+            if wide - 4.0 <= KEYS {
+                return row.trailing(Keycaps::new(shortcut));
+            }
+            row.trailing(
+                div()
+                    .max_w(u(KEYS))
+                    .truncate()
+                    .text_size(u(text::SMALL))
+                    .text_color(cx.tokens().text_secondary)
+                    .child(shortcut.display_for(Platform::current())),
+            )
         });
         let rows: Vec<_> = rows.collect();
         div()
             .flex()
             .flex_col()
             .gap(u(2.0))
-            .when(is_wide, |this| this.w(u(MENUS)).flex_none())
+            .w(u(MENUS - 16.0))
             .child(
                 div()
                     .flex()
@@ -184,14 +320,46 @@ impl RadialPage {
             .children(rows)
     }
 
+    /// The menus as one button, for the header.
+    fn menu_picker(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        let menus: Vec<_> = (self.library.menus.iter())
+            .map(|menu| (menu.id.clone(), SharedString::from(menu.name.clone())))
+            .collect();
+        let current = menu.id.clone();
+        let button = choice_button("menu-picker", "Menu", menu.name.clone().into(), cx)
+            .small()
+            .w(u(168.0));
+        button.dropdown_menu(move |mut popup, _, _| {
+            for (id, name) in &menus {
+                let (this, id) = (this.clone(), id.clone());
+                let is_current = id == current;
+                popup = popup.item(
+                    PopupMenuItem::new(name.clone())
+                        .checked(is_current)
+                        .on_click(move |_, _, cx| {
+                            // Fails when the window is closing, as below.
+                            let _ = this.update(cx, |this, cx| this.select_menu(&id, cx));
+                        }),
+                );
+            }
+            let this = this.clone();
+            popup
+                .separator()
+                .item(PopupMenuItem::new("New menu").on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.add_empty_menu(cx));
+                }))
+        })
+    }
+
     // The ring
 
-    /// The menu as it is drawn here: as large as there is room, with what is being typed.
-    fn shown_menu(&self, menu: &RadialMenu, room: f32, cx: &App) -> Arc<RadialMenu> {
+    /// The menu as it is drawn here: with what is being typed, and in the default size, because
+    /// its own would only make it harder to edit.
+    fn shown_menu(&self, menu: &RadialMenu, cx: &App) -> Arc<RadialMenu> {
         let settings = Services::global(cx).settings.clone();
         let mut menu = menu.clone();
-        // The size of the menu itself would only make it harder to edit.
-        let normal = deck_radial::Appearance::default();
+        let normal = Appearance::default();
         menu.appearance.radius = normal.radius;
         menu.appearance.item_size = normal.item_size;
         let commands = &Services::global(cx).commands;
@@ -213,43 +381,100 @@ impl RadialPage {
             size: 1.0,
             ..settings.get()
         };
-        let fit = f64::from(room) / (2.0 * ring::reach(&normal));
-        let scale = settings.get::<Looks>().ui_scale * fit.min(1.0);
-        Arc::new(plain.prepare(&menu, scale))
+        Arc::new(plain.prepare(&menu, settings.get::<Looks>().ui_scale))
     }
 
-    fn stage(&self, menu: &RadialMenu, room: f32, cx: &mut Context<Self>) -> Div {
-        let shown = self.shown_menu(menu, room, cx);
+    fn stage(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> Div {
+        let shown = self.shown_menu(menu, cx);
         let index = (self.page.as_ref())
             .and_then(|page| menu.page_index(page))
             .unwrap_or(0);
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(u(16.0))
+            .child(self.picture(shown, index, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(u(8.0))
+                    .child(self.pages(menu, index, cx))
+                    .child(self.slot_counter(menu, index, cx)),
+            )
+            .child(self.hint(menu, index, cx))
+    }
+
+    /// The ring. What is under the pointer follows from the angle, as it does in an open menu.
+    fn picture(
+        &self,
+        shown: Arc<RadialMenu>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let appearance = shown.appearance;
+        let page = &shown.pages[index];
+        let slots = page.slots.len();
+        // A slot that an item is held over is marked like the selected one.
+        let target = self.hovered.filter(|_| cx.has_active_drag());
         let look = Look {
             page: index,
-            highlighted: self.slot,
-            selected: self.slot.filter(|_| self.item().is_none()),
+            highlighted: self.slot.filter(|_| target.is_none()),
+            selected: target.or(self.slot.filter(|_| self.item().is_none())),
             hovered: self.hovered,
+            is_center_selected: self.is_center,
             is_editor: true,
             menu: shown.clone(),
         };
-        let appearance = shown.appearance;
-        let full = ring::reach(&appearance) as f32;
-        let page = &shown.pages[index];
-        let targets = ring::layout(&appearance, page.slots.len())
+        let gap = RING_GAP * appearance.item_size / Appearance::default().item_size;
+        let half = ring::disc(&appearance) + gap;
+        let accent = cx.tokens().accent;
+        let aim = Aim {
+            bounds: self.ring_bounds.clone(),
+            appearance,
+            slots,
+        };
+        // Only for assistive technology: the ring takes the pointer.
+        let options: Vec<_> = ring::layout(&appearance, slots)
             .into_iter()
             .zip(page.slots.iter())
             .map(|(place, item)| {
                 let room = ring::slot_size(&appearance, &place);
-                self.target(place.slot, item, cx)
+                let slot = place.slot;
+                let this = cx.weak_entity();
+                div()
+                    .id(("slot", slot))
+                    .role(Role::ListBoxOption)
+                    .aria_label(item.map_or_else(
+                        || format!("Empty slot {}", slot + 1),
+                        |item| item.label.clone(),
+                    ))
+                    .aria_selected(self.slot == Some(slot))
+                    .test_support()
+                    .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                        // Fails when the window is closing.
+                        let _ = this.update(cx, |this, cx| this.select_slot(slot, window, cx));
+                    })
                     .absolute()
-                    .left(px(full + place.center.x as f32) - room.width / 2.0)
-                    .top(px(full + place.center.y as f32) - room.height / 2.0)
+                    .left(px((half + place.center.x) as f32) - room.width / 2.0)
+                    .top(px((half + place.center.y) as f32) - room.height / 2.0)
                     .w(room.width)
                     .h(room.height)
             })
-            .collect::<Vec<_>>();
-        let accent = cx.tokens().accent;
-        let slots = page.slots.len();
-        let picture = div()
+            .collect();
+        let has_item = |slot: usize| page.slots.get(slot).is_some();
+        let is_over_item = self.hovered.is_some_and(has_item);
+        let bounds = self.ring_bounds.clone();
+        let pressed = self.pressed.clone();
+        let dragged = DraggedItem {
+            items: page.slots.iter().map(|item| item.cloned()).collect(),
+            from: pressed.clone(),
+        };
+        let (on_move, on_drag, on_down) = (aim.clone(), aim.clone(), aim.clone());
+        let on_drop = aim.clone();
+        div()
             .id("ring")
             .role(Role::ListBox)
             .aria_label("Slots of the page")
@@ -257,23 +482,77 @@ impl RadialPage {
             .track_focus(&self.focus)
             .tab_index(0)
             .relative()
+            .flex_none()
+            .size(px(2.0 * half as f32))
             .rounded_full()
             .border_1()
             .border_color(accent.opacity(0.0))
             .focus_visible(|style| style.border_color(accent))
+            .when(is_over_item, |this| this.cursor_grab())
+            .when(!is_over_item, |this| this.cursor_pointer())
+            .on_prepaint(move |now, _, _| bounds.set(now))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 this.ring_key(event, slots, window, cx);
             }))
-            .child(ring::ring(&look, Motion::default(), cx))
-            .children(targets);
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(u(8.0))
-            .child(picture)
-            .child(self.pages(menu, index, cx))
-            .child(self.page_tools(menu, index, cx))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                this.hover(on_move.slot(event.position), cx);
+            }))
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<DraggedItem>, _, cx| {
+                    this.hover(on_drag.slot(event.event.position), cx);
+                }),
+            )
+            .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
+                if !is_over {
+                    this.hover(None, cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                pressed.set(on_down.slot(event.position));
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if matches!(event, ClickEvent::Keyboard(_)) {
+                    // The slots have keys of their own.
+                    return;
+                }
+                match aim.part(event.position()) {
+                    Some(Part::Slot(slot)) => this.select_slot(slot, window, cx),
+                    Some(Part::Center) => this.select_center(window, cx),
+                    None => this.deselect(cx),
+                }
+            }))
+            .on_drag(dragged, |dragged, _, _, cx| {
+                let item = dragged.item();
+                let icon = item.and_then(|item| item.icon.clone());
+                let label = item.map(|item| item.label.clone().into());
+                cx.new(|_| Ghost {
+                    icon,
+                    label: label.unwrap_or_default(),
+                })
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedItem, window, cx| {
+                let slot = on_drop.slot(window.mouse_position());
+                if let Some((slot, item)) = slot.zip(dragged.item()) {
+                    this.drop_on_slot(&item.id, slot, cx);
+                }
+            }))
+            .child({
+                // With its shadow the ring is larger than what is laid out.
+                let out = px((ring::reach(&appearance) - half + 1.0) as f32);
+                div().absolute().left(-out).top(-out).child(ring::ring(
+                    &look,
+                    Motion::default(),
+                    cx,
+                ))
+            })
+            .children(options)
+    }
+
+    fn hover(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
+        if self.hovered != slot {
+            self.hovered = slot;
+            cx.notify();
+        }
     }
 
     fn ring_key(
@@ -283,15 +562,44 @@ impl RadialPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers.modified() {
+        let (key, modifiers) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+        if modifiers == Modifiers::alt() {
+            match key {
+                "left" => self.move_item(-1, cx),
+                "right" => self.move_item(1, cx),
+                "pageup" | "pagedown" => {
+                    let page = self.page_after(if key == "pageup" { -1 } else { 1 });
+                    let item = self.item().map(|item| item.id.clone());
+                    if let Some((page, item)) = page.zip(item) {
+                        self.drop_on_page(&item, &page, cx);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
             return;
         }
-        let key = event.keystroke.key.as_str();
+        if modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 && key == "z" {
+            self.undo(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.modified() {
+            return;
+        }
         match key {
             "delete" | "backspace" => self.remove_item(cx),
+            "escape" if self.slot.is_some() || self.is_center => self.deselect(cx),
             "enter" | "space" => {
                 if let Some(slot) = self.slot {
                     self.select_slot(slot, window, cx);
+                } else if self.is_center {
+                    self.select_center(window, cx);
+                }
+            }
+            "pageup" | "pagedown" => {
+                if let Some(page) = self.page_after(if key == "pageup" { -1 } else { 1 }) {
+                    self.select_page(&page, cx);
                 }
             }
             _ => {
@@ -300,6 +608,7 @@ impl RadialPage {
                 };
                 self.flush(cx);
                 self.slot = Some(slot);
+                self.is_center = false;
                 // An empty slot only asks what to do on Enter, so that the arrows can pass it.
                 self.panel = if self.item().is_some() {
                     Panel::Item
@@ -313,66 +622,119 @@ impl RadialPage {
         cx.stop_propagation();
     }
 
-    /// What takes clicks and drops for a slot. The ring below it draws the slot.
-    fn target(
-        &self,
-        slot: usize,
-        item: Option<&RadialItem>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + Styled + use<> {
-        let tokens = cx.tokens();
-        let (fill, edge) = (tokens.selected, tokens.accent);
-        let label = item.map_or_else(
-            || format!("Empty slot {}", slot + 1),
-            |item| item.label.clone(),
-        );
+    /// What can be done with the ring right now.
+    fn hint(&self, menu: &RadialMenu, index: usize, cx: &App) -> Div {
+        let has_pages = menu.pages.len() > 1;
+        let mut lines = Vec::<SharedString>::new();
+        if menu.pages[index].slots.items().next().is_none() {
+            lines.push("Click a slot to add an action.".into());
+        } else if self.item().is_some() {
+            lines.push(format!("{MOVE_KEY}+Left or Right swaps it with the next item").into());
+            if has_pages {
+                lines.push(format!("{MOVE_KEY}+Page Up or Down moves it to another page").into());
+            }
+        } else if has_pages {
+            lines.push("Click a slot to edit it. Drag to swap, or drop on a page to move.".into());
+        } else {
+            lines.push("Click a slot to edit it. Drag to swap.".into());
+        }
         div()
-            .id(("slot", slot))
-            .role(Role::ListBoxOption)
-            .aria_label(label)
-            .aria_selected(self.slot == Some(slot))
-            .test_support()
-            .rounded(px(radius::CONTROL))
-            .border_1()
-            .border_color(edge.opacity(0.0))
-            .cursor_pointer()
-            .on_hover(cx.listener(move |this, is_over: &bool, _, cx| {
-                if *is_over {
-                    this.hovered = Some(slot);
-                } else if this.hovered == Some(slot) {
-                    this.hovered = None;
-                }
-                cx.notify();
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_slot(slot, window, cx);
-            }))
-            .drag_over::<DraggedItem>(move |style, _, _, _| style.bg(fill).border_color(edge))
-            .on_drop(cx.listener(move |this, dragged: &DraggedItem, _, cx| {
-                this.drop_on_slot(&dragged.item.id, slot, cx);
-            }))
-            .when_some(item.cloned(), |this, item| {
-                this.on_drag(DraggedItem { item }, |dragged, _, _, cx| {
-                    cx.new(|_| Ghost {
-                        icon: dragged.item.icon.clone(),
-                        label: dragged.item.label.clone().into(),
-                    })
+            .max_w(u(ring_side() as f32))
+            // Two lines, so that nothing moves when it changes.
+            .h(u(32.0))
+            .text_center()
+            .text_size(u(text::SMALL))
+            .line_height(u(16.0))
+            .text_color(cx.tokens().text_secondary)
+            .children(lines.into_iter().map(|line| div().child(line)))
+    }
+
+    // The pages
+
+    /// What can be done with a page.
+    fn page_menu(
+        popup: PopupMenu,
+        this: &WeakEntity<Self>,
+        id: &PageId,
+        (index, count): (usize, usize),
+        is_initial: bool,
+    ) -> PopupMenu {
+        let does =
+            |item: PopupMenuItem,
+             run: fn(&mut Self, &PageId, usize, &mut Window, &mut Context<Self>)| {
+                let (this, id) = (this.clone(), id.clone());
+                item.on_click(move |_, window, cx| {
+                    // Fails when the window is closing.
+                    let _ = this.update(cx, |this, cx| run(this, &id, index, window, cx));
                 })
-            })
+            };
+        popup
+            .item(does(
+                PopupMenuItem::new("Rename\u{2026}"),
+                |this, id, _, window, cx| this.rename_page(id, window, cx),
+            ))
+            .item(does(
+                PopupMenuItem::new("Set as initial page").disabled(is_initial),
+                |this, id, _, _, cx| {
+                    this.select_page(id, cx);
+                    this.edit_page(
+                        |library, menu, page| library.set_initial_page(menu, page),
+                        cx,
+                    );
+                },
+            ))
+            .item(does(
+                PopupMenuItem::new("Move left").disabled(index == 0),
+                |this, id, index, _, cx| this.move_page(id, index.saturating_sub(1), cx),
+            ))
+            .item(does(
+                PopupMenuItem::new("Move right").disabled(index + 1 == count),
+                |this, id, index, _, cx| this.move_page(id, index + 1, cx),
+            ))
+            .item(does(
+                PopupMenuItem::new("Duplicate"),
+                |this, id, _, _, cx| {
+                    this.select_page(id, cx);
+                    this.duplicate_page(cx);
+                },
+            ))
+            .separator()
+            .item(does(
+                PopupMenuItem::new("Delete").danger().disabled(count == 1),
+                |this, id, _, window, cx| {
+                    this.select_page(id, cx);
+                    this.ask_to_delete_page(window, cx);
+                },
+            ))
     }
 
     /// The pages: the dots of the ring, large enough for a name and for dropping items on them.
     fn pages(&self, menu: &RadialMenu, current: usize, cx: &mut Context<Self>) -> Div {
         let tokens = cx.tokens().clone();
+        let count = menu.pages.len();
+        let initial = menu.start_index(None);
         let pages = menu.pages.iter().enumerate().map(|(index, page)| {
             let is_current = index == current;
-            let is_initial = menu.start_index(None) == index;
+            if is_current && self.is_renaming {
+                return div()
+                    .w(u(140.0))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.keep_page_name(window, cx);
+                        }
+                    }))
+                    .child(self.input(Field::PageName, "Name of the page").small())
+                    .into_any_element();
+            }
+            let is_initial = initial == index;
             let name = page_name(menu, index);
             let (id, dropped_on, before) = (page.id.clone(), page.id.clone(), index);
             let dragged = DraggedPage {
                 id: page.id.clone(),
                 name: name.clone(),
             };
+            let (this, of) = (cx.weak_entity(), page.id.clone());
             let (fill, edge) = (tokens.selected, tokens.accent);
             let (rest, hovered) = if is_current {
                 (tokens.selected, tokens.selected_hover)
@@ -391,7 +753,7 @@ impl RadialPage {
                 .px(u(10.0))
                 .flex()
                 .items_center()
-                .gap(u(6.0))
+                .gap(u(5.0))
                 .rounded_full()
                 .border_1()
                 .border_color(tokens.separator)
@@ -404,15 +766,23 @@ impl RadialPage {
                 })
                 .hover(|style| style.bg(hovered))
                 .focus_visible(|style| style.border_color(edge))
-                .when(is_initial, |this| {
+                .when(is_initial && count > 1, |this| {
                     this.child(icon("flag", 11.0, tokens.accent_text))
                         .tooltip(|window, cx| Tooltip::new("Opens first").build(window, cx))
                 })
                 .child(div().min_w_0().truncate().child(name))
-                .on_click(cx.listener(move |this, _, _, cx| this.select_page(&id, cx)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.rename_page(&id, window, cx);
+                    } else {
+                        this.select_page(&id, cx);
+                    }
+                }))
                 .drag_over::<DraggedItem>(move |style, _, _, _| style.bg(fill).border_color(edge))
                 .on_drop(cx.listener(move |this, dragged: &DraggedItem, _, cx| {
-                    this.drop_on_page(&dragged.item.id, &dropped_on, cx);
+                    if let Some(item) = dragged.item() {
+                        this.drop_on_page(&item.id, &dropped_on, cx);
+                    }
                 }))
                 .drag_over::<DraggedPage>(move |style, _, _, _| style.border_color(edge))
                 .on_drop(cx.listener(move |this, dragged: &DraggedPage, _, cx| {
@@ -424,8 +794,14 @@ impl RadialPage {
                         label: dragged.name.clone(),
                     })
                 })
+                .context_menu(move |popup, _, _| {
+                    Self::page_menu(popup, &this, &of, (index, count), is_initial)
+                })
+                .into_any_element()
         });
         let pages: Vec<_> = pages.collect();
+        let (this, of) = (cx.weak_entity(), menu.pages[current].id.clone());
+        let more = "More for this page";
         div()
             .flex()
             .flex_wrap()
@@ -434,31 +810,54 @@ impl RadialPage {
             .gap(u(4.0))
             .children(pages)
             .child(
+                Button::new("page-menu")
+                    .ghost()
+                    .small()
+                    .icon(icon("ellipsis", 15.0, tokens.text_secondary))
+                    .tooltip(more)
+                    .accessibility_label(more)
+                    .dropdown_menu(move |popup, _, _| {
+                        Self::page_menu(popup, &this, &of, (current, count), initial == current)
+                    }),
+            )
+            .child(
                 self.small_button("add-page", "plus", "Add a page", cx, |this, _, cx| {
                     this.add_page(cx);
                 }),
             )
     }
 
-    fn page_tools(&self, menu: &RadialMenu, index: usize, cx: &mut Context<Self>) -> Div {
-        let count = menu.pages.len();
+    fn slot_counter(&self, menu: &RadialMenu, index: usize, cx: &mut Context<Self>) -> Div {
         let page = &menu.pages[index];
         let slots = page.slots.len();
         let can_shrink = slots > 1 && page.slots.get(slots - 1).is_none();
-        let is_initial = menu.start_index(None) == index;
-        let tokens = cx.tokens().clone();
-        let id = page.id.clone();
-        let (left, right) = (id.clone(), id);
-        let slot_tools = div()
+        let fewer = match slots {
+            1 => "A page has at least one slot",
+            _ if can_shrink => "Fewer slots",
+            _ => "Empty the last slot first",
+        };
+        let can_grow = slots < MAX_SLOTS;
+        let more = if can_grow {
+            "More slots"
+        } else {
+            "A page has at most 9 slots"
+        };
+        div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(u(2.0))
-            .child(
-                self.small_button("fewer", "minus", "Fewer slots", cx, move |this, _, cx| {
-                    this.resize_page(slots - 1, cx);
-                })
-                .disabled(!can_shrink),
-            )
+            .gap(u(4.0))
+            .text_size(u(text::SMALL))
+            .text_color(cx.tokens().text_secondary)
+            .whitespace_nowrap()
+            .child(self.small_button_if(
+                can_shrink,
+                "fewer",
+                "minus",
+                fewer,
+                cx,
+                move |this, _, cx| this.resize_page(slots - 1, cx),
+            ))
             .child(
                 div()
                     .min_w(u(48.0))
@@ -466,88 +865,10 @@ impl RadialPage {
                     .child(format!("{slots} slot{}", if slots == 1 { "" } else { "s" })),
             )
             .child(
-                self.small_button("more", "plus", "More slots", cx, move |this, _, cx| {
-                    this.resize_page(slots + 1, cx);
-                })
-                .disabled(slots >= MAX_SLOTS),
-            );
-        div()
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .items_center()
-            .gap(u(4.0))
-            .text_size(u(text::SMALL))
-            .text_color(tokens.text_secondary)
-            .child(
-                div()
-                    .w(u(132.0))
-                    .child(self.input(Field::PageName, "Name of the page").small()),
-            )
-            .child(
-                Button::new("initial")
-                    .ghost()
-                    .small()
-                    .icon(icon(
-                        "flag",
-                        15.0,
-                        if is_initial {
-                            tokens.accent_text
-                        } else {
-                            tokens.text_secondary
-                        },
-                    ))
-                    .tooltip(if is_initial {
-                        "The menu opens with this page"
-                    } else {
-                        "Set as initial page"
-                    })
-                    .accessibility_label("Set as initial page")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.edit_page(
-                            |library, menu, page| library.set_initial_page(menu, page),
-                            cx,
-                        );
-                    })),
-            )
-            .child(
-                self.small_button(
-                    "page-left",
-                    "chevron-left",
-                    "Move page to the left",
-                    cx,
-                    move |this, _, cx| this.move_page(&left, index.saturating_sub(1), cx),
-                )
-                .disabled(index == 0),
-            )
-            .child(
-                self.small_button(
-                    "page-right",
-                    "chevron-right",
-                    "Move page to the right",
-                    cx,
-                    move |this, _, cx| this.move_page(&right, index + 1, cx),
-                )
-                .disabled(index + 1 == count),
-            )
-            .child(
-                self.small_button("copy-page", "copy", "Duplicate page", cx, |this, _, cx| {
-                    this.duplicate_page(cx);
+                self.small_button_if(can_grow, "more", "plus", more, cx, move |this, _, cx| {
+                    this.resize_page(slots + 1, cx)
                 }),
             )
-            .child(
-                self.small_button(
-                    "delete-page",
-                    "trash",
-                    "Delete page",
-                    cx,
-                    |this, window, cx| {
-                        this.ask_to_delete_page(window, cx);
-                    },
-                )
-                .disabled(count == 1),
-            )
-            .child(slot_tools)
     }
 
     fn ask_to_delete_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -607,31 +928,105 @@ impl RadialPage {
     fn panel_view(
         &self,
         menu: &RadialMenu,
-        is_wide: bool,
+        room: Room,
         cx: &mut Context<Self>,
     ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
         let is_list = matches!(self.panel, Panel::Actions | Panel::Icons);
         let content = match (self.panel, self.item()) {
             (Panel::Actions, _) => self.action_list(cx),
             (Panel::Icons, Some(_)) => self.icon_list(cx),
-            (Panel::Item, Some(item)) => self.item_panel(item, cx),
+            (Panel::Item, Some(item)) => self.item_panel(menu, item, cx),
+            (Panel::Center, _) => self.center_panel(menu, cx),
             _ => self.menu_panel(menu, cx),
         };
+        let is_beside = room > Room::Ring;
+        // A list scrolls by itself and needs a height for that.
+        let has_height = is_beside || self.is_sheet;
         div()
             .id("panel")
             .test_support()
             .flex()
             .flex_col()
-            .when(is_wide, |this| {
-                this.w(u(PANEL)).flex_none().h_full().p(u(16.0))
+            .when(is_beside, |this| this.w(u(PANEL)).flex_none())
+            .when(has_height, |this| this.h_full().p(u(INSET)))
+            .when(has_height && !is_list, |this| this.overflow_y_scroll())
+            // The keyboard was on the ring, which is not there now.
+            .when(!is_beside && self.is_sheet, |this| {
+                this.track_focus(&self.focus)
             })
-            .when(is_wide && !is_list, |this| this.overflow_y_scroll())
-            // A list scrolls by itself and needs a height for that.
-            .when(!is_wide && is_list, |this| this.h(u(360.0)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let is_plain = !event.keystroke.modifiers.modified();
+                if event.keystroke.key == "escape" && is_plain && this.panel != Panel::Menu {
+                    cx.stop_propagation();
+                    this.back(window, cx);
+                }
+            }))
             .child(content)
     }
 
-    fn item_panel(&self, item: &RadialItem, cx: &mut Context<Self>) -> Div {
+    /// The first line of the panel. What is selected can be left with the arrow.
+    fn panel_header(
+        &self,
+        title: impl Into<SharedString>,
+        has_back: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(4.0))
+            .h(u(24.0))
+            .when(has_back, |this| {
+                // The arrow lines up with what is below it, not its button.
+                this.ml(u(-5.0)).child(self.small_button(
+                    "back",
+                    "arrow-left",
+                    "Back",
+                    cx,
+                    Self::back,
+                ))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(u(text::BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.tokens().text)
+                    .child(title.into()),
+            )
+    }
+
+    /// The button with the action of an item or the middle.
+    fn action_button(&self, title: String, cx: &mut Context<Self>) -> Button {
+        choice_button("action", "Action", title.into(), cx).on_click(cx.listener(
+            |this, _, window, cx| {
+                this.show(Panel::Actions, window, cx);
+            },
+        ))
+    }
+
+    fn center_panel(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> Div {
+        let commands = &Services::global(cx).commands;
+        let title = match &menu.center {
+            None => choices::cancel().title,
+            Some(action) => choices::title_of(action, commands).unwrap_or_else(|id| id),
+        };
+        let when = match menu.activation {
+            Activation::Hold => "Runs when you let go without pointing at an item.",
+            Activation::Tap => "Runs when you click in the middle of the ring.",
+        };
+        let button = self.action_button(title, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(u(16.0))
+            .child(self.panel_header("Middle", true, cx))
+            .child(row("Action", button, Some(when.into()), cx))
+    }
+
+    fn item_panel(&self, menu: &RadialMenu, item: &RadialItem, cx: &mut Context<Self>) -> Div {
         let tokens = cx.tokens().clone();
         let services = Services::global(cx);
         let command = services.commands.get(item.action.command.as_str());
@@ -643,27 +1038,41 @@ impl RadialPage {
                 Some("Nothing has this name right now, so the item cannot be picked.".into()),
             ),
         };
-        let rem = cx.global::<gpui_kit::component::Theme>().font_size;
+        let theme = cx.global::<gpui_kit::component::Theme>();
+        let (rem, mono) = (theme.font_size, theme.mono_font_family.clone());
         let shown = match &item.icon {
             Some(it) if ring::exists(it) => symbol(it, u(18.0).to_pixels(rem).into(), tokens.text),
             _ => icon("image-plus", 18.0, tokens.text_tertiary).into_any_element(),
         };
-        let takes = command.map(|command| command.subtitle).unwrap_or_default();
-        let arguments_hint = match (&self.arguments_error, takes.contains('{')) {
-            (Some(error), _) => error.clone(),
-            (None, true) => takes.into(),
-            (None, false) => "Only for commands that take some, as JSON.".into(),
-        };
+        // Most commands take nothing, and the row would only be a riddle.
+        let takes_arguments = command.is_some_and(|it| arguments_form(&it.subtitle).is_some())
+            || !item.action.args.is_null()
+            || self.arguments_error.is_some()
+            || matches!(self.typing, Some((Field::Arguments, _)));
+        let arguments = takes_arguments.then(|| {
+            let error = self.arguments_error.clone().map(|error| {
+                div()
+                    .text_size(u(text::SMALL))
+                    .line_height(u(16.0))
+                    .text_color(tokens.danger)
+                    .child(error)
+            });
+            let input = self.input(Field::Arguments, "Arguments").font_family(mono);
+            row("Arguments", input, None, cx).children(error)
+        });
+        let action = self.action_button(title, cx);
+        let page = (menu.pages.len() > 1).then(|| row("Page", self.page_of(menu, cx), None, cx));
         div()
             .flex()
             .flex_col()
-            .gap(u(14.0))
+            .gap(u(16.0))
+            .child(self.panel_header("Item", true, cx))
             .child(row(
                 "Icon and label",
                 div()
                     .w_full()
                     .flex()
-                    .gap(u(6.0))
+                    .gap(u(8.0))
                     .child(
                         Button::new("icon")
                             .outline()
@@ -683,121 +1092,107 @@ impl RadialPage {
                 None,
                 cx,
             ))
-            .child(row(
-                "Action",
-                div().w_full().child(
-                    Button::new("action")
-                        .outline()
-                        .w_full()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(u(8.0))
-                                .child(div().min_w_0().truncate().child(title))
-                                .child(icon("chevrons-up-down", 14.0, tokens.text_tertiary)),
-                        )
-                        .accessibility_label("Choose an action")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show(Panel::Actions, window, cx);
-                        })),
-                ),
-                hint,
-                cx,
-            ))
-            .child(row(
-                "Arguments",
-                self.input(Field::Arguments, "Arguments"),
-                Some(arguments_hint),
-                cx,
-            ))
+            .child(row("Action", action, hint, cx))
+            .children(arguments)
+            .children(page)
             .child(row("Color", self.swatches(item.color, cx), None, cx))
             .child(line(
                 "Can be picked",
                 Switch::new("enabled")
                     .checked(item.enabled)
                     .accessibility_label("Can be picked")
-                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let on = *on;
                         this.edit_item(|item| item.enabled = on, cx);
                     })),
                 cx,
             ))
             .child(
-                div()
-                    .flex()
-                    .gap(u(6.0))
+                buttons()
                     .child(
                         Button::new("copy-item")
                             .outline()
                             .small()
-                            .label("Duplicate")
-                            .text_size(u(text::BODY))
+                            .named("Duplicate")
                             .on_click(cx.listener(|this, _, _, cx| this.duplicate_item(cx))),
                     )
                     .child(
                         Button::new("remove-item")
                             .outline()
                             .small()
-                            .label("Remove")
-                            .text_size(u(text::BODY))
+                            .named("Remove")
                             .on_click(cx.listener(|this, _, _, cx| this.remove_item(cx))),
                     ),
             )
+    }
+
+    /// The page of the selected item. Another one moves it there.
+    fn page_of(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        let current = self.page.clone();
+        let index = current.as_ref().and_then(|page| menu.page_index(page));
+        let pages: Vec<_> = (menu.pages.iter().enumerate())
+            .map(|(index, page)| {
+                let is_full = page.slots.first_empty().is_none() && page.slots.len() >= MAX_SLOTS;
+                (page.id.clone(), page_name(menu, index), is_full)
+            })
+            .collect();
+        let shown = page_name(menu, index.unwrap_or(0));
+        choice_button("move-to-page", "Move to page", shown, cx).dropdown_menu(
+            move |popup, _, _| {
+                pages.iter().fold(popup, |popup, (page, name, is_full)| {
+                    let (this, id) = (this.clone(), page.clone());
+                    let is_current = Some(page) == current.as_ref();
+                    let entry = PopupMenuItem::new(name.clone())
+                        .checked(is_current)
+                        .disabled(*is_full && !is_current);
+                    popup.item(entry.on_click(move |_, _, cx| {
+                        // Fails when the window is closing.
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(item) = this.item().map(|item| item.id.clone()) {
+                                this.drop_on_page(&item, &id, cx);
+                            }
+                        });
+                    }))
+                })
+            },
+        )
     }
 
     fn swatches(
         &self,
         current: Option<deck_core::color::Rgb>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let tokens = cx.tokens().clone();
-        let presets = Accent::presets().iter();
-        let presets = presets.map(|preset| (preset.title(), Some(preset.color(tokens.dark))));
-        let all = std::iter::once(("Same as the app", None)).chain(presets);
-        let swatches = all.map(|(title, own)| {
-            let is_selected = own == current;
-            let fill = own.map_or(tokens.accent, color);
-            div()
-                .id(title)
-                .role(Role::RadioButton)
-                .aria_label(title)
-                .aria_selected(is_selected)
-                .test_support()
-                .tab_index(0)
-                .p(px(2.0))
-                .rounded_full()
-                .border_2()
-                .border_color(if is_selected {
-                    tokens.accent
-                } else {
-                    tokens.accent.opacity(0.0)
-                })
-                .hover(|style| style.border_color(tokens.outline))
-                .focus_visible(|style| style.border_color(tokens.accent))
-                .child(
-                    div()
-                        .size(u(16.0))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(fill)
-                        // The accent follows the settings, unlike the others.
-                        .when(own.is_none(), |this| {
-                            this.child(icon("link", 10.0, tokens.on_accent))
-                        }),
-                )
-                .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_color(own, cx)))
-        });
-        div()
-            .flex()
-            .flex_wrap()
-            .ml(px(-4.0))
-            .children(swatches.collect::<Vec<_>>())
+    ) -> SwatchRow {
+        // As on the ring, which is always dark.
+        let dark = true;
+        let own: Vec<_> = Accent::presets()
+            .iter()
+            .map(|preset| preset.color(dark))
+            .collect();
+        let colors: Vec<_> = (Accent::presets().iter())
+            .zip(&own)
+            .map(|(preset, own)| (preset.title().into(), color(*own)))
+            .collect();
+        let selected = match current {
+            None => Some(0),
+            Some(current) => own.iter().position(|own| *own == current).map(|at| at + 1),
+        };
+        let featured = colors.iter().map(|(_, color)| *color).collect();
+        let this = cx.weak_entity();
+        SwatchRow {
+            swatches: Swatches::new("color", "Color", colors, selected)
+                .follow("Same as the app")
+                .track_focus(&self.color_focus)
+                .on_change(move |index, _, cx| {
+                    let picked = index.checked_sub(1).and_then(|at| own.get(at)).copied();
+                    // Fails when the window is closing.
+                    let _ = this.update(cx, |this, cx| this.set_color(picked, cx));
+                }),
+            picker: self.fields.color.clone(),
+            custom: current.filter(|_| selected.is_none()).map(color),
+            featured,
+        }
     }
 
     fn menu_panel(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> Div {
@@ -839,19 +1234,7 @@ impl RadialPage {
             usize::from(menu.paging == Paging::Clamp),
             |menu, index| menu.paging = [Paging::Wrap, Paging::Clamp][index],
         );
-        let place = segments(
-            "place",
-            "Where it opens",
-            &["Default", "Pointer", "Screen center"],
-            match menu.open_at {
-                None => 0,
-                Some(OpenAt::ScreenCenter) => 2,
-                Some(OpenAt::Pointer | OpenAt::LastPosition) => 1,
-            },
-            |menu, index| {
-                menu.open_at = [None, Some(OpenAt::Pointer), Some(OpenAt::ScreenCenter)][index];
-            },
-        );
+        let place = self.place_of(menu, cx);
         let how = match menu.activation {
             Activation::Hold => {
                 "Open while the keys are down. Letting go picks what the pointer is on."
@@ -861,11 +1244,12 @@ impl RadialPage {
         let shortcut = (self.shortcut.as_ref())
             .filter(|(of, _)| *of == menu.id)
             .map(|(_, field)| field.clone());
-        let size = size_of(&menu.appearance);
+        let size = (self.sizing.as_ref()).map_or(size_of(&menu.appearance), |(size, _)| *size);
         div()
             .flex()
             .flex_col()
-            .gap(u(14.0))
+            .gap(u(16.0))
+            .child(self.panel_header(menu.name.clone(), false, cx))
             .child(row("Name", self.input(Field::MenuName, "Name"), None, cx))
             .child(row("Shortcut", div().children(shortcut), None, cx))
             .child(row("Activation", activation, Some(how.into()), cx))
@@ -906,7 +1290,7 @@ impl RadialPage {
                 Switch::new("labels")
                     .checked(menu.appearance.labels)
                     .accessibility_label("Labels of all items")
-                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
                         let on = *on;
                         this.edit_menu(|menu| menu.appearance.labels = on, cx);
                     })),
@@ -919,28 +1303,95 @@ impl RadialPage {
                 cx,
             ))
             .child(
-                div()
-                    .flex()
-                    .gap(u(6.0))
+                buttons()
+                    .justify_between()
                     .child(
                         Button::new("copy-menu")
                             .outline()
                             .small()
-                            .label("Duplicate")
-                            .text_size(u(text::BODY))
+                            .named("Duplicate")
                             .on_click(cx.listener(|this, _, _, cx| this.duplicate_menu(cx))),
                     )
                     .child(
                         Button::new("delete-menu")
                             .outline()
                             .small()
-                            .label("Delete")
-                            .text_size(u(text::BODY))
+                            .child(
+                                div()
+                                    .text_size(u(text::BODY))
+                                    .text_color(tokens.danger)
+                                    .child("Delete"),
+                            )
+                            .accessibility_label("Delete")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.ask_to_delete_menu(window, cx);
                             })),
                     ),
             )
+    }
+
+    /// Where the menu opens. The names are too long for buttons next to each other.
+    fn place_of(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const PLACES: [(Option<OpenAt>, &str); 4] = [
+            (None, "Same as in the settings"),
+            (Some(OpenAt::Pointer), "At the pointer"),
+            (Some(OpenAt::ScreenCenter), "In the middle of the screen"),
+            (Some(OpenAt::LastPosition), "Where the last menu was"),
+        ];
+        let (this, current) = (cx.weak_entity(), menu.open_at);
+        let shown = (PLACES.iter()).find(|(place, _)| *place == current);
+        let shown = shown.map_or("", |(_, name)| *name);
+        choice_button("place", "Where it opens", shown.into(), cx).dropdown_menu(
+            move |popup, _, _| {
+                PLACES.into_iter().fold(popup, |popup, (place, name)| {
+                    let this = this.clone();
+                    let entry = PopupMenuItem::new(name).checked(place == current);
+                    popup.item(entry.on_click(move |_, _, cx| {
+                        // Fails when the window is closing.
+                        let _ = this.update(cx, |this, cx| {
+                            this.edit_menu(|menu| menu.open_at = place, cx);
+                        });
+                    }))
+                })
+            },
+        )
+    }
+
+    /// Moves in the list that is open. `false` leaves the key to the search field.
+    fn move_choice(
+        &mut self,
+        key: &str,
+        count: usize,
+        columns: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_free = self.is_search_over(cx);
+        let Some(next) = next_choice(key, self.choice, count, columns, is_free) else {
+            return false;
+        };
+        if self.choice != next {
+            self.choice = next;
+            (self.list).scroll_to_item(next / columns, ScrollStrategy::Center);
+            cx.notify();
+        }
+        true
+    }
+
+    fn moves<A: Action>(
+        &self,
+        key: &'static str,
+        count: usize,
+        columns: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static + use<A> {
+        let this = cx.weak_entity();
+        move |_, _, cx| {
+            // Fails when the window is closing.
+            let moved = this.update(cx, |this, cx| this.move_choice(key, count, columns, cx));
+            if moved.unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        }
     }
 
     /// A list with a search field. Enter takes the entry that the arrows are on.
@@ -959,38 +1410,27 @@ impl RadialPage {
             .flex_col()
             .gap(u(8.0))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let step = match event.keystroke.key.as_str() {
-                    "escape" => {
-                        cx.stop_propagation();
-                        this.back(window, cx);
-                        return;
-                    }
-                    "down" => columns as isize,
-                    "up" => -(columns as isize),
-                    _ => return,
-                };
-                cx.stop_propagation();
-                let next = this.choice.saturating_add_signed(step);
-                if next < count && this.choice != next {
-                    this.choice = next;
-                    (this.list).scroll_to_item(next / columns, ScrollStrategy::Center);
-                    cx.notify();
+                let key = event.keystroke.key.as_str();
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                if key == "escape" {
+                    cx.stop_propagation();
+                    this.back(window, cx);
+                    return;
+                }
+                if this.move_choice(key, count, columns, cx) {
+                    cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(4.0))
-                    .child(self.small_button("back", "arrow-left", "Back", cx, Self::back))
-                    .child(
-                        div()
-                            .text_size(u(text::BODY))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.tokens().text)
-                            .child(title),
-                    ),
-            )
+            // The search field would take these before any key is heard.
+            .capture_action(self.moves::<MoveLeft>("left", count, columns, cx))
+            .capture_action(self.moves::<MoveRight>("right", count, columns, cx))
+            .capture_action(self.moves::<MoveHome>("home", count, columns, cx))
+            .capture_action(self.moves::<MoveEnd>("end", count, columns, cx))
+            .capture_action(self.moves::<MovePageUp>("pageup", count, columns, cx))
+            .capture_action(self.moves::<MovePageDown>("pagedown", count, columns, cx))
+            .child(self.panel_header(title, true, cx))
             .child(
                 Input::new(&self.fields.search)
                     .id("search")
@@ -1020,7 +1460,7 @@ impl RadialPage {
                     let row = ListRow::new(("action", index), action.title.clone())
                         .subtitle(action.detail.clone())
                         .icon(action.icon.clone().unwrap_or_else(|| "zap".into()))
-                        .height(36.0)
+                        .height(ROW)
                         .selected(index == choice)
                         .position(index, actions.len())
                         .on_click(move |_, window, cx| {
@@ -1044,6 +1484,10 @@ impl RadialPage {
     fn icon_list(&self, cx: &mut Context<Self>) -> Div {
         let (icons, choice, this) = (self.icons.clone(), self.choice, cx.entity());
         let count = icons.len();
+        let current = self.item().and_then(|item| {
+            let icon = &item.icon;
+            icons.iter().position(|it| it == icon)
+        });
         let list = uniform_list("icons", count.div_ceil(COLUMNS), move |range, _, cx| {
             let tokens = cx.tokens();
             let rem = cx.global::<gpui_kit::component::Theme>().font_size;
@@ -1054,17 +1498,26 @@ impl RadialPage {
                     let cells = (first..(first + COLUMNS).min(icons.len())).map(|index| {
                         let shown = &icons[index];
                         let name: SharedString = match shown {
-                            Icon::Lucide(name) => name.replace('-', " ").into(),
-                            Icon::Emoji(emoji) => emoji.clone().into(),
+                            None => "No icon".into(),
+                            Some(Icon::Lucide(name)) => name.replace('-', " ").into(),
+                            Some(Icon::Emoji(emoji)) => emoji.clone().into(),
                         };
+                        let picture = match shown {
+                            None => icon("ban", 18.0, tokens.text_tertiary).into_any_element(),
+                            Some(shown) => symbol(shown, length, tokens.text),
+                        };
+                        let is_current = current == Some(index);
                         let this = this.clone();
                         let (hovered, pressed) = (tokens.hovered, tokens.pressed);
                         div()
                             .id(("icon", index))
                             .role(Role::ListBoxOption)
                             .aria_label(name.clone())
+                            .aria_selected(is_current)
                             .test_support()
                             .size(u(36.0))
+                            .border_2()
+                            .border_color(tokens.accent.opacity(f32::from(is_current)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1072,7 +1525,7 @@ impl RadialPage {
                             .when(index == choice, |this| this.bg(tokens.selected))
                             .hover(|style| style.bg(hovered))
                             .active(|style| style.bg(pressed))
-                            .child(symbol(shown, length, tokens.text))
+                            .child(picture)
                             .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
                             .on_click(move |_, window, cx| {
                                 this.update(cx, |this, cx| this.choose(index, window, cx));
@@ -1135,8 +1588,7 @@ impl RadialPage {
                 .child(
                     Button::new("starter")
                         .primary()
-                        .label("Start with a ready menu")
-                        .text_size(u(text::BODY))
+                        .named("Start with a ready menu")
                         .on_click(cx.listener(|this, _, _, cx| {
                             let menu = choices::starter(&Services::global(cx).commands);
                             this.add_menu(menu, cx);
@@ -1145,11 +1597,49 @@ impl RadialPage {
                 .child(
                     Button::new("empty")
                         .outline()
-                        .label("Empty menu")
-                        .text_size(u(text::BODY))
+                        .named("Empty menu")
                         .on_click(cx.listener(|this, _, _, cx| this.add_empty_menu(cx))),
                 ),
         )
+    }
+
+    /// The way back for a removed item.
+    fn undo_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let removed = self.removed.as_ref()?;
+        let title = SharedString::from(match removed.item.label.as_str() {
+            "" => "Removed the item".to_owned(),
+            label => format!("Removed \u{201c}{label}\u{201d}"),
+        });
+        let tokens = cx.tokens().clone();
+        let bar = div()
+            .id("undo-bar")
+            .role(Role::Status)
+            .aria_label(title.clone())
+            .test_support()
+            .occlude()
+            .max_w(relative(0.9))
+            .h(u(40.0))
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .pl(u(12.0))
+            .pr(u(8.0))
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(tokens.outline)
+            .bg(tokens.panel)
+            .text_size(u(text::BODY))
+            .text_color(tokens.text)
+            .child(div().min_w_0().truncate().child(title))
+            .child(
+                Button::new("undo")
+                    .outline()
+                    .small()
+                    .named("Undo")
+                    .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+            );
+        let place = div().absolute().left_0().right_0().bottom(u(12.0));
+        Some(place.flex().justify_center().child(bar))
     }
 
     fn try_it(&self, cx: &App) {
@@ -1195,75 +1685,125 @@ impl Render for RadialPage {
                 Services::global(cx).request(Request::OpenSetting(setting));
             },
         );
-        let page = page.action(settings).action(
-            Button::new("try")
-                .primary()
-                .small()
-                .label("Try it")
-                .text_size(u(text::BODY))
-                .tooltip("Opens the menu as its shortcut does")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.flush(cx);
-                    this.try_it(cx);
-                })),
-        );
+        let try_it = Button::new("try")
+            .primary()
+            .small()
+            .named("Try it")
+            .tooltip("Opens the menu as its shortcut does")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.flush(cx);
+                this.try_it(cx);
+            }));
 
-        let room = page_width(window);
-        let is_wide = room >= SIDE_BY_SIDE;
-        let menus = self.menus(is_wide, cx);
-        let panel = self.panel_view(&menu, is_wide, cx);
-        let separator = cx.tokens().separator;
-        if is_wide {
-            let stage = self.stage(&menu, room - MENUS - PANEL - 60.0, cx);
-            page.content(
-                div()
-                    .size_full()
-                    .flex()
-                    .child(
-                        div()
-                            .id("menus")
-                            .h_full()
-                            .flex_none()
-                            .overflow_y_scroll()
-                            .px(u(8.0))
-                            .py(u(8.0))
-                            .child(menus),
-                    )
-                    .child(div().w(px(1.0)).h_full().bg(separator))
-                    .child(
-                        div()
-                            .id("stage")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(u(16.0))
-                            .p(u(12.0))
-                            .child(stage.my_auto())
-                            .children(self.warning(cx)),
-                    )
-                    .child(div().w(px(1.0)).h_full().bg(separator))
-                    .child(panel),
-            )
+        let room = Room::of(page_width(window));
+        let page = if room == Room::Menus {
+            page
         } else {
-            let stage = self.stage(&menu, room - 40.0, cx);
-            page.content(
-                div()
-                    .id("stage")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(u(16.0))
-                    .p(u(20.0))
-                    .child(menus)
-                    .child(stage)
-                    .children(self.warning(cx))
-                    .child(div().h(px(1.0)).flex_none().bg(separator))
-                    .child(panel.flex_none()),
-            )
+            page.action(self.menu_picker(&menu, cx))
+        };
+        let page = page.action(settings).action(try_it);
+        let panel = self.panel_view(&menu, room, cx);
+        if room == Room::Ring && self.is_sheet {
+            return page.content(panel.size_full());
         }
+        let separator = cx.tokens().separator;
+        let stage = div()
+            .id("stage")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(u(16.0))
+            .p(u(MARGIN));
+        let ring = self.stage(&menu, cx);
+        let with_undo = |stage: Stateful<Div>, bar: Option<Div>| {
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(stage)
+                .children(bar)
+        };
+        if room == Room::Ring {
+            let stage = stage
+                .child(ring.flex_none().pt(u(8.0)))
+                .children(self.warning(cx))
+                .child(div().h(px(1.0)).flex_none().bg(separator))
+                .child(panel.flex_none().p(u(INSET - MARGIN)));
+            let bar = self.undo_bar(cx);
+            return page.content(with_undo(stage, bar));
+        }
+        let stage = stage.child(ring.my_auto()).children(self.warning(cx));
+        let bar = self.undo_bar(cx);
+        let line = || div().w(px(1.0)).h_full().flex_none().bg(separator);
+        let menus = (room == Room::Menus).then(|| {
+            div()
+                .id("menus")
+                .h_full()
+                .w(u(MENUS))
+                .flex_none()
+                .overflow_y_scroll()
+                .px(u(8.0))
+                // The title is on the same line as the one of the panel.
+                .py(u(16.0))
+                .child(self.menus(cx))
+        });
+        page.content(
+            div()
+                .size_full()
+                .flex()
+                .when_some(menus, |this, menus| this.child(menus).child(line()))
+                .child(with_undo(stage, bar))
+                .child(line())
+                .child(panel),
+        )
+    }
+}
+
+/// The colors to choose from, with a button for any other.
+#[derive(IntoElement)]
+struct SwatchRow {
+    swatches: Swatches,
+    picker: Entity<gpui_kit::component::color_picker::ColorPickerState>,
+    custom: Option<Hsla>,
+    featured: Vec<Hsla>,
+}
+
+impl RenderOnce for SwatchRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_custom = self.custom.is_some();
+        let name = "Custom color".into();
+        let custom = color_button(
+            &self.picker,
+            self.custom,
+            is_custom,
+            self.featured,
+            name,
+            window,
+            cx,
+        );
+        div()
+            .flex_1()
+            .min_w_0()
+            // The circles line up with the other controls; the rings around them stick out.
+            .mx(px(-7.0))
+            .child(self.swatches.custom(custom))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Room;
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+
+    /// The ring needs 352 and 24 around it.
+    #[test]
+    fn the_ring_never_shrinks() {
+        assert_eq!(Room::of(870.0), Room::Menus);
+        assert_eq!(Room::of(869.0), Room::Panel);
+        assert_eq!(Room::of(669.0), Room::Panel);
+        assert_eq!(Room::of(668.0), Room::Ring);
     }
 }

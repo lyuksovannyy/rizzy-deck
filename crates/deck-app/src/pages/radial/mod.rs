@@ -25,15 +25,23 @@ use deck_radial::{
     Appearance, EditError, Icon, ItemId, LibraryChange, MAX_SLOTS, MenuId, PageId, RadialItem,
     RadialLibrary, RadialMenu, RadialPage as MenuPage, Slots,
 };
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// How long typing must pause before a text is saved. Enter and leaving the field do it at once.
 const TYPING_PAUSE: Duration = Duration::from_millis(400);
+/// How long a removed item can be brought back.
+const UNDO: Duration = Duration::from_secs(10);
+/// How many icons are in a row of the list.
+const COLUMNS: usize = 7;
+/// How many rows of a list the page keys pass.
+const ROWS: usize = 8;
 
 /// What the panel next to the ring shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +50,9 @@ pub enum Panel {
     Item,
     /// The selected menu.
     Menu,
-    /// The list of actions, for the selected slot.
+    /// What happens when nothing is picked, while the middle of the ring is selected.
+    Center,
+    /// The list of actions, for the selected slot or the middle.
     Actions,
     /// The list of icons, for the selected item.
     Icons,
@@ -73,6 +83,16 @@ struct Fields {
     search: Entity<InputState>,
     /// How large the menu is, compared with the default.
     size: Entity<SliderState>,
+    /// For a color that is not among the swatches.
+    color: Entity<ColorPickerState>,
+}
+
+/// An item that was removed a moment ago, and where it was.
+struct Removed {
+    item: RadialItem,
+    page: PageId,
+    slot: usize,
+    _end: Task<()>,
 }
 
 /// The page's view.
@@ -85,24 +105,41 @@ pub struct RadialPage {
     menu: Option<MenuId>,
     page: Option<PageId>,
     slot: Option<usize>,
+    /// The middle of the ring is selected, and no slot.
+    is_center: bool,
     hovered: Option<usize>,
+    /// The slot that the mouse went down on, for a drag that starts there.
+    pressed: Rc<Cell<Option<usize>>>,
+    /// Where the ring is in the window.
+    ring_bounds: Rc<Cell<Bounds<Pixels>>>,
     panel: Panel,
+    /// Without room next to the ring, the panel takes the whole page, which somebody has to ask
+    /// for: the arrow keys only select.
+    is_sheet: bool,
+    /// The chip of the page is a field.
+    is_renaming: bool,
+    removed: Option<Removed>,
     fields: Fields,
     /// The shortcut of [`Self::menu`]. Made anew for each menu, as it belongs to one.
     shortcut: Option<(MenuId, Entity<ShortcutField>)>,
     /// Saves what was typed after a pause.
     typing: Option<(Field, Task<()>)>,
+    /// What the slider was moved to, and the pause after which it counts.
+    sizing: Option<(f64, Task<()>)>,
     /// Why the arguments that were typed are not saved.
     arguments_error: Option<SharedString>,
     /// The fields do not show what is selected yet.
     is_stale: bool,
     actions: Rc<Vec<Action>>,
-    icons: Rc<Vec<Icon>>,
+    /// `None` is the choice to have none.
+    icons: Rc<Vec<Option<Icon>>>,
     /// The entry of the list that Enter takes.
     choice: usize,
     list: UniformListScrollHandle,
     /// Of the ring, for the arrow keys.
     focus: FocusHandle,
+    /// Of the swatches.
+    color_focus: FocusHandle,
 }
 
 impl Page for RadialPage {
@@ -144,6 +181,7 @@ impl Page for RadialPage {
                     .step(0.05)
                     .default_value(1.0)
             }),
+            color: cx.new(|cx| ColorPickerState::new(window, cx)),
         };
         for field in FIELDS {
             let input = fields.input(field).clone();
@@ -151,6 +189,7 @@ impl Page for RadialPage {
                 InputEvent::Change => this.typed(field, cx),
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     this.flush(cx);
+                    this.is_renaming &= field != Field::PageName;
                     // Shows what was saved if the text was not taken.
                     this.is_stale = this.arguments_error.is_none();
                     cx.notify();
@@ -170,8 +209,21 @@ impl Page for RadialPage {
         )
         .detach();
         cx.subscribe(&fields.size, |this, _, event, cx| {
-            let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-            this.resize_menu(f64::from(value.start()), cx);
+            match event {
+                SliderEvent::Change(value) => this.size_menu(f64::from(value.start()), cx),
+                SliderEvent::Release(_) => this.flush(cx),
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&fields.color, |this, _, event, cx| {
+            if let ColorPickerEvent::Change(Some(color)) = event {
+                let picked = Some(crate::theme::to_rgb(*color));
+                // The picker also reports the color it was given.
+                if this.color() != picked {
+                    this.set_color(picked, cx);
+                }
+            }
         })
         .detach();
         cx.on_release(|this, cx| this.flush_quietly(cx)).detach();
@@ -183,11 +235,18 @@ impl Page for RadialPage {
             menu: None,
             page: None,
             slot: None,
+            is_center: false,
             hovered: None,
+            pressed: Rc::default(),
+            ring_bounds: Rc::default(),
             panel: Panel::Menu,
+            is_sheet: false,
+            is_renaming: false,
+            removed: None,
             fields,
             shortcut: None,
             typing: None,
+            sizing: None,
             arguments_error: None,
             is_stale: true,
             actions: Rc::default(),
@@ -195,6 +254,7 @@ impl Page for RadialPage {
             choice: 0,
             list: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            color_focus: cx.focus_handle(),
         };
         this.connect(cx);
         this
@@ -215,6 +275,51 @@ impl Fields {
 /// How much larger than the default a menu is.
 fn size_of(appearance: &Appearance) -> f64 {
     appearance.item_size / Appearance::default().item_size
+}
+
+/// What a page of a menu is called.
+fn page_name(menu: &RadialMenu, index: usize) -> SharedString {
+    match menu.pages.get(index) {
+        Some(page) if !page.name.is_empty() => page.name.clone().into(),
+        _ => format!("Page {}", index + 1).into(),
+    }
+}
+
+/// The form of the arguments of a command, which it writes in its subtitle: `Takes {"id": "..."}`.
+fn arguments_form(subtitle: &str) -> Option<&str> {
+    let (start, end) = (subtitle.find('{')?, subtitle.rfind('}')?);
+    subtitle.get(start..=end)
+}
+
+/// The entry of a list that a key leads to from `choice`. `None` leaves the key to the search
+/// field. `is_free` says that the field has no use for the keys that move its caret.
+fn next_choice(
+    key: &str,
+    choice: usize,
+    count: usize,
+    columns: usize,
+    is_free: bool,
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let down = |rows: usize| match choice + rows * columns {
+        next if next <= last => next,
+        // The last row can be a short one.
+        _ if choice / columns < last / columns => last,
+        _ => choice,
+    };
+    let up = |rows: usize| choice - rows.min(choice / columns) * columns;
+    Some(match key {
+        "down" => down(1),
+        "up" => up(1),
+        "pagedown" => down(ROWS),
+        "pageup" => up(ROWS),
+        "right" if is_free && columns > 1 => (choice + 1).min(last),
+        // From the first one, the caret can be moved again.
+        "left" if is_free && columns > 1 && choice > 0 => choice - 1,
+        "home" if is_free => 0,
+        "end" if is_free => last,
+        _ => return None,
+    })
 }
 
 /// The arguments of an action as a person writes them. Nothing for none.
@@ -249,9 +354,22 @@ impl RadialPage {
         self.page()?.slots.get(self.slot?)
     }
 
+    /// The color of what the panel shows, if it has one of its own.
+    fn color(&self) -> Option<Rgb> {
+        match self.panel {
+            Panel::Item => self.item()?.color,
+            _ => self.menu()?.appearance.color,
+        }
+    }
+
     /// What the panel shows.
     pub fn panel(&self) -> Panel {
         self.panel
+    }
+
+    /// The slider with the size of the menu.
+    pub fn size_slider(&self) -> &Entity<SliderState> {
+        &self.fields.size
     }
 
     /// Follows the library of the service, which may have just started.
@@ -289,9 +407,16 @@ impl RadialPage {
         }
         let slots = self.page().map_or(0, |page| page.slots.len());
         self.slot = self.slot.filter(|slot| *slot < slots);
-        let needs_item = matches!(self.panel, Panel::Item | Panel::Icons);
-        if self.slot.is_none() || (needs_item && self.item().is_none()) {
+        self.is_center &= self.slot.is_none();
+        let has_place = match self.panel {
+            Panel::Menu => true,
+            Panel::Center => self.is_center,
+            Panel::Actions => self.is_center || self.slot.is_some(),
+            Panel::Item | Panel::Icons => self.item().is_some(),
+        };
+        if !has_place {
             self.panel = Panel::Menu;
+            self.is_sheet = false;
         }
         self.is_stale = true;
         cx.notify();
@@ -302,23 +427,39 @@ impl RadialPage {
         self.flush(cx);
         self.menu = Some(id.clone());
         self.page = None;
-        self.panel = Panel::Menu;
-        self.refresh(cx);
+        self.deselect(cx);
     }
 
     /// Shows a page of the menu.
     pub fn select_page(&mut self, id: &PageId, cx: &mut Context<Self>) {
         self.flush(cx);
         self.page = Some(id.clone());
+        self.deselect(cx);
+    }
+
+    /// Selects neither a slot nor the middle, so that the panel shows the menu.
+    pub fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.flush(cx);
         self.slot = None;
+        self.is_center = false;
+        self.is_renaming = false;
         self.panel = Panel::Menu;
+        self.is_sheet = false;
         self.refresh(cx);
+    }
+
+    /// Selects the middle of the ring.
+    pub fn select_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deselect(cx);
+        self.is_center = true;
+        self.show(Panel::Center, window, cx);
     }
 
     /// Selects a slot. An empty one asks at once what it should do.
     pub fn select_slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.flush(cx);
         self.slot = Some(slot);
+        self.is_center = false;
         self.is_stale = true;
         if self.item().is_some() {
             self.show(Panel::Item, window, cx);
@@ -331,6 +472,7 @@ impl RadialPage {
     pub fn show(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.flush(cx);
         self.panel = panel;
+        self.is_sheet = panel != Panel::Menu;
         if matches!(panel, Panel::Actions | Panel::Icons) {
             self.fields.search.update(cx, |search, cx| {
                 search.set_value("", window, cx);
@@ -341,14 +483,36 @@ impl RadialPage {
         cx.notify();
     }
 
-    /// Leaves a list without choosing.
+    /// Leaves a list without choosing, or what is selected.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.panel = if self.item().is_some() {
-            Panel::Item
+        let is_list = matches!(self.panel, Panel::Actions | Panel::Icons);
+        if is_list && self.is_center {
+            self.panel = Panel::Center;
+        } else if is_list && self.item().is_some() {
+            self.panel = Panel::Item;
         } else {
-            self.slot = None;
-            Panel::Menu
-        };
+            self.deselect(cx);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Turns the chip of the page into a field.
+    fn rename_page(&mut self, id: &PageId, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_page(id, cx);
+        self.is_renaming = true;
+        self.load(window, cx);
+        self.fields.page_name.update(cx, |name, cx| {
+            name.focus(window, cx);
+            name.select_all(window, cx);
+        });
+    }
+
+    /// Leaves the name of the page as it was.
+    fn keep_page_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.typing = None;
+        self.is_renaming = false;
+        self.is_stale = true;
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -403,6 +567,18 @@ impl RadialPage {
     }
 
     fn flush_quietly(&mut self, cx: &mut App) {
+        if let Some(((size, _), id)) = self.sizing.take().zip(self.menu.clone()) {
+            let sized = Appearance::default().scaled(size);
+            let result = change(cx, |library| {
+                let menu = library.menu_mut(&id)?;
+                menu.appearance.radius = sized.radius;
+                menu.appearance.item_size = sized.item_size;
+                Ok(())
+            });
+            if let Err(error) = result {
+                tell(&error, cx);
+            }
+        }
         let Some((field, _)) = self.typing.take() else {
             return;
         };
@@ -464,12 +640,27 @@ impl RadialPage {
                 self.arguments_error = None;
             }
         }
+        let form = self.item().and_then(|item| {
+            let command = Services::global(cx)
+                .commands
+                .get(item.action.command.as_str())?;
+            arguments_form(&command.subtitle).map(str::to_owned)
+        });
+        (self.fields.arguments).update(cx, |input, cx| {
+            input.set_placeholder(form.unwrap_or_else(|| "None".into()), window, cx);
+        });
+        if let Some(color) = self.color().map(crate::theme::color)
+            && self.fields.color.read(cx).value() != Some(color)
+        {
+            (self.fields.color).update(cx, |picker, cx| picker.set_value(color, window, cx));
+        }
         let Some(menu) = self.menu() else {
             return;
         };
         let (id, shortcut) = (menu.id.clone(), menu.shortcut);
         let size = size_of(&menu.appearance) as f32;
-        if (self.fields.size.read(cx).value().start() - size).abs() > 0.01 {
+        let is_off = (self.fields.size.read(cx).value().start() - size).abs() > 0.01;
+        if is_off && self.sizing.is_none() {
             (self.fields.size).update(cx, |slider, cx| slider.set_value(size, window, cx));
         }
         match &self.shortcut {
@@ -605,20 +796,23 @@ impl RadialPage {
         self.edit(|library| library.remove_menu(id), cx);
     }
 
-    fn resize_menu(&mut self, size: f64, cx: &mut Context<Self>) {
+    /// The slider was moved. The keyboard moves it as well, and does not say when it is done.
+    fn size_menu(&mut self, size: f64, cx: &mut Context<Self>) {
         // The slider also reports what it was given.
         let current = self.menu().map(|menu| size_of(&menu.appearance));
         if current.is_none_or(|current| (current - size).abs() < 0.01) {
+            self.sizing = None;
             return;
         }
-        let normal = Appearance::default().scaled(size);
-        self.edit_menu(
-            |menu| {
-                menu.appearance.radius = normal.radius;
-                menu.appearance.item_size = normal.item_size;
-            },
-            cx,
-        );
+        let pause = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPING_PAUSE).await;
+            // Fails when the page is gone, which saves by itself.
+            let _ = this.update(cx, |this, cx| {
+                this.flush(cx);
+                cx.notify();
+            });
+        });
+        self.sizing = Some((size, pause));
     }
 
     fn add_page(&mut self, cx: &mut Context<Self>) {
@@ -668,9 +862,27 @@ impl RadialPage {
         let moved = self.edit_page(|library, _, page| library.move_item(item, page, slot), cx);
         if moved.is_some() {
             self.slot = Some(slot);
+            self.is_center = false;
             self.panel = Panel::Item;
             self.is_stale = true;
         }
+    }
+
+    /// Exchanges the selected item with what is next to it. The ends are connected.
+    fn move_item(&mut self, by: isize, cx: &mut Context<Self>) {
+        let count = self.page().map_or(0, |page| page.slots.len()) as isize;
+        if let Some((item, slot)) = self.item().map(|item| item.id.clone()).zip(self.slot) {
+            let next = (slot as isize + by).rem_euclid(count.max(1));
+            self.drop_on_slot(&item, next as usize, cx);
+        }
+    }
+
+    /// The page this many pages after the one that is shown.
+    fn page_after(&self, by: isize) -> Option<PageId> {
+        let menu = self.menu()?;
+        let index = menu.page_index(self.page.as_ref()?)?;
+        let page = menu.pages.get(index.checked_add_signed(by)?)?;
+        Some(page.id.clone())
     }
 
     /// Moves an item to the first empty slot of another page, which grows if it has none.
@@ -696,9 +908,11 @@ impl RadialPage {
             cx,
         );
         if let Some(slot) = moved {
+            let is_sheet = self.is_sheet;
             self.select_page(page, cx);
             self.slot = Some(slot);
             self.panel = Panel::Item;
+            self.is_sheet = is_sheet;
         }
     }
 
@@ -712,11 +926,55 @@ impl RadialPage {
         }
     }
 
-    fn remove_item(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.item().map(|item| item.id.clone()) {
-            self.edit(|library| library.remove_item(&id), cx);
-            self.slot = None;
-            self.panel = Panel::Menu;
+    /// Removes the selected item, and offers the way back.
+    pub fn remove_item(&mut self, cx: &mut Context<Self>) {
+        let place = self.page.clone().zip(self.slot);
+        let Some(((page, slot), id)) = place.zip(self.item().map(|item| item.id.clone())) else {
+            return;
+        };
+        let Some(item) = self.edit(|library| library.remove_item(&id), cx) else {
+            return;
+        };
+        self.deselect(cx);
+        let end = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO).await;
+            // Fails when the page is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.removed = None;
+                cx.notify();
+            });
+        });
+        self.removed = Some(Removed {
+            item,
+            page,
+            slot,
+            _end: end,
+        });
+    }
+
+    /// Brings back the item that was removed last, to its slot if that is still empty.
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some(Removed {
+            item, page, slot, ..
+        }) = self.removed.take()
+        else {
+            return;
+        };
+        let id = item.id.clone();
+        let added = self.edit(
+            |library| match library.add_item(&page, Some(slot), item.clone()) {
+                Err(EditError::SlotTaken(_)) => library.add_item(&page, None, item),
+                result => result,
+            },
+            cx,
+        );
+        if added.is_some()
+            && let Some(place) = self.library.locate(&id)
+        {
+            self.menu = Some(place.menu);
+            self.select_page(&place.page, cx);
+            self.slot = Some(place.slot);
+            self.panel = Panel::Item;
         }
     }
 }
@@ -728,15 +986,37 @@ impl RadialPage {
         let query = self.fields.search.read(cx).value().to_string();
         match self.panel {
             Panel::Actions => {
-                let all = choices::actions(Services::global(cx));
+                let mut all = choices::actions(Services::global(cx));
+                if self.is_center {
+                    all.insert(0, choices::cancel());
+                }
                 self.actions = Rc::new(choices::search_actions(&query, &all));
+                self.choice = 0;
             }
-            Panel::Icons => self.icons = Rc::new(choices::search_icons(&query)),
-            Panel::Item | Panel::Menu => return,
+            Panel::Icons => {
+                let is_all = query.trim().is_empty();
+                let none = is_all.then_some(None);
+                let found = choices::search_icons(&query).into_iter().map(Some);
+                self.icons = Rc::new(none.into_iter().chain(found).collect());
+                // At first the one the item has.
+                let current = self.item().filter(|_| is_all).map(|item| &item.icon);
+                let current = current.and_then(|icon| self.icons.iter().position(|it| it == icon));
+                self.choice = current.unwrap_or(0);
+            }
+            Panel::Item | Panel::Menu | Panel::Center => return,
         }
-        self.choice = 0;
-        self.list.scroll_to_item(0, ScrollStrategy::Top);
+        let row = match self.panel {
+            Panel::Icons => self.choice / COLUMNS,
+            _ => self.choice,
+        };
+        self.list.scroll_to_item(row, ScrollStrategy::Center);
         cx.notify();
+    }
+
+    /// Whether the keys that move the caret of the search field have nothing to do there.
+    fn is_search_over(&self, cx: &App) -> bool {
+        let search = self.fields.search.read(cx);
+        search.selected_range().is_empty() && search.cursor() == search.value().len()
     }
 
     /// Takes an entry of the list that is open.
@@ -750,17 +1030,24 @@ impl RadialPage {
             }
             Panel::Icons => {
                 if let Some(icon) = self.icons.get(index).cloned() {
-                    self.edit_item(|item| item.icon = Some(icon), cx);
+                    self.edit_item(|item| item.icon = icon, cx);
                     self.panel = Panel::Item;
                     self.focus.focus(window, cx);
                 }
             }
-            Panel::Item | Panel::Menu => {}
+            Panel::Item | Panel::Menu | Panel::Center => {}
         }
     }
 
     /// Lets the selected slot do this: its item, or a new one with the name of the action.
     fn take_action(&mut self, action: &Action, cx: &mut Context<Self>) {
+        if self.is_center {
+            let action =
+                Some(action.invocation.clone()).filter(|it| *it != choices::cancel().invocation);
+            self.edit_menu(|menu| menu.center = action, cx);
+            self.panel = Panel::Center;
+            return;
+        }
         let Some(slot) = self.slot else {
             return;
         };
@@ -798,5 +1085,50 @@ impl RadialPage {
         } else {
             self.edit_menu(|menu| menu.appearance.color = color, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{arguments_form, next_choice};
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn keys_move_in_a_grid() {
+        // Three rows of seven, and one of two.
+        let go = |key: &str, choice, is_free| next_choice(key, choice, 23, 7, is_free);
+        assert_eq!(go("right", 0, true), Some(1));
+        assert_eq!(go("left", 8, true), Some(7));
+        assert_eq!(go("down", 3, true), Some(10));
+        assert_eq!(go("up", 10, true), Some(3));
+        // There is nothing below it in the short row.
+        assert_eq!(go("down", 18, true), Some(22));
+        assert_eq!(go("down", 22, true), Some(22));
+        assert_eq!(go("up", 3, true), Some(3));
+        assert_eq!(go("pagedown", 3, true), Some(22));
+        assert_eq!(go("pageup", 17, false), Some(3));
+        assert_eq!(
+            (go("home", 9, true), go("end", 9, true)),
+            (Some(0), Some(22))
+        );
+        // The caret is in the middle of a word.
+        for key in ["left", "right", "home", "end"] {
+            assert_eq!(go(key, 9, false), None);
+        }
+        assert_eq!(go("a", 9, true), None);
+        assert_eq!(next_choice("down", 0, 0, 7, true), None);
+        assert_eq!(next_choice("right", 3, 9, 1, true), None);
+        assert_eq!(next_choice("down", 8, 9, 1, true), Some(8));
+    }
+
+    #[test]
+    fn a_command_says_what_it_takes() {
+        assert_eq!(
+            arguments_form("Takes {\"id\": \"...\"}."),
+            Some("{\"id\": \"...\"}")
+        );
+        assert_eq!(arguments_form("Recorder"), None);
+        assert_eq!(arguments_form("} {"), None);
     }
 }

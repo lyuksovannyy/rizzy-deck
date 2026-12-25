@@ -5,14 +5,18 @@
 //!
 //! A sector belongs to each slot, as it does for the pointer, so the picture shows what a flick
 //! will pick. The disc is nearly opaque and has an outline and a shadow, because nobody knows what
-//! is behind it.
+//! is behind it. For the same reason it is dark whatever the theme of the application is: see
+//! [`tokens`].
 
-use crate::theme::{ActiveTokens as _, Tokens, text};
+use crate::services::Services;
+use crate::theme::{Tokens, text};
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
+use deck_core::settings::Appearance as Looks;
 use deck_radial::{Appearance, Icon, Point, RadialItem, RadialMenu, Ring, SlotLayout};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::RefCell;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
@@ -65,6 +69,8 @@ pub struct Look {
     pub selected: Option<usize>,
     /// The slot under the pointer in the editor.
     pub hovered: Option<usize>,
+    /// Whether the middle has an outline, because it is selected in the editor.
+    pub is_center_selected: bool,
     /// Whether empty slots invite to be filled.
     pub is_editor: bool,
 }
@@ -92,6 +98,45 @@ fn fill_of(own: Option<Rgb>, tokens: &Tokens) -> Fill {
             }
         }
     }
+}
+
+/// The colors of the ring: those of the dark theme with the accent of the application. It lies over
+/// other applications, mostly games, where a white disc would be a flash in the face.
+pub fn tokens(cx: &App) -> Arc<Tokens> {
+    thread_local! {
+        static LAST: RefCell<Option<(Accent, Arc<Tokens>)>> = const { RefCell::new(None) };
+    }
+    let accent = Services::global(cx).settings.get::<Looks>().accent;
+    // Drawn for every frame of an animation, and the colors take some computing.
+    LAST.with_borrow_mut(|last| match last {
+        Some((of, tokens)) if *of == accent => tokens.clone(),
+        _ => {
+            let tokens = Arc::new(Tokens::new(true, accent.palette(true), false, 1.0));
+            *last = Some((accent, tokens.clone()));
+            tokens
+        }
+    })
+}
+
+/// What is at a place of the ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The sector of this slot, with the gaps next to it.
+    Slot(usize),
+    /// The middle.
+    Center,
+}
+
+/// What is `offset` away from the middle, or `None` beside the disc.
+pub fn part_at(appearance: &Appearance, slots: usize, offset: Point) -> Option<Part> {
+    let length = offset.length();
+    if length < inner(appearance) {
+        return Some(Part::Center);
+    }
+    if length > disc(appearance) {
+        return None;
+    }
+    ring_of(appearance, slots).slot_at(offset).map(Part::Slot)
 }
 
 /// The largest a ring of this appearance gets, from its middle to the edge of the picture.
@@ -143,7 +188,7 @@ fn ring_of(appearance: &Appearance, slots: usize) -> Ring {
 
 /// Draws a ring in a square whose sides are twice [`reach`].
 pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
-    let tokens = cx.tokens();
+    let tokens = &*tokens(cx);
     let grown = SMALL + (1.0 - SMALL) * f64::from(motion.appear);
     let full = reach(&look.menu.appearance);
     let appearance = look.menu.appearance.scaled(grown);
@@ -194,7 +239,14 @@ pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
                         (faint, faint)
                     }
                 };
-                show_item(item, &appearance, ink, is_highlighted)
+                show_item(
+                    item,
+                    &appearance,
+                    ink,
+                    is_highlighted,
+                    slot_size(&appearance, place).width,
+                    cx,
+                )
             }
             None => empty_slot(look.is_editor, is_hovered || line.is_some(), k, tokens),
         };
@@ -214,6 +266,14 @@ pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
     }
 
     let (hub, edge) = (inner(&appearance), outer(&appearance));
+    let center_line = look.is_center_selected.then(|| {
+        // Between the texts and the sectors.
+        let side = px((2.0 * hub - 6.0 * k) as f32);
+        centered(Point::ZERO, full, size(side, side))
+            .rounded_full()
+            .border(px((2.0 * k) as f32))
+            .border_color(tokens.accent)
+    });
     let painted = canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
@@ -247,7 +307,8 @@ pub fn ring(look: &Look, motion: Motion, cx: &App) -> Div {
                 .child(painted)
                 .children(contents),
         )
-        .child(center(look, &appearance, full, tokens))
+        .children(center_line)
+        .child(center(look, &appearance, full, tokens, cx))
 }
 
 /// A box of this size whose middle is at `at`, seen from the middle of the picture.
@@ -265,6 +326,8 @@ fn show_item(
     appearance: &Appearance,
     (icon, label): (Hsla, Hsla),
     is_highlighted: bool,
+    width: Pixels,
+    cx: &App,
 ) -> AnyElement {
     let k = scale(appearance);
     let has_label = appearance.labels && !item.label.is_empty();
@@ -275,28 +338,62 @@ fn show_item(
     let has_label = has_label || icon.is_none();
     let label = has_label.then(|| {
         let is_alone = icon.is_none();
+        let size = px(text::SMALL * k as f32);
+        let most = if is_alone { 3 } else { 2 };
         div()
             .w_full()
             .text_center()
-            .text_size(px(text::SMALL * k as f32))
-            .line_height(px((14.0 * k) as f32))
+            .text_size(size)
+            .line_height(px((13.0 * k) as f32))
             .text_color(label)
             .when(is_highlighted, |label| {
                 label.font_weight(FontWeight::MEDIUM)
             })
-            .when(is_alone, |label| label.line_clamp(3))
-            .when(!is_alone, |label| label.truncate())
-            .child(item.label.clone())
+            .children(lines(&item.label, width, size, most, cx))
     });
     div()
         .w_full()
         .flex()
         .flex_col()
         .items_center()
-        .gap(px((4.0 * k) as f32))
+        .gap(px((3.0 * k) as f32))
         .children(icon)
         .children(label)
         .into_any_element()
+}
+
+/// Breaks a text into lines of this width, between words only. What does not fit into the last one,
+/// and a word that is wider than a line, is cut with an ellipsis. GPUI would break such a word, and
+/// cut a centered text at both ends.
+fn lines(words: &str, width: Pixels, size: Pixels, most: usize, cx: &App) -> Vec<Div> {
+    let family = &cx.global::<gpui_kit::component::Theme>().font_family;
+    let system = cx.text_system();
+    let mut bold = font(family.clone());
+    // The highlighted one is a little wider than the others, and must not break otherwise.
+    bold.weight = FontWeight::MEDIUM;
+    let id = system.resolve_font(&bold);
+    let measure = |text: &str| {
+        let width = |c| system.advance(id, size, c).map_or(size, |size| size.width);
+        text.chars().map(width).sum::<Pixels>()
+    };
+    (broken(words, most, |line| measure(line) <= width).into_iter())
+        .map(|line| div().w_full().truncate().child(line))
+        .collect()
+}
+
+fn broken(words: &str, most: usize, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in words.split_whitespace() {
+        let is_last = lines.len() == most;
+        match lines.last_mut() {
+            Some(line) if is_last || fits(&format!("{line} {word}")) => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
 }
 
 /// Whether there is a picture for it. The catalog of a later version may have lost some.
@@ -350,20 +447,29 @@ fn empty_slot(is_editor: bool, is_near: bool, k: f64, tokens: &Tokens) -> AnyEle
     let ink = if is_near {
         tokens.text_secondary
     } else {
-        tokens.text_tertiary.opacity(crate::ui::DISABLED)
+        tokens.text_tertiary
     };
     if is_editor {
         return symbol(&Icon::Lucide("plus".into()), 16.0 * k, ink);
     }
     let dot = px((5.0 * k) as f32);
+    let ink = ink.opacity(crate::ui::DISABLED);
     div().size(dot).rounded_full().bg(ink).into_any_element()
 }
 
+/// More pages than this are told in numbers.
+const MOST_DOTS: usize = 7;
+
+/// How wide a line can be whose far edge is `y` away from the middle of a round `hub`.
+fn chord(hub: f64, y: f64, k: f64) -> f64 {
+    2.0 * (hub * hub - y * y).max(0.0).sqrt() - 16.0 * k
+}
+
 /// The name of the menu and what is highlighted, above the pointer, and the pages below it. The
-/// pointer itself is where the menu opened, in the middle.
-fn center(look: &Look, appearance: &Appearance, full: f64, tokens: &Tokens) -> Div {
+/// pointer itself is where the menu opened, in the middle. Every line has its place, whether the
+/// others are there or not.
+fn center(look: &Look, appearance: &Appearance, full: f64, tokens: &Tokens, cx: &App) -> Div {
     let k = scale(appearance);
-    let small = |length: f64| px((length * k) as f32);
     let menu = &look.menu;
     let page = &menu.pages[look.page];
     let hub = inner(appearance);
@@ -371,81 +477,78 @@ fn center(look: &Look, appearance: &Appearance, full: f64, tokens: &Tokens) -> D
         .and_then(|slot| page.slots.get(slot))
         .map(|item| item.label.clone())
         .filter(|label| !label.is_empty());
-    let has_pages = menu.pages.len() > 1;
-    // The name of the page is worth a line until there is something more to say.
-    let (label, ink) = match label {
-        Some(label) => (Some(label), tokens.text),
-        None if has_pages && !page.name.is_empty() => {
-            (Some(page.name.clone()), tokens.text_secondary)
-        }
-        None => (None, tokens.text),
-    };
-    let is_alone = label.is_none();
-    let width = px((2.0 * hub - 22.0 * k) as f32);
-    let above = div()
-        .absolute()
-        .left(px(full as f32) - width / 2.0)
-        .top(px((full - hub) as f32))
-        .w(width)
-        .h(px(hub as f32) - small(6.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_end()
-        .gap(small(2.0))
-        .child(
-            div()
-                .max_w_full()
-                .truncate()
-                .text_size(px(text::SMALL * k as f32))
-                .line_height(small(15.0))
-                .text_color(if is_alone {
-                    tokens.text
-                } else {
-                    tokens.text_secondary
-                })
-                .when(is_alone, |name| {
-                    name.text_size(px(text::BODY * k as f32))
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .child(menu.name.clone()),
-        )
-        .children(label.map(|label| {
-            div()
-                .max_w_full()
-                .text_center()
-                .line_clamp(2)
-                .text_size(px(text::BODY * k as f32))
-                .line_height(small(17.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink)
-                .child(label)
-        }));
-    let dots = has_pages.then(|| {
-        let dots = (0..menu.pages.len()).map(|index| {
-            let is_current = index == look.page;
-            div()
-                .h(small(6.0))
-                .w(small(if is_current { 16.0 } else { 6.0 }))
-                .rounded_full()
-                .bg(if is_current {
-                    fill_of(appearance.color, tokens).color
-                } else {
-                    tokens.text_tertiary
-                })
-        });
+    // From `top` to `top + height`, below the middle if positive, as wide as the hub is there.
+    let line = |top: f64, height: f64, size: f32| {
+        let far = top.abs().max((top + height).abs()) * k;
+        let width = px(chord(hub, far, k) as f32);
         div()
             .absolute()
             .left(px(full as f32) - width / 2.0)
-            .top(px((full + 34.0 * k) as f32))
+            .top(px((full + top * k) as f32))
             .w(width)
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .gap(small(5.0))
-            .children(dots)
+            .h(px((height * k) as f32))
+            .text_size(px(size * k as f32))
+            .text_center()
+    };
+    let height = |height: f64| px((height * k) as f32);
+    let is_alone = label.is_none();
+    let name = line(-60.0, 16.0, text::SMALL)
+        .line_height(height(16.0))
+        .truncate()
+        .text_color(if is_alone {
+            tokens.text
+        } else {
+            tokens.text_secondary
+        })
+        .when(is_alone, |name| name.font_weight(FontWeight::MEDIUM))
+        .child(menu.name.clone());
+    let label = label.map(|label| {
+        let width = px(chord(hub, 42.0 * k, k) as f32);
+        line(-42.0, 34.0, text::BODY)
+            .line_height(height(17.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(tokens.text)
+            .children(lines(&label, width, height(text::BODY.into()), 2, cx))
     });
-    div().absolute().size_full().child(above).children(dots)
+    let count = menu.pages.len();
+    let pages = (count > 1).then(|| {
+        let page_name = line(22.0, 16.0, text::SMALL)
+            .line_height(height(16.0))
+            .truncate()
+            .text_color(tokens.text_secondary)
+            .child(super::page_name(menu, look.page));
+        let place = if count > MOST_DOTS {
+            line(40.0, 16.0, text::SMALL)
+                .line_height(height(16.0))
+                .text_color(tokens.text_secondary)
+                .child(format!("{} / {count}", look.page + 1))
+        } else {
+            let dots = (0..count).map(|index| {
+                let is_current = index == look.page;
+                div()
+                    .h(height(6.0))
+                    .w(height(if is_current { 16.0 } else { 6.0 }))
+                    .rounded_full()
+                    .bg(if is_current {
+                        fill_of(appearance.color, tokens).color
+                    } else {
+                        tokens.text_tertiary
+                    })
+            });
+            line(45.0, 6.0, text::SMALL)
+                .flex()
+                .justify_center()
+                .gap(height(5.0))
+                .children(dots)
+        };
+        div().child(page_name).child(place)
+    });
+    div()
+        .absolute()
+        .size_full()
+        .child(name)
+        .children(label)
+        .children(pages)
 }
 
 /// A piece of the ring, with round corners.
@@ -545,24 +648,68 @@ mod tests {
 
     #[test]
     fn texts_are_readable_over_anything() {
-        for dark in [true, false] {
-            for accent in [Accent::Green, Accent::Custom(Rgb::new(255, 230, 0))] {
-                let tokens = Tokens::new(dark, accent.palette(dark), true, 0.8);
-                for behind in [Rgb::BLACK, Rgb::WHITE] {
-                    let disc = on(tokens.panel.opacity(DISC_OPACITY), behind);
-                    let sector = on(tokens.raised, disc);
-                    for surface in [disc, sector] {
-                        for ink in [tokens.text, tokens.text_secondary] {
-                            let contrast = to_rgb(ink).contrast(surface);
-                            assert!(contrast >= 4.5, "{dark} {behind:?} {contrast}");
-                        }
+        for accent in [Accent::Green, Accent::Custom(Rgb::new(255, 230, 0))] {
+            let tokens = Tokens::new(true, accent.palette(true), false, 1.0);
+            for behind in [Rgb::BLACK, Rgb::WHITE] {
+                let disc = on(tokens.panel.opacity(DISC_OPACITY), behind);
+                let sector = on(tokens.raised, disc);
+                for surface in [disc, sector] {
+                    for ink in [tokens.text, tokens.text_secondary] {
+                        let contrast = to_rgb(ink).contrast(surface);
+                        assert!(contrast >= 4.5, "{behind:?} {contrast}");
                     }
-                    let accent = to_rgb(tokens.accent);
-                    assert!(accent.contrast(sector) >= 2.5, "{dark} {behind:?}");
-                    assert!(to_rgb(tokens.on_accent).contrast(accent) >= 4.5);
                 }
+                let accent = to_rgb(tokens.accent);
+                assert!(accent.contrast(sector) >= 2.5, "{behind:?}");
+                assert!(to_rgb(tokens.on_accent).contrast(accent) >= 4.5);
             }
         }
+    }
+
+    #[test]
+    fn every_place_of_a_sector_belongs_to_its_slot() {
+        let normal = Appearance::default();
+        for (slots, slot, degrees) in [
+            (2, 0, -80.0),
+            (2, 0, 80.0),
+            (2, 1, 100.0),
+            (3, 0, 55.0),
+            (3, 1, 65.0),
+            (9, 8, -30.0_f64),
+        ] {
+            for distance in [inner(&normal) + 1.0, normal.radius, disc(&normal) - 1.0] {
+                let at = Point::at_angle(degrees.to_radians(), distance);
+                let part = part_at(&normal, slots, at);
+                assert_eq!(part, Some(Part::Slot(slot)), "{slots} {degrees} {distance}");
+            }
+        }
+        // The middle is larger than what a pointer has to leave to pick something.
+        let near = Point::new(normal.dead_zone + 10.0, 0.0);
+        assert_eq!(part_at(&normal, 4, near), Some(Part::Center));
+        let corner = Point::new(disc(&normal), disc(&normal));
+        assert_eq!(part_at(&normal, 4, corner), None);
+    }
+
+    #[test]
+    fn the_texts_in_the_middle_stay_in_it() {
+        let hub = inner(&Appearance::default());
+        for far in [60.0, 42.0, 38.0, 56.0] {
+            let half = chord(hub, far, 1.0) / 2.0;
+            assert!(half.hypot(far) < hub - 4.0, "{far}");
+            assert!(half > 40.0, "{far} {half}");
+        }
+    }
+
+    #[test]
+    fn lines_end_between_words() {
+        let short = |line: &str| line.len() <= 9;
+        assert_eq!(broken("Mute", 2, short), ["Mute"]);
+        assert_eq!(broken("Stop all sounds", 2, short), ["Stop all", "sounds"]);
+        // The rest is cut where it is drawn.
+        let rest = broken("Sad trombone, slowed down", 2, short);
+        assert_eq!(rest, ["Sad", "trombone, slowed down"]);
+        assert_eq!(broken("Unbreakable", 2, short), ["Unbreakable"]);
+        assert!(broken(" ", 2, short).is_empty());
     }
 
     #[test]
