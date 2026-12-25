@@ -1,0 +1,5 @@
+# What `nsh build` writes beside bundle.js.
+.nsh/
+tsconfig.json
+out/*
+!out/bundle.js

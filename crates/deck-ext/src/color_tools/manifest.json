@@ -1,0 +1,50 @@
+{
+  "manifest_version": 1,
+  "id": "color-tools",
+  "name": "Color Tools",
+  "version": "1.0.0",
+  "author": "rizzy-deck",
+  "description": "Convert colors between hex, RGB, HSL and OKLCH, check their contrast and keep the ones you like.",
+  "icon": "palette",
+  "entry": "color_tools.tsx",
+  "capabilities": { "palette": true, "clipboard": true, "notifications": true },
+  "commands": [
+    {
+      "id": "open",
+      "title": "Open Color Tools",
+      "keywords": ["color", "hex", "rgb", "contrast"],
+      "icon": "palette",
+      "action": { "type": "page", "page": "main" }
+    },
+    {
+      "id": "random",
+      "title": "Save a Random Color",
+      "keywords": ["color", "random"],
+      "icon": "palette"
+    }
+  ],
+  "palette": {
+    "prefixes": ["#", "rgb(", "hsl(", "oklch("],
+    "items": [
+      {
+        "id": "convert",
+        "title": "Convert a Color",
+        "subtitle": "Hex, RGB, HSL, OKLCH",
+        "keywords": ["hex", "rgb", "hsl", "oklch"],
+        "icon": "palette",
+        "action": { "type": "panel", "panel": "convert" }
+      }
+    ]
+  },
+  "pages": [{ "id": "main", "title": "Color Tools", "icon": "palette" }],
+  "panels": [{ "id": "convert", "title": "Convert a Color", "height": 232 }],
+  "settings": [
+    {
+      "key": "uppercase",
+      "title": "Uppercase hex",
+      "description": "Write #22C55E instead of #22c55e.",
+      "type": "toggle",
+      "default": false
+    }
+  ]
+}
