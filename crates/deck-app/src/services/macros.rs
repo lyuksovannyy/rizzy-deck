@@ -128,7 +128,9 @@ impl Macros {
         let library = match MacroLibrary::open(paths) {
             Ok(library) => Arc::new(library),
             Err(error) => {
-                let error = ServiceError::unavailable(ServiceId::Macros, error);
+                let error = ServiceError::unavailable(ServiceId::Macros, error).with_fix(
+                    "Check that this folder can be read and written, then start rizzy-deck again.",
+                );
                 self.diagnostics.report_failure(&error);
                 self.slot.failed(error);
                 return;
