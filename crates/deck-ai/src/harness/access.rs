@@ -5,14 +5,19 @@
 //! server that only records what it is offered (`tests/access.rs`):
 //!
 //! - **Claude Code**: `--tools` names what there is, and `--strict-mcp-config` leaves MCP servers out.
-//! - **omp**, **pi**: `--no-tools`, or an allowlist of reading tools without MCP servers. Those of pi
-//!   are from its documentation.
+//!   Without a terminal it trusts every directory and runs the hooks in its `.claude/settings.json`, so
+//!   `--setting-sources=user` leaves the settings of the project out. The user's own hooks still run.
+//! - **omp**, **pi**: `--no-tools`, or an allowlist of reading tools without MCP servers. omp then loads
+//!   no extensions either; pi leaves out those of the project with `--no-approve`. Those of pi are from
+//!   its documentation.
 //! - **opencode**: the built-in `plan` agent runs shell commands, and an agent's own permissions win
 //!   over the general ones. So the deck brings an agent of its own that denies everything but what is
 //!   listed, through `OPENCODE_CONFIG_CONTENT`. A version that ignores it fails with an unknown agent.
-//! - **Codex** always has a tool to run commands. A sandbox keeps them from writing, but the user's
-//!   `.rules` files, an automatic reviewer of approvals, MCP servers, connected apps and plugins all
-//!   act outside of it, so they are turned off. It cannot work without tools.
+//!   It also loads the plugins of a project, which are programs, so the project's settings are left out.
+//! - **Codex** reads files by running commands. Its sandbox keeps those from writing, but lets them read
+//!   everything the user can, so the tool for them is turned off. MCP servers, connected apps, plugins,
+//!   and agents with settings of their own could bring more, so they are off as well. The sandbox stays
+//!   as a second barrier. Some of its tools have no switch, so "no tools" cannot be promised.
 //! - **Gemini CLI**: the user's policies go before those of its plan mode, and may allow commands
 //!   there. No option was found that holds against them, so it cannot be limited.
 //! - **`ollama run`** has no tools.
@@ -23,8 +28,28 @@ use serde_json::{Map, Value, json};
 /// Where opencode reads more settings from. They go before those in files.
 pub(super) const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 
-/// What Codex turns off below [`ToolAccess::Configured`]: tools that act outside of its sandbox.
-pub(super) const CODEX_DISABLED: [&str; 4] = ["--disable", "apps", "--disable", "plugins"];
+/// How opencode is told to leave out the settings and plugins of a project, now and before 2.0.
+pub(super) const OPENCODE_NO_PROJECT: [&str; 2] = [
+    "OPENCODE_CONFIG_PROJECT_DISABLE",
+    "OPENCODE_DISABLE_PROJECT_CONFIG",
+];
+
+/// What Codex turns off below [`ToolAccess::Configured`]: running commands, and all that could bring
+/// tools or write files on its own. A version that does not know one of them does not start.
+pub(super) const CODEX_DISABLED: [&str; 12] = [
+    "--disable",
+    "shell_tool",
+    "--disable",
+    "apps",
+    "--disable",
+    "plugins",
+    "--disable",
+    "multi_agent",
+    "--disable",
+    "multi_agent_v2",
+    "--disable",
+    "image_generation",
+];
 
 impl HarnessKind {
     /// The levels of access this tool can be held to, the strictest first.
@@ -55,8 +80,8 @@ impl HarnessKind {
         match (self, self.effective_access(access)) {
             (_, Some(ToolAccess::None)) => "Answers without using any tools.",
             (Self::Codex, Some(ToolAccess::ReadOnly)) => {
-                "Can search the web and run commands that read any file you can read. Its sandbox \
-                 blocks changes."
+                "Can search the web and look at image files, and change nothing. It cannot read \
+                 other files, because Codex runs commands for that."
             }
             (Self::Omp, Some(ToolAccess::ReadOnly)) => {
                 "Can read files and web addresses, and change nothing."
@@ -70,8 +95,8 @@ impl HarnessKind {
                  running commands and changing files."
             }
             (Self::Codex, None) => {
-                "Codex cannot work without tools. Choose Read only to keep it from changing \
-                 anything, or Tool's settings."
+                "Some tools of Codex cannot be turned off. Choose Read only to keep it from running \
+                 commands and changing files, or Tool's settings."
             }
             (_, None) => {
                 "It cannot be limited to reading: its own policies may allow commands and changes. \
@@ -126,6 +151,21 @@ pub(super) fn opencode_config(
     let own = json!({ "mode": "primary", "permission": permission });
     agents.insert(agent.to_owned(), own);
     Ok(Some(Value::Object(config).to_string()))
+}
+
+/// An argument of the user that sends Codex to another directory or server, if there is one.
+///
+/// The MCP servers are turned off by the names Codex lists for the deck's directory. Elsewhere there
+/// can be others, and `codex mcp list` does not follow these options.
+pub(super) fn codex_moves(extra: &[String]) -> Option<&str> {
+    const OPTIONS: [&str; 4] = ["--cd", "--worktree", "--remote", "--cloud"];
+    extra.iter().find_map(|word| {
+        if word.starts_with("-C") {
+            return Some("-C");
+        }
+        let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+        OPTIONS.into_iter().find(|option| *option == name)
+    })
 }
 
 /// The arguments of the user that decide which MCP servers Codex has.
@@ -208,11 +248,8 @@ mod tests {
         }
         let codex = HarnessKind::Codex;
         assert_eq!(codex.effective_access(ToolAccess::None), None);
-        assert!(
-            codex
-                .access_note(ToolAccess::ReadOnly)
-                .contains("run commands")
-        );
+        let note = codex.access_note(ToolAccess::ReadOnly);
+        assert!(note.contains("cannot read other files"), "{note}");
         let gemini = HarnessKind::Gemini;
         assert_eq!(gemini.effective_access(ToolAccess::ReadOnly), None);
         let ollama = HarnessKind::Ollama;
@@ -265,11 +302,32 @@ mod tests {
     #[test]
     fn the_list_of_servers_follows_the_same_configuration() {
         let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        let extra = words("--search -p work -c a=1 --config=b=2 -cc=3 --cd /x --profile=y --color");
+        let extra = words("--search -p work -c a=1 --config=b=2 -cc=3 --profile=y --color");
         assert_eq!(
             codex_config_args(&extra),
             words("-p work -c a=1 --config=b=2 -cc=3 --profile=y")
         );
         assert!(codex_config_args(&words("--effort low")).is_empty());
+    }
+
+    #[test]
+    fn codex_is_not_sent_to_another_place() {
+        let moves = |line: &str| {
+            let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            codex_moves(&words).map(str::to_owned)
+        };
+        for (line, option) in [
+            ("--search --cd /x", "--cd"),
+            ("--cd=/x", "--cd"),
+            ("-C /x", "-C"),
+            ("-C/x", "-C"),
+            ("-C=/x", "-C"),
+            ("--worktree", "--worktree"),
+            ("--remote ws://x", "--remote"),
+            ("--cloud", "--cloud"),
+        ] {
+            assert_eq!(moves(line).as_deref(), Some(option), "{line}");
+        }
+        assert_eq!(moves("-c a=1 --color never -p work --cdx"), None);
     }
 }

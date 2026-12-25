@@ -191,6 +191,35 @@ fn a_tool_that_cannot_be_limited_is_not_started() {
 }
 
 #[test]
+fn codex_is_not_limited_in_another_directory_than_its_own() {
+    let script = "touch \"$0.ran\"; echo ok";
+    let with = |level| {
+        setup_with(script, "", OutputFormat::Text, |settings| {
+            set_access(settings, level);
+            for provider in &mut settings.providers {
+                if let BackendConfig::Harness(own) = &mut provider.backend {
+                    own.extra_args = vec!["--cd".into(), "/tmp".into()];
+                }
+            }
+        })
+    };
+    let setup = with(ToolAccess::ReadOnly);
+    let readiness = setup.registry.get("codex").unwrap().readiness();
+    let Readiness::NotReady(AiError::InvalidConfig { reason, .. }) = readiness else {
+        panic!("{readiness:?}");
+    };
+    assert!(reason.contains("--cd"), "{reason}");
+    assert!(reason.contains("working directory"), "{reason}");
+    let asked = setup.registry.chat(Some("codex"), ChatRequest::ask("hi"));
+    assert!(matches!(asked, Err(AiError::InvalidConfig { .. })));
+    assert!(!setup.dir.path().join("bin/codex.ran").exists());
+    // Without limits it is the user's business.
+    let setup = with(ToolAccess::Configured);
+    let readiness = setup.registry.get("codex").unwrap().readiness();
+    assert!(matches!(readiness, Readiness::Installed(_)));
+}
+
+#[test]
 fn codex_is_not_asked_while_its_servers_are_unknown() {
     let setup = setup("touch \"$0.ran\"", "", OutputFormat::Text);
     let program = setup.dir.path().join("bin/codex");

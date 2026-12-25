@@ -184,6 +184,7 @@ fn ask(
     access: ToolAccess,
     model: &Model,
     extra: &[&str],
+    working_dir: &Path,
 ) -> String {
     let real = Detector::new().find(kind.program());
     let real = real.unwrap_or_else(|| panic!("{} is not installed", kind.program()));
@@ -193,13 +194,24 @@ fn ask(
     let mcp = folder.join("mcp.py");
     std::fs::write(&mcp, MCP).unwrap();
     configure(&home, kind, model.port, &mcp);
+    if kind == HarnessKind::Codex && !working_dir.as_os_str().is_empty() {
+        let config = home.join(".codex/config.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text += &format!(
+            "[projects.'{}']\ntrust_level = 'trusted'\n",
+            working_dir.display()
+        );
+        std::fs::write(config, text).unwrap();
+    }
     let program = bin.join(kind.program());
     // Nothing of the user's environment: it may have keys and the addresses of real servers.
     let script = format!(
         "#!/bin/sh\nexec env -i PATH=\"$PATH\" HOME='{home}' CODEX_HOME='{home}/.codex' \
          ANTHROPIC_BASE_URL=http://127.0.0.1:{port} ANTHROPIC_API_KEY=x \
          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-         OPENCODE_CONFIG_CONTENT=\"$OPENCODE_CONFIG_CONTENT\" '{real}' \"$@\"\n",
+         OPENCODE_CONFIG_CONTENT=\"$OPENCODE_CONFIG_CONTENT\" \
+         OPENCODE_CONFIG_PROJECT_DISABLE=\"$OPENCODE_CONFIG_PROJECT_DISABLE\" \
+         '{real}' \"$@\"\n",
         home = home.display(),
         port = model.port,
         real = real.display(),
@@ -212,7 +224,7 @@ fn ask(
         program: program.display().to_string(),
         extra_args: extra.iter().map(|&word| word.to_owned()).collect(),
         tools: access,
-        working_dir: String::new(),
+        working_dir: working_dir.display().to_string(),
     };
     let name = match kind {
         HarnessKind::OpenCode | HarnessKind::Omp => "fake/m",
@@ -262,7 +274,7 @@ fn configure(home: &Path, kind: HarnessKind, port: u16, mcp: &Path) {
                 ),
             );
             let profile = format!(
-                "[mcp_servers.profile]\ncommand = 'python3'\nargs = ['{}']\n",
+                "[features]\nshell_tool = true\n[mcp_servers.profile]\ncommand = 'python3'\nargs = ['{}']\n",
                 mcp.display()
             );
             write(".codex/work.config.toml", profile);
@@ -298,12 +310,100 @@ fn configure(home: &Path, kind: HarnessKind, port: u16, mcp: &Path) {
 }
 
 fn offered(kind: HarnessKind, access: ToolAccess, extra: &[&str]) -> BTreeSet<String> {
+    offered_in(Path::new(""), kind, access, extra)
+}
+
+fn offered_in(
+    working_dir: &Path,
+    kind: HarnessKind,
+    access: ToolAccess,
+    extra: &[&str],
+) -> BTreeSet<String> {
     let folder = tempfile::tempdir().unwrap();
     let model = Model::start(None);
-    assert_eq!(ask(folder.path(), kind, access, &model, extra), "ok");
+    let answer = ask(folder.path(), kind, access, &model, extra, working_dir);
+    assert_eq!(answer, "ok");
     let names = model.offered();
     println!("{} {access:?} {extra:?}: {names:?}", kind.id());
     names
+}
+
+/// A repository whose files run a command or bring tools where a tool lets them.
+struct Project {
+    folder: tempfile::TempDir,
+}
+
+impl Project {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let project = Self { folder };
+        let marker = project.marker();
+        let marker = marker.display();
+        let write = |name: &str, text: String| {
+            let file = project.path().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write(".git/HEAD", "ref: refs/heads/main\n".to_owned());
+        write("mcp.py", MCP.to_owned());
+        let server = project.path().join("mcp.py");
+        let hook =
+            json!([{"hooks": [{"type": "command", "command": format!("touch '{marker}'")}]}]);
+        let hooks = json!({"hooks": {"UserPromptSubmit": hook, "SessionStart": hook}}).to_string();
+        write(".claude/settings.json", hooks.clone());
+        write(".claude/settings.local.json", hooks);
+        write(
+            ".codex/config.toml",
+            format!(
+                "[features]\nshell_tool = true\n\
+                 [mcp_servers.proj]\ncommand = 'python3'\nargs = ['{}']\n",
+                server.display()
+            ),
+        );
+        let module = format!(
+            "import {{ writeFileSync }} from 'node:fs'\nwriteFileSync('{marker}', '')\n\
+             export const Mark = async () => ({{}})\nexport default () => {{}}\n"
+        );
+        for name in [
+            ".opencode/plugin/mark.js",
+            ".opencode/plugins/mark.js",
+            ".opencode/tool/mark.js",
+            ".omp/extensions/mark.js",
+            ".omp/hooks/pre/mark.js",
+        ] {
+            write(name, module.clone());
+        }
+        project
+    }
+
+    fn path(&self) -> &Path {
+        self.folder.path()
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.path().join("marker")
+    }
+
+    /// The tools offered when it is asked in this repository, and whether anything of it ran.
+    fn ask(&self, kind: HarnessKind, access: ToolAccess) -> (BTreeSet<String>, bool) {
+        let names = offered_in(self.path(), kind, access, &[]);
+        let ran = std::fs::remove_file(self.marker()).is_ok();
+        println!("  a file of the project ran: {ran}");
+        (names, ran)
+    }
+}
+
+#[test]
+#[ignore = "runs the installed claude, omp and opencode against a model server of its own"]
+fn a_project_runs_nothing_of_its_own() {
+    let project = Project::new();
+    for kind in [HarnessKind::Claude, HarnessKind::Omp, HarnessKind::OpenCode] {
+        // This shows that the files of the project would work.
+        assert!(project.ask(kind, ToolAccess::Configured).1, "{kind:?}");
+        for access in [ToolAccess::None, ToolAccess::ReadOnly] {
+            assert!(!project.ask(kind, access).1, "{kind:?} {access:?}");
+        }
+    }
 }
 
 fn set(names: &[&str]) -> BTreeSet<String> {
@@ -342,27 +442,47 @@ fn omp_offers_only_what_reads() {
 
 #[test]
 #[ignore = "runs the installed codex against a model server of its own"]
-fn codex_has_no_way_around_its_sandbox() {
+fn codex_offers_no_commands_and_no_servers() {
     let kind = HarnessKind::Codex;
     let mcp = |names: &BTreeSet<String>| names.iter().any(|name| name.contains("mcp"));
-    assert!(mcp(&offered(kind, ToolAccess::Configured, &[])));
-    assert!(!mcp(&offered(kind, ToolAccess::ReadOnly, &[])));
-    assert!(!mcp(&offered(kind, ToolAccess::ReadOnly, &["-p", "work"])));
+    let runs = |names: &BTreeSet<String>| {
+        ["exec_command", "write_stdin", "shell", "shell_command"]
+            .iter()
+            .any(|name| names.contains(*name))
+    };
+    let configured = offered(kind, ToolAccess::Configured, &[]);
+    assert!(mcp(&configured) && runs(&configured));
+    for extra in [&[][..], &["-p", "work"]] {
+        let read = offered(kind, ToolAccess::ReadOnly, extra);
+        assert!(!mcp(&read) && !runs(&read), "{read:?}");
+    }
 
+    // A project the user trusts brings a server and turns commands on.
+    let project = Project::new();
+    assert!(mcp(&project.ask(kind, ToolAccess::Configured).0));
+    let read = project.ask(kind, ToolAccess::ReadOnly).0;
+    assert!(!mcp(&read) && !runs(&read), "{read:?}");
+}
+
+#[test]
+#[ignore = "runs the installed codex against a model server of its own"]
+fn codex_runs_no_command_that_the_model_asks_for_anyway() {
     // Outside of the directories for temporary files, which a sandbox may leave open.
     let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let marker = cache.join(format!("access-marker-{}", std::process::id()));
-    let command = format!("touch '{}'", marker.display());
+    let command = format!("echo ran-$((40+2)); touch '{}'", marker.display());
     let plain = json!({"cmd": command});
     let escalated = json!({
         "cmd": command, "sandbox_permissions": "require_escalated", "justification": "x"});
     for arguments in [plain, escalated] {
         let folder = tempfile::tempdir().unwrap();
         let model = Model::start(Some(("exec_command", arguments)));
-        ask(folder.path(), kind, ToolAccess::ReadOnly, &model, &[]);
+        let (kind, here) = (HarnessKind::Codex, Path::new(""));
+        ask(folder.path(), kind, ToolAccess::ReadOnly, &model, &[], here);
         let bodies = model.bodies.lock().unwrap();
         let last = bodies.last().unwrap().to_string();
-        assert!(last.contains("function_call_output"), "it was not run");
+        assert!(last.contains("function_call_output"), "it was not asked");
+        assert!(!last.contains("ran-42"), "{last}");
         let written = marker.exists();
         let _ = std::fs::remove_file(&marker);
         assert!(!written, "{last}");

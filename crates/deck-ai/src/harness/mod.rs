@@ -246,9 +246,13 @@ fn arguments(
             ]);
             add(&["--verbose", "--no-session-persistence"]);
             match access {
-                NoTools => add(&["--tools=", "--strict-mcp-config"]),
-                ReadOnly => add(&["--tools=Read,Glob,Grep", "--strict-mcp-config"]),
+                NoTools => add(&["--tools="]),
+                ReadOnly => add(&["--tools=Read,Glob,Grep"]),
                 Configured => {}
+            }
+            if access != Configured {
+                // Hooks of a project run commands, whatever the tools are.
+                add(&["--strict-mcp-config", "--setting-sources=user"]);
             }
             if !model.is_empty() {
                 add(&["--model", model]);
@@ -295,6 +299,10 @@ fn arguments(
                 (ReadOnly, true) => add(&["--no-tools", "--tools=read,grep,glob"]),
                 (ReadOnly, false) => add(&["--tools", "read,grep,find,ls", "--no-mcp"]),
                 (Configured, _) => {}
+            }
+            if !is_omp && access != Configured {
+                // Extensions of a project are programs. omp loads none without tools.
+                add(&["--no-approve"]);
             }
             if !model.is_empty() {
                 add(&["--model", model]);
@@ -501,11 +509,29 @@ impl Harness {
     /// The access it gets, unless it cannot be held to what the settings say.
     fn access(&self) -> Result<ToolAccess, AiError> {
         let kind = self.config.harness;
-        kind.effective_access(self.config.tools)
-            .ok_or_else(|| AiError::NotRestrictable {
+        let access =
+            kind.effective_access(self.config.tools)
+                .ok_or_else(|| AiError::NotRestrictable {
+                    provider: self.runner.name.clone(),
+                    note: kind.access_note(self.config.tools).to_owned(),
+                })?;
+        if kind == HarnessKind::Codex
+            && access != ToolAccess::Configured
+            && let Some(option) = access::codex_moves(&self.config.extra_args)
+        {
+            let instead = match option {
+                "--cd" | "-C" => "Remove it and set the working directory of this provider",
+                _ => "Remove it",
+            };
+            return Err(AiError::InvalidConfig {
                 provider: self.runner.name.clone(),
-                note: kind.access_note(self.config.tools).to_owned(),
-            })
+                reason: format!(
+                    "Codex cannot be limited to reading with the argument {option}. {instead}, or \
+                     choose Tool's settings under Permissions"
+                ),
+            });
+        }
+        Ok(access)
     }
 }
 
@@ -652,7 +678,13 @@ impl Provider for Harness {
             }
             _ => None,
         };
-        let env = env.map(|config| (access::OPENCODE_CONFIG, config));
+        // The variable is there only for a level that has limits.
+        let env = env.map(|config| {
+            let without = access::OPENCODE_NO_PROJECT.map(|name| (name, "1".to_owned()));
+            [(access::OPENCODE_CONFIG, config)]
+                .into_iter()
+                .chain(without)
+        });
         let model = request.model().unwrap_or(&self.model);
         if model.starts_with('-') {
             return Err(AiError::InvalidRequest(format!("{model:?} is not a model")));
@@ -690,7 +722,7 @@ impl Provider for Harness {
         runner.chat(
             path,
             args,
-            env.into_iter().collect(),
+            env.into_iter().flatten().collect(),
             Some(prompt),
             kind.output_format(),
             system_file,
@@ -857,20 +889,25 @@ mod tests {
         assert_eq!(
             args(Claude, read, "opus"),
             "-p --output-format stream-json --include-partial-messages --verbose \
-             --no-session-persistence --tools=Read,Glob,Grep --strict-mcp-config --model opus \
-             --system-prompt-file=/s.md --extra"
+             --no-session-persistence --tools=Read,Glob,Grep --strict-mcp-config \
+             --setting-sources=user --model opus --system-prompt-file=/s.md --extra"
         );
+        let none = args(Claude, ToolAccess::None, "");
+        assert!(none.contains("--tools= --strict-mcp-config --setting-sources=user"));
         assert!(!args(Claude, ToolAccess::Configured, "").contains("--tools"));
         assert_eq!(
             args(Codex, read, ""),
             "exec --json --ephemeral --skip-git-repo-check --color never --sandbox read-only \
-             --ignore-rules -c approval_policy=never --disable apps --disable plugins \
+             --ignore-rules -c approval_policy=never --disable shell_tool \
+             --disable apps --disable plugins --disable multi_agent --disable multi_agent_v2 \
+             --disable image_generation \
              -c mcp_servers={'a.b'={enabled=false}} --extra -"
         );
         assert_eq!(
             args(Omp, ToolAccess::None, ""),
             "-p --mode json --no-session --no-title --no-tools --append-system-prompt /s.md --extra"
         );
+        assert!(args(Pi, read, "").contains("--no-mcp --no-approve"));
         assert_eq!(
             args(OpenCode, read, "a/b"),
             "run --format json --archived --thinking --standalone --agent rizzy-deck-read-only \
@@ -885,6 +922,10 @@ mod tests {
             let args = args(kind, ToolAccess::Configured, "m");
             assert!(!args.contains("yolo") && !args.contains("auto"), "{args}");
             assert!(!args.contains("mcp") && !args.contains("--agent"), "{args}");
+            assert!(
+                !args.contains("--disable") && !args.contains("sources"),
+                "{args}"
+            );
         }
     }
 

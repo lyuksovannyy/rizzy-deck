@@ -1056,7 +1056,7 @@ fn permissions_offer_only_what_the_tool_can_keep(cx: &mut TestAppContext) {
     };
     assert_eq!(first(cx, "claude"), deck_ai::ToolAccess::None);
     assert!(!fixture.shows(cx, "error"));
-    // Its models can always run a program in the sandbox, so "No tools" is not offered.
+    // Some of its tools have no switch, so "No tools" is not offered.
     assert_eq!(first(cx, "codex"), deck_ai::ToolAccess::ReadOnly);
     assert!(!fixture.shows(cx, "error"));
 
