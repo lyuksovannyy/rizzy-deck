@@ -1,12 +1,14 @@
 //! What to record besides the picture of the scene: sound, and single sources. Saved as JSON.
 
+use crate::encoder::AudioFileFormat;
 use crate::error::RecorderError;
 use crate::manifest::{Person, TrackKind, TrackSource};
+use crate::naming::sanitize;
 use crate::pacing::FrameRate;
 use crate::scene::SourceSpec;
 use deck_core::media::{SourceId, SourceKind};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const fn yes() -> bool {
     true
@@ -127,7 +129,7 @@ impl IsoSource {
     }
 
     /// Whether both record the same thing, whatever they are called.
-    pub(crate) fn same_media(&self, other: &Self) -> bool {
+    pub fn same_media(&self, other: &Self) -> bool {
         match (&self.media, &other.media) {
             (
                 IsoMedia::Video { source, audio, .. },
@@ -136,7 +138,7 @@ impl IsoSource {
                     audio: other_audio,
                     ..
                 },
-            ) => source == other_source && audio == other_audio,
+            ) => source.is_same(other_source) && audio == other_audio,
             (a, b) => a == b,
         }
     }
@@ -158,6 +160,17 @@ impl IsoSource {
                 *kind == SourceKind::DiscordUserAudio || source.as_str().starts_with("discord:")
             }
         }
+    }
+
+    /// Where its file is in the folder of a recording, unless that name is taken there. The format is that
+    /// of files with sound alone.
+    pub fn file_path(&self, sounds: AudioFileFormat) -> PathBuf {
+        let extension = match &self.media {
+            IsoMedia::Video { .. } => "mkv",
+            IsoMedia::Audio { .. } => sounds.extension(),
+        };
+        let name = format!("{}.{extension}", self.kind().file_stem());
+        Path::new(&sanitize(&self.name)).join(name)
     }
 
     /// What its file will be.
@@ -248,6 +261,27 @@ pub enum RecorderMode {
     Split,
 }
 
+/// What split mode records without being chosen one by one, also of what appears later. The application
+/// looks what there is, and gives it to
+/// [`RecorderHandle::set_matched`](crate::RecorderHandle::set_matched).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitRules {
+    /// Every screen.
+    pub screens: bool,
+    /// Every window of these applications.
+    pub windows_of: Vec<String>,
+    /// Every application that plays something.
+    pub apps: bool,
+}
+
+impl SplitRules {
+    /// Whether they add anything.
+    pub const fn is_any(&self) -> bool {
+        self.screens || self.apps || !self.windows_of.is_empty()
+    }
+}
+
 /// What split mode records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -256,6 +290,8 @@ pub struct SplitSetup {
     pub sources: Vec<IsoSource>,
     /// The frame rate of every video that has none of its own.
     pub fps: FrameRate,
+    /// What is recorded besides the sources.
+    pub rules: SplitRules,
 }
 
 impl Default for SplitSetup {
@@ -263,6 +299,7 @@ impl Default for SplitSetup {
         Self {
             sources: Vec::new(),
             fps: FrameRate::FPS_60,
+            rules: SplitRules::default(),
         }
     }
 }
@@ -324,7 +361,10 @@ impl RecordingSetup {
 
     /// Whether a recording in this mode may get sources later that nobody selected.
     pub(crate) fn expects_people(&self, mode: RecorderMode) -> bool {
-        mode == RecorderMode::Standard && self.call.is_any()
+        match mode {
+            RecorderMode::Standard => self.call.is_any(),
+            RecorderMode::Split => self.split.rules.is_any(),
+        }
     }
 
     /// Saves it. A crash leaves the old file or the new one.
@@ -350,6 +390,21 @@ mod tests {
         assert!(IsoSource::audio("Ann", "discord:7:stream", SourceKind::AppAudio).is_of_call());
         assert!(!IsoSource::video("Left", screen).is_of_call());
         assert!(!IsoSource::audio("Me", "mic", SourceKind::Microphone).is_of_call());
+    }
+
+    #[test]
+    fn a_window_stays_the_same_with_another_title() {
+        let window = |id: &str, title: &str| {
+            let (id, title) = (id.into(), title.into());
+            IsoSource::video("Window", SourceSpec::Window { id, title })
+        };
+        assert!(window("7", "Inbox").same_media(&window("7", "Inbox (1)")));
+        assert!(!window("7", "Inbox").same_media(&window("8", "Inbox")));
+        let sound = IsoSource::audio("Fire: fox", "a", SourceKind::AppAudio);
+        let path = sound.file_path(AudioFileFormat::Flac);
+        assert_eq!(path, Path::new("Fire_ fox/stream audio.flac"));
+        let path = window("7", "Inbox").file_path(AudioFileFormat::Flac);
+        assert_eq!(path, Path::new("Window/stream.mkv"));
     }
 
     #[test]
@@ -386,6 +441,10 @@ mod tests {
                     SourceSpec::Display { id: "a".into() },
                 )],
                 fps: FrameRate::whole(120),
+                rules: SplitRules {
+                    windows_of: vec!["Firefox".into()],
+                    ..SplitRules::default()
+                },
             },
         };
         setup.save(&path).unwrap();
@@ -468,6 +527,8 @@ mod tests {
         let split = setup.sources_in(RecorderMode::Split, &of("ben"));
         assert_eq!(split, [screen]);
         assert!(!setup.expects_people(RecorderMode::Split));
+        setup.split.rules.apps = true;
+        assert!(setup.expects_people(RecorderMode::Split));
         assert_eq!(setup.sources_in(RecorderMode::Standard, &[]), of("ann"));
         // A file from before there were modes.
         let old = serde_json::json!({ "audio": [], "sources": [], "call": CallRule::NOBODY });

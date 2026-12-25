@@ -83,7 +83,8 @@ pub struct TrackState {
 pub struct RecorderState {
     /// What it is doing.
     pub phase: Phase,
-    /// Whether the recording has nothing yet: it waits for somebody in a call.
+    /// Whether the recording has nothing yet: it waits for somebody in a call, or in split mode for
+    /// something that its rules are about.
     pub waits_for_call: bool,
     /// How the running recording records. The setup can say something else already, for the next one.
     pub mode: RecorderMode,

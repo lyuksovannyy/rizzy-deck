@@ -347,6 +347,14 @@ impl SourceSpec {
         )
     }
 
+    /// Whether both are the same source. A window stays the same when its title changes.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Window { id, .. }, Self::Window { id: other, .. }) => id == other,
+            _ => self == other,
+        }
+    }
+
     /// The Discord user it belongs to.
     pub fn user_id(&self) -> Option<&str> {
         match self {

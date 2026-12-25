@@ -184,7 +184,8 @@ pub use recorder::{
 pub use scene::*;
 pub use settings::{Container, RecorderSettings, ReplayStorage};
 pub use setup::{
-    AudioTrackSpec, CallRule, IsoMedia, IsoSource, RecorderMode, RecordingSetup, SplitSetup,
+    AudioTrackSpec, CallRule, IsoMedia, IsoSource, RecorderMode, RecordingSetup, SplitRules,
+    SplitSetup,
 };
 pub use source::{AudioStream, NoSources, SourceEnd, SourceGuard, SourceProvider, VideoStream};
 pub use timeline::Timeline;

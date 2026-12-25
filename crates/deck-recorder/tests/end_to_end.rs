@@ -570,6 +570,7 @@ fn split_mode_records_every_source_apart() {
             IsoSource::audio("Nobody", "missing", SourceKind::AppAudio),
         ],
         fps: FrameRate::FPS_60,
+        ..SplitSetup::default()
     };
     let studio = studio(
         RecordingSetup {

@@ -122,6 +122,7 @@ enum Request {
     Calls(bool),
     Call(Option<CallInfo>),
     People(Vec<ParticipantState>),
+    Matched(Vec<IsoSource>),
     SaveScenes,
     Encoders(VideoCodec, ReplyTo<Vec<Encoder>>),
     /// The thread with this number has done its work.
@@ -272,6 +273,7 @@ impl Recorder {
             call: None,
             roster: Roster::default(),
             people: Vec::new(),
+            matched: Vec::new(),
             recording: None,
             replay: None,
             finishing: Vec::new(),
@@ -548,6 +550,12 @@ impl RecorderHandle {
         self.send(Request::People(people));
     }
 
+    /// Says what [`SplitSetup::rules`](crate::SplitSetup::rules) add to the sources of split mode now.
+    /// Call it on every change; a running recording gets what is new, and goes on with what is gone.
+    pub fn set_matched(&self, sources: Vec<IsoSource>) {
+        self.send(Request::Matched(sources));
+    }
+
     /// All scenes.
     pub fn scenes(&self) -> SceneCollection {
         self.shared.scenes.lock().clone()
@@ -702,6 +710,8 @@ struct Control {
     roster: Roster,
     /// What can be recorded of the people in the call now.
     people: Vec<IsoSource>,
+    /// What the rules of split mode add now.
+    matched: Vec<IsoSource>,
     recording: Option<Running>,
     replay: Option<Running>,
     /// Threads that complete recordings and save replays.
@@ -844,6 +854,12 @@ impl Control {
                     }
                 }
             }
+            Request::Matched(sources) => {
+                if self.matched != sources {
+                    self.matched = sources;
+                    self.follow_sources();
+                }
+            }
             Request::SaveScenes => {
                 let scenes = self.shared.scenes.lock().clone();
                 let result = save(&self.scenes_file, |file| scenes.save(file));
@@ -879,13 +895,22 @@ impl Control {
     /// call adds.
     fn sources_in(&self, mode: RecorderMode) -> Vec<IsoSource> {
         let mut sources = self.setup.sources_in(mode, &self.people);
+        if mode == RecorderMode::Split && self.setup.split.rules.is_any() {
+            for source in &self.matched {
+                if !sources.iter().any(|other| other.same_media(source)) {
+                    sources.push(source.clone());
+                }
+            }
+        }
         sources.retain(|source| self.has_calls || !source.is_of_call());
         sources
     }
 
-    /// Whether a recording that is started now may wait for people to come.
+    /// Whether a recording that is started now may wait for people to come, or for what the rules of
+    /// split mode are about.
     fn expects_people(&self) -> bool {
-        self.has_calls && self.setup.expects_people(self.setup.mode)
+        let is_split = self.setup.mode == RecorderMode::Split;
+        (is_split || self.has_calls) && self.setup.expects_people(self.setup.mode)
     }
 
     /// The same for what is started now.
