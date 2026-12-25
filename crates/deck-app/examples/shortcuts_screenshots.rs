@@ -10,7 +10,9 @@
 
 use deck_core::accent::Accent;
 use deck_core::command::Command;
-use deck_core::settings::{Appearance, Theme};
+use deck_core::fs::FsError;
+use deck_core::settings::{Appearance, SettingsError, Theme};
+use deck_core::toml;
 use deck_hotkeys::{
     BackendAttempt, BackendKind, BackendStatus, BindingState, HotkeyError, HotkeyStatus,
 };
@@ -235,15 +237,23 @@ fn usual(studio: &mut Studio) -> Result<()> {
 
 fn unavailable(studio: &mut Studio) -> Result<()> {
     studio.page("shortcuts-unavailable", WINDOW, |_, _, _| {})?;
-    let error = "cannot read /home/you/.config/rizzy-deck/settings.toml: permission denied";
-    let error = std::io::Error::other(error);
-    let window = studio
-        .cx
-        .open_window(size(px(520.0), px(320.0)), |window, cx| {
-            let view = cx.new(|cx| ProblemView::new(Problem::settings(&error), window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
-        })?;
-    studio.shoot("startup-problem", window.into())
+    let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let file = "/home/you/.config/rizzy-deck/settings.toml";
+    let unreadable = FsError::Read {
+        path: file.into(),
+        source: refused(),
+    };
+    studio.problem("startup-problem", &unreadable.into())?;
+    let damage = toml::from_str::<toml::Table>("x = [").unwrap_err();
+    let damaged = SettingsError::Damaged {
+        damage: Box::new(FsError::ParseToml {
+            path: file.into(),
+            line: Some(1),
+            source: Box::new(damage),
+        }),
+        source: refused(),
+    };
+    studio.problem("startup-damaged", &damaged)
 }
 
 /// What a Wayland desktop reports, with or without access to the input devices.
@@ -310,6 +320,16 @@ struct Studio {
 }
 
 impl Studio {
+    /// The window of an application that cannot start.
+    fn problem(&mut self, name: &str, error: &SettingsError) -> Result<()> {
+        let bounds = size(px(520.0), px(360.0));
+        let window = self.cx.open_window(bounds, |window, cx| {
+            let view = cx.new(|cx| ProblemView::new(Problem::settings(error), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })?;
+        self.shoot(name, window.into())
+    }
+
     fn wear(&mut self, theme: Theme, accent: Accent, ui_scale: f64) -> Result<()> {
         self.headless.services.settings.set(&Appearance {
             theme,

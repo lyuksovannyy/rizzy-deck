@@ -12,15 +12,16 @@ use crate::ui::EmptyState;
 use crate::{bridge, logging};
 use deck_core::flume;
 use deck_core::paths::Paths;
-use deck_core::settings::SettingsStore;
+use deck_core::settings::{SettingsError, SettingsStore};
 use gpui_kit::base::Root;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
+use std::ffi::OsString;
 
 /// The size of the window, in design pixels.
-const SIZE: (f32, f32) = (520.0, 320.0);
+const SIZE: (f32, f32) = (520.0, 360.0);
 
 /// Why the application does not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,8 +33,17 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// The settings file is there but cannot be read.
-    pub fn settings(error: &dyn std::error::Error) -> Self {
+    /// The settings file is there but cannot be used.
+    pub fn settings(error: &SettingsError) -> Self {
+        if matches!(error, SettingsError::Damaged { .. }) {
+            return Self::new(
+                "The settings file is damaged",
+                error,
+                "Your settings are still in that file and were not changed. Repair it, or allow \
+                 writing to its folder: rizzy-deck then keeps it under another name and starts \
+                 with the defaults.",
+            );
+        }
         Self::new(
             "The settings cannot be read",
             error,
@@ -69,11 +79,15 @@ impl Problem {
 }
 
 /// Shows the problem until the user closes the window. `instance` answers other processes in the
-/// meantime. Without a display there is only the log and the error output.
+/// meantime. Without a display there is only the log and the error output, and it returns at once.
 pub(crate) fn show(problem: Problem, instance: Option<Instance>) {
     log::error!("{}: {}", problem.title, problem.text);
     if !logging::is_installed() {
         eprintln!("rizzy-deck: {}: {}", problem.title, problem.text);
+    }
+    if !has_display(|name| std::env::var_os(name)) {
+        log::info!("there is no display to show this on");
+        return;
     }
     let (asked, commands) = flume::unbounded();
     if let Some(instance) = &instance {
@@ -126,6 +140,20 @@ pub(crate) fn show(problem: Problem, instance: Option<Instance>) {
             })
             .detach();
         });
+}
+
+/// Whether a window can be seen, which GPUI does not tell: without a display server it opens
+/// windows that nobody sees, and so nobody could close this one. The conditions are its own.
+#[cfg(target_os = "linux")]
+fn has_display(variable: impl Fn(&str) -> Option<OsString>) -> bool {
+    let is_set = |name| variable(name).is_some_and(|value| !value.is_empty());
+    variable("GPUI_HEADLESS").is_none() && (is_set("WAYLAND_DISPLAY") || is_set("DISPLAY"))
+}
+
+/// Windows and macOS have no such mode.
+#[cfg(not(target_os = "linux"))]
+fn has_display(_: impl Fn(&str) -> Option<OsString>) -> bool {
+    true
 }
 
 /// What the window needs: the theme, over default settings that are never written.
@@ -215,6 +243,42 @@ mod tests {
     use core::prelude::v1::test;
     use gpui_kit::test::TestWindowExt as _;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_display_is_what_gpui_would_connect_to() {
+        let has = |set: &[(&str, &str)]| {
+            has_display(|name| {
+                let found = set.iter().find(|(known, _)| *known == name);
+                found.map(|(_, value)| value.into())
+            })
+        };
+        assert!(has(&[("WAYLAND_DISPLAY", "wayland-0")]));
+        assert!(has(&[("WAYLAND_DISPLAY", ""), ("DISPLAY", ":0")]));
+        assert!(!has(&[]));
+        assert!(!has(&[("WAYLAND_DISPLAY", ""), ("DISPLAY", "")]));
+        assert!(!has(&[("DISPLAY", ":0"), ("GPUI_HEADLESS", "1")]));
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_called_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.toml");
+        std::fs::write(&file, "x = [").unwrap();
+        let damage = deck_core::fs::load_toml::<deck_core::toml::Table>(&file).unwrap_err();
+        let problem = Problem::settings(&SettingsError::Damaged {
+            damage: Box::new(damage),
+            source: std::io::ErrorKind::PermissionDenied.into(),
+        });
+        assert_eq!(problem.title, "The settings file is damaged");
+        let text = &problem.text;
+        assert!(
+            text.contains(&format!("{} is not valid", file.display())),
+            "{text}"
+        );
+        assert!(text.contains("allow writing to its folder"), "{text}");
+        assert!(!text.contains("readable"), "{text}");
+    }
+
     #[gpui_kit::test]
     fn the_window_says_which_file_and_why(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -227,7 +291,7 @@ mod tests {
         assert!(problem.text.contains("settings.toml"), "{problem:?}");
 
         cx.update(install);
-        let window = cx.open_window(size(px(520.0), px(320.0)), |window, cx| {
+        let window = cx.open_window(size(px(520.0), px(360.0)), |window, cx| {
             let view = cx.new(|cx| ProblemView::new(problem.clone(), window, cx));
             Root::new(view, window, cx)
         });
