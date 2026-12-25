@@ -7,14 +7,14 @@
 use super::{Backend, Remainder};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
+use deck_core::injected;
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
-    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGRequestPostEventAccess,
-    CGScrollEventUnit,
+    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
 };
 use objc2_foundation::NSPoint;
 use std::time::{Duration, Instant};
@@ -52,15 +52,14 @@ struct Click {
 }
 
 impl CgEventBackend {
-    /// Asks for the permission if it is missing, and fails until it is there.
+    /// Fails until the user has given the permission. Does not ask for it, because this runs when
+    /// the application starts, and there is no telling then what it is for.
     pub fn new() -> Result<Self> {
         if !CGPreflightPostEventAccess() {
-            // Shows the dialog of the system and lists the app in the settings.
-            CGRequestPostEventAccess();
             return Err(InputError::Permission {
-                what: "sending input to other applications".into(),
-                fix: "Allow Rizzy Deck under System Settings > Privacy & Security > \
-                      Accessibility, then start it again"
+                what: "pressing keys and buttons in other applications, which macros do".into(),
+                fix: "Allow Rizzy Deck in System Settings > Privacy & Security > Accessibility. \
+                      If macros still do nothing after a few seconds, start it again"
                     .into(),
             });
         }
@@ -97,7 +96,7 @@ impl CgEventBackend {
         // Other flags mark arrows and the number pad, and have to stay.
         let others = CGEvent::flags(Some(event)).0 & !modifiers;
         CGEvent::set_flags(Some(event), CGEventFlags(others | self.flags().0));
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+        send(event);
     }
 
     fn mouse_event(&self, kind: CGEventType, place: CGPoint, button: MouseButton) -> Result<Event> {
@@ -142,13 +141,24 @@ impl CgEventBackend {
             )
             .and_then(|event| event.CGEvent())
             .ok_or_else(|| InputError::service("macOS", "it made no media key event"))?;
-            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            send(&event);
             Ok(())
         })
     }
 }
 
 type Event = CFRetained<CGEvent>;
+
+/// Posts an event with the mark by which our own shortcuts tell it from the user's input.
+fn send(event: &CGEvent) {
+    mark(event);
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+}
+
+fn mark(event: &CGEvent) {
+    let marker = injected::MARKER as i64;
+    CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, marker);
+}
 
 fn source() -> Option<CFRetained<CGEventSource>> {
     CGEventSource::new(CGEventSourceStateID::HIDSystemState)
@@ -203,6 +213,8 @@ impl Backend for CgEventBackend {
             key,
         })?;
         let event = key_event(code, down)?;
+        // A registered shortcut arrives without the mark.
+        injected::note_key(key, down);
         if key.as_modifier().is_some() {
             // The event of a modifier has the state after it.
             self.modifiers.retain(|held| *held != key);
@@ -328,6 +340,16 @@ impl Backend for CgEventBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_carry_the_mark() {
+        // Made and never posted.
+        let event = key_event(0, true).unwrap();
+        mark(&event);
+        let field = CGEventField::EventSourceUserData;
+        let marked = CGEvent::integer_value_field(Some(&event), field);
+        assert_eq!(usize::try_from(marked), Ok(injected::MARKER));
+    }
 
     #[test]
     fn text_is_split_for_events() {

@@ -73,7 +73,7 @@ fn keyboard(vk: u16, scan: u16, flags: u32) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: deck_core::injected::MARKER,
             },
         },
     }
@@ -90,7 +90,7 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
                 mouseData: data as u32,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: deck_core::injected::MARKER,
             },
         },
     }

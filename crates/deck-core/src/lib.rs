@@ -41,6 +41,7 @@ pub mod color;
 pub mod command;
 pub mod fs;
 pub mod fuzzy;
+pub mod injected;
 pub mod keys;
 pub mod media;
 pub mod paths;

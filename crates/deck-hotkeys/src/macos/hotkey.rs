@@ -8,7 +8,8 @@ use crate::hub::{Backend, Hub};
 use crate::router::{BackendState, Binding};
 use crate::types::{BackendStatus, is_observed_only};
 use crate::{BackendKind, HotkeyError};
-use deck_core::keys::Modifiers;
+use deck_core::injected;
+use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::PlatformError;
 use deck_core::shortcut::Shortcut;
 use parking_lot::Mutex;
@@ -24,6 +25,9 @@ const SIGNATURE: u32 = ffi::code(*b"rzdk");
 struct Registered {
     token: u64,
     id: u32,
+    key: Option<Key>,
+    /// The user holds it, so its release counts.
+    down: bool,
     hotkey: ffi::EventHotKeyRef,
 }
 
@@ -216,10 +220,16 @@ impl Shared {
         }
     }
 
-    fn token_of(&self, id: u32) -> Option<u64> {
-        let carbon = self.carbon.lock();
-        let hotkey = carbon.hotkeys.iter().find(|hotkey| hotkey.id == id);
-        hotkey.map(|hotkey| hotkey.token)
+    /// The binding that a press or release is for. `None` if it is not ours, or not the user's:
+    /// Carbon does not say that a key was simulated, so a macro would start other macros.
+    fn token_of(&self, id: u32, down: bool) -> Option<u64> {
+        let mut carbon = self.carbon.lock();
+        let hotkey = carbon.hotkeys.iter_mut().find(|hotkey| hotkey.id == id)?;
+        if down && hotkey.key.is_some_and(injected::was_key_simulated) {
+            return None;
+        }
+        let was_down = std::mem::replace(&mut hotkey.down, down);
+        (down || was_down).then_some(hotkey.token)
     }
 }
 
@@ -249,6 +259,8 @@ fn register(binding: &Binding, id: u32) -> Result<Registered, String> {
         ffi::noErr => Ok(Registered {
             token: binding.token,
             id,
+            key: binding.shortcut.key(),
+            down: false,
             hotkey,
         }),
         ffi::eventHotKeyExistsErr => Err("This shortcut is already taken.".to_owned()),
@@ -280,8 +292,8 @@ unsafe extern "C" fn on_event(
     if status != ffi::noErr || id.signature != SIGNATURE {
         return ffi::eventNotHandledErr;
     }
-    if let Some(token) = shared.token_of(id.id) {
-        let down = kind == ffi::kEventHotKeyPressed;
+    let down = kind == ffi::kEventHotKeyPressed;
+    if let Some(token) = shared.token_of(id.id, down) {
         shared.hub.input(KIND, token, down, Instant::now());
     }
     ffi::noErr
