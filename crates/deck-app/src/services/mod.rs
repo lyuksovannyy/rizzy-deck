@@ -7,7 +7,8 @@
 //! [`Services::start`] starts the back ends in the background, in this order, and
 //! [`Services::shutdown`] stops them in the reverse order:
 //!
-//! 1. [`Routing`]: the virtual devices, which the mixer plays into,
+//! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays
+//!    into,
 //! 2. [`Soundpad`], whose player is a source of the mixer, then [`Audio`],
 //! 3. [`Media`]: the screens and Discord, then [`Recorder`], then [`VirtualCamera`],
 //! 4. [`Input`], then [`Macros`], which press keys through it,
@@ -20,8 +21,10 @@
 mod ai;
 mod audio;
 mod camera;
+pub mod deliver;
 mod diagnostics;
 mod discord_channels;
+mod emoji;
 mod extensions;
 mod finder;
 pub mod headless;
@@ -51,12 +54,14 @@ pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
 };
 pub(crate) use deck_core::text::sentence;
+pub use deliver::Delivery;
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
+pub use emoji::{Emoji, EmojiSettings, StyleRows};
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
-pub use input::{Copier, Input, InputServiceError, InputSettings};
+pub use input::{Copier, Input, InputServiceError, InputSettings, Paster};
 pub use keybindings::{Binding, Bindings, Keybindings};
 pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
@@ -80,6 +85,7 @@ pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
 use crate::cli::RemoteCommand;
+use crate::emoji::EmojiStart;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
@@ -109,6 +115,8 @@ pub enum Request {
     ShowPalette,
     /// Close the palette.
     HidePalette,
+    /// Open the emoji picker, or close it if it is open and nothing special was asked for.
+    ToggleEmoji(EmojiStart),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -170,6 +178,8 @@ pub struct Services {
     pub radial: Radial,
     /// Language models.
     pub ai: Ai,
+    /// The emojis that were picked.
+    pub emoji: Emoji,
     /// Extensions.
     pub extensions: Extensions,
     /// The search engine of the palette.
@@ -242,6 +252,7 @@ impl Services {
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
+            emoji: Emoji::new(&settings, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
@@ -314,6 +325,7 @@ impl Services {
             input,
             windows,
             clipboard,
+            paste,
             macros,
             radial,
             ai,
@@ -323,6 +335,14 @@ impl Services {
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
         }
+        match paste.map(|open| open()) {
+            Some(Ok(paster)) => self.input.set_paster(paster),
+            Some(Err(error)) => log::info!("pasting goes through the toolkit: {error}"),
+            None => {}
+        }
+        self.step(ServiceId::Emoji, |all| {
+            all.emoji.start(&all.paths, &all.lifecycle);
+        });
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
                 all.routing.start(&open, &all.paths, &all.lifecycle);
@@ -551,6 +571,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<InputSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
+        store.register::<EmojiSettings>();
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);

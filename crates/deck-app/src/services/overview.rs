@@ -205,6 +205,10 @@ impl Services {
                      tool such as claude or codex",
                 ),
             },
+            ServiceId::Emoji => {
+                self.emoji.status()?;
+                working("Emojis and symbols can be picked.")
+            }
             ServiceId::Extensions => {
                 self.extensions.host()?;
                 working("Extensions can be installed and run.")

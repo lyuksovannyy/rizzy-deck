@@ -5,7 +5,7 @@ use super::input::input_error;
 use super::macros::ThisComputer;
 use super::radial::RadialSystem;
 use super::{
-    CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem,
+    CameraBackend, CaptureBackend, Copier, Factory, GlobalKeys, InputSettings, MacroSystem, Paster,
     PluginKit, ServiceError, ServiceId, Services,
 };
 use crate::shell::APP_ID;
@@ -18,6 +18,10 @@ use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
 use deck_routing::RoutingBackend;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long an application gets to take a text that is pasted into it.
+const PASTE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How the desktop knows the application where it wants a name in reverse domain notation.
 const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
@@ -47,6 +51,8 @@ pub struct Backends {
     pub windows: Option<Factory<Box<dyn WindowWatcher>>>,
     /// Copies texts while none of our windows has the focus. Without it, the toolkit does it.
     pub clipboard: Option<Copier>,
+    /// Pastes texts while none of our windows has the focus. Without it, the toolkit does it.
+    pub paste: Option<Factory<Paster>>,
     /// The macro engine, and what it needs besides simulated keys.
     pub macros: Option<Arc<dyn MacroSystem>>,
     /// Radial menus, and what takes the mouse for them.
@@ -74,6 +80,7 @@ impl Backends {
             input: None,
             windows: None,
             clipboard: None,
+            paste: None,
             macros: None,
             radial: None,
             ai: None,
@@ -102,6 +109,13 @@ impl Backends {
         };
         let windows =
             || deck_input::open_watcher().map_err(|error| input_error(ServiceId::Windows, &error));
+        let paste = || {
+            deck_input::check_clipboard_without_focus()
+                .map_err(|error| input_error(ServiceId::Input, &error))?;
+            let paster: Paster =
+                Arc::new(|text, press| deck_input::paste_without_focus(text, PASTE_TIMEOUT, press));
+            Ok(paster)
+        };
         let routing = || {
             deck_routing::open_backend(deck_routing::DEFAULT_NAMESPACE)
                 .map_err(|error| ServiceError::unavailable(ServiceId::Routing, error))
@@ -139,6 +153,7 @@ impl Backends {
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),
             clipboard: Some(Arc::new(deck_input::copy_without_focus)),
+            paste: Some(Arc::new(paste)),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
             ai: Some(Arc::new(move || {

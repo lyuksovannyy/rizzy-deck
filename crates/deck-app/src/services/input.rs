@@ -65,6 +65,14 @@ pub enum InputServiceError {
 /// Copies a text without a focused window. [`InputError::Unsupported`] leaves it to the toolkit.
 pub type Copier = Arc<dyn Fn(&str) -> Result<(), InputError> + Send + Sync>;
 
+/// Pastes a text without a focused window, and then puts the old clipboard back. The function
+/// presses the paste shortcut. See [`deck_input::paste_without_focus`].
+pub type Paster = Arc<
+    dyn Fn(&str, &mut dyn FnMut() -> Result<(), InputError>) -> Result<(), InputError>
+        + Send
+        + Sync,
+>;
+
 type Job = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
 
 /// The input service. Clones share it; any thread may use it.
@@ -75,6 +83,7 @@ pub struct Input {
     focused: Arc<Mutex<Option<FocusedWindow>>>,
     focus_changes: Bus<Option<FocusedWindow>>,
     copier: Arc<Mutex<Option<Copier>>>,
+    paster: Arc<Mutex<Option<Paster>>>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     requests: Sender<Request>,
@@ -103,6 +112,7 @@ impl Input {
             focused: Arc::default(),
             focus_changes: Bus::new(),
             copier: Arc::default(),
+            paster: Arc::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             requests,
@@ -113,6 +123,17 @@ impl Input {
     /// Sets how [`Self::copy`] works.
     pub(super) fn set_copier(&self, copier: Copier) {
         *lock(&self.copier) = Some(copier);
+    }
+
+    /// Sets what [`Self::paster`] returns.
+    pub(super) fn set_paster(&self, paster: Paster) {
+        *lock(&self.paster) = Some(paster);
+    }
+
+    /// What pastes while none of our windows has the focus, on desktops where that is needed and
+    /// possible: Wayland with data control.
+    pub(super) fn paster(&self) -> Option<Paster> {
+        lock(&self.paster).clone()
     }
 
     /// Opens the simulator on the thread that uses it. Opening takes a moment, so this returns

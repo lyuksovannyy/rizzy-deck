@@ -56,6 +56,8 @@ services! {
     Ai = "AI",
     /// Calls, voices and streams from Discord.
     Discord = "Discord sources",
+    /// The emoji picker.
+    Emoji = "Emoji picker",
     /// Native Shell extensions.
     Extensions = "Extensions",
     /// The file with the settings.
