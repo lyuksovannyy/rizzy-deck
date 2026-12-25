@@ -3,17 +3,20 @@
 use super::discord;
 use super::master::{self, Master, MasterState, OpenEffects, stream_of};
 use super::meter::MeterView;
-use super::strip::{self, Strip, StripEvent, StripState, active_effects, source_name, sources};
+use super::strip::{
+    self, Strip, StripEvent, StripState, active_effects, input_icon, source_name, sources,
+};
 use super::widgets::{ask_name, report, text_button};
 use crate::bridge;
 use crate::services::{ChainTarget, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, icon};
 use deck_audio::{
-    ChannelConfig, ChannelId, Endpoint, Meters, MixId, MixerConfig, MixerHandle, SoloScope,
-    SourceConfig,
+    ChannelConfig, ChannelId, DeviceSelection, Endpoint, Meters, MixId, MixerConfig, MixerHandle,
+    SoloScope, SourceConfig,
 };
 use deck_sunbird::DiscordSource;
+use deck_sunbird::protocol::TapState;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -266,7 +269,7 @@ impl Channels {
 
     fn add_input(&mut self, name: &str, source: SourceConfig, cx: &mut Context<Self>) {
         let mut channel = ChannelConfig::new(name, source);
-        channel.icon = Some("mic".into());
+        channel.icon = Some(input_icon(&channel.source).into());
         self.add_channel(channel, cx);
     }
 
@@ -354,7 +357,10 @@ impl Channels {
                     }),
             )
             .separator()
-            .label("Microphones and inputs");
+            .label(match cfg!(windows) {
+                true => "Microphones and what the computer plays",
+                false => "Microphones and inputs",
+            });
         for (name, source) in sources(&services, &SourceConfig::None) {
             if source == SourceConfig::None {
                 continue;
@@ -366,7 +372,7 @@ impl Channels {
             };
             menu = menu.item(
                 PopupMenuItem::new(name)
-                    .icon(icon("mic", 14.0, quiet))
+                    .icon(icon(input_icon(&source), 14.0, quiet))
                     .on_click(move |_, _, cx| {
                         // Fails only while the window is being closed.
                         let _ = weak.update(cx, |this, cx| {
@@ -387,6 +393,12 @@ impl Channels {
         let services = &this.read(cx).services;
         let link = services.media.discord().clone();
         let config = services.audio.config().unwrap_or_default();
+        if link
+            .tap()
+            .is_ok_and(|tap| tap.state == TapState::Unsupported)
+        {
+            return Self::whole_call_entry(this, menu, cx);
+        }
         let sources = discord::offered(link.sources());
         if sources.is_empty() {
             let why = discord::why_nobody(link.status().ok().as_ref(), link.call().is_some());
@@ -410,6 +422,46 @@ impl Channels {
             );
         }
         menu
+    }
+
+    /// All of Discord as one channel, where the plugin cannot read single voices.
+    fn whole_call_entry(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let menu =
+            menu.item(PopupMenuItem::new("Single voices cannot be read here").disabled(true));
+        let mixer = this.read(cx).services.audio.mixer();
+        let devices = mixer.map(|mixer| mixer.devices()).unwrap_or_default();
+        let Some(device) = discord::whole_call(&devices) else {
+            return match cfg!(windows) {
+                true => menu.item(
+                    PopupMenuItem::new("The whole call can be added once Discord plays a sound")
+                        .disabled(true),
+                ),
+                false => menu,
+            };
+        };
+        let source = SourceConfig::Device {
+            device: DeviceSelection::Id(device.id.clone()),
+        };
+        let quiet = cx.tokens().text_secondary;
+        let weak = this.downgrade();
+        menu.item(
+            PopupMenuItem::new("The whole call")
+                .icon(icon("messages-square", 14.0, quiet))
+                .on_click(move |_, _, cx| {
+                    // Fails only while the window is being closed.
+                    let _ = weak.update(cx, |this, cx| {
+                        let mut channel = ChannelConfig::new("Discord", source.clone());
+                        channel.icon = Some("messages-square".into());
+                        // Discord itself plays it already.
+                        channel.monitor.muted = true;
+                        this.add_channel(channel, cx);
+                    });
+                }),
+        )
     }
 
     /// Whether there is nothing but what the application makes by itself.

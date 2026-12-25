@@ -7,8 +7,8 @@ use crate::services::{ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
 use deck_audio::{
-    AudioError, ChannelConfig, ChannelId, DeviceSelection, Direction, Endpoint, MixId, MixerHandle,
-    SoloScope, SourceConfig, StreamState,
+    AudioError, ChannelConfig, ChannelId, DeviceInfo, DeviceSelection, Direction, Endpoint, MixId,
+    MixerHandle, SoloScope, SourceConfig, StreamState,
 };
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
@@ -982,8 +982,31 @@ const fn axis_of(narrow: bool) -> Axis {
     }
 }
 
-/// What a channel can record: every input that is not the echo of an output, and what is chosen
-/// now.
+/// Whether an input is offered as the source of a channel. The monitors of outputs are not, except on
+/// Windows, where they, the desktop and applications are the only way to what the computer plays.
+fn is_offered(device: &DeviceInfo, windows: bool) -> bool {
+    windows || !device.is_loopback
+}
+
+/// The icon of what an input records: a microphone, or something the computer plays.
+pub fn input_icon(source: &SourceConfig) -> &'static str {
+    let SourceConfig::Device {
+        device: DeviceSelection::Id(id),
+    } = source
+    else {
+        return "mic";
+    };
+    let id = id.as_str();
+    if id.starts_with("wasapi-process:") {
+        "app-window"
+    } else if id == deck_audio::DESKTOP_SOUND || id.starts_with("wasapi:{0.0.0.") {
+        "monitor"
+    } else {
+        "mic"
+    }
+}
+
+/// What a channel can record: every input that is offered, and what is chosen now.
 pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString, SourceConfig)> {
     let devices = services
         .audio
@@ -1001,7 +1024,7 @@ pub fn sources(services: &Services, current: &SourceConfig) -> Vec<(SharedString
     list.extend(
         devices
             .of(Direction::Input)
-            .filter(|device| !device.is_loopback)
+            .filter(|device| is_offered(device, cfg!(windows)))
             .map(|device| {
                 let device_id = DeviceSelection::Id(device.id.clone());
                 let source = SourceConfig::Device { device: device_id };
@@ -1102,6 +1125,29 @@ impl Render for Strip {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn what_the_computer_plays_is_offered_where_it_is_the_only_way() {
+        let device = |is_loopback| DeviceInfo {
+            id: deck_audio::DeviceId::new("a"),
+            name: "a".into(),
+            direction: Direction::Input,
+            is_default: false,
+            is_loopback,
+            format: None,
+        };
+        assert!(is_offered(&device(false), false) && !is_offered(&device(true), false));
+        assert!(is_offered(&device(true), true));
+        let icon = |id: &str| {
+            input_icon(&SourceConfig::Device {
+                device: DeviceSelection::Id(deck_audio::DeviceId::new(id)),
+            })
+        };
+        assert_eq!(icon(deck_audio::DESKTOP_SOUND), "monitor");
+        assert_eq!(icon("wasapi-process:game.exe"), "app-window");
+        assert_eq!(icon("wasapi:{0.0.1.00000000}.{a}"), "mic");
+        assert_eq!(input_icon(&SourceConfig::default_input()), "mic");
+    }
 
     #[test]
     fn stored_colors_are_accents_again() {

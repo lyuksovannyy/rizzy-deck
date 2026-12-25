@@ -62,9 +62,31 @@ fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
         let node = output.map_or(name, |device| device.id.name());
         return Some(DeviceId::new(format!("pulseaudio:{node}.monitor")));
     }
-    // The other side of a virtual cable has the same name, or records in loopback.
-    let input = devices.of(Direction::Input).find(|d| same(&d.name));
-    input.or(output).map(|device| device.id.clone())
+    recorded_from(name, devices)
+}
+
+/// Without PulseAudio's monitors: the input that records the output `name`. On Windows that is the
+/// loopback of the output, which has the same id; the other side of a cable has a name of its own
+/// there and needs the permission for microphones. On macOS a cable is one device with both sides.
+fn recorded_from(name: &str, devices: &DeviceList) -> Option<DeviceId> {
+    let same = |other: &str| other.eq_ignore_ascii_case(name);
+    // The routing takes "CABLE Input" for "CABLE Input (VB-Audio Virtual Cable)", if there is one.
+    let short = |other: &str| {
+        let label = other.split_once(" (").map(|(label, _)| label);
+        label.is_some_and(same)
+    };
+    let mut outputs = devices.of(Direction::Output);
+    let output = outputs
+        .find(|device| same(device.id.name()) || same(&device.name))
+        .or_else(|| {
+            let mut found = devices.of(Direction::Output).filter(|d| short(&d.name));
+            found.next().filter(|_| found.next().is_none())
+        });
+    let loopback = output.and_then(|output| devices.find(Direction::Input, &output.id));
+    let namesake = || devices.of(Direction::Input).find(|d| same(&d.name));
+    // An output that nothing records is still named, so that the channel says what is missing.
+    let input = loopback.or_else(namesake).or(output);
+    input.map(|device| device.id.clone())
 }
 
 /// The output that becomes the deck's microphone.
@@ -78,13 +100,42 @@ pub(super) fn microphone_feed(
         .into_iter()
         .find(|(device, _)| *device == DeckDevice::MicrophoneFeed)
         .map(|(_, spec)| spec.name);
-    let name = own.or_else(|| resolved.map(str::to_owned))?;
-    let same = |other: &str| other.eq_ignore_ascii_case(&name);
-    let found = devices
-        .of(Direction::Output)
-        .find(|device| same(device.id.name()) || same(&device.name))
-        .map(|device| device.id.clone());
-    found.or_else(|| cfg!(target_os = "linux").then(|| DeviceId::new(format!("pulseaudio:{name}"))))
+    // Where devices cannot be created, the first name belongs to nothing and an installed cable
+    // stands in.
+    let names = [own.as_deref(), resolved];
+    let found = names.into_iter().flatten().find_map(|name| {
+        let same = |other: &str| other.eq_ignore_ascii_case(name);
+        let mut outputs = devices.of(Direction::Output);
+        outputs.find(|device| same(device.id.name()) || same(&device.name))
+    });
+    found.map(|device| device.id.clone()).or_else(|| {
+        let name = names.into_iter().flatten().next()?;
+        cfg!(target_os = "linux").then(|| DeviceId::new(format!("pulseaudio:{name}")))
+    })
+}
+
+/// The source of the channel with everything that applications play.
+fn desktop_sound() -> SourceConfig {
+    SourceConfig::Device {
+        device: DeviceSelection::Id(DeviceId::new(deck_audio::DESKTOP_SOUND)),
+    }
+}
+
+/// Whether the audience gets the whole desktop from a channel already.
+fn streams_desktop(mixer: &MixerHandle) -> bool {
+    let desktop = desktop_sound();
+    let channels = mixer.config().channels;
+    (channels.iter()).any(|c| c.source == desktop && !c.muted && !c.stream.muted)
+}
+
+/// Adds the sound of the desktop to the stream mix, which a recording has by default. The user hears
+/// it from the applications themselves, so it is not in the monitor mix. For Windows, where
+/// applications play into the mixer only with a virtual cable.
+pub(super) fn furnish_desktop(mixer: &MixerHandle) -> Result<(), AudioError> {
+    let mut desktop = ChannelConfig::new("Desktop", desktop_sound());
+    desktop.icon = Some("monitor".into());
+    desktop.monitor.muted = true;
+    mixer.add_channel(desktop).map(|_| ())
 }
 
 /// Adds what every mixer has: a microphone in a new one, and the two channels of the soundpad.
@@ -159,6 +210,8 @@ pub(super) fn sync_routes(
                 channel.color = color;
                 // The user wants to hear the application that was moved into the channel.
                 channel.monitor.muted = false;
+                // The audience would hear it twice.
+                channel.stream.muted = streams_desktop(mixer);
                 known.insert(route.id.clone(), mixer.add_channel(channel)?);
             }
         }
@@ -349,6 +402,84 @@ mod tests {
         assert!(!known.contains_key("game"));
         assert_eq!(mixer.config().channels.len(), 3 + config.channels.len());
         assert_eq!(mixer.channel(music).unwrap().name, "Tunes");
+    }
+
+    #[test]
+    fn a_cable_is_recorded_on_the_side_applications_play_into() {
+        let named = |id: &str, name: &str, direction| DeviceInfo {
+            name: name.into(),
+            ..device(id, direction, false)
+        };
+        let (cable, speakers) = ("wasapi:{0.0.0.00000000}.{a}", "wasapi:{0.0.0.00000000}.{b}");
+        let name = "CABLE Input (VB-Audio Virtual Cable)";
+        let mut list = DeviceList(vec![
+            named(cable, name, Direction::Output),
+            named(speakers, "Speakers (Realtek(R) Audio)", Direction::Output),
+            named(
+                "wasapi:{0.0.1.00000000}.{c}",
+                "CABLE Output (VB-Audio Virtual Cable)",
+                Direction::Input,
+            ),
+            named(cable, &format!("Sound of {name}"), Direction::Input),
+            named(speakers, "Sound of Speakers", Direction::Input),
+        ]);
+        let recorded = |name: &str, list: &DeviceList| {
+            let id = recorded_from(name, list)?;
+            let input = list.find(Direction::Input, &id);
+            input.map(|_| id.as_str().to_owned())
+        };
+        for name in [name, "cable input", "{0.0.0.00000000}.{a}"] {
+            assert_eq!(recorded(name, &list).as_deref(), Some(cable), "{name}");
+        }
+        assert_eq!(recorded("Headphones", &list), None);
+        // Two of them need the whole name.
+        let second = "CABLE Input (VB-Audio Virtual Cable 2)";
+        list.0
+            .push(named("wasapi:{0.0.0.0}.{d}", second, Direction::Output));
+        assert_eq!(recorded("CABLE Input", &list), None);
+
+        // macOS: one device plays and records, or two have the same name.
+        let list = DeviceList(vec![
+            named("coreaudio:out", "BlackHole 2ch", Direction::Output),
+            named("coreaudio:in", "BlackHole 2ch", Direction::Input),
+        ]);
+        let id = recorded("BlackHole 2ch", &list);
+        assert_eq!(id.as_deref(), Some("coreaudio:in"));
+    }
+
+    #[test]
+    fn an_installed_cable_stands_in_for_the_microphone() {
+        let id = "wasapi:{0.0.0.00000000}.{a}";
+        let list = DeviceList(vec![
+            device("wasapi:{0.0.0.00000000}.{b}", Direction::Output, true),
+            device(id, Direction::Output, false),
+        ]);
+        let config = RoutingConfig::default();
+        let feed = microphone_feed(&config, Some("{0.0.0.00000000}.{a}"), &list);
+        assert_eq!(feed, Some(DeviceId::new(id)));
+    }
+
+    #[test]
+    fn the_audience_hears_the_desktop_once() {
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish(&mixer, true).unwrap();
+        furnish_desktop(&mixer).unwrap();
+        let config = mixer.config();
+        let desktop = config.channels.last().unwrap();
+        assert!(desktop.monitor.muted && !desktop.stream.muted);
+        let mut known = BTreeMap::new();
+        let list = DeviceList::default();
+        let routes = routes(&RoutingConfig::default(), &list);
+        sync_routes(&mixer, &mut known, &routes).unwrap();
+        let music = mixer.channel(known["music"]).unwrap();
+        assert!(!music.monitor.muted && music.stream.muted);
+        // Without that channel, the audience hears the applications from their own.
+        mixer.remove_channel(desktop.id).unwrap();
+        sync_routes(&mixer, &mut known, &[]).unwrap();
+        sync_routes(&mixer, &mut known, &routes).unwrap();
+        let music = mixer.channel(known["music"]).unwrap();
+        assert!(!music.stream.muted);
     }
 
     #[test]

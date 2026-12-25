@@ -474,6 +474,11 @@ impl Audio {
             return Vec::new();
         };
         let config = mixer.config();
+        let devices = mixer.devices();
+        let is_loopback = |id: &DeviceId| {
+            let device = devices.find(deck_audio::Direction::Input, id);
+            id.as_str() == deck_audio::DESKTOP_SOUND || device.is_some_and(|d| d.is_loopback)
+        };
         let mix = |id: &str, name: &str, detail: &str| {
             SourceInfo::new(format!("{TAP_PREFIX}{id}"), SourceKind::Mix, name).with_detail(detail)
         };
@@ -487,6 +492,9 @@ impl Audio {
                 SourceConfig::Device { .. } if self.app_channel(channel.id).is_some() => {
                     SourceKind::AppAudio
                 }
+                SourceConfig::Device {
+                    device: deck_audio::DeviceSelection::Id(id),
+                } if is_loopback(id) => SourceKind::AppAudio,
                 SourceConfig::Device { .. } => SourceKind::Microphone,
                 _ => SourceKind::AppAudio,
             };
@@ -724,6 +732,9 @@ impl Keeper {
                 let mixer = engine.handle();
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
+                if cfg!(windows) && self.is_new {
+                    layout::furnish_desktop(&mixer)?;
+                }
                 Ok(engine)
             });
             ready.map_err(|error| ServiceError::unavailable(ServiceId::Audio, error))
@@ -838,6 +849,8 @@ impl Keeper {
             own.extend([node.name, node.description]);
         }
         own.extend(feed_node);
+        // Existing devices that channels record, or the monitor mix would play into itself.
+        own.extend(config.channels.iter().filter_map(|c| c.device.clone()));
         let ours = |device: &deck_audio::DeviceInfo| {
             own.iter()
                 .any(|name| device.id.name() == name || device.name == *name)

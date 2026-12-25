@@ -2,6 +2,7 @@
 //! [`crate::services::DiscordChannels`].
 
 use crate::services::DiscordChannels;
+use deck_audio::{DeviceInfo, DeviceList, Direction};
 use deck_sunbird::protocol::SourceType;
 use deck_sunbird::{DiscordSource, Status};
 
@@ -33,5 +34,41 @@ pub fn why_nobody(status: Option<&Status>, in_call: bool) -> &'static str {
         Some(Status::Incompatible { .. }) => "Update Rizzy Deck and its Sunbird plugin first",
         Some(Status::Connected { .. }) if in_call => "Nobody else is in the call",
         Some(Status::Connected { .. }) => "Join a call to add its voices",
+    }
+}
+
+/// The input with everything Discord plays, for where the plugin cannot get at single voices. There
+/// is one on Windows, once Discord has made a sound.
+pub fn whole_call(devices: &DeviceList) -> Option<&DeviceInfo> {
+    let mut inputs = devices.of(Direction::Input);
+    inputs.find(|device| {
+        let id = device.id.as_str();
+        let program = id.strip_prefix("wasapi-process:");
+        program.is_some_and(|program| program.contains("discord"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_audio::DeviceId;
+
+    #[test]
+    fn the_sound_of_discord_is_found() {
+        let input = |id: &str| DeviceInfo {
+            id: DeviceId::new(id),
+            name: id.into(),
+            direction: Direction::Input,
+            is_default: false,
+            is_loopback: true,
+            format: None,
+        };
+        let mut list = DeviceList(vec![
+            input("wasapi:{0.0.0.00000000}.{discord}"),
+            input("wasapi-process:spotify.exe"),
+        ]);
+        assert_eq!(whole_call(&list), None);
+        list.0.push(input("wasapi-process:discordphoenix.exe"));
+        assert_eq!(whole_call(&list), list.0.last());
     }
 }
