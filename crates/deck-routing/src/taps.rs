@@ -105,6 +105,11 @@ impl<M: TapMaker> Taps<M> {
         }
     }
 
+    /// Whether this is a node of ours.
+    pub fn is_sink(id: NodeId) -> bool {
+        id.0 & VIRTUAL != 0
+    }
+
     /// Why applications cannot be moved, if it was tried.
     pub fn problem(&self) -> Option<&RoutingError> {
         self.problem.as_ref()
@@ -377,6 +382,7 @@ mod tests {
             let music = taps.create(&spec("t.channel.music"), &owner);
             let system = taps.create(&spec("t.channel.system"), &owner);
             assert_eq!(music, taps.create(&spec("t.channel.music"), &owner));
+            assert!(Taps::<Fake>::is_sink(music) && !Taps::<Fake>::is_sink(NodeId(70)));
             taps.follow(vec![SPOTIFY, GAME]);
             Self {
                 world,
