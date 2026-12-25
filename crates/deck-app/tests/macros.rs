@@ -651,28 +651,20 @@ fn apps_come_from_the_next_window_and_from_those_that_are_open(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn the_macros_of_pushie_are_imported(cx: &mut TestAppContext) {
+fn the_service_imports_the_macros_of_pushie(cx: &mut TestAppContext) {
     let stage = Stage::new(cx, Vec::new());
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deck-macros/tests/fixtures/pushie");
-    let page = stage.page.clone();
-    stage.act(cx, |window, cx| {
-        page.update(cx, |page, cx| page.import_from(from, window, cx));
-    });
-    settle(cx, "the import", |cx| stage.shows(cx, "notice-import"));
-    let names = stage.names(cx);
-    assert!(!names.is_empty());
-    stage.saved(cx, "the files", |macros| macros.len() == names.len());
-    stage.click(cx, "dismiss-import");
-    assert!(!stage.shows(cx, "notice-import"));
+    let macros = stage.app.services.macros.clone();
+    let count = macros.import_pushie(&from).unwrap().imported.len();
+    assert!(count > 0);
+    assert_eq!(macros.list().len(), count);
+    // The page follows the service.
+    settle(cx, "the list", |cx| stage.names(cx).len() == count);
 
-    // A folder without any says so and changes nothing.
+    // A folder that is not there changes nothing.
     let empty = stage.folder.path().join("nothing");
-    let page = stage.page.clone();
-    stage.act(cx, |window, cx| {
-        page.update(cx, |page, cx| page.import_from(empty, window, cx));
-    });
-    settle(cx, "the answer", |cx| stage.shows(cx, "notice-import"));
-    assert_eq!(stage.names(cx), names);
+    assert!(macros.import_pushie(&empty).is_err());
+    assert_eq!(macros.list().len(), count);
 }
 
 #[gpui_kit::test]

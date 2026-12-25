@@ -14,8 +14,7 @@ it on those systems yet.** [Status](#status) has the details.
   bases, units, dates), finds settings, searches the web and asks a language model.
 - **Global shortcuts** for every command, sound, voice and macro, including mouse buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
-  and any command of the deck. They can be recorded, and macros of
-  [pushie](https://github.com/lyuksovannyy/pushie) can be imported.
+  and any command of the deck. They can be recorded.
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
 - **Soundpad**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,

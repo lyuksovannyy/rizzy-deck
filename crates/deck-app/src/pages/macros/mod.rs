@@ -31,13 +31,11 @@ use crate::ui::{
     Unavailable, UndoBar, Weight, icon, page_action, row_frame,
 };
 use deck_core::platform::Platform;
-use deck_macros::{
-    ActiveMacro, AppFilter, ImportReport, Macro, MacroEvent, MacroId, Phase, TriggerMode, pushie,
-};
+use deck_macros::{ActiveMacro, AppFilter, Macro, MacroEvent, MacroId, Phase, TriggerMode};
 use editor::{DragLabel, EditorEvent, drop_mark, mode_text};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -45,7 +43,6 @@ use gpui_kit::*;
 use history::History;
 use look::Words as _;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::time::Instant;
 use store::{MacroOrder, Writer, Written};
 
@@ -78,16 +75,6 @@ actions!(
 /// A macro on its way to another place in the list.
 struct Dragged(MacroId);
 
-/// What the import from pushie brought.
-enum Import {
-    Running,
-    Done {
-        text: SharedString,
-        details: Vec<SharedString>,
-        failed: bool,
-    },
-}
-
 /// A macro that was just deleted, and its place.
 struct Deleted {
     makro: Macro,
@@ -103,7 +90,6 @@ pub struct MacrosPage {
     in_editor: bool,
     search: Entity<InputState>,
     active: Vec<ActiveMacro>,
-    import: Option<Import>,
     deleted: Option<Removed<Deleted>>,
     /// Which macros are not on the disk as they are here, and why.
     unsaved: BTreeMap<MacroId, SharedString>,
@@ -206,7 +192,6 @@ impl Page for MacrosPage {
             in_editor: false,
             search,
             active: Vec::new(),
-            import: None,
             deleted: None,
             unsaved: BTreeMap::new(),
             histories: HashMap::new(),
@@ -271,7 +256,7 @@ impl MacrosPage {
         self.macros.iter().position(|makro| makro.id == *id)
     }
 
-    /// Reads the macros again, such as after an import.
+    /// Reads the macros again, such as after the service changed them.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let services = Services::global(cx).clone();
         let list = services.macros.list();
@@ -608,55 +593,6 @@ impl MacrosPage {
         true
     }
 
-    // The import.
-
-    /// Imports the macros of pushie, if it is or was here.
-    fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match pushie::default_dir() {
-            Some(folder) => self.import_from(folder, window, cx),
-            None => {
-                self.import = Some(Import::Done {
-                    text: "There are no macros of pushie in ~/.config/pushie.".into(),
-                    details: Vec::new(),
-                    failed: true,
-                });
-                cx.notify();
-            }
-        }
-    }
-
-    /// Imports the macros of pushie from a folder.
-    pub fn import_from(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.import = Some(Import::Running);
-        cx.notify();
-        let macros = Services::global(cx).macros.clone();
-        let work = cx.background_spawn(async move { macros.import_pushie(&folder) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
-            // Fails when the window was closed meanwhile.
-            let _ = this.update_in(cx, |this, window, cx| {
-                let first = result.as_ref().ok().and_then(|report| {
-                    let (first, _) = report.imported.first()?;
-                    Some(first.id.clone())
-                });
-                this.import = Some(match result {
-                    Ok(report) => summary_of(&report),
-                    Err(error) => Import::Done {
-                        text: crate::services::sentence(&error.to_string()).into(),
-                        details: Vec::new(),
-                        failed: true,
-                    },
-                });
-                this.reload(window, cx);
-                this.store_order(cx);
-                if let Some(first) = first {
-                    this.show(&first, window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
     // Drawing.
 
     /// What the macro does right now.
@@ -937,19 +873,12 @@ impl MacrosPage {
                 .words("Save again")
                 .on_click(cx.listener(|_, _, _, cx| cx.global::<Writer>().retry()));
             let (title, details) = self.unsaved_text();
-            notices.push(notice("unsaved", title, details, true, Some(retry), cx));
+            notices.push(notice("unsaved", title, details, Some(retry), cx));
         }
         if let Err(ServiceError::Unavailable { problem, fix, .. }) = services.input.status() {
             let title = "Macros cannot press keys or move the mouse.";
             let details = std::iter::once(problem).chain(fix).map(Into::into);
-            notices.push(notice(
-                "input",
-                title.into(),
-                details.collect(),
-                true,
-                None,
-                cx,
-            ));
+            notices.push(notice("input", title.into(), details.collect(), None, cx));
         }
         let files = services.diagnostics.of(ServiceId::Macros);
         let files = files
@@ -961,64 +890,24 @@ impl MacrosPage {
                 1 => "A macro could not be read and is not in the list.".to_owned(),
                 count => format!("{count} macros could not be read and are not in the list."),
             };
-            notices.push(notice("files", title.into(), files, true, None, cx));
-        }
-        match &self.import {
-            None => {}
-            Some(Import::Running) => {
-                notices.push(notice(
-                    "import",
-                    "Importing from pushie\u{2026}".into(),
-                    Vec::new(),
-                    false,
-                    None,
-                    cx,
-                ));
-            }
-            Some(Import::Done {
-                text,
-                details,
-                failed,
-            }) => {
-                let dismiss = Button::new("dismiss-import")
-                    .ghost()
-                    .small()
-                    .icon(icon("x", 14.0, cx.tokens().text_secondary))
-                    .accessibility_label("Close")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.import = None;
-                        cx.notify();
-                    }));
-                let (text, details) = (text.clone(), details.clone());
-                notices.push(notice("import", text, details, *failed, Some(dismiss), cx));
-            }
+            notices.push(notice("files", title.into(), files, None, cx));
         }
         notices
     }
 }
 
-/// A line about something, with details below and something to do about it.
+/// A line about something that is wrong, with details below and something to do about it.
 fn notice(
     id: &'static str,
     title: SharedString,
     details: Vec<SharedString>,
-    is_problem: bool,
     action: Option<Button>,
     cx: &App,
 ) -> AnyElement {
     let tokens = cx.tokens();
-    let (name, color) = if is_problem {
-        ("triangle-alert", tokens.danger)
-    } else {
-        ("info", tokens.text_secondary)
-    };
     div()
         .id(SharedString::from(format!("notice-{id}")))
-        .role(if is_problem {
-            Role::Alert
-        } else {
-            Role::Status
-        })
+        .role(Role::Alert)
         .aria_label(title.clone())
         .test_support()
         .flex_none()
@@ -1030,7 +919,11 @@ fn notice(
         .border_b_1()
         .border_color(tokens.separator)
         .line_height(u(20.0))
-        .child(icon(name, 16.0, color).flex_none().mt(u(2.0)))
+        .child(
+            icon("triangle-alert", 16.0, tokens.danger)
+                .flex_none()
+                .mt(u(2.0)),
+        )
         .child(
             div()
                 .id("notice-text")
@@ -1049,47 +942,6 @@ fn notice(
         )
         .children(action)
         .into_any_element()
-}
-
-/// What an import did, in words.
-fn summary_of(report: &ImportReport) -> Import {
-    let (imported, existing) = (report.imported.len(), report.existing.len());
-    let plural = |count: usize| if count == 1 { "macro" } else { "macros" };
-    let mut text = match (imported, existing) {
-        (0, 0) => "There was no macro to import.".to_owned(),
-        (0, _) => "Every macro of pushie is here already.".to_owned(),
-        (_, 0) => format!("Imported {imported} {} from pushie.", plural(imported)),
-        _ => format!(
-            "Imported {imported} {} from pushie. {existing} {} here already.",
-            plural(imported),
-            if existing == 1 { "was" } else { "were" }
-        ),
-    };
-    if !report.failed.is_empty() {
-        let count = report.failed.len();
-        text = format!("{text} {count} could not be read.");
-    }
-    let mut details: Vec<SharedString> = Vec::new();
-    for (path, error) in &report.failed {
-        let file = path.file_name().unwrap_or(path.as_os_str());
-        let file = file.to_string_lossy();
-        details.push(format!("{file}: {}", crate::services::sentence(&error.to_string())).into());
-    }
-    for (makro, notes) in &report.imported {
-        for note in notes {
-            let note = crate::services::sentence(note);
-            details.push(format!("{}: {note}", name_of(makro)).into());
-        }
-    }
-    if imported > 0 {
-        let hint = "If pushie still runs, quit it. Both would react to the same keys.";
-        details.push(hint.into());
-    }
-    Import::Done {
-        text: text.into(),
-        details,
-        failed: !report.failed.is_empty(),
-    }
 }
 
 fn name_of(makro: &Macro) -> String {
@@ -1150,11 +1002,6 @@ impl Render for MacrosPage {
             .tooltip_with_action("Make a new macro", &New, Some("Macros"))
             .on_click(cx.listener(|this, _, window, cx| this.create(window, cx)))
         };
-        let import = |id: &'static str, cx: &mut Context<Self>| {
-            Button::new(id)
-                .tooltip("Copies the macros in ~/.config/pushie")
-                .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)))
-        };
         let any_active = !self.active.is_empty();
         let is_empty = self.macros.is_empty();
         // Then the editor has a header of its own with the way back.
@@ -1186,16 +1033,7 @@ impl Render for MacrosPage {
             );
         }
         if is_ready && !is_empty {
-            let button = import("import", cx).ghost();
-            page = page
-                .action(if is_single {
-                    button
-                        .icon(icon("import", 16.0, tokens.text_secondary))
-                        .accessibility_label("Import from pushie")
-                } else {
-                    button.words("Import from pushie")
-                })
-                .action(new(cx));
+            page = page.action(new(cx));
         }
 
         let content = match status {
@@ -1228,13 +1066,7 @@ impl Render for MacrosPage {
                 "No macros yet",
                 "A macro presses keys, types text, waits and runs commands, one step after the other, from a single shortcut.",
             )
-            .action(
-                div()
-                    .flex()
-                    .gap(u(8.0))
-                    .child(import("import", cx).outline().words("Import from pushie"))
-                    .child(new(cx)),
-            )
+            .action(new(cx))
             .into_any_element(),
             None => {
                 let list = self.render_list(cx);
@@ -1326,43 +1158,8 @@ impl Render for MacrosPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_macros::ImportError;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
-
-    fn said(report: &ImportReport) -> (String, Vec<SharedString>, bool) {
-        match summary_of(report) {
-            Import::Done {
-                text,
-                details,
-                failed,
-            } => (text.to_string(), details, failed),
-            Import::Running => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn an_import_says_what_it_did() {
-        let mut report = ImportReport {
-            imported: Vec::new(),
-            existing: Vec::new(),
-            failed: Vec::new(),
-        };
-        assert_eq!(said(&report).0, "There was no macro to import.");
-        report.existing.push(MacroId::new("a"));
-        assert_eq!(said(&report).0, "Every macro of pushie is here already.");
-        let notes = vec!["the volume is not used".to_owned()];
-        report.imported.push((Macro::new("Talk"), notes));
-        let (text, details, failed) = said(&report);
-        assert_eq!(text, "Imported 1 macro from pushie. 1 was here already.");
-        assert_eq!(details[0], "Talk: The volume is not used.");
-        assert!(details[1].contains("quit it") && !failed);
-        let error = ImportError::Source(pushie::PushieError::NotAMacro);
-        report.failed.push(("/x/broken.yaml".into(), error));
-        let (text, details, failed) = said(&report);
-        assert!(text.ends_with("1 could not be read.") && failed);
-        assert!(details[0].starts_with("broken.yaml: "), "{}", details[0]);
-    }
 
     #[test]
     fn a_row_only_has_a_second_line_for_what_is_unusual() {
