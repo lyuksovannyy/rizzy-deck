@@ -177,7 +177,10 @@ impl RecorderPage {
                 what.push("the program".to_owned());
             }
             if self.settings.record_sources {
-                what.push(count(self.setup.sources.len(), "separate file"));
+                what.push(match self.setup.sources.len() {
+                    0 => "separate files, but none is chosen under Output".to_owned(),
+                    chosen => count(chosen, "separate file"),
+                });
             }
             add(
                 match what.as_slice() {
