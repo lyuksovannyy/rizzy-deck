@@ -337,7 +337,7 @@ impl Render for ListField {
             .into_any_element(),
         };
         div()
-            .id("list")
+            .id(self.label.clone())
             .role(Role::Group)
             .aria_label(self.label.clone())
             .min_w_0()

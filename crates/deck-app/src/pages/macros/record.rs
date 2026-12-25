@@ -61,6 +61,8 @@ enum State {
 struct Recorded {
     action: Action,
     keep: bool,
+    /// Holds the focus of the buttons that only show with it.
+    focus: FocusHandle,
 }
 
 /// Records, then lets the user leave out what does not belong.
@@ -119,7 +121,11 @@ impl RecordPanel {
                         *count += 1;
                     }
                     (_, Update::Done(actions)) => {
-                        let keep = |action| Recorded { action, keep: true };
+                        let keep = |action| Recorded {
+                            action,
+                            keep: true,
+                            focus: cx.focus_handle(),
+                        };
                         this.state = State::Review(actions.into_iter().map(keep).collect());
                     }
                     _ => {}
@@ -185,6 +191,7 @@ impl RecordPanel {
         &self,
         index: usize,
         recorded: &Recorded,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = cx.tokens().clone();
@@ -239,8 +246,12 @@ impl RecordPanel {
             .child(
                 div()
                     .flex()
+                    .track_focus(&recorded.focus)
                     .opacity(0.0)
                     .group_hover(group, |style| style.opacity(1.0))
+                    .when(recorded.focus.contains_focused(window, cx), |this| {
+                        this.opacity(1.0)
+                    })
                     .child(cut(
                         "from",
                         "Start here",
@@ -347,7 +358,7 @@ impl Focusable for RecordPanel {
 }
 
 impl Render for RecordPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens().clone();
         let close = |label: &'static str, cx: &mut Context<Self>| {
             Button::new("cancel-recording")
@@ -457,7 +468,7 @@ impl Render for RecordPanel {
                     let rows: Vec<_> = recorded
                         .iter()
                         .enumerate()
-                        .map(|(index, recorded)| self.render_recorded(index, recorded, cx))
+                        .map(|(index, recorded)| self.render_recorded(index, recorded, window, cx))
                         .collect();
                     let has_waits = recorded.iter().any(|recorded| is_wait(&recorded.action));
                     let take = |id: &'static str, replace: bool, cx: &mut Context<Self>| {

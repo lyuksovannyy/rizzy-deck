@@ -112,6 +112,8 @@ pub struct MacroEditor {
     reveal: Option<ActionPath>,
     /// Whether to bring the recording into view with the next frame.
     reveal_recording: bool,
+    /// Whether the recording was still going on when it was last looked at.
+    is_listening: bool,
 }
 
 impl EventEmitter<EditorEvent> for MacroEditor {}
@@ -195,6 +197,7 @@ impl MacroEditor {
             scroll: ScrollHandle::new(),
             reveal: None,
             reveal_recording: false,
+            is_listening: false,
         };
         this.check(cx);
         this.follow_health(cx);
@@ -596,6 +599,16 @@ impl MacroEditor {
             cx.notify();
         })
         .detach();
+        cx.observe(&panel, |this, panel, cx| {
+            // What was recorded takes more room than the recording did, with its buttons below.
+            if this.is_listening && !panel.read(cx).is_recording() {
+                this.is_listening = false;
+                this.reveal_recording = true;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.is_listening = panel.read(cx).is_recording();
         self.reveal_recording = true;
         // Whatever has the keyboard would react to what is recorded in this window.
         panel.focus_handle(cx).focus(window, cx);

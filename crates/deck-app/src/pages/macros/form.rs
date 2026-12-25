@@ -671,10 +671,15 @@ impl ActionForm {
                     )
                 })
                 .into_any_element(),
-            (_, Control::Area(state)) => Textarea::new(state)
-                .text_size(u(text::BODY))
-                .small()
-                .aria_label(info.title)
+            (_, Control::Area(state)) => div()
+                .id(key)
+                .test_support()
+                .child(
+                    Textarea::new(state)
+                        .text_size(u(text::BODY))
+                        .small()
+                        .aria_label(info.title),
+                )
                 .into_any_element(),
             (_, Control::List(list)) => list.clone().into_any_element(),
             (FieldKind::Key, _) => self.render_key(value, cx),
