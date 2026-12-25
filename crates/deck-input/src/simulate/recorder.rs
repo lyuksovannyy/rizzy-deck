@@ -93,6 +93,18 @@ impl Backend for Recorder {
         self.push(SimulatedEvent::Text(text.into()))
     }
 
+    /// Where it was moved to last, or the top left corner.
+    fn pointer(&mut self) -> Result<Point> {
+        let state = self.0.lock();
+        let mut events = state.events.iter().rev();
+        Ok(events
+            .find_map(|event| match event {
+                SimulatedEvent::MoveTo(point) => Some(*point),
+                _ => None,
+            })
+            .unwrap_or_default())
+    }
+
     fn displays(&mut self) -> Result<Vec<Display>> {
         Ok([0.0, 1.0]
             .map(|index| Display {

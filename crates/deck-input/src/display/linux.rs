@@ -14,6 +14,32 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
+/// Where the pointer is; see [`super::pointer_position`].
+pub(super) fn pointer() -> Result<super::Point> {
+    use crate::window::linux::{hyprland_pointer, kde_pointer};
+    let session = Session::from_env();
+    if session.is_x11() {
+        let (connection, screen) = crate::x11::connect()?;
+        let root = connection.setup().roots[screen].root;
+        let pointer = connection.query_pointer(root).map_err(crate::x11::error)?;
+        let pointer = pointer.reply().map_err(crate::x11::error)?;
+        return Ok(super::Point {
+            x: pointer.root_x.into(),
+            y: pointer.root_y.into(),
+        });
+    }
+    if session.wayland && session.hyprland.is_some() {
+        return hyprland_pointer();
+    }
+    if session.wayland && session.is_kde() {
+        return kde_pointer();
+    }
+    Err(InputError::unsupported(
+        "finding the pointer",
+        "this desktop tells programs only about their own windows; KDE Plasma and Hyprland tell more",
+    ))
+}
+
 pub(super) fn displays() -> Result<Vec<Display>> {
     let session = Session::from_env();
     if session.wayland {

@@ -126,6 +126,25 @@ pub enum Position {
     },
 }
 
+/// Where the pointer is, in the coordinates of [`Display::rect`].
+///
+/// Wayland tells a client only while the pointer is over its own windows, so there the compositor
+/// is asked: KWin through a script that runs once, Hyprland through its socket. Others have no way.
+/// Not run on Hyprland, X11, Windows and macOS yet.
+pub fn pointer_position() -> Result<Point> {
+    #[cfg(target_os = "linux")]
+    return linux::pointer();
+    #[cfg(target_os = "windows")]
+    return windows::pointer();
+    #[cfg(target_os = "macos")]
+    return macos::pointer();
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    return Err(InputError::unsupported(
+        "finding the pointer",
+        "it needs Linux, Windows or macOS",
+    ));
+}
+
 /// The connected displays, the primary one first.
 pub fn displays() -> Result<Vec<Display>> {
     #[cfg(target_os = "linux")]
