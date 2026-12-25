@@ -327,7 +327,7 @@ impl Render for AnswerView {
                             }))
                             .children(key("Escape", true))
                     } else {
-                        quiet("answer-retry", "Ask Again")
+                        quiet("answer-retry", "Ask again")
                             .disabled(!works)
                             .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
                             .children(key("Mod+R", works))

@@ -20,6 +20,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 /// Where a service is looked after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,7 @@ fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Macros => Place::Page("macros"),
         ServiceId::Ai => Place::Page("ai"),
         ServiceId::Extensions => Place::Page("extensions"),
+        ServiceId::Settings => Place::Page("settings"),
     })
 }
 
@@ -59,11 +61,16 @@ pub(super) enum Action {
     DesktopSettings,
     /// Turn the virtual camera on again.
     StartCamera,
+    /// Open the file that was set aside.
+    OpenFile(PathBuf),
 }
 
 impl Action {
     /// The best first. `refused` has the bindings that can be set in the desktop's settings.
     fn of(problem: &Diagnostic, refused: &HashSet<String>) -> Vec<Self> {
+        if let Some(file) = problem.kept_file() {
+            return vec![Self::OpenFile(file.to_owned())];
+        }
         match problem.service {
             ServiceId::Shortcuts => {
                 let Some(binding) = problem.key.strip_prefix("binding:") else {
@@ -98,6 +105,7 @@ impl Action {
             }
             Self::DesktopSettings => Remedy::DesktopSettings.label().into(),
             Self::StartCamera => "Try again".into(),
+            Self::OpenFile(_) => "Open file".into(),
         }
     }
 }
@@ -139,6 +147,17 @@ fn open_desktop_settings(cx: &App) {
     let job = cx.background_spawn(async move {
         if let Err(error) = services.shortcuts.open_desktop_settings() {
             (services.notify).error("The desktop settings did not open", error);
+        }
+    });
+    job.detach();
+}
+
+/// Opens a file, away from the main thread, because that starts a program.
+pub(crate) fn open_file(path: PathBuf, cx: &App) {
+    let services = Services::global(cx).clone();
+    let job = cx.background_spawn(async move {
+        if let Err(error) = services.finder.opener().open_path(&path) {
+            (services.notify).error("The file did not open", error);
         }
     });
     job.detach();
@@ -232,6 +251,7 @@ pub(super) fn render_list(
                         Action::OpenPage(id) => open(Place::Page(id), cx),
                         Action::DesktopSettings => open_desktop_settings(cx),
                         Action::StartCamera => start_camera(cx),
+                        Action::OpenFile(path) => open_file(path.clone(), cx),
                     },
                 )
             });

@@ -1,8 +1,9 @@
 //! Adding files and folders to a board.
 
 use super::SoundpadPage;
-use super::look::{Named as _, sentence};
+use super::look::Named as _;
 use crate::bridge;
+use crate::services::sentence;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::icon;
 use deck_core::flume::{self, Receiver, Sender};

@@ -218,7 +218,7 @@ pub struct Hub {
     asleep: Option<(Receiver<Job>, Sender<Done>)>,
     sessions: HashMap<ConversationId, Entity<Session>>,
     current: Entity<Session>,
-    /// New conversations with a text that was typed and not sent, the latest last.
+    /// New chats with a text that was typed and not sent, the latest last.
     unsent: Vec<Entity<Session>>,
     list: Vec<ConversationSummary>,
     listed: bool,
@@ -383,9 +383,7 @@ impl Hub {
         let _ = self.files.send(Job::List);
         let store = self.services.ai.conversations().clone();
         if let Err(error) = history::start(store, work, report) {
-            self.services
-                .notify
-                .error("Conversations cannot be saved", error);
+            self.services.notify.error("Chats cannot be saved", error);
         }
     }
 
@@ -428,14 +426,11 @@ impl Hub {
                     .partition_point(|known| known.updated_ms > summary.updated_ms);
                 self.list.insert(place, summary);
             }
-            Done::NotSaved(error) => self
-                .services
-                .notify
-                .error("The conversation was not saved", error),
+            Done::NotSaved(error) => self.services.notify.error("The chat was not saved", error),
             Done::NotDeleted(error) => {
                 self.services
                     .notify
-                    .error("The conversation was not deleted", error);
+                    .error("The chat was not deleted", error);
                 let _ = self.files.send(Job::List);
             }
         }
@@ -537,10 +532,9 @@ impl Hub {
     pub fn rename(&mut self, id: &ConversationId, title: &str, cx: &mut Context<Self>) {
         match self.sessions.get(id) {
             Some(session) if session.read(cx).is_unreadable() => {
-                self.services.notify.error(
-                    "The conversation was not renamed",
-                    "Its file could not be read.",
-                );
+                self.services
+                    .notify
+                    .error("The chat was not renamed", "Its file could not be read.");
                 return;
             }
             Some(session) => session.update(cx, |session, cx| session.rename(title, cx)),

@@ -470,7 +470,8 @@ fn register_commands(engine: &Arc<MacroEngine>, commands: &CommandRegistry) {
             Command::new(RUN_PREFIX, "Run Macro by Id")
                 .with_subtitle("Takes {\"id\": \"...\"}")
                 .with_category("Macros")
-                .with_icon("play"),
+                .with_icon("play")
+                .needing_args(),
             Arc::new(move |invocation| {
                 let run: Run = invocation.parse_args()?;
                 runner.run(&run.id).map(drop).map_err(failed)

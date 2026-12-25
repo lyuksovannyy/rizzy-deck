@@ -1,12 +1,12 @@
 //! The providers: which one answers by default, what each needs, and whether it works.
 
 use super::choose::{self, Kind};
-use super::failure::{Failure, Fix, sentence};
+use super::failure::{Failure, Fix};
 use super::hub::{Hub, Lack, Place, ProviderInfo, State, service_problem};
 use super::parts::{beside, labeled, menu_item};
 use super::picker::{Choice, Picker, PickerEvent};
 use crate::pages::settings::SettingControl;
-use crate::services::Services;
+use crate::services::{Services, sentence};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, ROW_INSET, SectionHeader, Segmented, icon};
@@ -515,7 +515,7 @@ impl ProvidersView {
             dialog
                 .title(title.clone())
                 .description("You will need to enter it again.")
-                .ok_text("Remove Key")
+                .ok_text("Remove key")
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
@@ -688,7 +688,7 @@ impl ProvidersView {
     fn remove(&mut self, provider: &ProviderInfo, window: &mut Window, cx: &mut Context<Self>) {
         let (view, id) = (cx.weak_entity(), provider.id().to_owned());
         let text = format!(
-            "\u{201c}{}\u{201d} and its key will be removed. Conversations stay.",
+            "\u{201c}{}\u{201d} and its key will be removed. Chats stay.",
             provider.title()
         );
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -696,7 +696,7 @@ impl ProvidersView {
             dialog
                 .title("Remove this provider?")
                 .description(text.clone())
-                .ok_text("Remove Provider")
+                .ok_text("Remove provider")
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
@@ -919,14 +919,20 @@ impl ProvidersView {
         div()
             .child(SectionHeader::new("Defaults"))
             .child(self.row(
-                "Provider",
-                "Answers new conversations and questions from the palette.",
+                "Default provider",
+                "Answers new chats and questions from the palette.",
                 None,
                 provider,
                 cx,
             ))
             .child(line(cx))
-            .child(self.row("Model", "For the default provider only.", None, model, cx))
+            .child(self.row(
+                "Default model",
+                "For the default provider only.",
+                None,
+                model,
+                cx,
+            ))
             .child(line(cx))
             .child(
                 div()
@@ -937,7 +943,7 @@ impl ProvidersView {
                     .gap(u(8.0))
                     .child(label_block(
                         "Instructions",
-                        "Sent with every question, before the conversation.",
+                        "Sent with every question, before the chat.",
                         None,
                         cx,
                     ))
@@ -988,7 +994,7 @@ impl ProvidersView {
             .pb(u(4.0))
             .pr(u(ROW_INSET))
             .child(
-                labeled("add-provider", "Add Provider")
+                labeled("add-provider", "Add provider")
                     .icon(icon("plus", 14.0, color))
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                         let server = BackendConfig::OpenAi(OpenAiConfig {
@@ -1297,7 +1303,7 @@ impl ProvidersView {
         let place = place.split('/').next().unwrap_or(place);
         let text = format!("Nothing answers at {place}. Start the server, then check again.");
         notice_row(text.into(), cx)
-            .child(labeled("check-server", "Check Again").on_click(cx.listener(
+            .child(labeled("check-server", "Check again").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.hub.update(cx, |hub, cx| hub.check_servers(cx));
                 },
@@ -1314,14 +1320,14 @@ impl ProvidersView {
         notice_row(failure.text.clone(), cx)
             .when_some(command, |this, command| {
                 this.child(
-                    labeled("copy-install", "Copy Command").on_click(move |_, _, cx| {
+                    labeled("copy-install", "Copy command").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
                     }),
                 )
             })
             .when(missing_program, |this| {
                 this.child(
-                    labeled("look-again", "Look Again")
+                    labeled("look-again", "Look again")
                         .on_click(|_, _, cx| Services::global(cx).ai.find_harnesses()),
                 )
             })
@@ -1352,7 +1358,7 @@ impl ProvidersView {
             div()
                 .flex()
                 .gap(u(8.0))
-                .child(labeled("replace-key", "Replace Key").on_click(cx.listener(
+                .child(labeled("replace-key", "Replace key").on_click(cx.listener(
                     |this, _, window, cx| {
                         if let Some(form) = &mut this.form {
                             form.replacing = true;
@@ -1362,7 +1368,7 @@ impl ProvidersView {
                     },
                 )))
                 .child(
-                    labeled("remove-key", "Remove Key\u{2026}").on_click(cx.listener({
+                    labeled("remove-key", "Remove key\u{2026}").on_click(cx.listener({
                         let name = provider.title();
                         move |this, _, window, cx| this.ask_to_remove_key(&name, window, cx)
                     })),
@@ -1382,7 +1388,7 @@ impl ProvidersView {
                     ),
                 )
                 .child(
-                    labeled("save-key", "Save Key")
+                    labeled("save-key", "Save key")
                         .disabled(empty)
                         .on_click(cx.listener(|this, _, window, cx| this.save_key(window, cx))),
                 )
@@ -1406,7 +1412,7 @@ impl ProvidersView {
         if hub.default_provider() != Some(provider.id()) {
             return None;
         }
-        let text = format!("New conversations now use {}.", provider.title());
+        let text = format!("New chats now use {}.", provider.title());
         let keep = labeled("keep-default", format!("Keep {name}")).on_click(cx.listener(
             move |this, _, _, cx| {
                 let before = before.clone();
@@ -1498,7 +1504,7 @@ impl ProvidersView {
                             cx.notify();
                         }))
                     } else {
-                        labeled("test-provider", "Test Connection")
+                        labeled("test-provider", "Test connection")
                             .tooltip("Asks one short question")
                             .disabled(matches!(
                                 provider.state,
@@ -1512,7 +1518,7 @@ impl ProvidersView {
                     })
                     .when(custom, |this| {
                         this.child(
-                            labeled("remove-provider", "Remove Provider\u{2026}").on_click(
+                            labeled("remove-provider", "Remove provider\u{2026}").on_click(
                                 cx.listener(move |this, _, window, cx| {
                                     this.remove(&removed, window, cx);
                                 }),

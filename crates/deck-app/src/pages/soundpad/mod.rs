@@ -532,7 +532,7 @@ impl SoundpadPage {
         let Some(name) = self.sound(id).map(|sound| sound.name.clone()) else {
             return;
         };
-        let reason = look::sentence(&reason);
+        let reason = crate::services::sentence(&reason);
         self.notify
             .error(format!("\u{201c}{name}\u{201d} did not play"), &reason);
         self.failures.insert(id.clone(), reason.into());

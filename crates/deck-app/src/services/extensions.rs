@@ -157,6 +157,20 @@ impl Extensions {
         });
         let broken = broken.collect();
         (self.0.diagnostics).replace(ServiceId::Extensions, "broken:", broken);
+        for damaged in host.take_damaged() {
+            let lost = match &damaged.extension {
+                None => "Every installed extension was turned off, because the list of what you \
+                         allowed is damaged"
+                    .to_owned(),
+                Some(id) => {
+                    let info = host.extension(id);
+                    let name = info.map_or_else(|| id.clone(), |info| info.name().to_owned());
+                    format!("The settings of {name} are back to their defaults")
+                }
+            };
+            let problem = Diagnostic::set_aside(ServiceId::Extensions, &damaged.file, &lost);
+            self.0.diagnostics.report(problem);
+        }
     }
 
     fn carry_out(

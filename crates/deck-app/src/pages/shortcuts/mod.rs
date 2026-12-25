@@ -14,6 +14,7 @@ mod system;
 mod welcome;
 
 pub use problems::Indicator;
+pub(crate) use problems::open_file;
 pub(crate) use welcome::{Done as WelcomeDone, close as close_welcome, is_due as welcome_is_due};
 pub use welcome::{Welcome, WelcomeSettings, greet};
 

@@ -2,17 +2,63 @@
 
 use super::detail::{Note, abilities, byline, lines, permissions, section};
 use super::{Asked, CONTEXT, Choice, ExtensionsPage, Failure, InstallFolder, button, button_text};
-use crate::services::{Services, sentence};
-use crate::theme::{ActiveTokens as _, u};
+use crate::pages::shortcuts::open_file;
+use crate::services::{ServiceId, Services, sentence};
+use crate::theme::{ActiveTokens as _, Tokens, u};
 use crate::ui::{ICON_GAP, ROW_INSET, icon};
 use deck_ext::manifest::MANIFEST_FILE;
 use deck_ext::{Capabilities, ExtensionHost, Manifest, runs_scripts};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// A message across the page, below the header, with what can be done about it.
+fn strip(
+    id: ElementId,
+    sign: Icon,
+    title: SharedString,
+    text: SharedString,
+    actions: [Button; 2],
+    tokens: &Tokens,
+) -> AnyElement {
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(format!("{} {text}", sentence(&title)))
+        .test_support()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap_x(u(16.0))
+        .gap_y(u(8.0))
+        .px(u(20.0))
+        .py(u(12.0))
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex_1()
+                .min_w(u(240.0))
+                .flex()
+                .items_start()
+                .gap(u(ICON_GAP))
+                .child(div().h(u(20.0)).flex().items_center().child(sign))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(title)
+                        .child(div().text_color(tokens.text_secondary).child(text)),
+                ),
+        )
+        .child(div().flex_none().flex().gap(u(8.0)).children(actions))
+        .into_any_element()
+}
 
 /// Where the extension under review comes from.
 #[derive(Clone)]
@@ -258,74 +304,59 @@ impl ExtensionsPage {
         cx.notify();
     }
 
+    /// Files of extensions that could not be read and were set aside, each until it is dismissed.
+    pub(super) fn render_damaged(cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let problems = Services::global(cx).diagnostics.of(ServiceId::Extensions);
+        let tokens = cx.tokens();
+        let damaged = problems
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, problem)| {
+                let file = problem.kept_file()?.to_owned();
+                let title = problem.problem.clone().into();
+                let text = problem.fix.clone().unwrap_or_default();
+                let name = |what: &str| SharedString::from(format!("{what}-damaged-{index}"));
+                let actions = [
+                    button(name("open"), "Open file")
+                        .on_click(move |_, _, cx| open_file(file.clone(), cx)),
+                    button(name("dismiss"), "Dismiss").on_click(move |_, _, cx| {
+                        let diagnostics = &Services::global(cx).diagnostics;
+                        diagnostics.clear(ServiceId::Extensions, &problem.key);
+                    }),
+                ];
+                let id = SharedString::from(format!("damaged-{index}")).into();
+                let sign = icon("triangle-alert", 16.0, tokens.warning);
+                Some(strip(id, sign, title, text.into(), actions, tokens))
+            });
+        damaged.collect()
+    }
+
     /// The strip below the header that tells why nothing was installed.
     pub(super) fn render_not_installed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let error = self.not_installed.clone()?;
         let tokens = cx.tokens();
-        let title = "Nothing was installed";
-        let strip = div()
-            .id("not-installed")
-            .role(Role::Alert)
-            .aria_label(format!("{title}. {error}"))
-            .test_support()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap_x(u(16.0))
-            .gap_y(u(8.0))
-            .px(u(20.0))
-            .py(u(12.0))
-            .border_b_1()
-            .border_color(tokens.separator)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(u(240.0))
-                    .flex()
-                    .items_start()
-                    .gap(u(ICON_GAP))
-                    .child(div().h(u(20.0)).flex().items_center().child(icon(
-                        "circle-alert",
-                        16.0,
-                        tokens.danger,
-                    )))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(title)
-                            .child(div().text_color(tokens.text_secondary).child(error)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(u(8.0))
-                    .child(
-                        button("choose-another", "Choose another folder\u{2026}")
-                            .tooltip_with_action(
-                                "Choose another folder",
-                                &InstallFolder,
-                                Some(CONTEXT),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.ask_folder(window, cx);
-                            })),
-                    )
-                    .child(
-                        button("dismiss-not-installed", "Dismiss").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.not_installed = None;
-                                this.focus_content(window, cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-        Some(strip.into_any_element())
+        let actions = [
+            button("choose-another", "Choose another folder\u{2026}")
+                .tooltip_with_action("Choose another folder", &InstallFolder, Some(CONTEXT))
+                .on_click(cx.listener(|this, _, window, cx| this.ask_folder(window, cx))),
+            button("dismiss-not-installed", "Dismiss").on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.not_installed = None;
+                    this.focus_content(window, cx);
+                    cx.notify();
+                },
+            )),
+        ];
+        let title = "Nothing was installed".into();
+        let sign = icon("circle-alert", 16.0, tokens.danger);
+        Some(strip(
+            "not-installed".into(),
+            sign,
+            title,
+            error,
+            actions,
+            tokens,
+        ))
     }
 
     fn accept(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {

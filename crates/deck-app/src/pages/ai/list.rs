@@ -38,7 +38,7 @@ actions!(
 );
 
 const CONTEXT: &str = "AiList";
-const ROW: f32 = 32.0;
+const ROW: f32 = ListRow::COMPACT;
 /// The room between the edge of the list and its rows.
 const INSET: f32 = 8.0;
 
@@ -83,7 +83,7 @@ impl EventEmitter<ListEvent> for ConversationList {}
 impl ConversationList {
     /// The list.
     pub fn new(hub: Entity<Hub>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         cx.subscribe(&search, |this, _, event, cx| match event {
             InputEvent::Change => {
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -208,9 +208,9 @@ impl ConversationList {
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let (hub, id) = (hub.clone(), id.clone());
             dialog
-                .title("Delete this conversation?")
+                .title("Delete this chat?")
                 .description(text.clone())
-                .ok_text("Delete Conversation")
+                .ok_text("Delete chat")
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
@@ -364,15 +364,14 @@ impl Render for ConversationList {
         let tokens = cx.tokens();
         let count = shown.len();
         let content = if let Some(error) = error {
-            EmptyState::new("circle-alert", "Conversations could not be read", error)
-                .into_any_element()
+            EmptyState::new("circle-alert", "Chats could not be read", error).into_any_element()
         } else if none && listed {
             div()
                 .px(u(ROW_INSET))
                 .py(u(8.0))
                 .line_height(u(20.0))
                 .text_color(tokens.text_tertiary)
-                .child("Your conversations will be listed here.")
+                .child("Your chats will be listed here.")
                 .into_any_element()
         } else if count == 0 && listed {
             div()
@@ -433,7 +432,7 @@ impl Render for ConversationList {
                 div().px(u(INSET)).py(u(8.0)).child(
                     Input::new(&self.search)
                         .id("ai-search")
-                        .aria_label("Search conversations")
+                        .aria_label("Search chats")
                         .cleanable(true)
                         .text_size(u(text::BODY))
                         .prefix(icon("search", 14.0, tokens.text_tertiary)),
@@ -443,7 +442,7 @@ impl Render for ConversationList {
                 div()
                     .id("ai-list")
                     .role(Role::ListBox)
-                    .aria_label("Conversations")
+                    .aria_label("Chats")
                     .test_support()
                     .track_focus(&self.focus)
                     .relative()

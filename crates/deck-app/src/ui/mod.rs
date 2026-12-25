@@ -14,7 +14,7 @@ mod switch;
 
 pub use empty_state::EmptyState;
 pub use keycap::Keycaps;
-pub use list_row::ListRow;
+pub use list_row::{ListRow, row_frame};
 pub use scaffold::PageScaffold;
 pub use section_header::SectionHeader;
 pub use segmented::{Segmented, step};

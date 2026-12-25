@@ -583,7 +583,8 @@ fn register(commands: &CommandRegistry, voice: &VoiceChanger) {
     add(
         Command::new("voice.set", "Set Voice")
             .with_subtitle("For macros, with the name of a voice")
-            .with_icon("drama"),
+            .with_icon("drama")
+            .needing_args(),
         Box::new(|voice, invocation| {
             let args: SetArgs = invocation.parse_args().map_err(|_| {
                 let names: Vec<String> = voice.presets().iter().map(|p| slug(&p.name)).collect();
