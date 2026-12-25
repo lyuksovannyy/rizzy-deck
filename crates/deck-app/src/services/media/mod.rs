@@ -42,7 +42,7 @@ use deck_vcam::CameraDevice;
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const VIDEO_QUEUE: usize = 2;
 /// Chunks of sound that wait for a slow reader, about 0.6 s.
 const AUDIO_QUEUE: usize = 64;
+/// What [`Media::refresh`] does: nothing, making the list, or making it and once more after that.
+const IDLE: u8 = 0;
+const LISTING: u8 = 1;
+const LIST_AGAIN: u8 = 2;
 
 /// The section "capture" of the settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +256,7 @@ struct Inner {
     dialogs: Mutex<Dialogs>,
     capture: Slot<Arc<dyn CaptureBackend>>,
     listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
-    listing_runs: AtomicBool,
+    listing_state: AtomicU8,
     /// The virtual camera while it is on, which must not be in the picture that it shows.
     own_camera: Mutex<Option<CameraDevice>>,
     /// The system does not let this program see the screen.
@@ -286,7 +290,7 @@ impl Media {
             dialogs: Mutex::default(),
             capture: Slot::new(ServiceId::Capture, states.clone()),
             listing: Mutex::default(),
-            listing_runs: AtomicBool::new(false),
+            listing_state: AtomicU8::new(IDLE),
             own_camera: Mutex::default(),
             screens_denied: AtomicBool::new(false),
             recorded_rate: AtomicU32::new(0),
@@ -435,19 +439,34 @@ impl Media {
     /// Looks for screens, windows and cameras again, in the background. [`Self::subscribe`] tells
     /// when that is done. Do it when a list of sources opens.
     pub fn refresh(&self) {
-        if self.0.listing_runs.swap(true, Ordering::AcqRel) {
+        let next = |state| Some(if state == IDLE { LISTING } else { LIST_AGAIN });
+        let listing = &self.0.listing_state;
+        // Whoever asks while the list is made may know of something that is not in it.
+        if listing.try_update(Ordering::AcqRel, Ordering::Acquire, next) != Ok(IDLE) {
             return;
         }
         let this = self.clone();
         let spawned = std::thread::Builder::new()
             .name("media list".into())
             .spawn(move || {
-                this.list_captures();
-                this.0.listing_runs.store(false, Ordering::Release);
-                this.0.changes.publish(());
+                let listing = &this.0.listing_state;
+                loop {
+                    listing.store(LISTING, Ordering::Release);
+                    this.list_captures();
+                    this.0.changes.publish(());
+                    let done = listing.compare_exchange(
+                        LISTING,
+                        IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    if done.is_ok() {
+                        break;
+                    }
+                }
             });
         if let Err(error) = spawned {
-            self.0.listing_runs.store(false, Ordering::Release);
+            self.0.listing_state.store(IDLE, Ordering::Release);
             log::error!("the sources could not be listed: {error}");
         }
     }

@@ -1079,3 +1079,33 @@ fn screens_give_as_many_pictures_as_are_recorded() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(app.screens.rates().len(), 4);
 }
+
+/// Whoever asks while the list is being made may know of something that is not in it yet.
+#[test]
+fn a_list_asked_for_during_another_one_is_made() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let media = &app.services.media;
+    for round in 0..200 {
+        let id = format!("window:{round}");
+        media.refresh();
+        let spec = deck_capture::SourceSpec::Window {
+            id: round.to_string(),
+            app: "Test".into(),
+            title: "New".into(),
+        };
+        let info = deck_core::media::SourceInfo::new(id.as_str(), spec.kind(), "New");
+        let source = deck_capture::CaptureSource {
+            info,
+            spec,
+            size: None,
+            formats: Vec::new(),
+        };
+        app.screens.list(vec![source], Vec::new());
+        media.refresh();
+        soon("the new window", || {
+            let listed = media.sources();
+            listed.iter().any(|source| source.info.id.as_str() == id)
+        });
+    }
+}
