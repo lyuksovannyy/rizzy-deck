@@ -83,6 +83,8 @@ pub struct RadialSettings {
     /// How far the pointer must be from the centre to pick something, before
     /// [`size`](Self::size).
     pub dead_zone: f64,
+    /// Whether an open menu shows a cursor of its own, which becomes the highlight.
+    pub show_cursor: bool,
     /// How the pointer is kept from the application underneath.
     pub capture: CaptureMode,
     /// Multiplies the motion of a captured mouse.
@@ -100,6 +102,7 @@ impl Default for RadialSettings {
             open_at: OpenAt::default(),
             size: 1.0,
             dead_zone: Appearance::default().dead_zone,
+            show_cursor: true,
             capture: CaptureMode::default(),
             pointer_speed: 1.0,
             min_hold_ms: 100,
@@ -210,6 +213,14 @@ impl Section for RadialSettings {
                 "How far the pointer must be from the middle to pick something.",
             )
             .with_keywords(["center", "radius", "accident"]),
+            new(
+                "show_cursor",
+                "Show the cursor in radial menus",
+                SettingKind::Toggle,
+                "A circle in your accent color shows where you point, and becomes the highlight \
+                 of the item. Without it, only the highlight moves.",
+            )
+            .with_keywords(["pointer", "circle", "highlight", "animation"]),
             new(
                 "capture",
                 "Keep the mouse from other apps",
