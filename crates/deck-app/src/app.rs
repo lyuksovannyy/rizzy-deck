@@ -9,7 +9,7 @@ use crate::{bridge, commands, logging, pages, palette, shell, theme};
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
 use deck_core::settings::{General, SettingsStore};
-use gpui_kit::{App, QuitMode};
+use gpui_kit::{App, AppContext as _, QuitMode};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -81,7 +81,6 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         }
     };
     let (services, requests) = Services::for_system(paths, settings);
-    let ending = services.clone();
 
     let remote = services.requests();
     let served = instance.serve(move |command| {
@@ -101,6 +100,9 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         log::error!("settings may be lost when the process is told to end: {error}");
     }
 
+    // After the instance, so that it goes before it: another process may start only when the devices
+    // of this one are gone.
+    let ending = Ending(services.clone());
     let application = gpui_kit::application()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::Explicit);
@@ -114,11 +116,13 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
         let first = first(command, minimized, &services.settings.get());
         install(services, requests, cx);
         let services = Services::global(cx).clone();
+        let inside = EndingInside(Some(Ending(services.clone())));
+        // Kept for as long as GPUI runs.
+        std::mem::forget(cx.new(|_| inside));
         services.start(Backends::system(&services));
         cx.on_app_quit(move |_| {
             // Not in the future, for which GPUI waits only a moment: recordings are completed here.
-            services.shutdown();
-            services.save_settings();
+            end(&services);
             async {}
         })
         .detach();
@@ -130,11 +134,53 @@ fn start(command: Option<RemoteCommand>, minimized: bool) -> ExitCode {
             First::Tray => shell::open_without_tray(cx),
         }
     });
-    // Does nothing after a usual end.
-    ending.shutdown();
+    drop(ending);
     log::info!("rizzy-deck ends");
     drop(instance);
     ExitCode::SUCCESS
+}
+
+/// Stops the services and saves the settings. The second time there is nothing to do.
+fn end(services: &Services) {
+    services.shutdown();
+    services.save_settings();
+}
+
+/// Ends the services when it goes, which on the main thread happens after a panic, too. Otherwise
+/// recordings would stay without an end, macros would hold their keys, and other programs would
+/// keep the virtual devices.
+///
+/// On Windows and macOS a panic inside a callback of the system ends the process on the spot, so
+/// this is not reached. The next start then removes the devices.
+struct Ending(Services);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            log::error!("the application crashed; ending the services");
+        }
+        end(&self.0);
+    }
+}
+
+/// What a process exits with after a panic of the main thread, as is usual.
+const CRASHED: i32 = 101;
+
+/// An [`Ending`] that GPUI owns, as an entity.
+///
+/// The one in [`start`] comes too late when a window is open: the panic takes GPUI down first, and
+/// closing a window without the connection to the desktop crashes in the graphics driver
+/// (gpui-fast 0.1.24 on Wayland). GPUI lets go of its entities before its windows, so this is the
+/// place to end in order, and then to leave without closing them.
+struct EndingInside(Option<Ending>);
+
+impl Drop for EndingInside {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        if std::thread::panicking() {
+            std::process::exit(CRASHED);
+        }
+    }
 }
 
 /// What a new process does once everything runs.
@@ -238,6 +284,30 @@ mod tests {
             first(Some(toggle.clone()), false, &minimized),
             First::Command(toggle)
         );
+    }
+
+    #[test]
+    fn a_crash_ends_the_services_and_saves_the_settings() {
+        use crate::services::ServiceError;
+        use crate::services::headless::Headless;
+
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let services = app.services.clone();
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ending = Ending(services.clone());
+            let change = |general: &mut General| general.start_minimized = true;
+            services.settings.update(change).unwrap();
+            panic!("on purpose");
+        }));
+        assert!(crash.is_err());
+        assert!(matches!(
+            app.services.audio.mixer().map(drop),
+            Err(ServiceError::Stopped(_))
+        ));
+        let stored = SettingsStore::open(&Paths::with_root(folder.path())).unwrap();
+        stored.register::<General>();
+        assert!(stored.get::<General>().start_minimized);
     }
 
     #[test]

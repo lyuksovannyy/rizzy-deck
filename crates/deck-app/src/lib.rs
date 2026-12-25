@@ -26,7 +26,7 @@
 //! | `diagnostics` | [`Diagnostics`](services::Diagnostics) | What is missing, and how to fix it | every page |
 //! | `notify` | [`Notifier`](services::Notifier) | Toasts and notifications of the system | every page |
 //! | `shortcuts` | [`Shortcuts`](services::Shortcuts) | Global shortcuts, their recording and their state | Shortcuts, Macros, Soundpad, settings |
-//! | `routing` | [`Routing`](services::Routing) | Virtual devices, routes of applications, the microphone switch | Mixer |
+//! | `routing` | [`Routing`](services::Routing) | Virtual devices, routes of applications, the graph of who plays where, the microphone switch | Mixer |
 //! | `audio` | [`Audio`](services::Audio) | The mixer, effect chains, meters, spectra, taps | Mixer; Soundpad for its channels |
 //! | `soundpad` | [`Soundpad`](services::Soundpad) | The sound library and its voices | Soundpad |
 //! | `media` | [`Media`](services::Media) | Live pictures and sounds by source id, Discord calls | Recorder |
@@ -50,7 +50,14 @@
 //! off still. [`pages::Page::new`] builds the view each time the window opens. State that is only
 //! the page's lives in the view, or in a global of its own; back ends are never a page's.
 //!
-//! Test pages with [`services::headless::Headless`], which runs the services without devices.
+//! The view stays while another page is open. Pictures, meters and spectra are for the eye only, so
+//! subscribe to them in [`pages::Page::shown`], and let go of them there.
+//!
+//! What pages share is in [`ui`], such as [`ui::ShortcutField`], which records a global shortcut and
+//! says who else has the keys.
+//!
+//! Test pages with [`services::headless::Headless`], which runs the services over stand-ins for the
+//! devices, opens a page in a window that is not shown, and tells what the page did to them.
 
 pub mod app;
 pub mod assets;
