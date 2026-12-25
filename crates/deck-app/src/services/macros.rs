@@ -5,7 +5,7 @@
 //! follow every change.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
-use super::shortcuts::OwnedShortcut;
+use super::shortcuts::{OwnedShortcut, ShortcutOwner};
 use super::state::{ServiceError, ServiceId, Slot};
 use super::{Input, Lifecycle, Notifier, Routing, STOP_LIMIT, Shortcuts};
 use deck_core::bus::Bus;
@@ -19,7 +19,7 @@ use deck_input::{DisplaySelector, InputError, InputSimulator, Position};
 use deck_macros::{
     ActionError, EngineError, FocusedApp, ImportReport, InputSink, LibraryError, Macro,
     MacroEngine, MacroEvent, MacroHost, MacroId, MacroLibrary, MicMute, MicRules, RawInput,
-    RunningProgram,
+    RunningProgram, TriggerMode,
 };
 use deck_palette::open::Opener;
 use serde::Deserialize;
@@ -31,6 +31,8 @@ use std::time::Duration;
 const WIND_DOWN: Duration = Duration::from_secs(2);
 /// What the commands that run one macro start with.
 const RUN_PREFIX: &str = "macros.run";
+/// What the id of a macro that is only tried out ends with.
+const TRIAL_SUFFIX: &str = "--trial";
 
 /// Why a macro could not be changed or run.
 #[derive(Debug, thiserror::Error)]
@@ -149,7 +151,7 @@ impl Macros {
         register_commands(&engine, commands);
 
         let owner = shortcuts.owner("macros");
-        owner.replace_all(triggers(&engine.macros()));
+        register_triggers(&owner, &engine.macros());
         let (changed, changes) = flume::bounded(1);
         let parts = Parts {
             engine: engine.clone(),
@@ -186,6 +188,11 @@ impl Macros {
                             }
                         }
                         Next::Shortcut(event) => engine.deactivate(&event.id),
+                        Next::Event(MacroEvent::Finished { id, .. }) if is_trial(&id) => {
+                            engine.remove(id.as_str());
+                        }
+                        // Whoever tries it out shows this at the action.
+                        Next::Event(event) if is_trial(event.id()) => {}
                         Next::Event(MacroEvent::Error { id, error, .. }) => {
                             let name = engine.get(id.as_str()).map(|found| found.name.clone());
                             let name = name.unwrap_or_else(|| id.to_string());
@@ -193,7 +200,7 @@ impl Macros {
                         }
                         Next::Event(_) => {}
                         Next::Changed => {
-                            owner.replace_all(triggers(&engine.macros()));
+                            register_triggers(&owner, &engine.macros());
                             register_commands(&engine, &commands);
                             this.changes.publish(());
                         }
@@ -245,7 +252,7 @@ impl Macros {
     pub fn list(&self) -> Vec<Arc<Macro>> {
         let mut macros = self
             .engine()
-            .map(|engine| engine.macros())
+            .map(|engine| saved(&engine))
             .unwrap_or_default();
         macros.sort_by_key(|found| found.name.to_lowercase());
         macros
@@ -258,6 +265,25 @@ impl Macros {
         parts.engine.insert(changed);
         parts.announce();
         Ok(())
+    }
+
+    /// Runs a macro once without saving it: the press actions, then the release actions if its mode
+    /// has them, whatever the focused application is. Follow it with [`MacroEngine::subscribe`]
+    /// under the id returned, by which [`MacroEngine::stop`] also ends it.
+    pub fn try_out(&self, draft: &Macro) -> Result<MacroId, MacroServiceError> {
+        let engine = self.engine()?;
+        let mut trial = draft.clone();
+        trial.id = MacroId::new(format!("{}{TRIAL_SUFFIX}", draft.id));
+        trial.trigger.shortcut = None;
+        if !trial.trigger.mode.has_release_phase() {
+            trial.release.clear();
+        }
+        // Started by hand, this mode goes through once and ends.
+        trial.trigger.mode = TriggerMode::Hold { repeat: false };
+        let id = trial.id.clone();
+        engine.insert(trial);
+        engine.run(id.as_str())?;
+        Ok(id)
     }
 
     /// Deletes a macro. False if there is none with this id.
@@ -294,6 +320,23 @@ impl Parts {
     }
 }
 
+fn is_trial(id: &MacroId) -> bool {
+    id.as_str().ends_with(TRIAL_SUFFIX)
+}
+
+/// The macros of the library, without those that are only tried out.
+fn saved(engine: &MacroEngine) -> Vec<Arc<Macro>> {
+    let mut macros = engine.macros();
+    macros.retain(|found| !is_trial(&found.id));
+    macros
+}
+
+fn register_triggers(owner: &ShortcutOwner, macros: &[Arc<Macro>]) {
+    let passed_on = macros.iter().filter(|found| found.trigger.pass_through);
+    owner.set_pass_through(passed_on.map(|found| found.id.to_string()).collect());
+    owner.replace_all(triggers(macros));
+}
+
 fn triggers(macros: &[Arc<Macro>]) -> Vec<OwnedShortcut> {
     macros
         .iter()
@@ -317,7 +360,7 @@ struct Run {
 /// One command per macro for the palette, and two that take care of all.
 fn register_commands(engine: &Arc<MacroEngine>, commands: &CommandRegistry) {
     let failed = |error: EngineError| CommandError::failed(error);
-    let macros = engine.macros();
+    let macros = saved(engine);
     let wanted: Vec<String> = macros
         .iter()
         .map(|found| format!("{RUN_PREFIX}.{}", found.id))
