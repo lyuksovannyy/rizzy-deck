@@ -218,9 +218,11 @@ impl Section for RadialSettings {
                     ("passthrough", "Through a virtual mouse"),
                     ("off", "Never"),
                 ]),
-                "So that a game does not turn its camera while you pick. The virtual mouse leaves \
-                 no gap when a menu opens, but every motion then goes through this app. It only \
-                 exists on Linux.",
+                "While a menu is open, the mouse moves only the menu, so a game does not turn its \
+                 camera. On Linux your user has to be in the \"input\" group, on macOS the app \
+                 needs the Accessibility permission. Without that the menu itself follows the \
+                 pointer. The virtual mouse, only on Linux, avoids a gap when a menu opens, but \
+                 passes on every motion of the mouse all the time.",
             )
             .with_keywords(["grab", "exclusive", "passthrough", "game", "camera"]),
             new(
