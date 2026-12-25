@@ -62,10 +62,18 @@ application whose move to a mixer channel was refused before.
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
 | Mixer, effects, voice changer | Microphone | Devices that come and go |
 | Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops; refuse the question, see the problem in the list, then allow it and the application moves |
-| System sound as a source | macOS 14.6, System Audio Recording | Levels in the mixer; nothing of our own is in it |
+| System sound as a source | macOS 14.6, System Audio Recording | Levels in the mixer; nothing of our own is in it. A new recording has it as the track "Desktop Audio" beside the stream mix; an application on a mixer channel is then expected on both, see below |
 | Voice changer and soundpad as a microphone | [BlackHole](https://existential.audio/blackhole/) or another virtual device | Discord hears it |
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |
 | Discord calls through the Sunbird plugin | The plugin | Only who is in the call. Voices, cameras and streams need code in the plugin that exists for 64-bit Linux alone. Use a window source and a mixer channel for Discord instead |
 | Extensions | Nothing | `.tsx` extensions in a signed app, see above |
 | Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |
+
+### Sound of the computer in a recording
+
+"Desktop Audio" and the input "System sound" have everything that other applications play. The tap leaves out
+only this program, so an application on a mixer channel is on the desktop track and in the stream mix. They
+are separate tracks of the file. Whoever wants the application once removes the desktop track, or adds
+"System sound" to the mixer and mutes the channel of the application in the stream mix: then the recorder
+does not add the desktop a second time.
