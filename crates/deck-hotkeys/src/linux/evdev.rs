@@ -208,11 +208,15 @@ impl Nodes<'_> {
                 continue;
             }
             let keys = about.map(|(_, keys)| keys);
-            match open(path) {
-                Ok(file) => {
-                    let keys = keys.or_else(|| sys::device_keys(&file).ok());
-                    readable |= keys.is_some_and(|keys| is_useful(&keys));
-                }
+            // Closing a device takes the kernel around 10 ms, which adds up to half a second on a
+            // machine with many, so none is opened unless its keys are not known otherwise.
+            let answer = match keys {
+                Some(keys) => sys::can_read(path).map(|()| is_useful(&keys)),
+                None => open(path)
+                    .map(|file| sys::device_keys(&file).is_ok_and(|keys| is_useful(&keys))),
+            };
+            match answer {
+                Ok(useful) => readable |= useful,
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                     let Ok(node) = fs::metadata(path) else {
                         continue;

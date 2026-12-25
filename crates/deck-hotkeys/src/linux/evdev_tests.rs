@@ -66,6 +66,20 @@ impl FakeNodes {
 
 #[test]
 #[cfg(target_pointer_width = "64")]
+fn looking_for_access_opens_no_device() {
+    let nodes = FakeNodes::new();
+    let dev = nodes.dir.path().join("dev");
+    fs::create_dir_all(&dev).unwrap();
+    // A socket has permissions like any file but cannot be opened.
+    let _socket = std::os::unix::net::UnixListener::bind(dev.join("event0")).unwrap();
+    assert!(open(&dev.join("event0")).is_err());
+    let keyboard = "1000000000007 ff98007a000007ff febeffdfffefffff fffffffffffffffe";
+    nodes.add(0, "Keyboard", keyboard, 0o600);
+    assert_eq!(nodes.access(&Filter::default()), Ok(()));
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
 fn a_readable_gamepad_does_not_hide_that_the_keyboard_is_not() {
     // SAFETY: always succeeds.
     if unsafe { libc::geteuid() } == 0 {
