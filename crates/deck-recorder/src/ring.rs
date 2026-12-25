@@ -1,0 +1,475 @@
+//! The rolling buffer behind instant replay.
+//!
+//! It holds encoded packets, cut into segments that begin with a key frame. Dropping the oldest
+//! segment and copying some into a file need no decoding, so a replay is saved without a gap while
+//! the encoder goes on.
+
+use crate::encoder::KEY_INTERVAL;
+use crate::mkv::{ClusterWriter, Item, Packet};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+const SEGMENT_MS: u64 = KEY_INTERVAL as u64 * 1000;
+/// Key frames may come this much before the multiple of the interval, because of rounded times.
+const SLACK_MS: u64 = 5;
+
+/// Where segments are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Storage {
+    Memory,
+    /// Files in this folder, which is removed with the buffer.
+    Folder(PathBuf),
+}
+
+struct Entry {
+    track: u8,
+    at_ms: u64,
+    key: bool,
+    range: Range<usize>,
+}
+
+enum Data {
+    Memory(Vec<u8>),
+    File(PathBuf, u64),
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        if let Self::File(path, _) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Packets from one key frame up to the next.
+struct Segment {
+    start_ms: u64,
+    entries: Vec<Entry>,
+    data: Data,
+}
+
+impl Segment {
+    /// Whether it has sound from this time on. That is so for a segment before it if the encoder kept
+    /// its pictures back for long.
+    fn has_sound_from(&self, at_ms: u64, has_video: bool) -> bool {
+        let is_sound = |entry: &Entry| !(has_video && entry.track == 1);
+        let mut entries = self.entries.iter().rev();
+        entries.any(|entry| is_sound(entry) && entry.at_ms >= at_ms)
+    }
+
+    fn len(&self) -> u64 {
+        match &self.data {
+            Data::Memory(data) => data.len() as u64,
+            Data::File(_, len) => *len,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Open {
+    start_ms: u64,
+    entries: Vec<Entry>,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct State {
+    tracks: Option<Arc<Vec<u8>>>,
+    segments: VecDeque<Arc<Segment>>,
+    open: Open,
+    /// The latest time of any packet.
+    end_ms: u64,
+}
+
+/// The last seconds of one track.
+pub(crate) struct Ring {
+    keep_ms: u64,
+    has_video: bool,
+    storage: Storage,
+    state: Mutex<State>,
+}
+
+/// A copy of some segments, ready to be written.
+pub(crate) struct Snapshot {
+    tracks: Arc<Vec<u8>>,
+    segments: Vec<Arc<Segment>>,
+    has_video: bool,
+    cutoff_ms: u64,
+    end_ms: u64,
+}
+
+impl Ring {
+    pub fn new(keep: Duration, has_video: bool, storage: Storage) -> io::Result<Self> {
+        if let Storage::Folder(folder) = &storage {
+            fs::create_dir_all(folder)?;
+        }
+        Ok(Self {
+            keep_ms: keep.as_millis() as u64,
+            has_video,
+            storage,
+            state: Mutex::default(),
+        })
+    }
+
+    /// Takes the next thing out of the encoder.
+    pub fn push(&self, item: Item) {
+        let mut state = self.state.lock();
+        let packet = match item {
+            Item::Tracks(tracks) => {
+                // Another encoder: its packets cannot be in one file with the older ones.
+                let end_ms = state.end_ms;
+                *state = State {
+                    tracks: Some(Arc::new(tracks)),
+                    end_ms,
+                    ..State::default()
+                };
+                return;
+            }
+            Item::Packet(packet) => packet,
+        };
+        let Packet {
+            track,
+            at_ms,
+            key,
+            data,
+        } = packet;
+        let begins = if self.has_video {
+            track == 1 && key
+        } else {
+            (at_ms + SLACK_MS) / SEGMENT_MS > (state.open.start_ms + SLACK_MS) / SEGMENT_MS
+        };
+        if begins {
+            self.close_segment(&mut state);
+        }
+        if state.open.entries.is_empty() {
+            if self.has_video && track == 1 && !begins {
+                // It cannot be shown without a key frame before. Sound can come first: encoders keep
+                // pictures back for longer.
+                return;
+            }
+            state.open.start_ms = at_ms;
+        }
+        let from = state.open.data.len();
+        state.open.data.extend_from_slice(&data);
+        let range = from..from + data.len();
+        state.open.entries.push(Entry {
+            track,
+            at_ms,
+            key,
+            range,
+        });
+        state.end_ms = state.end_ms.max(at_ms);
+    }
+
+    fn close_segment(&self, state: &mut State) {
+        let Open {
+            start_ms,
+            entries,
+            data,
+        } = std::mem::take(&mut state.open);
+        if entries.is_empty() {
+            return;
+        }
+        let data = self.store(data);
+        state.segments.push_back(Arc::new(Segment {
+            start_ms,
+            entries,
+            data,
+        }));
+        // The second segment has to reach far enough back for the first to be useless, with a
+        // whole segment to spare as replays begin at a multiple of the interval.
+        let Some(needed) = state.end_ms.checked_sub(self.keep_ms + SEGMENT_MS) else {
+            return;
+        };
+        while state.segments.get(1).is_some_and(|s| s.start_ms <= needed)
+            && !state.segments[0].has_sound_from(needed, self.has_video)
+        {
+            state.segments.pop_front();
+        }
+    }
+
+    fn store(&self, data: Vec<u8>) -> Data {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let Storage::Folder(folder) = &self.storage else {
+            return Data::Memory(data);
+        };
+        let name = format!("{}.segment", COUNT.fetch_add(1, Ordering::Relaxed));
+        let path = folder.join(name);
+        match fs::write(&path, &data) {
+            Ok(()) => Data::File(path, data.len() as u64),
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                log::warn!("keeping a replay segment in memory: {error}");
+                Data::Memory(data)
+            }
+        }
+    }
+
+    /// The time of the latest packet, in milliseconds of the session.
+    pub fn end_ms(&self) -> u64 {
+        self.state.lock().end_ms
+    }
+
+    /// The time of the first packet, in milliseconds of the session.
+    pub fn start_ms(&self) -> Option<u64> {
+        let state = self.state.lock();
+        let first = state.segments.front().map(|segment| segment.start_ms);
+        first.or_else(|| (!state.open.entries.is_empty()).then_some(state.open.start_ms))
+    }
+
+    /// How much is in it, and its size in bytes.
+    pub fn buffered(&self) -> (Duration, u64) {
+        let state = self.state.lock();
+        let first = state.segments.front().map(|segment| segment.start_ms);
+        let start = first.unwrap_or(state.open.start_ms);
+        let held = match state.open.entries.is_empty() && first.is_none() {
+            true => 0,
+            false => state.end_ms.saturating_sub(start).min(self.keep_ms),
+        };
+        let bytes: u64 = state.segments.iter().map(|segment| segment.len()).sum();
+        let bytes = bytes + state.open.data.len() as u64;
+        (Duration::from_millis(held), bytes)
+    }
+
+    /// The last key frame time at or before a time.
+    pub const fn key_ms(at_ms: u64) -> u64 {
+        at_ms / SEGMENT_MS * SEGMENT_MS
+    }
+
+    /// Where a replay of the last `length` up to `end_ms` begins: at a time where every track of the
+    /// session has a key frame.
+    pub fn cutoff_ms(end_ms: u64, length: Duration) -> u64 {
+        Self::key_ms(end_ms.saturating_sub(length.as_millis() as u64))
+    }
+
+    /// Everything from `cutoff_ms` to `end_ms`; `None` if there is nothing.
+    pub fn snapshot(&self, cutoff_ms: u64, end_ms: u64) -> Option<Snapshot> {
+        let state = self.state.lock();
+        let open = Segment {
+            start_ms: state.open.start_ms,
+            entries: (state.open.entries.iter())
+                .map(|entry| Entry {
+                    range: entry.range.clone(),
+                    ..*entry
+                })
+                .collect(),
+            data: Data::Memory(state.open.data.clone()),
+        };
+        let segments: Vec<_> = state
+            .segments
+            .iter()
+            .cloned()
+            .chain((!open.entries.is_empty()).then(|| Arc::new(open)))
+            .filter(|segment| {
+                segment.start_ms <= end_ms
+                    && (segment.start_ms + SLACK_MS >= cutoff_ms
+                        || segment.has_sound_from(cutoff_ms, self.has_video))
+            })
+            .collect();
+        (!segments.is_empty()).then_some(Snapshot {
+            tracks: state.tracks.clone()?,
+            segments,
+            has_video: self.has_video,
+            cutoff_ms,
+            end_ms,
+        })
+    }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        *self.state.lock() = State::default();
+        if let Storage::Folder(folder) = &self.storage {
+            // Fails while a snapshot still uses it; the folder is emptied at the next start.
+            let _ = fs::remove_dir(folder);
+        }
+    }
+}
+
+impl Snapshot {
+    /// Writes a Matroska file whose time zero is the cutoff.
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        self.write_to(File::create(path)?)?.sync_all()
+    }
+
+    /// Writes the same into anything else.
+    pub fn write_to<W: Write>(&self, out: W) -> io::Result<W> {
+        let mut out = ClusterWriter::new(BufWriter::new(out), &self.tracks)?;
+        for segment in &self.segments {
+            let read;
+            let data: &[u8] = match &segment.data {
+                Data::Memory(data) => data,
+                Data::File(path, _) => {
+                    read = fs::read(path)?;
+                    &read
+                }
+            };
+            let is_before = segment.start_ms + SLACK_MS < self.cutoff_ms;
+            for entry in &segment.entries {
+                // Sound that belongs to the frames before the first key frame, or after the end.
+                // Frames after it stay, as earlier ones may depend on them.
+                let is_picture = self.has_video && entry.track == 1;
+                let early = match is_before {
+                    true => is_picture || entry.at_ms < self.cutoff_ms,
+                    false => entry.at_ms + SLACK_MS < self.cutoff_ms,
+                };
+                let late = !is_picture && entry.at_ms > self.end_ms;
+                if early || late {
+                    continue;
+                }
+                let packet = data
+                    .get(entry.range.clone())
+                    .ok_or(io::ErrorKind::UnexpectedEof)?;
+                let at = entry.at_ms.saturating_sub(self.cutoff_ms);
+                out.write(entry.track, at, entry.key, packet)?;
+            }
+        }
+        out.finish()?.into_inner().map_err(io::Error::from)
+    }
+
+    /// When its first packet comes, in milliseconds after the cutoff.
+    pub fn first_ms(&self) -> u64 {
+        let entries = self.segments.iter().flat_map(|segment| &segment.entries);
+        entries
+            .map(|entry| entry.at_ms)
+            .find(|at_ms| at_ms + SLACK_MS >= self.cutoff_ms)
+            .map_or(0, |at_ms| at_ms.saturating_sub(self.cutoff_ms))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mkv::Demuxer;
+
+    fn fill(ring: &Ring, seconds: u64) {
+        ring.push(Item::Tracks(Vec::new()));
+        for n in 0..seconds * 30 {
+            let at_ms = n * 1000 / 30;
+            let push = |track, key| {
+                ring.push(Item::Packet(Packet {
+                    track,
+                    at_ms,
+                    key,
+                    data: vec![n as u8; 10],
+                }));
+            };
+            push(1, n % 60 == 0);
+            push(2, true);
+        }
+    }
+
+    fn read(path: &Path) -> Vec<Packet> {
+        let mut demuxer = Demuxer::new(File::open(path).unwrap());
+        std::iter::from_fn(|| demuxer.next().unwrap())
+            .filter_map(|item| match item {
+                Item::Packet(packet) => Some(packet),
+                Item::Tracks(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keeps_and_saves_the_last_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ring");
+        for storage in [Storage::Memory, Storage::Folder(folder.clone())] {
+            let ring = Ring::new(Duration::from_secs(10), true, storage).unwrap();
+            fill(&ring, 61);
+            let (held, bytes) = ring.buffered();
+            assert_eq!(held, Duration::from_secs(10));
+            assert!((10 * 600..=15 * 600).contains(&bytes), "{bytes}");
+
+            let end = ring.end_ms();
+            let cutoff = Ring::cutoff_ms(end, Duration::from_secs(10));
+            assert_eq!(cutoff, 50_000);
+            let snapshot = ring.snapshot(cutoff, end).unwrap();
+            // It stays complete while the ring goes on.
+            fill(&ring, 5);
+            let path = dir.path().join("out.mkv");
+            snapshot.write(&path).unwrap();
+            let packets = read(&path);
+            assert_eq!(
+                (packets[0].track, packets[0].at_ms, packets[0].key),
+                (1, 0, true)
+            );
+            let video = packets.iter().filter(|p| p.track == 1);
+            assert_eq!(video.count(), 11 * 30, "no frame is missing or twice");
+            assert_eq!(packets.iter().map(|p| p.at_ms).max(), Some(end - cutoff));
+        }
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_young_ring_gives_what_it_has() {
+        let ring = Ring::new(Duration::from_secs(30), true, Storage::Memory).unwrap();
+        assert!(ring.snapshot(0, 100).is_none());
+        assert_eq!(ring.buffered(), (Duration::ZERO, 0));
+        fill(&ring, 3);
+        assert!(ring.snapshot(0, 3000).is_some());
+    }
+
+    #[test]
+    fn sound_may_come_out_of_the_encoder_before_its_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Ring::new(Duration::from_secs(30), true, Storage::Memory).unwrap();
+        ring.push(Item::Tracks(Vec::new()));
+        let push = |track, at_ms, key| {
+            ring.push(Item::Packet(Packet {
+                track,
+                at_ms,
+                key,
+                data: vec![1],
+            }));
+        };
+        push(1, 0, false);
+        for n in 0..100 {
+            push(2, n * 40, true);
+        }
+        push(1, 0, true);
+        push(2, 4000, true);
+        push(1, 40, false);
+        push(1, 5000, true);
+        push(1, 6000, true);
+        let path = dir.path().join("out.mkv");
+        ring.snapshot(0, 7000).unwrap().write(&path).unwrap();
+        let packets = read(&path);
+        let count = |track| packets.iter().filter(|p| p.track == track).count();
+        assert_eq!((count(1), count(2)), (4, 101));
+
+        // Also when a replay begins in the middle of it.
+        push(1, 32_500, true);
+        push(1, 33_000, true);
+        let cutoff = Ring::cutoff_ms(33_000, Duration::from_secs(30));
+        assert_eq!(cutoff, 2000);
+        let snapshot = ring.snapshot(cutoff, 33_000).unwrap();
+        snapshot.write(&path).unwrap();
+        let packets = read(&path);
+        let count = |track| packets.iter().filter(|p| p.track == track).count();
+        assert_eq!((count(1), count(2)), (4, 51));
+    }
+
+    #[test]
+    fn sound_alone_is_cut_at_the_same_times() {
+        let ring = Ring::new(Duration::from_secs(4), false, Storage::Memory).unwrap();
+        ring.push(Item::Tracks(Vec::new()));
+        for n in 0..1000u64 {
+            ring.push(Item::Packet(Packet {
+                track: 1,
+                at_ms: n * 20,
+                key: true,
+                data: vec![1],
+            }));
+        }
+        let state = ring.state.lock();
+        assert!(state.segments.iter().all(|s| s.start_ms % 2000 == 0));
+        assert!(state.segments.len() <= 4);
+    }
+}
