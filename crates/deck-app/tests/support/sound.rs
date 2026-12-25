@@ -176,8 +176,7 @@ pub fn fill_mixer(services: &Services) -> Result<(), Box<dyn std::error::Error>>
             .ok_or(format!("no {name}"))
     };
     let device = DeviceSelection::Id(DeviceId::new("test:speakers"));
-    mixer.select_output(MixId::Stream, device.clone())?;
-    mixer.select_output(MixId::Microphone, device)?;
+    mixer.select_output(MixId::Stream, device)?;
     for (name, monitor, stream, color) in [
         ("Microphone", 0.0, 0.0, None),
         ("Game", -8.0, -14.5, Some(Accent::Orange)),

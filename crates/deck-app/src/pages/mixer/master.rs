@@ -406,7 +406,7 @@ impl Master {
                     .flex()
                     .items_center()
                     .gap(u(8.0))
-                    .child(self.title(cx).w(u(56.0)).flex_none())
+                    .child(self.title(cx).w(u(80.0)).flex_none())
                     .child(div().flex_1().min_w_0().child(self.output(cx)))
                     .child(self.effects_button(cx))
                     .children(self.menu_button(cx)),
