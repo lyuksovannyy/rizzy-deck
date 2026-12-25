@@ -175,6 +175,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         open_first,
     )?;
+    let shortcut = |keys: &str| -> Result<(), Box<dyn Error>> {
+        let keys = keys.parse()?;
+        store.edit(|library| {
+            let id = library.menus[0].id.clone();
+            library.set_shortcut(&id, Some(keys))
+        })?;
+        Ok(())
+    };
+    shortcut("Ctrl+Alt+Shift+Super+F12")?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-long-shortcut",
+        SMALLEST,
+        open_first,
+    )?;
+    shortcut("Ctrl+Alt+R")?;
     editor(
         &mut cx,
         &out,
@@ -247,6 +264,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         |page, window, cx| {
             open_first(page, window, cx);
         },
+    )?;
+    editor_then(
+        &mut cx,
+        &out,
+        "radial-editor-large-scale-list",
+        WINDOW,
+        |window, cx| window.press("escape", cx),
+        open_first,
+    )?;
+    editor_then(
+        &mut cx,
+        &out,
+        "radial-editor-large-scale-menu",
+        WINDOW,
+        |window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+        },
+        open_first,
     )?;
     wear(&mut cx, look(Theme::Light, Accent::Blue))?;
     editor(
