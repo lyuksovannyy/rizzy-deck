@@ -9,8 +9,8 @@ use deck_capture::{CaptureError, CaptureSource, PickTarget};
 use deck_core::command::Invocation;
 use deck_core::media::{SourceId, SourceInfo, SourceKind};
 use deck_recorder::{
-    CallRule, FrameRate, IsoMedia, IsoSource, Person, RecorderHandle, RecorderSettings, Rotation,
-    Scene, SceneCollection, SceneItem, SourceSpec, TestPattern,
+    AudioTrackSpec, CallRule, FrameRate, IsoMedia, IsoSource, Person, RecorderHandle,
+    RecorderSettings, Rotation, Scene, SceneCollection, SceneItem, SourceSpec, TestPattern,
 };
 use deck_sunbird::protocol::TapState;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -22,7 +22,7 @@ use rizzy_deck::mod_key;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, PluginState, ServiceId};
+use rizzy_deck::services::{AudioSettings, Backends, PluginState, ServiceId};
 use std::time::Duration;
 use support::{discord, recording, start, with_discord, with_plugin};
 use tempfile::TempDir;
@@ -830,6 +830,15 @@ fn a_new_recording_has_the_sound_of_the_desktop(cx: &mut TestAppContext) {
         let tracks = test.recorder().setup().audio.into_iter();
         tracks.map(|track| track.name).collect::<Vec<_>>()
     };
+    if !cfg!(target_os = "linux") {
+        // There the desktop never has the mixer in it. A new mixer of Windows brings the desktop.
+        let expected: &[_] = match test.app.services.audio.has_desktop_channel() {
+            true => &["Stream Mix"],
+            false => &["Stream Mix", "Desktop Audio"],
+        };
+        assert_eq!(tracks(), expected);
+        return;
+    }
     // Without routing the desktop has the mixer in it, so the stream mix would be heard twice.
     assert_eq!(tracks(), ["Desktop Audio", "Microphone"]);
     // It can be taken out and added again.
@@ -855,11 +864,109 @@ fn scenes_that_cannot_be_read_are_not_just_gone(cx: &mut TestAppContext) {
         .iter()
         .find(|problem| problem.kept_file().is_some())
         .unwrap_or_else(|| panic!("{found:?}"));
-    assert!(problem.problem.contains("started with new scenes"));
+    assert!(problem.problem.contains("started with a new scene"));
     assert!(
         problem.fix.as_ref().unwrap().contains("broken-"),
         "{problem:?}"
     );
+}
+
+/// Starts the recorder once, damages this file of it if there is one, and starts it again. Returns
+/// the names of the tracks and the number of sources in the scene, before and after.
+fn restart_without(name: Option<&str>) -> [(Vec<String>, usize); 2] {
+    let folder = tempfile::tempdir().unwrap();
+    let look = |app: &Headless| {
+        let recorder = app.services.recorder.handle().unwrap();
+        let tracks = recorder.setup().audio.into_iter().map(|track| track.name);
+        let items = recorder.scenes().active_scene().unwrap().items.len();
+        (tracks.collect(), items)
+    };
+    let app = start(folder.path(), |backends| backends);
+    let recorder = app.services.recorder.handle().unwrap();
+    // No sound is a choice, too.
+    if name != Some("setup.json") {
+        let mut setup = recorder.setup();
+        setup.audio.clear();
+        recorder.set_setup(setup);
+    }
+    let before = look(&app);
+    let data = app.services.paths.data_dir.join("recorder");
+    drop((recorder, app));
+    assert!(data.join("setup.json").exists() && data.join("scenes.json").exists());
+    if let Some(name) = name {
+        std::fs::write(data.join(name), "{ nonsense").unwrap();
+    }
+    let app = start(folder.path(), |backends| backends);
+    [before, look(&app)]
+}
+
+#[test]
+fn each_damaged_file_starts_over_like_a_new_one() {
+    let [before, after] = restart_without(None);
+    assert_eq!(after, before);
+    assert!(before.0.is_empty(), "the user wants no sound");
+
+    let [before, after] = restart_without(Some("setup.json"));
+    assert!(!before.0.is_empty());
+    assert_eq!(after, before);
+
+    let [before, after] = restart_without(Some("scenes.json"));
+    assert_eq!(before.1, usize::from(cfg!(target_os = "linux")));
+    assert_eq!(after, before, "the sound stays as it was");
+}
+
+#[test]
+fn a_recorder_that_is_new_while_the_mixer_is_off_has_the_desktop_later() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    app.services.settings.register::<AudioSettings>();
+    let settings = &app.services.settings;
+    settings
+        .update::<AudioSettings>(|audio| audio.enabled = false)
+        .unwrap();
+    let backends = app.backends();
+    app.run(backends).unwrap();
+    assert!(app.services.audio.mixer().is_err());
+    let tracks = app.services.recorder.handle().unwrap().setup().audio;
+    let ids: Vec<_> = tracks.iter().map(|t| t.source_id.as_str()).collect();
+    // The new mixer of Windows gets a channel with the desktop.
+    let expected: &[_] = match cfg!(windows) {
+        true => &["mixer:stream"],
+        false => &["mixer:stream", "mixer:desktop"],
+    };
+    assert_eq!(ids, expected);
+}
+
+#[gpui_kit::test]
+fn a_voice_of_a_call_is_not_twice_in_the_video(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let server = discord(folder.path());
+    server.set_state(support::call());
+    let test = open_with(cx, |_| {}, with_discord(folder.path()));
+    let link = test.app.services.media.discord().clone();
+    settle(cx, "the call", |_| link.sources().len() == 6);
+    // The desktop has Discord in it.
+    let mut setup = test.recorder().setup();
+    setup.audio = vec![AudioTrackSpec::new("mixer:desktop", "Desktop Audio")];
+    test.recorder().set_setup(setup);
+    test.act(cx, |_, _| {});
+    test.tab(cx, Tab::Audio);
+    test.click(cx, "add-audio");
+    settle(cx, "the voices", |cx| {
+        test.has(cx, "add-discord:1002:voice")
+    });
+    test.click(cx, "add-discord:1002:voice");
+    let ben = || test.recorder().setup().audio[1].clone();
+    assert_eq!(ben().name, "Ben");
+    assert!(!ben().in_program && ben().record_separately);
+    assert!(!test.has(cx, "heard-twice-0"));
+    // Whoever wants it nevertheless is told.
+    test.click_in(cx, "track-discord:1002:voice", "in-program");
+    assert!(ben().in_program);
+    let warning = test.label(cx, "heard-twice-0");
+    assert!(warning.contains("so Ben can be heard twice"), "{warning}");
+    test.click_in(cx, "track-mixer:desktop", "remove-track");
+    assert!(!test.has(cx, "heard-twice-0"));
 }
 
 #[gpui_kit::test]

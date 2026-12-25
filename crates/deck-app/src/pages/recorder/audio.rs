@@ -1,10 +1,11 @@
 //! The sound of the recording: what is in the mix, what has a track of its own, and how loud.
 
+use super::heard_twice::Program;
 use super::meters::{MeterView, VALUE};
 use super::text::{MAX_DB, MIN_DB, decibels, from_db, to_db};
 use super::widgets::{Titled as _, hint, icon_button, line, reveal};
 use super::{RecorderPage, Tab, View};
-use crate::services::Media;
+use crate::services::DiscordChannels;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, icon};
 use deck_core::media::SourceId;
@@ -17,10 +18,6 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
-
-fn is_stream_mix(track: &AudioTrackSpec) -> bool {
-    track.source_id.as_str() == "mixer:stream"
-}
 
 /// The widgets of the panel that keep a state of their own.
 #[derive(Default)]
@@ -143,23 +140,24 @@ impl RecorderPage {
                 cx,
             ));
         }
-        let heard = |track: &&AudioTrackSpec| track.in_program;
-        let mut in_program = tracks.iter().filter(heard);
-        let has_desktop = in_program.any(|track| Media::is_desktop_sound(&track.source_id))
-            && self.services.audio.desktop_has_mixer();
-        let is_mix = |track: &AudioTrackSpec| track.source_id.as_str() == "mixer:monitor";
-        if has_desktop && tracks.iter().filter(heard).any(is_mix) {
-            rows.push(hint(
-                "The Monitor Mix is part of the Desktop Audio, so it is heard twice in the video.",
-                cx,
-            ));
-        } else if has_desktop && tracks.iter().filter(heard).any(is_stream_mix) {
-            rows.push(hint(
-                "What is in both the Stream Mix and the Desktop Audio, such as the soundpad, is \
-                 heard twice in the video.",
-                cx,
-            ));
-        }
+        let program = Program::of(&tracks, &self.services.audio);
+        rows.extend(
+            program
+                .warnings()
+                .into_iter()
+                .enumerate()
+                .map(|(index, warning)| {
+                    let id = SharedString::from(format!("heard-twice-{index}"));
+                    let label = SharedString::from(warning);
+                    div()
+                        .id(id)
+                        .role(Role::Note)
+                        .aria_label(label.clone())
+                        .test_support()
+                        .child(hint(label, cx))
+                        .into_any_element()
+                }),
+        );
         let head = div()
             .h(u(40.0))
             .flex()
@@ -303,10 +301,18 @@ impl RecorderPage {
         let focus = cx.focus_handle();
         self.audio.added = Some((id.clone(), focus.clone()));
         self.audio.must_show = true;
+        // Discord plays everybody, so the video would have them twice.
+        let is_heard = DiscordChannels::is_played(id.as_str())
+            && Program::of(&self.setup.audio, &self.services.audio).has_call();
         self.edit_setup(
             |setup| {
                 if !setup.audio.iter().any(|track| track.source_id == id) {
-                    setup.audio.push(AudioTrackSpec::new(id, name));
+                    let mut track = AudioTrackSpec::new(id, name);
+                    if is_heard {
+                        track.in_program = false;
+                        track.record_separately = true;
+                    }
+                    setup.audio.push(track);
                 }
             },
             cx,

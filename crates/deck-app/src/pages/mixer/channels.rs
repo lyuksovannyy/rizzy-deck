@@ -8,6 +8,7 @@ use super::strip::{
 };
 use super::widgets::{ask_name, report};
 use crate::bridge;
+use crate::pages::recorder::heard_twice;
 use crate::services::{ChainTarget, Request, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, Weight, icon, page_action};
@@ -281,7 +282,7 @@ impl Channels {
         cx: &mut Context<Self>,
     ) {
         let has_desktop = self.services.audio.has_desktop_channel();
-        let is_loopback = self.is_loopback(&source);
+        let is_loopback = strip::is_loopback(&self.services, &source);
         let mut channel = strip::input_channel(name, source, is_loopback, has_desktop);
         if let Some(icon) = icon {
             channel.icon = Some(icon.into());
@@ -296,15 +297,6 @@ impl Channels {
         }
     }
 
-    fn is_loopback(&self, source: &SourceConfig) -> bool {
-        let SourceConfig::Device { device } = source else {
-            return false;
-        };
-        let devices = self.services.audio.foreign_devices();
-        let input = devices.resolve(deck_audio::Direction::Input, device);
-        input.is_some_and(|input| input.is_loopback)
-    }
-
     /// Adds somebody of the Discord call.
     fn add_discord(&mut self, source: &DiscordSource, cx: &mut Context<Self>) {
         let key = source.info.id.as_str();
@@ -313,10 +305,25 @@ impl Channels {
         // Discord itself plays it already.
         channel.monitor.muted = true;
         if self.add_channel(channel, cx) {
+            let recorder = self.services.recorder.handle();
+            let is_twice = recorder.is_ok_and(|recorder| {
+                heard_twice::Program::of(&recorder.setup().audio, &self.services.audio)
+                    .has_call_beside_stream()
+            });
+            let twice = match is_twice {
+                true => {
+                    " Recordings have the call from Discord as well, so there it is heard twice \
+                     unless you mute the channel for the stream."
+                }
+                false => "",
+            };
             self.services.notify.info(
                 format!("{} is in the mixer", source.info.name),
-                "You hear them from Discord already, so the channel is muted for you. The stream \
-                 gets it, and the virtual microphone does not, or they would hear themselves.",
+                format!(
+                    "You hear them from Discord already, so the channel is muted for you. The \
+                     stream gets it, and the virtual microphone does not, or they would hear \
+                     themselves.{twice}"
+                ),
             );
         }
     }
@@ -408,7 +415,7 @@ impl Channels {
                 continue;
             }
             let weak = this.downgrade();
-            let is_loopback = this.read(cx).is_loopback(&source);
+            let is_loopback = strip::is_loopback(&services, &source);
             let title = match &source {
                 source if *source == SourceConfig::default_input() => "Microphone".into(),
                 _ => name.to_string(),

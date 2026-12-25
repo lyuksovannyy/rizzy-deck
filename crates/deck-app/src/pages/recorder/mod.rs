@@ -9,6 +9,7 @@ mod add;
 mod audio;
 mod avatars;
 mod geometry;
+pub(crate) mod heard_twice;
 mod inspector;
 mod library;
 mod meters;

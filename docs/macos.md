@@ -74,6 +74,10 @@ application whose move to a mixer channel was refused before.
 
 "Desktop Audio" and the input "System sound" have everything that other applications play. The tap leaves out
 only this program, so an application on a mixer channel is on the desktop track and in the stream mix. They
-are separate tracks of the file. Whoever wants the application once removes the desktop track, or adds
-"System sound" to the mixer and mutes the channel of the application in the stream mix: then the recorder
-does not add the desktop a second time.
+are separate tracks of the file, but the video has both. Whoever wants the application once does one of
+these:
+
+- Remove the track "Desktop Audio" on the Recorder page. The stream mix then has only what is on channels.
+- Take the desktop through the mixer: add "System sound" as a channel, mute the channel of the application in
+  the stream mix, **and** remove the track "Desktop Audio" on the Recorder page. A recording that was set up
+  before keeps that track until you remove it. The page warns while everything is in the video twice.

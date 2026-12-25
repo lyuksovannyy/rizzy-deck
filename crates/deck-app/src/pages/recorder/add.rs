@@ -3,6 +3,7 @@
 //! Either takes the place of the list it adds to. It is one stop for Tab, the arrow keys go
 //! through it, Enter adds, and Escape goes back.
 
+use super::heard_twice::Program;
 use super::sources::{Place, is_voice};
 use super::text::{kind_icon, source_icon};
 use super::widgets::{
@@ -475,6 +476,7 @@ impl RecorderPage {
             .filter(|source| source.audio && !has(&source.info.id))
             .cloned()
             .collect();
+        let program = Program::of(&self.setup.audio, &self.services.audio);
         let mut lines = Vec::new();
         for source in &free {
             let info = &source.info;
@@ -483,7 +485,11 @@ impl RecorderPage {
                 let lead = Lead::Icon(kind_icon(info.kind));
                 let entry = Entry::new(format!("add-{}", info.id), lead, info.name.clone(), add);
                 lines.push(Line::Title("This computer"));
-                lines.push(entry.about(info.detail.clone()).into());
+                let about = match program.stream_brings_desktop() {
+                    true => "Is in the Stream Mix already".to_owned(),
+                    false => info.detail.clone(),
+                };
+                lines.push(entry.about(about).into());
             }
         }
         lines.push(Line::Title("Mixer"));
@@ -544,6 +550,11 @@ impl RecorderPage {
         }
         if lines.len() == before {
             let text = "Every voice of the call is in the recording.";
+            lines.push(Line::Note(hint(text, cx)));
+        } else if program.has_call() {
+            // What `add_track` does.
+            let text = "The video has the whole call already, as Discord plays it. What you add here \
+                        gets an audio track of its own beside that.";
             lines.push(Line::Note(hint(text, cx)));
         }
         lines

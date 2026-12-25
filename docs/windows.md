@@ -38,7 +38,8 @@ mix, which has it already. To give it a level or a file of its own, let the reco
 mute the Desktop channel and unmute the ones you want. The same goes for a program that was moved to a
 channel with a virtual cable: it would be in the stream mix twice.
 
-Without the Desktop channel, or while it is muted, the recorder offers the same sound as "Desktop Audio".
+The recorder also offers the same sound as "Desktop Audio". Add it only without the Desktop channel, or while
+that is muted in the stream mix. Otherwise everything is in the video twice, and the Recorder page warns of it.
 
 ## The installer
 
