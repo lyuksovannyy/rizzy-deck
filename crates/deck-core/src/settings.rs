@@ -258,6 +258,15 @@ pub enum SettingsError {
     /// The settings file could not be read or written.
     #[error(transparent)]
     File(#[from] FsError),
+    /// The settings file can be read but is not TOML, and it could not be set aside to start with
+    /// the defaults. It is where it was, unchanged.
+    #[error("{damage}. It cannot be set aside: {source}")]
+    Damaged {
+        /// What is wrong with the file, and which file it is.
+        damage: Box<FsError>,
+        /// Why it cannot be renamed.
+        source: std::io::Error,
+    },
     /// No registered section describes this id.
     #[error("there is no setting {0:?}")]
     UnknownSetting(String),
@@ -343,10 +352,12 @@ impl SettingsStore {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |time| time.as_secs());
                 let aside = path.with_file_name(format!("settings.broken-{seconds}.toml"));
-                std::fs::rename(&path, &aside).map_err(|source| FsError::Write {
-                    path: aside.clone(),
-                    source,
-                })?;
+                if let Err(source) = std::fs::rename(&path, &aside) {
+                    return Err(SettingsError::Damaged {
+                        damage: Box::new(error),
+                        source,
+                    });
+                }
                 log::warn!(
                     "{error}; using defaults, the old file is now {}",
                     aside.display()
@@ -1419,6 +1430,36 @@ mod tests {
             assert!(error.ends_with("is not one of 30, 60"), "{error}");
         }
         assert_eq!(store.get::<Ai>().fps, 60);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_file_that_cannot_be_set_aside_is_named_with_both_reasons() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let files = Files::new("x = [");
+        let file = files.paths.settings_file();
+        let folder = file.parent().unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        // Root may write anywhere.
+        let is_root = std::fs::write(folder.join("probe"), "").is_ok();
+        let opened = SettingsStore::open(&files.paths);
+        allow(0o755);
+        if is_root {
+            return;
+        }
+        let error = opened.expect_err("the file is still there");
+        let text = error.to_string();
+        assert!(
+            matches!(&error, SettingsError::Damaged { damage, .. } if damage.path() == file),
+            "{error:?}"
+        );
+        assert!(text.contains("is not valid (line 1)"), "{text}");
+        assert!(text.contains("It cannot be set aside"), "{text}");
+        assert!(!text.contains("broken-"), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = [");
     }
 
     #[test]

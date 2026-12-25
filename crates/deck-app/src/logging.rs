@@ -92,12 +92,50 @@ pub fn init(paths: &Paths) {
     }));
 }
 
-fn open(path: &Path) -> io::Result<File> {
-    if fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_SIZE) {
-        fs::rename(path, path.with_extension("log.old"))?;
-    }
-    OpenOptions::new().create(true).append(true).open(path)
+/// Whether [`init`] was called, so that errors reach the error output through the log.
+pub fn is_installed() -> bool {
+    log::max_level() != LevelFilter::Off
 }
+
+/// Opens the log for its owner alone: it says what the user does, and an error may quote what they
+/// wrote.
+fn open(path: &Path) -> io::Result<File> {
+    let old = path.with_extension("log.old");
+    // Those that an earlier version left open to everyone.
+    make_private(&old);
+    make_private(path);
+    if fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_SIZE) {
+        fs::rename(path, old)?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(PRIVATE);
+    }
+    options.open(path)
+}
+
+/// Readable and writable by the owner only.
+#[cfg(unix)]
+const PRIVATE: u32 = 0o600;
+
+/// Takes a file away from everyone but its owner, if there is one. The logger does not run yet, and
+/// a log that could not be made private is still worth having.
+#[cfg(unix)]
+fn make_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0)
+        && let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE))
+    {
+        eprintln!("rizzy-deck: others can read {}: {error}", path.display());
+    }
+}
+
+/// Files in the user's profile are private on Windows already.
+#[cfg(not(unix))]
+fn make_private(_: &Path) {}
 
 /// `time` in UTC, as "2026-01-31 23:59:59.123".
 fn timestamp(time: SystemTime) -> String {
@@ -160,6 +198,25 @@ mod tests {
             logger(LevelFilter::Error).level_for("gpui"),
             LevelFilter::Error
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rizzy-deck.log");
+        let old = dir.path().join("rizzy-deck.log.old");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        open(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // Files of a version that did not care.
+        for file in [&path, &old] {
+            fs::write(file, "x").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        open(&path).unwrap();
+        assert_eq!((mode(&path), mode(&old)), (0o600, 0o600));
     }
 
     #[test]

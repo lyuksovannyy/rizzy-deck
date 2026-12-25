@@ -4,6 +4,7 @@
 //! already listed in [`all`], so filling one in touches nothing outside its own directory.
 
 pub mod ai;
+pub mod diagnostics;
 pub mod extensions;
 pub mod macros;
 pub mod mixer;
@@ -117,13 +118,14 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<ai::AiPage>(),
         PageEntry::of::<extensions::ExtensionsPage>(),
         PageEntry::of::<shortcuts::ShortcutsPage>(),
+        PageEntry::of::<diagnostics::DiagnosticsPage>(),
         PageEntry::of::<settings::SettingsPage>(),
     ];
     PAGES
 }
 
 /// How many pages, from the end of [`all`], are at the bottom of the sidebar.
-pub const FOOTER_PAGES: usize = 1;
+pub const FOOTER_PAGES: usize = 2;
 
 /// The page with this id.
 pub fn find(id: &str) -> Option<&'static PageEntry> {

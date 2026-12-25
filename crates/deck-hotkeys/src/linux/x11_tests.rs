@@ -106,7 +106,7 @@ const CTRL: Trigger = Trigger::Key(Key::ControlLeft);
 const SIDE: Trigger = Trigger::Mouse(MouseButton::Back);
 
 #[test]
-#[ignore = "types with XTEST on the X11 server in DISPLAY"]
+#[ignore = "sends input (XTEST): run only when asked by the user"]
 fn real_grabs_and_raw_events() {
     let typist = Typist::new();
     let hub = start();
@@ -144,7 +144,7 @@ fn real_grabs_and_raw_events() {
 }
 
 #[test]
-#[ignore = "types with XTEST on the X11 server in DISPLAY"]
+#[ignore = "sends input (XTEST): run only when asked by the user"]
 fn records_real_keys() {
     let typist = Typist::new();
     let hub = start();
@@ -212,7 +212,7 @@ fn leaked(typist: &Typist) -> usize {
 }
 
 #[test]
-#[ignore = "types with XTEST on the X11 server in DISPLAY"]
+#[ignore = "sends input (XTEST): run only when asked by the user"]
 fn what_is_recorded_neither_runs_nor_leaks_while_it_is_held() {
     let typist = Typist::new();
     typist.listen();

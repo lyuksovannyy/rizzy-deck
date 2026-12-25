@@ -1,4 +1,4 @@
-//! The Shortcuts page, the Diagnostics view, and the welcome, over stand-ins for the system.
+//! The Shortcuts and Diagnostics pages, and the welcome, over stand-ins for the system.
 
 use deck_core::command::Command;
 use deck_core::settings::Appearance;
@@ -8,9 +8,10 @@ use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, px, size};
 use rizzy_deck::pages;
-use rizzy_deck::pages::shortcuts::{ShortcutsPage, View, WelcomeSettings, greet, open_diagnostics};
+use rizzy_deck::pages::diagnostics::{DiagnosticsPage, open_diagnostics};
+use rizzy_deck::pages::shortcuts::{ShortcutsPage, WelcomeSettings, greet};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, Diagnostic, ServiceError, ServiceId, ShortcutOwner};
+use rizzy_deck::services::{Backends, Diagnostic, Request, ServiceError, ServiceId, ShortcutOwner};
 use rizzy_deck::shell::MainWindow;
 use std::path::Path;
 use std::sync::Arc;
@@ -370,55 +371,88 @@ fn without_the_service_shortcuts_can_still_be_chosen(cx: &mut TestAppContext) {
     assert_eq!(bound(&app, "aaa.three"), Some(keys("Ctrl+F4")));
 }
 
+fn shows(cx: &mut TestAppContext, window: AnyWindowHandle, row: &str) -> bool {
+    find(cx, window, row, None).is_some()
+}
+
 #[gpui_kit::test]
 fn problems_come_and_go_and_lead_somewhere(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    let (app, _owner, page, window) = open(cx, folder.path());
+    let (app, _owner, _page, window) = open(cx, folder.path());
     let found = &app.services.diagnostics;
     for problem in found.list() {
         found.clear(problem.service, &problem.key);
     }
+    // The page has its place in the sidebar with or without a problem.
     settle(cx, "peace", |cx| {
-        act(cx, window, |window, _| {
-            window.try_find("problems").is_none()
-        })
+        label_of(cx, window, "page-diagnostics") == "Diagnostics"
     });
 
     app.keys.refuse(keys("Ctrl+F2"));
     record(cx, &app, window, "command-aaa.three", "Ctrl+F3");
-    settle(cx, "the indicator", |cx| {
-        act(cx, window, |window, _| {
-            let row = window.try_find("problems");
-            row.is_some_and(|row| row.label() == Some("1 problem"))
-        })
+    settle(cx, "the count", |cx| {
+        label_of(cx, window, "page-diagnostics") == "Diagnostics, 1 problem"
     });
-    act(cx, window, |window, cx| window.click("problems", cx));
-    settle(cx, "the view", |cx| {
-        page.read_with(cx, |page, _| page.view() == View::Diagnostics)
+    act(cx, window, |window, cx| {
+        window.click("page-diagnostics", cx)
     });
     let row = "problem-Shortcuts-binding:command:aaa.two";
+    settle(cx, "the page", |cx| shows(cx, window, row));
     let text = label_of(cx, window, row);
     assert!(text.contains("\"Second\""), "{text}");
     click(cx, window, row, "fix");
-    cx.run_until_parked();
-    page.read_with(cx, |page, _| assert_eq!(page.view(), View::Shortcuts));
-    let focused = find(cx, window, "command-aaa.two", Some("record")).unwrap();
-    assert_eq!(focused.focused(), Some(true));
+    settle(cx, "the row of the command", |cx| {
+        let field = find(cx, window, "command-aaa.two", Some("record"));
+        field.is_some_and(|field| field.focused() == Some(true))
+    });
 
-    // Another service, while the view is open.
+    // Another service, while the page is open.
     cx.update(open_diagnostics);
-    settle(cx, "the view", |cx| find(cx, window, row, None).is_some());
+    settle(cx, "the page", |cx| shows(cx, window, row));
     found.report(
         Diagnostic::warning(ServiceId::Audio, "device", "the headset is missing")
             .with_fix("Plug it in."),
     );
     settle(cx, "the news", |cx| {
-        find(cx, window, "problem-Audio-device", None).is_some()
+        shows(cx, window, "problem-Audio-device") && !shows(cx, window, "service-Audio")
     });
     found.clear(ServiceId::Audio, "device");
     settle(cx, "the good news", |cx| {
-        find(cx, window, "problem-Audio-device", None).is_none()
+        !shows(cx, window, "problem-Audio-device") && shows(cx, window, "service-Audio")
     });
+}
+
+#[gpui_kit::test]
+fn every_service_is_listed_with_its_state(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let missing = Diagnostic::warning(ServiceId::Audio, "device", "the headset is missing");
+    app.services.diagnostics.report(missing);
+    let (page, window) = app.open_page::<DiagnosticsPage>(cx);
+    settle(cx, "the services", |cx| {
+        page.read_with(cx, |page, _| page.is_ready())
+    });
+    let with_problems: Vec<_> = (app.services.diagnostics.list().iter())
+        .map(|problem| problem.service)
+        .collect();
+    assert!(ServiceId::ALL.contains(&ServiceId::Radial));
+    for &service in ServiceId::ALL {
+        let is_listed = shows(cx, window, &format!("service-{service:?}"));
+        assert_eq!(is_listed, !with_problems.contains(&service), "{service:?}");
+    }
+    let macros = label_of(cx, window, "service-Macros");
+    assert!(macros.starts_with("Macros: Working."), "{macros}");
+    let ai = label_of(cx, window, "service-Ai");
+    assert!(ai.contains("Needs setup"), "{ai}");
+
+    act(cx, window, |window, cx| window.click("copy-report", cx));
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copied.unwrap();
+    assert!(
+        copied.contains("The headset is missing.") && copied.contains("Macros: working."),
+        "{copied}"
+    );
 }
 
 fn label_of(cx: &mut TestAppContext, window: AnyWindowHandle, row: &str) -> String {
@@ -431,12 +465,10 @@ fn label_of(cx: &mut TestAppContext, window: AnyWindowHandle, row: &str) -> Stri
 #[gpui_kit::test]
 fn a_command_opens_the_diagnostics(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    let (app, _owner, page, _window) = open(cx, folder.path());
+    let (app, _owner, _page, window) = open(cx, folder.path());
     let invocation = deck_core::command::Invocation::new("diagnostics.open");
     app.services.commands.invoke(&invocation).unwrap();
-    settle(cx, "the view", |cx| {
-        page.read_with(cx, |page, _| page.view() == View::Diagnostics)
-    });
+    settle(cx, "the page", |cx| shows(cx, window, "service-Macros"));
 }
 
 // The welcome.
@@ -489,6 +521,53 @@ fn the_welcome_is_shown_until_it_is_closed(cx: &mut TestAppContext) {
     assert!(app.services.settings.get::<WelcomeSettings>().closed);
     let last = open_main(cx);
     assert!(!is_shown(cx, last));
+}
+
+#[gpui_kit::test]
+fn the_welcome_says_what_works_and_leads_to_the_rest(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let error = ServiceError::unavailable(ServiceId::VirtualCamera, "v4l2loopback is missing");
+    app.services.diagnostics.report_failure(&error);
+    cx.update(greet);
+    // The shell's own window, which is the one that requests are for.
+    app.services.request(Request::ShowWindow);
+    settle(cx, "the window", |cx| !cx.windows().is_empty());
+    let window = cx.windows()[0];
+    settle(cx, "the list", |cx| {
+        // It waits for the services to come to rest, and the clock of a test stands still.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        label_of(cx, window, "feature-macros") == "Macros: Ready"
+    });
+    // Eight features, each with a state.
+    for id in [
+        "recording",
+        "camera",
+        "mixer",
+        "microphone",
+        "macros",
+        "radial",
+        "ai",
+        "discord",
+    ] {
+        let label = label_of(cx, window, &format!("feature-{id}"));
+        assert!(!label.is_empty() && !label.contains("Checking"), "{label}");
+    }
+    let camera = label_of(cx, window, "feature-camera");
+    assert_eq!(
+        camera,
+        "Virtual camera: Needs setup. V4l2loopback is missing."
+    );
+    // The list has said it already.
+    assert!(!shows(cx, window, "problem-VirtualCamera-start"));
+    act(cx, window, |window, cx| {
+        window.within("feature-camera").click("set-up-camera", cx)
+    });
+    settle(cx, "its fix", |cx| {
+        shows(cx, window, "problem-VirtualCamera-start")
+    });
 }
 
 #[gpui_kit::test]
@@ -729,7 +808,7 @@ fn a_dialog_of_the_desktop_does_not_unfold_the_explanation(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn a_refusal_of_the_desktop_leads_to_its_settings(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    let (app, _owner, page, window) = open(cx, folder.path());
+    let (app, _owner, _page, window) = open(cx, folder.path());
     app.keys.report(|status| {
         wayland(status);
         for binding in &mut status.bindings {
@@ -749,9 +828,6 @@ fn a_refusal_of_the_desktop_leads_to_its_settings(cx: &mut TestAppContext) {
         }
     });
     cx.update(open_diagnostics);
-    settle(cx, "the view", |cx| {
-        page.read_with(cx, |page, _| page.view() == View::Diagnostics)
-    });
     let refused = "problem-Shortcuts-binding:command:aaa.one";
     settle(cx, "the way to the settings", |cx| {
         find(cx, window, refused, Some("desktop-settings")).is_some()
@@ -773,14 +849,13 @@ fn a_refusal_of_the_desktop_leads_to_its_settings(cx: &mut TestAppContext) {
     let is_marked = |cx: &mut TestAppContext, id: &'static str| {
         act(cx, window, |window, _| window.find(id).selected()) == Some(true)
     };
-    assert!(is_marked(cx, "problems") && !is_marked(cx, "page-shortcuts"));
-    page.update(cx, |page, cx| page.show(View::Shortcuts, cx));
-    cx.run_until_parked();
-    assert!(!is_marked(cx, "problems") && is_marked(cx, "page-shortcuts"));
+    assert!(is_marked(cx, "page-diagnostics") && !is_marked(cx, "page-shortcuts"));
+    act(cx, window, |window, cx| window.click("page-shortcuts", cx));
+    assert!(!is_marked(cx, "page-diagnostics") && is_marked(cx, "page-shortcuts"));
 }
 
 #[gpui_kit::test]
-fn a_low_window_shows_the_problems_and_the_way_out_of_the_welcome(cx: &mut TestAppContext) {
+fn a_low_window_shows_the_way_out_of_the_welcome(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let app = Headless::start(folder.path()).unwrap();
     app.install(cx);
@@ -799,14 +874,11 @@ fn a_low_window_shows_the_problems_and_the_way_out_of_the_welcome(cx: &mut TestA
         })
         .into();
     act(cx, window, |window, _| {
-        for id in ["done", "problems", "page-settings"] {
+        for id in ["done", "page-diagnostics", "page-settings"] {
             let found = window.find(id);
             assert!(found.visible(), "{id}");
             assert!(found.bounds().bottom() <= px(330.0), "{id}: {found:?}");
         }
-        // Each says what it is about, and the rest is one click away.
-        let row = window.find("problem-Audio-start");
-        assert!(row.label().unwrap().contains("Audio mixer"), "{row:?}");
     });
     // From the button that has the keyboard, round to the field of the palette.
     press(cx, window, "shift-tab");

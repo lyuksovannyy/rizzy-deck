@@ -192,7 +192,7 @@ fn alternatives(line: &str, distro: Option<Distro>) -> Option<Vec<Part>> {
 }
 
 /// Whether there is a command to copy in `text`.
-pub(super) fn has_commands(text: &str) -> bool {
+pub(crate) fn has_commands(text: &str) -> bool {
     (read(text).iter()).any(|part| matches!(part, Part::Command { .. }))
 }
 
@@ -262,7 +262,7 @@ fn next_command(text: &str) -> Option<(usize, usize, usize)> {
 }
 
 /// The label of a button in the size of the text around it; the Kit's own is a little larger.
-pub(super) fn labeled(button: Button, label: impl Into<SharedString>) -> Button {
+pub(crate) fn labeled(button: Button, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     button
         .accessibility_label(label.clone())
@@ -270,7 +270,7 @@ pub(super) fn labeled(button: Button, label: impl Into<SharedString>) -> Button 
 }
 
 /// A button that copies a text and says so.
-pub(super) struct CopyButton {
+pub(crate) struct CopyButton {
     /// What it copies, as in "Copy command".
     label: SharedString,
     value: SharedString,
@@ -311,7 +311,7 @@ impl Render for CopyButton {
 }
 
 /// A [`CopyButton`] for `value`. The label says what that is, as in "Copy command".
-pub(super) fn copy_button(
+pub(crate) fn copy_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     value: impl Into<SharedString>,
@@ -333,7 +333,7 @@ pub(super) fn copy_button(
 
 /// Shows an advice: sentences, and commands to copy.
 #[derive(IntoElement)]
-pub(super) struct Advice {
+pub(crate) struct Advice {
     id: SharedString,
     parts: Vec<Part>,
 }
