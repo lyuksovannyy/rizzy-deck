@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`platform`] | Which OS this is, and the shared "this machine lacks X, here is how to get it" error |
 //! | [`paths`] | Where config, data, cache and state live, per OS convention |
-//! | [`fs`] | Atomic writes and typed JSON/TOML load and save, with errors that name the file |
+//! | [`fs`] | Atomic writes and typed JSON/TOML load and save, with errors that name the file; keeping a copy of what cannot be read |
 //! | [`settings`] | The thread-safe settings store, its typed sections and the descriptors a settings UI is generated from |
 //! | [`color`] | sRGB colors, hex parsing, WCAG contrast and perceptual (OKLCH) adjustments |
 //! | [`accent`] | The accent color choices and the button/tint/text palette derived from each |
@@ -16,6 +16,7 @@
 //! | [`shortcut`] | A modifier set plus a key or mouse button: parsing, display per OS, validity as a global hotkey |
 //! | [`fuzzy`] | Fuzzy matching and ranking for the command palette |
 //! | [`command`] | The command registry through which hotkeys, macros and the palette trigger every feature |
+//! | [`text`] | Wording the whole interface shares, such as an error as a sentence |
 //! | [`media`] | Video frames, audio chunks, pixel conversions and capture source identities |
 //! | [`bus`] | Non-blocking broadcast to many receivers, and a drop-oldest channel |
 //!
@@ -47,6 +48,7 @@ pub mod paths;
 pub mod platform;
 pub mod settings;
 pub mod shortcut;
+pub mod text;
 
 /// The `bytes` that [`media::VideoFrame`] keeps its pixels in.
 pub use bytes;

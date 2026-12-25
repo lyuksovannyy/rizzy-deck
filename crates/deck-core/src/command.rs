@@ -111,6 +111,11 @@ pub struct Command {
     /// The global shortcut it has until the user changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_shortcut: Option<Shortcut>,
+    /// Whether it does nothing without [arguments](Invocation::args), such as which sound to play.
+    /// Such a command is for macros, extensions and the command line: the palette and the list of
+    /// shortcuts, which have none to give, leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_args: bool,
 }
 
 impl Command {
@@ -124,6 +129,7 @@ impl Command {
             keywords: Vec::new(),
             icon: None,
             default_shortcut: None,
+            needs_args: false,
         }
     }
 
@@ -159,6 +165,13 @@ impl Command {
     #[must_use]
     pub fn with_shortcut(mut self, shortcut: Shortcut) -> Self {
         self.default_shortcut = Some(shortcut);
+        self
+    }
+
+    /// Marks it as one that does nothing without arguments. See [`Self::needs_args`].
+    #[must_use]
+    pub fn needing_args(mut self) -> Self {
+        self.needs_args = true;
         self
     }
 }
