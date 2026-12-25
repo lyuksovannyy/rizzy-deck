@@ -69,7 +69,7 @@ pub use error::{ExtError, ManifestError};
 #[doc(hidden)]
 pub use extension::Connection;
 pub use host::{
-    ExtensionHost, ExtensionInfo, ExtensionRow, ExtensionState, HostEvent, PaletteResults,
+    ExtensionHost, ExtensionInfo, ExtensionRow, ExtensionState, Health, HostEvent, PaletteResults,
     SurfaceKind, Target,
 };
 pub use manifest::Manifest;

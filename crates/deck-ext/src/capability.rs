@@ -119,14 +119,46 @@ impl Capabilities {
             && flag(self.clipboard, granted.clipboard)
     }
 
-    /// One sentence for each capability, to show before the extension is enabled.
+    /// What is asked for here that `granted` does not cover: what an update adds.
+    pub fn beyond(&self, granted: &Self) -> Self {
+        let list = |ours: &[String], theirs: &[String]| {
+            let new = ours.iter().filter(|x| !theirs.contains(x));
+            new.cloned().collect()
+        };
+        Self {
+            commands: list(&self.commands, &granted.commands),
+            palette: self.palette && !granted.palette,
+            notifications: self.notifications && !granted.notifications,
+            clipboard: self.clipboard && !granted.clipboard,
+            open_url: list(&self.open_url, &granted.open_url),
+            network: list(&self.network, &granted.network),
+        }
+    }
+
+    /// [`Self::describe_with`] for an app whose commands have no titles.
     pub fn describe(&self) -> Vec<String> {
+        self.describe_with(|_| None)
+    }
+
+    /// One sentence for each thing it may do, to show before the extension is enabled.
+    ///
+    /// `name` gives the title of the command with an id, or for a prefix such as "soundpad.*" what
+    /// the commands below it are called together. Without one, the id is shown in quotes.
+    pub fn describe_with(&self, name: impl Fn(&str) -> Option<String>) -> Vec<String> {
         let mut out = Vec::new();
         if self.palette {
             out.push("See what you type in the palette and add results".to_owned());
         }
-        if !self.commands.is_empty() {
-            out.push(format!("Run deck commands: {}", self.commands.join(", ")));
+        for pattern in &self.commands {
+            let named = name(pattern);
+            out.push(match (pattern.strip_suffix('*'), named) {
+                (None, Some(title)) => format!("Run the command \u{201c}{title}\u{201d}"),
+                (None, None) => format!("Run the command \u{201c}{pattern}\u{201d}"),
+                (Some(_), Some(group)) => format!("Run every command of {group}"),
+                (Some(prefix), None) => {
+                    format!("Run every command whose id starts with \u{201c}{prefix}\u{201d}")
+                }
+            });
         }
         if self.clipboard {
             out.push("Read and change the clipboard".to_owned());
@@ -134,11 +166,17 @@ impl Capabilities {
         if self.notifications {
             out.push("Show notifications".to_owned());
         }
-        if !self.open_url.is_empty() {
-            out.push(format!("Open {} links", self.open_url.join(", ")));
+        for scheme in &self.open_url {
+            out.push(match scheme.as_str() {
+                "mailto" => "Start messages in your mail app".to_owned(),
+                scheme => format!("Open {scheme} links in your browser"),
+            });
         }
-        if !self.network.is_empty() {
-            out.push(format!("Connect to {}", self.network.join(", ")));
+        for host in &self.network {
+            out.push(match host.strip_prefix("*.") {
+                Some(domain) => format!("Connect to every address below {domain}"),
+                None => format!("Connect to {host}"),
+            });
         }
         out
     }
@@ -263,5 +301,41 @@ mod tests {
         assert!(old.within(&old));
         assert!(!caps(json!({"commands": ["a.c"]})).within(&old));
         assert!(!caps(json!({"clipboard": true})).within(&old));
+    }
+
+    #[test]
+    fn what_an_update_adds_is_told_apart() {
+        let old = caps(json!({"commands": ["a.b"], "palette": true}));
+        let new = caps(json!({"commands": ["a.b", "a.c"], "palette": true, "clipboard": true}));
+        let added = new.beyond(&old);
+        assert_eq!(added, caps(json!({"commands": ["a.c"], "clipboard": true})));
+        assert_eq!(new.beyond(&new), Capabilities::default());
+    }
+
+    #[test]
+    fn each_thing_is_described_in_words_of_its_own() {
+        let all = caps(json!({
+            "commands": ["soundpad.stop-all", "gone.away", "mixer.*", "none.*"],
+            "open_url": ["https", "mailto"],
+            "network": ["api.example.com", "*.example.org"]
+        }));
+        let name = |id: &str| match id {
+            "soundpad.stop-all" => Some("Stop All Sounds".to_owned()),
+            "mixer.*" => Some("Mixer".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            all.describe_with(name),
+            [
+                "Run the command \u{201c}Stop All Sounds\u{201d}",
+                "Run the command \u{201c}gone.away\u{201d}",
+                "Run every command of Mixer",
+                "Run every command whose id starts with \u{201c}none.\u{201d}",
+                "Open https links in your browser",
+                "Start messages in your mail app",
+                "Connect to api.example.com",
+                "Connect to every address below example.org",
+            ]
+        );
     }
 }

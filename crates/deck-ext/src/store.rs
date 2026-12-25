@@ -157,6 +157,12 @@ impl Store {
         }
     }
 
+    /// What the user approved for the extension, unless it is off.
+    pub fn approved(&self, id: &str) -> Option<&Capabilities> {
+        let entry = self.state.extensions.get(id);
+        entry.filter(|e| e.enabled).map(|e| &e.approved)
+    }
+
     /// Lets the extension run, with the capabilities its manifest asks for now.
     pub fn enable(&mut self, manifest: &Manifest) -> Result<(), ExtError> {
         self.set_entry(

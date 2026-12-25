@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::api::{PaletteRow, event};
+use crate::capability::Capabilities;
 use crate::code::{BuiltIn, OnPanic, Source, runs_scripts, watch_panics};
 use crate::data::ExtensionData;
 use crate::error::{ExtError, ManifestError};
@@ -157,6 +158,9 @@ pub struct ExtensionInfo {
     pub dir: Option<PathBuf>,
     /// Whether it runs.
     pub state: ExtensionState,
+    /// What the user approved, for one that is enabled or waits for another approval. Its manifest
+    /// may ask for [more](crate::Capabilities::beyond).
+    pub approved: Option<Capabilities>,
 }
 
 impl ExtensionInfo {
@@ -178,6 +182,17 @@ impl ExtensionInfo {
                 .join(self.manifest.as_ref()?.icon_file()?),
         )
     }
+}
+
+/// How an extension that runs is doing, see [`ExtensionHost::health`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Health {
+    /// Its background instance failed, and none is started for this long. Until then its commands
+    /// fail and it adds nothing to the palette for what is typed.
+    pub rests_for: Option<Duration>,
+    /// The last error of its background instance since the extension was loaded, until it is
+    /// [dismissed](ExtensionHost::dismiss_error).
+    pub last_error: Option<String>,
 }
 
 /// A palette row and whose it is.
@@ -248,6 +263,9 @@ impl PaletteResults {
 struct Inner {
     shared: Arc<Shared>,
     builtins: Vec<(Arc<Manifest>, BuiltIn)>,
+    /// Where extensions are installed. Not behind the lock of `store`, which is held for as long as
+    /// an installation takes.
+    directory: PathBuf,
     /// Also the lock of everything that changes what is loaded.
     store: Mutex<Store>,
     listed: RwLock<Vec<ExtensionInfo>>,
@@ -307,17 +325,21 @@ impl ExtensionHost {
             .iter()
             .map(|b| Ok((Arc::new(Manifest::parse(b.manifest)?), *b)))
             .collect::<Result<_, ManifestError>>()?;
+        let store = Store::open(paths)?;
         let host = Self(Arc::new(Inner {
             shared: Arc::new(Shared {
                 registry,
                 events: Bus::new(),
                 changed: Bus::with_capacity(1),
+                activity: Bus::with_capacity(1),
                 theme: RwLock::default(),
                 commands: worker("ext-commands")?,
                 runtime: worker("ext-runtime")?,
+                saver: worker("ext-settings")?,
             }),
             builtins,
-            store: Mutex::new(Store::open(paths)?),
+            directory: store.directory().to_path_buf(),
+            store: Mutex::new(store),
             listed: RwLock::default(),
             loaded: RwLock::default(),
             data: Mutex::default(),
@@ -340,9 +362,34 @@ impl ExtensionHost {
         self.0.shared.changed.subscribe()
     }
 
-    /// The directory extensions are installed in.
+    /// Receives a message after a setting of an extension changed, whoever changed it, and after a
+    /// background instance failed: read [`ExtensionHost::settings`] and [`ExtensionHost::health`]
+    /// again then. Several of them may come as one message.
+    pub fn activity(&self) -> Receiver<()> {
+        self.0.shared.activity.subscribe()
+    }
+
+    /// How the extension's background instance is doing. All is well for one that is not enabled.
+    pub fn health(&self, id: &str) -> Health {
+        self.loaded(id).map_or_else(
+            |_| Health::default(),
+            |extension| Health {
+                rests_for: extension.rests_for(),
+                last_error: extension.last_error(),
+            },
+        )
+    }
+
+    /// Forgets the last error of the extension's background instance: the user has seen it.
+    pub fn dismiss_error(&self, id: &str) {
+        if let Ok(extension) = self.loaded(id) {
+            extension.dismiss_error();
+        }
+    }
+
+    /// The directory extensions are installed in. Never blocks.
     pub fn directory(&self) -> PathBuf {
-        lock(&self.0.store).directory().to_path_buf()
+        self.0.directory.clone()
     }
 
     /// Every extension, the built-in ones first.
@@ -484,6 +531,7 @@ impl ExtensionHost {
             };
             listed.push(ExtensionInfo {
                 id: manifest.id.clone(),
+                approved: store.approved(&manifest.id).cloned(),
                 manifest: Some(manifest),
                 dir,
                 state,
@@ -510,6 +558,7 @@ impl ExtensionHost {
                     manifest: None,
                     dir: Some(found.dir),
                     state: ExtensionState::Broken(error.to_string()),
+                    approved: None,
                 }),
             }
         }
@@ -552,9 +601,20 @@ impl ExtensionHost {
         Ok(self.loaded(id)?.settings())
     }
 
-    /// Sets a setting of the extension, or resets it with `None`. The extension is told.
+    /// Sets a setting of the extension, or resets it with `None`. The extension is told. The file
+    /// is written a moment later on another thread, so this does not block; that it could not be
+    /// written is told with [`HostEvent::Failed`].
     pub fn set_setting(&self, id: &str, key: &str, value: Option<Value>) -> Result<(), ExtError> {
         Ok(self.loaded(id)?.set_setting(key, value)?)
+    }
+
+    /// Writes the settings that are not written yet. The last host that goes does it, too; an app
+    /// calls it when it quits while views may still hold a host. Blocks.
+    pub fn save_settings(&self) {
+        let extensions: Vec<_> = read(&self.0.loaded).values().cloned().collect();
+        for extension in extensions {
+            extension.save_settings();
+        }
     }
 
     // Look.
@@ -965,7 +1025,8 @@ mod tests {
                     {"id": "go", "title": "Go"}
                 ]
             }));
-            let events = f.host.events();
+            let (events, activity) = (f.host.events(), f.host.activity());
+            assert_eq!(f.host.health("demo"), Health::default());
             let invoke = |id: &str| {
                 f.registry
                     .invoke(&Invocation::new(format!("ext.demo.{id}").as_str()))
@@ -981,8 +1042,18 @@ mod tests {
             assert!(refused.contains("a moment ago"), "{refused}");
             assert!(f.host.query_palette("x").recv().is_none());
             assert!(events.is_empty());
+            assert_eq!(activity.drain().count(), 1);
+            let health = f.host.health("demo");
+            assert!(health.rests_for.is_some());
+            assert!(health.last_error.unwrap().contains("dropped it"));
 
             std::thread::sleep(crate::extension::RESTART_DELAY);
+            let health = f.host.health("demo");
+            assert_eq!(health.rests_for, None);
+            assert!(health.last_error.is_some(), "what happened is still known");
+            f.host.dismiss_error("demo");
+            assert_eq!(f.host.health("demo"), Health::default());
+            assert_eq!(activity.drain().count(), 1);
             invoke("go").unwrap();
             let event = events.recv_timeout(TIMEOUT).unwrap();
             assert!(
@@ -1172,6 +1243,69 @@ mod tests {
         assert!(host.has_background("color-tools"));
         host.trim_background(Duration::ZERO);
         assert!(!host.has_background("color-tools"));
+    }
+
+    #[test]
+    fn a_changed_setting_is_told_once() {
+        let (_root, _, host) = color_tools();
+        let (activity, changes) = (host.activity(), host.changes());
+        let set = |on: bool| {
+            let value = Some(json!(on));
+            host.set_setting("color-tools", "uppercase", value).unwrap();
+        };
+        set(false);
+        assert!(activity.is_empty(), "it was off");
+        set(true);
+        assert_eq!(activity.drain().count(), 1);
+        assert!(changes.is_empty(), "the extension is the same");
+    }
+
+    #[test]
+    fn many_changes_of_a_setting_are_one_write() {
+        let (root, _, host) = color_tools();
+        let file = root
+            .path()
+            .join("data/extension-data/color-tools/settings.json");
+        let set = |on: bool| {
+            let value = Some(json!(on));
+            host.set_setting("color-tools", "uppercase", value).unwrap();
+        };
+        for i in 0..200 {
+            set(i % 2 == 0);
+        }
+        set(true);
+        assert!(!file.exists(), "nothing is written on the thread that sets");
+        assert_eq!(host.settings("color-tools").unwrap()["uppercase"], true);
+        let end = std::time::Instant::now() + TIMEOUT;
+        while !std::fs::read_to_string(&file).is_ok_and(|text| text.contains("true")) {
+            assert!(std::time::Instant::now() < end, "it is never written");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // What was changed last is not lost with the host.
+        set(false);
+        drop(host);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("false"));
+    }
+
+    #[test]
+    fn settings_that_cannot_be_written_are_told_of() {
+        let (root, _, host) = color_tools();
+        let events = host.events();
+        std::fs::write(root.path().join("data/extension-data/color-tools"), "").unwrap();
+        host.set_setting("color-tools", "uppercase", Some(json!(true)))
+            .unwrap();
+        let event = events.recv_timeout(TIMEOUT).unwrap();
+        assert!(
+            matches!(&event, HostEvent::Failed { message, .. } if message.contains("not saved")),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn the_directory_is_known_while_something_is_installed() {
+        let (root, _, host) = color_tools();
+        let _installing = lock(&host.0.store);
+        assert_eq!(host.directory(), root.path().join("data/extensions"));
     }
 
     #[test]
