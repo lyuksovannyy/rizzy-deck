@@ -10,6 +10,8 @@ pub mod media_source;
 mod obs;
 mod registry;
 
+pub(crate) use media_foundation::unregistered_component;
+
 use crate::backend::Output;
 use crate::{Availability, BackendInfo, BackendKind, VcamConfig, VcamError};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};

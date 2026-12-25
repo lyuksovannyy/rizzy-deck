@@ -113,6 +113,11 @@ pub trait CameraBackend: Send + Sync {
     fn open(&self, config: VcamConfig) -> Result<Box<dyn CameraOutput>, VcamError>;
     /// The ways to have a camera here, and what is missing for each.
     fn list(&self) -> Vec<BackendInfo>;
+    /// Registers the component that came with the program and that one of the ways needs. Asks the
+    /// user for the permission of an administrator, and blocks for as long.
+    fn register(&self) -> Result<(), String> {
+        Err("there is nothing to register".into())
+    }
 }
 
 /// A virtual camera that other programs see until it is dropped.
@@ -139,6 +144,11 @@ impl CameraBackend for SystemCamera {
 
     fn list(&self) -> Vec<BackendInfo> {
         deck_vcam::list_backends()
+    }
+
+    fn register(&self) -> Result<(), String> {
+        let component = deck_vcam::unregistered_component();
+        crate::system::elevated::register_component(&component.ok_or("it is registered already")?)
     }
 }
 
@@ -262,6 +272,13 @@ impl VirtualCamera {
         }
         let backend = lock(&self.0.backend).clone();
         backend.ok_or(ServiceError::Off(ServiceId::VirtualCamera))
+    }
+
+    /// Registers the camera component of the program, for the ways that need it. Windows asks the
+    /// user; this blocks until then.
+    pub fn register(&self) -> Result<(), String> {
+        let backend = self.backend().map_err(|error| error.to_string())?;
+        backend.register()
     }
 
     /// Turns it on with the picture of the recorder. Blocks for up to 5 s.

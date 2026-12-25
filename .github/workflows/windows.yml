@@ -1,0 +1,58 @@
+name: Windows
+
+# Everything else is developed on Linux, where the Windows code is only type-checked. This runs its
+# unit tests, and builds what is shipped. Tests that need a device or create input are ignored.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  LIBCLANG_PATH: C:\Program Files\LLVM\bin
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RIZZY_DECK_NO_INPUT_DEVICES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the crates with code for Windows
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($crate in "deck-core", "deck-input", "deck-hotkeys", "deck-routing", "deck-sunbird",
+              "deck-sunbird-native", "deck-audio", "deck-capture", "deck-vcam", "deck-palette",
+              "deck-macros", "deck-ai", "deck-recorder", "rizzy-deck") {
+            cargo test -p $crate
+            if ($LASTEXITCODE -ne 0) { $failed += $crate }
+          }
+          if ($failed) { throw "failed: $($failed -join ', ')" }
+
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+      - name: Build
+        shell: pwsh
+        run: packaging\windows\build.ps1
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rizzy-deck-windows
+          path: target/release/rizzy-deck-*-setup.exe
+          if-no-files-found: error

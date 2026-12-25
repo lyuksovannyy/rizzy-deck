@@ -102,6 +102,13 @@ pub(super) fn check() -> Result<(), VcamError> {
     }
 }
 
+/// The DLL to register, if there is one and what is registered does not work.
+pub(crate) fn unregistered_component() -> Option<PathBuf> {
+    let is_registered = registry::registered_dll(component::CLSID_TEXT)
+        .is_some_and(|registered| registered.exists());
+    (!is_registered).then(component).flatten()
+}
+
 /// The DLL that came with this program, if it did.
 fn component() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;

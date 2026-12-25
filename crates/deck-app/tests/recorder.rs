@@ -669,6 +669,23 @@ fn the_virtual_camera_says_what_it_needs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_camera_component_of_windows_is_registered_with_a_button(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.app.camera.need_registration();
+    test.tab(cx, Tab::Output);
+    let said = |test: &Test, cx: &mut TestAppContext| test.label(cx, "camera-status");
+    settle(cx, "looking for a camera", |cx| {
+        said(&test, cx) == "This computer has no virtual camera yet."
+    });
+    let to_end = ScrollDelta::Pixels(point(px(0.0), px(-5000.0)));
+    test.act(cx, |window, cx| window.scroll("recorder-side", to_end, cx));
+    test.click(cx, "register-camera");
+    settle(cx, "the registered camera", |cx| {
+        said(&test, cx).starts_with("Uses Media Foundation")
+    });
+}
+
+#[gpui_kit::test]
 fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
     let test = open_with(
         cx,

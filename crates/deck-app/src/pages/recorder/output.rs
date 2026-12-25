@@ -20,7 +20,7 @@ use deck_recorder::{
     VideoCodec,
 };
 use deck_sunbird::protocol::{Participant, SourceType, parse_source_id, source_id};
-use deck_vcam::{Availability, BackendInfo, Setup};
+use deck_vcam::{Availability, BackendInfo, BackendKind, Setup};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
@@ -43,6 +43,8 @@ pub struct OutputPanel {
     cameras: Vec<BackendInfo>,
     /// The virtual camera is being turned on or off.
     is_switching: bool,
+    /// The camera component is being registered.
+    is_registering: bool,
     replay_seconds: Entity<InputState>,
     /// The list of separate files is open in place of the panel.
     pub is_choosing: bool,
@@ -103,6 +105,7 @@ impl OutputPanel {
             encoders: HashMap::new(),
             is_trying: None,
             cameras: Vec::new(),
+            is_registering: false,
             is_switching: false,
             replay_seconds,
             is_choosing: false,
@@ -251,6 +254,52 @@ impl RecorderPage {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Has the camera component registered, which Windows asks the user about.
+    fn register_camera(&mut self, cx: &mut Context<Self>) {
+        let camera = self.services.camera.clone();
+        self.output.is_registering = true;
+        let done = cx.background_spawn(async move { camera.register() });
+        cx.spawn(async move |this, cx| {
+            let result = done.await;
+            // Fails when the window was closed in the meantime.
+            let _ = this.update(cx, |this, cx| {
+                this.output.is_registering = false;
+                if let Err(error) = result {
+                    let notify = &this.services.notify;
+                    notify.error("The camera was not registered", error);
+                }
+                this.look_for_cameras(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What a way to a virtual camera needs.
+    fn render_way(&self, way: &BackendInfo, tone: Tone, cx: &mut Context<Self>) -> AnyElement {
+        let Availability::Unavailable { reason, setup } = &way.availability else {
+            return div().into_any_element();
+        };
+        let name = way.kind.title();
+        let fix = setup.as_ref().map(|setup| setup.summary.clone().into());
+        let steps = setup.as_ref().map(|setup| {
+            // The others are set up outside of the program.
+            let register = (way.kind == BackendKind::MediaFoundation).then(|| {
+                Button::new("register-camera")
+                    .outline()
+                    .small()
+                    .title("Register camera")
+                    .loading(self.output.is_registering)
+                    .disabled(self.output.is_registering)
+                    .on_click(cx.listener(|this, _, _, cx| this.register_camera(cx)))
+            });
+            render_setup(setup, register, cx)
+        });
+        let id = SharedString::from(format!("camera-{name}"));
+        note(id, tone, format!("{name}: {reason}"), fix, steps, cx)
     }
 
     pub(super) fn render_output(
@@ -916,7 +965,7 @@ impl RecorderPage {
             &missing[..]
         } else if let Some((best, others)) = missing.split_first() {
             // The first is the one that works with the most programs.
-            rows.push(render_way(best, Tone::Problem, cx));
+            rows.push(self.render_way(best, Tone::Problem, cx));
             others
         } else {
             &[]
@@ -973,7 +1022,7 @@ impl RecorderPage {
             );
             if shows_ways {
                 rows.extend(hidden.iter().map(|way| {
-                    let way = render_way(way, Tone::Info, cx);
+                    let way = self.render_way(way, Tone::Info, cx);
                     div().pt(u(4.0)).child(way).into_any_element()
                 }));
             }
@@ -982,19 +1031,8 @@ impl RecorderPage {
     }
 }
 
-/// What a way to a virtual camera needs.
-fn render_way(backend: &BackendInfo, tone: Tone, cx: &App) -> AnyElement {
-    let Availability::Unavailable { reason, setup } = &backend.availability else {
-        return div().into_any_element();
-    };
-    let name = backend.kind.title();
-    let fix = setup.as_ref().map(|setup| setup.summary.clone().into());
-    let steps = setup.as_ref().map(|setup| render_setup(setup, cx));
-    let id = SharedString::from(format!("camera-{name}"));
-    note(id, tone, format!("{name}: {reason}"), fix, steps, cx)
-}
-
-fn render_setup(setup: &Setup, cx: &App) -> AnyElement {
+/// The steps, and `button`, which does them.
+fn render_setup(setup: &Setup, button: Option<Button>, cx: &App) -> AnyElement {
     let lines = setup.commands.iter().map(|line| line.clone().into());
     div()
         .w_full()
@@ -1002,6 +1040,7 @@ fn render_setup(setup: &Setup, cx: &App) -> AnyElement {
         .flex_col()
         .items_start()
         .gap(u(8.0))
+        .children(button)
         .when(!setup.commands.is_empty(), |this| {
             this.child(commands(lines, cx))
         })

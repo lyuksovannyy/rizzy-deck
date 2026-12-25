@@ -1,0 +1,57 @@
+# rizzy-deck on Windows
+
+Windows 10 2004 or later, or Windows 11, on x64. Nothing has been run on Windows yet: the code is
+type-checked on Linux, and `.github/workflows/windows.yml` runs the unit tests on Windows.
+
+## What to install
+
+The program looks for each of these when it is needed, and says what is missing. Nothing is needed to
+start it.
+
+| For | Install | Without it |
+|---|---|---|
+| Recording, instant replay | FFmpeg 5.1 or later: `winget install Gyan.FFmpeg` | The recorder shows its picture but does not record |
+| Being the microphone of other programs, moving programs between channels | [VB-CABLE](https://vb-audio.com/Cable/), one cable for each virtual device. The A+B and C+D packs add more | The mixer hears microphones, the whole desktop and single programs, but other programs do not hear it |
+| The virtual camera on Windows 11 | The camera component. The installer registers it; otherwise press "Register camera" in the recorder, under Output | No camera called Rizzy Deck Camera |
+| The virtual camera on Windows 10 | [OBS Studio](https://obsproject.com/download), which need not run | No virtual camera |
+| Cameras as sources, on the N editions only | The Media Feature Pack: Settings > System > Optional features | Displays and windows can be captured, cameras cannot |
+| AI through a command-line tool | That tool, such as `claude` or `codex` | The HTTP providers work |
+
+Not possible on Windows so far: the voices, cameras and streams of a Discord call one by one, as the plugin
+reads them from Discord's Linux build. Who is in the call and who speaks works. For the rest, capture
+Discord's window, and add "Sound of Discord" to the mixer, which has the whole call.
+
+## Sound of the computer
+
+A new mixer has a "Desktop" channel. It records what programs play on any device, except for the deck
+itself and programs that a macro of the deck started: Windows leaves out a process with all that it
+started. The palette starts programs through Explorer, so those are heard.
+
+## The installer
+
+`packaging\windows\build.ps1` builds the program, its camera component and an installer, and says at its
+top what it needs. The installer goes to `C:\Program Files`, because the camera service of Windows cannot
+read the folders of a user.
+
+## From a terminal
+
+`rizzy-deck --help` and the commands print to the terminal they were typed in. The terminal does not wait
+for them, as for every windowed program; `start /wait rizzy-deck --help` does.
+
+## To try on a real Windows
+
+One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
+
+1. The installer, with and without the camera, and removing it again. Start the program on an N edition.
+2. Shortcuts of each kind: registered ones, those with a mouse button or a single key, and hold-to-talk. The
+   palette has the keyboard each time, also in front of a program that runs as administrator, where it may
+   close at once but must not stay without the keyboard.
+3. A macro that types the shortcut of another macro does not start it. The on-screen keyboard and an input
+   method type normally, and are not recorded as nonsense.
+4. The Desktop channel, "Sound of" a device and of a program: silence between sounds, a program that quits
+   and comes back, and another default device in the middle of it.
+5. A program moved to a channel with VB-CABLE is heard in the recording and in the headphones, once.
+6. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
+7. Capturing displays, windows and a camera, with two displays of the same model.
+8. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
+9. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.

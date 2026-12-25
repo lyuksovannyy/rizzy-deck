@@ -110,7 +110,7 @@ mod platform;
 
 pub use backend::{
     Availability, BackendInfo, BackendKind, BackendPreference, CameraDevice, Setup, SetupFile,
-    list_backends,
+    list_backends, unregistered_component,
 };
 pub use camera::{Picture, VcamConfig, VcamEvent, VcamSink, VcamStatus, VirtualCamera};
 pub use convert::{Converter, Fit, OutputFormat};

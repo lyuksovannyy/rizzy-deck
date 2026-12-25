@@ -211,6 +211,16 @@ pub fn list_backends() -> Vec<BackendInfo> {
     crate::platform::list()
 }
 
+/// The camera component of this program that an administrator has yet to register, which is what the
+/// [`Setup`] of [`BackendKind::MediaFoundation`] asks for. `None` on other systems, and if there is
+/// nothing to register.
+pub fn unregistered_component() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return crate::platform::unregistered_component();
+    #[cfg(not(windows))]
+    None
+}
+
 pub(crate) fn open(config: &VcamConfig) -> Result<Box<dyn Output>, VcamError> {
     let kinds = match (config.backend, &config.device) {
         (BackendPreference::Only(kind), _) => return crate::platform::open(kind, config),
