@@ -19,6 +19,9 @@ const INTERFACE: &str = "org.rizzydeck.WindowWatcher";
 const SCRIPT: &str = include_str!("kwin.js");
 const SCRIPT_PREFIX: &str = "rizzy-deck-window-watcher-";
 
+/// How many scripts to load at most to get past the numbers of others.
+const MAX_SPARES: usize = 32;
+
 /// How long KWin gets to load the script and report for the first time.
 const FIRST_REPORT: Duration = Duration::from_secs(3);
 
@@ -98,21 +101,12 @@ impl Script {
 
     /// Loads and starts the script.
     fn load(&self, connection: &Connection) -> zbus::Result<()> {
-        // KWin refuses a name it knows already.
-        self.unload(connection)?;
-        let id: i32 = connection
-            .call_method(
-                Some(KWIN),
-                "/Scripting",
-                Some(SCRIPTING),
-                "loadScript",
-                &(self.path.to_string_lossy(), &self.name),
-            )?
-            .body()
-            .deserialize()?;
-        if id < 0 {
-            return Err(zbus::Error::Failure("it did not load the script".into()));
+        let mut spares = Vec::new();
+        let id = self.load_reachable(connection, &mut spares);
+        for spare in spares {
+            unload(connection, &spare)?;
         }
+        let id = id?;
         // Plasma 6 has the first path, Plasma 5 the second.
         let run = |path: String| {
             connection.call_method(Some(KWIN), path, Some("org.kde.kwin.Script"), "run", &())
@@ -121,9 +115,69 @@ impl Script {
         Ok(())
     }
 
+    /// Loads the script and returns its number, under which it can be started.
+    ///
+    /// KWin numbers a script by how many there are. After another program has unloaded one that is
+    /// not the last, the next number belongs to a script that is still there, and starting it would
+    /// start that one. More scripts, which do nothing, then take up numbers until one is free.
+    fn load_reachable(
+        &self,
+        connection: &Connection,
+        spares: &mut Vec<String>,
+    ) -> zbus::Result<i32> {
+        for attempt in 0..MAX_SPARES {
+            // KWin refuses a name it knows already.
+            self.unload(connection)?;
+            let taken = running_scripts(connection)?;
+            let id = self.load_as(connection, &self.name)?;
+            if id >= 0 && !taken.contains(&id) {
+                return Ok(id);
+            }
+            log::debug!("KWin gave the script the number {id}, which is taken");
+            self.unload(connection)?;
+            let spare = format!("{}-spare{attempt}", self.name);
+            self.load_as(connection, &spare)?;
+            spares.push(spare);
+        }
+        Err(zbus::Error::Failure("it did not load the script".into()))
+    }
+
+    fn load_as(&self, connection: &Connection, name: &str) -> zbus::Result<i32> {
+        connection
+            .call_method(
+                Some(KWIN),
+                "/Scripting",
+                Some(SCRIPTING),
+                "loadScript",
+                &(self.path.to_string_lossy(), name),
+            )?
+            .body()
+            .deserialize()
+    }
+
     fn unload(&self, connection: &Connection) -> zbus::Result<()> {
         unload(connection, &self.name)
     }
+}
+
+/// The numbers of the scripts that KWin has. None on Plasma 5, which keeps them elsewhere.
+fn running_scripts(connection: &Connection) -> zbus::Result<Vec<i32>> {
+    let reply = connection.call_method(
+        Some(KWIN),
+        "/Scripting",
+        Some("org.freedesktop.DBus.Introspectable"),
+        "Introspect",
+        &(),
+    )?;
+    Ok(script_numbers(reply.body().deserialize()?))
+}
+
+fn script_numbers(introspection: &str) -> Vec<i32> {
+    introspection
+        .split("<node name=\"Script")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"')?.0.parse().ok())
+        .collect()
 }
 
 fn unload(connection: &Connection, name: &str) -> zbus::Result<()> {
@@ -313,6 +367,17 @@ mod tests {
         assert_eq!(script_owner(file), Some(std::process::id()));
         assert_eq!(script_owner("other.js"), None);
         assert_eq!(script_owner("rizzy-deck-window-watcher-x-1.js"), None);
+    }
+
+    #[test]
+    fn the_numbers_of_other_scripts_are_known() {
+        let text = r#"<node>
+            <interface name="org.kde.kwin.Scripting"/>
+            <node name="Script1"/>
+            <node name="Script12"/>
+            <node name="Scripture"/>
+        </node>"#;
+        assert_eq!(script_numbers(text), [1, 12]);
     }
 
     #[test]
