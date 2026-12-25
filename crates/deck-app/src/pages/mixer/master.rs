@@ -283,7 +283,7 @@ impl Master {
                     )))
                     .child(self.title(cx)),
             )
-            .child(div().h(u(32.0)).pt(u(6.0)).child(self.output(cx)))
+            .child(div().h(u(36.0)).pt(u(6.0)).child(self.output(cx)))
             .child(
                 div()
                     .flex_1()

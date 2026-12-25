@@ -74,7 +74,7 @@ impl IconToggle {
         self
     }
 
-    /// Shows that it is on by the color of the icon alone, for buttons that are on most of the time.
+    /// Without the accent and with less contrast, for a button that every row of a list has.
     pub fn plain(mut self) -> Self {
         self.plain = true;
         self
@@ -112,7 +112,9 @@ impl RenderOnce for IconToggle {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.tokens();
         let on = self.on.unwrap_or_default();
-        let color = if on {
+        let color = if on && self.plain {
+            tokens.text_secondary
+        } else if on {
             self.on_color.unwrap_or(tokens.accent_text)
         } else {
             match self.plain {

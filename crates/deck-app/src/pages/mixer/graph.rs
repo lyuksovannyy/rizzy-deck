@@ -355,6 +355,9 @@ impl Render for Graph {
                 if spectrum.iter().any(|(_, y)| *y < 1.0) {
                     let mut path = PathBuilder::fill();
                     path.move_to(bounds.bottom_left());
+                    // Below the first band it is as loud as in it.
+                    let first = spectrum.first().map(|(_, y)| (0.0, *y));
+                    line(bounds, first.into_iter(), &mut path, true);
                     line(bounds, spectrum.iter().copied(), &mut path, true);
                     path.line_to(bounds.bottom_right());
                     path.close();

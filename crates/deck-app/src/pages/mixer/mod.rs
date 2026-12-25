@@ -24,7 +24,7 @@ use crate::services::{
     AudioNews, AudioSettings, ChainTarget, Diagnostic, ServiceError, ServiceId, Services,
 };
 use crate::shell::page_width;
-use crate::theme::{ActiveTokens as _, u};
+use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{EmptyState, PageScaffold, Segmented};
 use apps::Apps;
 use channels::{Channels, ShowEffects};
@@ -207,7 +207,8 @@ impl MixerPage {
         let button = |label: &'static str| {
             Button::new("turn-on")
                 .primary()
-                .label(label)
+                .accessibility_label(label)
+                .child(div().text_size(u(text::BODY)).child(label))
                 .on_click(cx.listener(|this, _, _, cx| this.turn_on(cx)))
         };
         match error {

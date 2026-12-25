@@ -29,7 +29,7 @@ use std::time::Instant;
 /// Below this width of the page, in design pixels, the settings are under the list.
 const NARROW: f32 = 560.0;
 /// The width of the list, in design pixels.
-const LIST: f32 = 264.0;
+const LIST: f32 = 284.0;
 /// Most of an equalizer's gain, up and down.
 const MAX_GAIN: f32 = 30.0;
 
@@ -828,9 +828,9 @@ impl EffectsView {
                     .min_w_0()
                     .truncate()
                     .text_color(tokens.text)
-                    .child(format!("Effects of {}", self.state.name)),
+                    .child(format!("{} effects", self.state.name)),
             )
-            .when(self.state.delay_ms >= 0.5, |this| {
+            .when(self.state.delay_ms >= 0.5 && !self.is_narrow(), |this| {
                 this.child(note(format!("{:.0} ms delay", self.state.delay_ms), cx).flex_none())
             })
             .child(text_button("presets", None, "Presets", cx).dropdown_menu(
@@ -954,7 +954,7 @@ impl EffectsView {
         )
         .children(
             (self.readings.get(&id).filter(|_| active))
-                .map(|view| div().w(u(40.0)).flex_none().child(view.clone())),
+                .map(|view| div().w(u(32.0)).flex_none().child(view.clone())),
         )
         .child(
             IconToggle::new(
@@ -973,6 +973,7 @@ impl EffectsView {
         .child(
             IconToggle::new(("remove", index), "x", "Remove")
                 .key("Del")
+                .plain()
                 .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
         )
     }

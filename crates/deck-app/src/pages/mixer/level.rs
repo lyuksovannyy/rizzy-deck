@@ -222,8 +222,8 @@ impl Fader {
 }
 
 /// A drag that is going on.
-#[derive(Default)]
 struct Grip {
+    focus: FocusHandle,
     /// Where the pointer was last, and the position of the fader, which may be beyond its ends
     /// while the pointer is.
     held: Option<(Pixels, f32)>,
@@ -235,7 +235,11 @@ impl RenderOnce for Fader {
         let vertical = axis == Axis::Vertical;
         let position = scale.position(value);
         let unity = scale.position(scale.default);
-        let grip = window.use_keyed_state(self.id.clone(), cx, |_, _| Grip::default());
+        let grip = window.use_keyed_state(self.id.clone(), cx, |_, cx| Grip {
+            focus: cx.focus_handle(),
+            held: None,
+        });
+        let focus = grip.read(cx).focus.clone();
         let held = grip.read(cx).held.is_some();
         let tokens = cx.tokens();
         let group = SharedString::from(format!("fader:{:?}", self.id));
@@ -310,7 +314,7 @@ impl RenderOnce for Fader {
                     let mouth = bounds.dilate(px(THICKNESS / 2.0));
                     window.insert_hitbox(mouth, HitboxBehavior::Normal)
                 },
-                move |bounds, mouth, window, _| {
+                move |bounds, mouth, window, cx| {
                     let Some(on_change) = on_change else { return };
                     let along = move |point: Point<Pixels>| match axis {
                         Axis::Vertical => bounds.bottom() - point.y,
@@ -322,6 +326,7 @@ impl RenderOnce for Fader {
                     };
                     let state = grip.clone();
                     let set = on_change.clone();
+                    let focus = grip.read(cx).focus.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble
                             || event.button != MouseButton::Left
@@ -331,6 +336,7 @@ impl RenderOnce for Fader {
                         }
                         // Not the drag of what the fader is in.
                         cx.stop_propagation();
+                        focus.focus(window, cx);
                         if event.click_count == 2 {
                             state.update(cx, |state, cx| {
                                 state.held = None;
@@ -405,7 +411,8 @@ impl RenderOnce for Fader {
             .border_color(tokens.accent.opacity(0.0))
             .when(self.disabled, |this| this.opacity(DISABLED))
             .when(!self.disabled, |this| {
-                this.tab_index(0)
+                this.track_focus(&focus)
+                    .tab_index(0)
                     .cursor(match vertical {
                         true => CursorStyle::ResizeUpDown,
                         false => CursorStyle::ResizeLeftRight,

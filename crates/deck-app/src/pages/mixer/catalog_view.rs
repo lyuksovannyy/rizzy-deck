@@ -111,7 +111,7 @@ impl Render for CatalogView {
                 rows.push(
                     ListRow::new(("effect", index), kind.name())
                         .subtitle(description(kind))
-                        .compact(true)
+                        .height(36.0)
                         .selected(index == self.cursor)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(CatalogEvent::Chosen(kind));

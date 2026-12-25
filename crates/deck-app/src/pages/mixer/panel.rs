@@ -536,8 +536,13 @@ impl EffectsView {
                     .child(self.panel_title(kind.name(), text, Some(actions), cx))
                     .when(has_reading(kind) && !node.bypassed, |this| {
                         this.child(
-                            self.labeled(legend(kind), cx)
-                                .child(div().flex_1().min_w_0().child(self.reading.clone())),
+                            self.labeled(legend(kind), cx).child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .mx(u(7.0))
+                                    .child(self.reading.clone()),
+                            ),
                         )
                     })
                     .children(self.render_equalizer(cx))
