@@ -3,6 +3,7 @@
 //! The receiver runs in the background and connects to the plugin whenever Discord runs.
 
 use super::MediaError;
+use crate::pages::recorder::avatar_hash;
 use crate::services::diagnostics::{Diagnostic, Diagnostics};
 use crate::services::state::{ServiceError, ServiceId, Slot, lock};
 use crate::services::{Factory, Lifecycle, STOP_LIMIT};
@@ -245,7 +246,7 @@ fn person(participant: Participant) -> ParticipantState {
         muted: participant.muted,
         deafened: participant.deafened,
         person: Person {
-            avatar: some(&participant.avatar_url),
+            avatar: avatar_hash(&participant.avatar_url),
             user_id: participant.user_id,
             name: participant.name,
             is_self: participant.is_self,
