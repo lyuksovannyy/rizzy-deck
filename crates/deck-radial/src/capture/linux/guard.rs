@@ -1,11 +1,12 @@
 //! The thread that ends a grab when nobody else does, and the signals that end a process.
 
+use super::desk::Desk;
 use super::hardware::{GrabHandle, Removal};
 use crate::capture::release_all;
 use parking_lot::{Condvar, Mutex};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How often it looks.
@@ -14,6 +15,9 @@ const LOOK_EVERY: Duration = Duration::from_millis(250);
 const STUCK_AFTER: Duration = Duration::from_secs(1);
 /// The reading thread keeps the time itself. This is for when it does not.
 const OVERTIME: Duration = Duration::from_millis(500);
+/// How long the reading thread may keep the desktop's side of a mouse from the guard. It only ever
+/// needs it for a few milliseconds.
+const DESK_WITHIN: Duration = Duration::from_millis(200);
 
 /// Everything that has to be undone.
 pub struct Guard {
@@ -22,16 +26,23 @@ pub struct Guard {
     start: Instant,
     /// Milliseconds after `start` when the reading thread was last seen.
     beat: AtomicU64,
+    /// It was used. Nothing may be grabbed any more. Set before the first mouse is let go, so what
+    /// was read before a look at this was read from a grabbed mouse.
+    is_tripped: AtomicBool,
+}
+
+struct Grabbed {
+    id: u32,
+    handle: Box<dyn GrabHandle>,
+    desk: Arc<Mutex<Desk>>,
 }
 
 #[derive(Default)]
 struct State {
-    grabbed: Vec<(u32, Box<dyn GrabHandle>)>,
+    grabbed: Vec<Grabbed>,
     mirrors: Vec<(u32, Box<dyn Removal>)>,
     /// When the capture has to be over.
     deadline: Option<Instant>,
-    /// It was used. Nothing may be grabbed any more.
-    is_tripped: bool,
     is_over: bool,
 }
 
@@ -43,6 +54,7 @@ impl Guard {
             changed: Condvar::new(),
             start: Instant::now(),
             beat: AtomicU64::new(0),
+            is_tripped: AtomicBool::new(false),
         });
         let its = Arc::clone(&guard);
         std::thread::Builder::new()
@@ -53,14 +65,14 @@ impl Guard {
 
     fn watch(&self) {
         let mut state = self.state.lock();
-        while !state.is_over && !state.is_tripped {
+        while !state.is_over && !self.is_tripped() {
             self.changed.wait_for(&mut state, LOOK_EVERY);
             let beat = Duration::from_millis(self.beat.load(Ordering::Relaxed));
             let has_grabs = !state.grabbed.is_empty();
             if has_grabs && self.start.elapsed().saturating_sub(beat) > STUCK_AFTER {
-                state.trip("the thread that reads the mice is stuck");
+                self.let_go_of_all(&mut state, "the thread that reads the mice is stuck");
             } else if (state.deadline).is_some_and(|it| it + OVERTIME < Instant::now()) {
-                state.trip("a menu had the mouse for too long");
+                self.let_go_of_all(&mut state, "a menu had the mouse for too long");
             }
         }
     }
@@ -76,21 +88,26 @@ impl Guard {
     }
 
     /// Grabs a device, unless the guard had to act.
-    pub fn grab(&self, id: u32, handle: Box<dyn GrabHandle>) -> io::Result<()> {
+    pub fn grab(
+        &self,
+        id: u32,
+        handle: Box<dyn GrabHandle>,
+        desk: Arc<Mutex<Desk>>,
+    ) -> io::Result<()> {
         let mut state = self.state.lock();
-        if state.is_tripped {
+        if self.is_tripped() {
             return Err(io::Error::other("the guard has let go of the mice"));
         }
         handle.grab(true)?;
-        state.grabbed.push((id, handle));
+        state.grabbed.push(Grabbed { id, handle, desk });
         Ok(())
     }
 
     /// Gives a device back, if it is grabbed.
     pub fn ungrab(&self, id: u32) {
         let mut state = self.state.lock();
-        for (_, handle) in state.grabbed.extract_if(.., |(its, _)| *its == id) {
-            let_go(&*handle);
+        for grabbed in state.grabbed.extract_if(.., |it| it.id == id) {
+            let_go(&*grabbed.handle);
         }
     }
 
@@ -108,12 +125,12 @@ impl Guard {
 
     /// Ends every grab now.
     pub fn trip(&self, why: &str) {
-        self.state.lock().trip(why);
+        self.let_go_of_all(&mut self.state.lock(), why);
         self.changed.notify_all();
     }
 
     pub fn is_tripped(&self) -> bool {
-        self.state.lock().is_tripped
+        self.is_tripped.load(Ordering::SeqCst)
     }
 
     /// Ends the thread.
@@ -121,19 +138,26 @@ impl Guard {
         self.state.lock().is_over = true;
         self.changed.notify_all();
     }
-}
 
-impl State {
-    fn trip(&mut self, why: &str) {
-        if self.is_tripped {
+    fn let_go_of_all(&self, state: &mut State, why: &str) {
+        if self.is_tripped.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.is_tripped = true;
-        for (_, handle) in self.grabbed.drain(..) {
-            let_go(&*handle);
+        for grabbed in &state.grabbed {
+            let_go(&*grabbed.handle);
         }
-        for (_, removal) in self.mirrors.drain(..) {
+        for (_, removal) in state.mirrors.drain(..) {
             removal.remove();
+        }
+        // Now that every mouse is free, there is time for buttons that went up without the desktop.
+        for grabbed in state.grabbed.drain(..) {
+            let settled = match grabbed.desk.try_lock_for(DESK_WITHIN) {
+                Some(mut desk) => desk.settle(|| grabbed.handle.buttons()),
+                None => Err(io::ErrorKind::TimedOut.into()),
+            };
+            if let Err(error) = settled {
+                log::warn!("a button may be stuck until it is pressed again: {error}");
+            }
         }
         log::error!("gave the mice back to the desktop: {why}");
     }
@@ -185,6 +209,7 @@ fn is_handled(signal: libc::c_int) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::linux::hardware::Hardware as _;
 
     #[test]
     fn signals_are_left_alone_unless_the_app_handles_them() {
@@ -200,10 +225,24 @@ mod tests {
     #[derive(Clone, Default)]
     struct Handle(Arc<Mutex<Vec<bool>>>);
 
+    /// The desktop's side of a mouse without buttons.
+    fn desk() -> Arc<Mutex<Desk>> {
+        let kernel = super::super::tests::Kernel::new();
+        kernel.plug("Mouse");
+        let path = std::path::Path::new("/fake/event0");
+        let witness = kernel.open(path).unwrap();
+        let desk = Desk::new(witness, path, &mut kernel.hidden().lock());
+        Arc::new(Mutex::new(desk.unwrap()))
+    }
+
     impl GrabHandle for Handle {
         fn grab(&self, on: bool) -> io::Result<()> {
             self.0.lock().push(on);
             Ok(())
+        }
+
+        fn buttons(&self) -> io::Result<std::collections::BTreeSet<u16>> {
+            Ok(Default::default())
         }
     }
 
@@ -218,7 +257,7 @@ mod tests {
         let guard = Guard::start().unwrap();
         let (mouse, mirror) = (Handle::default(), Handle::default());
         guard.beat();
-        guard.grab(1, Box::new(mouse.clone())).unwrap();
+        guard.grab(1, Box::new(mouse.clone()), desk()).unwrap();
         guard.add_mirror(1, Box::new(mirror.clone()));
         std::thread::sleep(Duration::from_millis(500));
         assert!(!guard.is_tripped());
@@ -228,7 +267,7 @@ mod tests {
         assert_eq!(*mirror.0.lock(), [false]);
         // It does not get another one.
         let next = Handle::default();
-        assert!(guard.grab(2, Box::new(next.clone())).is_err());
+        assert!(guard.grab(2, Box::new(next.clone()), desk()).is_err());
         assert!(next.0.lock().is_empty());
         // Nothing is let go of twice.
         guard.ungrab(1);
@@ -241,7 +280,7 @@ mod tests {
     fn a_passed_deadline_trips_the_guard() {
         let guard = Guard::start().unwrap();
         let mouse = Handle::default();
-        guard.grab(1, Box::new(mouse.clone())).unwrap();
+        guard.grab(1, Box::new(mouse.clone()), desk()).unwrap();
         guard.set_deadline(Some(Instant::now()));
         std::thread::sleep(Duration::from_millis(1100));
         assert!(guard.is_tripped());

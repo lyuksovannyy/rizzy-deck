@@ -24,7 +24,7 @@
 
 use super::{
     CaptureError, CaptureOptions, CaptureReport, INJECTED_MARKER, LostReason, PointerCapture,
-    PointerEvent, check_allowed, releases,
+    PointerEvent, TimedEvent, check_allowed, releases,
 };
 use crate::geometry::Point;
 use deck_core::flume::{self, Receiver, Sender};
@@ -86,8 +86,8 @@ impl Running {
 /// Swallows the mouse with a hook.
 pub struct HookCapture {
     options: CaptureOptions,
-    sender: Sender<PointerEvent>,
-    events: Receiver<PointerEvent>,
+    sender: Sender<TimedEvent>,
+    events: Receiver<TimedEvent>,
     running: Option<Running>,
 }
 
@@ -138,7 +138,7 @@ impl PointerCapture for HookCapture {
         Ok(CaptureReport::exclusive())
     }
 
-    fn events(&self) -> Receiver<PointerEvent> {
+    fn events(&self) -> Receiver<TimedEvent> {
         self.events.clone()
     }
 
@@ -170,7 +170,7 @@ impl Drop for Hook {
 }
 
 struct State {
-    events: Sender<PointerEvent>,
+    events: Sender<TimedEvent>,
     orders: Receiver<Order>,
     /// When the capture has to end. `None` once it has.
     until: Option<Instant>,
@@ -293,7 +293,7 @@ impl State {
             };
             if let Some(reason) = reason {
                 self.release(now);
-                let _ = self.events.send(PointerEvent::Lost(reason));
+                let _ = self.events.send(PointerEvent::Lost(reason).now());
             } else if is_abandoned {
                 self.release(now);
             }
@@ -326,7 +326,9 @@ impl State {
                 self.pressed.remove(&button)
             };
             if is_menu {
-                let _ = self.events.send(PointerEvent::Button { button, pressed });
+                let _ = self
+                    .events
+                    .send(PointerEvent::Button { button, pressed }.now());
             }
             return is_swallowed;
         }
@@ -347,7 +349,7 @@ impl State {
             _ => return false,
         };
         if let Some(event) = event {
-            let _ = self.events.send(event);
+            let _ = self.events.send(event.now());
         }
         true
     }
@@ -357,7 +359,7 @@ impl State {
 mod tests {
     use super::*;
 
-    fn state() -> (State, Receiver<PointerEvent>) {
+    fn state() -> (State, Receiver<TimedEvent>) {
         let (events, receiver) = flume::unbounded();
         let state = State {
             events,
@@ -385,7 +387,7 @@ mod tests {
         let (mut state, events) = state();
         assert!(state.take(WM_MOUSEWHEEL, &event((-60i32 as u32) << 16)));
         assert_eq!(
-            events.try_recv(),
+            events.try_recv().map(|it| it.event),
             Ok(PointerEvent::Scrolled { dx: 0.0, dy: 0.5 })
         );
         assert!(state.take(WM_LBUTTONDOWN, &event(0)));

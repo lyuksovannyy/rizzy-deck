@@ -14,6 +14,14 @@ const BTN_TOOL_FINGER: u16 = 0x145;
 const BTN_TOUCH: u16 = 0x14a;
 /// Escape to Space: the keys people type with.
 const TYPING: std::ops::RangeInclusive<u16> = 1..=57;
+/// Every code there is.
+const CODES: std::ops::Range<u16> = 1..0x300;
+/// The codes that `input-event-codes.h` calls `BTN_`: of mice, joysticks, tablets and gamepads.
+const BUTTONS: [std::ops::RangeInclusive<u16>; 3] = [0x100..=0x15f, 0x220..=0x223, 0x2c0..=0x2e7];
+/// Keys that mice are known to have besides their buttons: `KEY_BACK`, `KEY_FORWARD`,
+/// `KEY_HOMEPAGE`, `KEY_SCROLLUP` and `KEY_SCROLLDOWN`. Anything else makes a keyboard, be it a pad
+/// that only has arrows: a menu must not swallow keys.
+const KEYS_OF_MICE: [u16; 5] = [158, 159, 172, 177, 178];
 
 /// The devices deck-input simulates with (`deck_input::simulate::linux::uinput::DEVICE_NAME_PREFIX`).
 const SIMULATED: &str = "rizzy-deck virtual";
@@ -32,14 +40,27 @@ impl Codes {
         )
     }
 
+    /// The set of these codes.
+    pub fn of(codes: impl IntoIterator<Item = u16>) -> Self {
+        let mut words = Vec::new();
+        for code in codes {
+            let (word, bit) = Self::place(code);
+            if words.len() <= word {
+                words.resize(word + 1, 0);
+            }
+            words[word] |= 1 << bit;
+        }
+        Self(words)
+    }
+
+    /// Words are as long as the kernel's `long`, which is ours as well.
+    fn place(code: u16) -> (usize, usize) {
+        let bits = usize::BITS as usize;
+        (usize::from(code) / bits, usize::from(code) % bits)
+    }
+
     pub fn has(&self, code: u16) -> bool {
-        let (word, bit) = (code as usize / 64, code as usize % 64);
-        // Words are as long as the kernel's `long`, which is ours as well on 64-bit systems.
-        let (word, bit) = if usize::BITS == 64 {
-            (word, bit)
-        } else {
-            (code as usize / 32, code as usize % 32)
-        };
+        let (word, bit) = Self::place(code);
         self.0.get(word).is_some_and(|bits| bits & (1 << bit) != 0)
     }
 }
@@ -68,14 +89,19 @@ pub fn classify(name: &str, keys: &Codes, relative: &Codes, absolute: &Codes) ->
     if name.starts_with(super::MIRROR_NAME) || name.starts_with(SIMULATED) {
         return Kind::Unrelated;
     }
-    let types = TYPING.into_iter().any(|key| keys.has(key));
     if keys.has(BTN_LEFT) && relative.has(REL_X) && relative.has(REL_Y) {
-        return if types {
+        let has_keys = CODES.into_iter().any(|code| {
+            keys.has(code)
+                && !KEYS_OF_MICE.contains(&code)
+                && !BUTTONS.iter().any(|range| range.contains(&code))
+        });
+        return if has_keys {
             Kind::Other("it is a keyboard as well")
         } else {
             Kind::Mouse
         };
     }
+    let types = TYPING.into_iter().any(|key| keys.has(key));
     let is_absolute = absolute.has(ABS_X) || absolute.has(ABS_MT_POSITION_X);
     if is_absolute && !types {
         if keys.has(BTN_TOOL_PEN) {
@@ -178,6 +204,23 @@ mod tests {
         for ours in ["Rizzy Deck Pointer (Naga)", "rizzy-deck virtual mouse"] {
             assert_eq!(kind(ours, "1f0000 0 0 0 0", "1943", "0"), Kind::Unrelated);
         }
+    }
+
+    /// A menu would swallow the keys of a device that it takes for a mouse.
+    #[test]
+    fn a_pointer_with_any_keys_is_a_keyboard() {
+        let kind = |keys: &[u16]| {
+            let keys = Codes::of(keys.iter().copied().chain(0x110..=0x117));
+            classify("Pad", &keys, &Codes::of([0, 1, 8]), &Codes::default())
+        };
+        // Keypad 7, F13, the up arrow, volume up, play, OK of a remote control, a macro key.
+        for key in [71, 183, 103, 115, 164, 0x160, 0x290] {
+            assert!(matches!(kind(&[key]), Kind::Other(_)), "{key}");
+        }
+        assert_eq!(kind(&[]), Kind::Mouse);
+        assert_eq!(kind(&KEYS_OF_MICE), Kind::Mouse);
+        // More buttons than usual.
+        assert_eq!(kind(&[0x100, 0x120, 0x2c0]), Kind::Mouse);
     }
 
     #[test]

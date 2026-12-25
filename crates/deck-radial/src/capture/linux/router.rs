@@ -1,10 +1,11 @@
 //! Decides for each event of a mouse who gets it. Pure, so that the promise about stuck buttons can
 //! be tested without a device.
 
-use crate::capture::PointerEvent;
+use crate::capture::{PointerEvent, TimedEvent};
 use crate::geometry::Point;
 use deck_core::prelude::MouseButton;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
@@ -19,6 +20,8 @@ pub const REL_WHEEL_HI_RES: u16 = 11;
 pub const REL_HWHEEL_HI_RES: u16 = 12;
 /// What a notch is in the fine units.
 const NOTCH: f64 = 120.0;
+/// Motion this close together counts as one.
+const MERGE_WITHIN: Duration = Duration::from_millis(4);
 
 /// An event as the kernel has it, without its time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +44,8 @@ pub enum Flow {
     Pass,
     /// The menu.
     Menu,
-    /// The menu, and the others already had it: it happened while the mouse was not grabbed.
-    Shared,
+    /// Nobody here: the others read the mouse themselves. Only the buttons are followed.
+    Desktop,
 }
 
 /// Follows the buttons of one mouse.
@@ -53,18 +56,23 @@ pub struct Router {
     pub fine_tilt: bool,
     /// What is down on the mouse.
     down: BTreeSet<u16>,
-    /// What is down for the other programs.
+    /// What is down on the mirror.
     seen: BTreeSet<u16>,
 }
 
 impl Router {
-    /// Starts with these buttons down, which the others have seen, if they are not hidden.
-    pub fn assume(&mut self, down: impl IntoIterator<Item = u16>) {
-        self.down = down.into_iter().collect();
-        self.seen = self.down.clone();
+    /// Starts with these buttons down, and none on the mirror.
+    pub fn assume(&mut self, down: BTreeSet<u16>) {
+        self.down = down;
+        self.seen.clear();
     }
 
-    /// What the other programs believe to be down.
+    /// What is down on the mouse.
+    pub fn down(&self) -> &BTreeSet<u16> {
+        &self.down
+    }
+
+    /// What is down on the mirror.
     #[cfg(test)]
     pub fn seen(&self) -> &BTreeSet<u16> {
         &self.seen
@@ -75,8 +83,9 @@ impl Router {
     pub fn route(
         &mut self,
         frame: &[Raw],
+        at: Instant,
         flow: Flow,
-        menu: &mut Vec<PointerEvent>,
+        menu: &mut Vec<TimedEvent>,
         pass: &mut Vec<Raw>,
     ) {
         let mut motion = Point::ZERO;
@@ -84,8 +93,9 @@ impl Router {
         for event in frame {
             match (event.kind, event.code) {
                 (EV_SYN, _) => {}
-                (EV_KEY, code) => self.button(*event, code, flow, menu, pass),
+                (EV_KEY, _) => self.button(*event, at, flow, menu, pass),
                 _ if flow == Flow::Pass => pass.push(*event),
+                _ if flow == Flow::Desktop => {}
                 (EV_REL, REL_X) => motion.x += f64::from(event.value),
                 (EV_REL, REL_Y) => motion.y += f64::from(event.value),
                 (EV_REL, REL_WHEEL_HI_RES) => dy -= f64::from(event.value) / NOTCH,
@@ -96,21 +106,22 @@ impl Router {
             }
         }
         if motion != Point::ZERO {
-            add_motion(menu, motion);
+            add_motion(menu, motion, at);
         }
         if (dx, dy) != (0.0, 0.0) {
-            menu.push(PointerEvent::Scrolled { dx, dy });
+            menu.push(PointerEvent::Scrolled { dx, dy }.at(at));
         }
     }
 
     fn button(
         &mut self,
         event: Raw,
-        code: u16,
+        at: Instant,
         flow: Flow,
-        menu: &mut Vec<PointerEvent>,
+        menu: &mut Vec<TimedEvent>,
         pass: &mut Vec<Raw>,
     ) {
+        let code = event.code;
         let changed = match event.value {
             0 => self.down.remove(&code),
             1 => self.down.insert(code),
@@ -118,19 +129,14 @@ impl Router {
             _ => false,
         };
         let pressed = event.value != 0;
-        if flow != Flow::Pass
+        if flow == Flow::Menu
             && changed
             && let Some(button) = MouseButton::from_evdev(code)
         {
-            menu.push(PointerEvent::Button { button, pressed });
+            menu.push(PointerEvent::Button { button, pressed }.at(at));
         }
         match flow {
-            Flow::Shared if pressed => {
-                self.seen.insert(code);
-            }
-            Flow::Shared => {
-                self.seen.remove(&code);
-            }
+            Flow::Desktop => {}
             Flow::Pass if pressed => {
                 // A repeat of a button that is hidden from the others stays hidden.
                 if event.value == 1 {
@@ -155,8 +161,9 @@ impl Router {
     pub fn catch_up(
         &mut self,
         down: &BTreeSet<u16>,
+        at: Instant,
         flow: Flow,
-        menu: &mut Vec<PointerEvent>,
+        menu: &mut Vec<TimedEvent>,
         pass: &mut Vec<Raw>,
     ) {
         let up = self.down.difference(down).map(|code| (*code, 0));
@@ -164,17 +171,22 @@ impl Router {
         let frame: Vec<_> = (up.chain(pressed))
             .map(|(code, value)| Raw::new(EV_KEY, code, value))
             .collect();
-        self.route(&frame, flow, menu, pass);
+        self.route(&frame, at, flow, menu, pass);
     }
 }
 
 /// Adds motion, merged with the last event if that was motion too: a fast mouse reports 8000 times
 /// a second.
-fn add_motion(menu: &mut Vec<PointerEvent>, by: Point) {
-    if let Some(PointerEvent::Moved(last)) = menu.last_mut() {
+fn add_motion(menu: &mut Vec<TimedEvent>, by: Point, at: Instant) {
+    if let Some(TimedEvent {
+        event: PointerEvent::Moved(last),
+        at: since,
+    }) = menu.last_mut()
+        && at.saturating_duration_since(*since) < MERGE_WITHIN
+    {
         *last = *last + by;
     } else {
-        menu.push(PointerEvent::Moved(by));
+        menu.push(PointerEvent::Moved(by).at(at));
     }
 }
 
@@ -195,8 +207,8 @@ mod tests {
 
     fn route(router: &mut Router, flow: Flow, frame: &[Raw]) -> (Vec<PointerEvent>, Vec<Raw>) {
         let (mut menu, mut pass) = (Vec::new(), Vec::new());
-        router.route(frame, flow, &mut menu, &mut pass);
-        (menu, pass)
+        router.route(frame, Instant::now(), flow, &mut menu, &mut pass);
+        (menu.into_iter().map(|it| it.event).collect(), pass)
     }
 
     fn button(button: MouseButton, pressed: bool) -> PointerEvent {
@@ -273,22 +285,27 @@ mod tests {
     }
 
     #[test]
-    fn what_others_have_seen_is_not_passed_again() {
+    fn what_the_desktop_reads_itself_goes_nowhere() {
         let mut router = Router::default();
-        router.assume([LEFT]);
-        let (menu, pass) = route(&mut router, Flow::Shared, &[key(LEFT, 0), key(SIDE, 1)]);
-        assert_eq!((menu.len(), pass.len()), (2, 0));
-        let (_, pass) = route(&mut router, Flow::Menu, &[key(SIDE, 0)]);
-        assert_eq!(pass, [key(SIDE, 0)]);
-        assert!(router.seen().is_empty());
+        router.assume(BTreeSet::from([LEFT]));
+        let frame = [key(LEFT, 0), key(SIDE, 1), rel(REL_X, 1)];
+        let (menu, pass) = route(&mut router, Flow::Desktop, &frame);
+        assert_eq!((menu.len(), pass.len()), (0, 0));
+        assert_eq!(*router.down(), BTreeSet::from([SIDE]));
+        // Nor does its release have to be made up for a mirror.
+        let (menu, pass) = route(&mut router, Flow::Menu, &[key(SIDE, 0)]);
+        assert_eq!(menu, [button(MouseButton::Back, false)]);
+        assert!(pass.is_empty() && router.seen().is_empty());
     }
 
     #[test]
     fn lost_events_are_made_up() {
         let mut router = Router::default();
-        router.assume([LEFT]);
+        route(&mut router, Flow::Pass, &[key(LEFT, 1)]);
         let (mut menu, mut pass) = (Vec::new(), Vec::new());
-        router.catch_up(&BTreeSet::from([SIDE]), Flow::Menu, &mut menu, &mut pass);
+        let down = BTreeSet::from([SIDE]);
+        router.catch_up(&down, Instant::now(), Flow::Menu, &mut menu, &mut pass);
+        let menu: Vec<_> = menu.into_iter().map(|it| it.event).collect();
         assert_eq!(
             menu,
             [
@@ -303,20 +320,27 @@ mod tests {
     fn motion_is_merged_between_other_events() {
         let mut router = Router::default();
         let (mut menu, mut pass) = (Vec::new(), Vec::new());
-        for frame in [
-            [rel(REL_X, 1)],
-            [rel(REL_X, 2)],
-            [key(LEFT, 1)],
-            [rel(REL_Y, 5)],
+        let start = Instant::now();
+        for (ms, frame) in [
+            (0, [rel(REL_X, 1)]),
+            (1, [rel(REL_X, 2)]),
+            (2, [key(LEFT, 1)]),
+            (3, [rel(REL_Y, 5)]),
+            // Not with what is long past: the shortcut may have been let go in between.
+            (50, [rel(REL_Y, 6)]),
         ] {
-            router.route(&frame, Flow::Menu, &mut menu, &mut pass);
+            let at = start + Duration::from_millis(ms);
+            router.route(&frame, at, Flow::Menu, &mut menu, &mut pass);
         }
+        assert_eq!(menu.last().unwrap().at, start + Duration::from_millis(50));
+        let menu: Vec<_> = menu.into_iter().map(|it| it.event).collect();
         assert_eq!(
             menu,
             [
                 PointerEvent::Moved(Point::new(3.0, 0.0)),
                 button(MouseButton::Left, true),
                 PointerEvent::Moved(Point::new(0.0, 5.0)),
+                PointerEvent::Moved(Point::new(0.0, 6.0)),
             ]
         );
     }

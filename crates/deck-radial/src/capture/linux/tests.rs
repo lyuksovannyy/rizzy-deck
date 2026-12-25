@@ -4,6 +4,7 @@
 //!
 //! The one test at the end that grabs the real mice never runs by itself.
 
+use super::desk::Hidden;
 use super::hardware::{GrabHandle, MirrorDevice, MouseDevice, Removal};
 use super::router::{EV_KEY, EV_REL, EV_SYN, Raw, SYN_DROPPED, SYN_REPORT};
 use super::*;
@@ -17,7 +18,6 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::SystemTime;
 
 const LEFT: u16 = 0x110;
 const RIGHT: u16 = 0x111;
@@ -44,7 +44,8 @@ enum Trouble {
 
 struct Reader {
     id: u32,
-    queue: VecDeque<(Raw, SystemTime)>,
+    queue: VecDeque<(Raw, Instant)>,
+    only_buttons: bool,
     /// An eventfd in place of the device file.
     file: Arc<OwnedFd>,
 }
@@ -59,8 +60,14 @@ struct MouseState {
     down: BTreeSet<u16>,
     readers: Vec<Reader>,
     grabbed_by: Option<u32>,
-    /// What the desktop got from the mouse itself.
+    /// What the desktop got from the mouse itself, without the presses that it ignores, as the
+    /// button is down for it.
     desktop: Vec<Raw>,
+    /// What is down for the desktop.
+    held: BTreeSet<u16>,
+    /// What the hand does while the kernel is busy with starting a grab, or with ending one.
+    during_grab: Vec<Vec<Raw>>,
+    during_ungrab: Vec<Vec<Raw>>,
     trouble: Trouble,
 }
 
@@ -81,11 +88,18 @@ struct State {
     has_uinput: bool,
 }
 
+/// Events that a file can have waiting. More are thrown away, as the kernel does for a mouse.
+const BUFFER: usize = 64;
+
 /// Behaves like the kernel: a grab hides a mouse from everybody else, a button that does not change
-/// is not reported, and what is written to a mouse comes back.
+/// is not reported, what is written to a mouse comes back, a buffer that is full loses everything,
+/// and asking for the buttons drops the events of buttons that wait.
+///
+/// It fails the test when something is written that the desktop takes for a click.
 #[derive(Clone)]
-struct Kernel {
+pub(super) struct Kernel {
     state: Arc<Mutex<State>>,
+    hidden: Arc<Mutex<Hidden>>,
     news: Arc<OwnedFd>,
 }
 
@@ -117,13 +131,40 @@ impl MouseState {
             return;
         }
         if self.grabbed_by.is_none() {
-            self.desktop.extend(&frame);
+            for event in &frame {
+                let is_news = match (event.kind, event.value) {
+                    (EV_KEY, 1) => self.held.insert(event.code),
+                    (EV_KEY, _) => {
+                        self.held.remove(&event.code);
+                        true
+                    }
+                    _ => true,
+                };
+                if is_news {
+                    self.desktop.push(*event);
+                }
+            }
         }
         frame.push(Raw::new(EV_SYN, SYN_REPORT, 0));
-        let now = SystemTime::now();
+        let now = Instant::now();
         for reader in &mut self.readers {
             if self.grabbed_by.is_none_or(|by| by == reader.id) {
-                reader.queue.extend(frame.iter().map(|event| (*event, now)));
+                let is_wanted =
+                    |event: &&Raw| !reader.only_buttons || matches!(event.kind, EV_KEY | EV_SYN);
+                let news: Vec<_> = (frame.iter().filter(is_wanted))
+                    .map(|event| (*event, now))
+                    .collect();
+                if news.len() == 1 {
+                    continue;
+                }
+                reader.queue.extend(news);
+                if reader.queue.len() > BUFFER {
+                    let last = reader.queue.pop_back();
+                    reader.queue.clear();
+                    let dropped = Raw::new(EV_SYN, SYN_DROPPED, 0);
+                    reader.queue.push_back((dropped, now));
+                    reader.queue.extend(last);
+                }
                 wake(&reader.file);
             }
         }
@@ -131,8 +172,9 @@ impl MouseState {
 }
 
 impl Kernel {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
+            hidden: Arc::default(),
             state: Arc::new(Mutex::new(State {
                 mice: Vec::new(),
                 mirrors: Vec::new(),
@@ -144,7 +186,7 @@ impl Kernel {
         }
     }
 
-    fn plug(&self, name: &str) -> usize {
+    pub fn plug(&self, name: &str) -> usize {
         self.plug_kind(name, Kind::Mouse)
     }
 
@@ -162,6 +204,9 @@ impl Kernel {
             readers: Vec::new(),
             grabbed_by: None,
             desktop: Vec::new(),
+            held: BTreeSet::new(),
+            during_grab: Vec::new(),
+            during_ungrab: Vec::new(),
             trouble: Trouble::None,
         });
         wake(&self.news);
@@ -182,7 +227,7 @@ impl Kernel {
     }
 
     /// The user's hand.
-    fn send(&self, mouse: usize, frame: &[Raw]) {
+    pub fn send(&self, mouse: usize, frame: &[Raw]) {
         self.with(mouse, |mouse| mouse.report(frame));
     }
 
@@ -242,6 +287,7 @@ impl Hardware for Kernel {
         mouse.readers.push(Reader {
             id,
             queue: VecDeque::new(),
+            only_buttons: false,
             file: Arc::clone(&file),
         });
         let kernel = self.clone();
@@ -249,6 +295,10 @@ impl Hardware for Kernel {
             opened: Arc::new(Opened { kernel, index, id }),
             file,
         }))
+    }
+
+    fn hidden(&self) -> &Mutex<Hidden> {
+        &self.hidden
     }
 
     fn watch(&self) -> io::Result<OwnedFd> {
@@ -277,6 +327,19 @@ struct FakeMouse {
     file: Arc<OwnedFd>,
 }
 
+impl Opened {
+    fn buttons(&self) -> io::Result<BTreeSet<u16>> {
+        self.kernel.with(self.index, |mouse| {
+            if !mouse.is_plugged {
+                return Err(unplugged());
+            }
+            let reader = (mouse.readers.iter_mut()).find(|reader| reader.id == self.id);
+            (reader.unwrap().queue).retain(|(event, _)| event.kind != EV_KEY);
+            Ok(mouse.down.clone())
+        })
+    }
+}
+
 impl FakeMouse {
     fn with<R>(&self, run: impl FnOnce(&mut MouseState) -> R) -> R {
         self.opened.kernel.with(self.opened.index, run)
@@ -297,20 +360,40 @@ impl MouseDevice for FakeMouse {
     }
 
     fn buttons(&self) -> io::Result<BTreeSet<u16>> {
-        self.with(|mouse| {
-            if mouse.is_plugged {
-                Ok(mouse.down.clone())
-            } else {
-                Err(unplugged())
-            }
-        })
+        self.opened.buttons()
     }
 
-    fn read(&mut self) -> io::Result<Vec<(Raw, SystemTime)>> {
-        while self.with(|mouse| mouse.trouble) == Trouble::Stall {
+    fn only_buttons(&mut self) -> io::Result<()> {
+        let id = self.opened.id;
+        self.with(|mouse| {
+            let reader = mouse.readers.iter_mut().find(|reader| reader.id == id);
+            reader.unwrap().only_buttons = true;
+        });
+        Ok(())
+    }
+
+    fn read(&mut self) -> io::Result<Vec<(Raw, Instant)>> {
+        // The trouble is with the file that is grabbed.
+        let id = self.opened.id;
+        let is_grabbing = |mouse: &mut MouseState| {
+            let is_witness = mouse
+                .readers
+                .iter()
+                .any(|it| it.id == id && it.only_buttons);
+            !is_witness
+        };
+        let is_stalled =
+            || self.with(|mouse| is_grabbing(mouse) && mouse.trouble == Trouble::Stall);
+        while is_stalled() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let trouble = self.with(|mouse| std::mem::replace(&mut mouse.trouble, Trouble::None));
+        let trouble = self.with(|mouse| {
+            if is_grabbing(mouse) {
+                std::mem::replace(&mut mouse.trouble, Trouble::None)
+            } else {
+                Trouble::None
+            }
+        });
         if trouble == Trouble::Panic {
             // Without the message of `panic!`, which would look like a failure.
             std::panic::resume_unwind(Box::new("the reader breaks"));
@@ -333,7 +416,13 @@ impl MouseDevice for FakeMouse {
 
     fn write(&mut self, events: &[Raw]) -> io::Result<()> {
         self.with(|mouse| {
-            assert!(mouse.is_writable);
+            assert!(mouse.is_writable && mouse.grabbed_by.is_none());
+            for event in events
+                .iter()
+                .filter(|it| it.kind == EV_KEY && it.value == 1)
+            {
+                assert!(mouse.held.contains(&event.code), "a click nobody made");
+            }
             mouse.report(events);
         });
         Ok(())
@@ -373,10 +462,22 @@ impl GrabHandle for FakeGrab {
                 (true, false) if !is_ours => Err(io::Error::from_raw_os_error(libc::EINVAL)),
                 (true, _) => {
                     mouse.grabbed_by = on.then_some(self.0.id);
+                    let frames = if on {
+                        &mut mouse.during_grab
+                    } else {
+                        &mut mouse.during_ungrab
+                    };
+                    for frame in std::mem::take(frames) {
+                        mouse.report(&frame);
+                    }
                     Ok(())
                 }
             }
         })
+    }
+
+    fn buttons(&self) -> io::Result<BTreeSet<u16>> {
+        self.0.buttons()
     }
 }
 
@@ -426,7 +527,7 @@ struct Bench {
     kernel: Kernel,
     mouse: usize,
     capture: LinuxCapture,
-    events: Receiver<PointerEvent>,
+    events: Receiver<TimedEvent>,
     _shared: RwLockReadGuard<'static, ()>,
 }
 
@@ -451,7 +552,7 @@ impl Bench {
         }
     }
 
-    fn send(&self, frame: &[Raw]) {
+    pub fn send(&self, frame: &[Raw]) {
         self.kernel.send(self.mouse, frame);
     }
 
@@ -475,8 +576,10 @@ impl Bench {
     }
 }
 
-fn next(events: &Receiver<PointerEvent>) -> Option<PointerEvent> {
-    events.recv_timeout(Duration::from_millis(400)).ok()
+fn next(events: &Receiver<TimedEvent>) -> Option<PointerEvent> {
+    let event = events.recv_timeout(Duration::from_millis(400)).ok()?;
+    assert!(event.at <= Instant::now());
+    Some(event.event)
 }
 
 /// Fails if it takes longer than a watchdog may.
@@ -545,8 +648,8 @@ fn a_button_from_before_the_menu_is_not_stuck() {
     bench.send(&[key(LEFT, 0)]);
     // Once, although it is written to the mouse and comes back.
     assert_eq!((bench.next(), bench.next()), (left(false), None));
-    // A press that the desktop ignores, as it is down for it, and the release it waits for.
-    assert_eq!(bench.desktop(), [key(LEFT, 1), key(LEFT, 0)]);
+    // The release it waits for.
+    assert_eq!(bench.desktop(), [key(LEFT, 0)]);
     // It is grabbed again, and a click in the menu stays there.
     assert!(bench.is_grabbed());
     bench.send(&[key(LEFT, 1)]);
@@ -589,6 +692,7 @@ fn no_button_is_stuck_however_the_timing() {
             wait_until(|| !bench.capture.mirrors().is_empty());
         }
         let is_over = AtomicBool::new(false);
+        let start = Instant::now();
         let (kernel, mouse) = (bench.kernel.clone(), bench.mouse);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -596,18 +700,21 @@ fn no_button_is_stuck_however_the_timing() {
                 while !is_over.load(Ordering::Relaxed) || value == 1 {
                     value = 1 - value;
                     kernel.send(mouse, &[key(LEFT, value)]);
-                    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-                    let jitter = now.unwrap().subsec_nanos() % 2_000_000;
+                    // No switch bounces faster than that.
+                    let jitter = 200_000 + start.elapsed().subsec_nanos() % 2_000_000;
                     std::thread::sleep(Duration::from_nanos(jitter.into()));
                 }
             });
-            for _ in 0..150 {
-                bench.capture.begin().unwrap();
+            let failed = (0..150).find_map(|_| {
+                let result = bench.capture.begin();
                 std::thread::sleep(Duration::from_millis(2));
                 bench.capture.end();
                 std::thread::sleep(Duration::from_millis(1));
-            }
+                result.err()
+            });
+            // Before anything can panic, or the other thread would go on forever.
             is_over.store(true, Ordering::Relaxed);
+            assert_eq!(failed, None, "{mode:?}");
         });
         std::thread::sleep(Duration::from_millis(100));
         // It was up in the end, and the desktop knows.
@@ -653,6 +760,130 @@ fn the_time_runs_out() {
     }
 }
 
+/// What a click in the first menu leaves down is no button of the desktop in the second.
+#[test]
+fn a_click_that_outlasts_its_menu_is_not_made_again() {
+    let mut bench = Bench::new(CaptureMode::WhileOpen);
+    for _ in 0..3 {
+        bench.capture.begin().unwrap();
+        bench.send(&[key(LEFT, 1)]);
+        assert_eq!(bench.next(), left(true));
+        bench.capture.end();
+        assert!(!bench.is_grabbed());
+        // Its action opens the next menu.
+        bench.capture.begin().unwrap();
+        assert!(bench.is_grabbed());
+        bench.send(&[key(LEFT, 0)]);
+        assert_eq!(bench.next(), left(false));
+        bench.capture.end();
+        assert_eq!(bench.desktop(), []);
+    }
+    // Let go between the menus, and pressed again for the desktop: now it is one of the desktop's.
+    bench.capture.begin().unwrap();
+    bench.send(&[key(LEFT, 1)]);
+    assert_eq!(bench.next(), left(true));
+    bench.capture.end();
+    bench.send(&[key(LEFT, 0)]);
+    bench.send(&[key(LEFT, 1)]);
+    bench.capture.begin().unwrap();
+    bench.send(&[key(LEFT, 0)]);
+    assert_eq!((bench.next(), bench.next()), (left(false), None));
+    let seen = [key(LEFT, 0), key(LEFT, 1), key(LEFT, 0)];
+    assert_eq!(bench.desktop(), seen);
+}
+
+/// The files are closed as soon as nothing has to be remembered.
+#[test]
+fn the_mouse_is_left_alone_after_a_menu() {
+    let mut bench = Bench::new(CaptureMode::WhileOpen);
+    let is_open =
+        |bench: &Bench| (bench.kernel).with(bench.mouse, |mouse| !mouse.readers.is_empty());
+    bench.capture.begin().unwrap();
+    bench.capture.end();
+    wait_until(|| !is_open(&bench));
+    bench.capture.begin().unwrap();
+    bench.send(&[key(LEFT, 1)]);
+    assert_eq!(bench.next(), left(true));
+    bench.capture.end();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(is_open(&bench) && !bench.is_grabbed());
+    bench.send(&[key(LEFT, 0)]);
+    wait_until(|| !is_open(&bench));
+}
+
+/// A capture that is replaced in the middle of a click, by a change of the settings: the next one
+/// cannot tell whose the button is, so it writes nothing and leaves the mouse alone.
+#[test]
+fn a_doubtful_button_is_never_clicked() {
+    let mut bench = Bench::new(CaptureMode::WhileOpen);
+    bench.capture.begin().unwrap();
+    bench.send(&[key(LEFT, 1)]);
+    assert_eq!(bench.next(), left(true));
+    bench.capture = bench.kernel.capture(CaptureMode::WhileOpen, LONG);
+    wait_until(|| (bench.kernel).with(bench.mouse, |mouse| mouse.readers.is_empty()));
+    for _ in 0..2 {
+        assert!(matches!(
+            bench.capture.begin(),
+            Err(CaptureError::NoMouse(skipped)) if skipped[0].reason.contains("earlier menu")
+        ));
+        assert!(!bench.is_grabbed());
+    }
+    bench.send(&[key(LEFT, 0)]);
+    bench.capture.begin().unwrap();
+    assert!(bench.is_grabbed());
+    assert_eq!(bench.desktop(), [key(LEFT, 0)]);
+}
+
+/// While the mouse is let go to release a button, so much happens that the buffer runs over.
+#[test]
+fn what_was_written_never_comes_back_as_a_click() {
+    let mut bench = Bench::new(CaptureMode::WhileOpen);
+    bench.send(&[key(LEFT, 1)]);
+    bench.capture.begin().unwrap();
+    bench.kernel.with(bench.mouse, |mouse| {
+        mouse.during_ungrab = vec![vec![rel(0, 1)]; BUFFER * 2];
+    });
+    bench.send(&[key(LEFT, 0)]);
+    let buttons: Vec<_> = std::iter::from_fn(|| bench.next())
+        .filter(|event| !matches!(event, PointerEvent::Moved(_)))
+        .collect();
+    assert_eq!(Some(buttons), left(false).map(|it| vec![it]));
+    let mut seen = bench.desktop();
+    seen.retain(|event| event.kind == EV_KEY);
+    assert_eq!(seen, [key(LEFT, 1), key(LEFT, 0)]);
+    assert!(bench.is_grabbed());
+}
+
+/// A button goes up while the kernel is busy with the grab. Nobody can say who got the event, but
+/// for the witness.
+#[test]
+fn a_release_at_the_edge_of_a_grab_is_not_lost() {
+    // As soon as the grab is there.
+    let mut bench = Bench::new(CaptureMode::WhileOpen);
+    bench.send(&[key(LEFT, 1)]);
+    let release = vec![vec![key(LEFT, 0)]];
+    bench
+        .kernel
+        .with(bench.mouse, |mouse| mouse.during_grab = release.clone());
+    bench.capture.begin().unwrap();
+    assert_eq!(bench.next(), left(false));
+    wait_until(|| {
+        bench
+            .kernel
+            .with(bench.mouse, |mouse| mouse.held.is_empty())
+    });
+    assert_eq!(bench.desktop(), [key(LEFT, 1), key(LEFT, 0)]);
+    bench.capture.end();
+    // As soon as it is gone: the desktop has it, and nothing is written.
+    bench.send(&[key(LEFT, 1)]);
+    bench.capture.begin().unwrap();
+    bench
+        .kernel
+        .with(bench.mouse, |mouse| mouse.during_ungrab = release);
+    bench.capture.end();
+    assert_eq!(bench.desktop(), [key(LEFT, 1), key(LEFT, 0)]);
+}
+
 /// The thread that reads the mouse hangs in the middle of a menu.
 #[test]
 fn a_hanging_reader_loses_the_mouse() {
@@ -680,6 +911,73 @@ fn a_hanging_reader_loses_the_mouse() {
         assert_eq!(lost, Some(PointerEvent::Lost(LostReason::Watchdog)));
         // A new thread takes over for the next menu.
         bench.capture.begin().unwrap();
+        assert!(bench.is_grabbed());
+    }
+}
+
+/// The thread goes on after the guard has given the mouse back. What happened since then belongs to
+/// the desktop alone.
+#[test]
+fn a_late_reader_does_nothing() {
+    let mut bench = Bench::new(CaptureMode::WhileOpen);
+    bench.send(&[key(LEFT, 1)]);
+    bench.capture.begin().unwrap();
+    let set = |trouble| (bench.kernel).with(bench.mouse, |mouse| mouse.trouble = trouble);
+    set(Trouble::Stall);
+    bench.send(&[rel(0, 1)]);
+    wait_until(|| !bench.is_grabbed());
+    bench.send(&[key(LEFT, 0)]);
+    bench.send(&[key(RIGHT, 1)]);
+    set(Trouble::None);
+    // No click for the menu before it learns that it is over.
+    let lost = PointerEvent::Lost(LostReason::Watchdog);
+    assert_eq!((bench.next(), bench.next()), (Some(lost), None));
+    let seen = [key(LEFT, 1), key(LEFT, 0), key(RIGHT, 1)];
+    assert_eq!(bench.desktop(), seen);
+}
+
+/// A button goes up that only the thread knows of, and the thread is stuck or gone.
+#[test]
+fn the_guard_releases_buttons() {
+    for trouble in [Trouble::Stall, Trouble::Panic] {
+        let mut bench = Bench::new(CaptureMode::WhileOpen);
+        bench.send(&[key(LEFT, 1)]);
+        bench.capture.begin().unwrap();
+        let set = |trouble| (bench.kernel).with(bench.mouse, |mouse| mouse.trouble = trouble);
+        set(trouble);
+        bench.send(&[key(LEFT, 0)]);
+        wait_until(|| {
+            bench
+                .kernel
+                .with(bench.mouse, |mouse| mouse.held.is_empty())
+        });
+        assert!(!bench.is_grabbed());
+        assert_eq!(bench.desktop(), [key(LEFT, 1), key(LEFT, 0)]);
+        set(Trouble::None);
+    }
+    // One that went down in the menu is not the desktop's.
+    let mut bench = Bench::new(CaptureMode::WhileOpen);
+    bench.capture.begin().unwrap();
+    bench.send(&[key(LEFT, 1)]);
+    assert_eq!(bench.next(), left(true));
+    (bench.kernel).with(bench.mouse, |mouse| mouse.trouble = Trouble::Panic);
+    bench.send(&[key(LEFT, 0)]);
+    wait_until(|| !bench.is_grabbed());
+    assert_eq!(bench.desktop(), []);
+}
+
+/// A menu that opens right after the thread gave up does not wait for it.
+#[test]
+fn the_next_menu_does_not_wait_for_a_thread_that_ends() {
+    for _ in 0..40 {
+        let mut bench = Bench::new(CaptureMode::WhileOpen);
+        bench.capture.begin().unwrap();
+        (bench.kernel).with(bench.mouse, |mouse| mouse.trouble = Trouble::Panic);
+        bench.send(&[rel(0, 1)]);
+        assert_eq!(bench.next(), Some(PointerEvent::Lost(LostReason::System)));
+        let start = Instant::now();
+        bench.capture.begin().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
         assert!(bench.is_grabbed());
     }
 }
@@ -775,8 +1073,8 @@ fn only_mice_are_touched() {
     let skipped: Vec<_> = report.skipped.iter().map(|it| it.name.as_str()).collect();
     assert_eq!(skipped, ["Pad", "Combo", "Taken"]);
     assert!(report.skipped[2].reason.contains("another program"));
-    // The two mice, and nothing else.
-    assert_eq!(bench.kernel.state.lock().opened, 2);
+    // The two mice, each twice, and nothing else.
+    assert_eq!(bench.kernel.state.lock().opened, 4);
 }
 
 #[test]
@@ -907,11 +1205,19 @@ fn lost_events_leave_no_button_stuck() {
     assert_eq!(bench.kernel.mirrored(), [key(LEFT, 1)]);
     bench.capture.begin().unwrap();
     bench.kernel.with(bench.mouse, |mouse| {
-        mouse.down = BTreeSet::from([RIGHT]);
-        mouse.report(&[Raw::new(EV_SYN, SYN_DROPPED, 0), rel(0, 9)]);
+        mouse.report(&[key(LEFT, 0)]);
+        for _ in 0..BUFFER {
+            mouse.report(&[rel(0, 9)]);
+        }
+        mouse.report(&[key(RIGHT, 1)]);
+        for _ in 0..BUFFER {
+            mouse.report(&[rel(0, 9)]);
+        }
     });
-    assert_eq!(bench.next(), left(false));
-    assert_eq!(bench.next(), button(MouseButton::Right, true));
+    let mut next = std::iter::from_fn(|| bench.next())
+        .filter(|event| !matches!(event, PointerEvent::Moved(_)));
+    assert_eq!(next.next(), left(false));
+    assert_eq!(next.next(), button(MouseButton::Right, true));
     assert_eq!(bench.kernel.mirrored(), [key(LEFT, 0)]);
 }
 
@@ -922,7 +1228,9 @@ fn lost_events_leave_no_button_stuck() {
 fn the_real_mice_are_taken_and_given_back() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(3));
-        std::process::abort();
+        // Not `abort`, which would write a core dump before the mouse is free.
+        // SAFETY: ends the process at once.
+        unsafe { libc::_exit(1) };
     });
     let mut capture = LinuxCapture::new(CaptureOptions {
         mode: CaptureMode::WhileOpen,
@@ -931,7 +1239,7 @@ fn the_real_mice_are_taken_and_given_back() {
     let report = capture.begin().unwrap();
     println!("{report:#?}");
     let end = Instant::now() + Duration::from_secs(1);
-    while let Ok(event) = capture.events().recv_deadline(end) {
+    while let Ok(TimedEvent { event, .. }) = capture.events().recv_deadline(end) {
         println!("{event:?}");
     }
     capture.end();

@@ -23,7 +23,9 @@
 //! - [`end`](PointerCapture::end) is called, or the capture is dropped, also by a panic;
 //! - [`CaptureOptions::max_hold`] has passed, whatever the caller does;
 //! - [`release_all`] is called, from any thread, a panic hook or a signal handler;
-//! - the process ends in any way, `SIGKILL` included, as the grab, hook or tap ends with it.
+//! - the process ends in any way, as the grab, hook or tap ends with it. After a crash the kernel may
+//!   take seconds to write a core dump before that, so on Linux the signals of a crash end the grab
+//!   first. Only a process that is stopped, by a debugger or `SIGSTOP`, keeps it.
 //!
 //! On Linux, signals that end a process also release it at once when the app handles them and takes
 //! its time to quit. After any release that the caller did not ask for,
@@ -35,7 +37,7 @@ use deck_core::flume::{self, Receiver};
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, PlatformError, input_devices_allowed};
 use deck_core::prelude::MouseButton;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -175,6 +177,29 @@ pub enum PointerEvent {
     Lost(LostReason),
 }
 
+impl PointerEvent {
+    /// The event with the time it happened.
+    pub fn at(self, at: Instant) -> TimedEvent {
+        TimedEvent { event: self, at }
+    }
+
+    /// The event, happening now.
+    pub fn now(self) -> TimedEvent {
+        self.at(Instant::now())
+    }
+}
+
+/// A [`PointerEvent`] and when it happened. The channel may be read much later, for example when
+/// taking the mouse took long, and by then the shortcut may have been let go: the time says which
+/// came first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimedEvent {
+    /// What happened.
+    pub event: PointerEvent,
+    /// When. Motion that is merged has the time of its beginning.
+    pub at: Instant,
+}
+
 /// Takes the pointer from everybody else for a while.
 pub trait PointerCapture: Send {
     /// Starts to capture. When this returns, the application underneath gets no more events. A
@@ -185,7 +210,7 @@ pub trait PointerCapture: Send {
     /// Where the events arrive, between [`begin`](Self::begin) and [`end`](Self::end). It is the
     /// same channel for the life of the capture, so one receiver is enough; two would share the
     /// events.
-    fn events(&self) -> Receiver<PointerEvent>;
+    fn events(&self) -> Receiver<TimedEvent>;
 
     /// Gives the pointer back. When this returns, no more events come and other programs have
     /// their own again. Nothing happens if there is no capture.
@@ -277,7 +302,7 @@ impl PointerCapture for NoCapture {
         })
     }
 
-    fn events(&self) -> Receiver<PointerEvent> {
+    fn events(&self) -> Receiver<TimedEvent> {
         flume::unbounded().1
     }
 
@@ -297,7 +322,7 @@ impl PointerCapture for Unsupported {
         .into())
     }
 
-    fn events(&self) -> Receiver<PointerEvent> {
+    fn events(&self) -> Receiver<TimedEvent> {
         flume::unbounded().1
     }
 
@@ -323,7 +348,7 @@ impl<C: PointerCapture> PointerCapture for OrOverlay<C> {
         }))
     }
 
-    fn events(&self) -> Receiver<PointerEvent> {
+    fn events(&self) -> Receiver<TimedEvent> {
         self.0.events()
     }
 
@@ -352,7 +377,7 @@ impl<'a> HeldPointer<'a> {
     }
 
     /// See [`PointerCapture::events`].
-    pub fn events(&self) -> Receiver<PointerEvent> {
+    pub fn events(&self) -> Receiver<TimedEvent> {
         self.capture.events()
     }
 }

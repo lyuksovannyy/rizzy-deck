@@ -30,8 +30,17 @@
 //! learn that it goes up, or it would be stuck. With a mirror that is one event. Without one, the
 //! mouse is let go for a moment, and a press and a release are written to it. Whoever thinks that
 //! the button is down ignores the press. In that moment, some milliseconds, motion gets through.
+//!
+//! Whoever thinks that it is *up* would see a click that nobody made. So the pair is only written
+//! for a button that the desktop has surely seen going down and not up. To know that, every mouse is
+//! opened twice: once to grab it, and once as a witness that never does and so gets exactly what the
+//! desktop gets. See [`desk`].
+//!
 //! A button that went down in the menu is the menu's: the application may see a lone release of
-//! it, which display servers ignore, and on a mirror not even that.
+//! it, which display servers ignore, and on a mirror not even that. If it is still down when the menu
+//! closes, the thread stays until it is up, without a grab, so that the next menu does not take it
+//! for a button of the desktop. If that thread is gone, the button counts as doubtful: nothing is
+//! written for it, and the mouse is not taken as long as it is down.
 //!
 //! # What is grabbed
 //!
@@ -48,16 +57,31 @@
 //! behind them belongs to the remapper and is skipped. The devices of deck-input are left alone,
 //! so that macros go on.
 //!
+//! What a file turns out to be is checked again after it was opened, as a number in `/dev/input` can
+//! go to another device in between. Any key that is not a button makes a keyboard, but for a few
+//! that mice are known to have.
+//!
+//! # Mirrors
+//!
+//! A mirror has the buttons, the axes (relative and absolute), the switches and the ids of its mouse,
+//! and passes events on in the same order and the same groups. Their times are new: the kernel stamps
+//! them when they are written, some microseconds later.
+//!
 //! # Safety net
 //!
-//! The kernel ends a grab when the process ends. Besides, a second thread, the guard, holds copies
-//! of the grabbed files. If the thread that reads the mice has not come around for a second, or a
-//! capture is half a second over its time, the guard ends the grabs and removes the mirrors, which
-//! makes the kernel release their buttons. Nothing helps against the whole process being stopped,
-//! by a debugger or `SIGSTOP`, while a grab is on; that is one more reason for the default.
+//! The kernel ends a grab when the process ends. After a crash that takes until the core dump is
+//! written, so the signals of a crash end the grabs first; see [`crash`]. `SIGKILL` needs nothing.
+//!
+//! Besides, a second thread, the guard, holds copies of the grabbed files. If the thread that reads
+//! the mice panics or has not come around for a second, or a capture is half a second over its time,
+//! the guard ends the grabs, removes the mirrors, which makes the kernel release their buttons, and
+//! releases what the desktop still believes to be down. The reading thread throws away what it reads
+//! after that. Nothing helps against the whole process being stopped, by a debugger or `SIGSTOP`,
+//! while a grab is on; that is one more reason for the default.
 
 use super::{
     CaptureError, CaptureOptions, CaptureReport, LostReason, PointerCapture, PointerEvent,
+    TimedEvent,
 };
 use crate::settings::CaptureMode;
 use deck_core::flume::{self, Receiver, Sender};
@@ -70,6 +94,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use worker::{Order, Worker};
 
+mod crash;
+mod desk;
 mod device;
 mod guard;
 mod hardware;
@@ -87,6 +113,8 @@ pub const MIRROR_NAME: &str = "Rizzy Deck Pointer";
 const BEGIN_WITHIN: Duration = Duration::from_secs(2);
 /// How long it may take to let go of them, before the guard does it.
 const END_WITHIN: Duration = Duration::from_secs(1);
+/// How often to look whether the thread that should answer is still there.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
 
 /// Grabs the mice of the system.
 ///
@@ -95,8 +123,8 @@ const END_WITHIN: Duration = Duration::from_secs(1);
 pub struct LinuxCapture {
     options: CaptureOptions,
     hardware: Arc<dyn Hardware>,
-    sender: Sender<PointerEvent>,
-    events: Receiver<PointerEvent>,
+    sender: Sender<TimedEvent>,
+    events: Receiver<TimedEvent>,
     running: Option<Running>,
 }
 
@@ -114,6 +142,35 @@ impl Running {
         let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
         is_sent
     }
+
+    /// Gives an order and waits for the answer.
+    fn ask<T>(&self, within: Duration, order: impl FnOnce(Sender<T>) -> Order) -> Answer<T> {
+        let (reply, answer) = flume::bounded(1);
+        if !self.order(order(reply)) {
+            return Answer::Ended;
+        }
+        let deadline = Instant::now() + within;
+        loop {
+            // Seen before the look at the channel: an answer that was sent is there then.
+            let has_ended = self.thread.is_finished();
+            let next = (Instant::now() + LOOK_EVERY).min(deadline);
+            match answer.recv_deadline(next) {
+                Ok(answer) => return Answer::Is(answer),
+                Err(flume::RecvTimeoutError::Disconnected) => return Answer::Ended,
+                // An order that nobody took any more keeps its way to answer.
+                Err(flume::RecvTimeoutError::Timeout) if has_ended => return Answer::Ended,
+                Err(flume::RecvTimeoutError::Timeout) if next == deadline => return Answer::Late,
+                Err(flume::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+enum Answer<T> {
+    Is(T),
+    /// The thread is over, or about to be.
+    Ended,
+    Late,
 }
 
 impl LinuxCapture {
@@ -178,9 +235,10 @@ impl LinuxCapture {
         let Some(running) = &self.running else {
             return Vec::new();
         };
-        let (reply, answer) = flume::bounded(1);
-        running.order(Order::Mirrors(reply));
-        answer.recv_timeout(END_WITHIN).unwrap_or_default()
+        match running.ask(END_WITHIN, Order::Mirrors) {
+            Answer::Is(names) => names,
+            Answer::Ended | Answer::Late => Vec::new(),
+        }
     }
 }
 
@@ -191,20 +249,15 @@ impl PointerCapture for LinuxCapture {
         // A thread that is just ending takes no order any more; then a new one does.
         for _ in 0..2 {
             let running = self.start()?;
-            let (reply, answer) = flume::bounded(1);
-            if !running.order(Order::Hold { until, reply }) {
-                self.wait_for_end();
-                continue;
-            }
-            match answer.recv_timeout(BEGIN_WITHIN) {
-                Ok(result) => {
+            match running.ask(BEGIN_WITHIN, |reply| Order::Hold { until, reply }) {
+                Answer::Is(result) => {
                     if result.is_err() && self.options.mode != CaptureMode::Passthrough {
                         self.wait_for_end();
                     }
                     return result;
                 }
-                Err(flume::RecvTimeoutError::Disconnected) => self.wait_for_end(),
-                Err(flume::RecvTimeoutError::Timeout) => {
+                Answer::Ended => self.wait_for_end(),
+                Answer::Late => {
                     running.guard.trip("grabbing took too long");
                     self.running = None;
                     return Err(CaptureError::System(
@@ -216,7 +269,7 @@ impl PointerCapture for LinuxCapture {
         Err(CaptureError::System("its thread ended".to_owned()))
     }
 
-    fn events(&self) -> Receiver<PointerEvent> {
+    fn events(&self) -> Receiver<TimedEvent> {
         self.events.clone()
     }
 
@@ -224,16 +277,10 @@ impl PointerCapture for LinuxCapture {
         let Some(running) = &self.running else {
             return;
         };
-        let (reply, answer) = flume::bounded(1);
-        if running.order(Order::Release(reply))
-            && answer.recv_timeout(END_WITHIN) == Err(flume::RecvTimeoutError::Timeout)
-        {
+        if matches!(running.ask(END_WITHIN, Order::Release), Answer::Late) {
             running.guard.trip("letting go took too long");
         }
-        if self.options.mode != CaptureMode::Passthrough {
-            // It ends by itself. Closing the files takes a while, and nobody has to wait for that.
-            self.running = None;
-        }
+        // Without mirrors the thread ends by itself, and nobody has to wait for that.
     }
 }
 
@@ -270,6 +317,6 @@ impl Drop for LinuxCapture {
 }
 
 /// Tells the menu that its capture is over.
-fn lost(events: &Sender<PointerEvent>, reason: LostReason) {
-    let _ = events.send(PointerEvent::Lost(reason));
+fn lost(events: &Sender<TimedEvent>, reason: LostReason) {
+    let _ = events.send(PointerEvent::Lost(reason).now());
 }

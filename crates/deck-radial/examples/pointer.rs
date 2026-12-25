@@ -15,7 +15,7 @@
 //! Nothing on the desktop gets the mouse in the meantime. Three things give it back: the end of the
 //! time, the watchdog of the capture shortly after, and a thread that ends the process if both fail.
 
-use deck_radial::capture::{HeldPointer, open};
+use deck_radial::capture::{HeldPointer, TimedEvent, open};
 use deck_radial::{CaptureLevel, CaptureMode, CaptureOptions, PointerEvent, PointerLocator};
 use std::time::{Duration, Instant};
 
@@ -65,7 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(5));
         eprintln!("the capture did not end, so the process does");
-        std::process::abort();
+        // Not `abort`, which would write a core dump before the mouse is free.
+        // SAFETY: ends the process at once.
+        unsafe { libc::_exit(1) };
     });
 
     let mut capture = open(CaptureOptions {
@@ -83,8 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if held.report().level == CaptureLevel::Exclusive {
         let channel = held.events();
         let end = Instant::now() + time;
-        while let Ok(event) = channel.recv_deadline(end) {
-            println!("{:>8.1?} {event:?}", start.elapsed());
+        while let Ok(TimedEvent { event, at }) = channel.recv_deadline(end) {
+            println!("{:>8.1?} {event:?}", at.saturating_duration_since(start));
             events += 1;
             if matches!(event, PointerEvent::Lost(_)) {
                 break;

@@ -1,10 +1,14 @@
 //! A capture without devices, for tests and for trying a menu out.
 
-use super::{CaptureError, CaptureReport, LostReason, PointerCapture, PointerEvent, SkippedDevice};
+use super::{
+    CaptureError, CaptureReport, LostReason, PointerCapture, PointerEvent, SkippedDevice,
+    TimedEvent,
+};
 use crate::capture::CaptureLevel;
 use deck_core::flume::{self, Receiver, Sender};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Default)]
 struct State {
@@ -13,20 +17,21 @@ struct State {
     ended: usize,
     fail: Option<CaptureError>,
     level: Option<CaptureLevel>,
+    delay: Duration,
 }
 
 /// Pretends to capture. Made together with the [`FakePointer`] that moves it.
 #[derive(Debug)]
 pub struct FakeCapture {
     state: Arc<Mutex<State>>,
-    events: Receiver<PointerEvent>,
+    events: Receiver<TimedEvent>,
 }
 
 /// The other end of a [`FakeCapture`]: the user's hand, and what the capture did.
 #[derive(Debug, Clone)]
 pub struct FakePointer {
     state: Arc<Mutex<State>>,
-    events: Sender<PointerEvent>,
+    events: Sender<TimedEvent>,
 }
 
 impl FakeCapture {
@@ -44,6 +49,8 @@ impl FakeCapture {
 
 impl PointerCapture for FakeCapture {
     fn begin(&mut self) -> Result<CaptureReport, CaptureError> {
+        let delay = self.state.lock().delay;
+        std::thread::sleep(delay);
         let mut state = self.state.lock();
         if let Some(error) = &state.fail {
             return Err(error.clone());
@@ -59,7 +66,7 @@ impl PointerCapture for FakeCapture {
         })
     }
 
-    fn events(&self) -> Receiver<PointerEvent> {
+    fn events(&self) -> Receiver<TimedEvent> {
         self.events.clone()
     }
 
@@ -82,13 +89,13 @@ impl FakePointer {
     /// Sends an event, if the pointer is captured. Returns whether it is.
     pub fn send(&self, event: PointerEvent) -> bool {
         let is_captured = self.is_captured();
-        is_captured && self.events.send(event).is_ok()
+        is_captured && self.events.send(event.now()).is_ok()
     }
 
     /// Takes the capture away, as a watchdog does.
     pub fn lose(&self, reason: LostReason) {
         self.state.lock().is_captured = false;
-        let _ = self.events.send(PointerEvent::Lost(reason));
+        let _ = self.events.send(PointerEvent::Lost(reason).now());
     }
 
     /// Whether other programs are without the pointer now.
@@ -105,6 +112,11 @@ impl FakePointer {
     /// Makes the next captures fail, or work again.
     pub fn fail_with(&self, error: Option<CaptureError>) {
         self.state.lock().fail = error;
+    }
+
+    /// Makes the next captures take this long to begin.
+    pub fn delay(&self, delay: Duration) {
+        self.state.lock().delay = delay;
     }
 
     /// Makes the next captures report this level.

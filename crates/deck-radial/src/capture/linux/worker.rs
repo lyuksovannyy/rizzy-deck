@@ -6,7 +6,7 @@ use super::hardware::Hardware;
 use super::lost;
 use super::mouse::Mouse;
 use crate::capture::{
-    CaptureError, CaptureLevel, CaptureReport, LostReason, PointerEvent, SkippedDevice, releases,
+    CaptureError, CaptureLevel, CaptureReport, LostReason, SkippedDevice, TimedEvent, releases,
 };
 use crate::settings::CaptureMode;
 use deck_core::flume::{Receiver, Sender};
@@ -42,7 +42,7 @@ pub struct Worker {
     orders: Receiver<Order>,
     wake: Arc<OwnedFd>,
     guard: Arc<Guard>,
-    events: Sender<PointerEvent>,
+    events: Sender<TimedEvent>,
     /// Tells of new devices.
     watch: Option<OwnedFd>,
     mice: Vec<Mouse>,
@@ -54,10 +54,12 @@ pub struct Worker {
     note: Option<String>,
     /// While a menu is open.
     held_until: Option<Instant>,
+    /// Whether there was a menu.
+    has_held: bool,
     look_at: Option<Instant>,
     releases: u64,
     /// Events for the menu that are not sent yet.
-    unsent: Vec<PointerEvent>,
+    unsent: Vec<TimedEvent>,
 }
 
 impl Worker {
@@ -67,7 +69,7 @@ impl Worker {
         orders: Receiver<Order>,
         wake: Arc<OwnedFd>,
         guard: Arc<Guard>,
-        events: Sender<PointerEvent>,
+        events: Sender<TimedEvent>,
     ) -> Self {
         Self {
             mode,
@@ -84,6 +86,7 @@ impl Worker {
             is_denied: false,
             note: None,
             held_until: None,
+            has_held: false,
             look_at: None,
             releases: releases(),
             unsent: Vec::new(),
@@ -108,9 +111,6 @@ impl Worker {
             let now = Instant::now();
             if self.held_until.is_some_and(|until| until <= now) {
                 log::warn!("a radial menu had the mouse for too long");
-                if !self.is_mirroring() {
-                    return self.give_up(LostReason::Watchdog);
-                }
                 self.release();
                 lost(&self.events, LostReason::Watchdog);
             }
@@ -120,6 +120,9 @@ impl Worker {
             }
             if self.is_mirroring() && self.held_until.is_none() {
                 self.settle();
+            }
+            if self.is_done() {
+                return;
             }
             if let Err(error) = self.wait() {
                 log::error!("waiting for the mice failed: {error}");
@@ -131,6 +134,13 @@ impl Worker {
                     Order::Hold { until, reply } => {
                         let report = self.hold(until);
                         let is_over = report.is_err() && !self.is_mirroring();
+                        // Taking several mice can take a while. What the first did in it goes out
+                        // before the answer, so that whoever waits for that has it all.
+                        for mouse in &mut self.mice {
+                            // If it is gone, the next read says so again.
+                            let _ = mouse.read(Some(&mut self.unsent));
+                        }
+                        self.send();
                         let _ = reply.send(report);
                         if is_over {
                             return;
@@ -139,9 +149,6 @@ impl Worker {
                     Order::Release(reply) => {
                         self.release();
                         let _ = reply.send(());
-                        if !self.is_mirroring() {
-                            return;
-                        }
                     }
                     Order::Mirrors(reply) => {
                         let mirrors = self.mice.iter().filter(|mouse| !mouse.is_waiting());
@@ -155,6 +162,15 @@ impl Worker {
                 return;
             }
         }
+    }
+
+    /// Without mirrors, there is nothing to do after a menu, except to wait for buttons that went down
+    /// in it: the next menu has to know that the desktop did not see them. That needs no grab.
+    fn is_done(&mut self) -> bool {
+        if self.is_mirroring() || !self.has_held || self.held_until.is_some() {
+            return false;
+        }
+        !self.mice.iter().any(Mouse::has_hidden)
     }
 
     /// Lets go of everything and says why. The thread ends after it.
@@ -194,7 +210,7 @@ impl Worker {
         let mut gone = Vec::new();
         for (index, mouse) in self.mice.iter_mut().enumerate() {
             if ready[index + 1]
-                && let Err(error) = mouse.read(is_menu, &mut self.unsent)
+                && let Err(error) = mouse.read(is_menu.then_some(&mut self.unsent))
             {
                 log::debug!("{:?} is gone: {error}", mouse.name);
                 if is_menu {
@@ -254,7 +270,7 @@ impl Worker {
                 continue;
             }
             let mut mouse =
-                match Mouse::open(&*self.hardware, &device.path, &device.name, &self.guard) {
+                match Mouse::open(&self.hardware, &device.path, &device.name, &self.guard) {
                     Ok(mouse) => mouse,
                     Err(error) => {
                         self.is_denied |= error.kind() == io::ErrorKind::PermissionDenied;
@@ -272,10 +288,16 @@ impl Worker {
                 && let Err(error) = mouse.add_mirror()
             {
                 log::warn!("cannot make a virtual mouse: {error}");
-                self.note = Some(format!(
+                let mut note = format!(
                     "The mouse only stays with the menu while one is open, as no virtual mouse \
-                     can be made: {error}. It needs access to /dev/uinput."
-                ));
+                     can be made: {error}."
+                );
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.kind() == io::ErrorKind::NotFound
+                {
+                    note += " It needs access to /dev/uinput.";
+                }
+                self.note = Some(note);
             }
             self.mice.push(mouse);
         }
@@ -306,10 +328,19 @@ impl Worker {
     }
 
     fn hold(&mut self, until: Instant) -> Result<CaptureReport, CaptureError> {
+        let is_open = self.held_until.is_some();
+        if std::mem::replace(&mut self.has_held, true) && !is_open {
+            // Mice that refused the last menu may do now.
+            self.look();
+        }
         let mut kept = Vec::new();
         for mut mouse in std::mem::take(&mut self.mice) {
-            match mouse.hold() {
+            // One that is held already just goes on.
+            match if is_open { Ok(()) } else { mouse.hold() } {
                 Ok(()) => kept.push(mouse),
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {
+                    log::debug!("{:?} is gone", mouse.name);
+                }
                 Err(error) => {
                     self.skip_mouse(&mouse, refused(&error));
                 }
@@ -366,6 +397,8 @@ impl Drop for Worker {
         }
         self.mice.clear();
         self.guard.finish();
+        // The answers to these would be waited for: the channel lives as long as its other end.
+        while self.orders.try_recv().is_ok() {}
     }
 }
 
