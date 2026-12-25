@@ -1,7 +1,9 @@
 //! The services together, over back ends that touch no device.
 
+use deck_audio::{ChannelConfig, ChannelId, DeviceId, DeviceSelection, MixerConfig, SourceConfig};
 use deck_core::command::{Command, CommandError, Invocation};
 use deck_core::flume::unbounded;
+use deck_core::paths::Paths;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -303,6 +305,42 @@ fn effects_of_the_mixer_come_back_after_a_restart() {
     let app = Headless::start(folder.path()).unwrap();
     let count = (app.services.audio).with_chain(target, |chain| chain.slots().len());
     assert_eq!(count.unwrap(), 1);
+}
+
+/// The mixer of a new user on Windows: the desktop is in neither mix, as the stream mix may be the
+/// microphone of a call.
+#[test]
+fn a_new_recording_has_the_desktop_as_its_own_track() {
+    let tracks = |folder: &std::path::Path| -> Vec<(String, bool)> {
+        let app = Headless::start(folder).unwrap();
+        let setup = app.services.recorder.handle().unwrap().setup();
+        let tracks = setup.audio.into_iter();
+        tracks
+            .map(|track| (track.source_id.to_string(), track.in_program))
+            .collect()
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let id = DeviceId::new(deck_audio::DESKTOP_SOUND);
+    let device = DeviceSelection::Id(id);
+    let mut desktop = ChannelConfig::new("Desktop", SourceConfig::Device { device });
+    desktop.id = ChannelId(7);
+    desktop.monitor.muted = true;
+    desktop.stream.muted = true;
+    let mixer = MixerConfig {
+        channels: vec![desktop],
+        ..MixerConfig::default()
+    };
+    let paths = Paths::with_root(folder.path());
+    paths.create_all().unwrap();
+    mixer.save(&MixerConfig::file(&paths)).unwrap();
+    let stream = ("mixer:stream".to_owned(), true);
+    let wanted = [stream.clone(), ("mixer:channel:7".to_owned(), true)];
+    assert_eq!(tracks(folder.path()), wanted);
+    // Only there.
+    if !cfg!(windows) {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(tracks(folder.path()), [stream]);
+    }
 }
 
 #[test]

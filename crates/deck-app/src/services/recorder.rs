@@ -13,9 +13,8 @@ use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
-    AudioTrackSpec, BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent,
-    RecorderHandle, RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider,
-    SourceSpec,
+    BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent, RecorderHandle,
+    RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider, SourceSpec,
 };
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -68,7 +67,7 @@ impl Recorder {
         };
         let handle = recorder.handle();
         if is_new {
-            furnish(&handle);
+            furnish(&handle, media);
         }
         self.check_ffmpeg();
         let events = handle.subscribe();
@@ -205,13 +204,11 @@ fn linux_command(os_release: &str) -> Option<&'static str> {
     })
 }
 
-/// What a new user records: the screen, with what the audience of the mixer hears.
-fn furnish(recorder: &RecorderHandle) {
+/// What a new user records: the screen, with what the audience of the mixer hears and the desktop.
+fn furnish(recorder: &RecorderHandle, media: &Media) {
     let mut setup = recorder.setup();
     if setup.audio.is_empty() {
-        setup
-            .audio
-            .push(AudioTrackSpec::new("mixer:stream", "Stream Mix"));
+        setup.audio = media.default_tracks();
         recorder.set_setup(setup);
     }
     let mut scene = Scene::new("Screen");

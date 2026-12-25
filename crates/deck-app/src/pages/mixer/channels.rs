@@ -268,9 +268,20 @@ impl Channels {
     }
 
     fn add_input(&mut self, name: &str, source: SourceConfig, cx: &mut Context<Self>) {
-        let mut channel = ChannelConfig::new(name, source);
-        channel.icon = Some(input_icon(&channel.source).into());
-        self.add_channel(channel, cx);
+        self.add_input_channel(strip::input_channel(name, source), cx);
+    }
+
+    /// Adds a channel, and says why it is silent if it is.
+    fn add_input_channel(&mut self, channel: ChannelConfig, cx: &mut Context<Self>) {
+        let is_silent = channel.monitor.muted && channel.stream.muted;
+        let name = channel.name.clone();
+        if self.add_channel(channel, cx) && is_silent {
+            self.services.notify.info(
+                format!("{name} is in the mixer, muted"),
+                "You hear it already. In the stream mix, a call would hear itself if it uses the \
+                 deck as its microphone. The recorder can record the channel as it is.",
+            );
+        }
     }
 
     /// Adds somebody of the Discord call.
@@ -454,11 +465,9 @@ impl Channels {
                 .on_click(move |_, _, cx| {
                     // Fails only while the window is being closed.
                     let _ = weak.update(cx, |this, cx| {
-                        let mut channel = ChannelConfig::new("Discord", source.clone());
+                        let mut channel = strip::input_channel("Discord", source.clone());
                         channel.icon = Some("messages-square".into());
-                        // Discord itself plays it already.
-                        channel.monitor.muted = true;
-                        this.add_channel(channel, cx);
+                        this.add_input_channel(channel, cx);
                     });
                 }),
         )

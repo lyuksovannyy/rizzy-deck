@@ -31,7 +31,9 @@ use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
 use deck_core::media::{AudioChunk, SourceId, SourceInfo, SourceKind, VideoFrame};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
-use deck_recorder::{AudioStream, SourceError, SourceProvider, SourceSpec, VideoStream};
+use deck_recorder::{
+    AudioStream, AudioTrackSpec, SourceError, SourceProvider, SourceSpec, VideoStream,
+};
 use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
@@ -283,6 +285,15 @@ impl Media {
                 log::warn!("{left} sources are still open");
             }
         });
+    }
+
+    /// What a new recording sounds like: what the audience of the mixer hears, and the desktop where
+    /// that is a channel of its own.
+    pub(super) fn default_tracks(&self) -> Vec<AudioTrackSpec> {
+        let desktop = self.0.audio.desktop_tap();
+        std::iter::once(AudioTrackSpec::new("mixer:stream", "Stream Mix"))
+            .chain(desktop.map(|tap| AudioTrackSpec::new(tap.id, tap.name)))
+            .collect()
     }
 
     /// The Discord call, its people and their sources.

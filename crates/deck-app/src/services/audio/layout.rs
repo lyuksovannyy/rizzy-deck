@@ -2,7 +2,7 @@
 
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceId, DeviceList, DeviceSelection, Direction, MixId,
-    MixerHandle, SourceConfig,
+    MixerConfig, MixerHandle, SourceConfig,
 };
 use deck_core::color::Rgb;
 use deck_routing::{DEFAULT_NAMESPACE, DeckDevice, RoutingConfig};
@@ -121,20 +121,22 @@ fn desktop_sound() -> SourceConfig {
     }
 }
 
-/// Whether the audience gets the whole desktop from a channel already.
-fn streams_desktop(mixer: &MixerHandle) -> bool {
+/// The channel with everything that applications play, if the mixer has one.
+pub(super) fn desktop_channel(config: &MixerConfig) -> Option<&ChannelConfig> {
     let desktop = desktop_sound();
-    let channels = mixer.config().channels;
-    (channels.iter()).any(|c| c.source == desktop && !c.muted && !c.stream.muted)
+    (config.channels.iter()).find(|channel| channel.source == desktop)
 }
 
-/// Adds the sound of the desktop to the stream mix, which a recording has by default. The user hears
-/// it from the applications themselves, so it is not in the monitor mix. For Windows, where
+/// Adds the sound of the desktop, for a recording to take from the channel itself. For Windows, where
 /// applications play into the mixer only with a virtual cable.
+///
+/// It is in neither mix. The user hears it from the applications themselves, and the stream mix may be
+/// the microphone in a call, whose people would hear themselves.
 pub(super) fn furnish_desktop(mixer: &MixerHandle) -> Result<(), AudioError> {
     let mut desktop = ChannelConfig::new("Desktop", desktop_sound());
     desktop.icon = Some("monitor".into());
     desktop.monitor.muted = true;
+    desktop.stream.muted = true;
     mixer.add_channel(desktop).map(|_| ())
 }
 
@@ -210,8 +212,6 @@ pub(super) fn sync_routes(
                 channel.color = color;
                 // The user wants to hear the application that was moved into the channel.
                 channel.monitor.muted = false;
-                // The audience would hear it twice.
-                channel.stream.muted = streams_desktop(mixer);
                 known.insert(route.id.clone(), mixer.add_channel(channel)?);
             }
         }
@@ -334,7 +334,7 @@ impl FeedbackGuard {
     }
 
     /// The configuration as the user made it, for the file.
-    pub fn restore(&self, config: &mut deck_audio::MixerConfig) {
+    pub fn restore(&self, config: &mut MixerConfig) {
         for (follower, id) in &self.moved {
             let ours = DeviceSelection::Id(id.clone());
             match follower {
@@ -460,26 +460,33 @@ mod tests {
     }
 
     #[test]
-    fn the_audience_hears_the_desktop_once() {
+    fn a_call_does_not_hear_the_desktop() {
         let offline = offline();
         let mixer = offline.handle();
         furnish(&mixer, true).unwrap();
+        assert_eq!(desktop_channel(&mixer.config()), None);
         furnish_desktop(&mixer).unwrap();
-        let config = mixer.config();
-        let desktop = config.channels.last().unwrap();
-        assert!(desktop.monitor.muted && !desktop.stream.muted);
+        // The stream mix becomes the microphone of the call by itself where a cable is installed.
+        let cable = "wasapi:{0.0.0.00000000}.{a}";
+        let list = DeviceList(vec![device(cable, Direction::Output, false)]);
+        let config = RoutingConfig::default();
+        assert!(config.microphone_device);
+        let feed = microphone_feed(&config, Some("{0.0.0.00000000}.{a}"), &list).unwrap();
+        mixer
+            .select_output(MixId::Stream, DeviceSelection::Id(feed))
+            .unwrap();
         let mut known = BTreeMap::new();
-        let list = DeviceList::default();
-        let routes = routes(&RoutingConfig::default(), &list);
-        sync_routes(&mixer, &mut known, &routes).unwrap();
-        let music = mixer.channel(known["music"]).unwrap();
-        assert!(!music.monitor.muted && music.stream.muted);
-        // Without that channel, the audience hears the applications from their own.
-        mixer.remove_channel(desktop.id).unwrap();
-        sync_routes(&mixer, &mut known, &[]).unwrap();
-        sync_routes(&mixer, &mut known, &routes).unwrap();
-        let music = mixer.channel(known["music"]).unwrap();
-        assert!(!music.stream.muted);
+        sync_routes(&mixer, &mut known, &routes(&config, &list)).unwrap();
+
+        let now = mixer.config();
+        let heard = |c: &&ChannelConfig| c.source == desktop_sound() && !c.stream.muted;
+        assert_eq!(now.channels.iter().find(heard), None);
+        let desktop = desktop_channel(&now).unwrap();
+        assert!(desktop.monitor.muted, "the user hears it already");
+        assert!(!desktop.muted);
+        // Without it, the channels of applications are the only way into the stream.
+        let music = now.channel(known["music"]).unwrap();
+        assert!(!music.monitor.muted && !music.stream.muted);
     }
 
     #[test]

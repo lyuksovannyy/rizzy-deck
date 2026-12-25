@@ -504,6 +504,13 @@ impl Audio {
         sources
     }
 
+    /// The channel with everything that applications play, as it can be recorded. A new mixer has one
+    /// on Windows.
+    pub fn desktop_tap(&self) -> Option<SourceInfo> {
+        let id = tap_id(layout::desktop_channel(&self.config().ok()?)?.id);
+        self.tap_sources().into_iter().find(|tap| tap.id == id)
+    }
+
     /// Whether [`Self::open_tap`] is for this id.
     pub fn is_tap(id: &SourceId) -> bool {
         id.as_str().starts_with(TAP_PREFIX)

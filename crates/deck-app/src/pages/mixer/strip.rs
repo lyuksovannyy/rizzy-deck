@@ -990,20 +990,62 @@ fn is_offered(device: &DeviceInfo, windows: bool) -> bool {
 
 /// The icon of what an input records: a microphone, or something the computer plays.
 pub fn input_icon(source: &SourceConfig) -> &'static str {
-    let SourceConfig::Device {
-        device: DeviceSelection::Id(id),
-    } = source
-    else {
-        return "mic";
-    };
-    let id = id.as_str();
-    if id.starts_with("wasapi-process:") {
-        "app-window"
-    } else if id == deck_audio::DESKTOP_SOUND || id.starts_with("wasapi:{0.0.0.") {
-        "monitor"
-    } else {
-        "mic"
+    match Played::of(source) {
+        Some(Played::Program(_)) => "app-window",
+        Some(Played::Everything) => "monitor",
+        None => "mic",
     }
+}
+
+/// What an input on Windows records of the computer itself.
+enum Played<'a> {
+    /// One program, by its file name.
+    Program(&'a str),
+    /// The desktop, or all that plays on an output.
+    Everything,
+}
+
+impl<'a> Played<'a> {
+    fn of(source: &'a SourceConfig) -> Option<Self> {
+        let SourceConfig::Device {
+            device: DeviceSelection::Id(id),
+        } = source
+        else {
+            return None;
+        };
+        let id = id.as_str();
+        if let Some(program) = id.strip_prefix("wasapi-process:") {
+            return Some(Self::Program(program));
+        }
+        let is_everything = id == deck_audio::DESKTOP_SOUND || id.starts_with("wasapi:{0.0.0.");
+        is_everything.then_some(Self::Everything)
+    }
+
+    /// Whether the people of a call may be heard in it.
+    fn may_have_call(&self) -> bool {
+        match self {
+            Self::Program(program) => program.contains("discord"),
+            Self::Everything => true,
+        }
+    }
+}
+
+/// A new channel that records this input.
+///
+/// What the computer plays is not in the monitor mix, because the user hears it already. Where the
+/// people of a call may be in it, it is not in the stream mix either: that may be the microphone of
+/// the call, and they would hear themselves. The recorder can take it from the channel all the same.
+pub fn input_channel(name: &str, source: SourceConfig) -> ChannelConfig {
+    let mut channel = ChannelConfig::new(name, source);
+    channel.icon = Some(input_icon(&channel.source).into());
+    let played = Played::of(&channel.source);
+    let (is_played, has_call) = (
+        played.is_some(),
+        played.is_some_and(|it| it.may_have_call()),
+    );
+    channel.monitor.muted = is_played;
+    channel.stream.muted = has_call;
+    channel
 }
 
 /// What a channel can record: every input that is offered, and what is chosen now.
@@ -1147,6 +1189,23 @@ mod tests {
         assert_eq!(icon("wasapi-process:game.exe"), "app-window");
         assert_eq!(icon("wasapi:{0.0.1.00000000}.{a}"), "mic");
         assert_eq!(input_icon(&SourceConfig::default_input()), "mic");
+    }
+
+    #[test]
+    fn a_call_does_not_hear_itself_in_a_new_channel() {
+        let muted = |id: &str| {
+            let device = DeviceSelection::Id(deck_audio::DeviceId::new(id));
+            let channel = input_channel("a", SourceConfig::Device { device });
+            [channel.monitor.muted, channel.stream.muted]
+        };
+        assert_eq!(muted(deck_audio::DESKTOP_SOUND), [true, true]);
+        assert_eq!(muted("wasapi:{0.0.0.00000000}.{speakers}"), [true, true]);
+        assert_eq!(muted("wasapi-process:discord.exe"), [true, true]);
+        assert_eq!(muted("wasapi-process:game.exe"), [true, false]);
+        assert_eq!(muted("wasapi:{0.0.1.00000000}.{mic}"), [false, false]);
+        assert_eq!(muted("pulseaudio:mic"), [false, false]);
+        let microphone = input_channel("a", SourceConfig::default_input());
+        assert!(!microphone.monitor.muted && !microphone.stream.muted);
     }
 
     #[test]
