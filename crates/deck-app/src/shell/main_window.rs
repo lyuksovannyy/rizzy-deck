@@ -5,6 +5,7 @@ use crate::mod_key;
 use crate::pages::shortcuts::{self, Indicator, Welcome, WelcomeDone};
 use crate::pages::{self, FOOTER_PAGES, OpenedPage, PageEntry};
 use crate::services::{Request, Services};
+use crate::system::foreground;
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{ICON_GAP, Keycaps, ListRow, ROW_INSET, icon};
 use gpui_kit::base::Root;
@@ -359,6 +360,7 @@ pub(super) fn options(cx: &App) -> WindowOptions {
 
 /// Opens the main window, or brings it to the front.
 pub(super) fn show(cx: &mut App) {
+    foreground::claim();
     match &cx.global::<Shell>().main {
         Slot::Closed => {}
         Slot::Opening => return,

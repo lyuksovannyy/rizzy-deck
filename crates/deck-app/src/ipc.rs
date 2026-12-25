@@ -148,6 +148,16 @@ pub fn send(paths: &Paths, command: &RemoteCommand) -> Result<(), IpcError> {
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
     };
+    // The command may open a window there, and only this process was started by the user.
+    #[cfg(windows)]
+    match stream.peer_creds() {
+        Ok(peer) => {
+            if let Some(pid) = peer.pid() {
+                crate::system::foreground::pass_to(pid);
+            }
+        }
+        Err(error) => log::debug!("the running deck cannot be let to the front: {error}"),
+    }
     let mut line = String::new();
     write_line(&mut stream, command)
         .and_then(|()| {
