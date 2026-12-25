@@ -26,6 +26,15 @@ pub trait Processor: Send {
     /// does not take the whole mix with it.
     fn process(&mut self, samples: &mut [f32]);
 
+    /// Whether it makes sound on its own, as a player in the middle of a file does, even a quiet part
+    /// of it. Asked on the mix thread after [`process`](Self::process).
+    ///
+    /// When nothing can be heard anywhere, the mixer saves work by processing only some of the
+    /// blocks. An active processor keeps it running in real time.
+    fn is_active(&self) -> bool {
+        false
+    }
+
     /// How many frames the output lags behind the input.
     fn latency_samples(&self) -> usize {
         0

@@ -208,6 +208,29 @@ fn stopping_fades_and_pausing_keeps_the_place() {
 }
 
 #[test]
+fn a_silent_part_plays_and_a_paused_sound_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = constant_wav(dir.path(), "silence.wav", 0.0, 10_000);
+    let player = player(|_| {});
+    let mut monitor = player.renderer(Target::Monitor);
+    render(&mut monitor, 10);
+    assert!(!monitor.is_playing());
+    let id = player.play(&loaded(&player, &file)).unwrap();
+    render(&mut monitor, 1_000);
+    assert!(monitor.is_playing());
+    assert!(player.pause(id));
+    render(&mut monitor, 100);
+    assert!(monitor.is_playing(), "it still fades out");
+    render(&mut monitor, 1_000);
+    assert!(!monitor.is_playing());
+    assert!(player.resume(id));
+    render(&mut monitor, 100);
+    assert!(monitor.is_playing());
+    render(&mut monitor, 10_000);
+    assert!(!monitor.is_playing(), "it is over");
+}
+
+#[test]
 fn both_outputs_share_one_voice() {
     let dir = tempfile::tempdir().unwrap();
     let file = constant_wav(dir.path(), "c.wav", 0.5, 48_000);

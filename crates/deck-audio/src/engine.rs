@@ -380,7 +380,81 @@ impl OfflineMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ChannelConfig, SourceConfig};
     use crate::device::NullBackend;
+    use crate::processor::Processor;
+    use std::sync::atomic::AtomicU64;
+
+    /// Plays silence, as a sound file does before its first note.
+    #[derive(Clone, Default)]
+    struct Player {
+        plays: Arc<AtomicBool>,
+        blocks: Arc<AtomicU64>,
+    }
+
+    impl Processor for Player {
+        fn prepare(&mut self, _: u32, _: u16, _: usize) {}
+
+        fn process(&mut self, _: &mut [f32]) {
+            self.blocks.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn is_active(&self) -> bool {
+            self.plays.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_processor_that_plays_is_no_rest() {
+        let mut mixer = OfflineMixer::new(EngineConfig::default()).unwrap();
+        let handle = mixer.handle();
+        let config = ChannelConfig::new("", SourceConfig::push("sounds"));
+        let id = handle.add_channel(config).unwrap();
+        let (channel, mix) = (Player::default(), Player::default());
+        let processor =
+            |player: &Player| -> Option<Box<dyn Processor>> { Some(Box::new(player.clone())) };
+        handle.set_processor(id, processor(&channel)).unwrap();
+        handle
+            .set_mix_processor(MixId::Stream, processor(&mix))
+            .unwrap();
+        let mut rests = |channel_plays, mix_plays| {
+            channel.plays.store(channel_plays, Ordering::Relaxed);
+            mix.plays.store(mix_plays, Ordering::Relaxed);
+            mixer.process(mixer.elapsed());
+            mixer.graph.is_at_rest()
+        };
+        assert!(rests(false, false));
+        assert!(!rests(true, false));
+        assert!(!rests(false, true));
+        assert!(rests(false, false));
+    }
+
+    #[test]
+    fn a_player_without_an_output_keeps_time() {
+        let engine = AudioEngine::start_with(EngineConfig::default(), Box::new(NullBackend));
+        let engine = engine.unwrap();
+        let handle = engine.handle();
+        let config = ChannelConfig::new("", SourceConfig::push("sounds"));
+        let id = handle.add_channel(config).unwrap();
+        let player = Player::default();
+        handle
+            .set_processor(id, Some(Box::new(player.clone())))
+            .unwrap();
+        // Blocks per second of real time, of which there are 200.
+        let speed = |time: Duration| {
+            let (start, before) = (Instant::now(), player.blocks.load(Ordering::Relaxed));
+            std::thread::sleep(time);
+            let blocks = player.blocks.load(Ordering::Relaxed) - before;
+            blocks as f64 / start.elapsed().as_secs_f64()
+        };
+        std::thread::sleep(REST_AFTER + Duration::from_millis(500));
+        let resting = speed(Duration::from_secs(1));
+        assert!(resting < 100.0, "{resting} blocks per second at rest");
+        player.plays.store(true, Ordering::Relaxed);
+        std::thread::sleep(REST_AFTER + Duration::from_millis(500));
+        let playing = speed(Duration::from_secs(1));
+        assert!(playing > 150.0, "{playing} blocks per second");
+    }
 
     #[test]
     fn a_mix_thread_that_dies_is_reported() {

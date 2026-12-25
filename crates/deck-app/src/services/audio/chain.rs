@@ -141,7 +141,56 @@ impl Processor for ChainProcessor {
         self.chain.process(samples);
     }
 
+    fn is_active(&self) -> bool {
+        self.soundpad.as_ref().is_some_and(Renderer::is_playing)
+    }
+
     fn latency_samples(&self) -> usize {
         self.chain.latency_samples()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_soundpad::{PlayRequest, Player, PlayerConfig, SoundId, Target};
+
+    #[test]
+    fn a_sound_that_starts_with_silence_is_active() {
+        const RATE: u32 = 48_000;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("silence.wav");
+        // A tenth of a second in mono with 16 bits.
+        let data = vec![0u8; RATE as usize / 10 * 2];
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + data.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1u16, 1].map(u16::to_le_bytes).concat());
+        wav.extend([RATE, RATE * 2].map(u32::to_le_bytes).concat());
+        wav.extend([2u16, 16].map(u16::to_le_bytes).concat());
+        wav.extend(b"data");
+        wav.extend((data.len() as u32).to_le_bytes());
+        wav.extend(data);
+        std::fs::write(&file, wav).unwrap();
+
+        let player = Player::new(PlayerConfig::default()).unwrap();
+        let spec = super::super::spec_for(deck_audio::EngineConfig::default().format);
+        let mut entry = Entry::new(&StoredChain::default(), spec);
+        let mut processor = entry.processor(spec, Some(player.renderer(Target::Monitor)));
+        processor.prepare(RATE, 2, 240);
+        let mut block = [0.0; 480];
+        processor.process(&mut block);
+        assert!(!processor.is_active());
+        player.load(&file).unwrap();
+        player
+            .play(&PlayRequest::new(SoundId::new("s"), &file))
+            .unwrap();
+        processor.process(&mut block);
+        assert!(processor.is_active());
+        for _ in 0..30 {
+            processor.process(&mut block);
+        }
+        assert!(!processor.is_active(), "it is over");
     }
 }
