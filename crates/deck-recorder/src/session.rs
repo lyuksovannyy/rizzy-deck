@@ -1519,11 +1519,14 @@ impl Session {
         };
         let entries = self.core.entries.lock().clone();
         let events = &self.core.plan.events;
+        let failure = Mutex::new(None);
         thread::scope(|scope| {
             for entry in &entries {
                 let closing = entry.track.lock().as_mut().map(Track::close);
+                let failure = &failure;
                 scope.spawn(move || {
                     if let Some(Err(reason)) = closing.map(|closing| closing.finish()) {
+                        *failure.lock() = Some(reason.clone());
                         events.publish(RecorderEvent::Failed {
                             what: format!("recording {}", entry.stem.display()),
                             reason,
@@ -1589,9 +1592,11 @@ impl Session {
             let _ = fs::remove_dir(&folder);
             return Err(RecorderError::Ffmpeg {
                 what: "recording".to_owned(),
-                message: match entries.is_empty() {
-                    true => "nobody was in a call while it ran".to_owned(),
-                    false => "no source delivered anything".to_owned(),
+                message: match (failure.into_inner(), entries.is_empty()) {
+                    // The sources are not to blame if the encoders are why nothing is there.
+                    (Some(reason), _) => reason,
+                    (None, true) => "nobody was in a call while it ran".to_owned(),
+                    (None, false) => "no source delivered anything".to_owned(),
                 },
             });
         }

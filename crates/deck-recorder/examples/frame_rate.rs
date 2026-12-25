@@ -387,7 +387,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let seconds = begun.elapsed().as_secs_f64();
     let made = (made.load(Ordering::Relaxed) - before.0) as f64 / seconds;
     let late = late.load(Ordering::Relaxed) - before.1;
-    let saved = handle.stop().wait()?;
+    let saved = handle.stop().wait().inspect_err(|_| {
+        println!("  {:?}", events.drain().collect::<Vec<_>>());
+    })?;
     render.sort();
     println!(
         "  encoder {}, speed {:?}, drawing {:.1} ms (median), dropped {}",
