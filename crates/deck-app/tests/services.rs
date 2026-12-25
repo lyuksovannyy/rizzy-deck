@@ -12,10 +12,11 @@ use rizzy_deck::palette::{
 };
 use rizzy_deck::services::headless::{FakeKeys, Headless, settle};
 use rizzy_deck::services::{
-    AudioNews, AudioSettings, Backends, BindingHealth, ChainTarget, GlobalKeys, OnConflict,
-    Request, ServiceError, ServiceId, Services, Severity,
+    AudioNews, AudioSettings, Backends, BindingHealth, ChainTarget, Factory, GlobalKeys,
+    OnConflict, Request, ServiceError, ServiceId, Services, Severity,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn keys(text: &str) -> Shortcut {
@@ -116,6 +117,33 @@ fn a_service_that_fails_or_panics_does_not_stop_the_others() {
     assert!(!all.diagnostics.of(ServiceId::Routing).is_empty());
     assert!(!all.diagnostics.of(ServiceId::Audio).is_empty());
     assert!(all.audio.mixer().is_err());
+}
+
+#[test]
+fn keys_work_as_soon_as_macos_lets_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let backends = app.backends();
+    let open = backends.input.clone().unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let seen = tries.clone();
+    let input: Factory<_> = Arc::new(move || {
+        if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+            let fix = deck_macos::Permission::Accessibility.advice();
+            let error = ServiceError::unavailable(ServiceId::Input, "no permission for keys");
+            return Err(error.with_fix(fix));
+        }
+        open()
+    });
+    app.run(Backends {
+        input: Some(input),
+        ..backends
+    })
+    .unwrap();
+    assert!(app.services.input.status().is_err());
+    // Nobody starts the program again, or changes a setting.
+    soon("the second try", || app.services.input.status().is_ok());
+    assert_eq!(tries.load(Ordering::Relaxed), 2);
 }
 
 #[test]

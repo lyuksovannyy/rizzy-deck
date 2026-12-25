@@ -10,10 +10,12 @@ use crate::pages;
 use crate::services::{
     Diagnostic, InputSettings, Request, ServiceError, ServiceId, Services, Severity,
 };
+use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon};
 use deck_core::command::CommandId;
 use deck_core::settings::Section as _;
+use deck_macos::Permission;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -59,11 +61,21 @@ pub(super) enum Action {
     DesktopSettings,
     /// Turn the virtual camera on again.
     StartCamera,
+    /// The page of the system's settings where the missing permission is given.
+    Permission(Permission),
 }
 
 impl Action {
     /// The best first. `refused` has the bindings that can be set in the desktop's settings.
     fn of(problem: &Diagnostic, refused: &HashSet<String>) -> Vec<Self> {
+        let texts = [problem.fix.as_deref(), Some(problem.problem.as_str())];
+        let permission = texts
+            .into_iter()
+            .flatten()
+            .find_map(Permission::mentioned_in);
+        if let Some(permission) = permission {
+            return vec![Self::Permission(permission)];
+        }
         match problem.service {
             ServiceId::Shortcuts => {
                 let Some(binding) = problem.key.strip_prefix("binding:") else {
@@ -98,6 +110,7 @@ impl Action {
             }
             Self::DesktopSettings => Remedy::DesktopSettings.label().into(),
             Self::StartCamera => "Try again".into(),
+            Self::Permission(permission) => permissions::button_label(*permission),
         }
     }
 }
@@ -232,6 +245,9 @@ pub(super) fn render_list(
                         Action::OpenPage(id) => open(Place::Page(id), cx),
                         Action::DesktopSettings => open_desktop_settings(cx),
                         Action::StartCamera => start_camera(cx),
+                        Action::Permission(permission) => {
+                            permissions::open_settings(*permission, cx);
+                        }
                     },
                 )
             });
@@ -511,6 +527,16 @@ mod tests {
             .map(|(service, problems)| (*service, problems.len()))
             .collect();
         assert_eq!(services, [(ServiceId::Input, 2), (ServiceId::Shortcuts, 2)]);
+    }
+
+    #[test]
+    fn a_missing_permission_leads_to_the_settings_of_the_system() {
+        let mut problem = Diagnostic::warning(ServiceId::Input, "start", "no permission for keys");
+        let of = |problem: &Diagnostic| Action::of(problem, &HashSet::new());
+        let wanted = [Action::Permission(Permission::Accessibility)];
+        assert_ne!(of(&problem), wanted);
+        problem.fix = Some(Permission::Accessibility.advice());
+        assert_eq!(of(&problem), wanted);
     }
 
     #[test]
