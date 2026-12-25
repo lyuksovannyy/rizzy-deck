@@ -119,7 +119,7 @@ fn the_virtual_camera_is_off_until_the_service_runs_and_then_a_pretended_one() {
         size: deck_capture::Size::new(64, 32),
     });
     let pattern = app.services.media.open_video_source(pattern).unwrap();
-    let (frames, open) = pattern.into_parts();
+    let (frames, _, open) = pattern.into_parts();
     camera.start_with(frames).unwrap();
     soon("the other picture", || {
         let frame = app.camera.last_frame();

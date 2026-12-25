@@ -47,9 +47,14 @@ pub enum CaptureError {
     /// Another program uses the device.
     #[error("{0} is in use by another program")]
     Busy(String),
-    /// The source went away: the window was closed, the camera unplugged, sharing stopped.
+    /// The source went away: the window was closed, the camera unplugged.
     #[error("the source has ended: {0}")]
     Ended(String),
+    /// The user, or the desktop for them, took back the permission to capture this source while it
+    /// ran. Never open it again until they ask for it; what was remembered of their choice is
+    /// forgotten.
+    #[error("sharing was stopped; choose it again to go on")]
+    Stopped,
     /// The source offers no format this crate can read.
     #[error("{source_name} has no usable format: {detail}")]
     NoUsableFormat {

@@ -493,6 +493,39 @@ fn the_desktop_asks_only_when_told_to(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn sharing_that_was_stopped_stays_stopped(cx: &mut TestAppContext) {
+    let test = open(cx);
+    // The screen that a new scene comes with.
+    let stage = test.page.read_with(cx, |page, _| page.stage().clone());
+    test.click(cx, "stage-action");
+    settle(cx, "a picture", |cx| {
+        stage.read_with(cx, |stage, _| stage.frames() > 0)
+    });
+    assert_eq!(test.app.screens.opened().len(), 1);
+    test.app.screens.stop_sharing();
+    settle(cx, "the way to choose again", |cx| {
+        test.has(cx, "stage-message")
+    });
+    // Neither the time nor a recording nor another user of the source brings it back.
+    std::thread::sleep(Duration::from_millis(1800));
+    test.recorder().start(Default::default());
+    settle(cx, "the recording", |_| test.recorder().is_recording());
+    settle(cx, "the message in the studio", |cx| {
+        test.has(cx, "stage-message")
+    });
+    test.recorder().stop();
+    test.show(cx, View::Recordings);
+    test.show(cx, View::Studio);
+    std::thread::sleep(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(test.app.screens.opened().len(), 1);
+    // The button does.
+    test.click(cx, "stage-action");
+    settle(cx, "the picker", |_| test.app.screens.opened().len() == 2);
+    settle(cx, "the picture", |cx| !test.has(cx, "stage-message"));
+}
+
+#[gpui_kit::test]
 fn the_preview_runs_only_while_the_page_is_shown(cx: &mut TestAppContext) {
     let test = open(cx);
     test.put_display(cx);

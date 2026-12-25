@@ -5,7 +5,7 @@ use crate::services::state::lock;
 use crate::services::{CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem};
 use deck_capture::{
     Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, Size, SourceListing,
-    SourceSpec,
+    SourceSpec, StreamEnder,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
@@ -62,6 +62,8 @@ struct Screens {
     problems: Vec<CaptureError>,
     refused: Option<CaptureError>,
     opened: Vec<SourceSpec>,
+    /// The ends of what was opened.
+    enders: Vec<(SourceSpec, StreamEnder)>,
     forgotten: Vec<String>,
     /// The keys of pickers in which something was chosen.
     chosen: BTreeSet<String>,
@@ -83,6 +85,7 @@ impl FakeScreens {
                 problems: Vec::new(),
                 refused: None,
                 opened: Vec::new(),
+                enders: Vec::new(),
                 forgotten: Vec::new(),
                 chosen: BTreeSet::new(),
             })),
@@ -107,6 +110,31 @@ impl FakeScreens {
     /// What was opened so far, in order.
     pub fn opened(&self) -> Vec<SourceSpec> {
         lock(&self.state).opened.clone()
+    }
+
+    /// Ends every open stream of a source, as when its window is closed or its camera unplugged.
+    pub fn end(&self, spec: &SourceSpec, reason: CaptureError) {
+        let mut state = lock(&self.state);
+        for (_, ender) in state.enders.extract_if(.., |(own, _)| own == spec) {
+            ender.end(reason.clone());
+        }
+    }
+
+    /// Does what the desktop does when the user stops sharing: ends everything a picker chose, and
+    /// forgets the choice.
+    pub fn stop_sharing(&self) {
+        let pickers: Vec<SourceSpec> = {
+            let mut state = lock(&self.state);
+            state.chosen.clear();
+            let opened = state.enders.iter().map(|(spec, _)| spec);
+            opened
+                .filter(|spec| matches!(spec, SourceSpec::Picker { .. }))
+                .cloned()
+                .collect()
+        };
+        for spec in &pickers {
+            self.end(spec, CaptureError::Stopped);
+        }
     }
 
     /// The choices of pickers that were forgotten, by their key.
@@ -142,7 +170,7 @@ impl CaptureBackend for FakeScreens {
             }
             size
         };
-        let spec = match (spec, size) {
+        let shown = match (spec, size) {
             (_, Some(size)) => SourceSpec::TestPattern { size },
             (SourceSpec::Picker { .. }, None) => SourceSpec::TestPattern {
                 size: Size::new(640, 360),
@@ -156,7 +184,10 @@ impl CaptureBackend for FakeScreens {
             ) => spec.clone(),
             (other, None) => return Err(CaptureError::NotFound(format!("{other:?}"))),
         };
-        self.real.open(&spec, options)
+        let stream = self.real.open(&shown, options)?;
+        let ender = (spec.clone(), stream.ender());
+        lock(&self.state).enders.push(ender);
+        Ok(stream)
     }
 
     fn forget(&self, key: &str) -> Result<(), CaptureError> {

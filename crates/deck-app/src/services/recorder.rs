@@ -230,6 +230,26 @@ fn furnish(recorder: &RecorderHandle) {
     }
 }
 
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|first| first.to_uppercase().to_string());
+    first.unwrap_or_default() + letters.as_str()
+}
+
+/// A source for a title. What was picked in the dialog of the desktop has only a number.
+fn source_name(described: &str) -> String {
+    if let Some((_, id)) = described.split_once(' ')
+        && Media::is_picker(&id.into())
+    {
+        return if id.starts_with("portal:display") {
+            "The chosen screen".to_owned()
+        } else {
+            "The chosen window".to_owned()
+        };
+    }
+    capitalized(described)
+}
+
 /// What the user hears of without looking at the page.
 fn news(event: &RecorderEvent) -> Option<Notice> {
     let folder = |folder: &std::path::Path| folder.display().to_string();
@@ -245,11 +265,28 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         }
         // The page asks for it in the place of the picture.
         RecorderEvent::SourceFailed { error, .. } if Media::is_not_chosen(error) => return None,
-        RecorderEvent::SourceFailed { source, error } => Notice::new(
-            Level::Warning,
-            format!("{source} cannot be recorded"),
-            error.to_string(),
-        ),
+        RecorderEvent::SourceFailed { source, error } => {
+            let source = source_name(source);
+            Notice::new(
+                Level::Warning,
+                format!("{source} cannot be recorded"),
+                error.to_string(),
+            )
+            .with_tag(source)
+        }
+        RecorderEvent::SourceEnded { source, reason } => {
+            let source = source_name(source);
+            let what = "It is black or silent until it is back.";
+            Notice::new(
+                Level::Warning,
+                format!("{source} is gone"),
+                match reason {
+                    Some(reason) => format!("{}. {what}", capitalized(reason)),
+                    None => what.to_owned(),
+                },
+            )
+            .with_tag(source)
+        }
         RecorderEvent::LowDiskSpace { free } => Notice::new(
             Level::Warning,
             "The disk is almost full",
@@ -278,6 +315,16 @@ mod tests {
         let mint = linux_command("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n");
         assert_eq!(mint, Some("sudo apt install ffmpeg"));
         assert_eq!(linux_command("ID=other"), None);
+    }
+
+    #[test]
+    fn sources_have_a_name_in_a_notice() {
+        assert_eq!(
+            source_name("display portal:display:1f"),
+            "The chosen screen"
+        );
+        assert_eq!(source_name("window portal:window:1f"), "The chosen window");
+        assert_eq!(source_name("camera Webcam"), "Camera Webcam");
     }
 
     #[test]

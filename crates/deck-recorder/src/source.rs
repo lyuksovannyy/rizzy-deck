@@ -16,13 +16,19 @@ use std::fmt;
 /// Whatever keeps a source running. Dropping it ends the capture.
 pub type SourceGuard = Box<dyn Any + Send>;
 
+/// Says why a source ended, asked after its last item. `None` for an ordinary end.
+pub type SourceEnd = Box<dyn FnOnce() -> Option<SourceError> + Send>;
+
 /// An open source of pictures.
 pub struct VideoStream {
     /// The frames. When every sender is gone the source has ended; it is opened again after a while
-    /// if it is still wanted, so this is also what a source does that has a problem.
+    /// if it is still wanted, so this is also what a source does that has a problem. It is not
+    /// opened again if [`Self::end`] says that the permission is gone.
     pub frames: VideoRx,
     /// The size of the frames, if it is known before the first one.
     pub size: Option<(u32, u32)>,
+    /// Why it ended.
+    pub end: Option<SourceEnd>,
     /// Dropped when the source is no longer needed.
     pub guard: Option<SourceGuard>,
 }
@@ -33,8 +39,16 @@ impl VideoStream {
         Self {
             frames,
             size: None,
+            end: None,
             guard: None,
         }
+    }
+
+    /// Asks `end` why the source ended when it has.
+    #[must_use]
+    pub fn with_end(mut self, end: impl FnOnce() -> Option<SourceError> + Send + 'static) -> Self {
+        self.end = Some(Box::new(end));
+        self
     }
 
     /// Keeps `guard` until the source is no longer needed.
@@ -53,6 +67,7 @@ impl VideoStream {
         Self {
             frames: rx,
             size,
+            end: None,
             guard: Some(Box::new(tx)),
         }
     }
@@ -71,6 +86,8 @@ pub struct AudioStream {
     /// The chunks, in any format, which may change. A source may send nothing while it is silent.
     /// When every sender is gone the source has ended; see [`VideoStream::frames`].
     pub chunks: AudioRx,
+    /// Why it ended.
+    pub end: Option<SourceEnd>,
     /// Dropped when the source is no longer needed.
     pub guard: Option<SourceGuard>,
 }
@@ -80,8 +97,16 @@ impl AudioStream {
     pub fn new(chunks: AudioRx) -> Self {
         Self {
             chunks,
+            end: None,
             guard: None,
         }
+    }
+
+    /// Asks `end` why the source ended when it has.
+    #[must_use]
+    pub fn with_end(mut self, end: impl FnOnce() -> Option<SourceError> + Send + 'static) -> Self {
+        self.end = Some(Box::new(end));
+        self
     }
 
     /// Keeps `guard` until the source is no longer needed.

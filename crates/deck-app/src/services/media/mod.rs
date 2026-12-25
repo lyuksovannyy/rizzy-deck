@@ -188,6 +188,9 @@ struct Dialogs {
     /// How many [`DialogHold`]s there are.
     holds: usize,
     allowed: HashSet<SourceId>,
+    /// What the user stopped sharing from the desktop. It is not opened for the recorder before
+    /// somebody allows it again, whether there is a hold or not.
+    withdrawn: HashSet<SourceId>,
 }
 
 /// While one of these exists, the recorder does not open a dialog of the desktop for a source that
@@ -195,9 +198,11 @@ struct Dialogs {
 pub struct DialogHold(Arc<Inner>);
 
 impl DialogHold {
-    /// Lets the dialog for this id open from now on.
+    /// Lets the dialog for this id open from now on, also after the user stopped sharing it.
     pub fn allow(&self, id: SourceId) {
-        lock(&self.0.dialogs).allowed.insert(id);
+        let mut dialogs = lock(&self.0.dialogs);
+        dialogs.withdrawn.remove(&id);
+        dialogs.allowed.insert(id);
     }
 }
 
@@ -418,6 +423,21 @@ impl Media {
         is_held && !self.remembers_choice(id)
     }
 
+    /// Whether the user stopped sharing this id from the desktop and has not chosen anew.
+    pub fn is_withdrawn(&self, id: &SourceId) -> bool {
+        lock(&self.0.dialogs).withdrawn.contains(id)
+    }
+
+    /// Remembers that the desktop took the permission for a source back.
+    fn withdraw(&self, spec: &CaptureSpec) {
+        if let CaptureSpec::Picker { key, .. } = spec {
+            let mut dialogs = lock(&self.0.dialogs);
+            let id = SourceId::from(key.as_str());
+            dialogs.allowed.remove(&id);
+            dialogs.withdrawn.insert(id);
+        }
+    }
+
     /// Whether a source was refused because of a [`DialogHold`].
     pub fn is_not_chosen(error: &SourceError) -> bool {
         matches!(error, SourceError::Denied(text) if *text == MediaError::NotChosen.to_string())
@@ -474,7 +494,16 @@ impl Media {
                 let ended = stream.clone();
                 Ok(Opened {
                     items,
-                    error: Box::new(move || ended.error().map(MediaError::Capture)),
+                    // Asked once, before anybody hears of the end.
+                    error: Box::new(move || {
+                        let error = ended.error();
+                        if error == Some(CaptureError::Stopped)
+                            && let VideoSource::Capture(spec) = &wanted
+                        {
+                            this.withdraw(spec);
+                        }
+                        error.map(MediaError::Capture)
+                    }),
                     _guard: Box::new(stream),
                 })
             }
@@ -588,21 +617,28 @@ pub struct DeckSources(Media);
 
 impl SourceProvider for DeckSources {
     fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
-        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = spec
-            && self.0.is_held(id)
-        {
-            return Err(source_error(MediaError::NotChosen));
+        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = spec {
+            if self.0.is_withdrawn(id) {
+                return Err(source_error(CaptureError::Stopped.into()));
+            }
+            if self.0.is_held(id) {
+                return Err(source_error(MediaError::NotChosen));
+            }
         }
         let source = self.0.resolve(spec).map_err(source_error)?;
         let stream = self.0.open_video_source(source).map_err(source_error)?;
-        let (frames, open) = stream.into_parts();
-        Ok(VideoStream::new(frames).with_guard(open))
+        let (frames, ended, open) = stream.into_parts();
+        Ok(VideoStream::new(frames)
+            .with_end(move || ended().map(source_error))
+            .with_guard(open))
     }
 
     fn open_audio(&self, id: &SourceId) -> Result<AudioStream, SourceError> {
         let stream = self.0.open_audio(id).map_err(source_error)?;
-        let (chunks, open) = stream.into_parts();
-        Ok(AudioStream::new(chunks).with_guard(open))
+        let (chunks, ended, open) = stream.into_parts();
+        Ok(AudioStream::new(chunks)
+            .with_end(move || ended().map(source_error))
+            .with_guard(open))
     }
 }
 
@@ -613,7 +649,9 @@ fn source_error(error: MediaError) -> SourceError {
         MediaError::NotFound(_) | MediaError::Capture(CaptureError::NotFound(_)) => {
             SourceError::NotFound(text)
         }
-        MediaError::Capture(CaptureError::PermissionDenied { .. } | CaptureError::Cancelled)
+        MediaError::Capture(
+            CaptureError::PermissionDenied { .. } | CaptureError::Cancelled | CaptureError::Stopped,
+        )
         | MediaError::NotChosen => SourceError::Denied(text),
         MediaError::Capture(
             CaptureError::Unsupported(_)

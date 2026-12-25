@@ -114,7 +114,15 @@ pub enum RecorderEvent {
         /// Its frame rate.
         fps: FrameRate,
     },
-    /// A source cannot be opened. It is tried again as long as it is in use, except after
+    /// A source that delivered something has ended, such as a closed window or an unplugged camera.
+    /// It is shown black, or is silent, and is opened again as soon as it is back.
+    SourceEnded {
+        /// The source in a few words.
+        source: String,
+        /// Why, if that is known.
+        reason: Option<String>,
+    },
+    /// A source cannot be opened, or the permission for it was taken back while it ran. It is tried again as long as it is in use, except after
     /// [`SourceError::Denied`] and [`SourceError::Unsupported`].
     SourceFailed {
         /// The source in a few words.

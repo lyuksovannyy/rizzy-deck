@@ -126,7 +126,7 @@ pub const fn ffmpeg_install_hint(platform: Platform) -> &'static str {
     }
 }
 
-/// Why a source could not be opened.
+/// Why a source could not be opened, or why it ended.
 ///
 /// While the source is in use, opening is tried again after a time that grows from 1.5 to 10
 /// seconds, but not after [`Denied`](Self::Denied) and [`Unsupported`](Self::Unsupported): these stay
@@ -137,7 +137,8 @@ pub enum SourceError {
     /// It does not exist now: an unplugged camera, a closed window, a user who left.
     #[error("{0} is not available")]
     NotFound(String),
-    /// The user or the system refused, for example in the dialog of the Wayland screen-cast portal.
+    /// The user or the system refused, for example in the dialog of the Wayland screen-cast portal,
+    /// or took the permission back, for example by stopping to share the screen.
     /// It is not tried again by itself, as that would show the dialog again and again.
     #[error("{0}")]
     Denied(String),

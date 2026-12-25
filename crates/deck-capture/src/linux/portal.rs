@@ -36,6 +36,8 @@ const CURSOR_EMBEDDED: u32 = 2;
 const CURSOR_METADATA: u32 = 4;
 /// Keep the permission until the user revokes it in the system settings.
 const PERSIST_UNTIL_REVOKED: u32 = 2;
+/// How long after the end of the picture the portal may take to say that the session was closed.
+const CLOSED_GRACE: Duration = Duration::from_millis(700);
 
 type Options<'a> = HashMap<&'a str, Value<'a>>;
 type Results = HashMap<String, OwnedValue>;
@@ -321,6 +323,7 @@ pub(super) fn open_screen(
             sink,
             stop,
         )?;
+        let (tell, closed_by_desktop) = flume::bounded(1);
         let result = pipewire_stream::run(screen, &own_options, sink, stop, |closed| {
             let (signals, session) = (portal.signals.clone(), session.clone());
             // The user stopped sharing, or the window is gone. Ends with the connection.
@@ -331,14 +334,39 @@ pub(super) fn open_screen(
                         && header.interface().is_some_and(|name| name == SESSION)
                         && header.member().is_some_and(|name| name == "Closed")
                     {
+                        let _ = tell.try_send(());
                         closed();
                     }
                 }
             });
         });
+        let result = why_it_ended(result, || {
+            !stop.is_set() && closed_by_desktop.recv_timeout(CLOSED_GRACE).is_ok()
+        });
+        if matches!(result, Err(CaptureError::Stopped)) {
+            // The permission was taken back, so the next opening has to ask again.
+            if let Err(error) = tokens.set(&key, None) {
+                log::warn!("{error}");
+            }
+        }
         portal.close(&session, SESSION);
         result
     })
+}
+
+/// Tells a stream that the desktop closed from one that broke. The picture often ends a moment
+/// before the portal says that the session is closed, and `closed` waits for that.
+fn why_it_ended(
+    result: Result<(), CaptureError>,
+    closed: impl FnOnce() -> bool,
+) -> Result<(), CaptureError> {
+    match result {
+        Err(error) if !matches!(error, CaptureError::Stopped) && closed() => {
+            log::debug!("portal: the session was closed ({error})");
+            Err(CaptureError::Stopped)
+        }
+        other => other,
+    }
 }
 
 /// The way from a session to a PipeWire connection. Returns the session and what to connect to.
@@ -496,6 +524,18 @@ mod tests {
         assert_eq!(plan(PickTarget::Window, true, 4, 1, 7), None);
         let old = plan(PickTarget::Any, true, 1, 1, 0).unwrap();
         assert_eq!((old.types, old.cursor, old.persist), (1, None, false));
+    }
+
+    #[test]
+    fn a_closed_session_is_told_from_a_broken_stream() {
+        let gone = || Err(CaptureError::Ended("PipeWire disconnected it".into()));
+        let stopped = why_it_ended(gone(), || true);
+        assert!(matches!(stopped, Err(CaptureError::Stopped)));
+        assert_eq!(why_it_ended(gone(), || false), gone());
+        // An end that was asked for, and one that is known already, wait for nothing.
+        assert_eq!(why_it_ended(Ok(()), || unreachable!()), Ok(()));
+        let known = Err(CaptureError::Stopped);
+        assert_eq!(why_it_ended(known.clone(), || unreachable!()), known);
     }
 
     #[test]

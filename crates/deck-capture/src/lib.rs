@@ -94,7 +94,7 @@ pub use source::{
     BackendChoice, CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate,
     PickTarget, Size, SourceListing, SourceSpec, choose_camera_format,
 };
-pub use stream::{Backend, CaptureStream, Stage, StreamInfo};
+pub use stream::{Backend, CaptureStream, Stage, StreamEnder, StreamInfo};
 
 use deck_core::paths::Paths;
 use ffmpeg::FfmpegInput;

@@ -411,7 +411,7 @@ impl RecorderPage {
                 self.reveal_scene = true;
                 self.scenes_changed(cx);
             }
-            RecorderEvent::SourceFailed { .. } => self.poll(cx),
+            RecorderEvent::SourceFailed { .. } | RecorderEvent::SourceEnded { .. } => self.poll(cx),
             RecorderEvent::Finished { .. } | RecorderEvent::ReplaySaved { .. } => {
                 self.scan_recordings(cx);
             }
@@ -642,7 +642,12 @@ impl RecorderPage {
     }
 
     fn ask_for_all(&mut self, cx: &mut Context<Self>) {
-        let is_open = |id: &SourceId| self.asked.contains(id) || self.media().remembers_choice(id);
+        let is_open = |id: &SourceId| {
+            // What the user stopped sharing comes back only when they press the button.
+            self.asked.contains(id)
+                || self.media().remembers_choice(id)
+                || self.media().is_withdrawn(id)
+        };
         let shown = self.scene().into_iter().flat_map(|scene| &scene.items);
         let shown = shown.filter(|item| item.visible).map(|item| &item.source);
         let has_files = self.settings.record_sources || self.settings.replay_sources;

@@ -164,7 +164,7 @@ pub use recorder::{Recorder, RecorderHandle, Reply, SavedRecording, StartOptions
 pub use scene::*;
 pub use settings::{Container, RecorderSettings, ReplayStorage};
 pub use setup::{AudioTrackSpec, IsoMedia, IsoSource, RecordingSetup};
-pub use source::{AudioStream, NoSources, SourceGuard, SourceProvider, VideoStream};
+pub use source::{AudioStream, NoSources, SourceEnd, SourceGuard, SourceProvider, VideoStream};
 pub use timeline::Timeline;
 
 /// The conversion for the encoders, public only to be measured by the example.
