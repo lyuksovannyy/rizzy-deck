@@ -14,6 +14,7 @@ pub mod meter;
 mod panel;
 mod reduction;
 pub mod strip;
+pub mod system_microphone;
 mod values;
 pub mod voice;
 pub mod voice_view;
@@ -35,6 +36,7 @@ use deck_sunbird::Event;
 use effects::EffectsView;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use system_microphone::SystemMicrophoneView;
 use voice_view::VoiceView;
 use widgets::{IconToggle, problem_row, report, why};
 
@@ -71,6 +73,7 @@ pub struct MixerPage {
     channels: Entity<Channels>,
     apps: Entity<Apps>,
     voice: Entity<VoiceView>,
+    system_microphone: Entity<SystemMicrophoneView>,
     /// Shown instead of the channels.
     effects: Option<Entity<EffectsView>>,
     undo: effects::Undo,
@@ -100,6 +103,11 @@ impl MixerPage {
     /// The voice changer.
     pub fn voice(&self) -> &Entity<VoiceView> {
         &self.voice
+    }
+
+    /// The line about the microphone of the system.
+    pub fn system_microphone(&self) -> &Entity<SystemMicrophoneView> {
+        &self.system_microphone
     }
 
     /// The effects that are open.
@@ -181,6 +189,7 @@ impl MixerPage {
             cx.notify();
         }
         self.channels.update(cx, Channels::refresh);
+        (self.system_microphone).update(cx, SystemMicrophoneView::refresh);
     }
 
     fn on_news(&mut self, news: &[AudioNews], cx: &mut Context<Self>) {
@@ -318,6 +327,7 @@ impl Page for MixerPage {
             channels,
             apps: cx.new(Apps::new),
             voice: cx.new(|cx| VoiceView::new(window, cx)),
+            system_microphone: cx.new(SystemMicrophoneView::new),
             effects: None,
             undo: effects::Undo::default(),
             problems: Vec::new(),
@@ -388,6 +398,9 @@ impl Render for MixerPage {
                     .flex()
                     .flex_col()
                     .when(shows_problems, |this| this.child(self.render_problems(cx)))
+                    .when(shows_channels, |this| {
+                        this.child(self.system_microphone.clone())
+                    })
                     .child(div().flex_1().min_h_0().child(content)),
             )
     }
@@ -443,6 +456,7 @@ mod tests {
             include_str!("mod.rs"),
             include_str!("panel.rs"),
             include_str!("strip.rs"),
+            include_str!("system_microphone.rs"),
             include_str!("voice.rs"),
             include_str!("voice_view.rs"),
             include_str!("widgets.rs"),
@@ -456,6 +470,8 @@ mod tests {
         names.extend([
             "pin",
             "mic",
+            "mic-off",
+            "triangle-alert",
             "link",
             "unlink",
             "ear",
