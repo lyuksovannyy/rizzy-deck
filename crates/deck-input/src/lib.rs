@@ -95,9 +95,48 @@ pub fn copy_without_focus(text: &str) -> Result<()> {
         return wayland::clipboard::copy(text);
     }
     let _ = text;
-    Err(deck_core::platform::PlatformError::unsupported(
+    Err(no_data_control())
+}
+
+/// Whether [`copy_without_focus`] and [`paste_without_focus`] work here. Looks at the clipboard's
+/// types but not at its content. Blocks for a moment.
+///
+/// # Errors
+///
+/// As for [`copy_without_focus`].
+pub fn check_clipboard_without_focus() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if session::Session::from_env().wayland {
+        return wayland::clipboard::check();
+    }
+    Err(no_data_control())
+}
+
+/// Puts text on the clipboard, lets `press` press the paste shortcut, and puts the old content back
+/// once the focused application has taken the text. Clipboard managers that know the mark of a
+/// password do not keep the text. Blocks until then.
+///
+/// # Errors
+///
+/// As for [`copy_without_focus`], and when no application takes the text within `timeout`; the old
+/// content is back then, too.
+pub fn paste_without_focus(
+    text: &str,
+    timeout: std::time::Duration,
+    press: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if session::Session::from_env().wayland {
+        return wayland::clipboard::paste(text, timeout, press);
+    }
+    let _ = (text, timeout, press);
+    Err(no_data_control())
+}
+
+fn no_data_control() -> InputError {
+    deck_core::platform::PlatformError::unsupported(
         "Data control",
         "it belongs to Wayland; use the clipboard of the GUI toolkit",
     )
-    .into())
+    .into()
 }
