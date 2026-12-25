@@ -1,0 +1,394 @@
+//! Devices, and the interface every audio system is reached through.
+
+use crate::error::AudioError;
+use crate::ring::{RingReader, RingStats, RingWriter};
+use deck_core::media::AudioFormat;
+use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Names a device across restarts: the audio host, a colon, and the host's own stable name.
+///
+/// On Linux that is `pulseaudio:<node name>`, the name `pactl` and PipeWire show, which also finds
+/// virtual sinks other programs create; on Windows the endpoint id; on macOS the device UID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceId(String);
+
+impl DeviceId {
+    /// Wraps an id, such as one made from a node name: `pulseaudio:my_virtual_sink`.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// The whole id.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The part after the host, such as the PipeWire node name.
+    pub fn name(&self) -> &str {
+        self.0.split_once(':').map_or(&self.0, |(_, name)| name)
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The device a channel or mix should use.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceSelection {
+    /// No device.
+    #[default]
+    None,
+    /// Whatever the system's default is, now and after it changes.
+    Default,
+    /// This one. While it is unplugged the stream waits for it; no other device takes its place.
+    Id(DeviceId),
+}
+
+/// Whether a device records or plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Microphones and other sources.
+    Input,
+    /// Speakers and other sinks.
+    Output,
+}
+
+/// A device of one direction. Hardware that does both appears twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Stable name.
+    pub id: DeviceId,
+    /// Name to show.
+    pub name: String,
+    /// What it does.
+    pub direction: Direction,
+    /// Whether it is the system's default for its direction.
+    pub is_default: bool,
+    /// Whether it records what another device plays, as PulseAudio's monitor sources do.
+    pub is_loopback: bool,
+    /// The format it runs in, if it told.
+    pub format: Option<AudioFormat>,
+}
+
+/// The devices present at one moment.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceList(pub Vec<DeviceInfo>);
+
+impl DeviceList {
+    /// Devices of one direction.
+    pub fn of(&self, direction: Direction) -> impl Iterator<Item = &DeviceInfo> {
+        self.0.iter().filter(move |d| d.direction == direction)
+    }
+
+    /// The system's default device.
+    pub fn default_device(&self, direction: Direction) -> Option<&DeviceInfo> {
+        self.of(direction).find(|device| device.is_default)
+    }
+
+    /// A device by id.
+    pub fn find(&self, direction: Direction, id: &DeviceId) -> Option<&DeviceInfo> {
+        self.of(direction).find(|device| device.id == *id)
+    }
+
+    /// The device a selection means right now.
+    pub fn resolve(&self, direction: Direction, wanted: &DeviceSelection) -> Option<&DeviceInfo> {
+        match wanted {
+            DeviceSelection::None => None,
+            DeviceSelection::Default => self.default_device(direction),
+            DeviceSelection::Id(id) => self.find(direction, id),
+        }
+    }
+}
+
+/// How a stream is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRequest {
+    /// The format [`Backend::format`] gave.
+    pub format: AudioFormat,
+    /// Wanted frames per callback; `None` leaves it to the system.
+    pub buffer_frames: Option<u32>,
+}
+
+/// An open stream. It runs until this is dropped.
+pub struct OpenStream(#[allow(dead_code, reason = "held for its Drop")] Box<dyn Any + Send>);
+
+impl OpenStream {
+    /// Wraps whatever keeps the stream alive.
+    pub fn new(stream: impl Any + Send) -> Self {
+        Self(Box::new(stream))
+    }
+}
+
+/// An audio system. All methods are called from one normal thread and may block for a few seconds
+/// at most.
+///
+/// [`CpalBackend`](crate::CpalBackend) is the real one; [`NullBackend`] has no devices, and tests
+/// bring their own.
+pub trait Backend: Send {
+    /// The devices present now. Called about once a second, so it should be cheap.
+    fn devices(&mut self) -> Result<DeviceList, AudioError>;
+
+    /// The format a stream on this device should use.
+    fn format(&mut self, id: &DeviceId, direction: Direction) -> Result<AudioFormat, AudioError>;
+
+    /// Starts recording into `sink`.
+    fn open_input(
+        &mut self,
+        id: &DeviceId,
+        request: StreamRequest,
+        sink: CaptureSink,
+    ) -> Result<OpenStream, AudioError>;
+
+    /// Starts playing from `feed`.
+    fn open_output(
+        &mut self,
+        id: &DeviceId,
+        request: StreamRequest,
+        feed: PlaybackFeed,
+    ) -> Result<OpenStream, AudioError>;
+}
+
+/// An audio system without devices, for headless use.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NullBackend;
+
+impl Backend for NullBackend {
+    fn devices(&mut self) -> Result<DeviceList, AudioError> {
+        Ok(DeviceList::default())
+    }
+
+    fn format(&mut self, id: &DeviceId, _: Direction) -> Result<AudioFormat, AudioError> {
+        Err(AudioError::DeviceNotFound(id.clone()))
+    }
+
+    fn open_input(
+        &mut self,
+        id: &DeviceId,
+        _: StreamRequest,
+        _: CaptureSink,
+    ) -> Result<OpenStream, AudioError> {
+        Err(AudioError::DeviceNotFound(id.clone()))
+    }
+
+    fn open_output(
+        &mut self,
+        id: &DeviceId,
+        _: StreamRequest,
+        _: PlaybackFeed,
+    ) -> Result<OpenStream, AudioError> {
+        Err(AudioError::DeviceNotFound(id.clone()))
+    }
+}
+
+/// Why a running stream stopped working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StreamFault {
+    /// The device went away.
+    DeviceLost = 1,
+    /// The stream must be opened again, for example because the format changed.
+    Invalidated = 2,
+    /// The system reported some other error.
+    Error = 3,
+}
+
+/// What a stream's callbacks report, without locks or allocation.
+#[derive(Debug, Default)]
+pub struct StreamHealth {
+    callbacks: AtomicU64,
+    xruns: AtomicU64,
+    fault: AtomicU8,
+    thread: AtomicI64,
+}
+
+impl StreamHealth {
+    /// The device lost audio because a callback came too late.
+    pub fn report_xrun(&self) {
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The stream is broken; the engine closes it and opens it again.
+    pub fn report_fault(&self, fault: StreamFault) {
+        self.fault.store(fault as u8, Ordering::Release);
+    }
+
+    pub(crate) fn fault(&self) -> Option<StreamFault> {
+        match self.fault.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(StreamFault::DeviceLost),
+            2 => Some(StreamFault::Invalidated),
+            _ => Some(StreamFault::Error),
+        }
+    }
+
+    pub(crate) fn callbacks(&self) -> u64 {
+        self.callbacks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn xruns(&self) -> u64 {
+        self.xruns.load(Ordering::Relaxed)
+    }
+
+    /// The thread the callbacks run on, or zero before the first one or where that is not known.
+    pub(crate) fn thread(&self) -> i64 {
+        self.thread.load(Ordering::Relaxed)
+    }
+
+    fn called(&self) {
+        if self.callbacks.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.thread
+                .store(crate::priority::thread_id(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Where a recording stream delivers its audio. Real-time safe.
+pub struct CaptureSink {
+    writer: RingWriter,
+    health: Arc<StreamHealth>,
+}
+
+impl CaptureSink {
+    pub(crate) fn new(writer: RingWriter) -> Self {
+        Self {
+            writer,
+            health: Arc::default(),
+        }
+    }
+
+    /// Takes one callback's interleaved samples, of which the first was captured `latency` before
+    /// `now`. That is what cpal and the systems below it report, and it includes the time the
+    /// samples themselves took.
+    pub fn write<T: Copy>(
+        &mut self,
+        samples: &[T],
+        now: Duration,
+        latency: Duration,
+        convert: impl Fn(T) -> f32,
+    ) {
+        self.health.called();
+        // The ring accounts for waiting until a delivery is complete, so only what comes on top of
+        // that belongs to the device.
+        let format = self.writer.format();
+        let length = format.duration_of(samples.len() / usize::from(format.channels));
+        store_latency(self.writer.stats(), latency.saturating_sub(length));
+        self.writer.write_or_drop(samples, now, convert);
+    }
+
+    /// Where the stream reports trouble.
+    pub fn health(&self) -> &Arc<StreamHealth> {
+        &self.health
+    }
+}
+
+/// Where a playing stream gets its audio. Real-time safe.
+pub struct PlaybackFeed {
+    reader: RingReader,
+    health: Arc<StreamHealth>,
+}
+
+impl PlaybackFeed {
+    pub(crate) fn new(reader: RingReader) -> Self {
+        Self {
+            reader,
+            health: Arc::default(),
+        }
+    }
+
+    /// Fills one callback's interleaved samples, of which the first is heard `latency` after `now`.
+    pub fn fill(&mut self, samples: &mut [f32], now: Duration, latency: Duration) {
+        self.health.called();
+        store_latency(self.reader.stats(), latency);
+        self.reader.read(samples, now);
+    }
+
+    /// Where the stream reports trouble.
+    pub fn health(&self) -> &Arc<StreamHealth> {
+        &self.health
+    }
+}
+
+/// Smooths the device delay a callback reports; one odd timestamp should not move a recording.
+fn store_latency(stats: &RingStats, latency: Duration) {
+    let new = latency.as_micros().min(5_000_000) as u32;
+    let old = stats.device_latency_us.load(Ordering::Relaxed);
+    // Zero is what systems report before they have measured, so it is no basis for smoothing.
+    let next = if old == 0 {
+        new
+    } else {
+        ((u64::from(old) * 31 + u64::from(new)) / 32) as u32
+    };
+    stats.device_latency_us.store(next, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str, direction: Direction, is_default: bool) -> DeviceInfo {
+        DeviceInfo {
+            id: DeviceId::new(id),
+            name: id.into(),
+            direction,
+            is_default,
+            is_loopback: false,
+            format: None,
+        }
+    }
+
+    #[test]
+    fn selections_resolve_per_direction() {
+        let list = DeviceList(vec![
+            device("a:duplex", Direction::Input, false),
+            device("a:duplex", Direction::Output, true),
+            device("a:mic", Direction::Input, true),
+        ]);
+        let resolve = |direction, selection: DeviceSelection| {
+            list.resolve(direction, &selection)
+                .map(|d| d.id.name().to_owned())
+        };
+        let duplex = DeviceSelection::Id(DeviceId::new("a:duplex"));
+        assert_eq!(resolve(Direction::Input, DeviceSelection::None), None);
+        assert_eq!(
+            resolve(Direction::Input, DeviceSelection::Default).unwrap(),
+            "mic"
+        );
+        assert_eq!(
+            resolve(Direction::Output, DeviceSelection::Default).unwrap(),
+            "duplex"
+        );
+        assert_eq!(resolve(Direction::Input, duplex).unwrap(), "duplex");
+        let mic = DeviceSelection::Id(DeviceId::new("a:mic"));
+        assert_eq!(resolve(Direction::Output, mic), None);
+    }
+
+    #[test]
+    fn ids_keep_colons_of_the_host_part() {
+        assert_eq!(
+            DeviceId::new("alsa:hw:CARD=0,DEV=0").name(),
+            "hw:CARD=0,DEV=0"
+        );
+        assert_eq!(DeviceId::new("plain").name(), "plain");
+    }
+
+    #[test]
+    fn the_device_delay_is_smoothed() {
+        let stats = RingStats::default();
+        store_latency(&stats, Duration::ZERO);
+        store_latency(&stats, Duration::from_millis(10));
+        assert_eq!(stats.device_latency_us.load(Ordering::Relaxed), 10_000);
+        store_latency(&stats, Duration::from_millis(42));
+        assert_eq!(stats.device_latency_us.load(Ordering::Relaxed), 11_000);
+    }
+}
