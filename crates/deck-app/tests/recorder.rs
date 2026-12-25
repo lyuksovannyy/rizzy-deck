@@ -550,6 +550,8 @@ fn sharing_that_was_stopped_stays_stopped(cx: &mut TestAppContext) {
     assert_eq!(test.app.screens.opened().len(), 1);
     test.app.screens.stop_sharing();
     settle(cx, "the way to choose again", |cx| {
+        // The page looks again after a moment, in case the last picture was still on its way.
+        cx.executor().advance_clock(Duration::from_millis(500));
         test.has(cx, "stage-message")
     });
     // Neither the time nor a recording nor another user of the source brings it back.
@@ -1969,7 +1971,7 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
     let mut scenes = SceneCollection::of(Scene::new("One"));
     scenes.scenes.push(Scene::new("Two"));
     let two = scenes.scenes[1].id.clone();
-    test.recorder().set_scenes(scenes.clone()).unwrap();
+    test.recorder().set_scenes(scenes).unwrap();
     test.tab(cx, Tab::Output);
     let camera = test.app.services.camera.clone();
     assert_eq!(
@@ -1983,10 +1985,10 @@ fn the_virtual_camera_has_a_scene_of_its_own(cx: &mut TestAppContext) {
     assert_eq!(camera.scene(), CameraScene::Own(two));
     assert_eq!(test.active(), "One", "what is recorded stays");
     // A scene that is deleted is not quietly another one.
-    scenes.scenes.truncate(1);
-    test.recorder().set_scenes(scenes).unwrap();
-    // As the page does when it deletes one itself.
-    test.page.update(cx, |page, cx| page.select(None, cx));
+    test.click(cx, &test.tab_of("Two"));
+    test.click(cx, "scene-menu");
+    test.click_last_label(cx, "Delete");
+    assert_eq!(test.scene_names(), ["One"]);
     settle(cx, "the deleted scene", |cx| {
         test.label(cx, "camera-scene").ends_with(": Deleted scene")
     });
