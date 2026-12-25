@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use deck_core::fs::{FsError, save_json};
 use nsh_core::storage::{StorageBackend, StorageChange};
 use nsh_engine::FileStorage;
 
@@ -25,6 +26,9 @@ enum Entries {
 pub(crate) struct ExtensionData {
     storage_dir: PathBuf,
     values: Mutex<Values>,
+    /// Held while the settings are written, which `values` is not: whoever draws them must not
+    /// wait for a disk.
+    writing: Mutex<()>,
     entries: Mutex<Entries>,
 }
 
@@ -33,6 +37,7 @@ impl ExtensionData {
         Self {
             storage_dir: dir.join("nsh"),
             values: Mutex::new(Values::open(dir.join("settings.json"))),
+            writing: Mutex::default(),
             entries: Mutex::new(Entries::Unopened),
         }
     }
@@ -46,9 +51,21 @@ impl ExtensionData {
         lock(&self.values)
     }
 
+    /// Writes the settings if they changed since the last time. Blocks.
+    pub(crate) fn save_settings(&self) -> Result<(), FsError> {
+        let _writing = lock(&self.writing);
+        // Not in the condition below, where the guard would live on.
+        let unsaved = self.values().take_unsaved();
+        if let Some((path, values)) = unsaved {
+            save_json(path, &values).inspect_err(|_| self.values().not_saved())?;
+        }
+        Ok(())
+    }
+
     /// From now on nothing is written. Returns once writes under way are done, so the directory
     /// can be removed and stays so.
     pub(crate) fn discard(&self) {
+        let _writing = lock(&self.writing);
         self.values().detach();
         // Dropping the file storage waits for its writer.
         *lock(&self.entries) = Entries::Discarded;
@@ -99,6 +116,8 @@ mod tests {
         data.values()
             .set(&manifest.settings, "on", Some(json!(true)))
             .unwrap();
+        data.save_settings().unwrap();
+        assert!(dir.join("settings.json").exists());
         assert_eq!(data.load().unwrap()["a"], "secret");
         data.discard();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -108,6 +127,7 @@ mod tests {
         data.values()
             .set(&manifest.settings, "on", Some(json!(false)))
             .unwrap();
+        data.save_settings().unwrap();
         drop(data);
         assert!(!dir.exists());
     }

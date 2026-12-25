@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use deck_core::color::Rgb;
-use deck_core::fs::{FsError, load_json, save_json};
+use deck_core::fs::load_json;
 use deck_core::settings::{SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -211,9 +211,6 @@ pub enum SettingError {
         /// What was expected.
         reason: String,
     },
-    /// The file could not be written.
-    #[error(transparent)]
-    File(#[from] FsError),
 }
 
 /// The values of one extension's settings.
@@ -221,6 +218,8 @@ pub enum SettingError {
 pub(crate) struct Values {
     path: Option<PathBuf>,
     values: BTreeMap<String, Value>,
+    /// Whether the file does not have `values` yet.
+    unsaved: bool,
 }
 
 impl Values {
@@ -235,6 +234,7 @@ impl Values {
         Self {
             path: Some(path),
             values,
+            unsaved: false,
         }
     }
 
@@ -248,6 +248,7 @@ impl Values {
         Self {
             path: None,
             values: BTreeMap::new(),
+            unsaved: false,
         }
     }
 
@@ -273,7 +274,26 @@ impl Values {
             .collect()
     }
 
-    /// Sets `key`, or resets it with `None`. Returns whether that changed anything.
+    /// What has to be written, and where, if anything has to be. It counts as written from now on;
+    /// call [`Self::not_saved`] if that fails.
+    pub(crate) fn take_unsaved(&mut self) -> Option<(PathBuf, BTreeMap<String, Value>)> {
+        if !std::mem::take(&mut self.unsaved) {
+            return None;
+        }
+        Some((self.path.clone()?, self.values.clone()))
+    }
+
+    /// The file does not have the values after all.
+    pub(crate) fn not_saved(&mut self) {
+        self.unsaved = true;
+    }
+
+    /// Whether something waits to be written.
+    pub(crate) fn is_unsaved(&self) -> bool {
+        self.unsaved && self.path.is_some()
+    }
+
+    /// Sets `key`, or resets it with `None`, in memory. Returns whether that changed anything.
     pub(crate) fn set(
         &mut self,
         specs: &[SettingSpec],
@@ -293,17 +313,7 @@ impl Values {
             None => self.values.remove(key),
         };
         let changed = self.value_of(spec) != before;
-        if old.as_ref() != self.values.get(key)
-            && let Some(path) = &self.path
-            && let Err(error) = save_json(path, &self.values)
-        {
-            // What was not kept is not shown as kept.
-            match old {
-                Some(old) => self.values.insert(key.to_owned(), old),
-                None => self.values.remove(key),
-            };
-            return Err(error.into());
-        }
+        self.unsaved |= old.as_ref() != self.values.get(key);
         Ok(changed)
     }
 }
@@ -371,6 +381,10 @@ mod tests {
         let mut values = Values::open(path.clone());
         values.set(&specs, "names", Some(json!(["a"]))).unwrap();
         values.set(&specs, "size", Some(json!(9))).unwrap();
+        assert!(!path.exists(), "writing is up to the caller");
+        let (to, unsaved) = values.take_unsaved().unwrap();
+        deck_core::fs::save_json(to, &unsaved).unwrap();
+        assert!(values.take_unsaved().is_none());
         // A newer version of the extension narrows the range.
         let SettingValue::Number { max, .. } = &mut specs[1].kind else {
             panic!()

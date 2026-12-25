@@ -213,6 +213,12 @@ fn a_panic_of_a_built_in_page_is_an_error(cx: &mut HeadlessAppContext) {
     });
     f.reload();
     f.wait("the start", ExtensionSurface::is_running);
+    // An old error is not the reason any more once the extension is off.
+    f.wait("the error", |s| s.error().is_some());
+    host.disable("fragile").unwrap();
+    f.wait("the other reason", |s| {
+        s.error().is_some_and(|e| e.contains("not enabled"))
+    });
 }
 
 fn it_follows_its_extension_being_disabled_and_enabled(cx: &mut HeadlessAppContext) {
