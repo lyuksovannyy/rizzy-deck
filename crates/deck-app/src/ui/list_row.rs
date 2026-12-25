@@ -22,6 +22,7 @@ pub struct ListRow {
     image: Option<Arc<Path>>,
     emoji: Option<SharedString>,
     title: SharedString,
+    label: Option<SharedString>,
     highlights: Vec<Range<usize>>,
     subtitle: SharedString,
     trailing: Option<AnyElement>,
@@ -49,6 +50,7 @@ impl ListRow {
             image: None,
             emoji: None,
             title: title.into(),
+            label: None,
             highlights: Vec::new(),
             subtitle: SharedString::default(),
             trailing: None,
@@ -85,6 +87,13 @@ impl ListRow {
     /// An emoji in place of the icon.
     pub fn emoji(mut self, emoji: impl Into<SharedString>) -> Self {
         self.emoji = Some(emoji.into());
+        self
+    }
+
+    /// What assistive technology and the tooltip of a compact row say in place of the title, when
+    /// there is more to know.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -196,6 +205,7 @@ impl RenderOnce for ListRow {
         } else {
             tokens.text_secondary
         });
+        let label = self.label.unwrap_or_else(|| self.title.clone());
         let highlight = HighlightStyle {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
@@ -206,7 +216,7 @@ impl RenderOnce for ListRow {
         div()
             .id(self.id)
             .role(self.role)
-            .aria_label(self.title.clone())
+            .aria_label(label.clone())
             .aria_selected(selected)
             .aria_disabled(disabled)
             .when_some(self.position, |this, (index, count)| {
@@ -254,10 +264,9 @@ impl RenderOnce for ListRow {
                 )
             })
             .when(compact, |this| {
-                let title = self.title;
                 this.justify_center()
                     .px_0()
-                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             })
             .when(!compact, |this| {
                 this.child(

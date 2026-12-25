@@ -102,7 +102,8 @@ pub fn register(services: &Services) {
         services.commands.register(
             Command::new(id, format!("Open {}", page.title))
                 .with_category(PAGE_CATEGORY)
-                .with_icon(page.icon),
+                .with_icon(page.icon)
+                .with_keywords(words(page.id).iter().copied()),
             Arc::new(move |_| {
                 send(&requests, Request::OpenPage(page.id.to_owned()));
                 Ok(())
@@ -165,6 +166,14 @@ fn palette_shortcut() -> deck_core::shortcut::Shortcut {
         Platform::Windows | Platform::MacOs => Modifiers::ALT,
     };
     deck_core::shortcut::Shortcut::new(modifiers, Key::Space)
+}
+
+/// More words to find the command of a page by.
+fn words(page: &str) -> &'static [&'static str] {
+    match page {
+        "diagnostics" => &["problems", "errors", "help", "health", "troubleshoot"],
+        _ => &[],
+    }
 }
 
 fn send(requests: &Sender<Request>, request: Request) {

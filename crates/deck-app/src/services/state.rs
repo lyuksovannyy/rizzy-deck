@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// The services, as diagnostics and errors name them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ServiceId {
+    /// The file with the settings.
+    Settings,
     /// Global shortcuts.
     Shortcuts,
     /// The mixer engine.
@@ -36,9 +38,28 @@ pub enum ServiceId {
 }
 
 impl ServiceId {
+    /// All of them, in the order of the Diagnostics page.
+    pub const ALL: [Self; 14] = [
+        Self::Recorder,
+        Self::Capture,
+        Self::VirtualCamera,
+        Self::Audio,
+        Self::Routing,
+        Self::Soundpad,
+        Self::Macros,
+        Self::Input,
+        Self::Windows,
+        Self::Shortcuts,
+        Self::Ai,
+        Self::Discord,
+        Self::Extensions,
+        Self::Settings,
+    ];
+
     /// What it is called in front of the user.
     pub const fn title(self) -> &'static str {
         match self {
+            Self::Settings => "Settings",
             Self::Shortcuts => "Global shortcuts",
             Self::Audio => "Audio mixer",
             Self::Routing => "Virtual audio devices",

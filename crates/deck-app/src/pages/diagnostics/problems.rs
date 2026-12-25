@@ -1,17 +1,15 @@
-//! What does not work, from [`Diagnostics`](crate::services::Diagnostics): the list of the
-//! Diagnostics view, and the row in the sidebar that leads there.
+//! What does not work, from [`Diagnostics`](crate::services::Diagnostics), as rows of the page, and
+//! the count for the sidebar.
 
-use super::editor::home;
-use super::guide::{Advice, copy_button, has_commands, labeled};
-use super::system::Remedy;
-use super::{Shown, View};
 use crate::bridge;
 use crate::pages;
+use crate::pages::shortcuts::{Advice, copy_button, has_commands, home, labeled};
 use crate::services::{
-    Diagnostic, InputSettings, Request, ServiceError, ServiceId, Services, Severity,
+    Condition, Diagnostic, InputSettings, Request, ServiceError, ServiceId, ServiceReport,
+    Services, Severity,
 };
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon};
+use crate::ui::{ICON_GAP, ROW_INSET, SectionHeader, icon};
 use deck_core::command::CommandId;
 use deck_core::settings::Section as _;
 use gpui_kit::base::TestSupportExt as _;
@@ -23,17 +21,18 @@ use std::collections::HashSet;
 
 /// Where a service is looked after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     /// A page, by its id.
     Page(&'static str),
     /// A section of the settings, by its name.
     Settings(&'static str),
 }
 
-fn place(service: ServiceId) -> Option<Place> {
+pub(crate) fn place(service: ServiceId) -> Option<Place> {
     Some(match service {
-        // It is this page.
-        ServiceId::Shortcuts => return None,
+        // They are everywhere.
+        ServiceId::Settings => return None,
+        ServiceId::Shortcuts => Place::Page("shortcuts"),
         ServiceId::Audio => Place::Page("mixer"),
         ServiceId::Routing => Place::Settings(deck_routing::RoutingConfig::NAME),
         ServiceId::Soundpad => Place::Page("soundpad"),
@@ -96,14 +95,27 @@ impl Action {
                 let title = pages::find(id).map_or(*id, |page| page.title);
                 format!("Open {title}")
             }
-            Self::DesktopSettings => Remedy::DesktopSettings.label().into(),
+            Self::DesktopSettings => "Open desktop shortcut settings".into(),
             Self::StartCamera => "Try again".into(),
         }
     }
 }
 
+impl Place {
+    /// What a link to it says.
+    pub fn label(self) -> String {
+        match self {
+            Self::Page(id) => {
+                let title = pages::find(id).map_or(id, |page| page.title);
+                format!("Open {title}")
+            }
+            Self::Settings(_) => "Open settings".to_owned(),
+        }
+    }
+}
+
 /// Opens the page of a service, or its settings.
-fn open(place: Place, cx: &App) {
+pub(crate) fn open(place: Place, cx: &App) {
     let services = Services::global(cx);
     services.request(match place {
         Place::Page(id) => Request::OpenPage(id.into()),
@@ -173,8 +185,8 @@ fn as_text(problem: &Diagnostic) -> String {
     )
 }
 
-/// Everything that is wrong, for whoever helps the user.
-pub(super) fn report(list: &[Diagnostic]) -> String {
+/// Everything that is wrong, and how every service is doing, for whoever helps the user.
+pub(super) fn report(list: &[Diagnostic], services: &[ServiceReport]) -> String {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let mut lines = vec![
         format!(
@@ -187,6 +199,10 @@ pub(super) fn report(list: &[Diagnostic]) -> String {
         .to_owned(),
     ];
     lines.extend(list.iter().map(as_text));
+    lines.extend(services.iter().map(|found| {
+        let condition = found.condition.title().to_lowercase();
+        format!("{}: {condition}. {}", found.service, found.detail)
+    }));
     lines.join("\n")
 }
 
@@ -194,25 +210,12 @@ pub(super) fn report(list: &[Diagnostic]) -> String {
 pub(super) fn render_list(
     list: Vec<Diagnostic>,
     refused: &HashSet<String>,
-    on_command: impl Fn(&CommandId, &mut Window, &mut App) + Clone + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
     let mut rows = Vec::new();
     for (index, (service, problems)) in groups(list).into_iter().enumerate() {
-        let link = place(service).map(|place| {
-            let label = match place {
-                Place::Page(id) => {
-                    let title = pages::find(id).map_or(id, |page| page.title);
-                    format!("Open {title}")
-                }
-                Place::Settings(_) => "Open settings".to_owned(),
-            };
-            header_link(format!("open-{service:?}"), label, move |cx| {
-                open(place, cx)
-            })
-        });
-        rows.push(header(service.title(), link, index > 0).into_any_element());
+        rows.push(header(service.title(), link_to(service), index > 0).into_any_element());
         for (index, problem) in problems.into_iter().enumerate() {
             if index > 0 {
                 let separator = cx.tokens().separator;
@@ -225,10 +228,9 @@ pub(super) fn render_list(
                 );
             }
             let actions = Action::of(&problem, refused).into_iter().map(|action| {
-                let on_command = on_command.clone();
                 labeled(Button::new(action.id()).outline().small(), action.label()).on_click(
-                    move |_, window, cx| match &action {
-                        Action::ShowCommand(id) => on_command(id, window, cx),
+                    move |_, _, cx| match &action {
+                        Action::ShowCommand(id) => pages::shortcuts::show_command(id.clone(), cx),
                         Action::OpenPage(id) => open(Place::Page(id), cx),
                         Action::DesktopSettings => open_desktop_settings(cx),
                         Action::StartCamera => start_camera(cx),
@@ -242,8 +244,61 @@ pub(super) fn render_list(
     rows
 }
 
+/// The link to where a service is looked after.
+fn link_to(service: ServiceId) -> Option<impl IntoElement + use<>> {
+    place(service).map(|place| {
+        header_link(format!("open-{service:?}"), place.label(), move |cx| {
+            open(place, cx)
+        })
+    })
+}
+
+/// A service without a problem to report: whether it works, what for, and where it is.
+pub(super) fn service_row(report: &ServiceReport, cx: &App) -> impl IntoElement + use<> {
+    let tokens = cx.tokens();
+    let (name, color) = match report.condition {
+        Condition::Working => ("circle-check", tokens.accent_text),
+        Condition::Starting => ("loader-circle", tokens.text_tertiary),
+        Condition::Off => ("circle-minus", tokens.text_tertiary),
+        Condition::Limited | Condition::NeedsSetup => ("circle-dashed", tokens.text_secondary),
+    };
+    let title = report.service.title();
+    div()
+        .id(SharedString::from(format!("service-{:?}", report.service)))
+        .role(Role::ListItem)
+        .aria_label(format!(
+            "{title}: {}. {}",
+            report.condition.title(),
+            report.detail
+        ))
+        .test_support()
+        .flex()
+        .items_start()
+        .gap(u(ICON_GAP))
+        .pl(u(ROW_INSET))
+        .pr(u(4.0))
+        .py(u(6.0))
+        .text_size(u(text::BODY))
+        .line_height(u(20.0))
+        .child(div().flex_none().pt(u(2.0)).child(icon(name, 16.0, color)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(title)
+                .child(
+                    div()
+                        .text_color(tokens.text_secondary)
+                        .child(report.detail.clone()),
+                ),
+        )
+        .children(link_to(report.service).map(|link| div().flex_none().child(link)))
+}
+
 /// A [`SectionHeader`] with something at its right end.
-pub(super) fn header(
+pub(crate) fn header(
     title: impl Into<SharedString>,
     trailing: Option<impl IntoElement>,
     spaced: bool,
@@ -262,7 +317,7 @@ pub(super) fn header(
 }
 
 /// A link for a [`header`]: as quiet as the header, with an arrow that says that it leads away.
-pub(super) fn header_link(
+pub(crate) fn header_link(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     on_click: impl Fn(&mut App) + 'static,
@@ -321,7 +376,7 @@ fn split(problem: &Diagnostic) -> (String, Option<String>) {
 
 /// One problem: how bad it is, what it is, how to fix it. `named` says which service has it, where
 /// no header does.
-pub(super) fn row(
+pub(crate) fn row(
     problem: &Diagnostic,
     named: bool,
     actions: Vec<Button>,
@@ -397,12 +452,11 @@ pub(super) fn row(
         .children(copy.map(|copy| copy.mr(u(4.0))))
 }
 
-/// Follows the problems for the sidebar.
+/// Counts the problems for the sidebar.
 pub struct Indicator {
     problems: usize,
     has_error: bool,
     _changes: Task<()>,
-    _view: Subscription,
 }
 
 impl Indicator {
@@ -416,7 +470,6 @@ impl Indicator {
                 this.count(cx);
                 cx.notify();
             }),
-            _view: cx.observe_global::<Shown>(|_, cx| cx.notify()),
         };
         this.count(cx);
         this
@@ -429,40 +482,19 @@ impl Indicator {
         self.has_error = list.iter().any(|found| found.severity == Severity::Error);
     }
 
-    /// Whether the Shortcuts page shows the Diagnostics view, so that [`Self::row`] is the one to
-    /// mark in the sidebar while that page is open. Without a problem there is no such row.
-    pub fn is_open(&self, cx: &App) -> bool {
-        self.problems > 0
-            && (cx.try_global::<Shown>()).is_some_and(|shown| shown.0 == View::Diagnostics)
+    /// How many things are wrong.
+    pub fn problems(&self) -> usize {
+        self.problems
     }
 
-    /// The row that opens the Diagnostics view, if something is wrong.
-    pub fn row(&self, compact: bool, cx: &App) -> Option<ListRow> {
-        let title = match self.problems {
-            0 => return None,
-            1 => "1 problem".to_owned(),
-            count => format!("{count} problems"),
-        };
-        let name = if self.has_error {
-            "circle-alert"
-        } else {
-            "triangle-alert"
-        };
-        Some(
-            ListRow::new("problems", title)
-                .icon(name)
-                .icon_color(self.has_error.then(|| cx.tokens().danger))
-                .height(32.0)
-                .compact(compact)
-                .role(Role::Button)
-                .tab_stop()
-                .on_click(|_, _, cx| super::open_diagnostics(cx)),
-        )
+    /// Whether a service does not work at all.
+    pub fn has_error(&self) -> bool {
+        self.has_error
     }
 }
 
 /// The services that could not start.
-pub(super) fn failures(cx: &App) -> Vec<Diagnostic> {
+pub(crate) fn failures(cx: &App) -> Vec<Diagnostic> {
     let list = Services::global(cx).diagnostics.list();
     list.into_iter()
         .filter(|found| found.severity == Severity::Error)
@@ -470,7 +502,7 @@ pub(super) fn failures(cx: &App) -> Vec<Diagnostic> {
 }
 
 /// The service's failure as a problem, for a state that has not reached the diagnostics.
-pub(super) fn from_failure(error: &ServiceError) -> Option<Diagnostic> {
+pub(crate) fn from_failure(error: &ServiceError) -> Option<Diagnostic> {
     let ServiceError::Unavailable {
         service,
         problem,
@@ -547,6 +579,7 @@ mod tests {
             ServiceId::Macros,
             ServiceId::Ai,
             ServiceId::Extensions,
+            ServiceId::Shortcuts,
         ];
         for service in known {
             assert!(
@@ -576,8 +609,15 @@ mod tests {
     fn a_report_has_the_fix() {
         let problem =
             Diagnostic::warning(ServiceId::Audio, "x", "no device").with_fix("Plug it in.");
-        let report = report(&[problem]);
+        let works = ServiceReport {
+            service: ServiceId::Macros,
+            condition: Condition::Working,
+            detail: "Macros can be recorded and run.".into(),
+        };
+        let report = report(&[problem], &[works]);
         assert!(report.starts_with("rizzy-deck "));
-        assert!(report.ends_with("[warning] Audio mixer: No device.\n  Plug it in."));
+        let expected = "[warning] Audio mixer: No device.\n  Plug it in.\nMacros: working. \
+                        Macros can be recorded and run.";
+        assert!(report.ends_with(expected), "{report}");
     }
 }

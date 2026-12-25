@@ -1,41 +1,37 @@
-//! Global shortcuts: which keys do what, from any application; and what does not work.
+//! Global shortcuts: which keys do what, from any application.
 //!
-//! The page has two views. **Shortcuts** lists every command with its keys, then the shortcuts that
-//! macros, sounds and voices have, which are set on their own pages. **Diagnostics** lists what
-//! [`Diagnostics`](crate::services::Diagnostics) knows of every service; [`Indicator`] leads there
-//! from the sidebar, and the command [`OPEN_DIAGNOSTICS`] from anywhere. [`Welcome`] greets new
-//! users in the main window.
+//! The page lists every command with its keys, then the shortcuts that macros, sounds and voices
+//! have, which are set on their own pages. [`Welcome`] greets new users in the main window.
 
 mod editor;
 mod guide;
 mod health;
-mod problems;
 mod system;
 mod welcome;
 
-pub use problems::Indicator;
+pub(crate) use editor::home;
+pub(crate) use guide::{Advice, copy_button, has_commands, labeled};
 pub(crate) use welcome::{Done as WelcomeDone, close as close_welcome, is_due as welcome_is_due};
 pub use welcome::{Welcome, WelcomeSettings, greet};
 
 use super::Page;
+use super::diagnostics::{from_failure, header, header_link, row};
 use crate::bridge;
 use crate::commands::PAGE_CATEGORY;
 use crate::mod_key;
 use crate::services::{
-    BindingFailure, BindingHealth, BindingId, BindingInfo, Diagnostic, Keybindings, Level, Notice,
-    Request, ServiceError, ServiceId, Services, Severity,
+    BindingHealth, BindingId, BindingInfo, Keybindings, Level, Notice, Request, ServiceError,
+    ServiceId, Services,
 };
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{
-    EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, Segmented, ShortcutField, icon,
-};
-use deck_core::command::{Command, CommandId, Invocation};
+use crate::ui::{EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, ShortcutField, icon};
+use deck_core::command::{Command, CommandId};
 use deck_core::paths::HOME_ENV;
 use deck_core::platform::Platform;
 use deck_core::settings::Section as _;
 use deck_core::shortcut::Shortcut;
-use deck_hotkeys::{BindingState, HotkeyStatus};
+use deck_hotkeys::HotkeyStatus;
 use deck_palette::PaletteSettings;
 use editor::{Editor, EditorEvent};
 use gpui_kit::base::TestSupportExt as _;
@@ -47,14 +43,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use guide::{Advice, labeled};
-use problems::{header, header_link};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
 use system::{Remedy, Situation, State};
-
-/// The command that opens the Diagnostics view.
-pub const OPEN_DIAGNOSTICS: &str = "diagnostics.open";
 
 /// The width of the page, in design pixels, below which the controls take less room.
 const NARROW_BELOW: f32 = 480.0;
@@ -71,31 +61,15 @@ actions!(
     ]
 );
 
-/// What the page shows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum View {
-    /// The shortcuts.
-    #[default]
-    Shortcuts,
-    /// What does not work.
-    Diagnostics,
-}
-
-/// The view that was asked for before the page existed to show it.
+/// The command whose row was asked for, until the page shows it.
 #[derive(Default)]
-struct Target(Option<View>);
+struct Target(Option<CommandId>);
 
 impl Global for Target {}
 
-/// The view that the page shows, for the sidebar.
-#[derive(Default)]
-struct Shown(View);
-
-impl Global for Shown {}
-
-/// Opens the page at the Diagnostics view.
-pub fn open_diagnostics(cx: &mut App) {
-    cx.set_global(Target(Some(View::Diagnostics)));
+/// Opens the page at the row of a command.
+pub(crate) fn show_command(id: CommandId, cx: &mut App) {
+    cx.set_global(Target(Some(id)));
     Services::global(cx).request(Request::OpenPage(ShortcutsPage::ID.into()));
 }
 
@@ -109,13 +83,11 @@ struct Snapshot {
 
 /// The page's view.
 pub struct ShortcutsPage {
-    view: View,
     search: Entity<InputState>,
     only_bound: bool,
     commands: Vec<(Command, Option<Shortcut>)>,
     editors: HashMap<CommandId, Entity<Editor>>,
     snapshot: Option<Snapshot>,
-    problems: Vec<Diagnostic>,
     /// Whether the panel about the system is unfolded; until the user decides, when nothing works.
     unfolded: Option<bool>,
     /// Asks whether to reset everything, and has the keyboard then.
@@ -137,7 +109,6 @@ impl Page for ShortcutsPage {
 
     fn install(cx: &mut App) {
         cx.default_global::<Target>();
-        cx.default_global::<Shown>();
         // Those of the inner context beat the keys of a text field.
         for context in ["Shortcuts", "Shortcuts > Input"] {
             cx.bind_keys([
@@ -148,20 +119,6 @@ impl Page for ShortcutsPage {
         }
         let services = Services::global(cx).clone();
         services.register_section::<WelcomeSettings>();
-        // A handler has no access to GPUI, so the message goes over a channel of its own.
-        let (asked, requests) = deck_core::flume::unbounded();
-        bridge::deliver_to_app(requests, cx, |_: Vec<()>, cx| open_diagnostics(cx)).detach();
-        services.commands.register(
-            Command::new(OPEN_DIAGNOSTICS, "Open Diagnostics")
-                .with_category(PAGE_CATEGORY)
-                .with_icon("stethoscope")
-                .with_keywords(["problems", "errors", "help", "health", "troubleshoot"]),
-            Arc::new(move |_: &Invocation| {
-                // Fails only while quitting.
-                let _ = asked.send(());
-                Ok(())
-            }),
-        );
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -175,8 +132,6 @@ impl Page for ShortcutsPage {
             }
         })
         .detach();
-        cx.observe_global_in::<Target>(window, |this, _, cx| this.go_to_target(cx))
-            .detach();
         let follow = vec![
             bridge::deliver(
                 services.shortcuts.subscribe(),
@@ -206,23 +161,13 @@ impl Page for ShortcutsPage {
                     this.look(cx);
                 }
             }),
-            bridge::deliver(
-                services.diagnostics.subscribe(),
-                cx,
-                |this: &mut Self, _, cx| {
-                    this.problems = Services::global(cx).diagnostics.list();
-                    cx.notify();
-                },
-            ),
         ];
         let mut this = Self {
-            view: View::default(),
             search,
             only_bound: false,
             commands: Vec::new(),
             editors: HashMap::new(),
             snapshot: None,
-            problems: services.diagnostics.list(),
             unfolded: None,
             resetting: None,
             remedy_error: None,
@@ -232,16 +177,20 @@ impl Page for ShortcutsPage {
             looking: None,
             _follow: follow,
         };
-        cx.set_global(Shown(this.view));
         this.look(cx);
-        this.go_to_target(cx);
         this
     }
 
-    fn shown(&mut self, visible: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn shown(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if visible {
             // The user may have come back from allowing something, which nothing announces.
             self.look(cx);
+            if let Some(id) = std::mem::take(cx.default_global::<Target>()).0 {
+                // After the window has given the page the keyboard, which goes on to the row.
+                cx.defer_in(window, move |this, window, cx| {
+                    this.go_to_command(&id, window, cx);
+                });
+            }
         }
     }
 
@@ -251,21 +200,6 @@ impl Page for ShortcutsPage {
 }
 
 impl ShortcutsPage {
-    /// The view shown.
-    pub fn view(&self) -> View {
-        self.view
-    }
-
-    /// Changes the view.
-    pub fn show(&mut self, view: View, cx: &mut Context<Self>) {
-        if self.view != view {
-            self.view = view;
-            cx.set_global(Shown(view));
-            self.scroll.set_offset(point(px(0.0), px(0.0)));
-            cx.notify();
-        }
-    }
-
     /// Unfolds or folds the panel about this system.
     pub fn unfold(&mut self, unfolded: bool, cx: &mut Context<Self>) {
         self.unfolded = Some(unfolded);
@@ -282,13 +216,6 @@ impl ShortcutsPage {
     /// Whether the system has been asked how the shortcuts are doing.
     pub fn is_ready(&self) -> bool {
         self.snapshot.is_some()
-    }
-
-    fn go_to_target(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = cx.try_global::<Target>().and_then(|target| target.0) {
-            cx.set_global(Target(None));
-            self.show(view, cx);
-        }
     }
 
     /// Reads the shortcuts again: at once what the user chose, and in the background how that is
@@ -392,13 +319,12 @@ impl ShortcutsPage {
         editor
     }
 
-    /// Goes to the row of a command, wherever the page is now.
+    /// Goes to the row of a command.
     fn go_to_command(&mut self, id: &CommandId, window: &mut Window, cx: &mut Context<Self>) {
         let found = self.commands.iter().find(|(command, _)| command.id == *id);
         let Some((command, shortcut)) = found.cloned() else {
             return;
         };
-        self.show(View::Shortcuts, cx);
         self.only_bound = false;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -408,10 +334,6 @@ impl ShortcutsPage {
 
     /// Moves the keyboard from field to field, and between the first one and the search field.
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view != View::Shortcuts {
-            cx.propagate();
-            return;
-        }
         let in_search = self.search.focus_handle(cx).contains_focused(window, cx);
         let current = self.shown.iter().position(|(id, _)| {
             let editor = self.editors.get(id);
@@ -498,8 +420,8 @@ impl ShortcutsPage {
         let status = match &snapshot.status {
             Ok(status) => status,
             Err(error) => {
-                if let Some(problem) = problems::from_failure(error) {
-                    let row = problems::row(&problem, false, Vec::new(), window, cx);
+                if let Some(problem) = from_failure(error) {
+                    let row = row(&problem, false, Vec::new(), window, cx);
                     return Some(section("unavailable", row, cx).into_any_element());
                 }
                 let tokens = cx.tokens();
@@ -755,34 +677,6 @@ impl ShortcutsPage {
         .into_any_element()
     }
 
-    fn render_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.problems.is_empty() {
-            return EmptyState::new(
-                "circle-check",
-                "No problems found",
-                "When something is missing, such as a permission or a program, it is listed here \
-                 with the way to fix it.",
-            )
-            .into_any_element();
-        }
-        let page = cx.weak_entity();
-        let show = move |id: &CommandId, window: &mut Window, cx: &mut App| {
-            // Fails only while the window is being closed.
-            let _ = page.update(cx, |page, cx| page.go_to_command(id, window, cx));
-        };
-        // Those that the user can set in the desktop's settings.
-        let refused: HashSet<String> = (self.snapshot.iter())
-            .filter_map(|snapshot| snapshot.status.as_ref().ok())
-            .flat_map(|system| {
-                let failed = (system.bindings.iter()).filter(|it| it.state == BindingState::Failed);
-                failed.filter(|binding| BindingFailure::of(binding, system).desktop_settings)
-            })
-            .map(|binding| binding.id.clone())
-            .collect();
-        let rows = problems::render_list(self.problems.clone(), &refused, show, window, cx);
-        self.scrolled("diagnostics-list", rows)
-    }
-
     fn scrolled(&self, id: &'static str, rows: Vec<AnyElement>) -> AnyElement {
         div()
             .size_full()
@@ -804,94 +698,40 @@ impl ShortcutsPage {
     }
 
     fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let serious = (self.problems.iter())
-            .filter(|problem| problem.severity >= Severity::Warning)
-            .count();
-        let diagnostics = match serious {
-            0 => "Diagnostics".to_owned(),
-            count => format!("Diagnostics ({count})"),
-        };
-        let page = cx.entity();
-        let views = Segmented::new(
-            "views",
-            "View",
-            vec!["Shortcuts".into(), diagnostics.into()],
-            Some(self.view as usize),
-        )
-        .on_change(move |index, _, cx| {
-            let view = if index == 0 {
-                View::Shortcuts
-            } else {
-                View::Diagnostics
-            };
-            page.update(cx, |page, cx| page.show(view, cx));
-        });
-        let tools = match self.view {
-            View::Shortcuts => {
-                let any_chosen = Services::global(cx)
-                    .shortcuts
-                    .commands()
-                    .iter()
-                    .any(|(_, _, is_chosen)| *is_chosen);
-                let only_bound = Checkbox::new("only-bound")
-                    .label("Only with a shortcut")
-                    .text_size(u(text::BODY))
-                    .checked(self.only_bound)
-                    .on_change(cx.listener(|this, on: &bool, window, cx| {
-                        // A click leaves the keyboard where it is, and a row that has it would stay
-                        // whether or not it has a shortcut.
-                        let mut editors = this.editors.values();
-                        if editors.any(|editor| editor.read(cx).has_focus(window, cx)) {
-                            this.focus.focus(window, cx);
-                        }
-                        this.show_only_bound(*on, cx);
-                    }));
-                let reset = labeled(Button::new("reset-all").ghost().small(), "Reset all")
-                    .disabled(!any_chosen)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let focus = cx.focus_handle();
-                        focus.focus(window, cx);
-                        this.resetting = Some(focus);
-                        cx.notify();
-                    }));
-                vec![only_bound.into_any_element(), reset.into_any_element()]
-            }
-            View::Diagnostics if self.problems.is_empty() => Vec::new(),
-            View::Diagnostics => {
-                let problems = self.problems.clone();
-                let copy = labeled(Button::new("copy-report").ghost().small(), "Copy all")
-                    .on_click(move |_, _, cx| {
-                        let report = problems::report(&problems);
-                        cx.write_to_clipboard(ClipboardItem::new_string(report));
-                        Services::global(cx).notify.info("Diagnostics copied", "");
-                    });
-                vec![copy.into_any_element()]
-            }
-        };
+        let any_chosen = Services::global(cx)
+            .shortcuts
+            .commands()
+            .iter()
+            .any(|(_, _, is_chosen)| *is_chosen);
+        let only_bound = Checkbox::new("only-bound")
+            .label("Only with a shortcut")
+            .text_size(u(text::BODY))
+            .checked(self.only_bound)
+            .on_change(cx.listener(|this, on: &bool, window, cx| {
+                // A click leaves the keyboard where it is, and a row that has it would stay
+                // whether or not it has a shortcut.
+                let mut editors = this.editors.values();
+                if editors.any(|editor| editor.read(cx).has_focus(window, cx)) {
+                    this.focus.focus(window, cx);
+                }
+                this.show_only_bound(*on, cx);
+            }));
+        let reset = labeled(Button::new("reset-all").ghost().small(), "Reset all")
+            .disabled(!any_chosen)
+            .on_click(cx.listener(|this, _, window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                this.resetting = Some(focus);
+                cx.notify();
+            }));
         div()
             .w_full()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_x(u(12.0))
-            .gap_y(u(8.0))
-            .child(views)
-            .child(
-                div()
-                    .flex()
-                    .flex_grow_1()
-                    .items_center()
-                    .gap(u(12.0))
-                    .map(|this| {
-                        // On a line of their own they take all of it.
-                        if narrow && self.view == View::Shortcuts {
-                            this.justify_between()
-                        } else {
-                            this.justify_end()
-                        }
-                    })
-                    .children(tools),
-            )
+            .gap(u(12.0))
+            .when(narrow, |this| this.justify_between())
+            .child(only_bound)
+            .child(reset)
     }
 
     fn render_reset(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1045,31 +885,18 @@ impl Render for ShortcutsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = is_narrow(window);
         let (color, hint) = (cx.tokens().text, cx.tokens().text_tertiary);
-        let content = match self.view {
-            View::Shortcuts => self.render_shortcuts(window, cx),
-            View::Diagnostics => {
-                self.shown.clear();
-                self.render_diagnostics(window, cx)
-            }
-        };
-        let search = (self.view == View::Shortcuts).then(|| {
-            div().w(u(240.0)).min_w(u(120.0)).child(
-                Input::new(&self.search)
-                    .id("shortcuts-search")
-                    .aria_label("Search shortcuts")
-                    .cleanable(true)
-                    .text_size(u(text::BODY))
-                    .prefix(icon("search", 14.0, hint)),
-            )
-        });
-        let reset = (self.view == View::Shortcuts)
-            .then(|| self.render_reset(cx))
-            .flatten();
-        let title = match self.view {
-            View::Shortcuts => Self::TITLE,
-            View::Diagnostics => "Diagnostics",
-        };
-        let scaffold = PageScaffold::new(title)
+        let content = self.render_shortcuts(window, cx);
+        let search = div().w(u(240.0)).min_w(u(120.0)).child(
+            Input::new(&self.search)
+                .id("shortcuts-search")
+                .aria_label("Search shortcuts")
+                .cleanable(true)
+                .text_size(u(text::BODY))
+                .prefix(icon("search", 14.0, hint)),
+        );
+        let reset = self.render_reset(cx);
+        let scaffold = PageScaffold::new(Self::TITLE)
+            .action(search)
             .toolbar(self.render_toolbar(narrow, cx))
             .content(
                 div()
@@ -1083,7 +910,6 @@ impl Render for ShortcutsPage {
             .key_context("Shortcuts")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Search, window, cx| {
-                this.show(View::Shortcuts, cx);
                 this.search
                     .update(cx, |search, cx| search.focus(window, cx));
             }))
@@ -1094,10 +920,7 @@ impl Render for ShortcutsPage {
             .size_full()
             .text_size(u(text::BODY))
             .text_color(color)
-            .child(match search {
-                Some(search) => scaffold.action(search),
-                None => scaffold,
-            })
+            .child(scaffold)
     }
 }
 

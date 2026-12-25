@@ -285,6 +285,11 @@ impl Media {
         });
     }
 
+    /// Whether screens, windows and cameras can be listed and opened, and if not, why.
+    pub fn capture_status(&self) -> Result<(), ServiceError> {
+        self.0.capture.get().map(|_| ())
+    }
+
     /// The Discord call, its people and their sources.
     pub fn discord(&self) -> &Discord {
         &self.0.discord

@@ -31,8 +31,10 @@ mod lifecycle;
 mod macros;
 mod media;
 mod notify;
+mod overview;
 mod recorder;
 mod routing;
+mod saving;
 mod shortcuts;
 mod soundpad;
 mod state;
@@ -60,6 +62,7 @@ pub use media::{
     MediaSource, Stream, Subscription, VideoSource,
 };
 pub use notify::{Level, Notice, Notifier};
+pub use overview::{Condition, ServiceReport};
 pub use recorder::{Recorder, ffmpeg_command};
 pub use routing::{Routing, RoutingServiceError};
 pub use shortcuts::{
@@ -71,7 +74,6 @@ pub(crate) use state::sentence;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
-use crate::bridge;
 use crate::cli::RemoteCommand;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation};
@@ -79,13 +81,11 @@ use deck_core::flume::{self, Receiver, Sender};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingsStore};
 use deck_palette::PaletteDeps;
-use gpui_kit::{App, AppContext as _, Global, Task};
+use gpui_kit::{App, Global};
 use state::lock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How long the settings must rest before they are written, so that dragging a slider writes once.
-const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How long the start waits for one service before it goes on with the next.
 const START_LIMIT: Duration = Duration::from_secs(20);
 
@@ -257,7 +257,7 @@ impl Services {
 
     /// Makes these the services of the application and starts saving the settings.
     pub fn install(self, cx: &mut App) {
-        save_when_settled(&self.settings, cx);
+        saving::follow(&self, cx);
         cx.set_global(self);
     }
 
@@ -464,7 +464,7 @@ impl Services {
 
     /// Writes changed settings now instead of shortly after.
     pub fn save_settings(&self) {
-        save(&self.settings);
+        saving::save(self);
     }
 
     /// The service whose state changed, that is, whether its handle works. Read the handle again
@@ -561,76 +561,9 @@ fn register_microphone(services: &Services) {
     register("microphone.unmute", "Unmute Microphone", "mic", Some(false));
 }
 
-/// The pending write, restarted by every change.
-struct Saver {
-    _pending: Option<Task<()>>,
-}
-
-fn save_when_settled(settings: &SettingsStore, cx: &mut App) {
-    let changes = settings.subscribe();
-    let store = settings.clone();
-    let saver = cx.new(|cx| {
-        bridge::deliver(changes, cx, move |saver: &mut Saver, _, cx| {
-            let store = store.clone();
-            let timer = cx.background_executor().timer(SAVE_DELAY);
-            saver._pending = Some(cx.background_spawn(async move {
-                timer.await;
-                save(&store);
-            }));
-        })
-        .detach();
-        Saver { _pending: None }
-    });
-    let store = settings.clone();
-    cx.on_app_quit(move |_| {
-        // Also keeps the entity alive for as long as the application.
-        let _ = &saver;
-        save(&store);
-        async {}
-    })
-    .detach();
-}
-
-fn save(store: &SettingsStore) {
-    if store.is_dirty()
-        && let Err(error) = store.save()
-    {
-        log::error!("the settings could not be saved: {error}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_core::settings::General;
-    use gpui_kit::TestAppContext;
-
-    #[gpui_kit::test]
-    fn settings_are_saved_once_they_settle(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_root(dir.path());
-        paths.create_all().unwrap();
-        let store = SettingsStore::open(&paths).unwrap();
-        let (services, _requests) = Services::new(paths, store.clone());
-        cx.update(|cx| services.install(cx));
-
-        store
-            .update::<General>(|general| general.close_to_tray = !general.close_to_tray)
-            .unwrap();
-        cx.run_until_parked();
-        assert!(store.is_dirty());
-        cx.executor().advance_clock(SAVE_DELAY / 2);
-        store
-            .update::<General>(|general| general.start_minimized = !general.start_minimized)
-            .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(SAVE_DELAY * 3 / 4);
-        cx.run_until_parked();
-        assert!(store.is_dirty(), "a change restarts the delay");
-        cx.executor().advance_clock(SAVE_DELAY);
-        cx.run_until_parked();
-        assert!(!store.is_dirty());
-    }
 
     #[test]
     fn knows_the_defaults() {
