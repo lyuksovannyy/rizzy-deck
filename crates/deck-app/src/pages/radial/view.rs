@@ -1,7 +1,7 @@
 //! How the page looks.
 
 use super::choices;
-use super::ring::{self, Look, Motion, Part, symbol};
+use super::ring::{self, Face, Look, Motion, Part, symbol};
 use super::{COLUMNS, Field, Panel, RadialPage, arguments_form, next_choice, page_name, size_of};
 use crate::pages::Page as _;
 use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
@@ -440,7 +440,8 @@ impl RadialPage {
         } else if self.pointer.is_some() {
             self.hovered.filter(is_usable)
         } else {
-            self.slot.filter(|_| self.item().is_some())
+            // The highlight of an open menu is never on what cannot be picked.
+            self.slot.filter(is_usable)
         };
         let pointed = Pointed {
             slot: highlighted,
@@ -460,15 +461,15 @@ impl RadialPage {
             window,
             cx,
         );
-        let look = Look {
-            page: index,
+        let face = Face::of(&mut self.face.borrow_mut(), &shown, index, cx);
+        let look = face.map(|face| Look {
+            face,
             highlighted,
             selected: target.or(self.slot.filter(|_| self.slot != highlighted)),
             hovered: self.hovered,
             is_center_selected: self.is_center,
             is_editor: true,
-            menu: shown.clone(),
-        };
+        });
         let gap = RING_GAP * appearance.item_size / Appearance::default().item_size;
         let half = ring::disc(&appearance) + gap;
         let accent = cx.tokens().accent;
@@ -579,7 +580,7 @@ impl RadialPage {
                     this.drop_on_slot(&item.id, slot, cx);
                 }
             }))
-            .child({
+            .children(look.map(|look| {
                 // With its shadow the ring is larger than what is laid out.
                 let out = px((ring::reach(&appearance) - half + 1.0) as f32);
                 div().absolute().left(-out).top(-out).child(ring::ring(
@@ -588,7 +589,7 @@ impl RadialPage {
                     shapes,
                     cx,
                 ))
-            })
+            }))
             .children(options)
     }
 

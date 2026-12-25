@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 type Done = Result<(), Box<dyn Error>>;
 
+/// How long a frame of a fast screen is shown.
+const FRAME: Duration = Duration::from_millis(8);
 const PICTURE: Size<Pixels> = size(px(380.0), px(404.0));
 
 const ITEMS: [(&str, &str); 9] = [
@@ -48,6 +50,8 @@ const ITEMS: [(&str, &str); 9] = [
 enum Step {
     /// The pointer goes there: this many degrees clockwise from the top, and this far.
     To(f64, f64),
+    /// The same, in the frame after the last one.
+    Next(f64, f64),
     /// The wheel turns by a notch.
     Wheel,
     /// Time passes, in milliseconds.
@@ -55,7 +59,7 @@ enum Step {
     /// A picture is taken.
     Take(&'static str),
 }
-use Step::{Take, To, Wait, Wheel};
+use Step::{Next, Take, To, Wait, Wheel};
 
 fn menu(slots: usize) -> RadialMenu {
     let item = |(label, icon): (&str, &str)| {
@@ -238,6 +242,10 @@ fn sheet(
     for step in steps {
         match step {
             To(degrees, far) => stage.point(cx, *degrees, *far)?,
+            Next(degrees, far) => {
+                cx.advance_clock(FRAME);
+                stage.point(cx, *degrees, *far)?;
+            }
             Wheel => {
                 stage.tell(cx, SessionEvent::Scrolled(1.0));
                 stage.draw(cx)?;
@@ -330,15 +338,16 @@ fn main() -> Done {
     wear(&mut cx, Accent::Green, false)?;
     let cx = &mut cx;
 
-    // The easing passes these parts of the way at these times of 120 ms: 11, 25, 44 and 120.
+    // The easing passes these parts of the way at these times of 120 ms: 11, 25, 44 and 120. The
+    // first 8 of them have passed in the frame that shows the pick.
     let stage = Stage::new(cx, &menu(8), false, true)?;
     let morph = [
         Take("in the middle"),
-        To(20.0, 34.0),
+        To(20.0, 27.0),
         Take("before the edge of the dead zone"),
-        To(38.0, 48.0),
-        Take("picked: 0 ms"),
-        Wait(11),
+        Next(38.0, 48.0),
+        Take("the frame of the pick: 8 ms"),
+        Wait(3),
         Take("25 %: 11 ms"),
         Wait(14),
         Take("50 %: 25 ms"),
@@ -357,11 +366,11 @@ fn main() -> Done {
         Wait(200),
         Take("on a tile"),
         To(280.0, 24.0),
-        Wait(10),
-        Take("back in the middle: 10 ms"),
-        Wait(20),
-        Take("30 ms"),
-        Wait(70),
+        Wait(8),
+        Take("back in the middle: 8 ms"),
+        Wait(24),
+        Take("32 ms"),
+        Wait(68),
         Take("100 ms"),
     ];
     sheet(cx, &out, "return", stage, &back)?;
@@ -371,8 +380,7 @@ fn main() -> Done {
         To(40.0, 100.0),
         Wait(200),
         Take("resting"),
-        To(80.0, 100.0),
-        Wait(8),
+        Next(80.0, 100.0),
         Take("to the neighbour: 8 ms"),
         Wait(8),
         Take("16 ms"),
@@ -390,8 +398,7 @@ fn main() -> Done {
         To(45.0, 100.0),
         Wait(200),
         Take("resting"),
-        To(180.0, 100.0),
-        Wait(8),
+        Next(180.0, 100.0),
         Take("over an empty slot: 8 ms"),
         Wait(8),
         Take("16 ms"),
@@ -403,6 +410,29 @@ fn main() -> Done {
         Take("110 ms"),
     ];
     sheet(cx, &out, "across", stage, &across)?;
+
+    // As a hand flicks from one tile to the opposite one.
+    let stage = Stage::new(cx, &menu(9), false, true)?;
+    let through = [
+        To(40.0, 60.0),
+        Wait(200),
+        Take("resting on Airhorn"),
+        Next(40.0, 20.0),
+        Take("into the middle: 8 ms"),
+        Next(220.0, 20.0),
+        Take("16 ms"),
+        Next(235.0, 60.0),
+        Take("now to Camera: 0 ms"),
+        Wait(8),
+        Take("8 ms"),
+        Wait(8),
+        Take("16 ms"),
+        Wait(16),
+        Take("32 ms"),
+        Wait(80),
+        Take("landed"),
+    ];
+    sheet(cx, &out, "through", stage, &through)?;
 
     let stage = Stage::new(cx, &menu(9), false, true)?;
     let retarget = [
@@ -431,15 +461,18 @@ fn main() -> Done {
 
     let stage = Stage::new(cx, &menu(8), false, true)?;
     let blocked = [
-        To(180.0, 100.0),
+        To(0.0, 100.0),
         Wait(200),
         Take("on a tile"),
-        To(225.0, 110.0),
-        Wait(24),
-        Take("onto a disabled one: 24 ms"),
+        Next(225.0, 100.0),
+        Take("to a disabled one: 8 ms"),
+        Wait(8),
+        Take("16 ms"),
+        Wait(16),
+        Take("32 ms"),
         Wait(120),
         Take("landed: not picked"),
-        To(135.0, 110.0),
+        To(135.0, 127.0),
         Wait(120),
         Take("over an empty slot"),
     ];
@@ -460,10 +493,37 @@ fn main() -> Done {
     ];
     sheet(cx, &out, "page", stage, &page)?;
 
+    // Every frame of a fast screen, upwards over the texts in the middle.
+    let frames = [
+        Take("in the middle"),
+        Next(0.0, 48.0),
+        Take("8 ms"),
+        Wait(8),
+        Take("16 ms"),
+        Wait(8),
+        Take("24 ms"),
+        Wait(8),
+        Take("32 ms"),
+        Wait(8),
+        Take("40 ms"),
+        Wait(8),
+        Take("48 ms"),
+        Wait(80),
+        Take("landed"),
+    ];
+    for (name, accent) in [("texts", Accent::Purple), ("texts-yellow", Accent::Yellow)] {
+        wear(cx, accent, false)?;
+        let stage = Stage::new(cx, &menu(8), false, true)?;
+        sheet(cx, &out, name, stage, &frames)?;
+    }
+    wear(cx, Accent::Green, false)?;
+    let stage = Stage::new(cx, &menu(1), false, true)?;
+    sheet(cx, &out, "1", stage, &frames)?;
+
     let tour = [
         Take("in the middle"),
-        To(0.0, 60.0),
-        Wait(25),
+        Next(0.0, 60.0),
+        Wait(17),
         Take("50 %"),
         Wait(120),
         Take("on the first"),
@@ -487,14 +547,20 @@ fn main() -> Done {
     let stage = Stage::new(cx, &menu(8), false, true)?;
     let reduced = [
         Take("in the middle"),
-        To(45.0, 100.0),
-        Wait(50),
-        Take("picked: 50 ms"),
-        Wait(60),
-        Take("100 ms"),
-        To(180.0, 100.0),
-        Wait(50),
-        Take("another one: 50 ms"),
+        Next(45.0, 100.0),
+        Take("picked: 8 ms"),
+        Wait(8),
+        Take("16 ms"),
+        Wait(16),
+        Take("24 ms"),
+        Wait(36),
+        Take("60 ms"),
+        Next(180.0, 100.0),
+        Take("another one: 8 ms"),
+        Wait(16),
+        Take("24 ms"),
+        Wait(36),
+        Take("60 ms"),
     ];
     sheet(cx, &out, "reduced-motion", stage, &reduced)?;
 

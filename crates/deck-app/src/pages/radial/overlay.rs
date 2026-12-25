@@ -14,7 +14,7 @@
 //! | Wayland without (GNOME) | a normal window, which the desktop places and may focus |
 //! | X11, Windows, macOS | a popup that is not activated. Clicks do not pass through it. Not run on these yet |
 
-use super::ring::{self, Look, Motion};
+use super::ring::{self, Face, Look, Motion};
 use crate::bridge;
 use crate::services::Services;
 use crate::services::radial::{Aimed, OpenMenu, Placement, RadialNews};
@@ -23,8 +23,9 @@ use crate::theme::Tokens;
 use deck_core::keys::MouseButton as DeckButton;
 use deck_radial::cursor::{Aim, Feel, Frame as Shapes, Shape};
 use deck_radial::geometry::keep_on_screen;
-use deck_radial::{Cursor, Rect, SessionEvent};
+use deck_radial::{Cursor, RadialMenu, Rect, SessionEvent};
 use gpui_kit::*;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a ring takes to appear, and a page to come in.
@@ -361,7 +362,10 @@ fn open_window(
 /// What is in the window.
 pub struct OverlayView {
     session: u64,
-    look: Look,
+    menu: Arc<RadialMenu>,
+    page: usize,
+    /// The texts of that page.
+    face: Option<Arc<Face>>,
     aimed: Aimed,
     shows_cursor: bool,
     /// The moving shape. Made with the first frame, where it already belongs.
@@ -378,15 +382,9 @@ impl OverlayView {
     pub fn of(menu: &OpenMenu, center: Option<gpui_kit::Point<Pixels>>) -> Self {
         Self {
             session: menu.session,
-            look: Look {
-                menu: menu.menu.clone(),
-                page: menu.page,
-                highlighted: menu.aimed.highlighted,
-                selected: None,
-                hovered: None,
-                is_center_selected: false,
-                is_editor: false,
-            },
+            menu: menu.menu.clone(),
+            page: menu.page,
+            face: None,
             aimed: menu.aimed,
             shows_cursor: menu.shows_cursor,
             cursor: None,
@@ -399,7 +397,7 @@ impl OverlayView {
 
     /// The page that is shown, and the highlighted slot.
     pub fn state(&self) -> (usize, Option<usize>) {
-        (self.look.page, self.look.highlighted)
+        (self.page, self.aimed.highlighted)
     }
 
     /// The moving shape at this time, if there is one to see.
@@ -414,13 +412,13 @@ impl OverlayView {
             self.turn(*index, *direction, cx);
         }
         // A page that was turned meanwhile is in the news behind this one.
-        if aimed.page == self.look.page {
+        if aimed.page == self.page {
             self.aim(aimed, cx);
         }
     }
 
     fn turn(&mut self, page: usize, direction: i8, cx: &mut Context<Self>) {
-        self.look.page = page;
+        self.page = page;
         self.direction = direction;
         self.turns += 1;
         cx.notify();
@@ -428,7 +426,6 @@ impl OverlayView {
 
     fn aim(&mut self, aimed: Aimed, cx: &mut Context<Self>) {
         if aimed.session == self.session && aimed != self.aimed {
-            self.look.highlighted = aimed.highlighted;
             self.aimed = aimed;
             cx.notify();
         }
@@ -436,7 +433,7 @@ impl OverlayView {
 
     /// Shows what the pointer means, on a page that may have come from `direction`.
     pub fn show(&mut self, aimed: Aimed, direction: i8, cx: &mut Context<Self>) {
-        if aimed.page != self.look.page {
+        if aimed.page != self.page {
             self.turn(aimed.page, direction, cx);
         }
         self.aim(aimed, cx);
@@ -444,12 +441,11 @@ impl OverlayView {
 
     /// The moving shape as it is now.
     fn shapes(&mut self, window: &Window, cx: &App) -> Option<Shapes> {
-        let menu = &self.look.menu;
-        let page = menu.pages.get(self.look.page)?;
-        let stage = ring::stage(&menu.appearance, page, cx);
-        let is_here = self.aimed.page == self.look.page;
+        let page = self.menu.pages.get(self.page)?;
+        let stage = ring::stage(&self.menu.appearance, page, cx);
+        let is_here = self.aimed.page == self.page;
         let aim = Aim {
-            slot: self.look.highlighted.filter(|_| is_here),
+            slot: self.aimed.highlighted.filter(|_| is_here),
             pointer: Some(self.aimed.pointer),
             is_blocked: self.aimed.is_blocked,
         };
@@ -520,11 +516,21 @@ fn notches(delta: &ScrollDelta) -> f64 {
 
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(shapes) = self.shapes(window, cx) else {
+        let shapes = self.shapes(window, cx);
+        let face = Face::of(&mut self.face, &self.menu, self.page, cx);
+        let Some((shapes, face)) = shapes.zip(face) else {
             return div().into_any_element();
         };
-        let (look, direction) = (self.look.clone(), self.direction);
-        let half = px(ring::reach(&look.menu.appearance) as f32);
+        let direction = self.direction;
+        let look = Look {
+            face,
+            highlighted: self.aimed.highlighted,
+            selected: None,
+            hovered: None,
+            is_center_selected: false,
+            is_editor: false,
+        };
+        let half = px(ring::reach(&self.menu.appearance) as f32);
         let corner = self.center(window) - point(half, half);
         let place = div()
             .absolute()

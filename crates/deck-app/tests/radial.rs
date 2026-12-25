@@ -1034,7 +1034,7 @@ fn the_cursor_becomes_the_highlight(cx: &mut TestAppContext) {
     moved(&mut hand, 100.0, -80.0, None);
     let dimmed = later(hand.cx, 150).unwrap();
     assert_eq!(dimmed.landed, 0.0);
-    assert!(dimmed.tint[3] < 1.0);
+    assert!(dimmed.tint[1] < circle.tint[1] && dimmed.tint[3] == 1.0);
 
     // What is picked is what is meant, however far the shape is.
     moved(&mut hand, -80.0, -90.0, Some(0));
@@ -1090,7 +1090,7 @@ fn the_cursor_can_be_off_and_motion_reduced(cx: &mut TestAppContext) {
     mouse.send(PointerEvent::Moved(Point::new(0.0, -90.0)));
     on(&mut hand, 0);
     // In its place from the start, and only its color comes.
-    let half = later(hand.cx, 50).unwrap();
+    let half = later(hand.cx, 20).unwrap();
     assert_eq!((half.landed, half.angle), (1.0, first.angle));
     assert!(half.tint[3] > 0.0 && half.tint[3] < 1.0);
     app.services.radial.cancel().unwrap();
@@ -1162,7 +1162,7 @@ fn the_ring_of_the_editor_shows_the_same(cx: &mut TestAppContext) {
     // The command of this one does not exist.
     point(&mut hand, 125.0, 0.0);
     let dimmed = shape(&mut hand, 200).unwrap();
-    assert!(dimmed.landed == 0.0 && dimmed.tint[3] < 1.0);
+    assert!(dimmed.landed == 0.0 && dimmed.tint[1] < circle.tint[1]);
     // Away from the ring, the highlight is on what is selected.
     hand.click_nth("slot", 4);
     point(&mut hand, 0.0, -125.0);
@@ -1170,4 +1170,9 @@ fn the_ring_of_the_editor_shows_the_same(cx: &mut TestAppContext) {
     point(&mut hand, 0.0, -600.0);
     let selected = shape(&mut hand, 200).unwrap();
     assert!((selected.angle - std::f64::consts::PI).abs() < 1e-9);
+    // Unless that cannot be picked: it only gets an outline, as the open menu never highlights it.
+    hand.click_nth("slot", 2);
+    point(&mut hand, 0.0, -600.0);
+    assert_eq!(hand.see(|editor| editor.slot()), Some(2));
+    assert_eq!(shape(&mut hand, 200), None);
 }

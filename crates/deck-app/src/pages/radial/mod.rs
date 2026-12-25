@@ -110,6 +110,8 @@ pub struct RadialPage {
     pointer: Option<Point>,
     /// The highlight, on its way to what is pointed at or selected.
     cursor: RefCell<Option<Cursor>>,
+    /// The texts on the ring.
+    face: RefCell<Option<Arc<ring::Face>>>,
     /// The slot that the mouse went down on, for a drag that starts there.
     pressed: Rc<Cell<Option<usize>>>,
     /// Where the ring is in the window.
@@ -241,6 +243,7 @@ impl Page for RadialPage {
             hovered: None,
             pointer: None,
             cursor: RefCell::default(),
+            face: RefCell::default(),
             pressed: Rc::default(),
             ring_bounds: Rc::default(),
             panel: Panel::Menu,
