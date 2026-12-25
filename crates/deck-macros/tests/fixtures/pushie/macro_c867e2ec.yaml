@@ -1,0 +1,33 @@
+active: true
+bind_method: evdev
+description: ''
+evdev_hotkey: f15
+evdev_pass_through: false
+id: macro_c867e2ec
+loop_while_held: false
+name: Push to talk (all, except discord)
+press_actions:
+- properties:
+    rules:
+    - all
+    - '!discord'
+    volume: '1.0'
+  type: mic_rules
+- properties:
+    unmute: true
+  type: mic_toggle
+release_actions:
+- properties:
+    milliseconds: 200
+  type: delay
+- properties:
+    unmute: false
+  type: mic_toggle
+- properties:
+    rules:
+    - all
+    volume: '1.0'
+  type: mic_rules
+target_apps: []
+work_only_pressed: true
+xdg_hotkey: Launch (6)
