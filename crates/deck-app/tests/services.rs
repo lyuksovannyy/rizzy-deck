@@ -515,12 +515,11 @@ fn everything_from_before_the_soundboard_had_its_name_still_works() {
         let store = all.radial.store().unwrap();
         store
             .edit(|library| {
-                let mut menu = deck_radial::RadialMenu::new("Sounds");
-                menu.pages[0].slots.as_mut()[0] = Some(deck_radial::RadialItem::new(
-                    "Horn",
-                    Invocation::with_args("soundboard.play", sound.as_str()),
-                ));
+                let menu = deck_radial::RadialMenu::new("Sounds");
+                let page = menu.pages[0].id.clone();
                 library.menus = vec![menu];
+                let play = Invocation::with_args("soundboard.play", sound.as_str());
+                library.add_item(&page, Some(0), deck_radial::RadialItem::new("Horn", play))?;
                 Ok(())
             })
             .unwrap();
