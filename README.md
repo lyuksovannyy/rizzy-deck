@@ -1,4 +1,4 @@
-# rizzy-deck
+# Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
 radial menus, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
@@ -49,13 +49,14 @@ it on those systems yet.** [Status](#status) has the details.
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
 | Mixer and soundpad | Works on PipeWire | Not run | Not run |
-| Virtual audio devices, virtual microphone | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
-| Moving an application to a mixer channel | Works on PipeWire | Not run | No |
-| Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run, Windows 10 1903 or later | Not run, macOS 12.3 or later |
+| Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
+| Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
+| Recording what the computer plays | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
+| Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
-| Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in Discord or a browser | Not run, needs an extra step, see below | Not run, needs OBS Studio 30 or later |
+| Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in Discord or a browser | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | Discord: who is in the call and who speaks | Partly: tested without a live call | Not run; without who speaks | Not run; without who speaks |
 | Discord: voices, streams and cameras | Partly: 64-bit PCs only, tested without a live call | No | No |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
@@ -68,6 +69,10 @@ it on those systems yet.** [Status](#status) has the details.
 3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
    locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
    middle of the screen on other Wayland desktops.
+
+The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
+[docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
+has to be tried first.
 
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
@@ -111,9 +116,9 @@ sudo usermod -aG input $USER
 |---|---|
 | Recording | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
 | Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
-| Virtual camera | Windows 11 and the registered camera DLL (see [Build on Windows](#build-on-windows)), or an installed OBS Studio |
+| Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
 
-Windows of programs that run as administrator ignore simulated input, unless rizzy-deck runs as administrator
+Windows of programs that run as administrator ignore simulated input, unless Rizzy Deck runs as administrator
 too.
 
 ### macOS
@@ -121,17 +126,21 @@ too.
 | For | Needed |
 |---|---|
 | Recording | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
-| Virtual microphone and channels | a virtual audio driver such as BlackHole |
-| Virtual camera | OBS Studio 30 or later, on macOS 13 or later |
+| Virtual microphone | a virtual audio driver such as BlackHole |
+| Applications on mixer channels, recording what the computer plays | macOS 14.6 or later |
+| Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
 
-macOS asks for these permissions: Screen Recording to capture displays and windows, Camera, Microphone,
-Accessibility for macros and radial menus, and Input Monitoring for mouse buttons as shortcuts.
+macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
+the sound of applications, Camera, Microphone, Accessibility for macros and radial menus, and Input Monitoring
+for mouse buttons as shortcuts.
 
 ## Build
 
 You need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
 
-A release build compiles several hundred crates and takes several minutes. The program is about 140 MB.
+A release build compiles several hundred crates and takes several minutes. The program is about 140 MB. The
+build also makes the native library of the Discord plugin and includes it; `RIZZY_DECK_BUNDLE_PLUGIN=0` leaves
+it out.
 
 ### Build on Linux
 
@@ -172,33 +181,25 @@ Not tried on Windows; the code was only type-checked from Linux. The expected st
 
 1. Install the Visual Studio Build Tools with the C++ workload, and LLVM for libclang
    (`winget install LLVM.LLVM`). Set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin`.
-2. `cargo build --release -p rizzy-deck`
-3. Copy `target\release\rizzy-deck.exe` to a folder below `C:\Program Files`.
+2. For the installer, install Inno Setup 6.3 or later (`winget install JRSoftware.InnoSetup`).
+3. Run `packaging\windows\build.ps1` in PowerShell. It builds the program, the camera component for
+   Windows 11 and an installer. `-SkipInstaller` leaves the last one out.
 
-For the camera of Windows 11, also build its DLL, copy it next to the program, and register it once as
-administrator. Windows loads it into a service that cannot read your user folders:
-
-```bat
-cargo build --release -p deck-vcam --example rizzy_deck_camera_source
-copy target\release\examples\rizzy_deck_camera_source.dll "C:\Program Files\rizzy-deck\"
-regsvr32 "C:\Program Files\rizzy-deck\rizzy_deck_camera_source.dll"
-```
-
-There is no installer yet.
+The installer is not signed, so Windows warns before it starts. The program alone comes from
+`cargo build --release -p rizzy-deck`.
 
 ### Build on macOS
 
-Not tried on macOS. The expected steps:
+Not tried on macOS; the code was only type-checked from Linux. With Xcode installed:
 
 ```sh
-xcode-select --install
-cargo build --release -p rizzy-deck
-packaging/macos/bundle.sh
+scripts/bundle-macos.sh
 ```
 
-The script makes `rizzy-deck.app` next to the built program. Use the bundle and not the bare program: macOS
-ends a program that opens a camera without the text in the bundle's `Info.plist`. The script signs for this
-Mac only, unless `SIGN_IDENTITY` names a certificate; it does not notarize.
+The script builds `Rizzy Deck.app`, by default in `~/.cache/rizzy-deck/target/bundle`, and signs it for this Mac
+only. [docs/macos.md](docs/macos.md#signing) describes signing with a certificate, which keeps the permissions
+from one build to the next, and what a camera of its own needs. The bare program from `cargo run` works for
+trying things, but has no notifications and no login item under its name.
 
 ### Build without libclang
 
@@ -254,6 +255,13 @@ crate's own documentation (`cargo doc -p <crate> --open`) has its design and wha
 cargo test -p <crate>
 cargo clippy -p <crate> --all-targets -- -D warnings
 ```
+
+On Linux, `scripts/check-macos.sh` type-checks the code for macOS, and `cargo check --target
+x86_64-pc-windows-gnu` that for Windows.
+
+There is no continuous integration. `.github/workflows` has a workflow for Windows and one for macOS, which
+build and test there, but pushing starts neither: run them by hand on the Actions page. Neither has been run
+yet.
 
 Tests that need a device, a display or the network are marked `#[ignore]`. **Some of them create a virtual
 keyboard and mouse and use them**, which types and clicks in whatever has the focus. Read the reason in the

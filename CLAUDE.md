@@ -33,14 +33,14 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-macros` | Macro model and engine (pushie-compatible) |
 | `deck-radial` | Radial menus: model, geometry, sessions, pointer capture per OS |
 | `deck-dsp` | Effects, voice changers, meters, spectrum (pure DSP, no I/O) |
-| `deck-audio` | Devices, streams, resampling, the mixer graph (channels, monitor and stream mixes), meters |
+| `deck-audio` | Devices, streams, resampling, the mixer graph (channels; monitor, stream and microphone mixes), meters |
 | `deck-routing` | Virtual audio devices, per-app stream routing, microphone rules per OS |
 | `deck-soundpad` | Sound library, decoding, playback voices |
 | `deck-capture` | Screen, window, camera and audio capture per OS |
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay |
 | `deck-vcam` | Virtual camera output |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
-| `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. Built by `sunbird-plugin/scripts/install.sh`, not by the app |
+| `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. Release builds of `deck-app` build and include it (`crates/deck-app/build.rs`; `RIZZY_DECK_BUNDLE_PLUGIN=0` turns that off, `=1` turns it on for debug builds), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
 | `deck-ext` | Native Shell extension host |
 | `deck-app` | The GPUI Kit application |
 
@@ -67,6 +67,8 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 - Two versions of `zbus` are linked, and that is accepted: `accesskit_unix`, `atspi` and `nsh-platform-gpui`
   need 5, and `ashpd`, `notify-rust`, `oo7` and `ksni` need 6. The workspace's own crates that use it directly
   stay on 5. Neither can go before those crates move.
+- A damaged data file is never overwritten: use `deck_core::fs::load_json_or_set_aside` (or `set_aside`) and
+  report it with `Diagnostic::set_aside`, or leave the file in place and return an error.
 - Real-time audio callbacks never allocate, lock a mutex that a non-real-time thread holds for long, or log.
 
 ## Design
@@ -91,6 +93,8 @@ never a literal in a view.
   `scripts/check-macos.sh clippy -p <crate>`. The script type-checks for macOS without Apple's SDK, with
   stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
   (`scripts/check-macos.sh`) before a merge.
+- The workflows in `.github/workflows` run only when started by hand (`workflow_dispatch`): whether to use CI
+  is not decided, so do not add other triggers.
 - macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
   to be tried on a Mac. Keep it up to date when a feature changes there.
 - Reference code on this machine (read-only): the Sunbird call recorder at
