@@ -7,7 +7,6 @@
 //! - [`answer`]: the view inside the palette.
 
 pub mod answer;
-mod args;
 mod choose;
 mod composer;
 mod failure;

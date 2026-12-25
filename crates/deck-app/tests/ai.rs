@@ -1018,8 +1018,8 @@ fn add_server(fixture: &Fixture, cx: &mut TestAppContext, address: String) {
     config.name = "Near".into();
     config.backend = deck_ai::BackendConfig::OpenAi(deck_ai::OpenAiConfig {
         base_url: address,
-        api_key_env: String::new(),
         requires_key: false,
+        ..Default::default()
     });
     fixture
         .app
@@ -1032,6 +1032,70 @@ fn add_server(fixture: &Fixture, cx: &mut TestAppContext, address: String) {
             .hub
             .read_with(cx, |hub, _| hub.provider("near").is_some())
     });
+}
+
+#[gpui_kit::test]
+fn permissions_offer_only_what_the_tool_can_keep(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    let access = |id: &str| {
+        let settings: AiSettings = fixture.app.services.settings.get();
+        match &settings.provider(id).unwrap().backend {
+            deck_ai::BackendConfig::Harness(own) => own.tools,
+            other => panic!("{other:?}"),
+        }
+    };
+    let first = |cx: &mut TestAppContext, id: &'static str| {
+        fixture.hub.update(cx, |hub, cx| {
+            hub.go(Place::Providers(Some(id.into())), cx);
+        });
+        cx.run_until_parked();
+        fixture.click(cx, "tool-access");
+        fixture.press(cx, "home");
+        cx.run_until_parked();
+        access(id)
+    };
+    assert_eq!(first(cx, "claude"), deck_ai::ToolAccess::None);
+    assert!(!fixture.shows(cx, "error"));
+    // Its models can always run a program in the sandbox, so "No tools" is not offered.
+    assert_eq!(first(cx, "codex"), deck_ai::ToolAccess::ReadOnly);
+    assert!(!fixture.shows(cx, "error"));
+
+    // Nothing can hold this one back: it says so until the user agrees.
+    fixture.hub.update(cx, |hub, cx| {
+        hub.go(Place::Providers(Some("gemini".into())), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(access("gemini"), deck_ai::ToolAccess::ReadOnly);
+    assert!(fixture.shows(cx, "error"));
+    assert_eq!(first(cx, "gemini"), deck_ai::ToolAccess::Configured);
+    assert!(!fixture.shows(cx, "error"));
+}
+
+#[gpui_kit::test]
+fn a_key_needs_permission_for_an_address_in_clear(cx: &mut TestAppContext) {
+    let fixture = open(cx);
+    add_server(&fixture, cx, "http://127.0.0.1:9/v1".into());
+    fixture.hub.update(cx, |hub, cx| {
+        hub.go(Place::Providers(Some("near".into())), cx);
+    });
+    cx.run_until_parked();
+    assert!(!fixture.shows(cx, "allow-unencrypted"), "this computer");
+    fixture.act(cx, |window, cx| {
+        window.click("field-Address", cx);
+        window.press(mod_key!("a"), cx);
+        window.input("http://llm.example.com/v1", cx);
+        window.press("enter", cx);
+    });
+    let allowed = || {
+        let settings: AiSettings = fixture.app.services.settings.get();
+        match &settings.provider("near").unwrap().backend {
+            deck_ai::BackendConfig::OpenAi(own) => own.allow_unencrypted_key,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(!allowed());
+    fixture.click(cx, "allow-unencrypted");
+    assert!(allowed());
 }
 
 #[gpui_kit::test]

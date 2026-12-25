@@ -1,8 +1,7 @@
 //! The providers: which one answers by default, what each needs, and whether it works.
 
-use super::args;
 use super::choose::{self, Kind};
-use super::failure::{Failure, Fix};
+use super::failure::{Failure, Fix, sentence};
 use super::hub::{Hub, Lack, Place, ProviderInfo, State, service_problem};
 use super::parts::{beside, labeled, menu_item};
 use super::picker::{Choice, Picker, PickerEvent};
@@ -12,8 +11,9 @@ use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, ROW_INSET, SectionHeader, Segmented, icon};
 use deck_ai::{
-    AiSettings, BackendConfig, ChatEvent, ChatHandle, ChatRequest, CommandConfig, OpenAiConfig,
-    OutputFormat, ProviderConfig, ToolAccess,
+    AiSettings, BackendConfig, ChatEvent, ChatHandle, ChatRequest, CommandConfig, HarnessConfig,
+    OpenAiConfig, OutputFormat, ProviderConfig, ToolAccess, check_command_line, join_command_line,
+    split_command_line,
 };
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::ButtonVariant;
@@ -76,18 +76,21 @@ impl Field {
             Self::Name => "",
             Self::Address => "Include the version, such as https://example.com/v1.",
             Self::Command => {
-                "{prompt} stands for the question. Without it, the question is typed in."
+                "Gets the question on its standard input. With {prompt}, it is on the command line \
+                 instead, where other users of this computer can read it."
             }
             Self::Model => "Leave empty to use the tool's default.",
             Self::Program => "Set a path if the tool is not found automatically.",
-            Self::Arguments => "Added to the command line for every question.",
+            Self::Arguments => {
+                "Added to the command line for every question. They can undo the permissions."
+            }
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
             Self::Address => "https://example.com/v1",
-            Self::Command => "llm {prompt}",
+            Self::Command => "llm",
             Self::Program => "Path to the program",
             Self::Model => "Default",
             Self::Name | Self::Arguments => "",
@@ -102,35 +105,45 @@ impl Field {
             (Self::Address, BackendConfig::OpenAi(own)) => own.base_url.clone(),
             (Self::Command, BackendConfig::Command(own)) => own.command.clone(),
             (Self::Program, BackendConfig::Harness(own)) => own.program.clone(),
-            (Self::Arguments, BackendConfig::Harness(own)) => args::join(&own.extra_args),
+            (Self::Arguments, BackendConfig::Harness(own)) => join_command_line(&own.extra_args),
             _ => String::new(),
         }
     }
 
     /// Changes the provider, or says why the text cannot be used.
-    fn write(self, typed: &str, config: &mut ProviderConfig) -> Result<(), &'static str> {
+    fn write(self, typed: &str, config: &mut ProviderConfig) -> Result<(), SharedString> {
         let typed = typed.trim();
         match (self, &mut config.backend) {
-            (Self::Name, _) if typed.is_empty() => return Err("Enter a name."),
+            (Self::Name, _) if typed.is_empty() => return Err("Enter a name.".into()),
             (Self::Name, _) => typed.clone_into(&mut config.name),
             (Self::Model, _) => typed.clone_into(&mut config.model),
             (Self::Address, backend) => {
                 check_address(typed)?;
                 let typed = typed.trim_end_matches('/').to_owned();
+                // What was allowed counts for the server it was allowed for.
                 match backend {
-                    BackendConfig::Anthropic(own) => own.base_url = typed,
-                    BackendConfig::OpenAi(own) => own.base_url = typed,
+                    BackendConfig::Anthropic(own) if own.base_url != typed => {
+                        own.base_url = typed;
+                        own.allow_unencrypted_key = false;
+                    }
+                    BackendConfig::OpenAi(own) if own.base_url != typed => {
+                        own.base_url = typed;
+                        own.allow_unencrypted_key = false;
+                    }
                     _ => {}
                 }
             }
             (Self::Command, BackendConfig::Command(own)) => {
-                if args::split(typed)?.is_empty() {
-                    return Err("Enter a program to run.");
+                if typed.is_empty() {
+                    return Err("Enter a program to run.".into());
                 }
+                check_command_line(typed).map_err(|problem| sentence(&problem))?;
                 typed.clone_into(&mut own.command);
             }
             (Self::Program, BackendConfig::Harness(own)) => typed.clone_into(&mut own.program),
-            (Self::Arguments, BackendConfig::Harness(own)) => own.extra_args = args::split(typed)?,
+            (Self::Arguments, BackendConfig::Harness(own)) => {
+                own.extra_args = split_command_line(typed).map_err(|problem| sentence(&problem))?;
+            }
             _ => {}
         }
         Ok(())
@@ -154,7 +167,7 @@ fn check_address(typed: &str) -> Result<(), &'static str> {
 struct Entry {
     field: Field,
     input: Entity<InputState>,
-    error: Option<&'static str>,
+    error: Option<SharedString>,
     typing: Option<Task<()>>,
 }
 
@@ -980,8 +993,8 @@ impl ProvidersView {
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                         let server = BackendConfig::OpenAi(OpenAiConfig {
                             base_url: String::new(),
-                            api_key_env: String::new(),
                             requires_key: false,
+                            ..OpenAiConfig::default()
                         });
                         let tool = BackendConfig::Command(CommandConfig::default());
                         menu.item(item("OpenAI-compatible server\u{2026}", server))
@@ -1083,7 +1096,7 @@ impl ProvidersView {
         match &provider.state {
             // The row for the key says it, and the status says which field is empty.
             State::Missing {
-                lack: Lack::Key(_) | Lack::Field,
+                lack: Lack::Key(_) | Lack::Field | Lack::Permission,
                 ..
             } => {}
             State::Missing { failure, .. } => rows.push(self.notice(failure, cx)),
@@ -1119,7 +1132,7 @@ impl ProvidersView {
                 self.row(
                     field.label(),
                     hint,
-                    entry.error.map(Into::into),
+                    entry.error.clone(),
                     self.wide().child(input),
                     cx,
                 )
@@ -1129,48 +1142,9 @@ impl ProvidersView {
         match &provider.config.backend {
             BackendConfig::Anthropic(_) | BackendConfig::OpenAi(_) => {
                 rows.push(self.key_row(form, provider, cx));
+                rows.extend(self.unencrypted_row(id, &provider.config.backend, cx));
             }
-            BackendConfig::Harness(own) => {
-                let selected = match own.tools {
-                    ToolAccess::None => 0,
-                    ToolAccess::ReadOnly => 1,
-                    ToolAccess::Configured => 2,
-                };
-                let hub = self.hub.clone();
-                let control = Segmented::new(
-                    "tool-access",
-                    "Permissions",
-                    vec![
-                        "No tools".into(),
-                        "Read only".into(),
-                        "Tool's settings".into(),
-                    ],
-                    Some(selected),
-                )
-                .on_change(move |index, _, cx| {
-                    let access = [
-                        ToolAccess::None,
-                        ToolAccess::ReadOnly,
-                        ToolAccess::Configured,
-                    ][index.min(2)];
-                    hub.read(cx).change_provider(&id, |config| {
-                        if let BackendConfig::Harness(own) = &mut config.backend {
-                            own.tools = access;
-                        }
-                    });
-                });
-                let text = match own.tools {
-                    ToolAccess::None => "Answers without using any tools.",
-                    ToolAccess::ReadOnly => "May read files and the web, and change nothing.",
-                    ToolAccess::Configured => {
-                        "Does what the tool's own configuration allows, without asking here."
-                    }
-                };
-                rows.push(
-                    self.row("Permissions", text, None, control, cx)
-                        .into_any_element(),
-                );
-            }
+            BackendConfig::Harness(own) => rows.extend(self.permissions_row(id, own, cx)),
             BackendConfig::Command(own) => {
                 let formats = [
                     OutputFormat::Text,
@@ -1240,6 +1214,82 @@ impl ProvidersView {
             .child(line(cx))
             .children(rows.into_iter().map(|row| div().child(row).child(line(cx))))
             .into_any_element()
+    }
+
+    /// What the tool may do. Offers only what it can really be held to, and says so where that is
+    /// less than usual.
+    fn permissions_row(
+        &self,
+        id: String,
+        own: &HarnessConfig,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let levels = own.harness.access_levels();
+        if levels == [ToolAccess::None] {
+            // It has no tools.
+            return None;
+        }
+        let hub = self.hub.clone();
+        let control = Segmented::new(
+            "tool-access",
+            "Permissions",
+            levels
+                .iter()
+                .map(|level| access_name(*level).into())
+                .collect(),
+            levels.iter().position(|level| *level == own.tools),
+        )
+        .on_change(move |index, _, cx| {
+            let Some(access) = levels.get(index).copied() else {
+                return;
+            };
+            hub.read(cx).change_provider(&id, |config| {
+                if let BackendConfig::Harness(own) = &mut config.backend {
+                    own.tools = access;
+                }
+            });
+        });
+        let note = own.harness.access_note(own.tools);
+        let (text, problem) = match own.harness.effective_access(own.tools) {
+            Some(_) => (note, None),
+            None => ("", Some(note.into())),
+        };
+        let row = self.row("Permissions", text, problem, control, cx);
+        Some(row.into_any_element())
+    }
+
+    /// For an address where others on the network can read the key.
+    fn unencrypted_row(
+        &self,
+        id: String,
+        backend: &BackendConfig,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (address, allowed) = match backend {
+            BackendConfig::Anthropic(own) => (&own.base_url, own.allow_unencrypted_key),
+            BackendConfig::OpenAi(own) => (&own.base_url, own.allow_unencrypted_key),
+            _ => return None,
+        };
+        if !deck_ai::sends_in_clear(address) {
+            return None;
+        }
+        let hub = self.hub.clone();
+        let control = Switch::new("allow-unencrypted")
+            .checked(allowed)
+            .accessibility_label("Send the key unencrypted")
+            .on_click(move |on: &bool, _, cx| {
+                let on = *on;
+                hub.read(cx)
+                    .change_provider(&id, |config| match &mut config.backend {
+                        BackendConfig::Anthropic(own) => own.allow_unencrypted_key = on,
+                        BackendConfig::OpenAi(own) => own.allow_unencrypted_key = on,
+                        _ => {}
+                    });
+            });
+        let text = "The address starts with http://, so others on the network can read the key and \
+                    what you ask. While this is off, a key is not sent there.";
+        let row = self.row("Send the key unencrypted", text, None, control, cx);
+        Some(row.into_any_element())
     }
 
     fn server_notice(&self, address: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -1474,6 +1524,14 @@ impl ProvidersView {
     }
 }
 
+fn access_name(access: ToolAccess) -> &'static str {
+    match access {
+        ToolAccess::None => "No tools",
+        ToolAccess::ReadOnly => "Read only",
+        ToolAccess::Configured => "Tool's settings",
+    }
+}
+
 fn format_name(format: OutputFormat) -> &'static str {
     match format {
         OutputFormat::Text => "Plain text",
@@ -1623,6 +1681,40 @@ impl Render for ProvidersView {
 #[cfg(test)]
 mod tests {
     use super::{BackendConfig, Field, ProviderConfig, check_address};
+
+    #[test]
+    fn a_new_address_needs_a_new_permission() {
+        let mut config = ProviderConfig::presets()
+            .into_iter()
+            .find(|preset| preset.id == "openai")
+            .unwrap();
+        let allowed = |config: &mut ProviderConfig| match &mut config.backend {
+            BackendConfig::OpenAi(own) => std::mem::replace(&mut own.allow_unencrypted_key, true),
+            _ => panic!("another backend"),
+        };
+        allowed(&mut config);
+        let url = Field::Address.read(&config);
+        Field::Address.write(&url, &mut config).unwrap();
+        assert!(allowed(&mut config), "nothing changed");
+        Field::Address
+            .write("http://10.0.0.2/v1", &mut config)
+            .unwrap();
+        assert!(!allowed(&mut config));
+    }
+
+    #[test]
+    fn a_question_is_not_put_into_a_script() {
+        let command = BackendConfig::Command(deck_ai::CommandConfig::default());
+        let mut config = ProviderConfig::new("c", "", command);
+        let error = Field::Command
+            .write("sh -c 'llm {prompt}'", &mut config)
+            .unwrap_err();
+        assert!(error.contains("shell command"), "{error}");
+        assert_eq!(Field::Command.read(&config), "");
+        // A backslash is an ordinary character here, as it is when the command runs.
+        Field::Command.write(r"C:\llm.exe a\", &mut config).unwrap();
+        assert_eq!(Field::Command.read(&config), r"C:\llm.exe a\");
+    }
 
     #[test]
     fn addresses_are_checked() {

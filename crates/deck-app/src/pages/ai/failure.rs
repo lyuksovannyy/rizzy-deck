@@ -113,6 +113,17 @@ impl Failure {
                 },
                 vec![settings],
             ),
+            AiError::NotRestrictable { provider, note } => Self::new(
+                format!("{provider} needs your permission"),
+                note.clone(),
+                vec![settings],
+            ),
+            AiError::UnencryptedKey { provider } => Self::new(
+                format!("The key of {provider} was not sent"),
+                "Its address starts with http://, so others on the network could read the key. Use \
+                 an https:// address, or allow it in the provider's settings.",
+                vec![settings],
+            ),
             AiError::Http {
                 status: 401 | 403,
                 message,

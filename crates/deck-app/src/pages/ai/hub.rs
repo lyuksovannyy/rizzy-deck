@@ -31,6 +31,8 @@ pub enum Lack {
     Program,
     /// The address or the command, which nobody has entered yet.
     Field,
+    /// The user's permission for what cannot be prevented. The row to give it says why.
+    Permission,
     /// Something else.
     Other,
 }
@@ -892,11 +894,16 @@ fn look(services: &Services) -> Found {
                     lack: match error {
                         AiError::MissingKey { env, .. } => Lack::Key(env.clone().into()),
                         AiError::NotInstalled { .. } => Lack::Program,
+                        AiError::NotRestrictable { .. } | AiError::UnencryptedKey { .. } => {
+                            Lack::Permission
+                        }
                         _ => Lack::Other,
                     },
                     brief: match error {
                         AiError::MissingKey { .. } => "Needs an API key".into(),
                         AiError::NotInstalled { .. } => "Not installed".into(),
+                        AiError::NotRestrictable { .. } => "Needs your permission".into(),
+                        AiError::UnencryptedKey { .. } => "Address is not encrypted".into(),
                         _ => "Not set up".into(),
                     },
                     failure: Failure::of(error, Some(&config.id), &name),
