@@ -66,7 +66,6 @@ application whose move to a mixer channel was refused before.
 | Voice changer and soundpad as a microphone | [BlackHole](https://existential.audio/blackhole/) or another virtual device | Discord hears it |
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |
-| Discord calls through the Sunbird plugin | The plugin | Only who is in the call. Voices, cameras and streams need code in the plugin that exists for 64-bit Linux alone. Use a window source and a mixer channel for Discord instead |
 | Extensions | Nothing | `.tsx` extensions in a signed app, see above |
 | Launch at login, tray, notifications | The app bundle | The login item shows as Rizzy Deck |
 

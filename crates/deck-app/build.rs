@@ -2,9 +2,9 @@
 //! of the program can install the plugin. Sunbird needs the library as a file, but a package would
 //! have to remember to bring one.
 //!
-//! Only release builds do that: others take the library that lies next to the program, if there is one.
-//! `RIZZY_DECK_BUNDLE_PLUGIN` set to `1` or `0` decides otherwise, `0` for example where a library
-//! for the target cannot be linked.
+//! Discord sources are switched off for now (`docs/ROADMAP.md`), so that happens only with
+//! `RIZZY_DECK_BUNDLE_PLUGIN=1`. Without it, the program takes the library that lies next to it, if
+//! there is one.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -17,10 +17,9 @@ fn main() {
     println!("cargo::rerun-if-env-changed={SWITCH}");
     println!("cargo::rerun-if-changed=build.rs");
     let is_wanted = match env::var(SWITCH).as_deref() {
-        Ok("0") => false,
         Ok("1") => true,
-        Ok(other) if !other.is_empty() => panic!("{SWITCH} is {other:?}, and can be 0 or 1"),
-        _ => variable("PROFILE") == "release",
+        Ok("0" | "") | Err(_) => false,
+        Ok(other) => panic!("{SWITCH} is {other:?}, and can be 0 or 1"),
     };
     if !is_wanted {
         return;

@@ -20,17 +20,17 @@ it on those systems yet.** [Status](#status) has the details.
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
 - **Soundpad**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
-- **Mixer**: channels from devices, applications, the soundpad and Discord, with separate volumes for what
+- **Mixer**: channels from devices, applications and the soundpad, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers.
-- **Recorder**: scenes of displays, windows, cameras, images and Discord streams. It records the scene, each
+- **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both, and can keep the last seconds as an instant replay.
 - **Virtual camera**: other programs see the scene as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
 
-[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned.
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
 
 ## Status
 
@@ -56,9 +56,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
-| Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in Discord or a browser | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
-| Discord: who is in the call and who speaks | Partly: tested without a live call | Not run; without who speaks | Not run; without who speaks |
-| Discord: voices, streams and cameras | Partly: 64-bit PCs only, tested without a live call | No | No |
+| Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
 | AI: Anthropic, OpenAI and OpenRouter servers | Partly: tested against a local stand-in, no real answer yet | Not run | Not run |
 | Extensions | Works | Not run | Not run |
@@ -138,9 +136,7 @@ for mouse buttons as shortcuts.
 
 You need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
 
-A release build compiles several hundred crates and takes several minutes. The program is about 140 MB. The
-build also makes the native library of the Discord plugin and includes it; `RIZZY_DECK_BUNDLE_PLUGIN=0` leaves
-it out.
+A release build compiles several hundred crates and takes several minutes. The program is about 140 MB.
 
 ### Build on Linux
 
@@ -229,16 +225,6 @@ rizzy-deck --help
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
 `RIZZY_DECK_NO_INPUT_DEVICES=1` the program creates no virtual keyboard or mouse, reads no input device and
 installs no input hook.
-
-## Discord
-
-This part is not a requirement for now and has not been tried in a live call; [docs/ROADMAP.md](docs/ROADMAP.md)
-lists what is left.
-
-Discord calls come from a plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), which runs in Discord
-Phoenix. It passes on who is in the call and, on 64-bit Linux PCs, every voice, stream and camera.
-[sunbird-plugin/README.md](sunbird-plugin/README.md) describes how to install it, what it does inside Discord
-and its limits.
 
 ## Extensions
 
