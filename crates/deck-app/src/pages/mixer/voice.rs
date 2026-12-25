@@ -5,7 +5,9 @@
 //! `voice.json`, so that the voice is still known, and can be taken off, after a restart.
 
 use crate::bridge;
-use crate::services::{Audio, AudioNews, ChainTarget, Services};
+use crate::services::{
+    Audio, AudioNews, ChainTarget, Diagnostic, Diagnostics, ServiceId, Services, put_file_aside,
+};
 use deck_audio::{ChannelId, SourceConfig};
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
@@ -157,25 +159,36 @@ fn adopt(state: &mut State, chain: &ChainHandle) -> Vec<NodeId> {
 }
 
 /// Writes the file on a thread of its own, which ends with the voice changer.
-fn spawn_writer(file: PathBuf) -> Sender<Write> {
+fn spawn_writer(file: PathBuf, diagnostics: Diagnostics) -> Sender<Write> {
+    const KEY: &str = "voice";
+    let report = {
+        let diagnostics = diagnostics.clone();
+        let file = file.clone();
+        move |error: &dyn std::fmt::Display| {
+            let problem = format!("the voice will be forgotten when the application ends: {error}");
+            let fix = format!("Make sure that {} can be written.", file.display());
+            let found = Diagnostic::warning(ServiceId::Audio, KEY, problem);
+            diagnostics.report(found.with_fix(fix));
+        }
+    };
+    let failed = report.clone();
     let (writer, orders) = flume::unbounded::<Write>();
     let spawned = std::thread::Builder::new()
         .name("voice file".into())
         .spawn(move || {
             for order in orders {
                 match order {
-                    Write::Save(saved) => {
-                        if let Err(error) = save_json(&file, &saved) {
-                            log::error!("the voice was not saved: {error}");
-                        }
-                    }
+                    Write::Save(saved) => match save_json(&file, &saved) {
+                        Ok(()) => diagnostics.clear(ServiceId::Audio, KEY),
+                        Err(error) => failed(&error),
+                    },
                     // Whoever asked may have given up.
                     Write::Flush(done) => drop(done.send(())),
                 }
             }
         });
     if let Err(error) = spawned {
-        log::error!("the voice will not be saved: {error}");
+        report(&error);
     }
     writer
 }
@@ -188,7 +201,8 @@ impl VoiceChanger {
             Ok(saved) => saved,
             Err(error) => {
                 if !error.is_not_found() {
-                    log::warn!("the voice is forgotten: {error}");
+                    let meaning = "the voice changer starts from scratch";
+                    put_file_aside(&file, meaning, &error, &services.diagnostics);
                 }
                 Saved::default()
             }
@@ -196,7 +210,7 @@ impl VoiceChanger {
         Self(Arc::new(Inner {
             audio: services.audio.clone(),
             presets: voice_presets(),
-            writer: spawn_writer(file),
+            writer: spawn_writer(file, services.diagnostics.clone()),
             state: Mutex::new(State {
                 saved,
                 ..State::default()

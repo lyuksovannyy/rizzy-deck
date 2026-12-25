@@ -370,10 +370,11 @@ mod tests {
 
     #[test]
     fn the_token_limit_has_two_names() {
-        let request = ChatRequest::ask("hi")
-            .with_system("s")
-            .with_max_tokens(9)
-            .with_temperature(0.7);
+        let request = ChatRequest {
+            max_tokens: Some(9),
+            temperature: Some(0.7),
+            ..ChatRequest::ask("hi").with_system("s")
+        };
         let openai = body(&request, "m", "https://api.openai.com/v1");
         assert_eq!(openai["max_completion_tokens"], 9);
         assert!(openai.get("max_tokens").is_none());

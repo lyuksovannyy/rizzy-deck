@@ -21,6 +21,8 @@ const SETTING: &str = "setting:";
 const CALCULATION: &str = "calculator:result";
 /// The action that the palette adds to commands and settings.
 const DETAILS: &str = "details";
+/// The action that the palette adds to what was used recently.
+const FORGET: &str = "forget";
 
 /// Takes a question from the palette, to answer it somewhere: in a [`SubView`], or on a page.
 pub type AskHandler = Rc<dyn Fn(Prompt, &mut Window, &mut App) -> Outcome>;
@@ -171,6 +173,10 @@ impl PaletteModel for EngineModel {
                 }
                 Err(error) => Outcome::Failed(error.into()),
             };
+        }
+        if action == FORGET {
+            self.0.finder.engine().forget_use(row);
+            return Outcome::Stay;
         }
         if action == DETAILS {
             return details(row, &services, cx);
@@ -332,6 +338,9 @@ fn row(section: &Group, item: &Item) -> Row {
         && second.shortcut.is_none()
     {
         *second = second.clone().with_shortcut("Mod+Enter");
+    }
+    if *section == Group::Recent {
+        actions.push(Action::new(FORGET, "Remove from Recent"));
     }
     if item.id.starts_with(COMMAND) || item.id.starts_with(SETTING) {
         actions.push(Action::new(DETAILS, "Show Details").with_shortcut("Mod+D"));

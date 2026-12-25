@@ -73,7 +73,8 @@ impl Server {
             for chunk in transcript.as_bytes().chunks(37) {
                 send_chunk(stream, chunk);
             }
-            stream.write_all(b"0\r\n\r\n").unwrap();
+            // The client may be gone, because it had the whole answer before this.
+            let _ = stream.write_all(b"0\r\n\r\n");
         })
     }
 
@@ -191,12 +192,14 @@ fn ask(server: &Server, provider: &str) -> ChatHandle {
 fn anthropic_answer() {
     let server = Server::sse(include_str!("fixtures/anthropic.sse"));
     let (_dir, registry) = registry(&server.url, |_| {});
-    let request = ChatRequest::new(vec![
-        Message::user("one"),
-        Message::assistant("two"),
-        Message::user("three"),
-    ])
-    .with_temperature(0.5);
+    let request = ChatRequest {
+        temperature: Some(0.5),
+        ..ChatRequest::new(vec![
+            Message::user("one"),
+            Message::assistant("two"),
+            Message::user("three"),
+        ])
+    };
     let reply = registry.chat(Some("a"), request).unwrap().wait().unwrap();
     assert_eq!(reply.text, "17 × 23 = 391.");
     assert_eq!(reply.completion.stop, StopReason::EndTurn);
@@ -255,7 +258,6 @@ fn anthropic_error_in_the_stream() {
         kind: Some("overloaded_error".into()),
         message: "Overloaded".into(),
     };
-    assert!(error.is_transient());
     assert_eq!(
         events,
         [ChatEvent::TextDelta("Hal".into()), ChatEvent::Error(error)]
@@ -342,7 +344,6 @@ fn status_errors() {
         ),
         "o",
     );
-    assert!(unauthorized.is_auth());
     assert!(!format!("{unauthorized} {unauthorized:?}").contains(KEY));
     assert_eq!(
         unauthorized,
@@ -366,7 +367,7 @@ fn status_errors() {
     );
     let quota = r#"{"error":{"message":"no credit","type":"insufficient_quota","code":"insufficient_quota"}}"#;
     let quota = error("429 Too Many Requests", "", quota, "o");
-    assert!(matches!(quota, AiError::Http { status: 429, .. }) && !quota.is_transient());
+    assert!(matches!(quota, AiError::Http { status: 429, .. }));
     assert_eq!(
         error("502 Bad Gateway", "", "<html>nginx</html>", "a"),
         AiError::Http {

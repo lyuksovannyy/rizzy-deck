@@ -758,13 +758,25 @@ fn load_or_default<T: Default + serde::de::DeserializeOwned>(
 }
 
 fn put_aside(path: &std::path::Path, error: &dyn std::fmt::Display, diagnostics: &Diagnostics) {
+    put_file_aside(path, "the mixer starts from scratch", error, diagnostics);
+}
+
+/// Keeps a damaged file of the mixer under another name and tells the user, with what it means.
+pub(crate) fn put_file_aside(
+    path: &std::path::Path,
+    meaning: &str,
+    error: &dyn std::fmt::Display,
+    diagnostics: &Diagnostics,
+) {
     let kept = path.with_extension("json.unreadable");
     let outcome = match std::fs::rename(path, &kept) {
         Ok(()) => format!("It is kept as {}.", kept.display()),
         Err(error) => format!("It could not be kept: {error}"),
     };
-    let problem = format!("the mixer starts from scratch: {error}. {outcome}");
-    diagnostics.report(Diagnostic::warning(ServiceId::Audio, "file", problem));
+    let problem = format!("{meaning}: {error}. {outcome}");
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let key = format!("file:{name}");
+    diagnostics.report(Diagnostic::warning(ServiceId::Audio, key, problem));
 }
 
 /// Owns the engine, on a thread of its own.

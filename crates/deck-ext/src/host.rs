@@ -87,12 +87,6 @@ impl Target {
             ..Self::page(extension, id)
         }
     }
-
-    /// The same view with parameters.
-    pub fn with_params(mut self, params: Value) -> Self {
-        self.params = params;
-        self
-    }
 }
 
 /// What the app is asked to do, or told. That the extensions themselves changed is told by
@@ -1128,9 +1122,10 @@ mod tests {
         f.registry.invoke(&open).unwrap();
         assert_eq!(
             events.try_recv(),
-            Ok(HostEvent::Show(
-                Target::page("demo", "main").with_params(json!({"x": 1}))
-            ))
+            Ok(HostEvent::Show(Target {
+                params: json!({"x": 1}),
+                ..Target::page("demo", "main")
+            }))
         );
         // Its own command needs no capability.
         assert_eq!(

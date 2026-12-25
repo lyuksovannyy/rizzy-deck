@@ -1053,3 +1053,17 @@ fn the_shortcut_that_stops_everything_is_that_of_the_command(cx: &mut TestAppCon
     });
     assert_eq!(shortcuts.of(&stop), None);
 }
+
+#[gpui_kit::test]
+fn a_quiet_sound_is_normalized(cx: &mut TestAppContext) {
+    let mut test = Test::with(cx, &["Rain"]);
+    let pad = test.pad_of("Rain");
+    test.click(pad);
+    test.press(&["e"]);
+    test.wait_to_see("normalize");
+    test.click("normalize");
+    // The file is so quiet that even the loudest volume leaves it below full scale.
+    test.wait("the volume", |pad| {
+        pad.library(|library| library.sounds().all(|(_, sound)| sound.volume == 2.0))
+    });
+}

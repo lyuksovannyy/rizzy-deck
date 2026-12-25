@@ -38,7 +38,10 @@ fn open(host: &ExtensionHost, target: &Target) -> (Headless, Connection) {
 }
 
 fn page_converts_saves_and_sets(f: &Fixture, id: &str) {
-    let target = Target::page(id, "main").with_params(json!({"color": "#ff0"}));
+    let target = Target {
+        params: json!({"color": "#ff0"}),
+        ..Target::page(id, "main")
+    };
     let (mut app, _connection) = open(&f.host, &target);
     app.wait_for("rgb(255, 255, 0)").unwrap();
     app.type_text("Color", "000").unwrap();

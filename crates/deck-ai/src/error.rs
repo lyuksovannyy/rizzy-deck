@@ -116,41 +116,6 @@ pub enum AiError {
 }
 
 impl AiError {
-    /// Whether entering another API key could help.
-    pub fn is_auth(&self) -> bool {
-        matches!(
-            self,
-            Self::MissingKey { .. }
-                | Self::Http {
-                    status: 401 | 403,
-                    ..
-                }
-        )
-    }
-
-    /// Whether sending the same request again later could work.
-    pub fn is_transient(&self) -> bool {
-        match self {
-            Self::RateLimited { .. } | Self::Network(_) | Self::Timeout(_) => true,
-            Self::Http { status, .. } => *status == 408 || *status >= 500,
-            Self::Stream { kind, .. } => matches!(
-                kind.as_deref(),
-                Some(
-                    "overloaded_error"
-                        | "api_error"
-                        | "timeout_error"
-                        | "server_error"
-                        // OpenRouter's names.
-                        | "provider_overloaded"
-                        | "provider_unavailable"
-                        | "server"
-                        | "timeout"
-                )
-            ),
-            _ => false,
-        }
-    }
-
     pub(crate) fn no_model(provider: &str) -> Self {
         Self::InvalidConfig {
             provider: provider.to_owned(),

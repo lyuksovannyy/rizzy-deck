@@ -17,7 +17,7 @@ use rizzy_deck::pages::mixer::effects::EffectsView;
 use rizzy_deck::pages::mixer::voice::VoiceChanger;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
-use rizzy_deck::services::{AudioSettings, Backends, ChainTarget, Services};
+use rizzy_deck::services::{AudioSettings, Backends, ChainTarget, ServiceId, Services};
 use sound::{FakeAudio, no_audio, tone};
 use std::path::Path;
 use std::sync::Arc;
@@ -1490,4 +1490,35 @@ fn commands_reach_every_channel_and_mix(cx: &mut TestAppContext) {
     });
     audio.remove_channel(music).unwrap();
     settle(cx, "the commands to go", |_| title().is_none());
+}
+
+#[gpui_kit::test]
+fn a_damaged_voice_file_is_kept_and_a_failed_write_is_told(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, _sound) = start(folder.path(), true);
+    let config = app.services.paths.config_dir.clone();
+    let file = config.join("voice.json");
+    std::fs::write(&file, "{ nonsense").unwrap();
+    let mixer = show((app, _sound), cx);
+    let kept = std::fs::read_to_string(config.join("voice.json.unreadable")).unwrap();
+    assert_eq!(kept, "{ nonsense");
+    let found = |key: &str| {
+        let all = mixer.services().diagnostics.of(ServiceId::Audio);
+        all.into_iter().find(|found| found.key == key)
+    };
+    assert!(
+        found("file:voice")
+            .unwrap()
+            .problem
+            .contains("voice changer")
+    );
+
+    // Nothing can be put in the place of a folder that is not empty.
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    let voice = cx.update(|cx| VoiceChanger::global(cx));
+    voice.set("robot").unwrap();
+    settle(cx, "the failure", |_| found("voice").is_some());
+    std::fs::remove_dir_all(&file).unwrap();
+    voice.off().unwrap();
+    settle(cx, "a write that works", |_| found("voice").is_none());
 }
