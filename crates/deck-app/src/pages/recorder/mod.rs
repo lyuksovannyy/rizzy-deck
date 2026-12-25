@@ -16,9 +16,11 @@ mod meters;
 mod output;
 mod recordings;
 mod sources;
+mod split;
 mod stage;
 mod studio;
 mod text;
+mod thumbs;
 mod undo;
 mod widgets;
 
@@ -30,6 +32,7 @@ use self::avatars::Avatars;
 use self::inspector::Inspector;
 use self::output::OutputPanel;
 use self::recordings::Recordings;
+use self::split::Split;
 use self::stage::{Message, Stage, StageEvent};
 use self::studio::Section;
 use self::undo::Gone;
@@ -89,10 +92,14 @@ pub enum View {
     Recordings,
 }
 
-/// The panel beside the canvas.
+/// What the column at the left has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    /// The sources of the scene; in split mode what is recorded apart.
     Sources,
+    /// What split mode can record, where there is no room for it beside the column. The same as
+    /// [`Tab::Sources`] elsewhere.
+    Choose,
     Audio,
     Output,
     /// The inspector, where there is no room for it below the canvas. The same as
@@ -138,6 +145,7 @@ pub struct RecorderPage {
     audio: AudioPanel,
     output: OutputPanel,
     recordings: Recordings,
+    split: Split,
     is_shown: bool,
     focus: FocusHandle,
     /// Gets the keyboard as soon as the page is drawn.
@@ -163,7 +171,7 @@ pub struct RecorderPage {
     /// The window is so low that everything is in one column that scrolls.
     is_one_scroll: bool,
     /// The parts that are not drawn again for every picture of the preview.
-    sections: [Entity<Section>; 3],
+    sections: [Entity<Section>; 4],
     /// Follows the recorder's events. Replaced when it starts again.
     _events: Option<Task<()>>,
     /// Runs while the page is on the screen.
@@ -245,6 +253,17 @@ impl Page for RecorderPage {
             this.list_sources(cx);
         })
         .detach();
+        // Which applications play something.
+        bridge::deliver(
+            services.routing.subscribe_graph(),
+            cx,
+            |this: &mut Self, _, cx| {
+                if this.is_split() {
+                    this.list_sources(cx);
+                }
+            },
+        )
+        .detach();
         bridge::deliver(
             services.media.discord().subscribe(),
             cx,
@@ -305,6 +324,7 @@ impl Page for RecorderPage {
             audio: AudioPanel::default(),
             output: OutputPanel::new(window, cx),
             recordings: Recordings::default(),
+            split: Split::default(),
             is_shown: false,
             focus: cx.focus_handle(),
             next_focus: None,
@@ -327,6 +347,7 @@ impl Page for RecorderPage {
                 Self::render_scenes,
                 Self::render_side,
                 Self::render_inspector_section,
+                Self::render_split_section,
             ]
             .map(|render: studio::RenderSection| {
                 let page = cx.entity();
@@ -406,8 +427,15 @@ impl RecorderPage {
     fn on_recorder(&mut self, event: RecorderEvent, cx: &mut Context<Self>) {
         match event {
             RecorderEvent::State(state) => {
+                let was_split = self.is_split();
                 self.state = *state;
+                if let Ok(recorder) = &self.recorder {
+                    self.setup = recorder.setup();
+                }
                 self.ask_if_used(cx);
+                if self.is_split() != was_split {
+                    self.follow_view(cx);
+                }
             }
             RecorderEvent::SceneChanged(_) => {
                 self.reveal_scene = true;
@@ -510,6 +538,7 @@ impl RecorderPage {
 
     fn list_sources(&mut self, cx: &mut Context<Self>) {
         self.listed = self.media().sources();
+        self.follow_split(cx);
         cx.notify();
     }
 
@@ -527,6 +556,7 @@ impl RecorderPage {
     /// Starts and ends what only matters for what is on the screen.
     fn follow_view(&mut self, cx: &mut Context<Self>) {
         self.follow_meters(cx);
+        self.follow_split(cx);
         self.sync_stage(cx);
         if self.is_shown && self.view == View::Recordings {
             self.scan_recordings(cx);
@@ -653,10 +683,18 @@ impl RecorderPage {
                 || self.media().remembers_choice(id)
                 || self.media().is_withdrawn(id)
         };
+        let is_split = self.is_split();
+        // The virtual camera shows a scene in either mode.
+        let has_scene = !is_split || self.services.camera.is_on();
         let shown = self.scene().into_iter().flat_map(|scene| &scene.items);
-        let shown = shown.filter(|item| item.visible).map(|item| &item.source);
-        let has_files = self.settings.record_sources || self.settings.replay_sources;
-        let apart = self.setup.sources.iter().filter(|_| has_files);
+        let shown = shown.filter(|item| has_scene && item.visible);
+        let shown = shown.map(|item| &item.source);
+        let has_files = is_split || self.settings.record_sources || self.settings.replay_sources;
+        let apart = match is_split {
+            true => &self.setup.split.sources,
+            false => &self.setup.sources,
+        };
+        let apart = apart.iter().filter(|_| has_files);
         let apart = apart.filter_map(|source| match &source.media {
             IsoMedia::Video { source, .. } => Some(source),
             IsoMedia::Audio { .. } => None,
@@ -718,7 +756,7 @@ impl RecorderPage {
     }
 
     fn sync_stage(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.is_shown && self.view == View::Studio;
+        let wanted = self.is_shown && self.view == View::Studio && !self.is_split();
         let recorder = self.recorder.as_ref().ok().filter(|_| wanted).cloned();
         let message = self.stage_message();
         let unchosen: Vec<ItemId> = if message.is_some() {
@@ -864,6 +902,7 @@ impl RecorderPage {
             }
         }
         self.follow_meters(cx);
+        self.follow_split(cx);
         cx.notify();
     }
 
@@ -1035,7 +1074,7 @@ impl RecorderPage {
             return;
         };
         let mut items = self.scenes.scenes.iter().flat_map(|scene| &scene.items);
-        let mut apart = self.setup.sources.iter();
+        let mut apart = (self.setup.sources.iter()).chain(&self.setup.split.sources);
         if !Media::is_picker(id)
             || items.any(|item| item.source == *source)
             || apart.any(|other| output::shows(other, source))
@@ -1046,6 +1085,13 @@ impl RecorderPage {
         if let Err(error) = self.media().forget_choice(id) {
             log::warn!("the choice for {id} is still known: {error}");
         }
+    }
+
+    /// Shows this state of the recorder until it reports another, for tests and pictures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pretend(&mut self, state: RecorderState, cx: &mut Context<Self>) {
+        self.state = state;
+        self.follow_view(cx);
     }
 
     /// How often the scenes, the panel and the inspector were drawn, for tests.
@@ -1121,6 +1167,14 @@ impl Render for RecorderPage {
         if self.recorder.is_ok() {
             for control in self.render_controls(window, cx) {
                 scaffold = scaffold.action(control);
+            }
+            if self.view == View::Studio {
+                scaffold = scaffold.about(if self.is_split() {
+                    "Records every screen, window and sound you tick into a file of its own, all on \
+                     one timeline."
+                } else {
+                    "Records the scene: everything on the canvas in one video, with the sound."
+                });
             }
         }
         let room = self.room.clone();

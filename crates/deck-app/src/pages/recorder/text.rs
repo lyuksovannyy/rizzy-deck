@@ -2,7 +2,7 @@
 
 use deck_core::media::SourceKind;
 use deck_recorder::{
-    Backend, EncoderPreference, Scene, SceneItem, SourceSpec, TrackKind, local_time,
+    Backend, EncoderPreference, FrameReport, Scene, SceneItem, SourceSpec, TrackKind, local_time,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,23 @@ pub fn count(count: usize, one: &str) -> String {
     } else {
         format!("{count} {one}s")
     }
+}
+
+/// "3 frames lost".
+pub fn frames_lost(lost: u64) -> String {
+    let frames = count(lost.try_into().unwrap_or(usize::MAX), "frame");
+    format!("{frames} lost")
+}
+
+/// The frame rate a file gets, with the one that was asked for if `is_whole`: "59.9 of 60 fps". `None`
+/// for the first second.
+pub fn measured(frames: &FrameReport, is_whole: bool) -> Option<String> {
+    let round = |rate: f64| crate::ui::number((rate * 10.0).round() / 10.0);
+    let rate = round(frames.measured?);
+    Some(match is_whole {
+        true => format!("{rate} of {} fps", round(frames.wanted)),
+        false => format!("{rate} fps"),
+    })
 }
 
 /// "24 Dec, 21:14" in the local time zone, with the year if it is not this one.
@@ -132,8 +149,8 @@ pub const fn source_kind(source: &SourceSpec) -> &'static str {
         SourceSpec::Color { .. } => "Color",
         SourceSpec::Text(_) => "Text",
         SourceSpec::TestPattern { .. } => "Test pattern",
-        SourceSpec::DiscordCamera { .. } => "Discord camera",
-        SourceSpec::DiscordStream { .. } => "Discord stream",
+        SourceSpec::DiscordCamera { .. } => "Camera of a call",
+        SourceSpec::DiscordStream { .. } => "Stream of a call",
     }
 }
 
@@ -242,6 +259,20 @@ mod tests {
         assert_eq!(bytes(250_000_000), "250 MB");
         assert_eq!(count(1, "track"), "1 track");
         assert_eq!(count(3, "track"), "3 tracks");
+    }
+
+    #[test]
+    fn a_measured_rate_is_told_beside_the_wanted_one() {
+        let mut frames = FrameReport {
+            wanted: 60.0,
+            ..FrameReport::default()
+        };
+        assert_eq!(measured(&frames, true), None);
+        frames.measured = Some(59.94);
+        assert_eq!(measured(&frames, true).unwrap(), "59.9 of 60 fps");
+        assert_eq!(measured(&frames, false).unwrap(), "59.9 fps");
+        assert_eq!(frames_lost(1), "1 frame lost");
+        assert_eq!(frames_lost(12), "12 frames lost");
     }
 
     #[test]

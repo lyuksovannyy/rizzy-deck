@@ -7,6 +7,7 @@ use crate::ui::ROW_INSET;
 use deck_core::flume::RecvTimeoutError;
 use deck_core::media::SourceId;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -83,6 +84,8 @@ pub struct MeterView {
     meter: Meter,
     name: SharedString,
     gain: f32,
+    /// Only the level itself, for a row with a name.
+    is_small: bool,
     error: Option<String>,
     _ticks: Task<()>,
 }
@@ -114,9 +117,16 @@ impl MeterView {
             meter: Meter::new(media, id),
             name,
             gain,
+            is_small: false,
             error: None,
             _ticks: ticks,
         }
+    }
+
+    /// Shows only the level itself.
+    pub fn small(mut self) -> Self {
+        self.is_small = true;
+        self
     }
 
     pub fn set_gain(&mut self, gain: f32, cx: &mut Context<Self>) {
@@ -138,6 +148,46 @@ impl Render for MeterView {
             decibels(self.meter.shown * self.gain)
         };
         let small = || div().text_size(u(text::SMALL)).line_height(u(16.0));
+        let bar = div()
+            .id("meter")
+            .role(Role::Meter)
+            .aria_label(format!("Level of {}", self.name))
+            .aria_min_numeric_value(f64::from(FLOOR_DB))
+            .aria_max_numeric_value(0.0)
+            .aria_numeric_value(f64::from(to_db(self.meter.shown * self.gain).min(0.0)))
+            .aria_value(spoken)
+            .test_support()
+            .h(u(4.0))
+            .flex_1()
+            .min_w_0()
+            .rounded_full()
+            .overflow_hidden()
+            .bg(tokens.separator)
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(level))
+                    .rounded_full()
+                    .bg(if level > 0.97 {
+                        tokens.danger
+                    } else {
+                        tokens.text_secondary
+                    }),
+            );
+        if self.is_small {
+            let error = self.error.clone();
+            return div()
+                .id("small-meter")
+                .w_full()
+                .h(u(16.0))
+                .flex()
+                .items_center()
+                .child(bar)
+                .when_some(error, |this, error| {
+                    this.tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
+                })
+                .into_any_element();
+        }
         div()
             .w_full()
             .px(u(ROW_INSET))
@@ -150,32 +200,7 @@ impl Render for MeterView {
                     .flex()
                     .items_center()
                     .gap(u(12.0))
-                    .child(
-                        div()
-                            .id("meter")
-                            .role(Role::Meter)
-                            .aria_label(format!("Level of {}", self.name))
-                            .aria_min_numeric_value(f64::from(FLOOR_DB))
-                            .aria_max_numeric_value(0.0)
-                            .aria_numeric_value(f64::from(
-                                to_db(self.meter.shown * self.gain).min(0.0),
-                            ))
-                            .aria_value(spoken)
-                            .test_support()
-                            .h(u(4.0))
-                            .flex_1()
-                            .min_w_0()
-                            .rounded_full()
-                            .overflow_hidden()
-                            .bg(tokens.separator)
-                            .child(div().h_full().w(relative(level)).rounded_full().bg(
-                                if level > 0.97 {
-                                    tokens.danger
-                                } else {
-                                    tokens.text_secondary
-                                },
-                            )),
-                    )
+                    .child(bar)
                     .child(
                         small()
                             .w(u(VALUE))
@@ -192,6 +217,7 @@ impl Render for MeterView {
                     .clone()
                     .map(|error| small().text_color(tokens.danger).child(error)),
             )
+            .into_any_element()
     }
 }
 

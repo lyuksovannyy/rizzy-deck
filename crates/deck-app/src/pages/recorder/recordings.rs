@@ -2,9 +2,9 @@
 
 use super::RecorderPage;
 use super::library::{Session, Sessions, delete};
-use super::studio::{TIGHT_BELOW, keyed_item};
+use super::studio::{BAR, TIGHT_BELOW, is_stacked, keyed_item};
 use super::text::{ago, bytes, clock, count, track_kind};
-use super::widgets::{PANEL_INSET, Titled as _, Tone, line, note, person_picture};
+use super::widgets::{PANEL_INSET, Titled as _, Tone, hint, line, note, person_picture};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, ROW_INSET, confirm, icon};
@@ -32,6 +32,17 @@ pub struct Recordings {
     /// Something changed while the folders were read.
     is_stale: bool,
     scroll: ScrollHandle,
+    /// Scrolls what is beside the list.
+    details: ScrollHandle,
+}
+
+/// How a recording is listed.
+#[derive(Clone, Copy)]
+enum Look {
+    /// A row of the column at the left, with the contents beside it.
+    Row { is_shown: bool },
+    /// Over the whole width, with the contents below it once it is opened.
+    Fold { is_tight: bool },
 }
 
 impl RecorderPage {
@@ -46,8 +57,9 @@ impl RecorderPage {
         }
         self.recordings.is_scanning = true;
         let output = self.settings.output_folder();
-        let sunbird: SunbirdSettings = self.services.settings.get();
-        let found = cx.background_spawn(async move { Sessions::scan(&output, &sunbird) });
+        let is_offered = self.services.media.discord().is_offered();
+        let sunbird: Option<SunbirdSettings> = is_offered.then(|| self.services.settings.get());
+        let found = cx.background_spawn(async move { Sessions::scan(&output, sunbird.as_ref()) });
         cx.spawn(async move |this, cx| {
             let found = found.await;
             // Fails when the page is gone.
@@ -179,9 +191,10 @@ impl RecorderPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_wide = !is_stacked(window);
         let Some(found) = self.recordings.found.clone() else {
-            return EmptyState::new("film", "Looking for recordings\u{2026}", "")
-                .into_any_element();
+            let state = EmptyState::new("film", "Looking for recordings\u{2026}", "");
+            return self.beside_recordings(is_wide, Vec::new(), state.into_any_element(), cx);
         };
         let problems: Vec<AnyElement> = (!found.problems.is_empty())
             .then(|| {
@@ -206,7 +219,7 @@ impl RecorderPage {
             .collect();
         if found.list.is_empty() && problems.is_empty() {
             let folder = self.settings.output_folder();
-            return EmptyState::new(
+            let state = EmptyState::new(
                 "film",
                 "No recordings yet",
                 format!("What you record is kept in {}.", folder.display()),
@@ -218,6 +231,10 @@ impl RecorderPage {
                     .on_click(cx.listener(|this, _, _, cx| this.show(super::View::Studio, cx))),
             )
             .into_any_element();
+            return self.beside_recordings(is_wide, Vec::new(), state, cx);
+        }
+        if is_wide {
+            return self.render_wide(&found, problems, cx);
         }
         let mut rows: Vec<AnyElement> = problems;
         let now = SystemTime::now();
@@ -228,7 +245,7 @@ impl RecorderPage {
             if index > 0 && !is_open {
                 rows.push(div().px(u(ROW_INSET)).child(line(cx)).into_any_element());
             }
-            rows.push(self.render_session(session, now, is_tight, cx));
+            rows.push(self.render_session(session, now, Look::Fold { is_tight }, cx));
         }
         div()
             .size_full()
@@ -249,37 +266,181 @@ impl RecorderPage {
             .into_any_element()
     }
 
-    fn render_session(
-        &mut self,
-        session: &Session,
-        now: SystemTime,
-        is_tight: bool,
+    /// The list at the left, where the other views have theirs, and `main` beside it. Only `main` where
+    /// there is no room for both.
+    fn beside_recordings(
+        &self,
+        is_wide: bool,
+        rows: Vec<AnyElement>,
+        main: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tokens = cx.tokens();
+        if !is_wide {
+            return main;
+        }
+        let rows = if rows.is_empty() {
+            vec![hint("What you record is listed here.", cx)]
+        } else {
+            rows
+        };
+        let total = self.recordings.found.as_ref().map(|found| found.list.len());
+        let title = match total {
+            Some(total) if total > 0 => count(total, "recording"),
+            _ => "Recordings".to_owned(),
+        };
+        let list = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(u(BAR - 1.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(u(PANEL_INSET + ROW_INSET))
+                    .text_color(cx.tokens().text_secondary)
+                    .child(title),
+            )
+            .child(line(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        div()
+                            .id("recordings")
+                            .role(Role::List)
+                            .aria_label("Recordings")
+                            .test_support()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.recordings.scroll)
+                            .px(u(PANEL_INSET))
+                            .py(u(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(u(2.0))
+                            .children(rows),
+                    )
+                    .vertical_scrollbar(&self.recordings.scroll),
+            );
+        Self::beside_list(list, main, cx)
+    }
+
+    /// The list, and the recording that is chosen in it.
+    fn render_wide(
+        &mut self,
+        found: &Sessions,
+        problems: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = cx.tokens().clone();
+        let now = SystemTime::now();
+        let mut list = found.list.iter();
+        let shown = (list.clone())
+            .find(|session| self.recordings.open.as_ref() == Some(&session.folder))
+            .or_else(|| list.next());
+        let rows = (found.list.iter())
+            .map(|session| {
+                let is_shown = shown.is_some_and(|shown| shown.folder == session.folder);
+                self.render_session(session, now, Look::Row { is_shown }, cx)
+            })
+            .collect();
+        let details = shown.map(|session| {
+            let title = session.title(now);
+            let facts = self.facts(session, now);
+            div()
+                .id("recording-details")
+                .role(Role::Group)
+                .aria_label(title.clone())
+                .test_support()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(u(PANEL_INSET))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(u(text::TITLE))
+                                .line_height(u(24.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(u(text::SMALL))
+                                .line_height(u(16.0))
+                                .text_color(tokens.text_secondary)
+                                .child(facts.join("  \u{b7}  ")),
+                        ),
+                )
+                .child(self.render_session_details(session, 0.0, cx))
+        });
+        let main = div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("recording-main")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.recordings.details)
+                    .p(u(12.0))
+                    .children(problems)
+                    .children(details),
+            )
+            .vertical_scrollbar(&self.recordings.details)
+            .into_any_element();
+        self.beside_recordings(true, rows, main, cx)
+    }
+
+    /// What is worth knowing about a recording at a glance, the most useful first.
+    fn facts(&self, session: &Session, now: SystemTime) -> Vec<String> {
         let manifest = &session.manifest;
-        let is_open = self.recordings.open.as_ref() == Some(&session.folder);
-        let title = SharedString::from(session.title(now));
-        // The most useful first: where there is no room for all, whole ones are left out.
         let mut facts = Vec::new();
         if session.place().is_some() {
             facts.push(ago(manifest.created_unix_ms, &manifest.date, now));
         }
         facts.push(clock(Duration::from_millis(manifest.duration_ms)));
         facts.push(bytes(session.bytes));
-        if !manifest.tracks.is_empty() {
+        if session.is_split() {
+            facts.push(format!("Split, {}", count(manifest.tracks.len(), "file")));
+        } else if !manifest.tracks.is_empty() {
             facts.push(count(manifest.tracks.len(), "track"));
         }
+        facts
+    }
+
+    fn render_session(
+        &mut self,
+        session: &Session,
+        now: SystemTime,
+        look: Look,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = cx.tokens();
+        let manifest = &session.manifest;
+        let is_row = matches!(look, Look::Row { .. });
+        let is_open = match look {
+            Look::Row { is_shown } => is_shown,
+            Look::Fold { .. } => self.recordings.open.as_ref() == Some(&session.folder),
+        };
+        let title = SharedString::from(session.title(now));
+        // Where there is no room for all, whole ones are left out.
+        let mut facts = self.facts(session, now);
         // They are named when it is open.
         let people = manifest.participants.len();
-        if people > 0 && !is_open {
+        if people > 0 && !is_open && !is_row {
             facts.push(if people == 1 {
                 "1 person".into()
             } else {
                 format!("{people} people")
             });
         }
-        if is_tight {
+        if is_row || matches!(look, Look::Fold { is_tight: true }) {
             facts.truncate(3);
         }
         let folder_name = SharedString::from(session.folder_name());
@@ -294,10 +455,20 @@ impl RecorderPage {
         } else {
             None
         };
+        // There is no room beside the title of a row.
+        let badge = if let (true, Some(badge)) = (is_row, badge) {
+            facts.truncate(1);
+            facts.push(badge.to_owned());
+            None
+        } else {
+            badge
+        };
         let name = if session.is_foreign {
             icon("phone", 16.0, tokens.text_secondary)
         } else if session.is_replay() {
             icon("rotate-ccw", 16.0, tokens.text_secondary)
+        } else if session.is_split() {
+            icon("layers", 16.0, tokens.text_secondary)
         } else {
             icon("film", 16.0, tokens.text_secondary)
         };
@@ -343,7 +514,8 @@ impl RecorderPage {
             .tooltip(move |window, cx| Tooltip::new(folder_name.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let open = &mut this.recordings.open;
-                *open = (open.as_ref() != Some(&folder)).then(|| folder.clone());
+                let closes = !is_row && open.as_ref() == Some(&folder);
+                *open = (!closes).then(|| folder.clone());
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
@@ -377,11 +549,13 @@ impl RecorderPage {
                     .text_color(tokens.text_secondary)
                     .child(badge)
             }))
-            .child(if is_open {
-                icon("chevron-down", 14.0, tokens.text_tertiary)
-            } else {
-                icon("chevron-right", 14.0, tokens.text_tertiary)
-            });
+            .children((!is_row).then(|| {
+                if is_open {
+                    icon("chevron-down", 14.0, tokens.text_tertiary)
+                } else {
+                    icon("chevron-right", 14.0, tokens.text_tertiary)
+                }
+            }));
         div()
             .id(SharedString::from(format!(
                 "recording-{}",
@@ -390,8 +564,10 @@ impl RecorderPage {
             .test_support()
             .w_full()
             .child(header)
-            .when(is_open, |this| {
-                this.child(self.render_session_details(session, cx))
+            .when(is_open && !is_row, |this| {
+                // Lines up with the title.
+                let inset = ROW_INSET + 16.0 + 12.0 - 8.0;
+                this.child(self.render_session_details(session, inset, cx))
             })
             .context_menu(move |menu, _, _| {
                 let item = |title: &'static str,
@@ -413,20 +589,26 @@ impl RecorderPage {
                         let _ = page.update(cx, |page, cx| run(page, &session, window, cx));
                     })
                 };
-                menu.item(item("Open", "", |page, session, _, cx| {
-                    page.open_file(session.main_file(), cx);
-                }))
-                .item(item("Show in folder", "", |page, session, _, cx| {
-                    page.reveal(session, cx);
-                }))
-                .separator()
-                .item(
-                    item("Delete\u{2026}", "Delete", |page, session, window, cx| {
-                        page.ask_to_delete(session, window, cx);
-                    })
-                    .danger()
-                    .disabled(menu_session.is_foreign),
-                )
+                let open = match menu_session.is_split() {
+                    true => item("Open folder", "", |page, session, _, cx| {
+                        page.open_file(Some(session.folder.clone()), cx);
+                    }),
+                    false => item("Open", "", |page, session, _, cx| {
+                        page.open_file(session.main_file(), cx);
+                    }),
+                };
+                menu.item(open)
+                    .item(item("Show in folder", "", |page, session, _, cx| {
+                        page.reveal(session, cx);
+                    }))
+                    .separator()
+                    .item(
+                        item("Delete\u{2026}", "Delete", |page, session, window, cx| {
+                            page.ask_to_delete(session, window, cx);
+                        })
+                        .danger()
+                        .disabled(menu_session.is_foreign),
+                    )
             })
             .into_any_element()
     }
@@ -435,6 +617,7 @@ impl RecorderPage {
     fn render_session_details(
         &mut self,
         session: &Session,
+        inset: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
@@ -547,8 +730,7 @@ impl RecorderPage {
             .flex()
             .flex_col()
             .gap(u(8.0))
-            // Lines up with the title.
-            .pl(u(ROW_INSET + 16.0 + 12.0 - 8.0))
+            .pl(u(inset))
             .pr(u(ROW_INSET))
             .pt(u(8.0))
             .pb(u(12.0))
@@ -574,9 +756,18 @@ impl RecorderPage {
                         Button::new("open-recording")
                             .outline()
                             .small()
-                            .title("Open")
+                            // None of the files of a split recording is the whole of it.
+                            .title(if session.is_split() {
+                                "Open folder"
+                            } else {
+                                "Open"
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_file(open.main_file(), cx);
+                                let target = match open.is_split() {
+                                    true => Some(open.folder.clone()),
+                                    false => open.main_file(),
+                                };
+                                this.open_file(target, cx);
                             })),
                     )
                     .child(

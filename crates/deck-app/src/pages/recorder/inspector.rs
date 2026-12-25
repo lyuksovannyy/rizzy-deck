@@ -332,6 +332,17 @@ impl Inspector {
     }
 }
 
+/// The frame rates to choose from, and the one that is set even if it is another.
+pub fn rate_options(set: FrameRate) -> Vec<(FrameRate, SharedString)> {
+    let mut rates: Vec<(FrameRate, SharedString)> = [24, 25, 30, 50, 60, 120]
+        .map(|rate| (FrameRate::whole(rate), format!("{rate} fps").into()))
+        .into();
+    if !rates.iter().any(|(rate, _)| *rate == set) {
+        rates.push((set, format!("{} fps", number(set.as_f64())).into()));
+    }
+    rates
+}
+
 fn color_of(source: &SourceSpec) -> Option<Rgb> {
     match source {
         SourceSpec::Color { color } => Some(*color),
@@ -720,12 +731,6 @@ impl RecorderPage {
             let title = format!("{} \u{d7} {}", canvas.width, canvas.height);
             sizes.push((canvas, title.into()));
         }
-        let mut rates: Vec<(FrameRate, SharedString)> = [24, 25, 30, 50, 60, 120]
-            .map(|rate| (FrameRate::whole(rate), format!("{rate} fps").into()))
-            .into();
-        if !rates.iter().any(|(rate, _)| *rate == fps) {
-            rates.push((fps, format!("{} fps", number(fps.as_f64())).into()));
-        }
         let canvas = choice(
             "canvas-size",
             "Size of the canvas",
@@ -737,7 +742,7 @@ impl RecorderPage {
         let fps = choice(
             "canvas-fps",
             "Frame rate",
-            rates,
+            rate_options(fps),
             &fps,
             |page, rate, cx| page.edit_scene(|scene| scene.fps = rate, cx),
             cx,

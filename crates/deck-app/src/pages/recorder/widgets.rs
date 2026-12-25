@@ -402,6 +402,28 @@ pub fn person_picture(name: &str, picture: Option<Arc<RenderImage>>, cx: &App) -
     }
 }
 
+/// The box of something that is ticked as a whole.
+pub fn check_box(is_on: bool, cx: &App) -> Div {
+    let tokens = cx.tokens();
+    div()
+        .size(u(16.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .map(|this| {
+            if is_on {
+                this.border_color(tokens.accent)
+                    .bg(tokens.accent)
+                    .child(icon("check", 12.0, tokens.on_accent))
+            } else {
+                this.border_color(tokens.text_tertiary)
+            }
+        })
+}
+
 /// Scrolls as far as it takes to show the element, once it is known where that is.
 pub fn reveal<E: IntoElement + ParentElement + Styled + 'static>(
     element: E,
