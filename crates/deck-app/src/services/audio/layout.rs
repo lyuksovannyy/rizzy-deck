@@ -5,9 +5,11 @@ use deck_audio::{
     MixerConfig, MixerHandle, SourceConfig,
 };
 use deck_core::color::Rgb;
-use deck_routing::{DEFAULT_NAMESPACE, DeckDevice, Graph, NodeId, RoutingConfig};
+use deck_routing::{
+    DEFAULT_NAMESPACE, DeckDevice, DeckSound, Graph, MixerEnd, MixerPath, NodeId, RoutingConfig,
+};
 use deck_soundpad::Target;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The key of the channel in which the soundpad plays into a mix.
 pub(super) const fn soundpad_key(target: Target) -> &'static str {
@@ -52,7 +54,7 @@ pub(super) fn routes(config: &RoutingConfig, devices: &DeviceList) -> Vec<Route>
 }
 
 /// The input device that hears what is played into the output `name`.
-fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
+pub(super) fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
     let same = |other: &str| other.eq_ignore_ascii_case(name);
     let output = devices
         .of(Direction::Output)
@@ -95,6 +97,119 @@ fn recorded_from(name: &str, devices: &DeviceList) -> Option<DeviceId> {
     // An output that nothing records is still named, so that the channel says what is missing.
     let input = loopback.or_else(namesake).or(output);
     input.map(|device| device.id.clone())
+}
+
+/// The device with this name in the routing. On Linux it is known before it is in the list.
+pub(super) fn device_id(
+    name: &str,
+    direction: Direction,
+    devices: &DeviceList,
+) -> Option<DeviceId> {
+    let same = |other: &str| other.eq_ignore_ascii_case(name);
+    let mut of_side = devices.of(direction).filter(|device| !device.is_loopback);
+    let found = of_side.find(|device| same(device.id.name()) || same(&device.name));
+    found
+        .map(|device| device.id.clone())
+        .or_else(|| cfg!(target_os = "linux").then(|| DeviceId::new(format!("pulseaudio:{name}"))))
+}
+
+/// How sound passes the mixer: from devices and applications into the mixes, and from those to their
+/// outputs. `route_of` is the channel of the routing that plays into a mixer channel.
+///
+/// A channel that is muted as a whole still counts, because that is switched often and a route that
+/// feeds back must not begin to howl with it.
+pub(super) fn mixer_paths(
+    config: &MixerConfig,
+    devices: &DeviceList,
+    route_of: impl Fn(ChannelId) -> Option<String>,
+) -> Vec<MixerPath> {
+    let id_of = |direction, device: &DeviceSelection| match device {
+        DeviceSelection::Id(id) => Some(id.clone()),
+        other => devices
+            .resolve(direction, other)
+            .map(|device| device.id.clone()),
+    };
+    let sound_of = |mix| match mix {
+        MixId::Monitor => DeckSound::Monitor,
+        MixId::Stream => DeckSound::Stream,
+        MixId::Microphone => DeckSound::Microphone,
+    };
+    let mut paths = BTreeSet::new();
+    let mut add = |from: &MixerEnd, to: &MixerEnd| {
+        paths.insert(MixerPath {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    };
+    for channel in &config.channels {
+        let from = match &channel.source {
+            SourceConfig::Push { key } if Target::ALL.iter().any(|t| soundpad_key(*t) == key) => {
+                MixerEnd::Sound(DeckSound::Soundboard)
+            }
+            SourceConfig::Device { device } => {
+                let Some(id) = id_of(Direction::Input, device) else {
+                    continue;
+                };
+                let device = recorded_end(&id, devices);
+                match (route_of(channel.id), device) {
+                    (Some(route), device) => {
+                        let sound = MixerEnd::Sound(DeckSound::Channel(route));
+                        if let Some(device) = device {
+                            add(&device, &sound);
+                        }
+                        sound
+                    }
+                    (None, Some(device)) => device,
+                    (None, None) => continue,
+                }
+            }
+            _ => continue,
+        };
+        for (mix, hears) in [
+            (MixId::Monitor, !channel.monitor.muted),
+            (MixId::Stream, !channel.stream.muted),
+            (MixId::Microphone, channel.to_microphone),
+        ] {
+            if hears {
+                add(&from, &MixerEnd::Sound(sound_of(mix)));
+            }
+        }
+    }
+    for mix in MixId::ALL {
+        if let Some(id) = id_of(Direction::Output, &config.mix(mix).device) {
+            let output = MixerEnd::Device(id.name().to_owned(), deck_routing::Direction::Playback);
+            add(&MixerEnd::Sound(sound_of(mix)), &output);
+        }
+    }
+    paths.into_iter().collect()
+}
+
+/// What an input records, in the names of the routing: a microphone, or what plays on an output.
+/// `None` for a single program, which has its sound from nowhere else.
+fn recorded_end(id: &DeviceId, devices: &DeviceList) -> Option<MixerEnd> {
+    use deck_routing::Direction as Side;
+    if id.as_str().starts_with("wasapi-process:") {
+        return None;
+    }
+    if id.as_str() == deck_audio::DESKTOP_SOUND {
+        let output = devices.default_device(Direction::Output)?;
+        return Some(MixerEnd::Device(
+            output.id.name().to_owned(),
+            Side::Playback,
+        ));
+    }
+    let name = id.name();
+    if let Some(output) = name.strip_suffix(".monitor") {
+        return Some(MixerEnd::Device(output.to_owned(), Side::Playback));
+    }
+    let is_loopback = (devices.find(Direction::Input, id)).is_some_and(|device| device.is_loopback);
+    // The outputs that the deck makes on macOS are inputs whose ids end with the name.
+    let name = name.rsplit_once('/').map_or(name, |(_, end)| end);
+    let side = match is_loopback {
+        true => Side::Playback,
+        false => Side::Recording,
+    };
+    Some(MixerEnd::Device(name.to_owned(), side))
 }
 
 /// The output a mix plays into: `MicrophoneFeed` becomes the deck's microphone, and `Stream` is what
@@ -451,6 +566,51 @@ mod tests {
 
     fn offline() -> OfflineMixer {
         OfflineMixer::new(EngineConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn paths_say_how_sound_passes_the_mixer() {
+        use deck_routing::Direction as Side;
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish(&mixer, true).unwrap();
+        let mut music = ChannelConfig::new(
+            "Music",
+            SourceConfig::Device {
+                device: DeviceSelection::Id(DeviceId::new("pulseaudio:deck.music.monitor")),
+            },
+        );
+        music.stream.muted = true;
+        music.to_microphone = false;
+        music.monitor.muted = false;
+        // This does not take the way away.
+        music.muted = true;
+        let music = mixer.add_channel(music).unwrap();
+        let output = DeviceSelection::Id(DeviceId::new("pulseaudio:headphones"));
+        mixer.select_output(MixId::Monitor, output).unwrap();
+        let devices = DeviceList(vec![device("pulseaudio:mic", Direction::Input, true)]);
+        let paths = mixer_paths(&mixer.config(), &devices, |id| {
+            (id == music).then(|| "music".to_owned())
+        });
+        let has = |from: MixerEnd, to: MixerEnd| paths.contains(&MixerPath { from, to });
+        let sound = MixerEnd::Sound;
+        let device = |name: &str, side| MixerEnd::Device(name.into(), side);
+        let channel = || sound(DeckSound::Channel("music".into()));
+        assert!(has(
+            device("mic", Side::Recording),
+            sound(DeckSound::Stream)
+        ));
+        assert!(has(sound(DeckSound::Soundboard), sound(DeckSound::Monitor)));
+        assert!(has(device("deck.music", Side::Playback), channel()));
+        assert!(has(channel(), sound(DeckSound::Monitor)));
+        assert!(!has(channel(), sound(DeckSound::Stream)));
+        assert!(!has(channel(), sound(DeckSound::Microphone)));
+        let headphones = device("headphones", Side::Playback);
+        assert!(has(sound(DeckSound::Monitor), headphones));
+        let none = paths
+            .iter()
+            .filter(|path| path.from == sound(DeckSound::Microphone));
+        assert_eq!(none.count(), 0, "it has no output here");
     }
 
     #[test]

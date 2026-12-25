@@ -53,7 +53,7 @@ use deck_core::media::{AudioRx, SourceId, SourceInfo, SourceKind};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_dsp::{ChainHandle, ProcessSpec, SpectrumAnalyzer};
-use deck_routing::{DeckDevice, DeviceRef, Direction, RouterEvent, RoutingConfig};
+use deck_routing::{DeckDevice, DeckSound, DeviceRef, Direction, RouterEvent, RoutingConfig};
 use deck_soundpad::{Player, Target};
 use layout::FeedbackGuard;
 use serde::{Deserialize, Serialize};
@@ -650,6 +650,43 @@ impl Audio {
         })
     }
 
+    /// A sound of the deck, for a route that nothing else can carry.
+    pub(super) fn open_sound(&self, sound: &DeckSound) -> Result<AudioRx, AudioServiceError> {
+        let point = match sound {
+            DeckSound::Stream => TapPoint::Mix(MixId::Stream),
+            DeckSound::Monitor => TapPoint::Mix(MixId::Monitor),
+            DeckSound::Microphone => TapPoint::Mix(MixId::Microphone),
+            // What the others hear of it: a sound that only the user hears is not meant for them.
+            DeckSound::Soundboard => self
+                .soundpad_channel(Target::Microphone)
+                .map(TapPoint::ChannelPreFader)
+                .ok_or_else(|| AudioServiceError::UnknownSource("soundboard".into()))?,
+            DeckSound::Channel(id) => {
+                let channel = lock(&self.0.extras).routes.get(id).copied();
+                let channel =
+                    channel.ok_or_else(|| AudioServiceError::UnknownSource(id.as_str().into()))?;
+                TapPoint::ChannelPreFader(channel)
+            }
+        };
+        Ok(self.mixer()?.tap(point)?.into_receiver())
+    }
+
+    /// The input that has what a device records, or what is played into it, by its name in the
+    /// routing.
+    pub(super) fn input_of(&self, name: &str, side: Direction) -> Option<DeviceId> {
+        let devices = self.mixer().ok()?.devices();
+        match side {
+            Direction::Playback => layout::playing_into(name, &devices),
+            Direction::Recording => layout::device_id(name, deck_audio::Direction::Input, &devices),
+        }
+    }
+
+    /// The output with this name in the routing.
+    pub(super) fn output_of(&self, name: &str) -> Option<DeviceId> {
+        let devices = self.mixer().ok()?.devices();
+        layout::device_id(name, deck_audio::Direction::Output, &devices)
+    }
+
     /// Records everything that plays outside of the mixer. Where a sound cannot go to two outputs,
     /// it is what the default output plays, which has the monitor mix in it if that plays there.
     fn open_desktop(&self) -> Result<TapStream, AudioServiceError> {
@@ -1202,6 +1239,17 @@ impl Keeper {
         }
         self.check_server(&devices);
         self.look_for_listeners();
+        self.tell_paths(&mixer);
+    }
+
+    /// Lets the routing know how sound passes the mixer.
+    fn tell_paths(&self, mixer: &MixerHandle) {
+        let routes = lock(&self.service.0.extras).routes.clone();
+        let paths = layout::mixer_paths(&mixer.config(), &mixer.devices(), |id| {
+            let mut routes = routes.iter();
+            routes.find_map(|(route, channel)| (*channel == id).then(|| route.clone()))
+        });
+        self.service.0.routing.follow_paths(paths);
     }
 
     /// On Linux the deck's own devices are in the sound server. The mixer falls back to the hardware
@@ -1310,6 +1358,7 @@ impl Keeper {
         if outputs(&config) != outputs(&self.config) {
             self.look_for_listeners();
         }
+        self.tell_paths(&mixer);
         *lock(&self.service.0.known) = Some(config.clone());
         self.commands.sync(&config);
         self.config = config;
