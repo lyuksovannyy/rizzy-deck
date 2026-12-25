@@ -61,6 +61,8 @@ pub struct ShortcutField {
     own: Option<BindingId>,
     error: Option<SharedString>,
     shows_error: bool,
+    quiet: bool,
+    stops_when_taken: bool,
     focus: FocusHandle,
     /// Present while keys are recorded.
     recording: Option<Recording>,
@@ -89,6 +91,8 @@ impl ShortcutField {
             own: None,
             error: None,
             shows_error: true,
+            quiet: false,
+            stops_when_taken: false,
             focus: cx.focus_handle(),
             recording: None,
         }
@@ -106,6 +110,21 @@ impl ShortcutField {
     #[must_use]
     pub fn without_error(mut self) -> Self {
         self.shows_error = false;
+        self
+    }
+
+    /// Draws no outline while there is no shortcut, for a list in which most have none.
+    #[must_use]
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    /// Ends the recording when something else has the keys, with [`ShortcutFieldEvent::Taken`] and
+    /// no error, for an owner that asks the user then: while it goes on, no key reaches a question.
+    #[must_use]
+    pub fn stops_when_taken(mut self) -> Self {
+        self.stops_when_taken = true;
         self
     }
 
@@ -202,6 +221,10 @@ impl ShortcutField {
             Recorded::Clear => self.change(None, cx),
             Recorded::Shortcut(shortcut) => {
                 if let Some(problem) = self.problem_with(shortcut, cx) {
+                    if self.stops_when_taken && shortcut.is_valid_global().is_ok() {
+                        self.stop_recording(cx);
+                        return;
+                    }
                     self.error = Some(problem.into());
                     // The service records one shortcut at a time.
                     if self.is_global() {
@@ -296,6 +319,8 @@ impl Render for ShortcutField {
                     .border_1()
                     .border_color(if recording {
                         tokens.accent
+                    } else if self.quiet && shortcut.is_none() {
+                        tokens.outline.opacity(0.0)
                     } else {
                         tokens.outline
                     })

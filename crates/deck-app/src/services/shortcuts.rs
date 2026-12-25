@@ -450,11 +450,18 @@ impl Shortcuts {
                 .with_fix("Choose other keys, or see how the desktop handles global shortcuts.")
             })
             .collect();
+        let titles: BTreeMap<BindingId, String> = (self.wanted().into_iter())
+            .map(|(id, title, _)| (id, title))
+            .collect();
         problems.extend(lock(&self.0.rejected).iter().map(|(id, health)| {
+            let title = titles.get(id).cloned().unwrap_or_else(|| id.to_string());
             Diagnostic::warning(
                 ServiceId::Shortcuts,
                 format!("binding:{id}"),
-                format!("the shortcut of {id} is not in use: {}", health.text()),
+                format!(
+                    "the shortcut of \"{title}\" is not in use: {}",
+                    super::sentence(&health.text())
+                ),
             )
             .with_fix("Choose other keys.")
         }));
@@ -592,18 +599,44 @@ impl Shortcuts {
             .commands
             .get(command.as_str())
             .ok_or_else(|| BindError::UnknownCommand(command.clone()))?;
-        let default = if command.as_str() == TOGGLE_PALETTE {
-            PaletteSettings::default().toggle_shortcut
-        } else {
-            entry.default_shortcut
-        };
-        let mut choices = match default {
+        let mut choices = match default_of(&entry) {
             Some(shortcut) => self.make_room(command, shortcut, on_conflict)?,
             None => Vec::new(),
         };
         choices.push((entry, None));
         keybindings::store(&self.0.settings, choices)?;
         Ok(())
+    }
+
+    /// Gives every command its default shortcut back, in one step. A command whose default an owner
+    /// has by now is left without one; these are returned, each with who has its keys.
+    pub fn reset_all(&self) -> Result<Vec<(Command, BindingInfo)>, BindError> {
+        let owned: Vec<_> = (self.wanted().into_iter())
+            .filter(|(id, ..)| matches!(id, BindingId::Owned { .. }))
+            .collect();
+        let mut choices = Vec::new();
+        let mut left = Vec::new();
+        for (command, _, is_chosen) in self.commands() {
+            if !is_chosen {
+                continue;
+            }
+            let default = default_of(&command);
+            let holder = (owned.iter()).find(|(_, _, keys)| Some(*keys) == default);
+            if let Some((id, title, shortcut)) = holder.cloned() {
+                let holder = BindingInfo {
+                    id,
+                    title,
+                    shortcut,
+                    health: BindingHealth::Unknown,
+                };
+                left.push((command.clone(), holder));
+                choices.push((command, Some(Binding::Unbound)));
+            } else {
+                choices.push((command, None));
+            }
+        }
+        keybindings::store(&self.0.settings, choices)?;
+        Ok(left)
     }
 
     /// The commands that have to give up these keys for `command`, or who does not. Changes
@@ -717,6 +750,15 @@ impl Shortcuts {
     /// Opens the page of the desktop's settings with our shortcuts, where there is one.
     pub fn open_desktop_settings(&self) -> Result<(), CaptureError> {
         Ok(self.0.slot.get()?.open_desktop_settings()?)
+    }
+}
+
+/// The shortcut a command has until the user chooses one.
+fn default_of(command: &Command) -> Option<Shortcut> {
+    if command.id.as_str() == TOGGLE_PALETTE {
+        PaletteSettings::default().toggle_shortcut
+    } else {
+        command.default_shortcut
     }
 }
 
