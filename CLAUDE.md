@@ -89,3 +89,13 @@ export CARGO_TARGET_DIR="$HOME/.cache/rizzy-deck/target" CARGO_BUILD_JOBS=8
 Cargo serializes builds that share a target directory, so a command may wait on "Blocking waiting for file
 lock"; that is expected, let it wait. Build one crate at a time (`-p <crate>`); do not build the whole
 workspace from a feature branch. Never create a `target/` inside the repo or a worktree.
+
+`libclang` is not installed system-wide. Crates that run bindgen (PipeWire for `deck-capture` and `deck-vcam`,
+QuickJS for `deck-ext/tsx`) need these two variables as well, pointing at an unpacked copy of Arch's clang:
+
+```sh
+export LIBCLANG_PATH=/mnt/windows/rizzy-deck-build/clang/usr/lib
+export BINDGEN_EXTRA_CLANG_ARGS="-I/mnt/windows/rizzy-deck-build/clang/usr/lib/clang/23/include"
+```
+
+`sudo pacman -S clang` makes them unnecessary.
