@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Linked into the program for when it runs outside of Rizzy Deck.app, for example with "cargo run"
+     or as a login item: without the descriptions macOS ends a program that opens the microphone.
+     It has no CFBundleIdentifier on purpose. With one, the toolkit believes that it runs in an
+     app, and the notification center of macOS raises an exception where there is none. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Rizzy Deck</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>The mixer passes your microphone on, with effects and voice changers, and the recorder can record it.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Your camera can be a part of the scenes that you record or send to the virtual camera.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>The mixer controls and records the sound of the applications that you put on a channel.</string>
+</dict>
+</plist>
