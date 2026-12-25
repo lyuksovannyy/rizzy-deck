@@ -1,6 +1,6 @@
 //! Ties a session to the pointer: the part between the shortcuts, the capture and the overlay.
 
-use crate::capture::{CaptureLevel, CaptureReport, PointerCapture, PointerEvent};
+use crate::capture::{CaptureLevel, CaptureReport, PointerCapture, PointerEvent, TimedEvent};
 use crate::geometry::Point;
 use crate::model::{MenuId, PageId, RadialMenu};
 use crate::session::{Effect, RadialSession, SessionEvent, SessionOptions};
@@ -41,7 +41,7 @@ use std::time::Instant;
 /// radial.press(&library.menus[0], None, start);
 /// hand.send(PointerEvent::Moved(Point::new(0.0, -80.0)));
 /// for event in radial.pointer_events().try_iter() {
-///     radial.pointer(event, start);
+///     radial.pointer(event.event, event.at);
 /// }
 /// let effects = radial.release(&id, start + Duration::from_millis(200));
 /// assert_eq!(effects[0], Effect::Invoke(Invocation::new("replay.save")));
@@ -84,7 +84,7 @@ impl RadialController {
     }
 
     /// Where the captured pointer reports, for the life of the capture.
-    pub fn pointer_events(&self) -> Receiver<PointerEvent> {
+    pub fn pointer_events(&self) -> Receiver<TimedEvent> {
         self.capture.events()
     }
 
@@ -263,7 +263,9 @@ mod tests {
     fn deliver(radial: &mut RadialController, at: Instant) -> Vec<Effect> {
         let events: Vec<_> = radial.pointer_events().try_iter().collect();
         let events = events.into_iter();
-        events.flat_map(|event| radial.pointer(event, at)).collect()
+        events
+            .flat_map(|event| radial.pointer(event.event, at))
+            .collect()
     }
 
     #[test]
@@ -408,6 +410,6 @@ mod tests {
         let (mut radial, _hand) = controller();
         radial.press(&menu(Activation::Hold), None, after(0));
         let effects = radial.pointer(PointerEvent::Scrolled { dx: 1.0, dy: 0.1 }, after(5));
-        assert_eq!(effects.len(), 1);
+        assert!(matches!(effects[0], Effect::PageChanged { index: 1, .. }));
     }
 }

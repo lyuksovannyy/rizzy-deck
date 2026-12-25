@@ -14,6 +14,19 @@
 //! | Picking in the dead zone | runs the action of the centre, or cancels | the same |
 //! | Picking an empty or disabled slot | cancels | nothing, the menu stays open |
 //!
+//! # Where the pointer is
+//!
+//! A captured pointer reports motion, which counts from the centre of the ring, wherever the cursor
+//! is. A window reports positions. If the ring opened at the pointer, those are the same thing: a
+//! position that is on an item already when the window sees it first is a flick that was faster than
+//! the window, and counts.
+//!
+//! If the ring is elsewhere (the centre of the screen, the last position, moved in from an edge),
+//! the pointer is over some direction before anybody has chosen one. While a shortcut is held,
+//! nothing is highlighted until the pointer has moved as far as the dead zone is wide. Then what
+//! counts is how it moved, as with a captured pointer, and once it is on the ring, what it is on. A
+//! tapped menu waits for a click, so it highlights what a click would pick from the start.
+//!
 //! Letting go before [`SessionOptions::min_hold`] cancels whatever is highlighted, so that brushing
 //! the key does nothing. Clicks before it are ignored.
 
@@ -22,9 +35,6 @@ use crate::model::{Activation, MenuId, PageId, Paging, RadialItem, RadialMenu};
 use deck_core::prelude::{Invocation, MouseButton};
 use std::time::{Duration, Instant};
 
-/// How far an absolute pointer must move from where it was first seen before it counts, in logical
-/// pixels. The overlay window reports a position as soon as it appears, which is no choice.
-const WAKE_DISTANCE: f64 = 3.0;
 /// A wheel that rested this long starts to count from zero, so that small touches do not add up.
 const SCROLL_REST: Duration = Duration::from_millis(500);
 
@@ -58,6 +68,12 @@ pub enum SessionEvent {
     Opened {
         /// The centre.
         origin: Option<Point>,
+    },
+    /// The window with the menu is there. `at_pointer` says whether its centre is where the pointer
+    /// was when the menu opened. Until this is known, it is not.
+    Placed {
+        /// Whether it is.
+        at_pointer: bool,
     },
     /// The pointer moved by this much.
     PointerBy(Point),
@@ -109,7 +125,8 @@ pub enum CloseReason {
 pub enum Effect {
     /// Highlight this slot, or nothing. Only slots that can be picked are highlighted.
     Highlight(Option<usize>),
-    /// Show another page. Also the first effect of a session.
+    /// Show another page. Also the first effect of a session. A [`Highlight`](Self::Highlight) for
+    /// the new page follows, also if the slot stays the same.
     PageChanged {
         /// Its place in [`RadialMenu::pages`].
         index: usize,
@@ -135,9 +152,12 @@ pub struct RadialSession {
     origin: Option<Point>,
     /// From the centre to the pointer.
     offset: Point,
-    /// The first absolute position, until the pointer has moved away from it.
-    resting: Option<Point>,
-    has_position: bool,
+    /// The first absolute position.
+    start: Option<Point>,
+    /// Whether the pointer has left the start on purpose.
+    has_left: bool,
+    /// Whether the centre is where the pointer was.
+    is_at_pointer: bool,
     highlighted: Option<usize>,
     scroll: f64,
     scrolled_at: Option<Instant>,
@@ -155,8 +175,9 @@ impl RadialSession {
             is_over: false,
             origin: None,
             offset: Point::ZERO,
-            resting: None,
-            has_position: false,
+            start: None,
+            has_left: false,
+            is_at_pointer: false,
             highlighted: None,
             scroll: 0.0,
             scrolled_at: None,
@@ -230,6 +251,10 @@ impl RadialSession {
         };
         let is_early = at.saturating_duration_since(opened) < self.options.min_hold;
         match event {
+            SessionEvent::Placed { at_pointer } => {
+                self.is_at_pointer = at_pointer;
+                Vec::new()
+            }
             SessionEvent::PointerBy(by) => self.move_by(by),
             SessionEvent::PointerAt(position) => self.move_to(position),
             SessionEvent::Scrolled(notches) => self.scroll(notches, at),
@@ -300,18 +325,25 @@ impl RadialSession {
         if !position.is_finite() {
             return Vec::new();
         }
+        let start = *self.start.get_or_insert(position);
         let origin = *self.origin.get_or_insert(position);
-        if !self.has_position {
-            self.has_position = true;
-            self.resting = Some(position);
-        }
-        if let Some(resting) = self.resting {
-            if (position - resting).length() < WAKE_DISTANCE {
+        let from_center = position - origin;
+        let is_gesture = self.menu.activation == Activation::Hold && !self.is_at_pointer;
+        self.offset = if !is_gesture || start == origin {
+            from_center
+        } else {
+            let moved = position - start;
+            let appearance = &self.menu.appearance;
+            self.has_left |= moved.length() >= appearance.dead_zone.max(1.0);
+            if !self.has_left {
                 return Vec::new();
             }
-            self.resting = None;
-        }
-        self.offset = position - origin;
+            if from_center.length() <= appearance.radius + appearance.item_size / 2.0 {
+                from_center
+            } else {
+                moved
+            }
+        };
         self.update_highlight()
     }
 
@@ -378,8 +410,10 @@ impl RadialSession {
             page: self.menu.pages[next].id.clone(),
             direction: if forward { 1 } else { -1 },
         }];
-        // The pointer stays, but something else is under it now.
-        effects.extend(self.update_highlight());
+        // The pointer stays, but something else is under it now. Always said, as whoever draws the
+        // new page starts it without a highlight.
+        self.update_highlight();
+        effects.push(Effect::Highlight(self.highlighted));
         effects
     }
 
@@ -709,8 +743,15 @@ mod tests {
     fn turning_the_page_highlights_what_is_there() {
         let mut run = Run::new(menu(Activation::Hold));
         run.send(10, UP);
-        // Slot 0 on both pages: no change.
-        assert_eq!(run.send(20, Scrolled(1.0)).len(), 1);
+        // Slot 0 on both pages: it has to be said again, or letting go would pick what nobody sees.
+        let effects = run.send(20, Scrolled(1.0));
+        assert!(matches!(
+            effects[..],
+            [
+                Effect::PageChanged { index: 1, .. },
+                Effect::Highlight(Some(0))
+            ]
+        ));
         let effects = run.send(30, Scrolled(1.0));
         assert!(matches!(
             effects[..],
@@ -762,18 +803,77 @@ mod tests {
     }
 
     #[test]
-    fn absolute_positions_are_seen_from_the_centre() {
-        let mut run = Run::at(menu(Activation::Hold), Some(Point::new(500.0, 500.0)));
-        // Where the pointer happened to be when the window appeared.
-        assert_eq!(run.send(10, PointerAt(Point::new(900.0, 500.0))), []);
-        assert_eq!(run.send(20, PointerAt(Point::new(901.0, 500.0))), []);
-        assert_eq!(run.session.highlighted(), None);
+    fn a_flick_faster_than_the_window_counts() {
+        let mut run = Run::at(menu(Activation::Hold), Some(Point::ZERO));
+        run.send(5, Placed { at_pointer: true });
+        // The first that the window sees of it.
         assert_eq!(
-            run.send(30, PointerAt(Point::new(905.0, 500.0))),
+            run.send(10, PointerAt(Point::new(0.0, -90.0))),
+            [Effect::Highlight(Some(0))]
+        );
+        assert_eq!(run.send(120, ShortcutReleased), picked("up"));
+        // The hand trembles.
+        let mut run = Run::at(menu(Activation::Hold), Some(Point::ZERO));
+        run.send(5, Placed { at_pointer: true });
+        assert_eq!(run.send(10, PointerAt(Point::new(4.0, -3.0))), []);
+        assert_eq!(run.send(120, ShortcutReleased), closed(CloseReason::Center));
+    }
+
+    /// The ring is in the middle of the screen, and the pointer was somewhere above it.
+    #[test]
+    fn a_ring_elsewhere_needs_a_motion_on_purpose() {
+        for placed in [true, false] {
+            let mut run = Run::at(menu(Activation::Hold), Some(Point::ZERO));
+            if placed {
+                run.send(1, Placed { at_pointer: false });
+            }
+            for (ms, x) in [(10, 20.0), (20, 24.0), (30, 50.0)] {
+                assert_eq!(run.send(ms, PointerAt(Point::new(x, -500.0))), []);
+            }
+            assert_eq!(run.send(130, ShortcutReleased), closed(CloseReason::Center));
+        }
+        // A flick to the right means the right, although the pointer stays above the ring.
+        let mut run = Run::at(menu(Activation::Hold), Some(Point::ZERO));
+        run.send(10, PointerAt(Point::new(20.0, -500.0)));
+        assert_eq!(
+            run.send(20, PointerAt(Point::new(100.0, -500.0))),
+            [Effect::Highlight(Some(1))]
+        );
+        // And back where it started, nothing.
+        assert_eq!(
+            run.send(30, PointerAt(Point::new(21.0, -500.0))),
+            [Effect::Highlight(None)]
+        );
+        // On the ring it is what it is on.
+        assert_eq!(
+            run.send(40, PointerAt(Point::new(-130.0, 5.0))),
+            [Effect::Highlight(Some(3))]
+        );
+        assert_eq!(run.session.pointer(), Point::new(-130.0, 5.0));
+    }
+
+    /// The ring was moved in from the corner that the pointer is in.
+    #[test]
+    fn a_ring_moved_from_an_edge_takes_flicks() {
+        let mut run = Run::at(menu(Activation::Hold), Some(Point::ZERO));
+        run.send(1, Placed { at_pointer: false });
+        assert_eq!(run.send(10, PointerAt(Point::new(170.0, 170.0))), []);
+        assert_eq!(
+            run.send(20, PointerAt(Point::new(170.0, 100.0))),
+            [Effect::Highlight(Some(0))]
+        );
+        assert_eq!(run.send(200, ShortcutReleased), picked("up"));
+    }
+
+    #[test]
+    fn a_tapped_menu_shows_what_a_click_would_pick() {
+        let mut run = Run::at(menu(Activation::Tap), Some(Point::new(500.0, 500.0)));
+        assert_eq!(
+            run.send(10, PointerAt(Point::new(900.0, 500.0))),
             [Effect::Highlight(Some(1))]
         );
         // Not limited: it is where the user sees the pointer.
-        assert_eq!(run.session.pointer(), Point::new(405.0, 0.0));
+        assert_eq!(run.session.pointer(), Point::new(400.0, 0.0));
         assert_eq!(
             run.send(40, PointerAt(Point::new(500.0, 501.0))),
             [Effect::Highlight(None)]
