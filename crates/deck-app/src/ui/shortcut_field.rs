@@ -362,6 +362,7 @@ impl Render for ShortcutField {
         let is_focused = self.focus.is_focused(window);
         let (hovered, pressed) = (tokens.pressed, tokens.selected);
         let field = div()
+            .max_w_full()
             .flex()
             .items_center()
             .gap(u(4.0))
@@ -394,7 +395,9 @@ impl Render for ShortcutField {
                     })
                     .test_support()
                     .track_focus(&self.focus)
-                    .h(u(32.0))
+                    // Many keys take a second line where the field is short.
+                    .min_h(u(32.0))
+                    .py(u(5.0))
                     .min_w(u(136.0))
                     .flex()
                     .items_center()
@@ -435,7 +438,7 @@ impl Render for ShortcutField {
                     })
                     .map(|this| match (recording, shortcut) {
                         (true, _) => this.child("Press the keys\u{2026}"),
-                        (false, Some(shortcut)) => this.child(Keycaps::new(shortcut)),
+                        (false, Some(shortcut)) => this.child(Keycaps::new(shortcut).wrap()),
                         (false, None) => this.child("Record shortcut"),
                     })
                     .on_click(cx.listener(|field, _, window, cx| {
@@ -447,6 +450,7 @@ impl Render for ShortcutField {
         let hint = (self.hint()).filter(|_| self.shows_error && error.is_none());
         let hint_color = tokens.text_tertiary;
         div()
+            .max_w_full()
             .flex()
             .flex_col()
             .items_end()
