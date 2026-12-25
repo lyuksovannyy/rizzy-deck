@@ -768,6 +768,10 @@ impl ActionForm {
                         .words(label)
                         .text_color(text)
                         .selected(is_on)
+                        // The Kit's own difference is a shade of gray.
+                        .when(is_on, |this| {
+                            this.bg(tokens.selected).border_color(tokens.accent)
+                        })
                         .toggled(is_on)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut held = held;

@@ -995,12 +995,15 @@ impl MacroEditor {
                     .id(id)
                     .aria_label(label)
                     .appearance(false)
-                    .h_full()
+                    // Its own height is fixed, and the usual one is too much.
+                    .small()
                     // With the border, its text starts where that of the rows does.
                     .px(u(ROW_INSET - 1.0));
                 let place = div()
                     .id(SharedString::from(format!("{id}-field")))
                     .test_support()
+                    .flex()
+                    .items_center()
                     .rounded(px(radius::CONTROL))
                     .border_1()
                     .border_color(tokens.accent.opacity(if is_focused { 1.0 } else { 0.0 }))
@@ -1753,7 +1756,7 @@ impl MacroEditor {
                             .accessibility_label("Keyboard shortcuts")
                             .tooltip("Keyboard shortcuts"),
                     )
-                    .content(|_, _, cx| render_keys(cx)),
+                    .content(|_, window, cx| render_keys(window, cx)),
             )
             .child(
                 Button::new("record-actions")
@@ -1948,10 +1951,11 @@ pub(super) fn drop_mark<T: 'static>(group: SharedString, left: f32, accent: Hsla
 }
 
 /// What the keys do in the two lists.
-fn render_keys(cx: &App) -> impl IntoElement + use<> {
+fn render_keys(window: &Window, cx: &App) -> impl IntoElement + use<> {
     let tokens = cx.tokens();
     let line = |text: &'static str, keys: &[&str]| {
         div()
+            .flex_none()
             .h(u(28.0))
             .flex()
             .items_center()
@@ -1966,6 +1970,7 @@ fn render_keys(cx: &App) -> impl IntoElement + use<> {
     };
     let title = |text: &'static str| {
         div()
+            .flex_none()
             .text_size(u(text::SMALL))
             .line_height(u(16.0))
             .text_color(tokens.text_tertiary)
@@ -1974,6 +1979,9 @@ fn render_keys(cx: &App) -> impl IntoElement + use<> {
     div()
         .id("keys-list")
         .test_support()
+        // In a small window it scrolls.
+        .max_h(window.viewport_size().height * 0.55)
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .text_size(u(text::BODY))
@@ -1990,7 +1998,7 @@ fn render_keys(cx: &App) -> impl IntoElement + use<> {
             "Move out of or into a block",
             &["Alt+Left", "Alt+Right"],
         ))
-        .child(div().h(u(8.0)))
+        .child(div().flex_none().h(u(8.0)))
         .child(title("List of macros"))
         .child(line("Edit", &["Enter"]))
         .child(line("Turn on or off", &["Space"]))

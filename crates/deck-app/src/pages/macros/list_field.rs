@@ -64,10 +64,10 @@ impl ListField {
         let typed = cx.new(|cx| InputState::new(window, cx).placeholder("Add, then press Enter"));
         cx.subscribe_in(&typed, window, |this, _, event, window, cx| {
             // Leaving the field takes the text as well, which would be lost otherwise.
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                if this.take_typed(window, cx).is_some() {
-                    this.changed(cx);
-                }
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                && this.take_typed(window, cx).is_some()
+            {
+                this.changed(cx);
             }
         })
         .detach();
