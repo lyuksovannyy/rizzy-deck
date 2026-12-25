@@ -1622,18 +1622,16 @@ fn a_damaged_voice_file_is_kept_and_a_failed_write_is_told(cx: &mut TestAppConte
     let file = config.join("voice.json");
     std::fs::write(&file, "{ nonsense").unwrap();
     let mixer = show((app, _sound), cx);
-    let kept = std::fs::read_to_string(config.join("voice.json.unreadable")).unwrap();
-    assert_eq!(kept, "{ nonsense");
     let found = |key: &str| {
         let all = mixer.services().diagnostics.of(ServiceId::Audio);
         all.into_iter().find(|found| found.key == key)
     };
-    assert!(
-        found("file:voice")
-            .unwrap()
-            .problem
-            .contains("voice changer")
-    );
+    let all = mixer.services().diagnostics.of(ServiceId::Audio);
+    let damaged = all.iter().find(|found| found.kept_file().is_some());
+    let damaged = damaged.unwrap_or_else(|| panic!("{all:?}"));
+    assert!(damaged.problem.contains("voice changer"));
+    let kept = std::fs::read_to_string(damaged.kept_file().unwrap()).unwrap();
+    assert_eq!(kept, "{ nonsense");
 
     // Nothing can be put in the place of a folder that is not empty.
     std::fs::create_dir_all(file.join("in the way")).unwrap();

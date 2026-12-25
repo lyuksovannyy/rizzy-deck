@@ -196,6 +196,8 @@ struct Inner {
     meters: Bus<Arc<Meters>>,
     mixer_file: PathBuf,
     extras_file: PathBuf,
+    /// One of the two is damaged and could not be renamed, so nothing may be saved over it.
+    is_locked: AtomicBool,
     presets: PathBuf,
 }
 
@@ -237,6 +239,7 @@ impl Audio {
             meters: Bus::with_capacity(4),
             mixer_file: MixerConfig::file(paths),
             extras_file: paths.config_dir.join("mixer-effects.json"),
+            is_locked: AtomicBool::new(false),
             presets: paths.data_dir.join("effect-presets"),
         }))
     }
@@ -256,12 +259,28 @@ impl Audio {
         let changes = self.0.settings.subscribe();
         let routing = self.0.routing.subscribe();
         let graph = self.0.routing.subscribe_graph();
-        let mut extras: Extras = load_or_default(&self.0.extras_file, &self.0.diagnostics);
+        let damaged = |file: &std::path::Path, error: &dyn std::fmt::Display, lost: &str| {
+            let diagnostics = &self.0.diagnostics;
+            if !diagnostics.keep_damaged(ServiceId::Audio, file, error, lost) {
+                self.0.is_locked.store(true, Ordering::Release);
+            }
+        };
+        let mut extras: Extras = match load_json(&self.0.extras_file) {
+            Ok(extras) => extras,
+            Err(error) => {
+                if !error.is_not_found() {
+                    let lost = "The mixer started without its effects";
+                    damaged(&self.0.extras_file, &error, lost);
+                }
+                Extras::default()
+            }
+        };
         let is_new = !self.0.mixer_file.exists();
         let (mut config, version) = match MixerConfig::load_versioned(&self.0.mixer_file) {
             Ok(loaded) => loaded,
             Err(error) => {
-                put_aside(&self.0.mixer_file, &error, &self.0.diagnostics);
+                let lost = "The mixer started with new channels";
+                damaged(&self.0.mixer_file, &error, lost);
                 (MixerConfig::default(), MixerConfig::VERSION)
             }
         };
@@ -696,6 +715,9 @@ impl Audio {
     }
 
     fn write(&self, config: &MixerConfig) {
+        if self.0.is_locked.load(Ordering::Acquire) {
+            return;
+        }
         let extras = {
             let chains = lock(&self.0.chains);
             let mut extras = lock(&self.0.extras);
@@ -782,44 +804,6 @@ impl Drop for Spectrum {
             lock(&self.home).get_or_insert(analyzer);
         }
     }
-}
-
-/// Reads a file of ours. One that cannot be read is kept under another name, because the next save
-/// would replace it.
-fn load_or_default<T: Default + serde::de::DeserializeOwned>(
-    path: &std::path::Path,
-    diagnostics: &Diagnostics,
-) -> T {
-    match load_json(path) {
-        Ok(value) => value,
-        Err(error) if error.is_not_found() => T::default(),
-        Err(error) => {
-            put_aside(path, &error, diagnostics);
-            T::default()
-        }
-    }
-}
-
-fn put_aside(path: &std::path::Path, error: &dyn std::fmt::Display, diagnostics: &Diagnostics) {
-    put_file_aside(path, "the mixer starts from scratch", error, diagnostics);
-}
-
-/// Keeps a damaged file of the mixer under another name and tells the user, with what it means.
-pub(crate) fn put_file_aside(
-    path: &std::path::Path,
-    meaning: &str,
-    error: &dyn std::fmt::Display,
-    diagnostics: &Diagnostics,
-) {
-    let kept = path.with_extension("json.unreadable");
-    let outcome = match std::fs::rename(path, &kept) {
-        Ok(()) => format!("It is kept as {}.", kept.display()),
-        Err(error) => format!("It could not be kept: {error}"),
-    };
-    let problem = format!("{meaning}: {error}. {outcome}");
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let key = format!("file:{name}");
-    diagnostics.report(Diagnostic::warning(ServiceId::Audio, key, problem));
 }
 
 /// Owns the engine, on a thread of its own.
@@ -1260,18 +1244,5 @@ mod tests {
         for other in ["mixer:channel:x", "mixer:", "discord:1:voice", DESKTOP] {
             assert_eq!(parse_tap(&other.into()), None, "{other}");
         }
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_read_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mixer-effects.json");
-        std::fs::write(&path, "{ nonsense").unwrap();
-        let diagnostics = Diagnostics::default();
-        let extras: Extras = load_or_default(&path, &diagnostics);
-        assert_eq!(extras, Extras::default());
-        assert!(!path.exists());
-        assert!(dir.path().join("mixer-effects.json.unreadable").exists());
-        assert_eq!(diagnostics.list().len(), 1);
     }
 }

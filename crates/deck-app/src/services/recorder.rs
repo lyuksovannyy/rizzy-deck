@@ -9,12 +9,14 @@ use deck_capture::PickTarget;
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Selector};
+use deck_core::fs::SetAside;
 use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_recorder::{
     BuiltinSources, Ffmpeg, Recorder as Engine, RecorderError, RecorderEvent, RecorderHandle,
     RecorderSettings, Scene, SceneCollection, SceneItem, SourceProvider, SourceSpec,
+    UnreadableFile,
 };
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -129,37 +131,31 @@ impl Recorder {
 
     /// Tells of files that could not be read. Without that, scenes would seem to be gone.
     fn report_unreadable(&self, handle: &RecorderHandle, notifier: &Notifier) {
-        for file in handle.unreadable_files() {
-            let name = file.file.file_name().unwrap_or_default().to_string_lossy();
-            let what = match &*name {
-                "scenes.json" => "The scenes",
-                _ => "The choice of what is recorded",
-            };
-            let (outcome, fix) = match &file.kept_as {
-                Some(kept) => (
-                    "The recorder started with new ones, and the old file is kept.",
-                    format!(
-                        "To go back, quit Rizzy Deck, repair {} and rename it to {name}.",
-                        kept.display()
-                    ),
+        for found in handle.unreadable_files() {
+            let (UnreadableFile::SetAside(SetAside { file, .. })
+            | UnreadableFile::InPlace { file, .. }) = found;
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let (title, lost) = match &*name {
+                "scenes.json" => (
+                    "The scenes could not be read",
+                    "The recorder started with new scenes",
                 ),
-                None => (
-                    "The file could not be renamed either, so changes are not saved.",
-                    format!(
-                        "Repair or move {}, then restart Rizzy Deck.",
-                        file.file.display()
-                    ),
+                _ => (
+                    "The choice of what is recorded could not be read",
+                    "The choice of what is recorded starts over",
                 ),
             };
-            let title = format!("{what} could not be read");
-            let problem = format!("{title}: {}. {outcome}", file.reason.trim_end_matches('.'));
-            let key = format!("unreadable:{name}");
-            self.diagnostics.report(
-                Diagnostic::warning(ServiceId::Recorder, key, problem).with_fix(fix.clone()),
-            );
-            notifier.show(
-                Notice::new(Level::Warning, title, format!("{outcome} {fix}")).with_tag(&*name),
-            );
+            let problem = match found {
+                UnreadableFile::SetAside(aside) => {
+                    Diagnostic::set_aside(ServiceId::Recorder, aside, lost)
+                }
+                UnreadableFile::InPlace { file, reason } => {
+                    Diagnostic::stuck_file(ServiceId::Recorder, file, reason, lost)
+                }
+            };
+            let text = problem.fix.clone().unwrap_or_default();
+            notifier.show(Notice::new(Level::Warning, title, text).with_tag(&*name));
+            self.diagnostics.report(problem);
         }
     }
 

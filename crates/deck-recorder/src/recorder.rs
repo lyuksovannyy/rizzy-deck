@@ -17,6 +17,7 @@ use crate::session::{Destination, Saved, Session, SessionPlan, separate_streams}
 use crate::settings::{RecorderSettings, ReplayStorage};
 use crate::setup::{IsoSource, RecordingSetup};
 use crate::source::SourceProvider;
+use deck_core::fs::{SetAside, set_aside};
 use deck_core::media::{MediaClock, SourceId, VideoRx};
 use deck_core::paths::Paths;
 use flume::{Receiver, RecvTimeoutError, Sender};
@@ -198,9 +199,11 @@ impl Recorder {
             &mut unreadable,
         );
         // What could not be moved away must not be written over.
-        let writable = |file: PathBuf| {
-            let mut lost = unreadable.iter().filter(|file| file.kept_as.is_none());
-            (!lost.any(|other| other.file == file)).then_some(file)
+        let writable = |path: PathBuf| {
+            let is_stuck = unreadable.iter().any(
+                |other| matches!(other, UnreadableFile::InPlace { file, .. } if *file == path),
+            );
+            (!is_stuck).then_some(path)
         };
         let (scenes_file, setup_file) = (writable(scenes_file), writable(setup_file));
         let events = Events::new();
@@ -282,13 +285,16 @@ impl Drop for Recorder {
 
 /// A file of the recorder that could not be read, so that it started with an empty one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreadableFile {
-    /// Where it was.
-    pub file: PathBuf,
-    /// Where it is now. If absent it could not be moved; then it stays as it is and nothing is saved.
-    pub kept_as: Option<PathBuf>,
-    /// What is wrong with it.
-    pub reason: String,
+pub enum UnreadableFile {
+    /// It is kept under another name.
+    SetAside(SetAside),
+    /// It could not be renamed. It stays as it is, and nothing is saved.
+    InPlace {
+        /// The file.
+        file: PathBuf,
+        /// What is wrong with it.
+        reason: String,
+    },
 }
 
 /// Loads a file; one that cannot be read is put aside rather than overwritten.
@@ -298,31 +304,18 @@ fn load_or_keep<T: Default>(
     unreadable: &mut Vec<UnreadableFile>,
 ) -> T {
     load(file).unwrap_or_else(|error| {
-        let kept_as = put_aside(file)
-            .inspect_err(|error| log::error!("cannot rename {}: {error}", file.display()))
-            .ok();
-        log::error!("{error}; it is kept as {kept_as:?}");
-        unreadable.push(UnreadableFile {
-            file: file.to_owned(),
-            kept_as,
-            reason: error.to_string(),
+        unreadable.push(match set_aside(file, &error) {
+            Ok(aside) => UnreadableFile::SetAside(aside),
+            Err(renaming) => {
+                log::error!("{error}, and cannot rename {}: {renaming}", file.display());
+                UnreadableFile::InPlace {
+                    file: file.to_owned(),
+                    reason: error.to_string(),
+                }
+            }
         });
         T::default()
     })
-}
-
-/// Renames a file to a name that no earlier one has.
-fn put_aside(file: &Path) -> std::io::Result<PathBuf> {
-    let stamp = unix_ms();
-    let mut names = (0..).map(|n| match n {
-        0 => file.with_extension(format!("broken-{stamp}.json")),
-        n => file.with_extension(format!("broken-{stamp}-{n}.json")),
-    });
-    // The numbers do not end.
-    let free = names.find(|name| !name.exists());
-    let aside = free.unwrap_or_else(|| file.with_extension("broken.json"));
-    fs::rename(file, &aside)?;
-    Ok(aside)
 }
 
 impl RecorderHandle {
@@ -1530,11 +1523,11 @@ mod tests {
             let recorder = start();
             let handle = recorder.handle();
             assert_eq!(handle.scenes().scenes.len(), 1);
-            let [file] = handle.unreadable_files() else {
+            let [UnreadableFile::SetAside(aside)] = handle.unreadable_files() else {
                 panic!("{:?}", handle.unreadable_files());
             };
-            assert_eq!(file.file, data.join("scenes.json"));
-            kept.push((file.kept_as.clone().unwrap(), text));
+            assert_eq!(aside.file, data.join("scenes.json"));
+            kept.push((aside.kept.clone(), text));
         }
         for (file, text) in kept {
             assert_eq!(fs::read_to_string(file).unwrap(), text);
@@ -1548,11 +1541,12 @@ mod tests {
         let saved = save(&None, |_| panic!("it was"));
         assert!(matches!(saved, Err(RecorderError::NotSaved)));
         let missing = tempfile::tempdir().unwrap().path().join("no/scenes.json");
-        assert!(put_aside(&missing).is_err());
         let mut unreadable = Vec::new();
         let failing = |_: &Path| Err::<u8, _>(RecorderError::Closed);
         load_or_keep(&missing, failing, &mut unreadable);
-        assert_eq!(unreadable[0].kept_as, None);
+        assert!(
+            matches!(&unreadable[..], [UnreadableFile::InPlace { file, .. }] if *file == missing)
+        );
     }
 
     #[test]

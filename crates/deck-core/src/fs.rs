@@ -284,23 +284,33 @@ fn or_set_aside<T>(path: &Path, read: Result<T, FsError>) -> Result<Loaded<T>, F
     if !is_damaged {
         return Err(error);
     }
-    let kept = match set_aside(path) {
-        Ok(kept) => kept,
+    match set_aside(path, &error) {
+        Ok(aside) => Ok(Loaded::SetAside(aside)),
         Err(source) => {
             let damage = Box::new(error);
-            return Err(FsError::SetAside { damage, source });
+            Err(FsError::SetAside { damage, source })
         }
-    };
-    log::warn!("{error}; the file is now {}", kept.display());
-    Ok(Loaded::SetAside(SetAside {
+    }
+}
+
+/// Keeps a file under another name because its content is no use, for a reason that only its owner
+/// can see, such as a newer version. If the file itself is damaged, [`load_json_or_set_aside`] does
+/// this.
+///
+/// After an error the file is still in its place. Then do not save over it.
+pub fn set_aside(path: impl AsRef<Path>, reason: impl std::fmt::Display) -> io::Result<SetAside> {
+    let path = path.as_ref();
+    let kept = keep(path)?;
+    log::warn!("{reason}; the file is now {}", kept.display());
+    Ok(SetAside {
         file: path.to_owned(),
         kept,
-        reason: error.to_string(),
-    }))
+        reason: reason.to_string(),
+    })
 }
 
 /// Renames a file to "name.broken-<seconds>.ext", or with a number after it if that is taken.
-fn set_aside(path: &Path) -> io::Result<PathBuf> {
+fn keep(path: &Path) -> io::Result<PathBuf> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_secs());

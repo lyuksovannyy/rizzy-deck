@@ -6,7 +6,7 @@
 
 use crate::bridge;
 use crate::services::{
-    Audio, AudioNews, ChainTarget, Diagnostic, Diagnostics, ServiceId, Services, put_file_aside,
+    Audio, AudioNews, ChainTarget, Diagnostic, Diagnostics, ServiceId, Services,
 };
 use deck_audio::{ChannelId, SourceConfig};
 use deck_core::bus::Bus;
@@ -159,7 +159,7 @@ fn adopt(state: &mut State, chain: &ChainHandle) -> Vec<NodeId> {
 }
 
 /// Writes the file on a thread of its own, which ends with the voice changer.
-fn spawn_writer(file: PathBuf, diagnostics: Diagnostics) -> Sender<Write> {
+fn spawn_writer(file: PathBuf, can_save: bool, diagnostics: Diagnostics) -> Sender<Write> {
     const KEY: &str = "voice";
     let report = {
         let diagnostics = diagnostics.clone();
@@ -178,6 +178,8 @@ fn spawn_writer(file: PathBuf, diagnostics: Diagnostics) -> Sender<Write> {
         .spawn(move || {
             for order in orders {
                 match order {
+                    // A damaged file is there that must not be lost.
+                    Write::Save(_) if !can_save => {}
                     Write::Save(saved) => match save_json(&file, &saved) {
                         Ok(()) => diagnostics.clear(ServiceId::Audio, KEY),
                         Err(error) => failed(&error),
@@ -197,12 +199,14 @@ impl VoiceChanger {
     /// The voice changer of the application.
     pub fn new(services: &Services) -> Self {
         let file = services.paths.config_dir.join("voice.json");
+        let mut can_save = true;
         let saved = match load_json::<Saved>(&file) {
             Ok(saved) => saved,
             Err(error) => {
                 if !error.is_not_found() {
-                    let meaning = "the voice changer starts from scratch";
-                    put_file_aside(&file, meaning, &error, &services.diagnostics);
+                    let lost = "The voice changer started without your voice";
+                    let diagnostics = &services.diagnostics;
+                    can_save = diagnostics.keep_damaged(ServiceId::Audio, &file, &error, lost);
                 }
                 Saved::default()
             }
@@ -210,7 +214,7 @@ impl VoiceChanger {
         Self(Arc::new(Inner {
             audio: services.audio.clone(),
             presets: voice_presets(),
-            writer: spawn_writer(file, services.diagnostics.clone()),
+            writer: spawn_writer(file, can_save, services.diagnostics.clone()),
             state: Mutex::new(State {
                 saved,
                 ..State::default()

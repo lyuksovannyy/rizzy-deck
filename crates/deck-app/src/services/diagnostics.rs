@@ -59,6 +59,20 @@ impl Diagnostic {
         ))
     }
 
+    /// A damaged file could not even be renamed. `lost` is as for [`Self::set_aside`].
+    pub fn stuck_file(service: ServiceId, file: &Path, reason: &str, lost: &str) -> Self {
+        let key = format!("stuck-file:{}", file.display());
+        let problem = format!(
+            "{} {} The file could not be renamed either, so changes are not saved.",
+            sentence(lost),
+            sentence(reason),
+        );
+        Self::warning(service, key, problem).with_fix(format!(
+            "Correct or move {}, then start Rizzy Deck again.",
+            file.display()
+        ))
+    }
+
     /// The old file, if the problem is [one of those](Self::set_aside).
     pub fn kept_file(&self) -> Option<&Path> {
         self.key.strip_prefix(SET_ASIDE).map(Path::new)
@@ -84,6 +98,30 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
+    /// Keeps a file that is no use under another name, because the next save would replace it, and
+    /// tells the user. `lost` is as for [`Diagnostic::set_aside`]. False if it could not be renamed;
+    /// then nothing may be saved there.
+    pub(crate) fn keep_damaged(
+        &self,
+        service: ServiceId,
+        file: &Path,
+        reason: &dyn std::fmt::Display,
+        lost: &str,
+    ) -> bool {
+        match deck_core::fs::set_aside(file, reason) {
+            Ok(aside) => {
+                self.report(Diagnostic::set_aside(service, &aside, lost));
+                true
+            }
+            Err(error) => {
+                log::error!("cannot rename {}: {error}", file.display());
+                let reason = reason.to_string();
+                self.report(Diagnostic::stuck_file(service, file, &reason, lost));
+                false
+            }
+        }
+    }
+
     /// Adds a problem, or replaces the one with the same service and key.
     pub fn report(&self, diagnostic: Diagnostic) {
         {
@@ -200,5 +238,30 @@ mod tests {
         diagnostics.clear_failure(ServiceId::Shortcuts);
         diagnostics.replace(ServiceId::Audio, "dev", Vec::new());
         assert!(diagnostics.list().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixer.json");
+        let diagnostics = Diagnostics::default();
+        for text in ["{", "["] {
+            std::fs::write(&file, text).unwrap();
+            assert!(diagnostics.keep_damaged(ServiceId::Audio, &file, &"no end", "It is new"));
+            assert!(!file.exists());
+        }
+        let list = diagnostics.list();
+        let kept = list.iter().map(|problem| problem.kept_file().unwrap());
+        let mut kept: Vec<_> = kept.map(|kept| std::fs::read(kept).unwrap()).collect();
+        kept.sort();
+        assert_eq!(kept, [b"[", b"{"], "the second did not replace the first");
+
+        // There is nothing to rename.
+        assert!(!diagnostics.keep_damaged(ServiceId::Audio, &file, &"no end", "It is new"));
+        let list = diagnostics.list();
+        assert!(
+            list.iter()
+                .any(|problem| problem.problem.contains("not saved"))
+        );
     }
 }

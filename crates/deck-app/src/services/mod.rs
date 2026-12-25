@@ -43,7 +43,6 @@ mod state;
 mod system;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
-pub(crate) use audio::put_file_aside;
 pub use audio::{
     Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, DESKTOP, Spectrum, TapStream,
     tap_id,

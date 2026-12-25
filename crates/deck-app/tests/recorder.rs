@@ -853,9 +853,9 @@ fn scenes_that_cannot_be_read_are_not_just_gone(cx: &mut TestAppContext) {
     let found = test.app.services.diagnostics.of(ServiceId::Recorder);
     let problem = found
         .iter()
-        .find(|problem| problem.key == "unreadable:scenes.json")
+        .find(|problem| problem.kept_file().is_some())
         .unwrap_or_else(|| panic!("{found:?}"));
-    assert!(problem.problem.starts_with("The scenes could not be read"));
+    assert!(problem.problem.contains("started with new scenes"));
     assert!(
         problem.fix.as_ref().unwrap().contains("broken-"),
         "{problem:?}"
