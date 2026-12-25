@@ -3,7 +3,7 @@
 use super::geometry::Rect;
 use super::studio::DragLabel;
 use super::text::{free_name, item_name, kind_icon, source_icon, source_kind};
-use super::widgets::{hint, icon_button, line, problem};
+use super::widgets::{Titled as _, hint, icon_button, line, problem};
 use super::{RecorderPage, Tab};
 use crate::services::{Media, MediaSource};
 use crate::theme::{ActiveTokens as _, radius, u};
@@ -78,7 +78,7 @@ impl RecorderPage {
                             .outline()
                             .small()
                             .icon(icon("plus", 14.0, cx.tokens().text_secondary))
-                            .label("Add source")
+                            .title("Add source")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.media().refresh();
                                 this.adding = true;

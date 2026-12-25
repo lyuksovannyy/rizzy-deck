@@ -6,7 +6,7 @@ use super::sources::is_voice;
 use super::text::{
     avatar_hash, bytes, item_name, kind_icon, preference, preference_name, source_icon,
 };
-use super::widgets::{choice, field, hint, line, problem};
+use super::widgets::{Titled as _, choice, control_size, field, hint, line, problem};
 use crate::services::{Request, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, SectionHeader, Segmented, icon};
@@ -196,14 +196,16 @@ impl RecorderPage {
             )
             .into_any_element(),
             hint(
-                "Every source checked here gets a file of its own, in its own size.",
+                "Every source you check gets a file of its own, in its own size.",
                 cx,
             )
             .into_any_element(),
         ];
         let is_on = settings.record_sources || settings.replay_sources;
-        for (index, candidate) in self.candidates().into_iter().enumerate() {
-            rows.push(self.render_candidate(index, candidate, is_on, cx));
+        if is_on {
+            for (index, candidate) in self.candidates().into_iter().enumerate() {
+                rows.push(self.render_candidate(index, candidate, cx));
+            }
         }
         rows
     }
@@ -283,7 +285,6 @@ impl RecorderPage {
         &self,
         index: usize,
         candidate: Candidate,
-        is_used: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.tokens();
@@ -305,7 +306,6 @@ impl RecorderPage {
             .items_center()
             .gap(u(8.0))
             .px(u(ROW_INSET))
-            .when(!is_used, |this| this.opacity(0.6))
             .child(icon(name, 14.0, tokens.text_tertiary))
             .child(
                 div()
@@ -383,7 +383,7 @@ impl RecorderPage {
                 "Length",
                 div().w(u(128.0)).child(
                     NumberInput::new(field_state)
-                        .small()
+                        .with_size(control_size(window))
                         .accessibility_label("Length of a replay in seconds")
                         .text_size(u(text::BODY))
                         .suffix(div().text_color(tokens.text_tertiary).child("s")),
@@ -560,21 +560,21 @@ impl RecorderPage {
                             Button::new("choose-folder")
                                 .outline()
                                 .small()
-                                .label("Change\u{2026}")
+                                .title("Change\u{2026}")
                                 .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
                         )
                         .child(
                             Button::new("open-folder")
                                 .outline()
                                 .small()
-                                .label("Open")
+                                .title("Open")
                                 .on_click(cx.listener(|this, _, _, _| this.open_folder())),
                         )
                         .child(
                             Button::new("more-settings")
                                 .outline()
                                 .small()
-                                .label("More settings")
+                                .title("More settings")
                                 .on_click(|_, _, cx| {
                                     let request =
                                         Request::OpenSetting(Some("recorder.name_template".into()));
@@ -704,7 +704,7 @@ impl RecorderPage {
                     .outline()
                     .small()
                     .icon(icon("copy", 12.0, cx.tokens().text_secondary))
-                    .label("Copy the steps")
+                    .title("Copy the steps")
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(commands.clone()));
                     })

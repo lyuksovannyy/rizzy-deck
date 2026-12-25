@@ -3,7 +3,7 @@
 use super::meters::Meter;
 use super::sources::{is_voice, person_picture};
 use super::text::{MAX_DB, MIN_DB, decibels, from_db, kind_icon, to_db};
-use super::widgets::{hint, icon_button, line, meter};
+use super::widgets::{Titled as _, hint, icon_button, line, meter};
 use super::{RecorderPage, Tab, View};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{ListRow, ROW_INSET, SectionHeader, icon};
@@ -174,7 +174,7 @@ impl RecorderPage {
                             .outline()
                             .small()
                             .icon(icon("plus", 14.0, cx.tokens().text_secondary))
-                            .label("Add audio")
+                            .title("Add audio")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.audio.adding = true;
                                 this.list_sources(cx);
@@ -261,6 +261,7 @@ impl RecorderPage {
                     .pt(u(4.0))
                     .child(
                         Checkbox::new("in-program")
+                            .text_size(u(text::BODY))
                             .label("In the mix")
                             .checked(track.in_program)
                             .on_change(cx.listener(move |this, on: &bool, _, cx| {
@@ -269,6 +270,7 @@ impl RecorderPage {
                     )
                     .child(
                         Checkbox::new("separate")
+                            .text_size(u(text::BODY))
                             .label("Own track")
                             .checked(track.record_separately)
                             .on_change(cx.listener(move |this, on: &bool, _, cx| {

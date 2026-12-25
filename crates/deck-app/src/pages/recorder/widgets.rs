@@ -5,6 +5,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, icon};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Size;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,6 +36,32 @@ pub fn icon_button(
         .accessibility_label(label)
 }
 
+/// Buttons with the text size of everything around them; the Kit's own is a little larger.
+pub trait Titled {
+    /// Gives the button a text, which is its name as well.
+    fn title(self, title: impl Into<SharedString>) -> Self;
+}
+
+impl Titled for Button {
+    fn title(self, title: impl Into<SharedString>) -> Self {
+        let title = title.into();
+        self.accessibility_label(title.clone()).child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(u(text::BODY))
+                .child(title),
+        )
+    }
+}
+
+/// The size of a small Kit control whose text is as large as everything around it. A size of its
+/// own is taken for the height of a line there, the text is 7/8 of it.
+pub fn control_size(window: &Window) -> Size {
+    Size::Size(crate::theme::to_px(u(text::BODY / 0.875), window))
+}
+
 /// A button that shows a value and opens a menu with the others.
 pub fn choice<T: Clone + PartialEq + 'static>(
     id: impl Into<ElementId>,
@@ -54,7 +81,7 @@ pub fn choice<T: Clone + PartialEq + 'static>(
     Button::new(id)
         .outline()
         .small()
-        .label(shown.clone())
+        .title(shown.clone())
         .dropdown_caret(true)
         .accessibility_label(format!("{label}: {shown}"))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {

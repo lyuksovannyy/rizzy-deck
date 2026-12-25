@@ -3,6 +3,7 @@
 
 use super::geometry::{Guides, Handle, Rect, SnapLines, cropped, moved, resized};
 use super::text::item_name;
+use super::widgets::Titled as _;
 use crate::bridge;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
@@ -671,7 +672,7 @@ fn render_message(message: Message, has_picture: bool, cx: &Context<Stage>) -> i
                             Button::new("stage-action")
                                 .primary()
                                 .small()
-                                .label(action)
+                                .title(action)
                                 .on_click(move |_, _, cx| {
                                     // Fails when the window is closing.
                                     let _ = stage.update(cx, |_, cx| cx.emit(StageEvent::Act));

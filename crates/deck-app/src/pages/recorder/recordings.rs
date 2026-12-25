@@ -4,7 +4,7 @@ use super::RecorderPage;
 use super::library::{Session, Sessions, delete};
 use super::sources::person_picture;
 use super::text::{ago, bytes, clock, count, track_kind};
-use super::widgets::{line, problem};
+use super::widgets::{Titled as _, line, problem};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, ROW_INSET, icon};
 use deck_sunbird::{SunbirdSettings, avatar_url};
@@ -169,7 +169,7 @@ impl RecorderPage {
             .action(
                 Button::new("record-first")
                     .primary()
-                    .label("Start recording")
+                    .title("Start recording")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show(super::View::Studio, cx);
                         this.toggle_recording(cx);
@@ -180,7 +180,9 @@ impl RecorderPage {
         let mut rows: Vec<AnyElement> = problems;
         let now = SystemTime::now();
         for (index, session) in found.list.iter().enumerate() {
-            if index > 0 {
+            // The open one stands out by itself.
+            let is_open = self.recordings.open.as_ref() == Some(&session.folder);
+            if index > 0 && !is_open {
                 rows.push(div().px(u(ROW_INSET)).child(line(cx)).into_any_element());
             }
             rows.push(self.render_session(session, now, cx));
@@ -491,7 +493,7 @@ impl RecorderPage {
                         Button::new("open-recording")
                             .outline()
                             .small()
-                            .label("Open")
+                            .title("Open")
                             .on_click(cx.listener(move |this, _, _, _| {
                                 this.open_file(open.main_file().as_deref());
                             })),
@@ -500,7 +502,7 @@ impl RecorderPage {
                         Button::new("reveal-recording")
                             .outline()
                             .small()
-                            .label("Show in folder")
+                            .title("Show in folder")
                             .on_click(cx.listener(move |this, _, _, _| this.reveal(&reveal))),
                     )
                     .when(!session.is_foreign, |this| {
@@ -508,7 +510,7 @@ impl RecorderPage {
                             Button::new("delete-recording")
                                 .outline()
                                 .small()
-                                .label("Delete\u{2026}")
+                                .title("Delete\u{2026}")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.ask_to_delete(&remove, window, cx);
                                 })),

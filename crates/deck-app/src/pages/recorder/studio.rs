@@ -2,7 +2,7 @@
 
 use super::stage::MARGIN;
 use super::text::{bytes, clock, count, item_name};
-use super::widgets::{choice, icon_button, line, problem};
+use super::widgets::{Titled as _, choice, icon_button, line, problem};
 use super::{RecorderPage, Tab, View};
 use crate::services::{Request, ServiceId, Services};
 use crate::shell::page_width;
@@ -22,7 +22,7 @@ use gpui_kit::*;
 /// beside it.
 const STACKED_BELOW: f32 = 640.0;
 /// Below this the buttons in the header have no text, except for the main one.
-const TIGHT_BELOW: f32 = 480.0;
+pub const TIGHT_BELOW: f32 = 480.0;
 const PANEL_WIDTH: f32 = 288.0;
 /// Space around the canvas and between it and what follows.
 const GAP: f32 = 12.0;
@@ -71,7 +71,7 @@ impl RecorderPage {
                 .tooltip(format!("Save the last {length}"))
                 .accessibility_label("Save replay")
                 .disabled(self.state.replay.buffered.is_zero())
-                .when(!is_tight, |this| this.label("Save replay"))
+                .when(!is_tight, |this| this.title("Save replay"))
                 .on_click(cx.listener(|this, _, _, _| this.save_replay()));
             controls.push(save.into_any_element());
         }
@@ -102,7 +102,7 @@ impl RecorderPage {
         let is_idle = phase == Phase::Idle;
         let has_target = self.settings.record_program || self.settings.record_sources;
         let button = Button::new("record")
-            .label(match (is_idle, is_tight) {
+            .title(match (is_idle, is_tight) {
                 (true, false) => "Start recording",
                 (true, true) => "Record",
                 (false, false) => "Stop recording",
@@ -276,6 +276,7 @@ impl RecorderPage {
                 .child(
                     div()
                         .id("studio")
+                        .test_support()
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.main_scroll)
@@ -300,6 +301,7 @@ impl RecorderPage {
                     .child(
                         div()
                             .id("studio")
+                            .test_support()
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.main_scroll)
@@ -344,7 +346,7 @@ impl RecorderPage {
         let height = f32::from(window.viewport_size().height)
             / f32::from(window.viewport_size().width).max(1.0)
             * design_width(window);
-        let most = height * if is_stacked { 0.45 } else { 0.52 };
+        let most = height * if is_stacked { 0.7 } else { 0.52 };
         let across = (width - 2.0 * GAP).max(120.0);
         let size = if across / shape > most {
             (most * shape, most)
@@ -365,7 +367,7 @@ impl RecorderPage {
                 Button::new("ffmpeg-settings")
                     .outline()
                     .small()
-                    .label("Open recorder settings")
+                    .title("Open recorder settings")
                     .on_click(|_, _, cx| {
                         Services::global(cx)
                             .request(Request::OpenSetting(Some("recorder.ffmpeg_path".into())));
@@ -402,7 +404,7 @@ impl RecorderPage {
             let retry = Button::new("retry-source")
                 .outline()
                 .small()
-                .label("Try again")
+                .title("Try again")
                 .on_click(cx.listener(move |this, _, _, _| {
                     if let Ok(recorder) = &this.recorder {
                         recorder.retry_source(&source);
@@ -430,22 +432,6 @@ impl RecorderPage {
         let accent = tokens.accent;
         let count = self.scenes.scenes.len();
         let is_tight = page_width(window) < TIGHT_BELOW;
-        let fades: Vec<(u32, SharedString)> = [
-            (0, "Cut"),
-            (150, "Fade 0.15 s"),
-            (300, "Fade 0.3 s"),
-            (500, "Fade 0.5 s"),
-            (1000, "Fade 1 s"),
-        ]
-        .map(|(length, title)| (length, title.into()))
-        .into();
-        let fade = self.settings.transition_ms;
-        let fades = if fades.iter().any(|(length, _)| *length == fade) {
-            fades
-        } else {
-            let own = (fade, format!("Fade {fade} ms").into());
-            fades.into_iter().chain([own]).collect()
-        };
         let scenes = self.scenes.scenes.iter().enumerate().map(|(index, scene)| {
             if self.renaming.as_ref() == Some(&scene.id) {
                 return div()
@@ -583,18 +569,37 @@ impl RecorderPage {
                 ),
             )
             .child(div().flex_1())
-            .when(!is_tight, |this| {
-                this.child(choice(
-                    "transition",
-                    "Change between scenes",
-                    fades,
-                    &fade,
-                    |page, length, cx| {
-                        page.change_settings(|settings| settings.transition_ms = length, cx);
-                    },
-                    cx,
-                ))
-            })
+            .when(!is_tight, |this| this.child(self.render_transition(cx)))
+    }
+
+    /// How one scene gives way to the next.
+    pub(super) fn render_transition(&self, cx: &Context<Self>) -> AnyElement {
+        let fades: Vec<(u32, SharedString)> = [
+            (0, "Cut"),
+            (150, "Fade 0.15 s"),
+            (300, "Fade 0.3 s"),
+            (500, "Fade 0.5 s"),
+            (1000, "Fade 1 s"),
+        ]
+        .map(|(length, title)| (length, title.into()))
+        .into();
+        let fade = self.settings.transition_ms;
+        let fades = if fades.iter().any(|(length, _)| *length == fade) {
+            fades
+        } else {
+            let own = (fade, format!("Fade {fade} ms").into());
+            fades.into_iter().chain([own]).collect()
+        };
+        choice(
+            "transition",
+            "Change between scenes",
+            fades,
+            &fade,
+            |page, length, cx| {
+                page.change_settings(|settings| settings.transition_ms = length, cx);
+            },
+            cx,
+        )
     }
 
     /// The panel with the sources, the sound or the output.

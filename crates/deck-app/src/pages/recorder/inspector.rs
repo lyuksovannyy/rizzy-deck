@@ -3,8 +3,9 @@
 use super::RecorderPage;
 use super::geometry::Rect;
 use super::sources::describe;
+use super::studio::TIGHT_BELOW;
 use super::text::item_name;
-use super::widgets::{choice, icon_button};
+use super::widgets::{Titled as _, choice, control_size, icon_button};
 use crate::services::Media;
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{DISABLED, ROW_INSET, Segmented, number};
@@ -99,12 +100,12 @@ impl NumberField {
         }
     }
 
-    fn render(&self, is_locked: bool, cx: &App) -> impl IntoElement + use<> {
+    fn render(&self, is_locked: bool, window: &Window, cx: &App) -> impl IntoElement + use<> {
         let color = cx.tokens().text_tertiary;
         div().w(u(84.0)).flex_none().child(
             NumberInput::new(&self.state)
                 .stepper(false)
-                .small()
+                .with_size(control_size(window))
                 .disabled(is_locked)
                 .accessibility_label(self.label)
                 .text_size(u(text::BODY))
@@ -414,7 +415,7 @@ impl RecorderPage {
             )
             .into_any_element(),
         );
-        rows.extend(self.render_source_fields(&item, cx));
+        rows.extend(self.render_source_fields(&item, window, cx));
         let fields = &self.inspector;
         rows.push(
             row(
@@ -423,11 +424,11 @@ impl RecorderPage {
                 fields
                     .place
                     .iter()
-                    .map(|field| field.render(is_locked, cx).into_any_element())
+                    .map(|field| field.render(is_locked, window, cx).into_any_element())
                     .chain([Button::new("center")
                         .outline()
                         .small()
-                        .label("Center")
+                        .title("Center")
                         .disabled(is_locked)
                         .on_click(cx.listener(|this, _, _, cx| this.center_item(cx)))
                         .into_any_element()]),
@@ -441,11 +442,11 @@ impl RecorderPage {
                 fields
                     .size
                     .iter()
-                    .map(|field| field.render(is_locked, cx).into_any_element())
+                    .map(|field| field.render(is_locked, window, cx).into_any_element())
                     .chain([Button::new("fill")
                         .outline()
                         .small()
-                        .label("Fill canvas")
+                        .title("Fill canvas")
                         .disabled(is_locked)
                         .on_click(cx.listener(|this, _, _, cx| this.fill_canvas(cx)))
                         .into_any_element()]),
@@ -461,7 +462,7 @@ impl RecorderPage {
                 fields
                     .crop
                     .iter()
-                    .map(|field| field.render(is_locked, cx).into_any_element())
+                    .map(|field| field.render(is_locked, window, cx).into_any_element())
                     .chain([icon_button(
                         "crop-mode",
                         "crop",
@@ -486,7 +487,7 @@ impl RecorderPage {
                         Button::new("reset-crop")
                             .ghost()
                             .small()
-                            .label("Reset")
+                            .title("Reset")
                             .disabled(is_locked)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.edit_selected(|item| item.crop = Default::default(), cx);
@@ -604,7 +605,10 @@ impl RecorderPage {
                 "Corners",
                 cx,
                 [
-                    fields.radius.render(is_locked, cx).into_any_element(),
+                    fields
+                        .radius
+                        .render(is_locked, window, cx)
+                        .into_any_element(),
                     div()
                         .text_color(tokens.text_tertiary)
                         .child("px radius")
@@ -626,7 +630,12 @@ impl RecorderPage {
     }
 
     /// The fields that only some kinds of sources have.
-    fn render_source_fields(&self, item: &SceneItem, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_source_fields(
+        &self,
+        item: &SceneItem,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let fields = &self.inspector;
         let mut rows = Vec::new();
         match &item.source {
@@ -654,7 +663,10 @@ impl RecorderPage {
                         "Font",
                         cx,
                         [
-                            fields.text_size.render(false, cx).into_any_element(),
+                            fields
+                                .text_size
+                                .render(false, window, cx)
+                                .into_any_element(),
                             icon_button("bold", "bold", "Bold", cx)
                                 .toggled(bold)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -691,7 +703,7 @@ impl RecorderPage {
                             Button::new("replace-image")
                                 .outline()
                                 .small()
-                                .label("Replace\u{2026}")
+                                .title("Replace\u{2026}")
                                 .on_click(cx.listener(|this, _, _, cx| this.replace_image(cx)))
                                 .into_any_element(),
                         ],
@@ -707,7 +719,7 @@ impl RecorderPage {
                         [Button::new("choose-again")
                             .outline()
                             .small()
-                            .label(if matches!(item.source, SourceSpec::Window { .. }) {
+                            .title(if matches!(item.source, SourceSpec::Window { .. }) {
                                 "Choose another window\u{2026}"
                             } else {
                                 "Choose another screen\u{2026}"
@@ -726,7 +738,7 @@ impl RecorderPage {
     /// The canvas itself, when nothing on it is selected.
     fn render_scene_fields(
         &mut self,
-        _: f32,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -795,6 +807,10 @@ impl RecorderPage {
                     "Color behind the sources",
                 )],
             ))
+            // There is no room for it beside the scenes then.
+            .when(width < TIGHT_BELOW, |this| {
+                this.child(row("Transition", cx, [self.render_transition(cx)]))
+            })
             .into_any_element()
     }
 

@@ -488,6 +488,18 @@ fn the_preview_runs_only_while_the_page_is_shown(cx: &mut TestAppContext) {
     });
     test.app.open_page::<RecorderPage>(cx);
     assert!(stage.read_with(cx, |stage, _| stage.has_preview()));
+    // Closing the window ends it as well.
+    let window = test.window;
+    drop(stage);
+    let Test { app, page, .. } = test;
+    drop(page);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    let recorder = app.services.recorder.handle().unwrap();
+    settle(cx, "closing the display with the window", |_| {
+        let status = recorder.source_status(&source);
+        status.is_none_or(|status| !status.live)
+    });
 }
 
 #[gpui_kit::test]
