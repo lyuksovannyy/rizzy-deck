@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Names a device across restarts: the audio host, a colon, and the host's own stable name.
@@ -50,6 +50,9 @@ pub enum DeviceSelection {
     None,
     /// Whatever the system's default is, now and after it changes.
     Default,
+    /// What the system's default output plays, now and after it changes. Only for recording, and only
+    /// where the system offers it as a [loopback](DeviceInfo::is_loopback) input.
+    DefaultLoopback,
     /// This one. While it is unplugged the stream waits for it; no other device takes its place.
     Id(DeviceId),
 }
@@ -106,8 +109,21 @@ impl DeviceList {
         match wanted {
             DeviceSelection::None => None,
             DeviceSelection::Default => self.default_device(direction),
+            DeviceSelection::DefaultLoopback if direction == Direction::Input => {
+                self.loopback_of(&self.default_device(Direction::Output)?.id)
+            }
+            DeviceSelection::DefaultLoopback => None,
             DeviceSelection::Id(id) => self.find(direction, id),
         }
+    }
+
+    /// The input that records what an output plays: PulseAudio calls it like the output with
+    /// `.monitor` behind it, and elsewhere it has the same id.
+    pub fn loopback_of(&self, output: &DeviceId) -> Option<&DeviceInfo> {
+        self.of(Direction::Input).find(|device| {
+            let id = device.id.as_str();
+            device.is_loopback && id.strip_suffix(".monitor").unwrap_or(id) == output.as_str()
+        })
     }
 }
 
@@ -133,7 +149,7 @@ impl OpenStream {
 /// An audio system. All methods are called from one normal thread and may block for a few seconds
 /// at most.
 ///
-/// [`CpalBackend`](crate::CpalBackend) is the real one; [`NullBackend`] has no devices, and tests
+/// [`SystemBackend`](crate::SystemBackend) is the real one; [`NullBackend`] has no devices, and tests
 /// bring their own.
 pub trait Backend: Send {
     /// The devices present now. Called about once a second, so it should be cheap.
@@ -210,6 +226,8 @@ pub struct StreamHealth {
     xruns: AtomicU64,
     fault: AtomicU8,
     thread: AtomicI64,
+    /// Whether it is normal that no audio comes for a while.
+    pausing: AtomicBool,
 }
 
 impl StreamHealth {
@@ -221,6 +239,16 @@ impl StreamHealth {
     /// The stream is broken; the engine closes it and opens it again.
     pub fn report_fault(&self, fault: StreamFault) {
         self.fault.store(fault as u8, Ordering::Release);
+    }
+
+    /// The device delivers nothing while there is nothing to record, so silence is no sign of a
+    /// stream that has died.
+    pub fn set_pausing(&self) {
+        self.pausing.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn may_pause(&self) -> bool {
+        self.pausing.load(Ordering::Relaxed)
     }
 
     pub(crate) fn fault(&self) -> Option<StreamFault> {
@@ -313,6 +341,23 @@ impl PlaybackFeed {
         self.reader.read(samples, now);
     }
 
+    /// Lets the device pause until there is sound, after which [`Self::wake`] must be called; false if
+    /// there is sound already.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sleep(&mut self) -> bool {
+        self.reader.sleep()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake(&mut self) {
+        self.reader.wake();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stats(&self) -> &Arc<RingStats> {
+        self.reader.stats()
+    }
+
     /// Where the stream reports trouble.
     pub fn health(&self) -> &Arc<StreamHealth> {
         &self.health
@@ -371,6 +416,36 @@ mod tests {
         assert_eq!(resolve(Direction::Input, duplex).unwrap(), "duplex");
         let mic = DeviceSelection::Id(DeviceId::new("a:mic"));
         assert_eq!(resolve(Direction::Output, mic), None);
+    }
+
+    #[test]
+    fn the_loopback_of_the_default_output_is_followed() {
+        let loopback = |id: &str| DeviceInfo {
+            is_loopback: true,
+            ..device(id, Direction::Input, false)
+        };
+        let list = |default: &str| {
+            DeviceList(vec![
+                device("pulseaudio:a", Direction::Output, default == "a"),
+                device("wasapi:b", Direction::Output, default == "b"),
+                device("wasapi:b", Direction::Input, true),
+                loopback("wasapi:b"),
+                loopback("pulseaudio:a.monitor"),
+            ])
+        };
+        let find = |default: &str, direction| {
+            let list = list(default);
+            let found = list.resolve(direction, &DeviceSelection::DefaultLoopback);
+            found.map(|device| (device.id.to_string(), device.is_loopback))
+        };
+        let input = Direction::Input;
+        assert_eq!(
+            find("a", input),
+            Some(("pulseaudio:a.monitor".into(), true))
+        );
+        assert_eq!(find("b", input), Some(("wasapi:b".into(), true)));
+        assert_eq!(find("none", input), None);
+        assert_eq!(find("a", Direction::Output), None);
     }
 
     #[test]

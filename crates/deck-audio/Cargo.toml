@@ -1,6 +1,6 @@
 [package]
 name = "deck-audio"
-description = "Audio devices, streams, resampling and the two-mix mixer of rizzy-deck"
+description = "Audio devices, streams, resampling and the mixer of rizzy-deck"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,9 +15,11 @@ serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# The PulseAudio host is pure Rust and reaches every PipeWire node by name, virtual ones included.
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
+# Only for ALSA, when there is no sound server.
+cpal = "0.18.2"
 libc = "0.2"
+# Only its protocol module, which writes and reads the messages.
+pulseaudio = "0.3.2"
 zbus = "5"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

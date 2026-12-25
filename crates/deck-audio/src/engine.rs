@@ -1,14 +1,14 @@
 //! Starting and stopping the mixer, and running it without devices.
 
 use crate::config::MixId;
-use crate::cpal_backend::CpalBackend;
 use crate::device::Backend;
 use crate::error::AudioError;
 use crate::graph::{Graph, queues};
 use crate::handle::{AudioEvent, MixerHandle, Shared};
 use crate::meter::{MeterCell, MeterInput};
 use crate::priority;
-use crate::supervisor::Supervisor;
+use crate::supervisor::{PROMOTE_AGAIN, Supervisor};
+use crate::system::SystemBackend;
 use crate::tap::{TapEnd, TapReader};
 use deck_core::flume;
 use deck_core::media::{AudioFormat, MediaClock};
@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 /// The mix thread gives up on blocks it is later than this with.
 const MAX_LATE: Duration = Duration::from_millis(100);
+/// After this long at rest, only one block of [`REST`] is mixed, to see whether something starts.
+const REST_AFTER: Duration = Duration::from_secs(1);
+const REST: u64 = 4;
 
 /// Settings that are fixed while an engine runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,7 +91,7 @@ fn build(config: &EngineConfig) -> Result<Parts, AudioError> {
         channels,
     } = config.format;
     let (rt_queues, control_queues) = queues();
-    let cells: [Arc<MeterCell>; 2] = Default::default();
+    let cells: [Arc<MeterCell>; MixId::COUNT] = Default::default();
     let meters = cells.clone().map(|cell| MeterInput::new(cell, sample_rate));
     let graph = Graph::new(rt_queues, meters, sample_rate, channels, block_frames);
     let (wake_tx, wake) = flume::bounded(1);
@@ -124,7 +127,7 @@ impl AudioEngine {
     ///
     /// Succeeds without any device or audio server; both may appear later.
     pub fn start(config: EngineConfig) -> Result<Self, AudioError> {
-        Self::start_with(config, Box::new(CpalBackend::new()))
+        Self::start_with(config, Box::new(SystemBackend::new()))
     }
 
     /// Starts an engine on another audio system, such as [`NullBackend`](crate::NullBackend).
@@ -207,7 +210,7 @@ fn run_devices(
     wake: &flume::Receiver<()>,
     stop: &AtomicBool,
 ) {
-    let mut promoted = false;
+    let mut promote_at = Some(Instant::now());
     while !stop.load(Ordering::Acquire) {
         if !shared.is_mixing() {
             // The mix thread ends because of `stop`, which was set before, or because it panicked.
@@ -219,9 +222,9 @@ fn run_devices(
             return;
         }
         let thread = mix_thread.load(Ordering::Relaxed);
-        if thread != 0 && !promoted {
-            promoted = true;
-            supervisor.promote(thread);
+        if thread != 0 && promote_at.is_some_and(|at| Instant::now() >= at) {
+            let again = supervisor.promote(thread);
+            promote_at = again.then(|| Instant::now() + PROMOTE_AGAIN);
         }
         supervisor.tick(Instant::now());
         // Counters become events within a tenth of a second. A disconnected channel cannot happen,
@@ -243,6 +246,7 @@ fn run_graph(graph: &mut Graph, shared: &Shared, block_frames: usize, stop: &Ato
     let start = Instant::now();
     let mut block = 0u64;
     let mut load = 0.0f32;
+    let mut resting = Duration::ZERO;
     while !stop.load(Ordering::Relaxed) {
         let due = start + time_of(block);
         let begin = Instant::now();
@@ -265,6 +269,13 @@ fn run_graph(graph: &mut Graph, shared: &Shared, block_frames: usize, stop: &Ato
         load += (used - load) * 0.05;
         shared.engine.load.store(load.to_bits(), Ordering::Relaxed);
         block += 1;
+        if !graph.is_at_rest() {
+            resting = Duration::ZERO;
+        } else if resting < REST_AFTER {
+            resting += period;
+        } else {
+            block += REST - 1;
+        }
     }
 }
 

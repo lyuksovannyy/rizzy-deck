@@ -24,7 +24,7 @@ use std::time::Duration;
 /// The most taps at a time.
 pub(crate) const MAX_TAPS: usize = 64;
 /// Commands that can wait for the next block.
-pub(crate) const COMMANDS: usize = 1_024;
+pub(crate) const COMMANDS: usize = 2_048;
 
 pub(crate) enum ChannelParam {
     InputGain(f32),
@@ -123,7 +123,7 @@ pub(crate) struct ChannelInit {
     pub muted: bool,
     pub solo: bool,
     /// Fader and mute per mix.
-    pub sends: [(f32, bool); 2],
+    pub sends: [(f32, bool); MixId::COUNT],
     pub meter: MeterInput,
     pub ramp_frames: u32,
     pub block_samples: usize,
@@ -137,7 +137,7 @@ pub(crate) struct Channel {
     gate: Ramp,
     solo: bool,
     processor: Option<ProcessorSlot>,
-    sends: [MixSend; 2],
+    sends: [MixSend; MixId::COUNT],
     /// Removed by the user and fading out.
     leaving: bool,
     meter: MeterInput,
@@ -146,6 +146,8 @@ pub(crate) struct Channel {
     latency: Option<Duration>,
     /// Whether anything of the source gets as far as the faders.
     audible: bool,
+    /// Whether the source had audio for `block`.
+    fed: bool,
 }
 
 impl Channel {
@@ -169,13 +171,14 @@ impl Channel {
             block: vec![0.0; init.block_samples],
             latency: None,
             audible: false,
+            fed: false,
         }
     }
 
     fn render(&mut self, channels: usize, sample_rate: u32, now: Duration) {
         // Asked before the gains move, because the block in which one reaches zero is still heard.
         self.audible = !self.leaving && !self.input_gain.is_silent() && !self.gate.is_silent();
-        self.source.read(&mut self.block, channels, now);
+        self.fed = self.source.read(&mut self.block, channels, now);
         self.input_gain.apply(&mut self.block, channels);
         let delay = ProcessorSlot::run(&mut self.processor, &mut self.block);
         self.gate.apply(&mut self.block, channels);
@@ -234,7 +237,7 @@ pub(crate) struct Graph {
     queues: Queues,
     #[allow(clippy::vec_box, reason = "boxes move in and out without allocating")]
     channels: Vec<Box<Channel>>,
-    mixes: [Mix; 2],
+    mixes: [Mix; MixId::COUNT],
     #[allow(clippy::vec_box, reason = "boxes move in and out without allocating")]
     taps: Vec<Box<TapWriter>>,
     solo_scope: SoloScope,
@@ -247,7 +250,7 @@ pub(crate) struct Graph {
 impl Graph {
     pub fn new(
         queues: Queues,
-        meters: [MeterInput; 2],
+        meters: [MeterInput; MixId::COUNT],
         sample_rate: u32,
         channels: u16,
         block_frames: usize,
@@ -341,10 +344,22 @@ impl Graph {
             let point = TapPoint::Mix(id);
             write_taps(&mut self.taps, point, &mix.block, time, mix.latency, delay);
             if let Some(output) = &mut mix.output {
-                output.write_or_drop(&mix.block, now, |sample| sample);
+                output.write_or_wake(&mix.block, now);
             }
         }
         self.sweep();
+    }
+
+    /// Whether the last block made no difference to anyone: no source had audio, nobody records, and
+    /// every output is absent or asleep.
+    pub fn is_at_rest(&self) -> bool {
+        let has_reader = |mix: &Mix| {
+            let output = mix.output.as_ref();
+            output.is_some_and(|output| !output.stats().is_asleep())
+        };
+        self.taps.is_empty()
+            && !self.channels.iter().any(|channel| channel.fed)
+            && !self.mixes.iter().any(has_reader)
     }
 
     /// Lets go of removed channels that have faded out, and of processors that panicked.
