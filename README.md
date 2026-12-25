@@ -73,7 +73,10 @@ it on those systems yet.** [Status](#status) has the details.
 4. While the mixer runs, Rizzy Deck Microphone is the default input of the system and the mixer records the
    microphone that was the default before. The line above the channels in the Mixer shows it and switches it
    off. An application that was set to another microphone by name keeps that one, unless you ask for it to be
-   moved. If the program is killed, the next start puts the default right.
+   moved. If the program is killed, the next start puts the default right. Muting it mutes the real microphone,
+   too. A noise filter as the mixer's microphone has to record your real microphone by name: one that records
+   the default input would record Rizzy Deck, so the default is given back then and the Mixer says why. A mixer
+   without a microphone in its microphone mix asks before it takes over.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
