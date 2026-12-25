@@ -2268,7 +2268,9 @@ fn a_split_recording_is_made(cx: &mut TestAppContext) {
     settle(cx, "recording", |_| {
         test.recorder().state().elapsed > Duration::from_millis(1500)
     });
-    assert!(test.label(cx, "recorder-status").contains("of 60 fps"));
+    settle(cx, "the frame rate", |cx| {
+        test.label(cx, "recorder-status").contains("of 60 fps")
+    });
     assert!(test.has(cx, "split-files") || test.has(cx, "split-picker"));
     // What is recorded cannot be unticked any more, and something new begins at once.
     test.click(cx, "split-display:test");
