@@ -9,11 +9,12 @@
 //! The devices are removed when the application quits. After a crash the next start removes them.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
-use super::state::{ServiceError, ServiceId, Slot};
+use super::state::{ServiceError, ServiceId, Slot, sentence};
 use super::{Factory, Lifecycle, STOP_LIMIT};
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::paths::Paths;
+use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules, Node, Router,
@@ -84,7 +85,7 @@ impl Routing {
         let events = router.subscribe();
         let graph = router.backend().subscribe();
         // What failed before the subscription.
-        self.report(router.reconcile().iter());
+        self.report(&router);
         self.link_stream(&router);
         if !self.slot.ready(Arc::new(router)) {
             return;
@@ -145,6 +146,10 @@ impl Routing {
                         RouterEvent::Failed { action, error } => {
                             self.diagnostics.report(failure(action, error));
                         }
+                        RouterEvent::Resolved { action } => {
+                            let key = format!("failed:{action}");
+                            self.diagnostics.clear(ServiceId::Routing, &key);
+                        }
                         _ => {}
                     }
                     self.events.publish(event);
@@ -166,8 +171,14 @@ impl Routing {
         }
     }
 
-    fn report<'a>(&self, errors: impl Iterator<Item = &'a RoutingError>) {
-        for error in errors {
+    fn report(&self, router: &Router) {
+        let errors = router.reconcile();
+        let known = router.failures();
+        for (action, error) in &known {
+            self.diagnostics.report(failure(action, error));
+        }
+        // What is not tried again has no name.
+        for error in errors.iter().filter(|e| known.iter().all(|(_, k)| k != *e)) {
             let action = "set up the audio devices";
             self.diagnostics.report(failure(action, error));
         }
@@ -316,13 +327,37 @@ fn failure(action: &str, error: &RoutingError) -> Diagnostic {
     let problem = format!("cannot {action}: {error}");
     let diagnostic = Diagnostic::warning(ServiceId::Routing, format!("failed:{action}"), problem);
     match error {
-        RoutingError::Unsupported(_) => diagnostic.with_fix(
-            "Install a virtual audio cable (VB-CABLE on Windows, BlackHole on macOS), or switch \
-             the devices off in Settings.",
-        ),
+        // Both say what helps: a driver, a newer system, or a page of the system's settings.
+        RoutingError::Unsupported(PlatformError::Unsupported { hint, .. })
+        | RoutingError::Permission { hint, .. } => diagnostic.with_fix(sentence(hint)),
         RoutingError::NameTaken { .. } => {
             diagnostic.with_fix("Close the other rizzy-deck that uses these devices.")
         }
         _ => diagnostic,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_macos::Permission;
+
+    #[test]
+    fn the_fix_is_that_of_the_error() {
+        let action = "move Spotify to Rizzy Deck: Music";
+        let denied = RoutingError::Permission {
+            what: "record what other applications play".into(),
+            hint: Permission::SystemAudio.advice(),
+        };
+        let fix = failure(action, &denied).fix.unwrap();
+        // This is what the button next to it is made from.
+        let page = Permission::mentioned_in(&fix).map(Permission::address);
+        assert_eq!(page, Some(Permission::SystemAudio.address()));
+        assert!(!fix.contains("BlackHole"), "{fix}");
+
+        let hint = "update to macOS 14.6 or newer";
+        let old = PlatformError::unsupported("playing applications into mixer channels", hint);
+        let fix = failure(action, &old.into()).fix;
+        assert_eq!(fix.as_deref(), Some("Update to macOS 14.6 or newer."));
     }
 }
