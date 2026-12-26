@@ -56,6 +56,18 @@ fn only_changes_of_the_app_are_registered_anew() {
 }
 
 #[test]
+fn a_missing_portal_is_looked_for_without_end() {
+    let seconds =
+        |failures, was_refused| retry_after(failures, was_refused).map(|delay| delay.as_secs());
+    let first: Vec<_> = (0..7).map(|failures| seconds(failures, false)).collect();
+    assert_eq!(first, [2, 4, 8, 16, 32, 64, 64].map(Some));
+    assert_eq!(seconds(u32::MAX, false), Some(64));
+    // A desktop that says no is not asked for ever.
+    assert_eq!(seconds(7, true), Some(64));
+    assert_eq!(seconds(8, true), None);
+}
+
+#[test]
 fn renamed_bindings_keep_the_id_that_the_desktop_knows() {
     let mut known = Known::default();
     let id = |known: &Known, id: &str| known.desktop_id(id.to_owned());
