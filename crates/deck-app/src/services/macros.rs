@@ -293,7 +293,8 @@ impl Macros {
     }
 
     /// Imports the macros of pushie from its folder ([`deck_macros::pushie::default_dir`]).
-    /// Reads and writes many files, so not on the main thread.
+    /// Reads and writes many files, so not on the main thread. No page offers it: it is kept for a
+    /// later import command.
     pub fn import_pushie(&self, folder: &Path) -> Result<ImportReport, MacroServiceError> {
         let parts = self.slot.get()?;
         let report = parts.library.import_pushie(folder)?;
