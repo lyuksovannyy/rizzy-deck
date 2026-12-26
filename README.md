@@ -1,7 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
+radial menus, a clipboard history, a soundpad, an audio mixer with effects, and a scene recorder with a virtual
+camera.
 
 It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
 it on those systems yet.** [Status](#status) has the details.
