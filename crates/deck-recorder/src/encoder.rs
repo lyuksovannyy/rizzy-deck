@@ -683,6 +683,11 @@ impl AudioSupport {
             .find(|format| self.format_lacks(*format).is_none())
             .unwrap_or(AudioFileFormat::Wav)
     }
+
+    /// The format for sound that is encoded once more later.
+    pub(crate) fn lossless(&self) -> AudioFileFormat {
+        self.format(AudioFileFormat::Flac)
+    }
 }
 
 /// The names in the output of `ffmpeg -encoders`.
@@ -1088,6 +1093,8 @@ mod tests {
         assert_eq!(some.format(AudioFileFormat::M4a), AudioFileFormat::M4a);
         let none = AudioSupport::with_encoders(|_| false);
         assert_eq!(none.format(AudioFileFormat::Flac), AudioFileFormat::Wav);
+        assert_eq!(none.lossless(), AudioFileFormat::Wav);
+        assert_eq!(some.lossless(), AudioFileFormat::Flac);
     }
 
     /// A program that answers like an ffmpeg without libopus and libmp3lame, and counts how often it

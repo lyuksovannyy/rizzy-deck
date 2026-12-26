@@ -158,6 +158,16 @@ fn probe(file: &Path) -> Value {
     serde_json::from_slice(&run("ffprobe", &args, file)).unwrap()
 }
 
+/// The codec, the sample rate and, for sound without loss, the bits of the first sound of a file.
+fn sound_of(file: &Path) -> (String, String, u32) {
+    let info = probe(file);
+    let mut streams = info["streams"].as_array().unwrap().iter();
+    let sound = streams.find(|s| s["codec_type"] == "audio").unwrap();
+    let text = |key: &str| sound[key].as_str().unwrap_or_default().to_owned();
+    let bits = text("bits_per_raw_sample").parse().unwrap_or_default();
+    (text("codec_name"), text("sample_rate"), bits)
+}
+
 fn duration(probe: &Value) -> f64 {
     probe["format"]["duration"]
         .as_str()
@@ -1056,6 +1066,9 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
         settings.record_sources = true;
         settings.replay_sources = true;
         settings.replay_seconds = 30;
+        // What comes before the picture must not be stored with loss on its way into the video.
+        settings.audio_codec = AudioCodec::Flac;
+        settings.audio_files = AudioFileFormat::Mp3;
     });
     let handle = studio.recorder.handle();
     let events = handle.subscribe();
@@ -1067,6 +1080,13 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
         assert!(begun.elapsed() < ms(9000), "the sound by itself");
         sleep(ms(50));
     }
+    // ffmpeg writes the beginning of a file a little later.
+    while folder.join("hd/camera.flac").metadata().unwrap().len() == 0 {
+        assert!(begun.elapsed() < ms(12_000), "something in the file");
+        sleep(ms(50));
+    }
+    assert_eq!(sound_of(&folder.join("hd/camera.flac")).2, 24);
+    assert!(!folder.join("hd/camera.mp3").exists());
     sleep(ms(16_700).saturating_sub(begun.elapsed()));
     let replay = handle.save_replay(None).wait().unwrap();
     let saved = handle.stop().wait().unwrap();
@@ -1085,7 +1105,8 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
         assert_eq!(size, (&1920.into(), &1080.into()));
         assert!((duration(&info) - length).abs() < 0.25, "{info} {length}");
         assert!(times(&file, "a:0")[0] < 0.1);
-        let want = beeps(&folder.join("Beep/stream audio.flac"), 0);
+        assert_eq!(sound_of(&file), ("flac".into(), "48000".into(), 24));
+        let want = beeps(&folder.join("Beep/stream audio.mp3"), 0);
         let got = beeps(&file, 0);
         println!("{want:.3?} {got:.3?}");
         assert_in_sync(&want, &got, 8);
@@ -1104,6 +1125,9 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
         // This one never had a picture.
         let sound = track("slow/camera");
         assert_eq!(sound.kind, TrackKind::StreamAudio);
+        assert_eq!(sound.file, "slow/camera.mp3");
+        assert_eq!(sound_of(&folder.join(&sound.file)).0, "mp3");
+        assert!(!folder.join("slow/camera.flac").exists());
         let got = beeps(&folder.join(&sound.file), 0);
         assert_in_sync(&want, &got, 8);
     }
@@ -1183,6 +1207,9 @@ fn a_short_recording_keeps_the_sound_of_a_source_without_a_picture() {
     let file = saved.folder.join(&sound.file);
     let length = manifest.duration_ms as f64 / 1000.0;
     assert!((duration(&probe(&file)) - length).abs() < 0.1);
+    // In the format that is set, although it waited with 24 bit.
+    assert_eq!(sound.file, "slow/camera.flac");
+    assert_eq!(sound_of(&file), ("flac".into(), "48000".into(), 16));
     assert!(!beeps(&file, 0).is_empty());
 }
 
@@ -1557,12 +1584,8 @@ fn all_files_have_the_sound_that_is_set() {
         let recording = handle.stop().wait().unwrap();
         for saved in [replay, recording] {
             let sound_of = |file: &Path| {
-                let info = probe(file);
-                let streams = info["streams"].as_array().unwrap().clone();
-                let sound = streams.into_iter().find(|s| s["codec_type"] == "audio");
-                let sound = sound.unwrap();
-                let text = |key: &str| sound[key].as_str().unwrap().to_owned();
-                (text("codec_name"), text("sample_rate"))
+                let (codec, rate, _) = sound_of(file);
+                (codec, rate)
             };
             let own = |(codec, rate): (&str, &str)| (codec.to_owned(), rate.to_owned());
             let program = saved.program.unwrap();
@@ -1581,5 +1604,55 @@ fn all_files_have_the_sound_that_is_set() {
             assert_eq!(sound_of(&alone), own((coded, rate)));
             assert_in_sync(&seen, &beeps(&alone, 0), 2);
         }
+    }
+}
+
+/// Everything that would be FLAC on the way is WAV instead.
+#[cfg(unix)]
+#[test]
+#[ignore = "runs ffmpeg"]
+fn an_ffmpeg_without_flac_records_and_replays_sound() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("ffmpeg");
+    let script = "#!/bin/sh\ncase \" $* \" in\n\
+                  *\" -encoders \"*) ffmpeg \"$@\" | grep -v ' flac '; exit 0 ;;\n\
+                  *\" -c:a flac \"*) echo 'Unknown encoder flac' >&2; exit 1 ;;\nesac\n\
+                  exec ffmpeg \"$@\"\n";
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    let setup = RecordingSetup {
+        call: CallRule::NOBODY,
+        audio: vec![],
+        sources: vec![
+            IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
+            camera("slow").with_audio("test:beep"),
+        ],
+        ..RecordingSetup::default()
+    };
+    let studio = studio_with(Cameras::default(), setup, |settings| {
+        settings.ffmpeg_path = program.display().to_string();
+        settings.record_program = false;
+        settings.record_sources = true;
+        settings.replay_sources = true;
+    });
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    handle.start_replay().wait().unwrap();
+    handle.start(StartOptions::default()).wait().unwrap();
+    // The camera is waited for at first.
+    sleep(ms(7500));
+    let replay = handle.save_replay(None).wait().unwrap();
+    let saved = handle.stop().wait().unwrap();
+    assert_eq!(failures(&events), []);
+    for folder in [saved.folder, replay.folder] {
+        let manifest = Manifest::load(&folder).unwrap();
+        let mut files: Vec<_> = manifest.tracks.iter().map(|t| &*t.file).collect();
+        files.sort_unstable();
+        assert_eq!(files, ["Beep/stream audio.wav", "slow/camera.wav"]);
+        let [beep, slow] = [0, 1].map(|n| folder.join(files[n]));
+        assert_eq!(sound_of(&beep).0, "pcm_s16le");
+        assert_eq!(sound_of(&slow).0, "pcm_s16le");
+        assert_in_sync(&beeps(&beep, 0), &beeps(&slow, 0), 4);
     }
 }

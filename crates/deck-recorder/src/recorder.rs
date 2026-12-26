@@ -1000,18 +1000,16 @@ impl Control {
     ) -> Result<SessionPlan, RecorderError> {
         let mode = self.setup.mode;
         let catalog = self.catalog()?;
-        let settings = match catalog.audio() {
-            Ok(support) => self.settings.adapted_to(&support),
+        let support = catalog.audio().unwrap_or_else(|error| {
             // The recording may work all the same.
-            Err(error) => {
-                log::warn!("cannot tell which sound ffmpeg can make: {error}");
-                self.settings.clone()
-            }
-        };
+            log::warn!("cannot tell which sound ffmpeg can make: {error}");
+            AudioSupport::default()
+        });
         Ok(SessionPlan {
             mode,
             destination,
-            settings,
+            settings: self.settings.adapted_to(&support),
+            lossless: support.lossless(),
             catalog,
             hub: self.hub.clone(),
             events: self.shared.events.clone(),
