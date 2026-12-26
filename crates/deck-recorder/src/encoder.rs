@@ -513,6 +513,14 @@ impl AudioCodec {
     }
 }
 
+/// The bitrates to offer, in kbit/s. Every format has all of them.
+pub const AUDIO_BITRATES: [u32; 8] = [64, 96, 128, 160, 192, 224, 256, 320];
+
+/// What there is in MP3 files with the sample rates of the recorder.
+const MP3_BITRATES: [u32; 14] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+
 /// The format of files with only sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -580,6 +588,16 @@ impl AudioFileFormat {
         }
     }
 
+    /// The bitrate its files have when this one is wanted: MP3 has only some, and the nearest of them
+    /// is used.
+    pub fn bitrate(self, wanted: u32) -> u32 {
+        let wanted = wanted.clamp(32, 320);
+        let near = MP3_BITRATES
+            .into_iter()
+            .min_by_key(|rate| rate.abs_diff(wanted));
+        near.filter(|_| self == Self::Mp3).unwrap_or(wanted)
+    }
+
     /// The name ffmpeg has for its encoder; `None` for WAV, which every build can write.
     const fn encoder(self) -> Option<&'static str> {
         match self {
@@ -592,7 +610,7 @@ impl AudioFileFormat {
     }
 
     pub(crate) fn codec_args(self, kbps: u32, depth: BitDepth) -> Vec<String> {
-        let rate = format!("{}k", kbps.clamp(32, 320));
+        let rate = format!("{}k", self.bitrate(kbps));
         match (self, depth) {
             (Self::Flac, _) => own(depth.flac_args()),
             (Self::Wav, BitDepth::Bits16) => own(&["-c:a", "pcm_s16le"]),
@@ -1027,6 +1045,15 @@ mod tests {
         let mp3 = AudioFileFormat::Mp3;
         assert!(mp3.codec_args(9999, Bits16).contains(&"320k".into()));
         assert!(mp3.codec_args(0, Bits16).contains(&"32k".into()));
+        // MP3 has no 288, which could be set once.
+        assert!(mp3.codec_args(288, Bits16).contains(&"256k".into()));
+        assert_eq!(AudioFileFormat::M4a.bitrate(288), 288);
+        for (rate, format) in AUDIO_BITRATES
+            .into_iter()
+            .flat_map(|rate| AudioFileFormat::ALL.map(|format| (rate, format)))
+        {
+            assert_eq!(format.bitrate(rate), rate, "{format:?}");
+        }
         // libopus refuses anything else.
         let cd = SampleRate::Hz44100;
         assert_eq!(AudioCodec::Opus.rate(cd), SampleRate::Hz48000);

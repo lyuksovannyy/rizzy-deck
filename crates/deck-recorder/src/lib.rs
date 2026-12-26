@@ -166,8 +166,8 @@ mod track;
 pub use builtin::BuiltinSources;
 pub use compositor::Compositor;
 pub use encoder::{
-    AudioCodec, AudioFileFormat, AudioSupport, Backend, BitDepth, Encoder, EncoderCatalog,
-    EncoderPreference, Quality, SampleRate, VideoCodec,
+    AUDIO_BITRATES, AudioCodec, AudioFileFormat, AudioSupport, Backend, BitDepth, Encoder,
+    EncoderCatalog, EncoderPreference, Quality, SampleRate, VideoCodec,
 };
 pub use error::{RecorderError, SourceError, ffmpeg_install_hint};
 pub use events::{Phase, RecorderEvent, RecorderState, ReplayState, TrackHealth, TrackState};

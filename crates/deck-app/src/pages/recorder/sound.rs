@@ -3,12 +3,10 @@
 use super::RecorderPage;
 use super::widgets::{Tone, choice, choice_with, field, hint, note};
 use deck_recorder::{
-    AudioCodec, AudioFileFormat, AudioSupport, BitDepth, Container, RecorderSettings, SampleRate,
+    AUDIO_BITRATES, AudioCodec, AudioFileFormat, AudioSupport, BitDepth, Container,
+    RecorderSettings, SampleRate,
 };
 use gpui_kit::*;
-
-/// The bitrates that are offered, in kbit/s.
-const BITRATES: [u32; 7] = [64, 96, 128, 160, 192, 256, 320];
 
 impl RecorderPage {
     /// Asks which kinds of sound ffmpeg can make, until that is known.
@@ -150,8 +148,10 @@ impl RecorderPage {
                     cx,
                 ),
             ));
-            let text = format!("For {what}. More is better and larger.");
-            rows.push(hint(text, cx));
+            rows.push(hint(
+                about_bitrate(&what, format, settings.audio_bitrate),
+                cx,
+            ));
         }
         if let Some(about) = about_rate(codec, format) {
             let rates = SampleRate::ALL.map(|rate| {
@@ -262,6 +262,17 @@ fn compressed(codec: AudioCodec, format: AudioFileFormat) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" and "))
 }
 
+/// What is said about the bitrate that is set. One from an older settings file may be none of those
+/// that MP3 has.
+fn about_bitrate(what: &str, format: AudioFileFormat, set: u32) -> String {
+    let mut text = format!("For {what}. More is better and larger.");
+    let used = format.bitrate(set);
+    if format == AudioFileFormat::Mp3 && used != set {
+        text += &format!(" MP3 has no {set} kbit/s, so these files get {used}.");
+    }
+    text
+}
+
 /// What the sample rate is about, or `None` if there is nothing to choose.
 fn about_rate(codec: AudioCodec, format: AudioFileFormat) -> Option<&'static str> {
     let other = SampleRate::Hz44100;
@@ -275,7 +286,7 @@ fn about_rate(codec: AudioCodec, format: AudioFileFormat) -> Option<&'static str
 
 /// What is offered, and what is set even if that is something else.
 fn bitrates(set: u32) -> Vec<(u32, SharedString)> {
-    let mut rates = BITRATES.to_vec();
+    let mut rates = AUDIO_BITRATES.to_vec();
     if !rates.contains(&set) {
         rates.push(set);
         rates.sort_unstable();
@@ -293,8 +304,13 @@ mod tests {
     #[test]
     fn a_bitrate_from_the_settings_file_is_in_the_list() {
         let values = |set| -> Vec<u32> { bitrates(set).into_iter().map(|rate| rate.0).collect() };
-        assert_eq!(values(192), BITRATES);
-        assert_eq!(values(224), [64, 96, 128, 160, 192, 224, 256, 320]);
+        assert_eq!(values(192), AUDIO_BITRATES);
+        assert_eq!(values(288), [64, 96, 128, 160, 192, 224, 256, 288, 320]);
+        let about = |format, set| about_bitrate("X", format, set);
+        assert!(about(AudioFileFormat::Mp3, 288).ends_with("so these files get 256."));
+        let usual = "For X. More is better and larger.";
+        assert_eq!(about(AudioFileFormat::Mp3, 224), usual);
+        assert_eq!(about(AudioFileFormat::M4a, 288), usual);
     }
 
     #[test]

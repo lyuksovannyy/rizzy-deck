@@ -1,8 +1,8 @@
 //! The recorder's part of the settings file.
 
 use crate::encoder::{
-    AudioCodec, AudioFileFormat, AudioSupport, BitDepth, EncoderPreference, Quality, SampleRate,
-    VideoCodec,
+    AUDIO_BITRATES, AudioCodec, AudioFileFormat, AudioSupport, BitDepth, EncoderPreference,
+    Quality, SampleRate, VideoCodec,
 };
 use crate::pacing::FrameRate;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind};
@@ -311,7 +311,7 @@ impl Section for RecorderSettings {
             new(
                 "audio_bitrate",
                 "Bitrate of sound",
-                SettingKind::number_in(64.0, 320.0, 32.0, "kbit/s"),
+                SettingKind::choice(AUDIO_BITRATES.map(|rate| (rate, format!("{rate} kbit/s")))),
             )
             .with_description("For AAC, Opus, MP3 and M4A. More is better and larger.")
             .with_keywords(["audio", "quality", "kbps"]),
@@ -471,6 +471,10 @@ mod tests {
         assert_eq!(settings.audio_rate, SampleRate::Hz44100);
         assert_eq!(settings.audio_bitrate, 128);
         assert!(store.set_value("recorder.audio_rate", 96_000).is_err());
+        // MP3 has no 288, which older versions offered. What was set then stays.
+        assert!(store.set_value("recorder.audio_bitrate", 288).is_err());
+        let settings: RecorderSettings = read("[recorder]\naudio_bitrate = 288\n").get();
+        assert_eq!(settings.audio_bitrate, 288);
     }
 
     #[test]
