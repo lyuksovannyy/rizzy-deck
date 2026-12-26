@@ -139,6 +139,9 @@ pub trait Out<E> {
 
 /// Takes shortcuts of ours away for a moment. One per system.
 pub trait Gate: Send + Sync {
+    /// Called before every key, for a system that does not tell when the keys of a shortcut change.
+    fn refresh(&self) {}
+
     /// Takes these shortcuts away, all of which `key` would run. Returns once the system has done it.
     fn lift(&self, key: Key, tokens: &[u64]) -> Lift;
 
@@ -319,7 +322,8 @@ impl OwnInput {
         lock(&self.0.state)
     }
 
-    fn now(&self) -> u32 {
+    /// The time by the clock that keys are stamped with.
+    pub fn now(&self) -> u32 {
         (self.0.clock)()
     }
 
@@ -342,9 +346,13 @@ impl OwnInput {
 
     /// Presses a key so that the app in front gets it and none of our shortcuts runs.
     pub fn press<E>(&self, key: Key, out: &mut dyn Out<E>) -> Result<(), E> {
+        let gate = self.gate();
+        if let Some(gate) = &gate {
+            gate.refresh();
+        }
         let tokens = self.state().runs(key);
         if !tokens.is_empty()
-            && let Some(gate) = self.gate()
+            && let Some(gate) = gate
             && out.has_exact()
             && let Lift::Lifted(mut lifted) = gate.lift(key, &tokens)
         {

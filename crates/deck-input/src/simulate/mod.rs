@@ -16,6 +16,7 @@
 
 use crate::display::{self, Display, DisplaySelector, Point, Position, Rect};
 use crate::error::{InputError, Result};
+use deck_core::injected::OwnInput;
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::platform::{NO_INPUT_DEVICES_ENV, input_devices_allowed};
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -279,16 +280,18 @@ pub(crate) fn check_allowed(is_allowed: bool) -> Result<()> {
 /// per action. An error says
 /// what is missing and how to get it, for example the udev rule for `/dev/uinput`.
 ///
+/// `own` is told of every key, so that the deck's own shortcuts let it pass; see [`own_input`].
+///
 /// Refuses if [`NO_INPUT_DEVICES_ENV`] is set, before it touches anything.
-pub fn open(options: SimulatorOptions) -> Result<Box<dyn InputSimulator>> {
+pub fn open(options: SimulatorOptions, own: OwnInput) -> Result<Box<dyn InputSimulator>> {
     check_allowed(input_devices_allowed())?;
     #[cfg(target_os = "linux")]
-    return linux::open(options);
+    return linux::open(options, own);
     #[cfg(target_os = "windows")]
     return {
         native_only(options.backend)?;
         Ok(Box::new(Simulator::new(
-            windows::SendInputBackend::new(),
+            windows::SendInputBackend::new(own),
             options.tap_hold,
         )))
     };
@@ -296,18 +299,30 @@ pub fn open(options: SimulatorOptions) -> Result<Box<dyn InputSimulator>> {
     return {
         native_only(options.backend)?;
         Ok(Box::new(Simulator::new(
-            macos::CgEventBackend::new()?,
+            macos::CgEventBackend::new(own)?,
             options.tap_hold,
         )))
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     return {
-        let _ = options;
+        let _ = (options, own);
         Err(InputError::unsupported(
             "input simulation",
             "it needs Linux, Windows or macOS",
         ))
     };
+}
+
+/// The object that knows which keys the deck presses, with the clock by which this system stamps
+/// keys. One for the whole application: the simulator and the global shortcuts share it.
+pub fn own_input() -> OwnInput {
+    #[cfg(target_os = "linux")]
+    return OwnInput::with_clock(linux::clock);
+    #[cfg(target_os = "windows")]
+    return OwnInput::with_clock(windows::clock);
+    // The shortcuts of macOS report no times.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    OwnInput::default()
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
