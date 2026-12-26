@@ -58,10 +58,11 @@ application whose move to a mixer channel was refused before.
 | Palette, calculator, web search, settings | Nothing | Icons of applications; Command-Q, Command-W, copy and paste through the menus |
 | AI, HTTP and command line tools | Nothing | Tools installed with Homebrew or npm are found when started from the Finder |
 | Shortcuts with ordinary keys | Nothing (`RegisterEventHotKey`) | Press and release while another application has the focus |
+| Shortcuts with keys that the app uses itself | Nothing | With Command-Q on a macro, the app does not quit, with a window in front and without one: the menu bar has the same keys |
 | Other shortcuts | Input Monitoring | A mouse button, a media key, a lone modifier |
 | Emoji picker | Accessibility to paste, else it copies | Control+Command+. over another application; Command-V arrives there and what was on the clipboard is as before; no emoji is missing or in pieces |
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |
-| Clipboard history | Nothing for recording; Accessibility for pasting into another application | A copied text, picture and file from the Finder each appear once, within half a second; a password from a password manager does not; an entry goes back with its formatting; Shift+Cmd+V opens the list and Enter pastes into the application that was in front. Newer versions of macOS may ask before a program reads the clipboard |
+| Clipboard history | Nothing for recording; Accessibility for pasting into another application | A copied text, picture and file from the Finder each appear once, within half a second; a password from a password manager is a row of dots that Show reveals, and is gone after a restart; an entry goes back with its formatting; Shift+Cmd+V opens the list and Enter pastes into the application that was in front. Newer versions of macOS may ask before a program reads the clipboard |
 | Mixer, effects, voice changer | Microphone | Devices that come and go |
 | Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops; refuse the question, see the problem in the list, then allow it and the application moves |
 | System sound as a source | macOS 14.6, System Audio Recording | Levels in the mixer; nothing of our own is in it. A new recording has it as the track "Desktop Audio" beside the stream mix; an application on a mixer channel is then expected on both, see below |

@@ -1,7 +1,7 @@
 //! The main window: title bar, sidebar and the open page.
 
 use super::{APP_ID, Shell, Slot};
-use crate::mod_key;
+use crate::builtin_keys::{self, Where};
 use crate::pages::diagnostics::{DiagnosticsPage, Indicator};
 use crate::pages::shortcuts::{self, Welcome, WelcomeDone};
 use crate::pages::{self, FOOTER_PAGES, OpenedPage, Page as _, PageEntry};
@@ -49,12 +49,12 @@ actions!(
 pub(super) fn bind_keys(cx: &mut App) {
     let context = Some(CONTEXT);
     cx.bind_keys([
-        KeyBinding::new(mod_key!("k"), OpenPalette, context),
-        KeyBinding::new(mod_key!(","), OpenSettings, context),
-        KeyBinding::new(mod_key!("w"), CloseWindow, context),
-        KeyBinding::new(mod_key!("q"), Quit, context),
-        KeyBinding::new("ctrl-tab", NextPage, context),
-        KeyBinding::new("ctrl-shift-tab", PreviousPage, context),
+        builtin_keys::OPEN_PALETTE.bind(OpenPalette, context, cx),
+        builtin_keys::OPEN_SETTINGS.bind(OpenSettings, context, cx),
+        builtin_keys::CLOSE_WINDOW.bind(CloseWindow, context, cx),
+        builtin_keys::QUIT.bind(Quit, context, cx),
+        builtin_keys::NEXT_PAGE.bind(NextPage, context, cx),
+        builtin_keys::PREVIOUS_PAGE.bind(PreviousPage, context, cx),
     ]);
 }
 
@@ -229,8 +229,10 @@ impl MainWindow {
                         if compact {
                             this.justify_center()
                         } else {
-                            this.child(div().flex_1().child("Search"))
-                                .child(Keycaps::parse("Mod+K"))
+                            this.child(div().flex_1().child("Search")).child(
+                                Keycaps::parse(builtin_keys::OPEN_PALETTE.keys)
+                                    .at(Where::MainWindow),
+                            )
                         }
                     }),
             );

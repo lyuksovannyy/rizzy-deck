@@ -1,5 +1,6 @@
 use super::{RevealOnTab as _, icon, step};
 use crate::theme::{ActiveTokens as _, u};
+use crate::ui::SteadyTooltip as _;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -102,7 +103,7 @@ impl RenderOnce for Swatches {
                     this.hover(|style| style.border_color(hovered))
                 })
                 .child(circle.size(u(16.0)).rounded_full())
-                .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                .steady_tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
                 .when_some(handler, |this, handler| {
                     this.on_click(move |_, window, cx| handler(index, window, cx))
                 })
@@ -198,7 +199,7 @@ pub fn color_button(
         .when(!selected && !focused, |this| {
             this.hover(|style| style.border_color(hovered))
         })
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .steady_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .child(
             div()
                 .size(u(16.0))

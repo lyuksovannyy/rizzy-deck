@@ -6,7 +6,7 @@ use super::widgets::{picker, report};
 use crate::bridge;
 use crate::services::{AudioNews, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ShortcutField};
+use crate::ui::{EmptyState, ShortcutField, SteadyTooltip as _};
 use deck_audio::ChannelId;
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -401,7 +401,7 @@ impl VoiceView {
                     .text_color(tokens.text_secondary)
                     .child(keys)
             }))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus.focus(window, cx);
                 this.apply(index, cx);

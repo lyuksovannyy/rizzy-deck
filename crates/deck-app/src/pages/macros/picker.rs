@@ -2,7 +2,7 @@
 //! keyboard does everything.
 
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, icon};
+use crate::ui::{ICON_GAP, ListRow, ROW_INSET, SectionHeader, SteadyTooltip as _, icon};
 use deck_core::fuzzy::FuzzyMatcher;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
@@ -513,7 +513,7 @@ impl Render for Picker {
                 Some(title) => div()
                     .id(("cut", index))
                     .flex_none()
-                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                    .steady_tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
                     .child(row)
                     .into_any_element(),
             });

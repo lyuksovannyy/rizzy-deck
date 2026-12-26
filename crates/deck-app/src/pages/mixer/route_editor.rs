@@ -11,7 +11,7 @@ use crate::pages::macros::picker::{
 };
 use crate::services::{RouteError, Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{Named as _, Switch, icon};
+use crate::ui::{Named as _, SteadyTooltip as _, Switch, icon};
 use deck_routing::{AppRef, AudioRoute, RouteDestination, RouteSource, RouteState, RoutingConfig};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
@@ -490,7 +490,7 @@ impl RouteEditor {
         div()
             .id(SharedString::from(format!("{id}-end")))
             .when_some(full, |field, full| {
-                field.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                field.steady_tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
             })
             .relative()
             .child(measure.absolute().inset_0())

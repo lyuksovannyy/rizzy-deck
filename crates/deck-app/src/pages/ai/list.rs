@@ -3,9 +3,12 @@
 use super::hub::Hub;
 use super::list_width;
 use super::parts::{icon_button, is_cut, menu_item};
+use crate::builtin_keys;
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ICON_GAP, ListRow, ROW_INSET, SearchField, confirm};
+use crate::ui::{
+    EmptyState, ICON_GAP, ListRow, ROW_INSET, SearchField, SteadyTooltip as _, confirm,
+};
 use deck_ai::{ConversationId, ConversationSummary};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -48,7 +51,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", Down, list),
         KeyBinding::new("up", Up, field),
         KeyBinding::new("down", Down, field),
-        KeyBinding::new("f2", Rename, list),
+        builtin_keys::RENAME_CHAT.bind(Rename, list, cx),
         KeyBinding::new("delete", Delete, list),
         KeyBinding::new("enter", Enter, list),
         KeyBinding::new("escape", Leave, list),
@@ -277,9 +280,11 @@ impl ConversationList {
                 // The keys are for the conversation that is open.
                 let key = |key| selected.then_some(key);
                 menu.item(
-                    menu_item("Rename", key("F2"), false).on_click(move |_, window, cx| {
-                        let _ = rename.update(cx, |this, cx| this.rename(&renamed, window, cx));
-                    }),
+                    menu_item("Rename", key(builtin_keys::RENAME_CHAT.keys), false).on_click(
+                        move |_, window, cx| {
+                            let _ = rename.update(cx, |this, cx| this.rename(&renamed, window, cx));
+                        },
+                    ),
                 )
                 .item(menu_item("Delete\u{2026}", key("Delete"), true).on_click(
                     move |_, window, cx| {
@@ -319,7 +324,7 @@ impl ConversationList {
             .id(("conversation", index))
             .h(u(ROW))
             .when(cut, |this| {
-                this.tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+                this.steady_tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
             })
             .child(
                 ListRow::new(SharedString::from(format!("ai-{}", known.id)), title)

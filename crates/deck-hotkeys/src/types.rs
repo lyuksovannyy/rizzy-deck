@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 pub enum BackendKind {
     /// Linux: the desktop itself, through the XDG GlobalShortcuts portal. Keys only.
     Portal,
-    /// Linux: reading `/dev/input`. Keys and mouse buttons, on any desktop.
-    Evdev,
     /// Linux: an X11 server. Grabs keys and watches mouse buttons.
     X11,
     /// Windows: `RegisterHotKey`. Keys only. A shortcut with the main Enter also takes the one on
@@ -35,7 +33,6 @@ impl BackendKind {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Portal => "Desktop shortcuts (XDG portal)",
-            Self::Evdev => "Input devices (evdev)",
             Self::X11 => "X11",
             Self::WindowsHotkey => "Windows hotkey",
             Self::WindowsHook => "Windows input hook",
@@ -45,12 +42,13 @@ impl BackendKind {
     }
 
     /// Whether a shortcut served this way is kept from the focused program. Otherwise that
-    /// program sees the key or click too.
-    pub fn consumes(self, shortcut: Shortcut) -> bool {
+    /// program sees the key or click too. `pass_through` is [`HotkeySpec::pass_through`], which
+    /// only X11 can follow: the other backends either always take the keys or never do.
+    pub fn consumes(self, shortcut: Shortcut, pass_through: bool) -> bool {
         match self {
             Self::Portal | Self::WindowsHotkey | Self::MacHotkey => true,
-            Self::X11 => !is_observed_only(shortcut),
-            Self::Evdev | Self::WindowsHook | Self::MacEventTap => false,
+            Self::X11 => !pass_through && !is_observed_only(shortcut),
+            Self::WindowsHook | Self::MacEventTap => false,
         }
     }
 }
@@ -121,8 +119,9 @@ pub struct HotkeySpec {
     pub shortcut: Shortcut,
     /// What it does, for the desktop's own shortcut settings.
     pub description: String,
-    /// Whether the focused program should get the keys, too. It prefers the backends that only
-    /// watch ([`BackendKind::consumes`]); where there is none, the keys are taken all the same.
+    /// Whether the focused program should get the keys, too. It prefers the backends that then
+    /// only watch ([`BackendKind::consumes`]); where there is none, the keys are taken all the
+    /// same.
     #[serde(default)]
     pub pass_through: bool,
 }
@@ -261,9 +260,6 @@ pub struct HotkeyConfig {
     pub backends: Vec<BackendKind>,
     /// Accepts shortcuts that [`Shortcut::is_valid_global`] warns about, such as a plain letter.
     pub allow_any_shortcut: bool,
-    /// Input devices whose name starts with one of these are not read (Linux). The virtual devices
-    /// a macro types with belong here, or macros could trigger each other.
-    pub ignored_devices: Vec<String>,
     /// Lets macOS show its permission prompt when a shortcut needs one.
     pub ask_for_permission: bool,
 }
@@ -278,7 +274,6 @@ impl HotkeyConfig {
             state_dir: Paths::resolve().ok().map(|paths| paths.state_dir),
             backends: Vec::new(),
             allow_any_shortcut: false,
-            ignored_devices: vec![deck_core::paths::APP_DIR.to_owned()],
             ask_for_permission: true,
         }
     }

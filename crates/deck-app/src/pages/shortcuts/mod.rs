@@ -16,8 +16,6 @@ pub use welcome::{Welcome, WelcomeSettings, greet};
 
 use super::Page;
 use super::diagnostics::{from_failure, header, header_link, row};
-use crate::bridge;
-use crate::mod_key;
 use crate::services::{
     BindingHealth, BindingId, BindingInfo, Keybindings, Level, Notice, Request, ServiceError,
     ServiceId, Services,
@@ -28,8 +26,8 @@ use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, SearchField, ShortcutField, confirm,
     icon,
 };
+use crate::{bridge, builtin_keys};
 use deck_core::command::{Command, CommandId};
-use deck_core::paths::HOME_ENV;
 use deck_core::platform::Platform;
 use deck_core::settings::Section as _;
 use deck_core::shortcut::Shortcut;
@@ -112,7 +110,7 @@ impl Page for ShortcutsPage {
         // Those of the inner context beat the keys of a text field.
         for context in ["Shortcuts", "Shortcuts > Input"] {
             cx.bind_keys([
-                KeyBinding::new(mod_key!("f"), Search, Some(context)),
+                builtin_keys::SEARCH_SHORTCUTS.bind(Search, Some(context), cx),
                 KeyBinding::new("down", NextShortcut, Some(context)),
                 KeyBinding::new("up", PreviousShortcut, Some(context)),
             ]);
@@ -456,8 +454,7 @@ impl ShortcutsPage {
                 return Some(section("unavailable", line, cx).into_any_element());
             }
         };
-        let separate = std::env::var_os(HOME_ENV).is_some();
-        let situation = system::explain(status, separate);
+        let situation = system::explain(status);
         let unfolded = self.unfolded.unwrap_or(situation.broken);
         Some(self.render_situation(situation, unfolded, cx))
     }
@@ -832,6 +829,7 @@ fn owned_row(
         info.title.clone().into(),
         SharedString::default(),
         note,
+        builtin_keys::replaced_by(&info.id, cx),
         keys,
         window,
         cx,

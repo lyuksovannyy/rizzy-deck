@@ -1,12 +1,11 @@
 //! A field that records a shortcut from the keyboard.
 
-use super::{Keycaps, RevealOnTab as _, icon};
-use crate::bridge;
-use crate::keys;
+use super::{Keycaps, RevealOnTab as _, icon, replaced_note};
 use crate::services::{
     BindingId, BindingInfo, CaptureError, CaptureUpdate, Keybindings, OnConflict, Services,
 };
 use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::{bridge, builtin_keys, keys};
 use deck_core::command::CommandId;
 use deck_core::keys::Key;
 use deck_core::platform::Platform;
@@ -47,6 +46,10 @@ pub enum ShortcutFieldEvent {
 /// the system allows it, the keys come from the [shortcuts service](crate::services::Shortcuts),
 /// which also gets the ones that the desktop or another application would take. Otherwise they come
 /// from the window.
+///
+/// Keys that do something in the windows of this application may be chosen, and a line below says
+/// what they [replace](crate::builtin_keys) there, once they work. That needs
+/// [`Self::belonging_to`].
 ///
 /// ```ignore
 /// let field = cx.new(|cx| {
@@ -449,6 +452,11 @@ impl Render for ShortcutField {
         let error = self.error.clone().filter(|_| self.shows_error);
         let hint = (self.hint()).filter(|_| self.shows_error && error.is_none());
         let hint_color = tokens.text_tertiary;
+        // Keys that are being chosen, or that wait for an answer, replace nothing yet. A list says it
+        // elsewhere in the row.
+        let replaced = (self.own.as_ref())
+            .filter(|_| !recording && !self.quiet && self.pending.is_none())
+            .and_then(|own| builtin_keys::replaced_by(own, cx));
         div()
             .max_w_full()
             .flex()
@@ -476,6 +484,7 @@ impl Render for ShortcutField {
                         .child(hint),
                 )
             })
+            .children(replaced.map(|replaced| replaced_note(replaced, cx)))
     }
 }
 

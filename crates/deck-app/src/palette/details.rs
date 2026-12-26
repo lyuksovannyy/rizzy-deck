@@ -1,4 +1,5 @@
 use crate::theme::{ActiveTokens as _, text, u};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::*;
 
 /// A list of names and values, for "Show Details" actions.
@@ -38,6 +39,7 @@ impl Render for Details {
         let tokens = cx.tokens();
         div()
             .id("details")
+            .test_support()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {

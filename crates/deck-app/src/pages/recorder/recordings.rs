@@ -7,7 +7,7 @@ use super::text::{ago, bytes, clock, count, track_kind};
 use super::widgets::{PANEL_INSET, Titled as _, Tone, hint, line, note, person_picture};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ROW_INSET, confirm, icon};
+use crate::ui::{EmptyState, ROW_INSET, SteadyTooltip as _, confirm, icon};
 use deck_palette::open::Opener;
 use deck_recorder::RecorderState;
 use deck_sunbird::{SunbirdSettings, avatar_url};
@@ -511,7 +511,7 @@ impl RecorderPage {
                     tokens.pressed
                 })
             })
-            .tooltip(move |window, cx| Tooltip::new(folder_name.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(folder_name.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let open = &mut this.recordings.open;
                 let closes = !is_row && open.as_ref() == Some(&folder);
@@ -519,7 +519,8 @@ impl RecorderPage {
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "delete" | "backspace") {
+                let is_plain = !event.keystroke.modifiers.modified();
+                if is_plain && matches!(event.keystroke.key.as_str(), "delete" | "backspace") {
                     cx.stop_propagation();
                     this.ask_to_delete(&on_key, window, cx);
                 }

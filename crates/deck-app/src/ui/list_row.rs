@@ -1,5 +1,6 @@
 use super::{DISABLED, ICON_GAP, ROW_INSET, RevealOnTab as _, icon};
 use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
+use crate::ui::SteadyTooltip as _;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -341,7 +342,7 @@ impl RenderOnce for ListRow {
             .when(compact, |this| {
                 this.justify_center()
                     .px_0()
-                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .steady_tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             })
             .when(!compact, |this| {
                 this.child(

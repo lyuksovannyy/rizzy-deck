@@ -5,11 +5,11 @@ use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot};
 use super::{Factory, Input, Level, Notice, Notifier, Request, STOP_LIMIT, Services};
 use deck_clipboard::backend::Backend;
-use deck_clipboard::content::{Content, Keep};
+use deck_clipboard::content::{Content, KDE_SECRET, Keep};
 use deck_clipboard::ignore::password_managers;
 use deck_clipboard::{
-    ClipboardError, Config, Engine, Entry, Event, Focus, HISTORY, Limits, Notation, Options, Pause,
-    SourceApp, TabId, Transform,
+    ClipboardError, Config, Engine, Entry, Event, Focus, Limits, Notation, Options, Passwords,
+    Pause, SourceApp, Transform,
 };
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry};
@@ -114,6 +114,10 @@ pub struct ClipboardSettings {
     pub primary: bool,
     /// Applications whose copies are not kept.
     pub ignored_apps: Vec<String>,
+    /// What becomes of what password managers mark.
+    pub passwords: Passwords,
+    /// Hide addresses and credentials in the texts that are shown.
+    pub hide_sensitive: bool,
     /// Write nothing to disk.
     pub in_memory: bool,
 }
@@ -135,6 +139,8 @@ impl Default for ClipboardSettings {
             keep_files: true,
             primary: false,
             ignored_apps: password_managers(),
+            passwords: Passwords::default(),
+            hide_sensitive: true,
             in_memory: false,
         }
     }
@@ -165,7 +171,7 @@ impl Section for ClipboardSettings {
                 "max_entries",
                 "Entries to keep",
                 SettingKind::number(10.0, 50_000.0, 10.0),
-                "The oldest go first. Pinned entries and the ones in your own tabs do not count.",
+                "The oldest go first. Pinned entries do not count.",
             ),
             new(
                 "forget_after",
@@ -212,12 +218,38 @@ impl Section for ClipboardSettings {
                 "Every text that you select, which the middle mouse button pastes.",
             ));
         }
+        all.push(
+            new(
+                "passwords",
+                "Passwords",
+                SettingKind::choice([
+                    ("never", "Do not keep"),
+                    ("until_quit", "Keep hidden until the app quits"),
+                    ("always", "Keep hidden"),
+                ]),
+                "What a password manager marks as secret. \u{201c}Keep hidden\u{201d} saves it on this \
+                 computer, not encrypted. \u{201c}Do not keep\u{201d} also removes the ones that are in \
+                 the history.",
+            )
+            .with_keywords(["clipboard", "history", "secret", "privacy", "password manager"]),
+        );
+        all.push(
+            toggle(
+                "hide_sensitive",
+                "Hide sensitive text",
+                "E-mail addresses, tokens, private keys and card numbers are shown as dots until you \
+                 choose Show. Pasting gives the real text.",
+            )
+            .with_keywords([
+                "clipboard", "history", "privacy", "blur", "spoiler", "censor", "mask", "email",
+            ]),
+        );
         all.push(new(
             "ignored_apps",
             "Ignored apps",
             SettingKind::List,
-            "Nothing that you copy in these is kept. What a password manager marks as a secret is \
-             never kept, in any app.",
+            "Nothing that you copy in these is kept. What a password manager marks as secret follows \
+             the setting Passwords.",
         ));
         all.push(toggle(
             "in_memory",
@@ -249,6 +281,7 @@ impl ClipboardSettings {
             },
             primary: self.primary,
             ignored: self.ignored_apps.clone(),
+            passwords: self.passwords,
             in_memory: self.in_memory,
         }
     }
@@ -461,11 +494,19 @@ impl Clipboard {
     }
 
     /// [`Engine::clear`]. Writes and deletes files, so not on the main thread.
-    pub fn clear(&self, tab: Option<TabId>, pinned: bool) -> Result<(), ServiceError> {
+    pub fn clear(&self, pinned: bool) -> Result<(), ServiceError> {
         let engine = self.engine()?;
-        let cleared = engine.clear(tab, pinned);
+        let cleared = engine.clear(pinned);
         self.forget_damage(&engine);
         cleared.map_err(|error| ServiceError::unavailable(ServiceId::Clipboard, error))
+    }
+
+    /// [`Engine::delete_damaged_index`]. Deletes files, so not on the main thread.
+    pub fn delete_damaged(&self) -> Result<(), ServiceError> {
+        let engine = self.engine()?;
+        let deleted = engine.delete_damaged_index();
+        self.forget_damage(&engine);
+        deleted.map_err(|error| ServiceError::unavailable(ServiceId::Clipboard, error))
     }
 
     fn note(&self, event: Event) {
@@ -596,11 +637,11 @@ impl Clipboard {
         );
         act(
             command("clipboard.clear", "Clear the Clipboard History", "eraser")
-                .with_subtitle("Pinned entries and your own tabs stay"),
+                .with_subtitle("Pinned entries stay"),
             |this, _| {
-                let cleared = this.clear(Some(HISTORY), false);
+                let cleared = this.clear(false);
                 cleared.map_err(|error| error.to_string())?;
-                let body = "Pinned entries and your own tabs are still there.";
+                let body = "Pinned entries are still there.";
                 Ok(("The clipboard history is cleared", body.to_owned()))
             },
         );
@@ -619,14 +660,13 @@ fn paste_place(
         .map_err(deck_core::command::CommandError::failed)
 }
 
-/// Delivers the entry at this place of the default history, counted from 1, as the settings say.
+/// Delivers the entry at this place of the history, counted from 1, as the settings say.
 pub fn deliver_place(place: usize, cx: &mut App) {
     let services = Services::global(cx);
-    let entry = services.clipboard.engine().map(|engine| {
-        let snapshot = engine.snapshot();
-        let history = snapshot.tab(HISTORY);
-        history.and_then(|tab| tab.entries.get(place - 1).cloned())
-    });
+    let entry = services
+        .clipboard
+        .engine()
+        .map(|engine| engine.snapshot().entries.get(place - 1).cloned());
     match entry {
         Ok(Some(entry)) => {
             let delivery = services.settings.get::<ClipboardSettings>().delivery;
@@ -657,11 +697,11 @@ pub enum Form {
 }
 
 /// In front of why it is so.
-const IGNORES_NOTHING: &str = "the ignored apps cannot be told from the others here, so what you copy in them is kept, unless \
-     they mark it as a secret.";
+const IGNORES_NOTHING: &str = "the ignored apps cannot be told from the others here, so what you copy in them is kept. What \
+     they mark as secret is still hidden, or not kept, as you set it.";
 
 /// Delivers entries: one with everything it has, and several as one text, or as one list of files.
-/// In the default history an entry moves to the top if it stays on the clipboard.
+/// An entry moves to the top if it stays on the clipboard.
 pub fn deliver_entries(entries: &[Arc<Entry>], form: Form, delivery: Delivery, cx: &mut App) {
     let clipboard = Services::global(cx).clipboard.clone();
     let entries = entries.to_vec();
@@ -686,6 +726,11 @@ fn content_of(
         let colors: Vec<_> = colors.map(|color| color.write(notation)).collect();
         return Ok(Content::text(colors.join("\n")));
     }
+    // However it is changed, clipboard managers are to leave a secret alone.
+    let marked = |content: Content| match entries.iter().any(|entry| entry.is_secret()) {
+        true => content.with(KDE_SECRET, *b"secret"),
+        false => content,
+    };
     let content = match entries {
         [entry] if form == Form::Everything => return engine.content_of(entry),
         [entry] => Content::text(engine.text_of(entry)?),
@@ -701,11 +746,11 @@ fn content_of(
         let text = content.plain_text();
         text.unwrap_or_else(|| paths().collect::<Vec<_>>().join("\n"))
     };
-    Ok(match form {
+    Ok(marked(match form {
         Form::Everything | Form::Color(_) => content,
         Form::PlainText => Content::text(text(&content)),
         Form::Changed(transform) => Content::text(transform.apply(&text(&content))?),
-    })
+    }))
 }
 
 /// How long a pause can be, for the menus: what it is called, and its length.
@@ -790,13 +835,13 @@ mod tests {
         for text in ["a", "b", "c"] {
             app.clipboard.copy(Content::text(text));
         }
-        assert_eq!(engine.snapshot().tabs[0].entries.len(), 3);
+        assert_eq!(engine.snapshot().entries.len(), 3);
         let events = engine.subscribe();
         (app.services.settings)
             .update::<ClipboardSettings>(|settings| settings.max_entries = 1)
             .unwrap();
         events.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(engine.snapshot().tabs[0].entries.len(), 1);
+        assert_eq!(engine.snapshot().entries.len(), 1);
     }
 
     #[test]
@@ -847,7 +892,7 @@ mod tests {
         assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 3);
         app.clipboard.copy(Content::text("again"));
         let engine = clipboard.engine().unwrap();
-        assert_eq!(engine.snapshot().tabs[0].entries[0].text, "again");
+        assert_eq!(engine.snapshot().entries[0].text, "again");
     }
 
     /// A desktop that tells which window has the focus, a moment late.
@@ -891,7 +936,7 @@ mod tests {
         app.run(backends).unwrap();
         let engine = app.services.clipboard.engine().unwrap();
         app.clipboard.copy(Content::text("hunter2"));
-        assert!(engine.snapshot().tabs[0].entries.is_empty());
+        assert!(engine.snapshot().entries.is_empty());
 
         // It minimizes itself after a copy.
         focus.send(window("org.mozilla.firefox")).unwrap();
@@ -900,12 +945,12 @@ mod tests {
             input.focused_window().unwrap() == window("org.mozilla.firefox")
         });
         app.clipboard.copy(Content::text("hunter2"));
-        assert!(engine.snapshot().tabs[0].entries.is_empty());
+        assert!(engine.snapshot().entries.is_empty());
         eventually("leaving it behind", || {
             input.recent_windows(JUST_LEFT).is_empty()
         });
         app.clipboard.copy(Content::text("a page"));
-        let entry = engine.snapshot().tabs[0].entries[0].clone();
+        let entry = engine.snapshot().entries[0].clone();
         assert_eq!(entry.app.as_deref(), Some("Firefox"));
         assert!(!app.services.clipboard.ignores_nothing());
     }
@@ -964,18 +1009,16 @@ mod tests {
             }
         };
         run("clipboard.pin_current", &|| {
-            engine.snapshot().tabs[0].pinned.len() == 1
+            engine.snapshot().pinned.len() == 1
         });
-        assert_eq!(engine.snapshot().tabs[0].pinned[0].text, "b");
+        assert_eq!(engine.snapshot().pinned[0].text, "b");
         run("clipboard.toggle_pause", &|| {
             engine.status().paused.is_some()
         });
         run("clipboard.toggle_pause", &|| {
             engine.status().paused.is_none()
         });
-        run("clipboard.clear", &|| {
-            engine.snapshot().tabs[0].entries.is_empty()
-        });
-        assert_eq!(engine.snapshot().tabs[0].pinned.len(), 1);
+        run("clipboard.clear", &|| engine.snapshot().entries.is_empty());
+        assert_eq!(engine.snapshot().pinned.len(), 1);
     }
 }

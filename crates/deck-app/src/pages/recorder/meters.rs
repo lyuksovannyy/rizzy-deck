@@ -4,6 +4,7 @@ use super::text::{decibels, to_db};
 use crate::services::Media;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::ROW_INSET;
+use crate::ui::SteadyTooltip as _;
 use deck_core::flume::RecvTimeoutError;
 use deck_core::media::SourceId;
 use gpui_kit::base::TestSupportExt as _;
@@ -184,7 +185,9 @@ impl Render for MeterView {
                 .items_center()
                 .child(bar)
                 .when_some(error, |this, error| {
-                    this.tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
+                    this.steady_tooltip(move |window, cx| {
+                        Tooltip::new(error.clone()).build(window, cx)
+                    })
                 })
                 .into_any_element();
         }

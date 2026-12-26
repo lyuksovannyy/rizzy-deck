@@ -97,7 +97,8 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 9. Capturing displays, windows and a camera, with two displays of the same model.
 10. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
 11. The clipboard history: a text from a browser, a screenshot and files from the Explorer are each kept once and go
-    back with their formats; a password copied from a password manager is not kept. Windows has Win+V for its own
+    back with their formats; a password copied from a password manager is a row of dots that Show reveals, is pasted
+    right, and is neither in the history of Win+V nor in ours after a restart. Windows has Win+V for its own
     history, so the page either says that the keys are taken, or they open ours alone.
 12. The emoji picker: Win+. opens ours and not the panel of Windows, or the page Emojis says that the keys are
     taken. A picked emoji arrives in the app that was in front, and what was on the clipboard is as before.

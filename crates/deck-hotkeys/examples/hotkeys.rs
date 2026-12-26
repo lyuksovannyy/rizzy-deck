@@ -1,8 +1,8 @@
 //! Registers shortcuts and prints what happens to them.
 //!
 //! ```text
-//! hotkeys [options] [ID=SHORTCUT...]     default: one=Meta+Ctrl+F9 two=Mouse5
-//!   --backend KIND    use only this backend: portal, evdev, x11, ... (can be repeated)
+//! hotkeys [options] [ID=SHORTCUT...]     default: one=Meta+Ctrl+F9 two=Meta+Ctrl+F10
+//!   --backend KIND    use only this backend: portal, x11, ... (can be repeated)
 //!   --app-id ID       the app id for the portal
 //!   --desktop-entry   create a hidden desktop entry for the app id if it has none
 //!   --state-dir DIR   where to remember what the desktop has
@@ -36,7 +36,6 @@ impl log::Log for Log {
 fn backend(name: &str) -> Result<BackendKind, Box<dyn Error>> {
     Ok(match name {
         "portal" => BackendKind::Portal,
-        "evdev" => BackendKind::Evdev,
         "x11" => BackendKind::X11,
         "windows-hotkey" => BackendKind::WindowsHotkey,
         "windows-hook" => BackendKind::WindowsHook,
@@ -110,7 +109,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if shortcuts.is_empty() {
         shortcuts.push(("one".to_owned(), "Meta+Ctrl+F9".parse()?));
-        shortcuts.push(("two".to_owned(), "Mouse5".parse()?));
+        shortcuts.push(("two".to_owned(), "Meta+Ctrl+F10".parse()?));
     }
 
     let manager = HotkeyManager::new(config);

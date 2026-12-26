@@ -561,7 +561,7 @@ mod tests {
         }
     }
 
-    const KIND: BackendKind = BackendKind::Evdev;
+    const KIND: BackendKind = BackendKind::X11;
 
     fn hub(blind: bool) -> (Arc<Hub>, Receiver<String>) {
         let (told, rx) = flume::unbounded();
@@ -694,7 +694,7 @@ mod tests {
                 broken: broken.map(str::to_owned),
             })
         };
-        let (first, second) = (BackendKind::X11, BackendKind::Evdev);
+        let (first, second) = (BackendKind::Portal, BackendKind::X11);
         hub.set_backends(vec![fake(first, Some("No thread.")), fake(second, None)]);
         let spec = HotkeySpec::new("a", "F9".parse().unwrap(), "");
         hub.update(false, |router, _| router.insert(spec, vec![first, second]))

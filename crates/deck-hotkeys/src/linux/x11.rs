@@ -1,8 +1,9 @@
 //! Shortcuts from an X11 server.
 //!
-//! Keys are grabbed (`XGrabKey`), so the focused program does not get them. Mouse buttons and lone
-//! modifiers are only watched, through the raw events of XInput 2, which also serve recordings
-//! and [`raw_events`](crate::HotkeyManager::raw_events). None of this needs a permission.
+//! Keys are grabbed (`XGrabKey`), so the focused program does not get them. Mouse buttons, lone
+//! modifiers and keys to [pass through](crate::HotkeySpec::pass_through) are only watched, through
+//! the raw events of XInput 2, which also serve recordings and
+//! [`raw_events`](crate::HotkeyManager::raw_events). None of this needs a permission.
 //!
 //! Under Wayland the X11 server only hears of input while one of its own windows has the focus, so
 //! this backend is not used there unless the configuration asks for it.
@@ -12,7 +13,7 @@ use super::worker::{Mailbox, News, Worker};
 use crate::hub::{Backend, Hub, Observe};
 use crate::matcher::Matcher;
 use crate::router::{BackendState, Binding};
-use crate::types::{BackendStatus, is_observed_only};
+use crate::types::BackendStatus;
 use crate::{BackendKind, HotkeyError};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -96,6 +97,11 @@ impl Backend for X11 {
     fn observe(&mut self, observe: Observe) -> Result<(), String> {
         self.worker.observe(observe)
     }
+}
+
+/// Whether a binding is seen in the raw events rather than grabbed.
+fn is_watched(binding: &Binding) -> bool {
+    !KIND.consumes(binding.shortcut, binding.pass_through)
 }
 
 fn keycode(key: Key) -> Option<u8> {
@@ -481,7 +487,7 @@ impl Client {
         for binding in &self.bindings {
             let shortcut = binding.shortcut;
             let state = match shortcut.key().and_then(keycode) {
-                Some(code) if !is_observed_only(shortcut) => {
+                Some(code) if !is_watched(binding) => {
                     if grabs.iter().any(|grab| grab.token == binding.token) {
                         continue;
                     }
@@ -508,10 +514,7 @@ impl Client {
             };
             reports.push((binding.token, state));
         }
-        let watched = self
-            .bindings
-            .iter()
-            .filter(|it| is_observed_only(it.shortcut));
+        let watched = self.bindings.iter().filter(|it| is_watched(it));
         self.matcher
             .set_bindings(watched.map(|it| (it.shortcut, it.token)));
         // The release of a key that already pressed another binding is still to come.
@@ -545,7 +548,7 @@ impl Client {
 
     /// Turns the raw events on while something needs them.
     fn watch(&mut self, session: &mut Session) -> Result<(), Error> {
-        let watched = self.bindings.iter().any(|it| is_observed_only(it.shortcut));
+        let watched = self.bindings.iter().any(is_watched);
         let wanted = self.observe.all || watched || session.held_before.is_waiting();
         if wanted != session.watching {
             session.server.watch(wanted)?;

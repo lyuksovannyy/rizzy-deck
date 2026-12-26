@@ -2,7 +2,7 @@
 
 use super::RecorderPage;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, ROW_INSET, icon};
+use crate::ui::{DISABLED, ROW_INSET, SteadyTooltip as _, icon};
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
@@ -279,7 +279,7 @@ pub fn slim_note(
         .child(sign.flex_none())
         .child(div().flex_1().min_w_0().truncate().child(matter))
         .children(action.map(|action| div().flex_none().child(action)))
-        .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+        .steady_tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
         .into_any_element()
 }
 

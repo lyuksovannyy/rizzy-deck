@@ -8,7 +8,7 @@ use super::parts::{CopyButton, icon_button, labeled};
 use super::session::{Live, Note, Session, SessionEvent, Tail, Tool};
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::icon;
+use crate::ui::{ActionTooltip as _, icon};
 use deck_ai::{Role as Speaker, ToolStatus, Turn, Usage};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::SelectableText;
@@ -336,10 +336,11 @@ impl ThreadView {
                     .when(last && !self.compact, |this| {
                         this.child(
                             icon_button("retry", "rotate-cw", "Ask again", cx)
-                                .tooltip_with_action(
+                                .tooltip_with_keys(
                                     "Ask again",
                                     &super::AskAgain,
-                                    Some(super::CONTEXT),
+                                    super::CONTEXT,
+                                    cx,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                         )

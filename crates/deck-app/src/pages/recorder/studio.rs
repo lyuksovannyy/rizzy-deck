@@ -8,10 +8,13 @@ use super::widgets::{
     slim_note,
 };
 use super::{RecorderPage, SetMark, Tab, TogglePause, ToggleRecording, View};
+use crate::builtin_keys;
 use crate::services::{Media, ServiceId, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_height, design_width, radius, text, u};
-use crate::ui::{Keycaps, Segmented, Weight, icon, page_action};
+use crate::ui::{
+    ActionTooltip as _, Keycaps, Segmented, SteadyTooltip as _, Weight, icon, page_action,
+};
 use deck_recorder::{
     CallRule, IsoSource, Phase, RecorderMode, SceneId, Shortfall, SourceError, SourceSpec,
 };
@@ -146,10 +149,11 @@ impl RecorderPage {
             let mark = Button::new("mark")
                 .outline()
                 .icon(icon("bookmark", 14.0, tokens.text_secondary))
-                .tooltip_with_action(
+                .tooltip_with_keys(
                     self.with_shortcut("Set a mark", "recorder.mark"),
                     &SetMark,
-                    Some("Recorder"),
+                    "Recorder",
+                    cx,
                 )
                 .accessibility_label("Set a mark")
                 .disabled(phase == Phase::Starting)
@@ -162,10 +166,11 @@ impl RecorderPage {
                 } else {
                     icon("pause", 14.0, tokens.text_secondary)
                 })
-                .tooltip_with_action(
+                .tooltip_with_keys(
                     self.with_shortcut(title, "recorder.pause"),
                     &TogglePause,
-                    Some("Recorder"),
+                    "Recorder",
+                    cx,
                 )
                 .accessibility_label(title)
                 .disabled(phase == Phase::Starting)
@@ -214,20 +219,22 @@ impl RecorderPage {
                 .disabled(problem.is_some())
                 .map(|this| match problem {
                     Some(problem) => this.tooltip(problem),
-                    None => this.tooltip_with_action(
+                    None => this.tooltip_with_keys(
                         self.with_shortcut("Start recording", "recorder.toggle"),
                         &ToggleRecording,
-                        Some("Recorder"),
+                        "Recorder",
+                        cx,
                     ),
                 })
                 .into_any_element()
         } else {
             button
                 .icon(icon("square", 12.0, tokens.danger))
-                .tooltip_with_action(
+                .tooltip_with_keys(
                     self.with_shortcut("Stop recording", "recorder.toggle"),
                     &ToggleRecording,
-                    Some("Recorder"),
+                    "Recorder",
+                    cx,
                 )
                 .into_any_element()
         });
@@ -438,7 +445,7 @@ impl RecorderPage {
             .text_size(u(text::SMALL))
             .line_height(u(20.0))
             .when(state.phase != Phase::Idle, |this| {
-                this.tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
+                this.steady_tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
             })
             .children(dot.map(|color| div().size(u(8.0)).flex_none().rounded_full().bg(color)))
             .children(parts)
@@ -1024,13 +1031,15 @@ impl RecorderPage {
             return;
         };
         let keys = &event.keystroke;
-        let alt = keys.modifiers.alt;
         match keys.key.as_str() {
-            "left" if alt => self.move_scene(&id, at.saturating_sub(1), cx),
-            "right" if alt => self.move_scene(&id, at + 1, cx),
+            _ if builtin_keys::MOVE_SCENE_LEFT.pressed(keys) => {
+                self.move_scene(&id, at.saturating_sub(1), cx);
+            }
+            _ if builtin_keys::MOVE_SCENE_RIGHT.pressed(keys) => self.move_scene(&id, at + 1, cx),
+            _ if keys.modifiers.modified() => return,
             "left" => self.step_scene(-1, cx),
             "right" => self.step_scene(1, cx),
-            "f2" => self.rename_scene(&id, window, cx),
+            _ if builtin_keys::RENAME_SCENE.pressed(keys) => self.rename_scene(&id, window, cx),
             "delete" | "backspace" => self.delete_scene(&id, cx),
             _ => return,
         }
@@ -1326,23 +1335,35 @@ fn scene_menu(
             let _ = page.update(cx, |page, cx| run(page, &id, index, window, cx));
         })
     };
-    menu.item(item("Rename", "F2", |page, id, _, window, cx| {
-        page.rename_scene(id, window, cx);
-    }))
+    menu.item(item(
+        "Rename",
+        builtin_keys::RENAME_SCENE.keys,
+        |page, id, _, window, cx| {
+            page.rename_scene(id, window, cx);
+        },
+    ))
     .item(item("Duplicate", "", |page, id, _, _, cx| {
         page.duplicate_scene(id, cx);
     }))
     .separator()
     .item(
-        item("Move left", "Alt+Left", |page, id, at, _, cx| {
-            page.move_scene(id, at.saturating_sub(1), cx);
-        })
+        item(
+            "Move left",
+            builtin_keys::MOVE_SCENE_LEFT.keys,
+            |page, id, at, _, cx| {
+                page.move_scene(id, at.saturating_sub(1), cx);
+            },
+        )
         .disabled(index == 0),
     )
     .item(
-        item("Move right", "Alt+Right", |page, id, at, _, cx| {
-            page.move_scene(id, at + 1, cx);
-        })
+        item(
+            "Move right",
+            builtin_keys::MOVE_SCENE_RIGHT.keys,
+            |page, id, at, _, cx| {
+                page.move_scene(id, at + 1, cx);
+            },
+        )
         .disabled(index + 1 >= count),
     )
     .separator()

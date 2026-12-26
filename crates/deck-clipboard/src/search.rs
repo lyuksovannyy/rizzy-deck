@@ -1,6 +1,7 @@
 //! Finding entries as the user types.
 
-use crate::history::{Entry, Tab};
+use crate::engine::Snapshot;
+use crate::history::Entry;
 use crate::kind::Kind;
 use deck_core::fuzzy::FuzzyMatcher;
 use std::ops::Range;
@@ -34,9 +35,10 @@ struct Prepared<'a> {
 }
 
 impl Search {
-    /// The entries that match. Without a query they keep their order; with one the best are first,
+    /// The entries that match. Of a [secret](Entry::secret) only the note and the application are
+    /// looked at. Without a query they keep their order; with one the best are first,
     /// and the pinned ones still come before the others.
-    pub fn run(&self, tab: &Tab) -> Found {
+    pub fn run(&self, history: &Snapshot) -> Found {
         let prepared = Prepared {
             matcher: FuzzyMatcher::new(&self.query),
             words: self
@@ -48,8 +50,8 @@ impl Search {
             query: self.query.trim(),
         };
         Found {
-            pinned: prepared.list(&tab.pinned),
-            entries: prepared.list(&tab.entries),
+            pinned: prepared.list(&history.pinned),
+            entries: prepared.list(&history.entries),
         }
     }
 }
@@ -287,7 +289,7 @@ pub fn excerpt(query: &str, text: &str) -> Option<(String, Vec<Range<usize>>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{EntryId, HISTORY};
+    use crate::history::EntryId;
 
     fn entry(id: u64, text: &str, note: &str, app: Option<&str>) -> Arc<Entry> {
         Arc::new(Entry {
@@ -303,14 +305,14 @@ mod tests {
             copies: 1,
             picture: None,
             color: None,
+            secret: None,
         })
     }
 
-    fn tab() -> Tab {
+    fn history() -> Snapshot {
         let long = format!("{} The Needle in it", "straw ".repeat(100));
-        Tab {
-            id: HISTORY,
-            name: "History".into(),
+        Snapshot {
+            revision: 0,
             pinned: vec![entry(1, "git push --force", "", Some("Konsole"))],
             entries: vec![
                 entry(2, "https://example.com/pull/7", "", Some("Firefox")),
@@ -325,7 +327,7 @@ mod tests {
 
     fn found(query: &str, kind: Option<Kind>) -> (Vec<u64>, Vec<u64>) {
         let query = query.to_owned();
-        let found = Search { query, kind }.run(&tab());
+        let found = Search { query, kind }.run(&history());
         let ids = |list: Vec<Arc<Entry>>| list.iter().map(|entry| entry.id.0).collect();
         (ids(found.pinned), ids(found.entries))
     }
@@ -368,16 +370,16 @@ mod tests {
             "abcdefghijklmnopqrstuvwxyz",
         ];
         let entries = texts.iter().zip(1..);
-        let tab = Tab {
+        let history = Snapshot {
             entries: entries
                 .map(|(text, id)| entry(id, text, "", None))
                 .collect(),
             pinned: Vec::new(),
-            ..tab()
+            ..history()
         };
         let count = |query: &str| {
             let query = query.to_owned();
-            Search { query, kind: None }.run(&tab).entries.len()
+            Search { query, kind: None }.run(&history).entries.len()
         };
         assert_eq!(count("ana"), 0);
         assert_eq!(count("needle"), 0);

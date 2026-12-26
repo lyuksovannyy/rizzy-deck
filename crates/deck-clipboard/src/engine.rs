@@ -3,12 +3,14 @@
 use crate::archive;
 use crate::backend::{Backend, Offer, Received, Selection, Sink};
 use crate::blobs::{Blobs, hash_of};
-use crate::content::{self, Content, HTML, Keep, TEXT, URIS, Want, choose, decode_text, uris_of};
+use crate::content::{
+    self, Content, HTML, KDE_SECRET, Keep, TEXT, URIS, Want, choose, decode_text, uris_of,
+};
 use crate::error::{ClipboardError, Result, Skipped};
 use crate::history::{
-    Entry, EntryId, History, INLINE_TEXT, Limits, Picture, Removed, StoredFormat, Tab, TabId,
+    Entry, EntryId, History, INLINE_TEXT, Limits, Picture, Removed, Secret, StoredFormat,
 };
-use crate::ignore::{Focus, is_ignored, password_managers};
+use crate::ignore::{Focus, is_ignored, is_ignored_for_secrets, password_managers};
 use crate::kind::{Kind, parse_color};
 use crate::role::Role;
 use crate::search::start_of;
@@ -33,6 +35,21 @@ const AGE_CHECK: Duration = Duration::from_secs(60);
 /// The longer side of a thumbnail in pixels: enough for the preview on a dense display.
 const THUMBNAIL: u32 = 640;
 
+/// What becomes of a text that its application marked as a secret, as password managers do.
+///
+/// However it is kept, it is never searched, and shown only when the user asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Passwords {
+    /// It is not even read.
+    Never,
+    /// It is in the history until the engine stops, and never on the disk.
+    #[default]
+    UntilQuit,
+    /// It is saved like everything else, and is not encrypted there.
+    Always,
+}
+
 /// What is kept, for how long, and from where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -44,6 +61,8 @@ pub struct Config {
     pub primary: bool,
     /// Applications whose copies are not kept; see [`is_ignored`].
     pub ignored: Vec<String>,
+    /// What becomes of secrets.
+    pub passwords: Passwords,
     /// Whether nothing is written to disk. Everything is gone when the engine stops then.
     pub in_memory: bool,
 }
@@ -55,6 +74,7 @@ impl Default for Config {
             limits: Limits::default(),
             primary: false,
             ignored: password_managers(),
+            passwords: Passwords::default(),
             in_memory: false,
         }
     }
@@ -129,24 +149,33 @@ pub struct Status {
 /// The history at one moment. Cheap: the entries are shared.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
-    /// Every tab, the default one first.
-    pub tabs: Vec<Tab>,
+    /// The pinned entries, in the order that the user gave them.
+    pub pinned: Vec<Arc<Entry>>,
+    /// The others, the newest first.
+    pub entries: Vec<Arc<Entry>>,
     /// Counts the changes.
     pub revision: u64,
 }
 
 impl Snapshot {
-    /// A tab.
-    pub fn tab(&self, id: TabId) -> Option<&Tab> {
-        self.tabs.iter().find(|tab| tab.id == id)
+    /// The pinned entries, then the others.
+    pub fn all(&self) -> impl Iterator<Item = &Arc<Entry>> {
+        self.pinned.iter().chain(&self.entries)
     }
 
-    /// An entry in any tab.
+    /// How many entries there are.
+    pub fn len(&self) -> usize {
+        self.pinned.len() + self.entries.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// An entry.
     pub fn entry(&self, id: EntryId) -> Option<&Arc<Entry>> {
-        self.tabs
-            .iter()
-            .flat_map(Tab::all)
-            .find(|entry| entry.id == id)
+        self.all().find(|entry| entry.id == id)
     }
 }
 
@@ -230,7 +259,8 @@ impl Engine {
         let blobs = Blobs::new(Some(store.blobs()));
         let (history, mut aside) = store.load()?;
         let mut history = history.unwrap_or_default();
-        history.repair();
+        // They were to be saved then, and are not now.
+        let had_secrets = config.passwords != Passwords::Always && history.drop_secrets();
         let mut lost = 0_usize;
         history.retain_mut(|entry| {
             for blob in entry.blobs_mut() {
@@ -246,6 +276,11 @@ impl Engine {
         });
         if lost > 0 {
             log::warn!("{lost} entries of the clipboard history have lost their files");
+        }
+        if config.passwords != Passwords::Always
+            && let Err(error) = store.delete_unfinished()
+        {
+            log::warn!("a file that a crash left may have passwords in it: {error}");
         }
         // The files of an index that was set aside may still be wanted.
         if aside.is_none() && !store.has_set_aside() {
@@ -288,7 +323,12 @@ impl Engine {
             aside = None;
         }
         // Moves everything into memory if that is wanted now.
-        engine.configure(config)?;
+        engine.apply(config)?;
+        shared.trim_unless_joined();
+        if had_secrets {
+            shared.state.lock().saved = 0;
+            shared.save();
+        }
         let thread = std::thread::Builder::new()
             .name("deck-clipboard-save".to_owned())
             .spawn(move || shared.keep_saving(&woken))
@@ -342,7 +382,8 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         let state = self.shared.state.lock();
         Snapshot {
-            tabs: state.history.tabs().to_vec(),
+            pinned: state.history.pinned().to_vec(),
+            entries: state.history.entries().to_vec(),
             revision: state.revision,
         }
     }
@@ -365,14 +406,30 @@ impl Engine {
         self.shared.state.lock().config.clone()
     }
 
-    /// Changes what is kept, and drops what does not fit any more.
+    /// Changes what is kept, and drops what does not fit any more: with [`Passwords::Never`] also
+    /// the secrets that are there, even pinned ones. Without [`Passwords::Always`] none is in the
+    /// index any longer when this returns, nor in what a crash left of one. A [damaged
+    /// index](Engine::has_damaged_index) of the time before stays, and may have some.
     ///
     /// Turning [`Config::in_memory`] on deletes the files, also what is left of a damaged index; the
     /// history stays in memory until the
     /// engine stops. After an error everything but that setting has changed.
     pub fn configure(&self, config: Config) -> Result<()> {
+        let applied = self.apply(config);
+        let now = (self.shared.clock)();
+        self.shared.change(|history, config| {
+            let was_joined = history.end_joined();
+            history.trim(&config.limits, now) > 0 || was_joined
+        });
+        applied
+    }
+
+    /// [`Engine::configure`] without the limits.
+    fn apply(&self, config: Config) -> Result<()> {
         let shared = &self.shared;
-        let moved = {
+        let passwords = config.passwords;
+        let is_other = shared.state.lock().config.passwords != passwords;
+        let (moved, deleted) = {
             let _adding = shared.adding.write();
             let _files = shared.files.lock();
             let was = shared.state.lock().config.in_memory;
@@ -385,6 +442,11 @@ impl Engine {
                 (true, false) => shared.blobs.to_disk(&shared.store.blobs()),
                 _ => Ok(()),
             };
+            // It may have passwords in it, which were to be saved before.
+            let deleted = match is_other && passwords != Passwords::Always {
+                true => shared.store.delete_unfinished(),
+                false => Ok(()),
+            };
             let mut state = shared.state.lock();
             let in_memory = match moved {
                 Ok(()) => config.in_memory,
@@ -394,15 +456,19 @@ impl Engine {
                 in_memory,
                 ..config
             };
-            if was != in_memory {
+            if was != in_memory || is_other {
                 // Not on disk yet, or not any more.
                 state.saved = 0;
             }
-            moved
+            (moved, deleted)
         };
-        let now = (shared.clock)();
-        shared.change(|history, config| history.trim(&config.limits, now) > 0);
-        moved
+        if passwords == Passwords::Never {
+            shared.change(|history, _| history.drop_secrets());
+        }
+        if is_other {
+            shared.save();
+        }
+        moved.and(deleted)
     }
 
     /// Stops keeping what is copied, for a while or until [`Engine::resume`]. This outlives a
@@ -422,8 +488,12 @@ impl Engine {
         self.content_of(&*self.entry(id)?)
     }
 
-    /// Everything of an entry of a [`Snapshot`].
+    /// Everything of an entry of a [`Snapshot`]. A secret has its mark, so that whoever puts it on the
+    /// clipboard marks it again.
     pub fn content_of(&self, entry: &Entry) -> Result<Content> {
+        if let Some(secret) = &entry.secret {
+            return Ok(secret_content(secret.text()));
+        }
         let mut content = Content::new();
         for format in &entry.formats {
             let data = match &format.blob {
@@ -438,8 +508,12 @@ impl Engine {
         Ok(content)
     }
 
-    /// The whole text of an entry; the paths of files; nothing for an image.
+    /// The whole text of an entry; the paths of files; nothing for an image. Also that of a secret,
+    /// so what is to be shown goes through [`Entry::masked`] unless the user asked for it.
     pub fn text_of(&self, entry: &Entry) -> Result<String> {
+        if let Some(secret) = &entry.secret {
+            return Ok(secret.text().to_owned());
+        }
         if entry.is_whole() {
             return Ok(entry.text.clone());
         }
@@ -508,19 +582,29 @@ impl Engine {
         });
     }
 
-    /// Adds content by hand, whatever is paused or turned off.
+    /// Adds content by hand, whatever is paused or turned off. Content with [`KDE_SECRET`] is a
+    /// secret, which [`Passwords::Never`] refuses.
     pub fn add(&self, content: Content, app: Option<String>) -> Result<EntryId> {
+        let is_secret = content.get(KDE_SECRET).is_some();
+        if is_secret && self.config().passwords == Passwords::Never {
+            return Err(ClipboardError::NotKept(Skipped::Sensitive));
+        }
         let _adding = self.shared.adding.read();
         let entry = self.shared.entry_of(content, app)?;
-        let entry = entry.ok_or(ClipboardError::Empty)?;
+        let entry = entry.ok_or(match is_secret {
+            // An image, for example.
+            true => ClipboardError::NotKept(Skipped::Sensitive),
+            false => ClipboardError::Empty,
+        })?;
         Ok(self.shared.add(entry))
     }
 
-    /// Adds what is on the clipboard now, even while recording is paused, but never a secret.
+    /// Adds what is on the clipboard now, even while recording is paused. A secret is one here, too.
     pub fn capture(&self) -> Result<EntryId> {
         let backend = self.backend().ok_or(ClipboardError::Stopped)?;
         let current = backend.current()?;
-        if current.sensitive {
+        let config = self.config();
+        if current.sensitive && config.passwords == Passwords::Never {
             return Err(ClipboardError::NotKept(Skipped::Sensitive));
         }
         if current.content.is_empty() {
@@ -533,7 +617,7 @@ impl Engine {
             text: true,
             images: true,
             files: true,
-            ..self.config().keep
+            ..config.keep
         };
         let mut content = Content::new();
         for want in choose(&types, &keep) {
@@ -544,6 +628,9 @@ impl Engine {
                 }
                 _ => {}
             }
+        }
+        if current.sensitive {
+            content.set(KDE_SECRET, *b"secret");
         }
         self.add(content, None)
     }
@@ -591,16 +678,26 @@ impl Engine {
         self.shared.store.has_set_aside()
     }
 
-    /// Removes everything of a tab, or of all of them, and keeps the pinned entries unless they are
-    /// to go too. This cannot be undone: before this returns, every file is deleted that no entry
+    /// Deletes the [damaged index](Engine::has_damaged_index) and the files that only it needs. This
+    /// cannot be undone.
+    pub fn delete_damaged_index(&self) -> Result<()> {
+        let shared = &self.shared;
+        let _adding = shared.adding.write();
+        let _files = shared.files.lock();
+        shared.store.delete_set_aside()?;
+        shared.blobs.delete_strays();
+        Ok(())
+    }
+
+    /// Removes everything, and keeps the pinned entries unless they are to go too. This cannot be undone: before this returns, every file is deleted that no entry
     /// needs, and with them a [damaged index](Engine::has_damaged_index).
-    pub fn clear(&self, tab: Option<TabId>, pinned: bool) -> Result<()> {
+    pub fn clear(&self, pinned: bool) -> Result<()> {
         let shared = &self.shared;
         let _adding = shared.adding.write();
         let mut live = HashSet::new();
         shared.change(|history, _| {
-            drop(history.clear(tab, pinned));
-            live = (history.tabs().iter().flat_map(Tab::all))
+            drop(history.clear(pinned));
+            live = (history.all())
                 .flat_map(|entry| entry.blobs().map(|blob| blob.hash().to_owned()))
                 .collect();
             true
@@ -634,12 +731,9 @@ impl Engine {
         let mut found = Ok(());
         self.shared.change(|history, _| {
             // The text may be one that is there already.
-            let twin = history.tab_of(id).and_then(|tab| {
-                let tab = history.tab(tab)?;
-                let twin = tab.entries.iter();
-                let mut twin = twin.filter(|entry| entry.id != id && entry.digest == new.digest);
-                twin.next().map(|entry| entry.id)
-            });
+            let mut twins = history.entries().iter();
+            let twin = twins.find(|entry| entry.id != id && entry.digest == new.digest);
+            let twin = twin.map(|entry| entry.id);
             found = history.change(id, |entry| {
                 entry.kind = new.kind;
                 entry.text = new.text;
@@ -669,9 +763,9 @@ impl Engine {
     }
 
     /// Several entries as one content, in this order: their texts with `separator` between them, or
-    /// one list of files if all are files.
+    /// one list of files if all are files. It is a secret if one of them is.
     pub fn merged(&self, ids: &[EntryId], separator: &str) -> Result<Content> {
-        let entries = self.shared.state.lock().history.entries(ids);
+        let entries = self.shared.state.lock().history.by_ids(ids);
         let texts = entries.iter().filter(|entry| entry.has_text());
         let texts = texts.map(|entry| self.text_of(entry));
         let texts = texts.collect::<Result<Vec<_>>>()?;
@@ -681,7 +775,11 @@ impl Engine {
             ));
         }
         if !entries.iter().all(|entry| entry.kind == Kind::Files) {
-            return Ok(Content::text(texts.join(separator)));
+            let text = texts.join(separator);
+            return Ok(match entries.iter().any(|entry| entry.is_secret()) {
+                true => secret_content(&text),
+                false => Content::text(text),
+            });
         }
         let mut files: Vec<PathBuf> = Vec::new();
         for entry in &entries {
@@ -699,40 +797,12 @@ impl Engine {
         self.add(self.merged(ids, separator)?, None)
     }
 
-    /// Moves entries to a tab, or puts copies there.
-    pub fn put_in(&self, ids: &[EntryId], tab: TabId, copy: bool) -> Result<()> {
-        self.try_change(|history| history.put_in(ids, tab, copy))
-    }
-
-    /// Adds a tab.
-    pub fn add_tab(&self, name: &str) -> Result<TabId> {
-        self.try_change(|history| history.add_tab(name))
-    }
-
-    /// Gives a tab another name.
-    pub fn rename_tab(&self, tab: TabId, name: &str) -> Result<()> {
-        self.try_change(|history| history.rename_tab(tab, name))
-    }
-
-    /// Removes a tab with everything in it.
-    pub fn remove_tab(&self, tab: TabId) -> Result<()> {
-        self.try_change(|history| history.remove_tab(tab))
-    }
-
-    fn try_change<T>(&self, change: impl FnOnce(&mut History) -> Result<T>) -> Result<T> {
-        let mut result = Err(ClipboardError::Stopped);
-        self.shared.change(|history, _| {
-            result = change(history);
-            result.is_ok()
-        });
-        result
-    }
-
     /// Writes entries into one file that [`Engine::import`] reads, with everything they have.
-    /// Returns how many.
+    /// Secrets are left out: the file is for others. Returns how many it wrote.
     pub fn export(&self, file: &Path, ids: &[EntryId]) -> Result<usize> {
-        let entries = self.shared.state.lock().history.entries(ids);
-        let entries = entries.into_iter().map(|entry| {
+        let entries = self.shared.state.lock().history.by_ids(ids);
+        let entries = entries.into_iter().filter(|entry| !entry.is_secret());
+        let entries = entries.map(|entry| {
             let content = self.content_of(&entry)?;
             Ok((entry, content))
         });
@@ -741,8 +811,7 @@ impl Engine {
         Ok(entries.len())
     }
 
-    /// Adds the entries of a file to the pinned ones of the default history, without those that are
-    /// there already. Returns how many it added.
+    /// Adds the entries of a file to the pinned ones, without those that are there already. Returns how many it added.
     pub fn import(&self, file: &Path) -> Result<usize> {
         let items = archive::read(file)?;
         let _adding = self.shared.adding.read();
@@ -797,11 +866,25 @@ impl Shared {
         changed
     }
 
+    /// Drops what the limits do not allow.
+    fn trim(&self) {
+        let now = (self.clock)();
+        self.change(|history, config| history.trim(&config.limits, now) > 0);
+    }
+
+    /// [`Self::trim`], if the limits hold already; see [`History::is_joined`].
+    fn trim_unless_joined(&self) {
+        if !self.state.lock().history.is_joined() {
+            self.trim();
+        }
+    }
+
     fn add(&self, entry: Entry) -> EntryId {
         let mut id = EntryId::default();
         let now = (self.clock)();
         self.change(|history, config| {
             id = history.add(entry);
+            history.end_joined();
             history.trim(&config.limits, now);
             true
         });
@@ -861,8 +944,7 @@ impl Shared {
                 save_at = None;
                 self.save();
             } else {
-                let now = (self.clock)();
-                self.change(|history, config| history.trim(&config.limits, now) > 0);
+                self.trim_unless_joined();
                 // What a view held during the last save may be free now.
                 if save_at.is_none() {
                     self.blobs.sweep();
@@ -874,17 +956,21 @@ impl Shared {
     /// Saves if there is something new, then deletes the files that nothing needs any more.
     fn save(&self) {
         let _files = self.files.lock();
-        let (history, revision, in_memory) = {
+        let (mut history, revision, in_memory, passwords) = {
             let state = self.state.lock();
             if state.saved == state.revision {
                 return;
             }
-            (
-                state.history.clone(),
-                state.revision,
-                state.config.in_memory,
-            )
+            let Config {
+                in_memory,
+                passwords,
+                ..
+            } = state.config;
+            (state.history.clone(), state.revision, in_memory, passwords)
         };
+        if passwords != Passwords::Always {
+            history.drop_secrets();
+        }
         let saved = match in_memory {
             true => Ok(()),
             false => self.store.save(&history),
@@ -914,6 +1000,7 @@ impl Shared {
 
     /// Makes an entry of content. `None` if there is nothing in it that anybody would paste.
     fn entry_of(&self, content: Content, app: Option<String>) -> Result<Option<Entry>> {
+        let is_secret = content.get(KDE_SECRET).is_some();
         let mut content = content.without_notes();
         if content.get(TEXT).is_none()
             && content.image().is_none()
@@ -922,6 +1009,9 @@ impl Shared {
         {
             let text = content::text_of_html(&decode_text(html));
             content.set(TEXT, text.into_bytes());
+        }
+        if is_secret {
+            return Ok(self.secret_of(&content, app));
         }
         let files = content.files();
         if files.is_none() && content.get(URIS).is_some() {
@@ -992,7 +1082,33 @@ impl Shared {
             copies: 1,
             picture,
             color: (kind == Kind::Color).then(|| parse_color(&text)).flatten(),
+            secret: None,
         }))
+    }
+
+    /// Makes an entry of a secret, whose text is nowhere but in [`Entry::secret`]: not in a file of
+    /// its own either. Only texts are kept, without their formatting. Of the text there is a digest
+    /// that is the one of the same text without a mark, so that copying it once more shows nothing.
+    fn secret_of(&self, content: &Content, app: Option<String>) -> Option<Entry> {
+        let text = content.plain_text()?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        Some(Entry {
+            id: EntryId::default(),
+            kind: Kind::Text,
+            text: String::new(),
+            text_size: 0,
+            formats: Vec::new(),
+            digest: hash_of(text.as_bytes()),
+            app,
+            note: String::new(),
+            copied: (self.clock)(),
+            copies: 1,
+            picture: None,
+            color: None,
+            secret: Some(Secret::new(&text)),
+        })
     }
 
     /// Measures an image and makes its thumbnail. `None` if it is of a kind that cannot be decoded
@@ -1033,6 +1149,11 @@ impl Shared {
     }
 }
 
+/// A text with the mark of a secret.
+fn secret_content(text: &str) -> Content {
+    Content::text(text).with(KDE_SECRET, *b"secret")
+}
+
 /// The rules about what is kept, applied to what the backend reports.
 struct Recorder {
     /// The backend holds this, and the engine holds the backend.
@@ -1040,21 +1161,30 @@ struct Recorder {
 }
 
 impl Recorder {
+    fn has(offer: &Offer, role: Role) -> bool {
+        offer.types.iter().any(|mime| Role::of(mime) == role)
+    }
+
+    fn is_secret(offer: &Offer) -> bool {
+        offer.sensitive || Self::has(offer, Role::Secret)
+    }
+
     fn wants(shared: &Shared, offer: &Offer) -> Result<Vec<Want>, Skipped> {
-        let has = |role| offer.types.iter().any(|mime| Role::of(mime) == role);
-        if offer.sensitive || has(Role::Secret) {
-            return Err(Skipped::Sensitive);
-        }
         // Nobody copied anything. What the user did copy was reported when it happened, and kept or
         // not: something that was removed, or came from an ignored application, stays away.
-        if has(Role::Reoffer) {
+        if Self::has(offer, Role::Reoffer) {
             return Ok(Vec::new());
         }
         shared.end_pause();
-        let (keep, ignored) = {
+        let is_secret = Self::is_secret(offer);
+        let (mut keep, ignored) = {
             let state = shared.state.lock();
             if offer.selection == Selection::Primary && !state.config.primary {
                 return Ok(Vec::new());
+            }
+            // Whatever the reason, nobody is told that there was a secret.
+            if is_secret && (state.paused.is_some() || state.config.passwords == Passwords::Never) {
+                return Err(Skipped::Sensitive);
             }
             if state.paused.is_some() {
                 return Err(Skipped::Paused);
@@ -1062,8 +1192,17 @@ impl Recorder {
             (state.config.keep.clone(), state.config.ignored.clone())
         };
         let Focus { app, before } = &offer.source;
+        let is_ignored = match is_secret {
+            true => is_ignored_for_secrets,
+            false => is_ignored,
+        };
         if (app.iter().chain(before)).any(|app| is_ignored(&ignored, app)) {
             return Err(Skipped::IgnoredApp);
+        }
+        if is_secret {
+            // A password is a text, and how it looks does not matter.
+            (keep.formatted, keep.images, keep.files) = (false, false, false);
+            return Ok(choose(&offer.types, &keep));
         }
         let wants = choose(&offer.types, &keep);
         if wants.is_empty() && !offer.types.is_empty() {
@@ -1093,10 +1232,11 @@ impl Sink for Recorder {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        let is_secret = Self::is_secret(offer);
         let keep = {
             // It may have been paused while a slow application handed it over.
             let state = shared.state.lock();
-            if state.paused.is_some() {
+            if state.paused.is_some() || (is_secret && state.config.passwords == Passwords::Never) {
                 return;
             }
             state.config.keep.clone()
@@ -1106,7 +1246,7 @@ impl Sink for Recorder {
             match data {
                 Ok(data) => content.set(want.mime, data),
                 Err(unread) if want.essential => {
-                    if unread == crate::backend::Unread::TooLarge {
+                    if unread == crate::backend::Unread::TooLarge && !is_secret {
                         shared.skip(Skipped::TooLarge);
                     }
                     return;
@@ -1122,7 +1262,9 @@ impl Sink for Recorder {
             _ if is_files => keep.files,
             _ => keep.text,
         };
-        if !is_kept {
+        if is_secret {
+            content.set(KDE_SECRET, *b"secret");
+        } else if !is_kept {
             return shared.skip(Skipped::Kind);
         }
         let app = offer.source.app.as_ref().map(|app| app.name.clone());

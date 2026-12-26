@@ -10,7 +10,9 @@ use super::waveform::{Cut, Handle, Picture};
 use crate::services::{BindingId, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, percent};
+use crate::ui::{
+    DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, percent,
+};
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
 use deck_soundboard::{
@@ -665,7 +667,9 @@ impl SoundDetails {
         let tokens = cx.tokens();
         let face = match &self.sound.icon {
             Some(icon) => picture(icon, 18.0, tokens.text_secondary),
-            None => icon("smile-plus", 16.0, tokens.text_secondary).into_any_element(),
+            None => {
+                icon("face-slightly-smiling-plus", 16.0, tokens.text_secondary).into_any_element()
+            }
         };
         let this = cx.weak_entity();
         let opened = this.clone();
@@ -873,7 +877,7 @@ impl SoundDetails {
                                     .border_1()
                                     .border_color(tokens.outline),
                             })
-                            .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
+                            .steady_tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_color(color, cx);
                             }))
@@ -887,7 +891,7 @@ impl SoundDetails {
                     .when(!is_custom, |this| {
                         this.hover(|style| style.border_color(hovered))
                     })
-                    .tooltip(|window, cx| Tooltip::new("Another color").build(window, cx))
+                    .steady_tooltip(|window, cx| Tooltip::new("Another color").build(window, cx))
                     .child(
                         circle()
                             .border_1()

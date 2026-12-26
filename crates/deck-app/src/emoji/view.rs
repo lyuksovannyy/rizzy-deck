@@ -4,15 +4,15 @@ use super::forms::{Form, Forms};
 use super::glyphs::{self, Coverage, Drawn, Gaps};
 use super::layout::{Item, Layout, Line, Of, Section, Shape, Step};
 use super::{EmojiStart, category_icon};
-use crate::bridge;
-use crate::mod_key;
 use crate::pages;
 use crate::services::{Delivery, deliver};
 use crate::services::{EmojiSettings, Services, StyleRows};
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
+use crate::ui::SteadyTooltip as _;
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SEARCH_HEIGHT, SectionHeader, icon,
 };
+use crate::{bridge, builtin_keys, mod_key};
 use deck_core::settings::Section as _;
 use deck_emoji::{Catalog, Found, Kind, Usage, search, style};
 use gpui_kit::base::{
@@ -57,6 +57,10 @@ actions!(
         CopyPick,
         /// Shows the skin tones and variants of the selected emoji.
         ShowForms,
+        /// Goes to the beginning of the next category, and from the last one to the first.
+        NextCategory,
+        /// Goes to the beginning of the category before, and from the first one to the last.
+        PreviousCategory,
         /// Goes on to the next part: the search, the grid, the categories.
         NextPart,
         /// Goes back to the part before.
@@ -129,12 +133,14 @@ pub(super) fn bind_keys(cx: &mut App) {
             KeyBinding::new("pagedown", GoPageDown, context),
             KeyBinding::new(mod_key!("home"), GoFirst, context),
             KeyBinding::new(mod_key!("end"), GoLast, context),
-            KeyBinding::new("enter", Pick, context),
-            KeyBinding::new("shift-enter", Collect, context),
-            KeyBinding::new("alt-enter", ShowForms, context),
-            KeyBinding::new(mod_key!("c"), CopyPick, context),
-            KeyBinding::new("tab", NextPart, context),
-            KeyBinding::new("shift-tab", PreviousPart, context),
+            builtin_keys::PICK_EMOJI.bind(Pick, context, cx),
+            builtin_keys::COLLECT_EMOJI.bind(Collect, context, cx),
+            builtin_keys::EMOJI_VARIANTS.bind(ShowForms, context, cx),
+            builtin_keys::COPY_EMOJI.bind(CopyPick, context, cx),
+            builtin_keys::NEXT_CATEGORY.bind(NextCategory, context, cx),
+            builtin_keys::PREVIOUS_CATEGORY.bind(PreviousCategory, context, cx),
+            builtin_keys::NEXT_EMOJI_PART.bind(NextPart, context, cx),
+            builtin_keys::PREVIOUS_EMOJI_PART.bind(PreviousPart, context, cx),
             KeyBinding::new("escape", Leave, context),
         ]);
     }
@@ -779,6 +785,33 @@ impl EmojiPicker {
         if let Some(id) = ids.get(next) {
             self.jump(id, window, cx);
         }
+    }
+
+    /// Tab: goes to the category after or before the current one, around the ends. What has the
+    /// keyboard keeps it. Results have no categories: there it does nothing, so that a query is not
+    /// lost by accident.
+    fn turn_category(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.query.is_empty() {
+            return;
+        }
+        self.close_forms(window, cx);
+        // One that the fonts have nothing of is in the rail, but there is nowhere to go.
+        let stops = self.rail.iter().map(|stop| stop.id);
+        let ids: Vec<&'static str> = stops
+            .filter(|id| self.layout.first_of(id).is_some())
+            .collect();
+        let Some(last) = ids.len().checked_sub(1) else {
+            return;
+        };
+        let now = ids.iter().position(|id| Some(*id) == self.current);
+        let next = match (now, forward) {
+            (Some(now), true) if now < last => now + 1,
+            (_, true) => 0,
+            (Some(now), false) if now > 0 => now - 1,
+            (_, false) => last,
+        };
+        self.notice = None;
+        self.jump(ids[next], window, cx);
     }
 
     /// Shows a category from its beginning, without the search if there is one.
@@ -1514,6 +1547,8 @@ impl EmojiPicker {
     fn render_rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let has_keyboard = self.rail_focus.is_focused(window);
+        // Tab does nothing in the results; see `turn_category`.
+        let has_query = !self.query.is_empty();
         let first_symbol = self.rail.iter().position(|stop| stop.kind != Kind::Emoji);
         let stops = self.rail.iter().enumerate().map(|(index, stop)| {
             let is_current = self.current == Some(stop.id);
@@ -1567,13 +1602,16 @@ impl EmojiPicker {
                         .bg(rest)
                         .hover(|style| style.bg(hovered))
                         .active(|style| style.bg(pressed))
-                        .tooltip(move |window, cx| {
+                        .steady_tooltip(move |window, cx| {
                             let title = title.clone();
+                            if has_query {
+                                return Tooltip::new(title).build(window, cx);
+                            }
                             Tooltip::element(move |_, cx| {
                                 hint(
                                     title.clone(),
-                                    "Tab",
-                                    "goes to the grid and the categories",
+                                    builtin_keys::NEXT_CATEGORY.keys,
+                                    "goes to the next category",
                                     cx,
                                 )
                             })
@@ -1722,12 +1760,24 @@ impl EmojiPicker {
         if self.forms.is_some() {
             buttons.push(button(BACK, "Back", "Escape"));
         } else if has_forms {
-            buttons.push(button(VARIANTS, "Variants", "Alt+Enter"));
+            buttons.push(button(
+                VARIANTS,
+                "Variants",
+                builtin_keys::EMOJI_VARIANTS.keys,
+            ));
         }
         if self.layout.items.is_empty() {
             return buttons;
         }
-        buttons.push(button(ADD, "Add", "Shift+Enter"));
+        // The results have no categories.
+        if self.query.is_empty() && self.forms.is_none() {
+            buttons.push(button(
+                CATEGORY,
+                "Category",
+                builtin_keys::NEXT_CATEGORY.keys,
+            ));
+        }
+        buttons.push(button(ADD, "Add", builtin_keys::COLLECT_EMOJI.keys));
         let primary = match self.place {
             Place::Page => Delivery::Copy,
             Place::Popup => self.settings.delivery,
@@ -1738,13 +1788,20 @@ impl EmojiPicker {
             true => primary.name().to_owned(),
             false => format!("{} {count}", primary.name()),
         };
-        buttons.push(button(PICK, &label, "Enter"));
+        buttons.push(button(PICK, &label, builtin_keys::PICK_EMOJI.keys));
         buttons
     }
 
-    /// Leaves out of the footer what there is no room for beside the name: first how to collect, and
-    /// then what "Alt+Enter" is called. Returns how much room the name and the details have.
-    fn fit_footer(&self, buttons: &mut Vec<FooterButton>, name: Pixels, window: &Window) -> Pixels {
+    /// Leaves out of the footer what there is no room for beside the name: first how to go to the
+    /// next category, then how to collect, and then what "Alt+Enter" is called. Returns how much room
+    /// the name and the details have.
+    fn fit_footer(
+        &self,
+        buttons: &mut Vec<FooterButton>,
+        name: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> Pixels {
         let settings = match self.place {
             Place::Popup => 28.0 + 1.0 + 2.0 * FOOTER_GAP,
             Place::Page => 0.0,
@@ -1755,10 +1812,14 @@ impl EmojiPicker {
             let widths = buttons.iter().map(|button| button.width(window));
             all - widths.fold(px(0.0), |sum, width| sum + width)
         };
-        if room(buttons) < name {
-            buttons.retain(|button| button.id != ADD);
+        for id in [CATEGORY, ADD] {
+            if room(buttons) < name {
+                buttons.retain(|button| button.id != id);
+            }
         }
+        // While the user's shortcut has the keys, only the word is left of it.
         if room(buttons) < name
+            && !builtin_keys::are_replaced(builtin_keys::EMOJI_VARIANTS.keys, cx)
             && let Some(button) = buttons.iter_mut().find(|button| button.id == VARIANTS)
         {
             button.label = SharedString::default();
@@ -1773,16 +1834,17 @@ impl EmojiPicker {
         let size = to_px(u(text::BODY), window);
         let name_width = glyphs::width_of(&name, None, size, window.text_system());
         let mut buttons = self.footer_buttons();
-        let room = self.fit_footer(&mut buttons, name_width, window);
+        let room = self.fit_footer(&mut buttons, name_width, window, cx);
         let has_details = room - name_width - to_px(u(ICON_GAP), window)
             >= to_px(u(LEAST_DETAILS), window)
             && !more.is_empty();
         let buttons = buttons.into_iter().map(|button| {
             let FooterButton { id, label, keys } = button;
             let is_primary = id == PICK;
-            let spoken = match label.is_empty() {
-                true => "Variants".into(),
-                false => label.clone(),
+            let spoken = match id {
+                CATEGORY => "Next category".into(),
+                _ if label.is_empty() => "Variants".into(),
+                _ => label.clone(),
             };
             div()
                 .id(id)
@@ -1806,7 +1868,7 @@ impl EmojiPicker {
                 .when(!label.is_empty(), |this| this.child(label))
                 .child(Keycaps::parse(keys))
                 .when_some(tip(id), |this, (what, keys, does)| {
-                    this.tooltip(move |window, cx| {
+                    this.steady_tooltip(move |window, cx| {
                         Tooltip::element(move |_, cx| hint(what.into(), keys, does, cx))
                             .build(window, cx)
                     })
@@ -1815,6 +1877,7 @@ impl EmojiPicker {
                     cx.listener(move |this, _: &ClickEvent, window, cx| match id {
                         BACK => this.close_forms(window, cx),
                         VARIANTS => this.show_forms(window, cx),
+                        CATEGORY => this.turn_category(true, window, cx),
                         ADD => this.collect(window, cx),
                         _ => this.pick(window, cx),
                     }),
@@ -1886,7 +1949,7 @@ impl EmojiPicker {
                             .rounded(px(radius::CONTROL))
                             .hover(|style| style.bg(hovered))
                             .active(|style| style.bg(pressed))
-                            .tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
+                            .steady_tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
                             .child(icon("settings-2", 16.0, tokens.text_secondary))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 pages::emoji::open_settings(cx);
@@ -2008,6 +2071,7 @@ const KEYCAPS: &str = "keycap";
 
 const BACK: &str = "emoji-back";
 const VARIANTS: &str = "emoji-forms";
+const CATEGORY: &str = "emoji-next-category";
 const ADD: &str = "emoji-add";
 const PICK: &str = "emoji-pick";
 const FOOTER_GAP: f32 = 4.0;
@@ -2037,28 +2101,47 @@ impl FooterButton {
 /// What the tooltip of a button says: a title, and keys with what they do.
 fn tip(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match id {
+        CATEGORY => Some((
+            "Next category",
+            builtin_keys::PREVIOUS_CATEGORY.keys,
+            "goes to the previous one",
+        )),
         ADD => Some((
             "Keep it and pick another",
             "Backspace",
             "removes the last one",
         )),
-        PICK => Some(("Deliver and close", "Mod+C", "always copies")),
-        VARIANTS => Some(("Skin tones and other variants", "Alt+Enter", "opens them")),
+        PICK => Some((
+            "Deliver and close",
+            builtin_keys::COPY_EMOJI.keys,
+            "always copies",
+        )),
+        VARIANTS => Some((
+            "Skin tones and other variants",
+            builtin_keys::EMOJI_VARIANTS.keys,
+            "opens them",
+        )),
         _ => None,
     }
 }
 
 /// A tooltip with a title, and below it keys with what they do.
 fn hint(title: SharedString, keys: &str, does: &'static str, cx: &App) -> Div {
-    div().flex().flex_col().gap(u(4.0)).child(title).child(
+    let is_taken = builtin_keys::are_replaced(keys, cx);
+    let line = (!is_taken).then(|| {
         div()
+            .id("tooltip-keys")
+            .test_support()
             .flex()
             .items_center()
             .gap(u(8.0))
             .text_color(cx.tokens().text_secondary)
             .child(Keycaps::parse(keys))
-            .child(does),
-    )
+            .child(does)
+    });
+    (div().flex().flex_col().gap(u(4.0)))
+        .child(title)
+        .children(line)
 }
 
 fn placeholder(narrow: bool) -> &'static str {
@@ -2128,6 +2211,12 @@ impl Render for EmojiPicker {
             }))
             .on_action(cx.listener(|this, _: &ShowForms, window, cx| {
                 this.show_forms(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextCategory, window, cx| {
+                this.turn_category(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousCategory, window, cx| {
+                this.turn_category(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextPart, window, cx| {
                 this.next_part(true, window, cx);

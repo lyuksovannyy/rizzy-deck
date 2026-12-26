@@ -21,15 +21,14 @@ pub use list_field::ListField;
 pub use record::RecordPanel;
 
 use super::Page;
-use crate::bridge;
-use crate::mod_key;
 use crate::services::{ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, Keycaps, ListRow, PageScaffold, ROW_INSET, Removed, SearchField, Switch,
-    Unavailable, UndoBar, Weight, icon, page_action, row_frame,
+    ActionTooltip as _, EmptyState, Keycaps, ListRow, PageScaffold, ROW_INSET, Removed,
+    SearchField, Switch, Unavailable, UndoBar, Weight, icon, page_action, row_frame,
 };
+use crate::{bridge, builtin_keys};
 use deck_core::platform::Platform;
 use deck_macros::{ActiveMacro, AppFilter, Macro, MacroEvent, MacroId, Phase, TriggerMode};
 use editor::{DragLabel, EditorEvent, drop_mark, mode_text};
@@ -115,12 +114,12 @@ impl Page for MacrosPage {
         for context in ["Macros", "Macros > Input"] {
             let context = Some(context);
             cx.bind_keys([
-                KeyBinding::new(mod_key!("n"), New, context),
-                KeyBinding::new(mod_key!("f"), Search, context),
-                KeyBinding::new(mod_key!("z"), Undo, context),
-                KeyBinding::new(mod_key!("shift-z"), Redo, context),
-                KeyBinding::new(mod_key!("y"), Redo, context),
-                KeyBinding::new(mod_key!("enter"), TestRun, context),
+                builtin_keys::NEW_MACRO.bind(New, context, cx),
+                builtin_keys::SEARCH_MACROS.bind(Search, context, cx),
+                builtin_keys::UNDO_MACRO.bind(Undo, context, cx),
+                builtin_keys::REDO_MACRO.bind(Redo, context, cx),
+                builtin_keys::REDO_MACRO_TOO.bind(Redo, context, cx),
+                builtin_keys::TEST_MACRO.bind(TestRun, context, cx),
             ]);
         }
     }
@@ -580,12 +579,19 @@ impl MacrosPage {
                 self.set_enabled(&id, !enabled, cx);
             }
             "delete" | "backspace" if is_plain => self.delete(&id, window, cx),
-            "d" if held.secondary(cx) => self.duplicate(&id, window, cx),
+            _ if builtin_keys::DUPLICATE_MACRO.pressed(keystroke) => {
+                self.duplicate(&id, window, cx)
+            }
             // Only the whole list has an order.
-            "up" if held.alt && ids.len() == self.macros.len() && index > 0 => {
+            _ if builtin_keys::MOVE_MACRO_UP.pressed(keystroke)
+                && ids.len() == self.macros.len()
+                && index > 0 =>
+            {
                 self.move_to(&id, index - 1, cx);
             }
-            "down" if held.alt && ids.len() == self.macros.len() => {
+            _ if builtin_keys::MOVE_MACRO_DOWN.pressed(keystroke)
+                && ids.len() == self.macros.len() =>
+            {
                 self.move_to(&id, index + 1, cx);
             }
             _ => return false,
@@ -999,7 +1005,7 @@ impl Render for MacrosPage {
                 false,
                 cx,
             )
-            .tooltip_with_action("Make a new macro", &New, Some("Macros"))
+            .tooltip_with_keys("Make a new macro", &New, "Macros", cx)
             .on_click(cx.listener(|this, _, window, cx| this.create(window, cx)))
         };
         let any_active = !self.active.is_empty();

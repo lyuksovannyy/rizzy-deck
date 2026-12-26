@@ -35,15 +35,6 @@ pub enum ClipboardError {
     /// The entry was removed meanwhile.
     #[error("the entry is no longer in the history")]
     NoSuchEntry,
-    /// The tab was removed meanwhile.
-    #[error("the tab no longer exists")]
-    NoSuchTab,
-    /// The default history cannot be renamed or removed.
-    #[error("the default history cannot be renamed or removed")]
-    DefaultTab,
-    /// A tab needs a name that no other has.
-    #[error("{0}")]
-    TabName(&'static str),
     /// The entry has no text, or too few of the entries have.
     #[error("{0}")]
     NoText(&'static str),

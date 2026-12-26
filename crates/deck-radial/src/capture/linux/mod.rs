@@ -105,8 +105,7 @@ mod router;
 mod tests;
 mod worker;
 
-/// How the names of the virtual mice of [`CaptureMode::Passthrough`] start. The hotkeys must not
-/// ignore them: while a mouse is grabbed, its buttons arrive here.
+/// How the names of the virtual mice of [`CaptureMode::Passthrough`] start.
 pub const MIRROR_NAME: &str = "Rizzy Deck Pointer";
 
 /// How long the thread may take to grab the mice, before it counts as stuck.

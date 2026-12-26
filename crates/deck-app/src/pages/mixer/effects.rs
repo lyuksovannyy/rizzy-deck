@@ -5,10 +5,10 @@ use super::graph::{EqCurve, Graph, GraphEvent, has_gain};
 use super::reduction::{Reduction, has_reading};
 use super::voice::VoiceChanger;
 use super::widgets::{IconToggle, Typing, ask_name, note, report, text_button};
-use crate::bridge;
 use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, Removed, UndoBar, confirm, icon};
+use crate::{bridge, builtin_keys};
 use deck_audio::MixId;
 use deck_dsp::presets::LoadedPresets;
 use deck_dsp::{
@@ -939,16 +939,21 @@ impl EffectsView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let modifiers = event.keystroke.modifiers;
+        let stroke = &event.keystroke;
+        let modifiers = stroke.modifiers;
         if modifiers.control || modifiers.platform || modifiers.function || modifiers.shift {
             return;
         }
         let at = self.selected.and_then(|id| Some((id, self.index_of(id)?)));
-        match (event.keystroke.key.as_str(), modifiers.alt, at) {
+        match (stroke.key.as_str(), modifiers.alt, at) {
             ("up", false, _) => self.step(-1, cx),
             ("down", false, _) => self.step(1, cx),
-            ("up", true, Some((id, at))) => self.move_to(id, at.saturating_sub(1), cx),
-            ("down", true, Some((id, at))) => self.move_to(id, at + 1, cx),
+            (_, _, Some((id, at))) if builtin_keys::MOVE_EFFECT_UP.pressed(stroke) => {
+                self.move_to(id, at.saturating_sub(1), cx)
+            }
+            (_, _, Some((id, at))) if builtin_keys::MOVE_EFFECT_DOWN.pressed(stroke) => {
+                self.move_to(id, at + 1, cx)
+            }
             ("delete" | "backspace", false, Some((id, _))) => self.remove(id, cx),
             ("space", false, Some((id, _))) => self.toggle(id, cx),
             ("a" | "insert", false, _) => self.open_catalog(window, cx),
@@ -1369,12 +1374,7 @@ impl Render for EffectsView {
             .text_size(u(text::BODY))
             .line_height(u(20.0))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if event.keystroke.key == "z"
-                    && modifiers.secondary(cx)
-                    && modifiers.number_of_modifiers() == 1
-                    && this.removed.is_some()
-                {
+                if builtin_keys::UNDO_EFFECT.pressed(&event.keystroke) && this.removed.is_some() {
                     cx.stop_propagation();
                     this.undo(window, cx);
                     return;

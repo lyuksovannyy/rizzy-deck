@@ -19,7 +19,8 @@
 //!
 //! Keyboards are never captured. An overlay window that takes no focus gets no keys, so Escape has
 //! to come from the hotkeys (`HotkeyManager::raw_events` while a menu is open); the focused
-//! application sees it as well.
+//! application sees it as well. On Wayland the hotkeys have no such events, so there a right click,
+//! the shortcut again or the app closes a menu, but Escape does not.
 #![warn(missing_docs)]
 
 pub mod capture;
