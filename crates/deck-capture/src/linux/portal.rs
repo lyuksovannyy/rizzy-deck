@@ -6,7 +6,8 @@
 //! forwarded to a channel by one thread, from before the first call on, so none is missed.
 //!
 //! A session ends with the connection that it was made on, so each has a [`Portal`] of its own. What
-//! the portal can do is asked whenever sources are listed; [`Questions`] keeps one connection for that.
+//! the portal can do is asked whenever sources are listed; [`Questions`] keeps one connection for that, as
+//! long as the [`Capture`](crate::Capture) that lists them lives.
 
 use super::pipewire_stream::{self, Remote, Target};
 use crate::error::CaptureError;
@@ -120,7 +121,7 @@ fn close(connection: Connection) {
 }
 
 /// Asks the portal what it can do, over one connection for all questions. It shows no dialog.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Questions {
     /// Instead of the bus of the session.
     address: Option<String>,

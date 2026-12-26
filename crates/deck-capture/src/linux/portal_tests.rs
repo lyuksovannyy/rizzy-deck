@@ -1,9 +1,13 @@
 //! The connections to the portal, with a bus and a desktop of their own.
 
+use super::super::LinuxPlatform;
 use super::*;
+use crate::source::{CaptureSource, SourceSpec};
+use deck_core::paths::Paths;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 struct Camera;
@@ -121,6 +125,34 @@ fn all_questions_go_over_one_connection() {
     // The one of the questions, and the one that has counted before.
     assert_eq!(bus.connections() - before, 2);
     drop(questions);
+    eventually(|| bus.connected() == 1);
+}
+
+#[test]
+fn all_listings_go_over_one_connection() {
+    let folder = tempfile::tempdir().unwrap();
+    let bus = Bus::with_portal(folder.path());
+    let paths = Paths::with_root(folder.path());
+    let platform = LinuxPlatform {
+        portal: bus.questions(),
+        wayland: true,
+        ..LinuxPlatform::new(TokenStore::new(&paths))
+    };
+    let capture = crate::Capture {
+        platform: Arc::new(platform),
+        ..crate::Capture::new(&paths)
+    };
+    let before = bus.connections();
+    for _ in 0..5 {
+        let listing = capture.sources();
+        let is_picker = |s: &&CaptureSource| matches!(s.spec, SourceSpec::Picker { .. });
+        assert_eq!(listing.sources.iter().filter(is_picker).count(), 2);
+        // Also through a clone, and after that is gone.
+        drop(capture.clone());
+    }
+    // The one of the listings, and the one that has counted before.
+    assert_eq!(bus.connections() - before, 2);
+    drop(capture);
     eventually(|| bus.connected() == 1);
 }
 

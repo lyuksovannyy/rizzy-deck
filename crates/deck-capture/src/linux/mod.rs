@@ -22,10 +22,11 @@ use deck_core::media::SourceKind;
 use deck_core::platform::PlatformError;
 use std::time::Duration;
 
+#[derive(Debug)]
 pub(crate) struct LinuxPlatform {
     #[cfg_attr(not(feature = "pipewire"), allow(dead_code))]
     tokens: TokenStore,
-    /// Asked at every listing.
+    /// Asked at every listing, over a connection that lives as long as this.
     #[cfg(feature = "pipewire")]
     portal: portal::Questions,
     /// Whether the X server, if there is one, is only there for the windows of X programs.
