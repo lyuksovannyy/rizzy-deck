@@ -891,3 +891,62 @@ fn a_low_window_shows_the_way_out_of_the_welcome(cx: &mut TestAppContext) {
         assert!(presses < 40, "Tab does not reach the field");
     }
 }
+
+/// What the application binds from the start, every part of it together.
+#[gpui_kit::test]
+fn the_shortcuts_that_come_with_it_do_not_collide(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let commands = app.services.commands.list();
+    let defaults: Vec<_> = (commands.iter())
+        .filter_map(|command| Some((command.default_shortcut?, command.id.to_string())))
+        .collect();
+    let by_id = |id: &str| {
+        let mut defaults = defaults.iter();
+        defaults
+            .find(|(_, it)| it == id)
+            .map(|(shortcut, _)| *shortcut)
+    };
+    for id in ["palette.toggle", "clipboard.history", "emoji.toggle"] {
+        assert!(by_id(id).is_some(), "{id}");
+        assert_eq!(bound(&app, id), by_id(id));
+    }
+    for (at, (shortcut, id)) in defaults.iter().enumerate() {
+        let twin = defaults[..at].iter().find(|(other, _)| other == shortcut);
+        assert_eq!(twin, None, "{id} has it, too");
+    }
+
+    // The page has them with their state, also when the desktop keeps the keys for itself.
+    assert!(app.keys.wait_for(|bound| {
+        let has = |id: &str| bound.iter().any(|spec| spec.id == id);
+        has("command:clipboard.history") && has("command:emoji.toggle")
+    }));
+    app.keys.report(|status| {
+        wayland(status);
+        let bindings = status.bindings.iter_mut();
+        for binding in bindings.filter(|binding| binding.id == "command:clipboard.history") {
+            binding.state = BindingState::Failed;
+            binding.attempts = vec![deck_hotkeys::BackendAttempt {
+                backend: BackendKind::Portal,
+                state: BindingState::Failed,
+                message: "The desktop gave it no keys.".into(),
+            }];
+        }
+    });
+    let (_page, window) = app.open_page::<ShortcutsPage>(cx);
+    for (search, row, works) in [
+        ("Clipboard History", "command-clipboard.history", false),
+        ("Emoji Picker", "command-emoji.toggle", true),
+    ] {
+        act(cx, window, |window, cx| {
+            window.press(rizzy_deck::mod_key!("f"), cx);
+            window.press(rizzy_deck::mod_key!("a"), cx);
+            window.input(search, cx);
+        });
+        settle(cx, row, |cx| {
+            let note = label(cx, window, row, "note");
+            !note.is_empty() && (note == "Active") == works
+        });
+    }
+}
