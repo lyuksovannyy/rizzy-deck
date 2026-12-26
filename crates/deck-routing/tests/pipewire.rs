@@ -2065,3 +2065,77 @@ fn private_a_mute_lasts_through_copies_and_the_end() {
     choose(None);
     backend.remove_device(&hardware).unwrap();
 }
+
+/// Another name for all devices: the outputs have to be empty before the next ones are made, which takes a
+/// while. Whoever is muted in that time stays muted with the new microphone.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_mute_while_the_devices_are_made_anew_counts() {
+    const NAMESPACE: &str = "rizzy-test-mute-anew";
+    const OURS: &str = "rizzy_test_mute_anew.microphone";
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = open(NAMESPACE);
+    let hardware = speakers(backend.as_ref());
+    let microphone = Foreign::source("test.mic");
+    eventually("the microphone", || {
+        backend.graph().node_by_name(microphone.0).map(drop)
+    });
+    let choose = |name| backend.set_default(Direction::Recording, name).unwrap();
+    choose(Some("test.mic"));
+    let sine = dir.path().join("sine");
+    write_sine(&sine, 660.0, 0.4, 120.0);
+    let player = Player::new("Player", &sine, dir.path());
+    let config = RoutingConfig {
+        rules: vec![RoutingRule::playback(
+            "Player",
+            DeviceRef::Channel("music".into()),
+        )],
+        ..RoutingConfig::default()
+    };
+    let router = Router::start(backend.clone(), config, options(NAMESPACE)).unwrap();
+    let serial = || backend.graph().node_by_name(OURS).map(|node| node.serial);
+    for (delay, by_desktop) in [(0, false), (100, false), (300, false), (300, true)] {
+        let what = format!("{delay} ms, by the desktop: {by_desktop}");
+        eventually("the takeover", || {
+            let is_active = router.system_microphone().state == MicrophoneState::Active;
+            let outputs = player.outputs(backend.as_ref());
+            (is_active && outputs == ["rizzy_test_mute_anew.channel.music"]).then_some(())
+        });
+        let before = serial();
+        let mut config = router.config();
+        config.device_prefix.push('!');
+        router.set_config(config);
+        std::thread::sleep(Duration::from_millis(delay));
+        let started = Instant::now();
+        if by_desktop {
+            let args = ["set-source-mute", "@DEFAULT_SOURCE@", "1"];
+            assert!(Command::new("pactl").args(args).status().unwrap().success());
+        } else {
+            assert_eq!(router.mute_microphone(Some(true)), Ok(true), "{what}");
+            assert!(router.microphone_mute().is_muted, "{what}");
+            assert!(is_muted(backend.as_ref(), "test.mic"), "{what}");
+        }
+        eprintln!("{what}: muted after {:?}", started.elapsed());
+        eventually("the new microphone", || {
+            serial().filter(|now| Some(*now) != before)
+        });
+        eventually("the mute", || {
+            let names = [OURS, "test.mic"];
+            let mut muted = names.iter().map(|name| is_muted(backend.as_ref(), name));
+            muted.all(|is_muted| is_muted).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(is_muted(backend.as_ref(), OURS), "{what}");
+        assert_eq!(router.mute_microphone(None), Ok(false), "{what}");
+        eventually("the end of the mute", || {
+            let is_off = !is_muted(backend.as_ref(), "test.mic");
+            (is_off && !router.microphone_mute().is_muted).then_some(())
+        });
+    }
+    assert_eq!(player.pauses(), 0);
+    assert_eq!(router.shutdown(), []);
+    drop((player, microphone));
+    choose(None);
+    backend.remove_device(&hardware).unwrap();
+}

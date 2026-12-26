@@ -430,12 +430,21 @@ fn the_deck_s_microphone_is_unmuted_by_itself_when_it_stands_for_no_other() {
 
 /// Keeps the router busy with the removal of an output, until the sender is used.
 fn keep_busy(test: &Test) -> flume::Sender<()> {
+    keep_busy_with(test, |channel| channel.name.push('!'))
+}
+
+/// A change of the channel "music" that removes its output: at the start of a round if there is to be
+/// another one of the same name, and otherwise at the end.
+fn keep_busy_with(
+    test: &Test,
+    change: impl Fn(&mut crate::config::ChannelConfig),
+) -> flume::Sender<()> {
     let (go_on, gate) = flume::unbounded();
     *test.fake.gate.lock() = Some(gate);
     let removals = test.fake.calls("remove test.channel.music");
     let mut config = test.router.config();
     let channel = config.channels.iter_mut().find(|c| c.id == "music");
-    channel.unwrap().name.push('!');
+    change(channel.unwrap());
     test.router.set_config(config);
     eventually(|| test.fake.calls("remove test.channel.music") > removals);
     *test.fake.gate.lock() = None;
@@ -447,19 +456,21 @@ fn keep_busy(test: &Test) -> flume::Sender<()> {
 fn a_mute_does_not_wait_for_an_output_that_goes() {
     for can_pass in [true, false] {
         let test = Test::with(can_pass, RoutingConfig::default());
-        let muted_device = if can_pass { OURS } else { "mic" };
+        let events = test.router.subscribe();
         let go_on = keep_busy(&test);
-        std::thread::scope(|scope| {
-            let mute = scope.spawn(|| test.router.mute_microphone(None));
-            eventually(|| test.is_muted(muted_device));
-            assert!(test.router.inner.state.try_lock().is_none(), "still busy");
-            go_on.send(()).unwrap();
-            assert_eq!(mute.join().unwrap(), Ok(true));
-        });
-        eventually(|| test.is_muted("mic") && test.user() == (true, false));
+        assert_eq!(test.router.mute_microphone(None), Ok(true));
+        // The voice of the real one is in routes and other mixes, too, and the mixer is told.
+        assert!(test.is_muted("mic"));
+        assert_eq!(test.is_muted(OURS), can_pass);
+        assert_eq!(test.user(), (true, false));
+        let is_told = |event| matches!(event, RouterEvent::MicrophoneMute(m) if m.is_muted);
+        assert!(events.try_iter().any(is_told));
+        assert!(test.router.inner.state.try_lock().is_none(), "still busy");
+        go_on.send(()).unwrap();
         test.router.hold_voice(true);
         test.settle();
         assert_eq!(test.passes(OURS).is_some(), can_pass);
+        assert_eq!((test.is_muted("mic"), test.user()), (true, (true, false)));
 
         // What is known stays so while the next one goes, and whoever is muted last is muted.
         let go_on = keep_busy(&test);
@@ -481,6 +492,75 @@ fn a_mute_does_not_wait_for_an_output_that_goes() {
         });
         test.settle();
         assert!(test.is_muted("mic") && test.user() == (true, false));
+        assert_eq!(test.router.mute_microphone(None), Ok(false));
+        eventually(|| test.user() == (false, false) && !test.is_muted("mic"));
+    }
+}
+
+/// The router has not looked at the mute of the application, and the desktop ends that already.
+#[test]
+fn an_unmute_right_after_a_mute_counts() {
+    let test = Test::new(RoutingConfig::default());
+    for by_desktop in [true, false] {
+        let go_on = keep_busy(&test);
+        assert_eq!(test.router.mute_microphone(None), Ok(true));
+        assert!(test.are_muted(&[OURS, "mic"]));
+        if by_desktop {
+            test.mute(OURS, false);
+            go_on.send(()).unwrap();
+        } else {
+            go_on.send(()).unwrap();
+            assert_eq!(test.router.mute_microphone(None), Ok(false));
+        }
+        eventually(|| test.user() == (false, false) && !test.is_muted("mic"));
+        test.settle();
+        assert!(!test.is_muted(OURS) && !test.is_muted("mic"));
+    }
+}
+
+/// The names of all devices change. The one that the user has muted goes, and the next one starts unmuted.
+#[test]
+fn a_mute_while_the_devices_are_made_anew_counts() {
+    // By the application while the microphone goes, or while an output does, or by the desktop then.
+    for (at, by_desktop) in [
+        ("remove test.microphone", false),
+        ("remove test.channel.music", false),
+        ("remove test.channel.music", true),
+    ] {
+        let test = Test::new(RoutingConfig::default());
+        let old = test.id(OURS);
+        let (go_on, gate) = flume::unbounded();
+        *test.fake.gate.lock() = Some(gate);
+        test.fake.calls.lock().clear();
+        let mut config = test.router.config();
+        config.device_prefix.push('!');
+        test.router.set_config(config);
+        for step in 1.. {
+            eventually(|| test.fake.calls("remove") == step);
+            if test.fake.calls(at) > 0 {
+                break;
+            }
+            // On to the next one.
+            go_on.send(()).unwrap();
+        }
+        *test.fake.gate.lock() = None;
+        let events = test.router.subscribe();
+        if by_desktop {
+            // The system has gone over to that one.
+            assert!(test.fake.live.get().node(old).is_none());
+            test.mute("mic", true);
+        } else {
+            assert_eq!(test.router.mute_microphone(Some(true)), Ok(true));
+            assert!(test.is_muted("mic") && test.user().0, "at once");
+        }
+        go_on.send(()).unwrap();
+        let ours = || test.fake.live.get().node_by_name(OURS).map(|node| node.id);
+        eventually(|| ours().is_some_and(|ours| ours != old) && test.is_muted(OURS));
+        test.settle();
+        assert!(test.are_muted(&[OURS, "mic"]));
+        assert_eq!(test.user(), (true, false));
+        let is_ended = |event| matches!(event, RouterEvent::MicrophoneMute(m) if !m.is_muted);
+        assert!(!events.try_iter().any(is_ended), "not even for a moment");
         assert_eq!(test.router.mute_microphone(None), Ok(false));
         eventually(|| test.user() == (false, false) && !test.is_muted("mic"));
     }
@@ -623,37 +703,58 @@ fn the_end_leaves_the_user_as_muted_as_before() {
 /// The desktop changes the mute, and the deck ends or loses its microphone before it has looked at that.
 #[test]
 fn a_mute_right_before_the_end_counts() {
-    for ends in [true, false] {
-        for is_muted in [true, false] {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        Shutdown,
+        Disabled,
+        NotTheDefault,
+        OtherDefault,
+    }
+    use End::{Disabled, NotTheDefault, OtherDefault, Shutdown};
+    for end in [Shutdown, Disabled, NotTheDefault, OtherDefault] {
+        for (is_muted, is_round_over) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
             let test = Test::new(RoutingConfig::default());
             if !is_muted {
                 test.mute(OURS, true);
                 eventually(|| test.is_muted("mic"));
                 test.settle();
             }
-            let go_on = keep_busy(&test);
+            // Then nothing is looked at before the end is.
+            let go_on = match is_round_over {
+                true => keep_busy_with(&test, |channel| channel.enabled = false),
+                false => keep_busy(&test),
+            };
             test.fake.calls.lock().clear();
             test.mute(OURS, is_muted);
             assert_eq!(test.is_muted("mic"), !is_muted, "not yet");
             let Test { fake, router } = test;
-            if ends {
+            if end == Shutdown {
                 // The worker stops with what it is doing.
                 router.inner.stop.store(true, Ordering::Release);
                 go_on.send(()).unwrap();
                 assert_eq!(router.shutdown_within(Duration::from_millis(1)), []);
             } else {
                 let mut config = router.config();
-                config.enabled = false;
+                match end {
+                    NotTheDefault => config.system_microphone = false,
+                    OtherDefault => config.default_source = Some(DeviceRef::Device("mic".into())),
+                    _ => config.enabled = false,
+                }
                 router.set_config(config);
                 go_on.send(()).unwrap();
-                eventually(|| router.devices().is_empty() && router.reconcile().is_empty());
+                let is_default = || fake.live.get().defaults.source.as_deref() == Some("mic");
+                eventually(|| is_default() && router.reconcile().is_empty());
             }
             let graph = fake.live.get();
-            assert!(graph.node_by_name(OURS).is_none());
+            let stays = matches!(end, NotTheDefault | OtherDefault);
+            assert_eq!(graph.node_by_name(OURS).is_some(), stays, "{end:?}");
             assert_eq!(graph.defaults.source.as_deref(), Some("mic"));
             let microphone = graph.node_by_name("mic").unwrap();
-            assert_eq!(microphone.volume.unwrap().muted, is_muted);
-            if ends && is_muted {
+            let muted = microphone.volume.unwrap().muted;
+            assert_eq!(muted, is_muted, "{end:?} {is_muted}");
+            if end == Shutdown && is_muted {
                 let calls = fake.calls.lock();
                 let at = |what: &str| calls.iter().rposition(|call| call.starts_with(what));
                 let first = at(&format!("mute {} true", microphone.id));

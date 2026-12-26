@@ -43,6 +43,7 @@
 //! it, also where the router has not looked since the last change ([`Inner::carry_last_mute`]).
 
 use super::failure::is_timeout;
+use super::mute::Noted;
 use super::resolve::own_node;
 use super::resolve::{resolve, unresolved};
 use super::{Failure, Inner, RouterEvent, SavedDefault, State, StreamKey};
@@ -206,14 +207,40 @@ impl Takeover {
         self.is_silenced
     }
 
-    /// The user is muted or unmuted by the router itself. A device that says the same right after that
-    /// does not mean anything else.
-    pub fn silence(&mut self, muted: bool) {
-        self.is_silenced = muted;
-        if let Some(mute) = &mut self.mute
-            && !muted
-        {
+    /// Whether the deck's microphone is the default, as far as the router knows.
+    pub fn holds(&self) -> bool {
+        self.holds
+    }
+
+    /// The name of the microphone that is inherited.
+    pub fn chosen(&self) -> Option<String> {
+        self.chosen.as_ref().map(|(name, _)| name.clone())
+    }
+
+    /// The router itself unmutes the user. A device that says the same right after that means it.
+    pub fn unmute(&mut self) {
+        self.is_silenced = false;
+        if let Some(mute) = &mut self.mute {
             mute.forced = None;
+        }
+    }
+
+    /// The application has muted the user and these devices, as the router would have. What they show now
+    /// is newer than that.
+    pub fn take_in(&mut self, noted: &Noted) {
+        self.is_silenced = true;
+        let Some(mute) = &mut self.mute else {
+            return;
+        };
+        let is_ours = noted.devices.contains(&mute.ours);
+        let is_real = (mute.real_serial).is_some_and(|serial| noted.devices.contains(&serial));
+        if is_ours {
+            mute.muted = true;
+            (mute.is_shown, mute.set_at) = (noted.is_shown, noted.at);
+        }
+        if is_real && !mute.theirs && (is_ours || noted.is_shown) {
+            mute.theirs = true;
+            mute.forced = is_ours.then_some(noted.at);
         }
     }
 
@@ -357,6 +384,9 @@ impl Inner {
     pub(super) fn sync_microphone(&self, config: &RoutingConfig, state: &mut State) -> bool {
         let graph = self.backend.graph();
         let direction = Direction::Recording;
+        if state.takeover.stopped.is_none() {
+            self.take_note(state);
+        }
         let ours = resolve(&graph, config, state, &DeviceRef::Microphone, direction);
         let Some(ours) = ours.and_then(|id| graph.node(id)) else {
             // It could not be made, which is reported as such, or its cable is gone.
@@ -377,6 +407,8 @@ impl Inner {
             state.failed.remove(KEY);
         }
         if let Some(stop) = &state.takeover.stopped {
+            // The devices alone say it.
+            *self.noted.lock() = None;
             if !state.failed.contains_key(KEY) {
                 let error = stop.error.clone();
                 self.note(&mut state.failed, KEY, ACTION, error);
@@ -841,15 +873,16 @@ impl Inner {
     /// Carries over what the user did to the mute just now, before the deck's microphone goes: later nobody
     /// could tell. The router may have been busy with something else meanwhile.
     pub(super) fn carry_last_mute(&self, config: &RoutingConfig, state: &mut State) {
+        if !state.takeover.holds {
+            return;
+        }
+        self.take_note(state);
         let direction = Direction::Recording;
         let graph = self.backend.graph();
-        let saved = state
-            .defaults
-            .source
-            .as_ref()
-            .map(|saved| saved.set.clone());
+        let saved = state.defaults.source.as_ref();
+        let saved = saved.map(|saved| saved.set.clone());
         let is_default = |name: &String| graph.configured_defaults.get(direction) == Some(name);
-        let saved = saved.filter(|name| state.takeover.holds && is_default(name));
+        let saved = saved.filter(is_default);
         if let Some(ours) = saved.and_then(|name| graph.device(direction, &name)) {
             state.failed.remove(MUTE);
             self.carry_mute(&graph, ours, config, state);

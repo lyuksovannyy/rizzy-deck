@@ -22,7 +22,7 @@ use deck_core::fs::Loaded;
 use deck_core::paths::Paths;
 use failure::{Failure, is_temporary, is_timeout};
 use microphone::Takeover;
-use mute::{Passing, Standing};
+use mute::{Noted, Passing, Standing};
 use parking_lot::Mutex;
 use resolve::{device_key, own_node, resolve, resolve_among, unresolved, with_setting};
 use routes::{Seen, Work, has_device, route_moves};
@@ -178,6 +178,8 @@ struct Inner {
     standing: Mutex<Standing>,
     /// Held by whoever does that. Taken before the state.
     muting: Mutex<()>,
+    /// That the user was muted by the application, until the router has taken it in.
+    noted: Mutex<Option<Noted>>,
     /// Since when the voice is out of the microphone mix.
     held: Mutex<Option<Instant>>,
 }
@@ -424,6 +426,7 @@ impl Router {
             mute: Mutex::default(),
             standing: Mutex::default(),
             muting: Mutex::default(),
+            noted: Mutex::default(),
             held: Mutex::default(),
         });
         let worker = {
@@ -546,7 +549,8 @@ impl Router {
     /// Mutes or unmutes the user, or switches that with `None`, and returns whether the user is muted
     /// now. This is the mute of the default microphone. Where that would silence the sounds as well,
     /// although [`RoutingConfig::sounds_while_muted`] is on, it is the one of the real microphone. The user
-    /// is silent at once, but the call may return later, and to unmute may take a while.
+    /// is silent at once, in what routes and mixes make of the real microphone as well. To unmute waits for
+    /// a change that is under way.
     pub fn mute_microphone(&self, muted: Option<bool>) -> Result<bool> {
         self.inner.mute_user(muted)
     }
@@ -893,12 +897,19 @@ impl Inner {
                 }
             }
         }
-        // Nobody is paused when a microphone goes, and a name is needed for the next device.
+        // Nobody is paused when a microphone goes. It goes before any output is emptied, which takes a
+        // while: until then it would be the microphone of the system, and nobody would look at its mute.
+        let is_microphone = |retired: &Retired| {
+            let spec = &retired.device.spec;
+            spec.direction == Direction::Recording
+        };
+        // A name is needed for the next device.
         let is_in_the_way = |retired: &Retired| {
             let spec = &retired.device.spec;
-            spec.direction == Direction::Recording || specs.iter().any(|(_, s)| s.name == spec.name)
+            specs.iter().any(|(_, s)| s.name == spec.name)
         };
-        if !self.remove_devices(state, is_in_the_way) {
+        if !self.remove_devices(state, is_microphone) || !self.remove_devices(state, is_in_the_way)
+        {
             return false;
         }
 
@@ -1076,7 +1087,9 @@ impl Inner {
                     continue;
                 }
                 let was_on_trial = state.takeover.is_on_trial();
+                self.carry_last_mute(config, state);
                 state.takeover = Takeover::default();
+                *self.noted.lock() = None;
                 if was_on_trial && !self.link_microphone(config, state) {
                     return false;
                 }
