@@ -1607,3 +1607,242 @@ fn killed_with_the_microphone() {
         std::process::abort();
     }
 }
+
+/// A media player with a sound of its own, which notes when it is asked to pause.
+struct Player {
+    process: Child,
+    log: std::path::PathBuf,
+    app: String,
+}
+
+impl Player {
+    fn new(app: &str, file: &Path, dir: &Path) -> Self {
+        let log = dir.join(format!("{app}.log"));
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media-player.py");
+        let process = Command::new("python3")
+            .args([script, app])
+            .arg(&log)
+            .args(["--playback", "--raw", "--format", "f32", "--channels", "2"])
+            .args(["--rate", "48000", "-P"])
+            .arg(format!("{{ \"application.name\": \"{app}\" }}"))
+            .arg(file)
+            .spawn();
+        let player = Self {
+            process: process.expect("python3 is installed"),
+            log,
+            app: app.to_owned(),
+        };
+        eventually("the player", || {
+            player.notes().contains("ready").then_some(())
+        });
+        player
+    }
+
+    fn notes(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn pauses(&self) -> usize {
+        self.notes().matches("Pause").count()
+    }
+
+    /// What it plays to, in the order of the names.
+    fn outputs(&self, backend: &dyn RoutingBackend) -> Vec<String> {
+        let graph = backend.graph();
+        let mut streams = graph.streams(Direction::Playback);
+        let stream = streams.find(|node| node.app.name == self.app);
+        let mut names = stream.map_or_else(Vec::new, |stream| names_of(&graph, stream.id));
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Not `kill`, which would leave the process with the sound.
+        let _ = Command::new("kill")
+            .arg(self.process.id().to_string())
+            .status();
+        let _ = self.process.wait();
+    }
+}
+
+/// WirePlumber pauses the media players that play into an output when that is removed, also if it is
+/// only one of several. Nothing that the deck does with its devices may look like that.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_players_are_not_paused() {
+    const NAMESPACE: &str = "rizzy-test-players";
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let sound = dir.path().join("sound");
+    write_sine(&sound, 440.0, 0.5, 180.0);
+    let backend = open(NAMESPACE);
+    let hardware = speakers(backend.as_ref());
+    let player = Player::new("Player", &sound, dir.path());
+    let plays_to = |what: &str, wanted: &[&str]| {
+        eventually(what, || {
+            (player.outputs(backend.as_ref()) == wanted).then_some(())
+        });
+    };
+    let check = |what: &str| {
+        // The session manager would have asked by then.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(player.pauses(), 0, "paused by {what}");
+    };
+    plays_to("the start", &["test.speakers"]);
+    let [desktop, channel] =
+        ["desktop", "channel.music"].map(|name| format!("rizzy_test_players.{name}"));
+    let both = [desktop.as_str(), "test.speakers"];
+
+    // A run that crashed while the player was in a channel, and in the copy of the desktop.
+    let helper = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_with_a_player", "--ignored"])
+        .env("RIZZY_TEST_CRASH", "1")
+        .status();
+    assert!(!helper.unwrap().success(), "it was to be killed");
+    plays_to("what the crash left", &[&channel]);
+    let router = Router::start(backend.clone(), settings(), options(NAMESPACE)).unwrap();
+    assert_eq!(router.reconcile(), []);
+    plays_to("the way back after the crash", &["test.speakers"]);
+    check("the next start after a crash");
+    let change = |change: &dyn Fn(&mut RoutingConfig)| {
+        let mut config = router.config();
+        change(&mut config);
+        router.set_config(config);
+    };
+
+    // The meter of the desktop's sound comes and goes with a tab of the recorder.
+    let heard = dir.path().join("heard");
+    let speakers = record("test.speakers.monitor", &heard);
+    std::thread::sleep(Duration::from_secs(1));
+    change(&|c| c.desktop_device = true);
+    plays_to("the copy", &both);
+    let meter = record(&format!("{desktop}.monitor"), Path::new("/dev/null"));
+    check("the copy");
+    drop(meter);
+    change(&|c| c.desktop_device = false);
+    plays_to("the end of the copy", &["test.speakers"]);
+    check("the end of the copy");
+    let sink = backend.graph().node_by_name(&desktop).map(|n| n.serial);
+    assert!(sink.is_some(), "the sink stays for a while");
+    for _ in 0..5 {
+        change(&|c| c.desktop_device = true);
+        std::thread::sleep(Duration::from_millis(120));
+        change(&|c| c.desktop_device = false);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    check("quick changes of the tab");
+    let again = backend.graph().node_by_name(&desktop).map(|n| n.serial);
+    assert_eq!(again, sink, "it is the same sink");
+    plays_to("the end of the last copy", &["test.speakers"]);
+    std::thread::sleep(Duration::from_secs(11));
+    assert!(backend.graph().node_by_name(&desktop).is_none());
+    check("the end of the sink");
+    drop(speakers);
+    assert_no_gap(&heard);
+
+    // Everything else that takes a sink away.
+    let rule = RoutingRule::playback("Player", DeviceRef::Channel("music".into()));
+    change(&|c| c.rules = vec![rule.clone()]);
+    plays_to("the move", &[&channel]);
+    let before = backend.graph().node_by_name(&channel).unwrap().serial;
+    change(&|c| c.channels[1].name = "Tunes".into());
+    eventually("the channel with another name", || {
+        let node = backend.graph().node_by_name(&channel)?.clone();
+        (node.serial != before).then_some(())
+    });
+    plays_to("the move to the new one", &[&channel]);
+    check("another name of the channel");
+    change(&|c| c.enabled = false);
+    plays_to("the way back", &["test.speakers"]);
+    eventually("the end of the channels", || {
+        backend
+            .graph()
+            .node_by_name(&channel)
+            .is_none()
+            .then_some(())
+    });
+    check("the end of the mixer");
+    change(&|c| {
+        c.enabled = true;
+        c.desktop_device = true;
+        c.app_devices = vec!["Player".into()];
+    });
+    let app = "rizzy_test_players.app.player";
+    plays_to("the move and the copy", &[app, &channel]);
+    assert_eq!(router.shutdown(), []);
+    plays_to("the way back", &["test.speakers"]);
+    check("the end of the program");
+    assert_eq!(devices_named("rizzy_test_players"), [""; 0]);
+
+    // The proof that a pause would have been seen.
+    backend.set_default(Direction::Playback, None).unwrap();
+    let id = hardware.node.to_string();
+    let destroyed = Command::new("pw-cli").args(["destroy", &id]).status();
+    assert!(destroyed.unwrap().success());
+    eventually("the pause", || (player.pauses() > 0).then_some(()));
+}
+
+/// Plays into a channel and the copies until it is killed.
+#[test]
+#[ignore = "a helper of another test"]
+fn crash_with_a_player() {
+    const NAMESPACE: &str = "rizzy-test-players";
+    if std::env::var_os("RIZZY_TEST_CRASH").is_none() {
+        return;
+    }
+    require_private();
+    let backend = open(NAMESPACE);
+    let rule = RoutingRule::playback("Player", DeviceRef::Channel("music".into()));
+    let config = RoutingConfig {
+        rules: vec![rule],
+        ..settings()
+    };
+    let router = Router::start(backend.clone(), config, options(NAMESPACE)).unwrap();
+    assert_eq!(router.reconcile(), []);
+    eventually("the move", || {
+        let graph = backend.graph();
+        let channel = graph.node_by_name("rizzy_test_players.channel.music")?.id;
+        let into = graph.links.iter().find(|l| l.input_node == channel);
+        into.map(drop)
+    });
+    std::process::abort();
+}
+
+/// Records from a source, like the mixer does.
+fn record(device: &str, file: &Path) -> Stream {
+    let child = Command::new("parec")
+        .args([
+            "--raw",
+            "--format=float32le",
+            "--channels=2",
+            "--rate=48000",
+        ])
+        .args(["--latency-msec=20", &format!("--device={device}")])
+        .stdout(std::fs::File::create(file).unwrap())
+        .spawn();
+    Stream(child.expect("parec is installed"))
+}
+
+/// Checks that a tone in a recording is never silent for 20 ms.
+fn assert_no_gap(file: &Path) {
+    let bytes = std::fs::read(file).unwrap();
+    let left = bytes.as_chunks::<8>().0.iter();
+    let left: Vec<f32> = left
+        .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+        .collect();
+    assert!(
+        left.len() > RATE as usize * 10,
+        "only {} frames",
+        left.len()
+    );
+    // The start of the recording is not at stake.
+    let parts = left[RATE as usize / 4..].as_chunks::<960>().0;
+    for (at, part) in parts.iter().enumerate() {
+        let peak = part
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak > 0.4, "silent {} ms after the start", at * 20);
+    }
+}
