@@ -3,6 +3,7 @@
 use super::SoundboardPage;
 use super::grid::DraggedPad;
 use super::look::{pad_paint, picture};
+use crate::builtin_keys;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{confirm, icon, step};
 use deck_core::color::Rgb;
@@ -243,12 +244,12 @@ impl SoundboardPage {
             }
             return;
         }
-        let modifiers = event.keystroke.modifiers;
-        match event.keystroke.key.as_str() {
-            "left" if modifiers.alt => self.shift_board(&id, -1),
-            "right" if modifiers.alt => self.shift_board(&id, 1),
-            _ if modifiers.modified() => return,
-            "f2" => self.rename_board(&id, window, cx),
+        let stroke = &event.keystroke;
+        match stroke.key.as_str() {
+            _ if builtin_keys::MOVE_BOARD_LEFT.pressed(stroke) => self.shift_board(&id, -1),
+            _ if builtin_keys::MOVE_BOARD_RIGHT.pressed(stroke) => self.shift_board(&id, 1),
+            _ if stroke.modifiers.modified() => return,
+            _ if builtin_keys::RENAME_BOARD.pressed(stroke) => self.rename_board(&id, window, cx),
             "delete" => self.delete_board(&id, window, cx),
             "down" => self.focus.focus(window, cx),
             key => {
