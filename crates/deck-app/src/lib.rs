@@ -32,6 +32,7 @@
 //! | `media` | [`Media`](services::Media) | Live pictures and sounds by source id, Discord calls | Recorder |
 //! | `recorder` | [`Recorder`](services::Recorder) | Scenes, recording, replay | Recorder |
 //! | `camera` | [`VirtualCamera`](services::VirtualCamera) | The virtual camera | Recorder |
+//! | `clipboard` | [`Clipboard`](services::Clipboard) | The clipboard history | Clipboard |
 //! | `input` | [`Input`](services::Input) | Simulated keys, the focused window, the clipboard | Macros |
 //! | `macros` | [`Macros`](services::Macros) | The macro library, its engine and triggers | Macros |
 //! | `ai` | [`Ai`](services::Ai) | Providers, conversations, the prompt that waits | AI |
@@ -63,6 +64,7 @@ pub mod app;
 pub mod assets;
 pub mod bridge;
 pub mod cli;
+pub mod clipboard;
 pub mod commands;
 pub mod ipc;
 pub mod keys;

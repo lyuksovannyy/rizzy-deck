@@ -45,6 +45,7 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Discord => Place::Settings(deck_sunbird::SunbirdSettings::NAME),
         ServiceId::Input | ServiceId::Windows => Place::Settings(InputSettings::NAME),
         ServiceId::Macros => Place::Page("macros"),
+        ServiceId::Clipboard => Place::Page("clipboard"),
         ServiceId::Radial => Place::Page("radial_menus"),
         ServiceId::Ai => Place::Page("ai"),
         ServiceId::Extensions => Place::Page("extensions"),

@@ -5,6 +5,7 @@
 
 mod confirm;
 mod empty_state;
+mod fade;
 mod keycap;
 mod list_row;
 mod page_action;
@@ -20,6 +21,7 @@ mod undo_bar;
 
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
+pub use fade::edge_fades;
 pub use keycap::Keycaps;
 pub use list_row::{ListRow, row_frame};
 pub use page_action::{Weight, page_action};

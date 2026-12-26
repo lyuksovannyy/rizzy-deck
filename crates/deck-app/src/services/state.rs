@@ -46,6 +46,8 @@ services! {
     Macros = "Macros",
     /// Radial menus.
     Radial = "Radial menus",
+    /// The clipboard history.
+    Clipboard = "Clipboard history",
     /// Simulated keys and mouse.
     Input = "Simulated input",
     /// The focused window.

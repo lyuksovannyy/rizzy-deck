@@ -9,12 +9,16 @@ use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore
 use deck_input::{DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher};
 use deck_macos::{Access, Permission};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often to look whether the user has given the permission that is missing.
 const CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// How long [`Input::recent_windows`] remembers a window.
+const RECENT: Duration = Duration::from_secs(5);
 
 /// The section "input" of the settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +77,10 @@ pub struct Input {
     simulator: Slot<Sender<Job>>,
     watcher: Slot<Arc<dyn WindowWatcher>>,
     focused: Arc<Mutex<Option<FocusedWindow>>>,
+    /// The windows that had the focus a moment ago, and when they lost it.
+    recent: Arc<Mutex<VecDeque<(Instant, FocusedWindow)>>>,
+    /// Whether the watcher has said which window has the focus.
+    is_reported: Arc<AtomicBool>,
     focus_changes: Bus<Option<FocusedWindow>>,
     copier: Arc<Mutex<Option<Copier>>>,
     settings: SettingsStore,
@@ -101,6 +109,8 @@ impl Input {
             simulator: Slot::new(ServiceId::Input, states.clone()),
             watcher: Slot::new(ServiceId::Windows, states.clone()),
             focused: Arc::default(),
+            recent: Arc::default(),
+            is_reported: Arc::default(),
             focus_changes: Bus::new(),
             copier: Arc::default(),
             settings: settings.clone(),
@@ -252,7 +262,9 @@ impl Input {
                         .recv(events.receiver(), Result::ok)
                         .wait();
                     let Some(window) = next else { break };
-                    (*lock(&this.focused)).clone_from(&window);
+                    let before = std::mem::replace(&mut *lock(&this.focused), window.clone());
+                    this.remember(before);
+                    this.is_reported.store(true, Ordering::Release);
                     this.focus_changes.publish(window);
                 }
             });
@@ -318,6 +330,42 @@ impl Input {
     pub fn focused_window(&self) -> Result<Option<FocusedWindow>, ServiceError> {
         self.watcher.get()?;
         Ok(lock(&self.focused).clone())
+    }
+
+    fn remember(&self, window: Option<FocusedWindow>) {
+        let now = Instant::now();
+        let mut recent = lock(&self.recent);
+        recent.retain(|(at, _)| now.duration_since(*at) < RECENT);
+        recent.extend(window.map(|window| (now, window)));
+    }
+
+    /// The windows that lost the focus not longer than `within` ago, the last one first. For what
+    /// happens in a window that closes itself at once.
+    pub fn recent_windows(&self, within: Duration) -> Vec<FocusedWindow> {
+        let recent = lock(&self.recent);
+        let recent = recent.iter().rev();
+        let recent = recent.take_while(|(at, _)| at.elapsed() < within);
+        recent.map(|(_, window)| window.clone()).collect()
+    }
+
+    /// Whether [`Self::focused_window`] works here, and if not, why.
+    pub fn watcher_status(&self) -> Result<(), ServiceError> {
+        self.watcher.get().map(|_| ())
+    }
+
+    /// Waits until it is known which window has the focus, unless it never will be, but not longer
+    /// than `timeout`.
+    pub(super) fn wait_for_window(&self, timeout: Duration) {
+        let until = Instant::now() + timeout;
+        while !self.is_reported.load(Ordering::Acquire)
+            && matches!(
+                self.watcher_status(),
+                Ok(()) | Err(ServiceError::Starting(_))
+            )
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The focused window after every change.

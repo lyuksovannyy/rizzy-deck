@@ -12,8 +12,9 @@
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
 //!    [`VirtualCamera`],
 //! 4. [`Input`], then [`Macros`], which press keys through it,
-//! 5. [`Ai`] and [`Extensions`], then [`Radial`],
-//! 6. [`Shortcuts`], last, because the desktop is told of all of them at once.
+//! 5. [`Clipboard`], which pastes through [`Input`], too,
+//! 6. [`Ai`] and [`Extensions`], then [`Radial`],
+//! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
 //! stops. [`headless`] has back ends for tests, which touch no device.
@@ -21,6 +22,8 @@
 mod ai;
 mod audio;
 mod camera;
+mod clipboard;
+mod deliver;
 mod diagnostics;
 mod discord_channels;
 mod experimental;
@@ -55,7 +58,12 @@ pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraScene, CameraSettings, CameraSink,
     VirtualCamera,
 };
+pub use clipboard::{
+    CATEGORY as CLIPBOARD_CATEGORY, Clipboard, ClipboardSettings, ForgetAfter, Form, OPEN_HISTORY,
+    PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
+};
 pub(crate) use deck_core::text::sentence;
+pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
 pub use experimental::ExperimentalSettings;
@@ -116,6 +124,10 @@ pub enum Request {
     ShowPalette,
     /// Close the palette.
     HidePalette,
+    /// Open the clipboard history above the other windows, or close it.
+    ToggleClipboard,
+    /// Deliver the entry of the clipboard history at this place, counted from 1.
+    PasteEntry(usize),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -173,6 +185,8 @@ pub struct Services {
     pub camera: VirtualCamera,
     /// Simulated keys, the focused window, the clipboard.
     pub input: Input,
+    /// The clipboard history.
+    pub clipboard: Clipboard,
     /// Macros.
     pub macros: Macros,
     /// Radial menus.
@@ -251,6 +265,7 @@ impl Services {
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
+            clipboard: Clipboard::new(&settings, &diagnostics, &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
@@ -330,6 +345,7 @@ impl Services {
             input,
             windows,
             clipboard,
+            clipboard_history,
             macros,
             radial,
             ai,
@@ -427,6 +443,11 @@ impl Services {
                     &all.notify,
                     &all.lifecycle,
                 );
+            });
+        }
+        if let Some(open) = clipboard_history {
+            self.step(ServiceId::Clipboard, move |all| {
+                all.clipboard.start(&open, all);
             });
         }
         if let Some(open) = ai {
@@ -577,6 +598,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<deck_recorder::RecorderSettings>();
         store.register::<CameraSettings>();
         store.register::<InputSettings>();
+        store.register::<ClipboardSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
     }
