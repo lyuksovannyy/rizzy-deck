@@ -19,6 +19,10 @@ and a virtual camera. Discord sources through a Sunbird plugin are for later: th
 `packaging/` has the icon, the Linux launcher entry with its install script, and the macOS bundle. `README.md`
 has the status of each feature per OS: update it when something is run on an OS for the first time.
 
+`scripts/setup.sh` (Linux, macOS) and `scripts/setup.ps1` (Windows) install what the build needs, build, install
+through the scripts in `packaging/` and `scripts/bundle-macos.sh`, and offer the optional steps. When a crate
+needs a new system library or program, add its package there and in the README.
+
 `crates/*` are the workspace members. Only `deck-app` (the `rizzy-deck` binary) and `deck-ext` depend on
 GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 
@@ -94,6 +98,10 @@ never a literal in a view.
   default devices, nodes or links of the audio session, or register global shortcuts in the user's session.
   Run the real app only in a nested or headless compositor with its own D-Bus session and PipeWire and a
   temporary `RIZZY_DECK_HOME`.
+- **Never run `scripts/setup.sh` on this machine without `--dry-run`**: it installs packages and can change
+  groups, udev rules and kernel modules. After a change to it, run `scripts/test-setup.sh`, which uses stand-ins
+  for every command; for a real run use a container (`~/Scripts/debian.sh`). It has to work with bash 3.2
+  (macOS), and `setup.ps1` with Windows PowerShell 5.1.
 - Feature work happens in its own git worktree on a `feat/<name>` branch, is committed in small commits and
   pushed to `origin`. `main` only receives merges.
 - Check before you commit: `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`,
