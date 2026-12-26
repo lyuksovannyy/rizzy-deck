@@ -49,6 +49,18 @@ pub struct ClipboardPage {
     view: View,
     history: Entity<HistoryView>,
     settings: Entity<ClipboardSettingsView>,
+    /// The notices that the user closed. Diagnostics still lists the problems.
+    closed: Vec<SharedString>,
+}
+
+/// Something at the top of the page that does not work, and what helps.
+struct Problem {
+    id: &'static str,
+    reason: SharedString,
+    fix: SharedString,
+    desktop_settings: bool,
+    /// The button to the settings of the page.
+    settings: Option<&'static str>,
 }
 
 impl Page for ClipboardPage {
@@ -81,7 +93,8 @@ impl Page for ClipboardPage {
             }
         })
         .detach();
-        // Whether the keys work.
+        // Whether the keys work, and whether the ignored apps are ignored.
+        bridge::deliver(services.diagnostics.subscribe(), cx, |_, _, cx| cx.notify()).detach();
         bridge::deliver(services.shortcuts.subscribe(), cx, |_, _, cx| cx.notify()).detach();
         let history = cx.new(|cx| HistoryView::new(Mode::Page, window, cx));
         // Whether recording is paused, and whether something is pinned.
@@ -90,6 +103,7 @@ impl Page for ClipboardPage {
             view: View::History,
             history,
             settings: cx.new(|cx| ClipboardSettingsView::new(window, cx)),
+            closed: Vec::new(),
         }
     }
 
@@ -127,20 +141,24 @@ pub(crate) fn shortcut_problem(services: &Services) -> Option<BindingFailure> {
         }
         BindingHealth::System(_) | BindingHealth::Unknown => return None,
     };
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    if failure.desktop_settings && binding.shortcut == history_shortcut() && is_plasma(&desktop) {
-        failure.fix = PLASMA.to_owned();
-    }
     let keys = binding.shortcut.display_for(Platform::current());
-    failure.reason = format!("{keys} does not open the history. {}", failure.reason);
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let is_default = binding.shortcut == history_shortcut();
+    if failure.desktop_settings && is_default && is_plasma(&desktop) {
+        failure.reason = format!("{keys} is taken by another program.");
+        failure.fix = PLASMA.to_owned();
+    } else if failure.desktop_settings {
+        failure.reason = format!("The desktop did not give {keys} to the clipboard history.");
+        failure.fix = "Set the keys in the desktop\u{2019}s settings, or choose others.".to_owned();
+    } else {
+        failure.reason = format!("{keys} does not open the history. {}", failure.reason);
+    }
     Some(failure)
 }
 
 /// What to do on KDE Plasma, where the default keys are taken.
-const PLASMA: &str = "On KDE Plasma these keys belong to its own clipboard history, or to a clipboard \
-                      manager such as CopyQ. Take them away from it in System Settings, under \
-                      Keyboard, Shortcuts, and give them to Rizzy Deck on the same page. Or choose \
-                      other keys here.";
+const PLASMA: &str = "KDE Plasma uses it for its own clipboard history. Free it in System Settings > \
+                      Keyboard > Shortcuts, or choose other keys.";
 
 fn is_plasma(desktop: &str) -> bool {
     desktop
@@ -231,74 +249,110 @@ impl ClipboardPage {
         .detach();
     }
 
-    /// Why the shortcut does not work, and what helps.
-    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let failure = shortcut_problem(Services::global(cx))?;
+    /// What does not work, without what the user has seen and closed.
+    fn problems(&self, cx: &App) -> Vec<Problem> {
+        let services = Services::global(cx);
+        let shortcut = shortcut_problem(services).map(|failure| Problem {
+            id: "shortcut-notice",
+            reason: failure.reason.into(),
+            fix: failure.fix.into(),
+            desktop_settings: failure.desktop_settings,
+            settings: Some("Choose other keys"),
+        });
+        let apps = (services.clipboard.ignores_nothing()).then(|| Problem {
+            id: "apps-notice",
+            reason: "Ignored apps are recorded here.".into(),
+            fix: "This desktop does not tell which app you copy in. What a password manager marks \
+                  as a secret is still left out."
+                .into(),
+            desktop_settings: false,
+            settings: None,
+        });
+        let problems = shortcut.into_iter().chain(apps);
+        problems.filter(|problem| !self.closed.contains(&problem.reason)).collect()
+    }
+
+    fn render_problem(&self, problem: Problem, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.tokens();
-        let label = SharedString::from(failure.reason.clone());
-        Some(
-            div()
-                .id("shortcut-notice")
-                .role(Role::Alert)
-                .aria_label(label.clone())
-                .test_support()
-                .flex_none()
-                .flex()
-                .items_start()
-                .gap(u(12.0))
-                .px(u(20.0))
-                .py(u(8.0))
-                .border_b_1()
-                .border_color(tokens.separator)
-                .line_height(u(20.0))
-                .child(
-                    icon("triangle-alert", 16.0, tokens.warning)
-                        .flex_none()
-                        .mt(u(2.0)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(u(8.0))
-                        .child(
-                            div().child(label).child(
-                                div()
-                                    .text_color(tokens.text_secondary)
-                                    .child(SharedString::from(failure.fix)),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(u(8.0))
-                                .when(failure.desktop_settings, |this| {
-                                    this.child(
-                                        Button::new("desktop-shortcuts")
-                                            .outline()
-                                            .small()
-                                            .named("Desktop settings")
-                                            .on_click(|_, _, cx| open_desktop_settings(cx)),
-                                    )
-                                })
-                                .when(self.view != View::Settings, |this| {
-                                    this.child(
-                                        Button::new("other-keys")
-                                            .outline()
-                                            .small()
-                                            .named("Choose other keys")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open(View::Settings, cx);
-                                            })),
-                                    )
-                                }),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let Problem { id, reason, fix, .. } = problem;
+        let to_settings = problem.settings.filter(|_| self.view != View::Settings);
+        let closed = reason.clone();
+        div()
+            .id(id)
+            .role(Role::Alert)
+            .aria_label(reason.clone())
+            .test_support()
+            .flex_none()
+            .flex()
+            .items_start()
+            .gap(u(12.0))
+            .pl(u(20.0))
+            .pr(u(12.0))
+            .py(u(8.0))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .line_height(u(20.0))
+            .child(
+                icon("triangle-alert", 16.0, tokens.warning)
+                    .flex_none()
+                    .mt(u(2.0)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    // The buttons go below the text where there is no room beside it.
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_x(u(12.0))
+                    .gap_y(u(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(u(260.0))
+                            .child(reason)
+                            .child(div().text_color(tokens.text_secondary).child(fix)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(u(8.0))
+                            .when(problem.desktop_settings, |this| {
+                                this.child(
+                                    Button::new("desktop-shortcuts")
+                                        .outline()
+                                        .small()
+                                        .named("Desktop settings")
+                                        .on_click(|_, _, cx| open_desktop_settings(cx)),
+                                )
+                            })
+                            .when_some(to_settings, |this, label| {
+                                this.child(
+                                    Button::new("other-keys").outline().small().named(label).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open(View::Settings, cx);
+                                        }),
+                                    ),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                Button::new("close-notice")
+                    .ghost()
+                    .small()
+                    .icon(icon("x", 14.0, tokens.text_secondary))
+                    .accessibility_label("Close")
+                    .tooltip("Close")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.closed.push(closed.clone());
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
     }
 }
 
@@ -341,28 +395,30 @@ fn pause_button(compact: bool, cx: &App) -> AnyElement {
     let is_paused = engine
         .as_ref()
         .is_some_and(|engine| engine.status().paused.is_some());
-    let report = move |result: Result<(), ClipboardError>| {
-        if let Err(error) = result {
-            services.notify.error("The clipboard history", error);
-        }
+    // Both write a file.
+    let work = move |work: Box<dyn FnOnce(&Engine) -> Result<(), ClipboardError> + Send>,
+                     cx: &mut App| {
+        let (engine, notify) = (engine.clone(), services.notify.clone());
+        let work = cx.background_spawn(async move {
+            if let Some(engine) = engine
+                && let Err(error) = work(&engine)
+            {
+                notify.error("The clipboard history", error);
+            }
+        });
+        work.detach();
     };
     if is_paused {
         return page_action("resume", "Resume", Some("play"), Weight::Main, compact, cx)
-            .on_click(move |_, _, _| {
-                if let Some(engine) = &engine {
-                    report(engine.resume());
-                }
-            })
+            .on_click(move |_, _, cx| work(Box::new(Engine::resume), cx))
             .into_any_element();
     }
     page_action("pause", "Pause", Some("pause"), Weight::Side, compact, cx)
         .dropdown_menu(move |menu, _, _| {
             PAUSES.iter().fold(menu, |menu, (title, time)| {
-                let (engine, report, time) = (engine.clone(), report.clone(), *time);
-                menu.item(PopupMenuItem::new(*title).on_click(move |_, _, _| {
-                    if let Some(engine) = &engine {
-                        report(engine.pause(time));
-                    }
+                let (work, time) = (work.clone(), *time);
+                menu.item(PopupMenuItem::new(*title).on_click(move |_, _, cx| {
+                    work(Box::new(move |engine| engine.pause(time)), cx);
                 }))
             })
         })
@@ -372,14 +428,16 @@ fn pause_button(compact: bool, cx: &App) -> AnyElement {
 impl Render for ClipboardPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = page_width(window) < NARROW;
-        let snapshot = Services::global(cx).clipboard.engine().ok();
-        let snapshot = snapshot.map(|engine| engine.snapshot());
-        let runs = snapshot.is_some();
-        let has_pins =
-            snapshot.is_some_and(|snapshot| snapshot.tabs.iter().any(|tab| !tab.pinned.is_empty()));
+        let runs = Services::global(cx).clipboard.engine().is_ok();
+        let has_pins = self.history.read(cx).has_pins();
+        let problems = self.problems(cx);
+        let problems: Vec<_> = (problems.into_iter())
+            .map(|problem| self.render_problem(problem, cx))
+            .collect();
         let view = cx.weak_entity();
         let titles = VIEWS.map(|view| match view {
-            View::History => "History".into(),
+            // "History" is the first of the tabs below.
+            View::History => "Entries".into(),
             View::Settings => "Settings".into(),
         });
         let chosen = VIEWS.iter().position(|view| *view == self.view);
@@ -412,7 +470,7 @@ impl Render for ClipboardPage {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .children(self.render_notice(cx))
+                    .children(problems)
                     .child(div().flex_1().min_h_0().map(|this| match self.view {
                         View::History => this.child(self.history.clone()),
                         View::Settings => this.child(self.settings.clone()),
@@ -423,6 +481,8 @@ impl Render for ClipboardPage {
 
 /// Removes everything of the default tab for good, after asking.
 fn ask_to_clear(pinned: bool, window: &mut Window, cx: &mut App) {
+    let clipboard = Services::global(cx).clipboard.clone();
+    let has_damaged = (clipboard.engine()).is_ok_and(|engine| engine.has_damaged_index());
     let (title, text, ok) = match pinned {
         false => (
             "Clear the history?",
@@ -435,10 +495,23 @@ fn ask_to_clear(pinned: bool, window: &mut Window, cx: &mut App) {
             "Delete everything",
         ),
     };
+    let text = match has_damaged {
+        true => format!("{text} The damaged file of an earlier history is deleted, too."),
+        false => text.to_owned(),
+    };
     crate::ui::confirm(title, text, ok, window, cx, move |_, cx| {
-        if let Ok(engine) = Services::global(cx).clipboard.engine() {
-            engine.clear((!pinned).then_some(HISTORY), pinned);
-        }
+        let clear = cx.background_spawn(async move {
+            clipboard.clear((!pinned).then_some(HISTORY), pinned)
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = clear.await {
+                cx.update(|cx| {
+                    let notify = &Services::global(cx).notify;
+                    notify.error("Not everything was deleted", error);
+                });
+            }
+        })
+        .detach();
     });
 }
 

@@ -414,6 +414,18 @@ impl SettingControl {
         picker
     }
 
+    /// Says in the empty field of a list what belongs there.
+    pub fn set_placeholder(
+        &self,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Kind::List(field) = &self.kind {
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+    }
+
     /// Whether it needs a line of its own, below the text of the setting.
     pub fn is_wide(&self) -> bool {
         matches!(self.kind, Kind::Entries(_))

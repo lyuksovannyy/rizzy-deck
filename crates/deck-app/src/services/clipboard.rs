@@ -1,14 +1,15 @@
 //! The clipboard history: its settings, its back end and its commands.
 
-use super::deliver::{Delivery, deliver};
+use super::deliver::{Delivery, deliver_made};
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot};
 use super::{Factory, Input, Level, Notice, Notifier, Request, STOP_LIMIT, Services};
 use deck_clipboard::backend::Backend;
 use deck_clipboard::content::{Content, Keep};
-use deck_clipboard::ignore::{PASSWORD_MANAGERS, SourceApp};
+use deck_clipboard::ignore::password_managers;
 use deck_clipboard::{
-    ClipboardError, Config, Engine, Entry, Event, HISTORY, Limits, Options, Pause, Transform,
+    ClipboardError, Config, Engine, Entry, Event, Focus, HISTORY, Limits, Notation, Options, Pause,
+    SourceApp, TabId, Transform,
 };
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry};
@@ -17,10 +18,11 @@ use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::{Platform, PlatformError};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_core::shortcut::Shortcut;
+use deck_input::FocusedWindow;
 use gpui_kit::App;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The command that opens the history above the other windows.
 pub const OPEN_HISTORY: &str = "clipboard.history";
@@ -31,6 +33,59 @@ const PLACES: usize = 9;
 const MEGABYTE: u64 = 1024 * 1024;
 const DAY: u64 = 24 * 60 * 60;
 
+/// How long the start waits to learn which window has the focus. Without it, what is copied in an
+/// ignored application right then would be kept.
+const FIRST_WINDOW: Duration = Duration::from_secs(1);
+/// How long an application still counts as the one that copied after it lost the focus.
+const JUST_LEFT: Duration = Duration::from_secs(1);
+/// How long to wait before a lost clipboard is looked for again, at first and at most.
+const RETRY: Duration = Duration::from_millis(500);
+const MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// After how long entries go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgetAfter {
+    /// They stay until there are too many.
+    #[default]
+    Never,
+    /// After a day.
+    Day,
+    /// After seven days.
+    Week,
+    /// After thirty days.
+    Month,
+    /// After ninety days.
+    Quarter,
+    /// After 365 days.
+    Year,
+}
+
+impl ForgetAfter {
+    fn setting() -> SettingKind {
+        SettingKind::choice([
+            ("never", "Never"),
+            ("day", "A day"),
+            ("week", "A week"),
+            ("month", "30 days"),
+            ("quarter", "90 days"),
+            ("year", "A year"),
+        ])
+    }
+
+    fn seconds(self) -> Option<u64> {
+        let days = match self {
+            Self::Never => return None,
+            Self::Day => 1,
+            Self::Week => 7,
+            Self::Month => 30,
+            Self::Quarter => 90,
+            Self::Year => 365,
+        };
+        Some(days * DAY)
+    }
+}
+
 /// The section "clipboard" of the settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,8 +94,8 @@ pub struct ClipboardSettings {
     pub delivery: Delivery,
     /// The most entries without the pinned ones.
     pub max_entries: usize,
-    /// How many days they stay; 0 is for ever.
-    pub max_days: u64,
+    /// How long they stay.
+    pub forget_after: ForgetAfter,
     /// The largest text, in MB.
     pub max_text: u64,
     /// The largest image, in MB.
@@ -70,7 +125,7 @@ impl Default for ClipboardSettings {
         Self {
             delivery: Delivery::CopyAndPaste,
             max_entries: limits.entries,
-            max_days: 0,
+            forget_after: ForgetAfter::Never,
             max_text: keep.max_text as u64 / MEGABYTE,
             max_image: keep.max_image as u64 / MEGABYTE,
             max_total: limits.bytes / MEGABYTE,
@@ -79,7 +134,7 @@ impl Default for ClipboardSettings {
             keep_images: true,
             keep_files: true,
             primary: false,
-            ignored_apps: PASSWORD_MANAGERS.map(str::to_owned).into(),
+            ignored_apps: password_managers(),
             in_memory: false,
         }
     }
@@ -95,7 +150,9 @@ impl Section for ClipboardSettings {
                 .with_keywords(["clipboard", "history"])
         };
         let toggle = |key, title, description| new(key, title, SettingKind::Toggle, description);
-        let megabytes = |min, max, step| SettingKind::number_in(min, max, step, "MB");
+        // Each has so many steps that it gets a field and no slider, whose left end the defaults
+        // would be at.
+        let megabytes = |min, max| SettingKind::number_in(min, max, 1.0, "MB");
         let mut all = vec![
             new(
                 "delivery",
@@ -111,27 +168,27 @@ impl Section for ClipboardSettings {
                 "The oldest go first. Pinned entries and the ones in your own tabs do not count.",
             ),
             new(
-                "max_days",
+                "forget_after",
                 "Forget entries after",
-                SettingKind::number_in(0.0, 3650.0, 1.0, "days"),
-                "0 keeps them until there are too many.",
+                ForgetAfter::setting(),
+                "Pinned entries stay.",
             ),
             new(
                 "max_text",
                 "Largest text",
-                megabytes(1.0, 64.0, 1.0),
+                megabytes(1.0, 1024.0),
                 "A longer text is not kept.",
             ),
             new(
                 "max_image",
                 "Largest image",
-                megabytes(1.0, 256.0, 1.0),
+                megabytes(1.0, 1024.0),
                 "A larger image is not kept.",
             ),
             new(
                 "max_total",
                 "Space on the disk",
-                megabytes(16.0, 8192.0, 16.0),
+                megabytes(16.0, 8192.0),
                 "When the history takes more, the oldest entries go.",
             ),
             toggle("keep_text", "Keep text", "Links and colors, too."),
@@ -187,7 +244,7 @@ impl ClipboardSettings {
             },
             limits: Limits {
                 entries: self.max_entries.max(1),
-                age: (self.max_days > 0).then(|| self.max_days.saturating_mul(DAY)),
+                age: self.forget_after.seconds(),
                 bytes: self.max_total.clamp(1, 1024 * 1024) * MEGABYTE,
             },
             primary: self.primary,
@@ -218,6 +275,7 @@ pub struct Clipboard {
 /// The keys of the diagnostics.
 const WATCH: &str = "watch";
 const SAVE: &str = "save";
+const APPS: &str = "apps";
 
 impl Clipboard {
     pub(super) fn new(
@@ -248,7 +306,7 @@ impl Clipboard {
         };
         let input = services.input.clone();
         let options = Options {
-            focused: Box::new(move || source_app(&input)),
+            focused: Box::new(move || focus(&input)),
             ..Options::new(dir, self.settings.get::<ClipboardSettings>().config())
         };
         let (engine, aside) = match Engine::open(options) {
@@ -262,11 +320,14 @@ impl Clipboard {
         }
         let engine = Arc::new(engine);
         let events = engine.subscribe();
+        services.input.wait_for_window(FIRST_WINDOW);
         self.watch(open, &engine);
+        self.check_apps(&engine, &services.input);
 
         let changes = self.settings.subscribe();
         let (quit, ended) = flume::bounded::<()>(0);
-        let (this, follower) = (self.clone(), engine.clone());
+        let (this, follower, open) = (self.clone(), engine.clone(), open.clone());
+        let input = services.input.clone();
         let worker = std::thread::Builder::new()
             .name("clipboard".into())
             .spawn(move || {
@@ -274,10 +335,13 @@ impl Clipboard {
                     Event(Event),
                     Settings,
                     Nothing,
+                    Retry,
                     End,
                 }
+                // When to look for a lost clipboard, and how long to wait the time after.
+                let mut retry: Option<(Instant, Duration)> = None;
                 loop {
-                    let next = Selector::new()
+                    let selector = Selector::new()
                         .recv(&ended, |_| Next::End)
                         .recv(&events, |event| event.map_or(Next::End, Next::Event))
                         .recv(&changes, |change| match change {
@@ -286,15 +350,30 @@ impl Clipboard {
                             }
                             Ok(_) => Next::Nothing,
                             Err(_) => Next::End,
-                        })
-                        .wait();
+                        });
+                    let next = match retry {
+                        Some((at, _)) => selector.wait_deadline(at).unwrap_or(Next::Retry),
+                        None => selector.wait(),
+                    };
                     match next {
-                        Next::Event(event) => this.note(event),
+                        Next::Event(event) => {
+                            if matches!(event, Event::Lost(_)) {
+                                retry = Some((Instant::now() + RETRY, RETRY * 2));
+                            }
+                            this.note(event);
+                        }
+                        Next::Retry => {
+                            let wait = retry.map_or(RETRY, |(_, wait)| wait);
+                            retry = (!this.watch(&open, &follower))
+                                .then(|| (Instant::now() + wait, MAX_RETRY.min(wait * 2)));
+                        }
                         Next::Settings => {
                             let settings: ClipboardSettings = this.settings.get();
                             if let Err(error) = follower.configure(settings.config()) {
                                 this.note(Event::NotSaved(error.to_string()));
                             }
+                            this.forget_damage(&follower);
+                            this.check_apps(&follower, &input);
                         }
                         Next::Nothing => {}
                         Next::End => break,
@@ -320,12 +399,14 @@ impl Clipboard {
         });
     }
 
-    fn watch(&self, open: &Factory<Arc<dyn Backend>>, engine: &Engine) {
+    /// Whether it worked. What is missing is in the diagnostics.
+    fn watch(&self, open: &Factory<Arc<dyn Backend>>, engine: &Engine) -> bool {
         let attached = open().and_then(|backend| {
             log::info!("the clipboard is watched with {}", backend.name());
             let attached = engine.attach(backend);
             attached.map_err(|error| clipboard_error(&error))
         });
+        let is_attached = attached.is_ok();
         match attached {
             Ok(()) => self.diagnostics.clear(ServiceId::Clipboard, WATCH),
             Err(error) => {
@@ -340,6 +421,51 @@ impl Clipboard {
                 self.diagnostics.report(diagnostic);
             }
         }
+        is_attached
+    }
+
+    /// Says so when the ignored applications cannot be told from the others.
+    fn check_apps(&self, engine: &Engine, input: &Input) {
+        let names_owner = engine.backend().is_none_or(|backend| backend.names_owner());
+        let is_empty = engine.config().ignored.is_empty();
+        match input.watcher_status() {
+            Err(ServiceError::Unavailable { problem, fix, .. }) if !names_owner && !is_empty => {
+                let problem = format!("{IGNORES_NOTHING} {problem}");
+                let mut diagnostic = Diagnostic::warning(ServiceId::Clipboard, APPS, problem);
+                if let Some(fix) = fix {
+                    diagnostic = diagnostic.with_fix(fix);
+                }
+                self.diagnostics.report(diagnostic);
+            }
+            _ => self.diagnostics.clear(ServiceId::Clipboard, APPS),
+        }
+    }
+
+    /// Whether the list of ignored applications does nothing, because nobody tells which window has
+    /// the focus.
+    pub fn ignores_nothing(&self) -> bool {
+        self.diagnostic(APPS).is_some()
+    }
+
+    /// Takes back that a damaged file is kept once it is deleted.
+    fn forget_damage(&self, engine: &Engine) {
+        if engine.has_damaged_index() {
+            return;
+        }
+        for diagnostic in self.diagnostics.of(ServiceId::Clipboard) {
+            if diagnostic.kept_file().is_some() {
+                self.diagnostics
+                    .clear(ServiceId::Clipboard, &diagnostic.key);
+            }
+        }
+    }
+
+    /// [`Engine::clear`]. Writes and deletes files, so not on the main thread.
+    pub fn clear(&self, tab: Option<TabId>, pinned: bool) -> Result<(), ServiceError> {
+        let engine = self.engine()?;
+        let cleared = engine.clear(tab, pinned);
+        self.forget_damage(&engine);
+        cleared.map_err(|error| ServiceError::unavailable(ServiceId::Clipboard, error))
     }
 
     fn note(&self, event: Event) {
@@ -355,7 +481,7 @@ impl Clipboard {
                 let problem = format!("the clipboard is no longer watched: {error}");
                 let diagnostic = Diagnostic::warning(ServiceId::Clipboard, WATCH, problem);
                 self.diagnostics
-                    .report(diagnostic.with_fix("Start Rizzy Deck again."));
+                    .report(diagnostic.with_fix("Rizzy Deck keeps trying to reach it."));
             }
         }
     }
@@ -376,12 +502,16 @@ impl Clipboard {
 
     /// Why the clipboard is not watched, if it is not.
     pub fn problem(&self) -> Option<String> {
-        let diagnostics = self.diagnostics.of(ServiceId::Clipboard);
-        let watch = diagnostics.into_iter().find(|it| it.key == WATCH)?;
+        let watch = self.diagnostic(WATCH)?;
         Some(match watch.fix {
             Some(fix) => format!("{} {fix}", watch.problem),
             None => watch.problem,
         })
+    }
+
+    fn diagnostic(&self, key: &str) -> Option<Diagnostic> {
+        let diagnostics = self.diagnostics.of(ServiceId::Clipboard);
+        diagnostics.into_iter().find(|it| it.key == key)
     }
 
     /// The commands for the palette, shortcuts, macros and radial menus.
@@ -418,7 +548,7 @@ impl Clipboard {
             Arc::new(move |_| paste_place(&previous, 2)),
         );
 
-        type Act = fn(&Engine) -> Result<(&'static str, String), ClipboardError>;
+        type Act = fn(&Clipboard, &Engine) -> Result<(&'static str, String), String>;
         let act = |command: Command, act: Act| {
             let (this, notify) = (self.clone(), notify.clone());
             commands.register(
@@ -427,7 +557,7 @@ impl Clipboard {
                     let (this, notify) = (this.clone(), notify.clone());
                     super::spawn("clipboard command", move || {
                         let done = this.engine().map_err(|error| error.to_string());
-                        let done = done.and_then(|it| act(&it).map_err(|error| error.to_string()));
+                        let done = done.and_then(|engine| act(&this, &engine));
                         match done {
                             Ok((title, body)) => {
                                 let notice = Notice::new(Level::Info, title, body);
@@ -441,8 +571,8 @@ impl Clipboard {
         };
         act(
             command("clipboard.pin_current", "Pin the Clipboard", "pin"),
-            |engine| {
-                let id = engine.capture()?;
+            |_, engine| {
+                let id = engine.capture().map_err(|error| error.to_string())?;
                 engine.set_pinned(&[id], true);
                 Ok(("The clipboard is pinned", String::new()))
             },
@@ -454,12 +584,12 @@ impl Clipboard {
                 "pause",
             )
             .with_keywords(["clipboard", "private", "incognito", "stop", "record"]),
-            |engine| {
+            |_, engine| {
                 if engine.status().paused.is_some() {
-                    engine.resume()?;
+                    engine.resume().map_err(|error| error.to_string())?;
                     return Ok(("The clipboard history goes on", String::new()));
                 }
-                engine.pause(None)?;
+                engine.pause(None).map_err(|error| error.to_string())?;
                 let body = "Nothing you copy is kept until you resume it.";
                 Ok(("The clipboard history is paused", body.to_owned()))
             },
@@ -467,8 +597,9 @@ impl Clipboard {
         act(
             command("clipboard.clear", "Clear the Clipboard History", "eraser")
                 .with_subtitle("Pinned entries and your own tabs stay"),
-            |engine| {
-                engine.clear(Some(HISTORY), false);
+            |this, _| {
+                let cleared = this.clear(Some(HISTORY), false);
+                cleared.map_err(|error| error.to_string())?;
                 let body = "Pinned entries and your own tabs are still there.";
                 Ok(("The clipboard history is cleared", body.to_owned()))
             },
@@ -521,29 +652,28 @@ pub enum Form {
     PlainText,
     /// Its text, changed.
     Changed(Transform),
+    /// Its color, written in this way.
+    Color(Notation),
 }
+
+/// In front of why it is so.
+const IGNORES_NOTHING: &str = "the ignored apps cannot be told from the others here, so what you copy in them is kept, unless \
+     they mark it as a secret.";
 
 /// Delivers entries: one with everything it has, and several as one text, or as one list of files.
 /// In the default history an entry moves to the top if it stays on the clipboard.
 pub fn deliver_entries(entries: &[Arc<Entry>], form: Form, delivery: Delivery, cx: &mut App) {
-    let services = Services::global(cx);
-    let content = services
-        .clipboard
-        .engine()
-        .map_err(|error| error.to_string());
-    let content = content.and_then(|engine| {
-        content_of(&engine, entries, form)
-            .inspect(|_| {
-                if let ([entry], true) = (entries, delivery != Delivery::Paste) {
-                    engine.used(entry.id);
-                }
-            })
-            .map_err(|error| error.to_string())
-    });
-    match content {
-        Ok(content) => deliver(content, delivery, cx),
-        Err(error) => services.notify.error("Nothing was copied", error),
-    }
+    let clipboard = Services::global(cx).clipboard.clone();
+    let entries = entries.to_vec();
+    let make = move || {
+        let engine = clipboard.engine().map_err(|error| error.to_string())?;
+        let content = content_of(&engine, &entries, form).map_err(|error| error.to_string())?;
+        if let ([entry], true) = (&entries[..], delivery != Delivery::Paste) {
+            engine.used(entry.id);
+        }
+        Ok(content)
+    };
+    deliver_made(make, delivery, cx);
 }
 
 fn content_of(
@@ -551,6 +681,11 @@ fn content_of(
     entries: &[Arc<Entry>],
     form: Form,
 ) -> Result<Content, ClipboardError> {
+    if let Form::Color(notation) = form {
+        let colors = entries.iter().filter_map(|entry| entry.color);
+        let colors: Vec<_> = colors.map(|color| color.write(notation)).collect();
+        return Ok(Content::text(colors.join("\n")));
+    }
     let content = match entries {
         [entry] if form == Form::Everything => return engine.content_of(entry),
         [entry] => Content::text(engine.text_of(entry)?),
@@ -567,7 +702,7 @@ fn content_of(
         text.unwrap_or_else(|| paths().collect::<Vec<_>>().join("\n"))
     };
     Ok(match form {
-        Form::Everything => content,
+        Form::Everything | Form::Color(_) => content,
         Form::PlainText => Content::text(text(&content)),
         Form::Changed(transform) => Content::text(transform.apply(&text(&content))?),
     })
@@ -603,9 +738,18 @@ pub(super) fn clipboard_error(error: &ClipboardError) -> ServiceError {
     }
 }
 
-/// The application the user is in, as the history knows it.
-fn source_app(input: &Input) -> Option<SourceApp> {
-    let window = input.focused_window().ok()??;
+/// Where the user is, as the history knows it.
+fn focus(input: &Input) -> Focus {
+    let window = input.focused_window().ok().flatten();
+    let before = input.recent_windows(JUST_LEFT).into_iter();
+    Focus {
+        app: window.and_then(source_app),
+        before: before.filter_map(source_app).collect(),
+    }
+}
+
+/// The application of a window.
+fn source_app(window: FocusedWindow) -> Option<SourceApp> {
     let id = [Some(&window.app_id), window.process.as_ref()]
         .into_iter()
         .flatten()
@@ -670,6 +814,121 @@ mod tests {
         assert!(clipboard.backend().is_err());
         let problem = clipboard.problem().unwrap();
         assert!(problem.contains("no data control"), "{problem}");
+    }
+
+    fn eventually(what: &str, is_so: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !is_so() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_lost_clipboard_is_found_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        let mut backends = app.backends();
+        let fake = app.clipboard.clone();
+        // The compositor is not back at once.
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        backends.clipboard_history = Some(Arc::new(move || {
+            match count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                1 => Err(ServiceError::unavailable(ServiceId::Clipboard, "not there")),
+                _ => Ok(Arc::new(fake.clone())),
+            }
+        }));
+        app.run(backends).unwrap();
+        let clipboard = &app.services.clipboard;
+        app.clipboard.lose();
+        eventually("saying that it is lost", || clipboard.problem().is_some());
+        eventually("watching again", || clipboard.problem().is_none());
+        assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 3);
+        app.clipboard.copy(Content::text("again"));
+        let engine = clipboard.engine().unwrap();
+        assert_eq!(engine.snapshot().tabs[0].entries[0].text, "again");
+    }
+
+    /// A desktop that tells which window has the focus, a moment late.
+    struct Desktop(flume::Receiver<Option<FocusedWindow>>);
+
+    impl deck_input::WindowWatcher for Desktop {
+        fn backend(&self) -> &'static str {
+            "a test"
+        }
+
+        fn current(&self) -> deck_input::Result<Option<FocusedWindow>> {
+            Ok(None)
+        }
+
+        fn watch(&self) -> deck_input::Result<deck_input::WindowEvents> {
+            Ok(deck_input::WindowEvents::from_receiver(self.0.clone()))
+        }
+    }
+
+    fn window(app_id: &str) -> Option<FocusedWindow> {
+        Some(FocusedWindow {
+            app_id: app_id.to_owned(),
+            ..FocusedWindow::default()
+        })
+    }
+
+    #[test]
+    fn the_window_that_was_just_left_counts_and_the_first_one_is_waited_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        let mut backends = app.backends();
+        let (focus, windows) = flume::unbounded();
+        backends.windows = Some(Arc::new(
+            move || Ok(Box::new(Desktop(windows.clone())) as _),
+        ));
+        let late = focus.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            late.send(window("org.keepassxc.KeePassXC")).unwrap();
+        });
+        app.run(backends).unwrap();
+        let engine = app.services.clipboard.engine().unwrap();
+        app.clipboard.copy(Content::text("hunter2"));
+        assert!(engine.snapshot().tabs[0].entries.is_empty());
+
+        // It minimizes itself after a copy.
+        focus.send(window("org.mozilla.firefox")).unwrap();
+        let input = &app.services.input;
+        eventually("the other window", || {
+            input.focused_window().unwrap() == window("org.mozilla.firefox")
+        });
+        app.clipboard.copy(Content::text("hunter2"));
+        assert!(engine.snapshot().tabs[0].entries.is_empty());
+        eventually("leaving it behind", || {
+            input.recent_windows(JUST_LEFT).is_empty()
+        });
+        app.clipboard.copy(Content::text("a page"));
+        let entry = engine.snapshot().tabs[0].entries[0].clone();
+        assert_eq!(entry.app.as_deref(), Some("Firefox"));
+        assert!(!app.services.clipboard.ignores_nothing());
+    }
+
+    #[test]
+    fn a_list_that_ignores_nothing_is_a_problem() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        let mut backends = app.backends();
+        backends.windows = Some(Arc::new(|| {
+            Err(ServiceError::unavailable(
+                ServiceId::Windows,
+                "the desktop does not tell",
+            ))
+        }));
+        app.run(backends).unwrap();
+        let clipboard = &app.services.clipboard;
+        assert!(clipboard.ignores_nothing());
+        assert!(clipboard.problem().is_none(), "it records all the same");
+        (app.services.settings)
+            .update::<ClipboardSettings>(|settings| settings.ignored_apps.clear())
+            .unwrap();
+        eventually("no longer a problem", || !clipboard.ignores_nothing());
     }
 
     #[test]

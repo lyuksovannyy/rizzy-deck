@@ -219,6 +219,11 @@ pub fn design_width(window: &Window) -> f32 {
     window.viewport_size().width / u(1.0).to_pixels(window.rem_size())
 }
 
+/// The same for its height.
+pub fn design_height(window: &Window) -> f32 {
+    window.viewport_size().height / u(1.0).to_pixels(window.rem_size())
+}
+
 /// `length` in the pixels of this window, for code that computes with lengths.
 pub fn to_px(length: Rems, window: &Window) -> Pixels {
     length.to_pixels(window.rem_size())

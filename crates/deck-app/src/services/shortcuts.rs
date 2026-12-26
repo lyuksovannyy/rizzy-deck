@@ -304,7 +304,9 @@ struct Owner {
 struct Inner {
     slot: Slot<Arc<dyn GlobalKeys>>,
     owners: Mutex<BTreeMap<String, Owner>>,
-    /// The commands whose keys are down.
+    /// The bindings that the system knows, with their keys, by the names that it has for them.
+    bound: Mutex<BTreeMap<String, Shortcut>>,
+    /// The ones of them that are down.
     held: Mutex<BTreeSet<String>>,
     let_go: Condvar,
     /// The bindings that did not get to the system, and why.
@@ -335,6 +337,7 @@ impl Shortcuts {
         Self(Arc::new(Inner {
             slot: Slot::new(ServiceId::Shortcuts, states.clone()),
             owners: Mutex::default(),
+            bound: Mutex::default(),
             held: Mutex::default(),
             let_go: Condvar::new(),
             rejected: Mutex::default(),
@@ -506,7 +509,9 @@ impl Shortcuts {
             let pass_through = self.passes_through(&id);
             spec.with_pass_through(pass_through)
         });
-        let refused = keys.replace_all(specs.collect());
+        let specs: Vec<_> = specs.collect();
+        self.note_bound(&specs);
+        let refused = keys.replace_all(specs);
         for (spec, error) in refused {
             if let Some(id) = ids.get(&spec.id) {
                 rejected.insert(id.clone(), BindingHealth::Refused(error.to_string()));
@@ -559,11 +564,11 @@ impl Shortcuts {
 
     fn dispatch(&self, event: &HotkeyEvent) {
         let pressed = event.state == HotkeyState::Pressed;
+        self.note_held(&event.id, pressed);
         let Some((owner, id)) = event.id.split_once(':') else {
             return;
         };
         if owner == "command" {
-            self.note_held(id, pressed);
             if pressed {
                 let request = Request::Invoke(Invocation::new(id));
                 if self.0.requests.send(request).is_err() {
@@ -582,18 +587,33 @@ impl Shortcuts {
         }
     }
 
-    fn note_held(&self, command: &str, pressed: bool) {
+    fn note_held(&self, id: &str, pressed: bool) {
+        // Without a modifier there is nothing in it that would change another shortcut.
+        let has_modifiers = (lock(&self.0.bound).get(id))
+            .is_some_and(|shortcut| shortcut.modifiers != Modifiers::NONE);
         let mut held = lock(&self.0.held);
-        if pressed {
-            held.insert(command.to_owned());
-        } else {
-            held.remove(command);
+        if pressed && has_modifiers {
+            held.insert(id.to_owned());
+        } else if !pressed {
+            held.remove(id);
             self.0.let_go.notify_all();
         }
     }
 
-    /// Waits until the user has let go of the keys of every command, but not longer than `timeout`:
-    /// a modifier that is still down would change a simulated shortcut. Whether they have.
+    /// Takes over the bindings that the system is about to know. One that is gone or has other keys
+    /// now may never be reported as released.
+    fn note_bound(&self, specs: &[HotkeySpec]) {
+        let new: BTreeMap<_, _> = (specs.iter())
+            .map(|spec| (spec.id.clone(), spec.shortcut))
+            .collect();
+        let old = std::mem::replace(&mut *lock(&self.0.bound), new.clone());
+        lock(&self.0.held).retain(|id| new.contains_key(id) && new.get(id) == old.get(id));
+        self.0.let_go.notify_all();
+    }
+
+    /// Waits until the user has let go of the keys of every binding, also of those that started a
+    /// macro, but not longer than `timeout`: a modifier that is still down would change a simulated
+    /// shortcut. Whether they have.
     pub(super) fn wait_until_released(&self, timeout: Duration) -> bool {
         let waited = self
             .0

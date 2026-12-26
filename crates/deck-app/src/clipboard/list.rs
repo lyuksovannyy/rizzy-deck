@@ -1,6 +1,6 @@
 //! What the list shows and what is selected in it, without a window.
 
-use deck_clipboard::{Entry, EntryId, HISTORY, Kind, Search, Tab, TabId};
+use deck_clipboard::{Entry, EntryId, Found, HISTORY, Kind, Search, Tab, TabId};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -42,6 +42,16 @@ impl List {
     /// The kind that is shown, if not all are.
     pub fn kind(&self) -> Option<Kind> {
         self.search.kind
+    }
+
+    /// What finds the entries of the tab, for running it elsewhere.
+    pub fn searching(&self) -> &Search {
+        &self.search
+    }
+
+    /// Whether not all of the tab is shown.
+    pub fn is_filtered(&self) -> bool {
+        self.search.kind.is_some() || !self.search.query.trim().is_empty()
     }
 
     /// What is searched for.
@@ -110,15 +120,40 @@ impl List {
         }
     }
 
-    /// Shows this tab. The selection starts anew if it is another one.
-    pub fn show(&mut self, tab: &Tab) {
-        if self.tab != tab.id {
-            self.tab = tab.id;
+    /// Goes to another tab, whose entries follow with [`Self::take`]. The selection starts anew.
+    pub fn set_tab(&mut self, tab: TabId) {
+        if self.tab != tab {
+            self.tab = tab;
             self.forget();
         }
+    }
+
+    /// Searches for something else; as [`Self::set_tab`].
+    pub fn set_query(&mut self, query: &str) {
+        if self.search.query != query {
+            query.clone_into(&mut self.search.query);
+            self.forget();
+        }
+    }
+
+    /// Wants entries of one kind, or all of them; as [`Self::set_tab`].
+    pub fn set_kind(&mut self, kind: Option<Kind>) {
+        if self.search.kind != kind {
+            self.search.kind = kind;
+            self.forget();
+        }
+    }
+
+    /// Shows this tab.
+    pub fn show(&mut self, tab: &Tab) {
+        self.set_tab(tab.id);
+        self.take(self.search.run(tab));
+    }
+
+    /// Shows what [`Self::searching`] found.
+    pub fn take(&mut self, found: Found) {
         let kept = (self.is_chosen).then(|| self.entry().map(|entry| entry.id));
         let kept = kept.flatten();
-        let found = self.search.run(tab);
         self.pinned = found.pinned.len();
         self.rows = found.pinned;
         self.rows.extend(found.entries);
@@ -160,24 +195,6 @@ impl List {
         } else {
             self.pinned
         }
-    }
-
-    /// Searches this tab for something else.
-    pub fn search(&mut self, query: &str, tab: &Tab) {
-        if self.search.query != query {
-            query.clone_into(&mut self.search.query);
-            self.forget();
-        }
-        self.show(tab);
-    }
-
-    /// Shows one kind of this tab, or all of them.
-    pub fn filter(&mut self, kind: Option<Kind>, tab: &Tab) {
-        if self.search.kind != kind {
-            self.search.kind = kind;
-            self.forget();
-        }
-        self.show(tab);
     }
 
     fn forget(&mut self) {
@@ -339,7 +356,8 @@ mod tests {
         let (_folder, engine, ids) = engine(&["pinned word", "word", "other"]);
         engine.set_pinned(&ids[..1], true);
         let mut list = list(&engine);
-        list.search("word", &engine.snapshot().tabs[0]);
+        list.set_query("word");
+        list.show(&engine.snapshot().tabs[0]);
         assert_eq!(texts(list.rows()), ["pinned word", "word"]);
         assert_eq!(list.current(), 0);
         assert_eq!(list.lines()[2], Line::Header("Results"));
@@ -383,7 +401,8 @@ mod tests {
         assert_eq!(list.current(), 0);
         list.move_by(50, false);
         assert_eq!(list.current(), 1);
-        list.search("nothing like that", &engine.snapshot().tabs[0]);
+        list.set_query("nothing like that");
+        list.show(&engine.snapshot().tabs[0]);
         assert!(list.targets().is_empty() && list.lines().is_empty());
         list.move_by(1, false);
         list.extend_to(3);

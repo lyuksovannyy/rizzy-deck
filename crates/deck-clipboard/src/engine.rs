@@ -149,6 +149,23 @@ impl Snapshot {
     }
 }
 
+/// A decoded image.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pixels {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// Red, green, blue and opacity of each pixel, the rows from the top.
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pixels({} x {})", self.width, self.height)
+    }
+}
+
 struct State {
     history: History,
     config: Config,
@@ -451,6 +468,28 @@ impl Engine {
         let image = (entry.formats.iter()).find(|format| format.mime.starts_with("image/"));
         let blob = image.and_then(|format| format.blob.as_ref());
         blob.map(|blob| self.shared.blobs.read(blob)).transpose()
+    }
+
+    /// Decodes an image and makes it this large. `None` for an entry without one.
+    pub fn scaled_image(&self, entry: &Entry, width: u32, height: u32) -> Result<Option<Pixels>> {
+        let Some(data) = self.image(entry)? else {
+            return Ok(None);
+        };
+        let image = image::ImageReader::new(std::io::Cursor::new(&*data))
+            .with_guessed_format()
+            .map_err(ClipboardError::Content)?
+            .decode()
+            .map_err(|error| ClipboardError::Content(std::io::Error::other(error)))?;
+        let image = match (image.width(), image.height()) == (width, height) {
+            true => image,
+            false => image.thumbnail_exact(width.max(1), height.max(1)),
+        };
+        let image = image.into_rgba8();
+        Ok(Some(Pixels {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        }))
     }
 
     fn entry(&self, id: EntryId) -> Result<Arc<Entry>> {

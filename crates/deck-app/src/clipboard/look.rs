@@ -30,6 +30,11 @@ pub fn plural(kind: Kind) -> &'static str {
     }
 }
 
+/// What the filter shows.
+pub fn kinds(kind: Option<Kind>) -> &'static str {
+    kind.map_or("All kinds", plural)
+}
+
 /// What an entry holds, in one line.
 pub fn content_line(entry: &Entry) -> String {
     match entry.kind {
@@ -106,6 +111,41 @@ pub fn ago(then: u64, now: u64) -> String {
     }
 }
 
+/// Terminals and code editors by the names that entries have for them.
+const CODING: [&str; 21] = [
+    "alacritty", "code", "codium", "emacs", "foot", "ghostty", "gnome terminal", "intellij",
+    "jetbrains", "kitty", "konsole", "neovide", "ptyxis", "sublime text", "terminal", "vim",
+    "vscode", "vscodium", "wezterm", "yakuake", "zed",
+];
+
+/// Whether a text reads better in a font whose letters are all as wide: code, commands, and what
+/// comes from a terminal.
+pub fn is_code(text: &str, app: Option<&str>) -> bool {
+    let text = text.trim_end();
+    let app = app.unwrap_or_default().to_lowercase();
+    if CODING.iter().any(|name| app == *name) {
+        return true;
+    }
+    let is_pair = |open, close| text.trim_start().starts_with(open) && text.ends_with(close);
+    if is_pair('{', '}') || is_pair('[', ']') {
+        return true;
+    }
+    let lines: Vec<_> = (text.lines().take(100))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let is_coded = |line: &&&str| {
+        let line = line.trim_end();
+        line.starts_with("    ")
+            || line.starts_with('\t')
+            || line.ends_with(['{', '}', ';', '\\'])
+            || line.ends_with("=>")
+            || line.contains("();")
+            || line.contains("</")
+    };
+    let coded = lines.iter().filter(is_coded).count();
+    lines.len() > 1 && coded * 2 >= lines.len()
+}
+
 /// How much something takes.
 pub fn bytes(size: u64) -> String {
     let scaled = |unit: f64, name: &str| {
@@ -143,6 +183,26 @@ mod tests {
         assert!(long.chars().count() <= ROW_TEXT + 2, "{}", long.len());
         assert!(long.ends_with('…'));
         assert!(one_line(&"ä".repeat(5000)).chars().count() <= ROW_TEXT + 2);
+    }
+
+    #[test]
+    fn code_is_told_from_prose() {
+        for (text, app) in [
+            ("fn main() {\n    println!();\n}", None),
+            ("{\"a\": 1}", Some("Kate")),
+            ("ls -l", Some("Konsole")),
+            ("<ul>\n  <li>a</li>\n</ul>", None),
+        ] {
+            assert!(is_code(text, app), "{text}");
+        }
+        for (text, app) in [
+            ("Ana Meyer\n12 Harbour Street\n20457 Hamburg", Some("Kate")),
+            ("Notes\n  - one\n  - two", None),
+            ("one line;", None),
+            ("", None),
+        ] {
+            assert!(!is_code(text, app), "{text}");
+        }
     }
 
     #[test]

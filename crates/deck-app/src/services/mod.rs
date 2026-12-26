@@ -54,8 +54,8 @@ pub use camera::{
     CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
 };
 pub use clipboard::{
-    CATEGORY as CLIPBOARD_CATEGORY, Clipboard, ClipboardSettings, Form, OPEN_HISTORY, PAUSES,
-    deliver_entries, deliver_place, describe_pause, history_shortcut,
+    CATEGORY as CLIPBOARD_CATEGORY, Clipboard, ClipboardSettings, ForgetAfter, Form, OPEN_HISTORY,
+    PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
 };
 pub(crate) use deck_core::text::sentence;
 pub use deliver::{Delivery, deliver};

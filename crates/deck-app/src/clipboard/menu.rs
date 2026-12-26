@@ -4,7 +4,7 @@
 use super::Mode;
 use crate::keys;
 use crate::services::{Delivery, Form, PAUSES};
-use deck_clipboard::{Entry, EntryId, Kind, TabId, Transform};
+use deck_clipboard::{Entry, EntryId, Kind, Notation, TabId, Transform};
 use deck_core::shortcut::Shortcut;
 use gpui_kit::SharedString;
 use std::sync::Arc;
@@ -41,6 +41,10 @@ pub enum Act {
     },
     /// Removes them.
     Remove,
+    /// Moves the text of the preview by a page, up or down.
+    ScrollPreview(isize),
+    /// Shows entries of one kind, or of all.
+    Filter(Option<Kind>),
     /// Records nothing for a while.
     Pause(Option<Duration>),
     /// Records again.
@@ -67,6 +71,8 @@ pub enum Level {
     MoveTo,
     /// The tabs to copy to.
     CopyTo,
+    /// The kinds to show.
+    Kinds,
     /// How long to pause.
     Pause,
     /// The question before everything goes.
@@ -84,6 +90,10 @@ pub struct Item {
     pub shortcut: Option<Shortcut>,
     /// Whether something is lost.
     pub is_destructive: bool,
+    /// Whether it is how things are now.
+    pub is_chosen: bool,
+    /// Whether a line sets it apart from the one before.
+    pub starts_group: bool,
 }
 
 impl Item {
@@ -93,6 +103,8 @@ impl Item {
             title: title.into(),
             shortcut: (!keys.is_empty()).then(|| keys::parse(keys)).flatten(),
             is_destructive: false,
+            is_chosen: false,
+            starts_group: false,
         }
     }
 
@@ -118,6 +130,10 @@ pub struct Situation<'a> {
     pub tab: TabId,
     /// All tabs with their names.
     pub tabs: &'a [(TabId, SharedString)],
+    /// The kind that is shown, if not all are.
+    pub kind: Option<Kind>,
+    /// Whether the preview shows a part of the text only.
+    pub scrolls: bool,
     /// Whether recording is paused.
     pub is_paused: bool,
     /// Whether there is something to clear.
@@ -149,6 +165,15 @@ impl Situation<'_> {
             Level::Forms => self.forms(),
             Level::MoveTo => self.places(false),
             Level::CopyTo => self.places(true),
+            Level::Kinds => {
+                let kinds = Kind::ALL.map(Some);
+                let kinds = std::iter::once(None).chain(kinds);
+                let item = |kind: Option<Kind>| Item {
+                    is_chosen: kind == self.kind,
+                    ..Item::new(Act::Filter(kind), super::look::kinds(kind), "")
+                };
+                kinds.map(item).collect()
+            }
             Level::Pause => {
                 let item = |(title, time)| Item::new(Act::Pause(time), title, "");
                 PAUSES.map(item).into()
@@ -171,6 +196,7 @@ impl Situation<'_> {
             Level::Forms => format!("{} as", verb_of(self.delivery)).into(),
             Level::MoveTo => "Move to".into(),
             Level::CopyTo => "Copy to".into(),
+            Level::Kinds => "Show".into(),
             Level::Pause => "Pause recording".into(),
             Level::Clear => {
                 let name = self.tabs.iter().find(|(id, _)| *id == self.tab);
@@ -185,7 +211,10 @@ impl Situation<'_> {
     }
 
     fn main(&self) -> Vec<Item> {
-        let mut items = Vec::new();
+        let mut items: Vec<Item> = Vec::new();
+        // The places where the groups start: handing over, changing, organizing, removing, and the
+        // history as a whole.
+        let mut starts = Vec::new();
         // Several images have no form in which they are one thing.
         if let [_] | [_, _, ..] = self.targets
             && (self.targets.len() == 1 || self.has_text())
@@ -209,6 +238,7 @@ impl Situation<'_> {
                 items.push(Item::new(Act::Go(Level::Forms), title, "Mod+L"));
             }
         }
+        starts.push(items.len());
         if let [entry] = self.targets {
             if entry.kind == Kind::Link {
                 items.push(Item::new(Act::OpenLink, "Open in Browser", "Mod+O"));
@@ -221,7 +251,13 @@ impl Situation<'_> {
                 false => "Edit Note",
             };
             items.push(Item::new(Act::EditNote(entry.id), title, "Mod+T"));
+            if self.scrolls {
+                let scroll = |by, title, keys| Item::new(Act::ScrollPreview(by), title, keys);
+                items.push(scroll(1, "Scroll Preview Down", "Alt+PageDown"));
+                items.push(scroll(-1, "Scroll Preview Up", "Alt+PageUp"));
+            }
         }
+        starts.push(items.len());
         if !self.targets.is_empty() {
             let title = if self.are_pinned { "Unpin" } else { "Pin" };
             items.push(Item::new(Act::Pin(!self.are_pinned), title, "Mod+P"));
@@ -235,8 +271,12 @@ impl Situation<'_> {
             let go = |level, title, keys| Item::new(Act::Go(level), title, keys);
             items.push(go(Level::MoveTo, "Move to Tab\u{2026}", "Mod+Shift+M"));
             items.push(go(Level::CopyTo, "Copy to Tab\u{2026}", "Mod+Shift+D"));
+            starts.push(items.len());
             items.push(Item::new(Act::Remove, "Remove", "Delete").destructive());
         }
+        starts.push(items.len());
+        let kinds = Act::Go(Level::Kinds);
+        items.push(Item::new(kinds, "Filter by Kind\u{2026}", "Mod+Shift+F"));
         items.push(match self.is_paused {
             true => Item::new(Act::Resume, "Resume Recording", "Mod+Shift+P"),
             false => Item::new(
@@ -253,13 +293,31 @@ impl Situation<'_> {
             let clear = Item::new(Act::Go(Level::Clear), "Clear\u{2026}", "Mod+Shift+Delete");
             items.push(clear.destructive());
         }
+        for start in starts.into_iter().filter(|start| *start > 0) {
+            items[start].starts_group = true;
+        }
         items
     }
 
     fn forms(&self) -> Vec<Item> {
         let item = |form, title| Item::new(Act::Deliver(form, self.delivery), title, "");
-        let plain = item(Form::PlainText, "Plain Text");
-        let changed = Transform::ALL.map(|it| item(Form::Changed(it), it.name()));
+        let is_color = |entry: &Arc<Entry>| entry.color.is_some();
+        if self.targets.iter().all(is_color) {
+            let color = match self.targets {
+                [entry] => entry.color,
+                _ => None,
+            };
+            let item = |notation: Notation| {
+                let title = match color {
+                    Some(color) => format!("{}: {}", notation.name(), color.write(notation)),
+                    None => notation.name().to_owned(),
+                };
+                item(Form::Color(notation), title)
+            };
+            return Notation::ALL.map(item).into();
+        }
+        let plain = item(Form::PlainText, "Plain Text".to_owned());
+        let changed = Transform::ALL.map(|it| item(Form::Changed(it), it.name().to_owned()));
         std::iter::once(plain).chain(changed).collect()
     }
 
@@ -317,6 +375,8 @@ mod tests {
             delivery: Delivery::CopyAndPaste,
             tab: HISTORY,
             tabs: &[],
+            kind: None,
+            scrolls: false,
             is_paused: false,
             is_empty: false,
         }
@@ -331,6 +391,7 @@ mod tests {
         let link = entries(vec![Content::text("https://example.com")]);
         let mut situation = situation(&link);
         situation.are_pinned = true;
+        situation.scrolls = true;
         let items = situation.items(Level::Main);
         let keys: Vec<_> = items.iter().filter_map(|item| item.shortcut).collect();
         assert_eq!(keys.len(), items.len(), "each has keys");
@@ -355,7 +416,34 @@ mod tests {
         let mixed = situation(&entries).items(Level::Main);
         assert_eq!(titles(&mixed)[0], "Pin");
         let nothing = situation(&[]).items(Level::Main);
-        assert_eq!(titles(&nothing)[0], "Pause Recording…");
+        assert_eq!(titles(&nothing)[..2], ["Filter by Kind…", "Pause Recording…"]);
+        assert!(!nothing[0].starts_group);
+    }
+
+    #[test]
+    fn a_color_is_pasted_in_the_ways_that_it_is_written() {
+        let colors = entries(vec![Content::text("rgba(17, 17, 19, 0.5)")]);
+        let forms = situation(&colors).items(Level::Forms);
+        assert_eq!(
+            titles(&forms),
+            [
+                "HEX: #11111380",
+                "RGB: rgba(17, 17, 19, 0.5)",
+                "HSL: hsla(240, 6%, 7%, 0.5)"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_kind_that_is_shown_is_marked() {
+        let shown = Situation {
+            kind: Some(Kind::Link),
+            ..situation(&[])
+        };
+        let kinds = shown.items(Level::Kinds);
+        assert_eq!(titles(&kinds)[..3], ["All kinds", "Text", "Links"]);
+        let chosen = kinds.iter().position(|item| item.is_chosen);
+        assert_eq!(chosen, Some(2));
     }
 
     #[test]

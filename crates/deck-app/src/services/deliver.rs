@@ -8,6 +8,7 @@ use super::{Clipboard, Input, Level, Notice, Notifier, Services, Shortcuts};
 use crate::shell::APP_ID;
 use deck_clipboard::backend::Backend;
 use deck_clipboard::content::Content;
+use deck_core::flume::{self, Sender};
 use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::Platform;
 use deck_core::settings::SettingKind;
@@ -80,33 +81,72 @@ impl Delivery {
     }
 }
 
-/// Whether the user was told that pasting does not work here. Once in a run is enough.
-#[derive(Clone, Default)]
-struct Told(Arc<AtomicBool>);
+/// Something to deliver: what makes it, on the thread that delivers, and how.
+type Parcel = (
+    Box<dyn FnOnce() -> Result<Content, String> + Send>,
+    Delivery,
+);
 
-impl Global for Told {}
+/// The way to the thread that delivers. There is one, because a delivery that starts before the last
+/// one has brought the old content back would take that one's content for the old one.
+struct Post(Sender<Parcel>);
+
+impl Global for Post {}
+
+impl Post {
+    fn open(courier: Courier) -> std::io::Result<Self> {
+        let (parcels, waiting) = flume::unbounded::<Parcel>();
+        // Ends when the application drops the post.
+        std::thread::Builder::new()
+            .name("deliver".to_owned())
+            .spawn(move || {
+                for (make, delivery) in waiting {
+                    match make() {
+                        Ok(content) => courier.deliver(&content, delivery),
+                        Err(error) => courier.notify.error("Nothing was copied", error),
+                    }
+                }
+            })?;
+        Ok(Self(parcels))
+    }
+
+    fn send(&self, make: impl FnOnce() -> Result<Content, String> + Send + 'static, how: Delivery) {
+        if self.0.send((Box::new(make), how)).is_err() {
+            log::error!("the thread that delivers is gone");
+        }
+    }
+}
 
 /// Delivers `content` to the application that has the focus once our own windows have given it back,
-/// so close them first. Returns at once.
+/// so close them first. Returns at once. Deliveries come one after the other.
 ///
 /// Where pasting is impossible, the content is copied, and the user is told so once.
 pub fn deliver(content: impl Into<Content>, delivery: Delivery, cx: &mut App) {
-    let services = Services::global(cx);
-    let courier = Courier {
-        input: services.input.clone(),
-        clipboard: services.clipboard.clone(),
-        shortcuts: services.shortcuts.clone(),
-        notify: services.notify.clone(),
-        told: cx.try_global::<Told>().cloned().unwrap_or_default(),
-    };
-    cx.set_global(courier.told.clone());
     let content = content.into();
-    let spawned = super::spawn("deliver", move || courier.deliver(&content, delivery));
-    if let Err(error) = spawned {
-        Services::global(cx)
-            .notify
-            .error("Nothing was copied", error);
+    deliver_made(move || Ok(content), delivery, cx);
+}
+
+/// [`deliver`] for content that takes a while to make, such as reading it from the disk.
+pub(super) fn deliver_made(
+    make: impl FnOnce() -> Result<Content, String> + Send + 'static,
+    delivery: Delivery,
+    cx: &mut App,
+) {
+    if !cx.has_global::<Post>() {
+        let services = Services::global(cx);
+        let courier = Courier {
+            input: services.input.clone(),
+            clipboard: services.clipboard.clone(),
+            shortcuts: services.shortcuts.clone(),
+            notify: services.notify.clone(),
+            told: AtomicBool::new(false),
+        };
+        match Post::open(courier) {
+            Ok(post) => cx.set_global(post),
+            Err(error) => return services.notify.error("Nothing was copied", error),
+        }
     }
+    cx.global::<Post>().send(make, delivery);
 }
 
 /// What the thread that delivers works with.
@@ -115,7 +155,8 @@ struct Courier {
     clipboard: Clipboard,
     shortcuts: Shortcuts,
     notify: Notifier,
-    told: Told,
+    /// Whether the user was told that pasting does not work here. Once in a run is enough.
+    told: AtomicBool,
 }
 
 impl Courier {
@@ -134,9 +175,8 @@ impl Courier {
 
     fn copy(&self, content: &Content) -> Result<(), String> {
         if let Ok(backend) = self.clipboard.backend() {
-            return backend
-                .set(content, false)
-                .map_err(|error| error.to_string());
+            let set = backend.set(content, false);
+            return set.map(|_| ()).map_err(|error| error.to_string());
         }
         // Without access to the clipboard from the background there is still the way for texts.
         let text = content.plain_text().ok_or(
@@ -148,7 +188,7 @@ impl Courier {
     /// Copies because pasting does not work, and says so the first time.
     fn copy_instead(&self, content: &Content, why: &str) -> Result<(), String> {
         self.copy(content)?;
-        if !self.told.0.swap(true, Ordering::Relaxed) {
+        if !self.told.swap(true, Ordering::Relaxed) {
             let body = format!(
                 "It is on the clipboard: press {} where you want it. {}",
                 paste_keys(false),
@@ -206,15 +246,17 @@ impl Courier {
         delivery: Delivery,
         backend: &dyn Backend,
     ) -> Result<(), String> {
-        let restores = delivery == Delivery::Paste;
-        let old = match restores {
-            // Without the old content there is nothing to bring back, and the new one stays.
-            true => backend.current().ok(),
-            false => None,
+        // `None` if the new content is to stay.
+        let old = (delivery == Delivery::Paste).then(|| backend.current());
+        // What was not read whole cannot be brought back: better the new content than half of the
+        // old one, or nothing.
+        let (old, is_lost) = match old {
+            Some(Ok(old)) if old.is_whole() => (Some(old), false),
+            Some(_) => (None, true),
+            None => (None, false),
         };
-        let passing = old.is_some();
-        backend
-            .set(content, passing)
+        let put = backend
+            .set(content, old.is_some())
             .map_err(|error| error.to_string())?;
         std::thread::sleep(MANAGER_PAUSE);
 
@@ -228,6 +270,11 @@ impl Courier {
             // It has to be there for the user to paste, and not as something that passes.
             return self.copy_instead(content, &error.to_string());
         }
+        if is_lost {
+            let body = "What was on it cannot be copied whole, so what you pasted stays there.";
+            let notice = Notice::new(Level::Info, "The clipboard was not brought back", body);
+            self.notify.show(notice.with_tag("deliver-lost"));
+        }
         let Some(old) = old else {
             return Ok(());
         };
@@ -236,7 +283,7 @@ impl Courier {
         }
         std::thread::sleep(AFTER_PASTE);
         // What was copied meanwhile is newer than the old content.
-        if backend.is_ours() {
+        if backend.has(put) {
             backend
                 .set(&old.content, old.sensitive)
                 .map_err(|error| error.to_string())?;
@@ -300,7 +347,7 @@ mod tests {
             clipboard: app.services.clipboard.clone(),
             shortcuts: app.services.shortcuts.clone(),
             notify: app.services.notify.clone(),
-            told: Told::default(),
+            told: AtomicBool::new(false),
         }
     }
 
@@ -359,6 +406,59 @@ mod tests {
         assert_eq!(app.clipboard.paste(), old);
         let passing: Vec<bool> = app.clipboard.puts().iter().map(|put| put.passing).collect();
         assert_eq!(passing, [true, false]);
+    }
+
+    #[test]
+    fn deliveries_that_overlap_paste_what_they_were_given() {
+        let (_folder, app) = start();
+        app.clipboard.copy(Content::text("mine"));
+        let post = Post::open(courier(&app)).unwrap();
+        // An application that reads the clipboard some time after each Ctrl+V.
+        let (typed, clipboard) = (app.typed.clone(), app.clipboard.clone());
+        let application = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut pasted = Vec::new();
+            while pasted.len() < 3 && Instant::now() < until {
+                let events = typed.take();
+                if events.contains(&SimulatedEvent::Key(Key::V, true)) {
+                    std::thread::sleep(Duration::from_millis(40));
+                    pasted.push(clipboard.paste().plain_text().unwrap_or_default());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            pasted
+        });
+        post.send(|| Ok(Content::text("one")), Delivery::Paste);
+        std::thread::sleep(Duration::from_millis(150));
+        post.send(|| Ok(Content::text("two")), Delivery::Paste);
+        post.send(|| Ok(Content::text("three")), Delivery::Paste);
+        assert_eq!(application.join().unwrap(), ["one", "two", "three"]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while app.clipboard.puts().len() < 6 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.clipboard.paste(), Content::text("mine"));
+    }
+
+    #[test]
+    fn a_clipboard_that_was_not_read_whole_is_not_replaced_by_a_part_of_it() {
+        let (_folder, app) = start();
+        for old in [Content::new(), Content::text("a table")] {
+            app.clipboard.copy(old);
+            app.clipboard.hold_back(&["application/x-a-table"]);
+            notices(&app);
+            courier(&app).deliver(&Content::text("new"), Delivery::Paste);
+            assert!(pressed(&app).contains(&Key::V));
+            assert_eq!(app.clipboard.paste(), Content::text("new"));
+            assert!(!app.clipboard.puts().last().unwrap().passing);
+            assert_eq!(notices(&app), 1);
+        }
+        // Another spelling of a format that was read is no loss.
+        app.clipboard.copy(Content::text("old"));
+        app.clipboard.hold_back(&["STRING"]);
+        courier(&app).deliver(&Content::text("new"), Delivery::Paste);
+        assert_eq!(app.clipboard.paste(), Content::text("old"));
     }
 
     #[test]
@@ -445,6 +545,45 @@ mod tests {
             app.keys.release(binding);
         });
         assert!(pressed(&app).contains(&Key::V));
+    }
+
+    #[test]
+    fn keys_of_a_macro_are_waited_for_and_gone_bindings_are_not() {
+        let (_folder, app) = start();
+        let shortcuts = &app.services.shortcuts;
+        let owner = shortcuts.owner("macros-test");
+        let is_bound = |id: &'static str| {
+            (app.keys).wait_for(move |bound| bound.iter().any(|spec| spec.id == id))
+        };
+        let until_held = |held: bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while shortcuts.wait_until_released(Duration::ZERO) == held {
+                assert!(Instant::now() < until, "{held}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        owner
+            .register("a", "Ctrl+Alt+F9".parse().unwrap(), "A")
+            .unwrap();
+        owner.register("b", "F10".parse().unwrap(), "B").unwrap();
+        assert!(is_bound("macros-test:a") && is_bound("macros-test:b"));
+        app.keys.press("macros-test:a");
+        until_held(true);
+        app.keys.release("macros-test:a");
+        until_held(false);
+
+        // The key alone changes no shortcut.
+        app.keys.press("macros-test:b");
+        assert_eq!(owner.events().iter().take(3).count(), 3);
+        assert!(shortcuts.wait_until_released(Duration::ZERO));
+
+        // It gets other keys while it is down, and the release is never reported.
+        app.keys.press("macros-test:a");
+        until_held(true);
+        owner
+            .register("a", "Ctrl+Alt+F11".parse().unwrap(), "A")
+            .unwrap();
+        until_held(false);
     }
 
     #[test]

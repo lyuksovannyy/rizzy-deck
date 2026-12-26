@@ -134,6 +134,11 @@ fn every_format_comes_back_as_it_was() {
     assert_eq!(content(1), image);
     let picture = list[1].picture.as_ref().unwrap();
     assert_eq!((picture.width, picture.height), (1200, 300));
+    let pixels = setup.engine.scaled_image(&list[1], 600, 150);
+    let pixels = pixels.unwrap().unwrap();
+    assert_eq!((pixels.width, pixels.height), (600, 150));
+    assert_eq!(pixels.rgba[..4], [200, 30, 40, 255]);
+    assert_eq!(setup.engine.scaled_image(&list[2], 1, 1).unwrap(), None);
     let thumbnail = setup.engine.thumbnail(&list[1]).unwrap().unwrap();
     let thumbnail = image::load_from_memory(&thumbnail).unwrap();
     assert_eq!((thumbnail.width(), thumbnail.height()), (640, 160));

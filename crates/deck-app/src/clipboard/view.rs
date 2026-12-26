@@ -1,9 +1,11 @@
 //! The list with its preview, its actions and its small editors; see [`HistoryView`].
 
 use super::list::{Line, List};
-use super::look::{ago, bytes, content_line, icon_of, now, plural, title_of};
+use super::look::{ago, bytes, content_line, icon_of, is_code, kinds, now, plural, title_of};
 use super::menu::{Act, Item, Level, Situation};
-use super::preview::{Preview, Shown};
+use super::preview::{
+    CODE, FullImage, PADDING, Preview, Shown, decode, outline_of, wanted_width,
+};
 use crate::services::{
     ClipboardSettings, Delivery, Form, Request, ServiceId, Services, deliver_entries,
     describe_pause, sentence,
@@ -12,18 +14,19 @@ use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, Named as _, ROW_INSET, Removed, SectionHeader,
-    Segmented, Unavailable, UndoBar, icon,
+    Unavailable, edge_fades, icon, step,
 };
 use crate::{bridge, keys, mod_key};
 use deck_clipboard::{
-    ClipboardError, Engine, Entry, EntryId, Event, HISTORY, Kind, Snapshot, Status, Tab, TabId,
-    highlight,
+    ClipboardError, Engine, Entry, EntryId, Event, Found, HISTORY, Kind, Snapshot, Status, Tab, TabId,
+    excerpt, highlight, highlight_note,
 };
+use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
 };
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -31,9 +34,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 actions!(
     clipboard_history,
@@ -70,13 +74,17 @@ actions!(
         FocusSearch,
         /// Shows the next kind of entry.
         NextKind,
+        /// Shows the previous kind of entry.
+        PreviousKind,
     ]
 );
 
 /// Around the search field and the list.
 const LIST_CONTEXT: &str = "ClipboardList";
-/// There as well, in the popup only.
+/// There and around the actions as well, in the popup only.
 const POPUP_CONTEXT: &str = "ClipboardPopup";
+/// The same in the page, where Ctrl+K opens the palette as everywhere in the main window.
+const PAGE_CONTEXT: &str = "ClipboardPage";
 /// Around the actions.
 const MENU_CONTEXT: &str = "ClipboardMenu";
 /// Around the editor.
@@ -85,21 +93,31 @@ const EDITOR_CONTEXT: &str = "ClipboardEditor";
 const CONTEXT: &str = "ClipboardHistory";
 
 const SEARCH_HEIGHT: f32 = 52.0;
+const TABS_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 40.0;
 const LIST_WIDTH: f32 = 380.0;
-const ROW_HEIGHT: f32 = 50.0;
+const ROW_HEIGHT: f32 = 48.0;
+/// The icon, the picture or the color at the start of a row.
+const TILE: f32 = 28.0;
+/// The most of a tab's name that is shown.
+const TAB_NAME: f32 = 160.0;
 const ACTION_HEIGHT: f32 = 32.0;
 const ACTIONS_WIDTH: f32 = 320.0;
 /// The space around the list and between its sections.
 const LIST_PADDING: f32 = 8.0;
 /// Below this width, in design pixels, there is no preview beside the list.
 const WIDE: f32 = 660.0;
-/// Below this width the kinds go below the search field.
-const KINDS_BESIDE: f32 = 700.0;
 /// How many entries the page keys pass.
 const PAGE: isize = 8;
 /// How long an entry waits for the modifiers of the keys that picked it. See [`Picked`].
 const LET_GO: Duration = Duration::from_secs(1);
+/// How long the selection has to rest before a large image is decoded, so that going through the list
+/// decodes only the one that the user stops at.
+const REST: Duration = Duration::from_millis(80);
+/// How long after a letter the next one still belongs to the same word, in the list of actions.
+const WORD: Duration = Duration::from_secs(1);
+/// A tab with more entries than this is searched in the background.
+const MANY: usize = 3000;
 /// How many entries have a key of their own in the popup.
 const QUICK: usize = 9;
 
@@ -120,16 +138,29 @@ pub(super) fn bind_keys(cx: &mut App) {
             KeyBinding::new("pagedown", PageDown, context),
             KeyBinding::new("pageup", PageUp, context),
             KeyBinding::new("enter", Confirm, context),
-            KeyBinding::new(mod_key!("k"), ToggleActions, context),
             KeyBinding::new("escape", Back, context),
         ]);
+    }
+    for context in &within(LIST_CONTEXT) {
+        let context = Some(context.as_str());
+        bindings.extend([
+            KeyBinding::new(mod_key!("i"), NextKind, context),
+            KeyBinding::new(mod_key!("shift-i"), PreviousKind, context),
+        ]);
+    }
+    for context in &within(PAGE_CONTEXT) {
+        bindings.push(KeyBinding::new(
+            mod_key!("."),
+            ToggleActions,
+            Some(context.as_str()),
+        ));
     }
     for context in &within(POPUP_CONTEXT) {
         let context = Some(context.as_str());
         bindings.extend([
             KeyBinding::new("tab", NextTab, context),
             KeyBinding::new("shift-tab", PreviousTab, context),
-            KeyBinding::new(mod_key!("f"), NextKind, context),
+            KeyBinding::new(mod_key!("k"), ToggleActions, context),
         ]);
     }
     for context in &within(EDITOR_CONTEXT) {
@@ -156,6 +187,23 @@ pub enum Mode {
     Popup,
     /// In the main window. There is no application to paste into, so an entry is copied.
     Page,
+}
+
+impl Mode {
+    /// The keys that open the actions.
+    fn actions_keys(self) -> &'static str {
+        match self {
+            Self::Popup => "Mod+K",
+            Self::Page => "Mod+.",
+        }
+    }
+
+    fn context(self) -> &'static str {
+        match self {
+            Self::Popup => POPUP_CONTEXT,
+            Self::Page => PAGE_CONTEXT,
+        }
+    }
 }
 
 /// What the window around the list needs to know.
@@ -191,11 +239,20 @@ impl Subject {
     fn is_long(&self) -> bool {
         matches!(self, Self::Text(_))
     }
+
+    /// The keys that save it. Enter makes a new line in a long text.
+    fn save_keys(&self) -> &'static str {
+        if self.is_long() { "Mod+Enter" } else { "Enter" }
+    }
 }
 
 struct Editor {
     subject: Subject,
     field: Entity<TextareaState>,
+    /// The text is code.
+    is_code: bool,
+    /// What saving loses.
+    warning: Option<&'static str>,
     error: Option<SharedString>,
     _events: Subscription,
 }
@@ -214,6 +271,12 @@ struct Picked {
     delivery: Delivery,
     /// Gives up waiting.
     _patience: Option<Task<()>>,
+}
+
+/// Letters that were typed one after another in the list of actions, to find one.
+struct Typed {
+    letters: String,
+    at: Instant,
 }
 
 /// A line in the footer about the last action.
@@ -244,10 +307,20 @@ pub struct HistoryView {
     menu: Option<Menu>,
     menu_focus: FocusHandle,
     menu_scroll: ScrollHandle,
-    /// Where the button that opens the actions was drawn last.
-    actions_button: Rc<Cell<Bounds<Pixels>>>,
+    typed: Option<Typed>,
+    /// Where the buttons that open the actions and the kinds were drawn last.
+    menu_buttons: Rc<Cell<[Bounds<Pixels>; 2]>>,
+    tabs_scroll: ScrollHandle,
+    /// Whether Ctrl is down, which picks an entry with its number.
+    is_picking: bool,
+    /// A search that runs in the background. The list shows what the last one found.
+    searching: Option<Task<()>>,
     editor: Option<Editor>,
     pub(super) preview: Option<Preview>,
+    /// The search whose hits the preview marks.
+    marked_for: String,
+    /// The image that the preview shows.
+    pub(super) full: Option<FullImage>,
     /// The pictures of the entries that were on the screen; `None` for one that cannot be read.
     pictures: HashMap<EntryId, Option<Arc<Image>>>,
     /// The ones that are being read.
@@ -288,6 +361,7 @@ impl HistoryView {
             for picture in this.pictures.drain().filter_map(|(_, picture)| picture) {
                 picture.remove_asset(cx);
             }
+            this.forget_full(cx);
         })
         .detach();
 
@@ -316,9 +390,15 @@ impl HistoryView {
             menu: None,
             menu_focus: cx.focus_handle(),
             menu_scroll: ScrollHandle::new(),
-            actions_button: Rc::default(),
+            typed: None,
+            menu_buttons: Rc::default(),
+            tabs_scroll: ScrollHandle::new(),
+            is_picking: false,
+            searching: None,
             editor: None,
             preview: None,
+            marked_for: String::new(),
+            full: None,
             pictures: HashMap::new(),
             reading: Vec::new(),
             removed: None,
@@ -392,39 +472,81 @@ impl HistoryView {
         };
         self.snapshot = engine.snapshot();
         self.status = engine.status();
-        let tab = self.snapshot.tab(self.list.tab());
-        if let Some(tab) = tab.or(self.snapshot.tabs.first()) {
-            self.list.show(tab);
+        if self.tab().is_none() {
+            self.list.set_tab(HISTORY);
         }
+        self.look_for_entries(false, cx);
+        cx.notify();
+    }
+
+    /// Shows what the search finds in the tab, and with `reveal` brings the current entry into view.
+    fn look_for_entries(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        // Whatever still runs is out of date.
+        self.searching = None;
+        let Some(tab) = self.tab() else { return };
+        let is_quick = tab.len() <= MANY || self.list.query().trim().is_empty();
+        if is_quick {
+            let found = self.list.searching().run(tab);
+            self.take_found(found, reveal, cx);
+            return;
+        }
+        let (tab, search) = (tab.clone(), self.list.searching().clone());
+        let found = cx.background_spawn(async move { search.run(&tab) });
+        self.searching = Some(cx.spawn(async move |this, cx| {
+            let found = found.await;
+            // Fails when the window was closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                this.searching = None;
+                this.take_found(found, reveal, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn take_found(&mut self, found: Found, reveal: bool, cx: &mut Context<Self>) {
+        self.list.take(found);
         self.shown(cx);
+        if reveal {
+            self.reveal();
+        }
+    }
+
+    /// Ends a search that still runs, because what it finds is about to be used.
+    fn finish_search(&mut self, cx: &mut Context<Self>) {
+        if self.searching.take().is_some()
+            && let Some(tab) = self.tab()
+        {
+            let found = self.list.searching().run(tab);
+            self.take_found(found, true, cx);
+        }
     }
 
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
         self.notice = None;
-        if let Some(tab) = self.snapshot.tab(self.list.tab()) {
-            self.list.search(query, tab);
-        }
-        self.shown(cx);
-        self.reveal();
+        self.list.set_query(query);
+        self.look_for_entries(true, cx);
     }
 
     /// Shows entries of one kind, or of all.
     pub fn filter(&mut self, kind: Option<Kind>, cx: &mut Context<Self>) {
-        if let Some(tab) = self.snapshot.tab(self.list.tab()) {
-            self.list.filter(kind, tab);
-        }
-        self.shown(cx);
-        self.reveal();
+        self.list.set_kind(kind);
+        self.look_for_entries(true, cx);
     }
 
     /// Shows another tab.
     pub fn show_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
-        if let Some(tab) = self.snapshot.tab(tab) {
-            self.list.show(tab);
-        }
+        let Some(place) = self.snapshot.tabs.iter().position(|it| it.id == tab) else {
+            return;
+        };
+        self.list.set_tab(tab);
+        self.tabs_scroll.scroll_to_item(place);
         self.notice = None;
-        self.shown(cx);
-        self.reveal();
+        self.look_for_entries(true, cx);
+    }
+
+    /// Whether an entry is pinned, in any tab.
+    pub fn has_pins(&self) -> bool {
+        self.snapshot.tabs.iter().any(|tab| !tab.pinned.is_empty())
     }
 
     /// The list has other lines, or another current entry.
@@ -448,16 +570,23 @@ impl HistoryView {
             self.preview = None;
             return;
         };
-        if (self.preview.as_ref()).is_some_and(|shown| Arc::ptr_eq(&shown.entry, entry)) {
+        let query = self.list.query().to_owned();
+        if let Some(preview) = &mut self.preview
+            && Arc::ptr_eq(&preview.entry, entry)
+        {
+            if self.marked_for != query {
+                preview.mark(&query);
+                self.marked_for = query;
+            }
             return;
         }
         let entry = entry.clone();
         let is_image = entry.kind == Kind::Image;
-        self.preview = Some(Preview {
-            entry: entry.clone(),
-            text: entry.is_whole().then(|| Ok(Shown::new(&entry.text))),
-            scroll: ScrollHandle::new(),
-        });
+        let text = entry.is_whole().then(|| Ok(Shown::new(&entry.text)));
+        let mut preview = Preview::new(entry.clone(), text);
+        preview.mark(&query);
+        self.marked_for = query;
+        self.preview = Some(preview);
         if is_image || entry.is_whole() {
             return;
         }
@@ -475,6 +604,7 @@ impl HistoryView {
                     && preview.entry.id == id
                 {
                     preview.text = Some(text);
+                    preview.mark(&this.marked_for);
                     cx.notify();
                 }
             });
@@ -518,6 +648,57 @@ impl HistoryView {
         .detach();
     }
 
+    /// Forgets the image of the preview, which the graphics card has as well.
+    fn forget_full(&mut self, cx: &mut App) {
+        for (slice, _) in self.full.take().into_iter().flat_map(|full| full.slices) {
+            cx.drop_image(slice, None);
+        }
+    }
+
+    /// Reads the image of the current entry in the size that the preview has for it.
+    fn read_full(&mut self, pane: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = self.preview.as_ref().map(|preview| preview.entry.clone());
+        let entry = entry.filter(|entry| entry.kind == Kind::Image);
+        let wanted = entry.and_then(|entry| {
+            let width = wanted_width(&entry, pane, window)?;
+            Some((entry, width))
+        });
+        let (Some((entry, width)), Some(engine)) = (wanted, self.engine.clone()) else {
+            return self.drop_full(window, cx);
+        };
+        let key = (entry.id, width);
+        if self.full.as_ref().is_some_and(|full| full.key == key) {
+            return;
+        }
+        self.drop_full(window, cx);
+        let reading = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REST).await;
+            let slices = cx
+                .background_spawn(async move { decode(&engine, &entry, width) })
+                .await;
+            // Fails when the window was closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                if let Some(full) = this.full.as_mut().filter(|full| full.key == key) {
+                    full.slices = slices;
+                    cx.notify();
+                }
+            });
+        });
+        self.full = Some(FullImage {
+            key,
+            slices: Vec::new(),
+            _reading: Some(reading),
+        });
+    }
+
+    fn drop_full(&mut self, window: &mut Window, _: &App) {
+        for (slice, _) in self.full.take().into_iter().flat_map(|full| full.slices) {
+            if let Err(error) = window.drop_image(slice) {
+                log::warn!("an image of the preview stays in memory: {error}");
+            }
+        }
+    }
+
     /// What Enter does with an entry.
     fn delivery(&self, cx: &App) -> Delivery {
         match self.mode {
@@ -542,6 +723,8 @@ impl HistoryView {
             delivery: self.delivery(cx),
             tab: self.list.tab(),
             tabs: &tabs,
+            kind: self.list.kind(),
+            scrolls: self.preview.as_ref().is_some_and(Preview::scrolls),
             is_paused: self.status.paused.is_some(),
             is_empty: self.tab().is_none_or(Tab::is_empty),
         })
@@ -562,8 +745,7 @@ impl HistoryView {
                     -1 => (selected + count - 1) % count,
                     _ => selected.saturating_add_signed(by).min(count - 1),
                 };
-                self.menu = Some(Menu { level, selected });
-                self.menu_scroll.scroll_to_item(selected);
+                self.select_action(level, selected, count);
             }
         } else {
             self.notice = None;
@@ -574,7 +756,48 @@ impl HistoryView {
         cx.notify();
     }
 
+    fn select_action(&mut self, level: Level, selected: usize, count: usize) {
+        self.menu = Some(Menu { level, selected });
+        if selected == 0 {
+            self.menu_scroll.set_offset(Point::default());
+        } else if selected + 1 == count {
+            self.menu_scroll.scroll_to_bottom();
+        } else {
+            self.menu_scroll.scroll_to_item(selected);
+        }
+    }
+
+    /// Selects the action that starts with what was typed, or that has a word which does.
+    fn type_ahead(&mut self, letter: &str, cx: &mut Context<Self>) -> bool {
+        let Some(Menu { level, selected }) = self.menu else {
+            return false;
+        };
+        let now = Instant::now();
+        let before = self.typed.take();
+        let before = before.filter(|typed| now.duration_since(typed.at) < WORD);
+        let before = before.map(|typed| typed.letters).unwrap_or_default();
+        let letters = before + &letter.to_lowercase();
+        let items = self.items(level, cx);
+        let count = items.len();
+        let is_start = |place: &usize| items[*place].title.to_lowercase().starts_with(&letters);
+        let has_word = |place: &usize| {
+            let title = items[*place].title.to_lowercase();
+            title.split(' ').any(|word| word.starts_with(&letters))
+        };
+        // The same letter again goes on to the next one.
+        let from = selected + usize::from(letters.chars().count() == 1);
+        let places = || (0..count).map(|place| (from + place) % count);
+        let found = places().find(is_start).or_else(|| places().find(has_word));
+        self.typed = Some(Typed { letters, at: now });
+        if let Some(found) = found {
+            self.select_action(level, found, count);
+            cx.notify();
+        }
+        true
+    }
+
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_search(cx);
         let (level, selected) = match &self.menu {
             Some(menu) => (menu.level, menu.selected),
             None if self.list.rows().is_empty() => return,
@@ -591,11 +814,36 @@ impl HistoryView {
     /// Carries out an action whose keys were pressed. Comes before the key bindings, because the
     /// search field has some of its own.
     fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_some() || self.editor.is_some() || !self.focus.contains_focused(window, cx)
-        {
+        if self.editor.is_some() || !self.focus.contains_focused(window, cx) {
             return;
         }
-        let Some(shortcut) = keys::shortcut_of(keystroke) else {
+        let shortcut = keys::shortcut_of(keystroke);
+        if let Some(menu) = &self.menu {
+            // The keys that the actions show work while they are shown, too. Enter is a key binding
+            // and means the selected one.
+            let act = (shortcut.filter(|_| menu.level == Level::Main))
+                .filter(|shortcut| Some(*shortcut) != keys::parse("Enter"))
+                .and_then(|keys| self.with_situation(cx, |situation| situation.with_keys(keys)));
+            let letter = (keystroke.key_char.as_deref())
+                .filter(|_| {
+                    let held = &keystroke.modifiers;
+                    !held.control && !held.alt && !held.platform
+                })
+                .filter(|letter| letter.chars().all(char::is_alphanumeric) && !letter.is_empty());
+            let is_done = match (act, letter) {
+                (Some(act), _) => {
+                    self.perform(act, window, cx);
+                    true
+                }
+                (None, Some(letter)) => self.type_ahead(letter, cx),
+                (None, None) => false,
+            };
+            if is_done {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let Some(shortcut) = shortcut else {
             return;
         };
         let is = |keys: &str| keys::parse(keys) == Some(shortcut);
@@ -614,6 +862,8 @@ impl HistoryView {
             // A button or a choice has the keyboard.
             return;
         }
+        // What the keys mean depends on what the search finds.
+        self.finish_search(cx);
         if is("Mod+A") {
             self.list.mark_all();
         } else if is("Mod+Z") {
@@ -659,9 +909,18 @@ impl HistoryView {
         };
         let targets = self.list.targets();
         let ids: Vec<_> = targets.iter().map(|entry| entry.id).collect();
-        if let Act::Go(level) = act {
-            self.open_menu(level, window, cx);
-            return;
+        match act {
+            Act::Go(level) => return self.open_menu(level, window, cx),
+            Act::ScrollPreview(pages) => {
+                if self.menu.is_some() {
+                    self.close_menu(window, cx);
+                }
+                if let Some(preview) = &self.preview {
+                    preview.scroll_by(pages, window);
+                }
+                return cx.notify();
+            }
+            _ => {}
         }
         if self.menu.is_some() {
             self.close_menu(window, cx);
@@ -710,25 +969,38 @@ impl HistoryView {
                 }
             }
             Act::EditText(id) => {
-                let entry = targets.iter().find(|entry| entry.id == id);
-                match entry.map(|entry| engine.text_of(entry)) {
-                    Some(Ok(text)) => self.edit(Subject::Text(id), text, window, cx),
-                    Some(Err(error)) => self.fail(&error),
-                    None => {}
+                let Some(entry) = targets.into_iter().find(|entry| entry.id == id) else {
+                    return;
+                };
+                if entry.is_whole() {
+                    let text = entry.text.clone();
+                    return self.edit_text(&entry, text, window, cx);
                 }
+                let reading = entry.clone();
+                let text = cx.background_spawn(async move { engine.text_of(&reading) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let text = text.await;
+                    // Fails when the window was closed meanwhile.
+                    let _ = this.update_in(cx, |this, window, cx| match text {
+                        Ok(text) => this.edit_text(&entry, text, window, cx),
+                        Err(error) => {
+                            this.fail(&error);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             }
             Act::EditNote(id) => {
                 let entry = targets.iter().find(|entry| entry.id == id);
                 let note = entry.map(|entry| entry.note.clone()).unwrap_or_default();
                 self.edit(Subject::Note(id), note, window, cx);
             }
-            Act::Merge => match engine.merge(&ids, "\n") {
-                Ok(_) => {
-                    self.list.unmark();
-                    self.notice = done("Merged into a new entry");
-                }
-                Err(error) => self.fail(&error),
-            },
+            Act::Merge => {
+                self.list.unmark();
+                let merge = move || engine.merge(&ids, "\n").map(|_| ());
+                self.work(merge, Some("Merged into a new entry"), cx);
+            }
             Act::PutIn { tab, copy } => match engine.put_in(&ids, tab, copy) {
                 Ok(()) => {
                     let name = self.snapshot.tab(tab).map(|tab| tab.name.as_str());
@@ -752,26 +1024,44 @@ impl HistoryView {
                     })
                 });
             }
-            Act::Pause(time) => match engine.pause(time) {
-                Ok(()) => {}
-                Err(error) => self.fail(&error),
-            },
-            Act::Resume => match engine.resume() {
-                Ok(()) => {}
-                Err(error) => self.fail(&error),
-            },
+            Act::Filter(kind) => self.filter(kind, cx),
+            Act::Pause(time) => self.work(move || engine.pause(time), None, cx),
+            Act::Resume => self.work(move || engine.resume(), None, cx),
             Act::Clear { pinned } => {
                 self.removed = None;
-                engine.clear(Some(self.list.tab()), pinned);
-                self.notice = done("Cleared");
+                let (clipboard, tab) = (Services::global(cx).clipboard.clone(), self.list.tab());
+                let clear = move || clipboard.clear(Some(tab), pinned);
+                self.work(clear, Some("Cleared"), cx);
             }
             Act::OpenPage => {
                 Services::global(cx).request(Request::OpenPage("clipboard".into()));
                 cx.emit(HistoryEvent::Dismiss);
             }
-            Act::Go(_) => {}
+            Act::Go(_) | Act::ScrollPreview(_) => {}
         }
         cx.notify();
+    }
+
+    /// Does something that writes or reads files, off the main thread, and says how it went.
+    fn work<E: std::fmt::Display + Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> Result<(), E> + Send + 'static,
+        done: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let work = cx.background_spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            // Fails when the window was closed meanwhile.
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.notice = done.map(|text| Notice::Done(text.into())),
+                    Err(error) => this.fail(&error),
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     /// Delivers what was picked, and is done with it.
@@ -802,8 +1092,12 @@ impl HistoryView {
     }
 
     fn open_menu(&mut self, level: Level, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = Some(Menu { level, selected: 0 });
-        self.menu_scroll.scroll_to_item(0);
+        self.finish_search(cx);
+        let items = self.items(level, cx);
+        let selected = items.iter().position(|item| item.is_chosen).unwrap_or(0);
+        self.menu = Some(Menu { level, selected });
+        self.typed = None;
+        self.menu_scroll = ScrollHandle::new();
         self.menu_focus.focus(window, cx);
         cx.notify();
     }
@@ -850,12 +1144,13 @@ impl HistoryView {
         self.show_tab(tabs[next.cast_unsigned()].id, cx);
     }
 
-    fn next_kind(&mut self, cx: &mut Context<Self>) {
-        let place = self
-            .list
-            .kind()
-            .and_then(|kind| kind_index(kind).checked_add(1));
-        self.filter(Kind::ALL.get(place.unwrap_or(0)).copied(), cx);
+    /// Goes through "all" and the kinds.
+    fn step_kind(&mut self, by: isize, cx: &mut Context<Self>) {
+        let count = Kind::ALL.len() + 1;
+        let place = self.list.kind().map_or(0, |kind| kind_index(kind) + 1);
+        let next = (place.cast_signed() + by).rem_euclid(count.cast_signed());
+        let kind = next.cast_unsigned().checked_sub(1);
+        self.filter(kind.map(|kind| Kind::ALL[kind]), cx);
     }
 
     // The editor
@@ -874,6 +1169,22 @@ impl HistoryView {
         if let Some(tab) = self.tab() {
             let (id, name) = (tab.id, tab.name.clone());
             self.edit(Subject::TabName(id), name, window, cx);
+        }
+    }
+
+    fn edit_text(
+        &mut self,
+        entry: &Entry,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_code = is_code(&text, entry.app.as_deref());
+        self.edit(Subject::Text(entry.id), text, window, cx);
+        if let Some(editor) = &mut self.editor {
+            editor.is_code = is_code;
+            editor.warning =
+                (entry.is_formatted()).then_some("Saving keeps only the plain text.");
         }
     }
 
@@ -910,6 +1221,8 @@ impl HistoryView {
         self.editor = Some(Editor {
             subject,
             field,
+            is_code: false,
+            warning: None,
             error: None,
             _events: events,
         });
@@ -996,6 +1309,20 @@ impl HistoryView {
         }
     }
 
+    /// The room for an image in the preview, at the least: what is around it differs.
+    fn pane(&self, width: f32, window: &Window) -> Size<Pixels> {
+        /// The search, the title, the details and the footer.
+        const AROUND: f32 = SEARCH_HEIGHT + TABS_HEIGHT + 36.0 + 100.0 + FOOTER_HEIGHT;
+        let rem = window.rem_size();
+        let width = width - LIST_WIDTH - 1.0 - 2.0 * PADDING;
+        let height = match self.mode {
+            Mode::Popup => theme::design_height(window) - AROUND,
+            Mode::Page => theme::design_height(window) - AROUND - 100.0,
+        };
+        let height = height - 2.0 * PADDING;
+        size(width.max(1.0), height.max(80.0)).map(|side| u(side).to_pixels(rem))
+    }
+
     fn measure_lines(&mut self, window: &Window) {
         let rem = window.rem_size();
         if self.sized_for == rem {
@@ -1060,24 +1387,47 @@ impl HistoryView {
             .accent
             .opacity(if is_current && is_marked { 1.0 } else { 0.0 });
 
+        let query = self.list.query();
         let title = title_of(entry);
-        let ranges = highlight(self.list.query(), &title);
+        let ranges = match entry.note.is_empty() {
+            true => highlight(query, &title),
+            false => highlight_note(query, &title),
+        };
+        // What was found is further on in the text, or it is the application.
+        let is_elsewhere = ranges.is_empty() && !query.trim().is_empty();
+        let hit = is_elsewhere.then(|| excerpt(query, &entry.text)).flatten();
+        let app = entry.app.clone().unwrap_or_default();
+        let app_ranges = match is_elsewhere && hit.is_none() {
+            true => highlight_note(query, &app),
+            false => Vec::new(),
+        };
         let bold = HighlightStyle {
+            color: Some(tokens.text),
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let title_text = StyledText::new(title.clone())
-            .with_highlights(ranges.into_iter().map(|range| (range, bold)));
-        let mut about = Vec::new();
-        if !entry.note.is_empty() {
-            about.push(content_line(entry));
-        }
-        about.extend(entry.app.clone());
-        about.push(ago(entry.copied, now()));
-        let about = about.join(" \u{b7} ");
+        let styled = |text: SharedString, ranges: Vec<Range<usize>>| {
+            let ranges = ranges.into_iter().map(|range| (range, bold));
+            StyledText::new(text).with_highlights(ranges.collect::<Vec<_>>())
+        };
+        // The text gives way to where it is from.
+        let content = match hit {
+            Some((text, ranges)) => Some((SharedString::from(text), ranges)),
+            None if !entry.note.is_empty() => Some((content_line(entry).into(), Vec::new())),
+            None => None,
+        };
+        let age = ago(entry.copied, now());
+        let origin = match app.is_empty() {
+            true => age,
+            false => format!("{app} \u{b7} {age}"),
+        };
+        let about = match &content {
+            Some((content, _)) => format!("{content}, {origin}"),
+            None => origin.clone(),
+        };
 
         let lead = div()
-            .size(u(30.0))
+            .size(u(TILE))
             .flex_none()
             .flex()
             .items_center()
@@ -1087,9 +1437,9 @@ impl HistoryView {
             .bg(tokens.raised);
         let lead = match (entry.color, self.pictures.get(&entry.id)) {
             (Some(color), _) => lead
-                .bg(theme::color(color))
+                .bg(theme::alpha(color.rgb, color.alpha))
                 .border_1()
-                .border_color(tokens.outline),
+                .border_color(outline_of(color, cx)),
             (None, Some(Some(picture))) => lead.child(
                 img(ImageSource::Image(picture.clone()))
                     .size_full()
@@ -1098,7 +1448,8 @@ impl HistoryView {
             _ => lead.child(icon(icon_of(entry.kind), 16.0, tokens.text_secondary)),
         };
         let label = format!("{}, {title}, {about}", entry.kind.name());
-        let quick = (self.mode == Mode::Popup && row < QUICK).then(|| quick_keys(row));
+        let quick = self.mode == Mode::Popup && row < QUICK;
+        let is_picking = self.is_picking;
         div()
             .id(("entry", row))
             .role(Role::ListBoxOption)
@@ -1110,8 +1461,9 @@ impl HistoryView {
             .size_full()
             .flex()
             .items_center()
-            .gap(u(ICON_GAP - 2.0))
-            .px(u(LIST_PADDING))
+            .gap(u(ICON_GAP))
+            // The border is a part of it.
+            .px(u(ROW_INSET - 1.0))
             .rounded(px(radius::CONTROL))
             .border_1()
             .border_color(ring)
@@ -1123,48 +1475,98 @@ impl HistoryView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().line_height(u(19.0)).child(title_text))
                     .child(
                         div()
                             .truncate()
+                            .line_height(u(19.0))
+                            .child(styled(title, ranges)),
+                    )
+                    .child(
+                        div()
+                            .flex()
                             .text_size(u(text::SMALL))
                             .line_height(u(16.0))
                             .text_color(quiet)
-                            .child(about),
+                            .when_some(content, |this, (content, ranges)| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(styled(content, ranges)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .child("\u{a0}\u{b7}\u{a0}"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(relative(0.75))
+                                    .truncate()
+                                    .child(styled(origin.into(), app_ranges)),
+                            ),
                     ),
             )
-            .when_some(quick.flatten(), |this, keys| {
-                this.child(div().flex_none().child(Keycaps::new(keys)))
-            })
+            .when(quick, |this| this.child(digit(row, is_picking, cx)))
             .on_click(cx.listener(move |this, event, window, cx| {
                 this.click_row(row, event, window, cx);
             }))
     }
 
-    fn render_search(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
-        let mut names = vec![SharedString::from("All")];
-        names.extend(Kind::ALL.map(|kind| SharedString::from(plural(kind))));
-        let chosen = self.list.kind().map_or(0, |kind| kind_index(kind) + 1);
-        let view = cx.weak_entity();
-        let kinds = Segmented::new("clipboard-kinds", "Kind", names, Some(chosen)).on_change(
-            move |index, window, cx| {
-                // Fails only while the window is being closed.
-                let _ = view.update(cx, |this, cx| {
-                    let kind = index.checked_sub(1).map(|index| Kind::ALL[index]);
-                    this.filter(kind, cx);
-                    this.focus(window, cx);
-                });
-            },
-        );
-        let beside = width >= KINDS_BESIDE;
-        let field = div()
+        let kind = self.list.kind();
+        let (hovered, pressed) = (tokens.hovered, tokens.pressed);
+        // One that hides something stands out.
+        let color = match kind {
+            Some(_) => tokens.accent_text,
+            None => tokens.text_secondary,
+        };
+        let filter = div()
+            .id("clipboard-kinds")
+            .role(Role::Button)
+            .aria_label(format!("Show: {}", kinds(kind)))
+            .test_support()
+            .h(u(28.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .px(u(8.0))
+            .rounded(px(radius::CONTROL))
+            .hover(|style| style.bg(hovered))
+            .active(|style| style.bg(pressed))
+            .text_color(color)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(4.0))
+                    .child(kinds(kind))
+                    .child(icon("chevron-down", 14.0, color)),
+            )
+            .child(Keycaps::parse("Mod+I"))
+            .on_prepaint({
+                let buttons = self.menu_buttons.clone();
+                move |bounds, _, _| buttons.set([buttons.get()[0], bounds])
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                match &this.menu {
+                    Some(menu) if menu.level == Level::Kinds => this.close_menu(window, cx),
+                    _ => this.open_menu(Level::Kinds, window, cx),
+                }
+            }));
+        div()
             .h(u(SEARCH_HEIGHT))
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .flex()
             .items_center()
             .gap(u(ICON_GAP))
+            .pl(u(LIST_PADDING + ROW_INSET))
+            .pr(u(ROW_INSET))
             .child(icon("search", 16.0, tokens.text_tertiary).flex_none())
             .child(
                 div().flex_1().min_w_0().child(
@@ -1178,47 +1580,79 @@ impl HistoryView {
                             Mode::Page => text::BODY,
                         })),
                 ),
-            );
-        div()
-            .flex_none()
-            .flex()
-            .gap(u(12.0))
-            .pl(u(LIST_PADDING + ROW_INSET))
-            .pr(u(LIST_PADDING + ROW_INSET))
-            .map(|this| match beside {
-                true => this.items_center().child(field).child(kinds),
-                false => this.flex_col().gap_0().child(field).child(
-                    div()
-                        .id("clipboard-kinds-scroll")
-                        .flex()
-                        .w_full()
-                        .overflow_x_scroll()
-                        .pb(u(8.0))
-                        .child(kinds),
-                ),
-            })
+            )
+            .child(filter)
     }
 
+    /// The tabs as a row of quiet names, so that they are not taken for the views of the page.
     fn render_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tabs = &self.snapshot.tabs;
         if tabs.len() < 2 && self.mode == Mode::Popup {
             return None;
         }
-        let names = tabs.iter().map(|tab| tab.name.clone().into()).collect();
         let chosen = tabs.iter().position(|tab| tab.id == self.list.tab());
-        let view = cx.weak_entity();
-        let choice = Segmented::new("clipboard-tabs", "Tab", names, chosen).on_change(
-            move |index, window, cx| {
-                // Fails only while the window is being closed.
-                let _ = view.update(cx, |this, cx| {
-                    if let Some(id) = this.snapshot.tabs.get(index).map(|tab| tab.id) {
-                        this.show_tab(id, cx);
-                    }
-                    this.focus(window, cx);
-                });
-            },
-        );
+        let count = tabs.len();
         let tokens = cx.tokens();
+        let names = tabs.iter().enumerate().map(|(place, tab)| {
+            let is_chosen = Some(place) == chosen;
+            let (id, name) = (tab.id, SharedString::from(tab.name.clone()));
+            let (rest, hovered, color) = match is_chosen {
+                true => (tokens.selected, tokens.selected_hover, tokens.text),
+                false => (
+                    tokens.hovered.opacity(0.0),
+                    tokens.hovered,
+                    tokens.text_secondary,
+                ),
+            };
+            div()
+                .id(("tab", place))
+                .role(Role::Tab)
+                .aria_label(name.clone())
+                .aria_selected(is_chosen)
+                .test_support()
+                .h(u(24.0))
+                .max_w(u(TAB_NAME))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px(u(8.0))
+                .rounded(px(radius::CONTROL - 2.0))
+                .bg(rest)
+                .hover(|style| style.bg(hovered))
+                .text_color(color)
+                .child(div().truncate().child(name))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.show_tab(id, cx);
+                    this.focus(window, cx);
+                }))
+        });
+        let names: Vec<_> = names.collect();
+        let choice = div()
+            .id("clipboard-tabs")
+            .role(Role::TabList)
+            .aria_label("Tabs")
+            .test_support()
+            .when(self.mode == Mode::Page, |this| this.tab_index(0))
+            .rounded(px(radius::CONTROL - 2.0))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                if !keystroke.modifiers.modified()
+                    && let Some(place) = step(&keystroke.key, chosen, count)
+                    && let Some(id) = this.snapshot.tabs.get(place).map(|tab| tab.id)
+                {
+                    cx.stop_propagation();
+                    this.show_tab(id, cx);
+                }
+            }))
+            .track_scroll(&self.tabs_scroll)
+            .overflow_x_scroll()
+            .w_full()
+            .flex()
+            .gap(u(2.0))
+            .children(names);
         let button = |id: &'static str, name: &str, label: &'static str| {
             Button::new(id)
                 .ghost()
@@ -1229,19 +1663,29 @@ impl HistoryView {
         };
         let is_own = self.list.tab() != HISTORY;
         let row = div()
+            .h(u(TABS_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
-            .gap(u(4.0))
-            .px(u(LIST_PADDING + ROW_INSET))
-            .pb(u(8.0))
+            .gap(u(8.0))
+            // The names start below the search icon, and not the fill of the chosen one.
+            .pl(u(LIST_PADDING + ROW_INSET - 9.0))
+            .pr(u(LIST_PADDING + ROW_INSET))
+            .pb(u(4.0))
             .child(
                 div()
-                    .id("clipboard-tabs-scroll")
+                    .relative()
                     .min_w_0()
-                    .overflow_x_scroll()
-                    .child(choice),
+                    .child(choice)
+                    .child(edge_fades(
+                        &self.tabs_scroll,
+                        Axis::Horizontal,
+                        tokens.window,
+                    )),
             )
+            .when(self.mode == Mode::Popup, |this| {
+                this.child(Keycaps::parse("Tab"))
+            })
             .when(self.mode == Mode::Page, |this| {
                 this.child(
                     button("new-tab", "plus", "New tab")
@@ -1326,14 +1770,41 @@ impl HistoryView {
         let query = self.input.read(cx).value();
         let query = query.trim();
         if !is_empty {
-            let text = match (query, self.list.kind()) {
-                ("", Some(kind)) => format!("There are no {} here.", plural(kind).to_lowercase()),
-                (query, _) => format!("Nothing matches \u{201c}{query}\u{201d}."),
+            let name = self.tab().map(|tab| tab.name.clone()).unwrap_or_default();
+            let what = match self.list.kind() {
+                Some(kind) => plural(kind).to_lowercase(),
+                None => "entries".to_owned(),
             };
-            return EmptyState::new("search-x", "No results", text).into_any_element();
+            let text = match query {
+                "" => format!("There are no {what} in \u{201c}{name}\u{201d}."),
+                query => format!(
+                    "No {what} in \u{201c}{name}\u{201d} match \u{201c}{query}\u{201d}."
+                ),
+            };
+            let all = self.list.kind().map(|_| {
+                Button::new("all-kinds")
+                    .outline()
+                    .named(match query {
+                        "" => "Show all kinds",
+                        _ => "Search all kinds",
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.filter(None, cx);
+                        this.focus(window, cx);
+                    }))
+            });
+            let empty = EmptyState::new("search-x", "No results", text);
+            return match all {
+                Some(all) => empty.action(all).into_any_element(),
+                None => empty.into_any_element(),
+            };
         }
         if self.list.tab() != HISTORY {
-            let text = "Move or copy entries here from another tab, with the list of actions.";
+            let keys = keys::parse("Mod+Shift+M").map(|keys| keys.display_for(Platform::current()));
+            let text = format!(
+                "Select an entry in another tab and press {} to move it here.",
+                keys.unwrap_or_default()
+            );
             return EmptyState::new("folder", "This tab is empty", text).into_any_element();
         }
         if self.status.paused.is_some() {
@@ -1381,6 +1852,12 @@ impl HistoryView {
         let title = editor.subject.title();
         let is_long = editor.subject.is_long();
         let field = Textarea::new(&editor.field).aria_label(title);
+        let field = match editor.is_code {
+            true => field
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(u(CODE)),
+            false => field,
+        };
         div()
             .id("clipboard-editing")
             .key_context(EDITOR_CONTEXT)
@@ -1399,6 +1876,14 @@ impl HistoryView {
                 true => div().flex_1().min_h_0().child(field.h_full()),
                 false => div().flex_none().child(field),
             })
+            .when_some(editor.warning, |this, warning| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_color(tokens.text_secondary)
+                        .child(warning),
+                )
+            })
             .when_some(editor.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1411,30 +1896,6 @@ impl HistoryView {
                         .child(error),
                 )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .justify_end()
-                    .gap(u(8.0))
-                    .child(
-                        Button::new("cancel-edit")
-                            .outline()
-                            .small()
-                            .named("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_editor(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("save-edit")
-                            .primary()
-                            .small()
-                            .named("Save")
-                            .tooltip_with_action("Save", &Save, Some(EDITOR_CONTEXT))
-                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -1444,6 +1905,30 @@ impl HistoryView {
         let line = div().flex_1().min_w_0().truncate();
         let count = self.list.rows().len();
         let marked = self.list.targets().len();
+        if let Some(removed) = &self.removed {
+            let title = match removed.what.len() {
+                1 => "Removed the entry".to_owned(),
+                count => format!("Removed {count} entries"),
+            };
+            let title = SharedString::from(title);
+            return div()
+                .id("clipboard-message")
+                .role(Role::Status)
+                .aria_label(title.clone())
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(u(4.0))
+                .text_color(tokens.text_secondary)
+                .child(div().min_w_0().truncate().child(title))
+                .child(
+                    key_button("undo-removal", "Undo", "Mod+Z", tokens.text, cx)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))),
+                )
+                .into_any_element();
+        }
         match (&self.notice, self.status.paused) {
             (Some(Notice::Failed(text)), _) => line
                 .id("clipboard-message")
@@ -1481,13 +1966,21 @@ impl HistoryView {
                 )
                 .into_any_element(),
             (None, None) => {
-                let entries = match count {
+                let entries = |count: usize| match count {
                     1 => "1 entry".to_owned(),
                     count => format!("{count} entries"),
                 };
-                let size = bytes(self.status.size);
+                let all = self.tab().map_or(0, Tab::len);
+                let text = if self.list.is_filtered() {
+                    format!("{count} of {}", entries(all))
+                } else if self.list.tab() == HISTORY {
+                    // The size is that of everything, which is nearly all here.
+                    format!("{} \u{b7} {}", entries(count), bytes(self.status.size))
+                } else {
+                    entries(count)
+                };
                 line.text_color(tokens.text_tertiary)
-                    .child(format!("{entries} \u{b7} {size}"))
+                    .child(text)
                     .into_any_element()
             }
         }
@@ -1497,26 +1990,7 @@ impl HistoryView {
         let message = self.render_message(cx);
         let items = self.items(Level::Main, cx);
         let tokens = cx.tokens();
-        let (hovered, pressed) = (tokens.hovered, tokens.pressed);
-        let key_button = |id: &'static str, label: SharedString, keycap: &str, color| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(label.clone())
-                .test_support()
-                .h(u(28.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(u(8.0))
-                .px(u(8.0))
-                .rounded(px(radius::CONTROL))
-                .hover(|style| style.bg(hovered))
-                .active(|style| style.bg(pressed))
-                .text_color(color)
-                .child(label)
-                .child(Keycaps::parse(keycap))
-        };
+        let key_button = |id, label, keycap, color| key_button(id, label, keycap, color, cx);
         let primary = items
             .first()
             .filter(|item| matches!(item.act, Act::Deliver(..)))
@@ -1538,9 +2012,23 @@ impl HistoryView {
             .pl(u(LIST_PADDING + ROW_INSET))
             .pr(u(8.0))
             .child(message);
-        // The keys belong to the editor, which has buttons of its own.
-        if self.editor.is_some() {
-            return footer;
+        let line = || div().w(px(1.0)).h(u(16.0)).bg(tokens.separator);
+        if let Some(editor) = &self.editor {
+            return footer
+                .child(
+                    key_button("save-edit", "Save", editor.subject.save_keys(), tokens.text)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.save(window, cx);
+                        })),
+                )
+                .child(line())
+                .child(
+                    key_button("cancel-edit", "Cancel", "Escape", tokens.text_secondary).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.close_editor(window, cx);
+                        }),
+                    ),
+                );
         }
         footer
             .children(bulk.into_iter().enumerate().map(|(index, item)| {
@@ -1555,24 +2043,24 @@ impl HistoryView {
             }))
             .when_some(primary, |this, item| {
                 this.child(
-                    key_button("clipboard-primary", item.title, "Enter", tokens.text).on_click(
+                    key_button("clipboard-primary", &item.title, "Enter", tokens.text).on_click(
                         cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.perform(item.act.clone(), window, cx);
                         }),
                     ),
                 )
-                .child(div().w(px(1.0)).h(u(16.0)).bg(tokens.separator))
+                .child(line())
             })
             .child(
                 key_button(
                     "clipboard-actions",
-                    "Actions".into(),
-                    "Mod+K",
+                    "Actions",
+                    self.mode.actions_keys(),
                     tokens.text_secondary,
                 )
                 .on_prepaint({
-                    let button = self.actions_button.clone();
-                    move |bounds, _, _| button.set(bounds)
+                    let buttons = self.menu_buttons.clone();
+                    move |bounds, _, _| buttons.set([bounds, buttons.get()[1]])
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toggle_menu(window, cx);
@@ -1586,18 +2074,24 @@ impl HistoryView {
         });
         let tokens = cx.tokens();
         let count = items.len();
+        // The kinds belong to the button in the search row, and the rest to the one in the footer.
+        let is_above = menu.level == Level::Kinds;
+        let is_scrolled = self.menu_scroll.offset().y < px(-1.0);
+        let separator = tokens.separator;
         div()
             .id("clipboard-menu")
             .role(Role::ListBox)
             .aria_label("Actions")
-            .key_context(MENU_CONTEXT)
+            .key_context(format!("{MENU_CONTEXT} {}", self.mode.context()).as_str())
             .test_support()
             .track_focus(&self.menu_focus)
             .occlude()
             .absolute()
             .right(u(8.0))
-            .bottom(u(FOOTER_HEIGHT + 8.0))
-            .w(u(ACTIONS_WIDTH))
+            .map(|this| match is_above {
+                true => this.top(u(SEARCH_HEIGHT - 4.0)).w(u(ACTIONS_WIDTH * 0.6)),
+                false => this.bottom(u(FOOTER_HEIGHT + 8.0)).w(u(ACTIONS_WIDTH)),
+            })
             .flex()
             .flex_col()
             .rounded(px(radius::PANEL))
@@ -1607,15 +2101,22 @@ impl HistoryView {
             .shadow_lg()
             .overflow_hidden()
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                // The click on the button closes the actions; closing them now would make it open
-                // them again.
-                if !this.actions_button.get().contains(&event.position) {
+                // The click on a button closes the actions; closing them now would make it open them
+                // again.
+                let buttons = this.menu_buttons.get();
+                if !buttons.iter().any(|it| it.contains(&event.position)) {
                     this.close_menu(window, cx);
                 }
             }))
             .child(div().px(u(LIST_PADDING)).child(SectionHeader::new(title)))
             .child(
                 div()
+                    .h(px(1.0))
+                    .flex_none()
+                    .bg(separator.opacity(if is_scrolled { separator.a } else { 0.0 })),
+            )
+            .child(
+                div().relative().child(div()
                     .id("clipboard-menu-list")
                     .track_scroll(&self.menu_scroll)
                     .overflow_y_scroll()
@@ -1625,19 +2126,83 @@ impl HistoryView {
                     .pb(u(LIST_PADDING))
                     .children(items.into_iter().enumerate().map(|(index, item)| {
                         let act = item.act;
-                        ListRow::new(("clipboard-action", index), item.title)
+                        let row = ListRow::new(("clipboard-action", index), item.title)
                             .height(ACTION_HEIGHT)
                             .selected(index == menu.selected)
                             .destructive(item.is_destructive)
                             .position(index, count)
                             .when_some(item.shortcut, |row, keys| row.trailing(Keycaps::new(keys)))
+                            .when(item.is_chosen, |row| {
+                                row.trailing(icon("check", 16.0, tokens.accent_text))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.perform(act.clone(), window, cx);
-                            }))
-                    })),
+                            }));
+                        // One element, so that the list counts the actions alone.
+                        div()
+                            .when(item.starts_group, |this| {
+                                let line = div().h(px(1.0)).mx(u(ROW_INSET)).my(u(4.0));
+                                this.child(line.bg(separator))
+                            })
+                            .child(row)
+                    })))
+                    .child(edge_fades(&self.menu_scroll, Axis::Vertical, tokens.panel)),
             )
             .into_any_element()
     }
+}
+
+/// A button of the footer: what it does, and the keys that do the same.
+fn key_button(
+    id: &'static str,
+    label: &str,
+    keycap: &str,
+    color: Hsla,
+    cx: &App,
+) -> Stateful<Div> {
+    let tokens = cx.tokens();
+    let (hovered, pressed) = (tokens.hovered, tokens.pressed);
+    let label = SharedString::from(label.to_owned());
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .test_support()
+        .h(u(28.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(u(8.0))
+        .px(u(8.0))
+        .rounded(px(radius::CONTROL))
+        .hover(move |style| style.bg(hovered))
+        .active(move |style| style.bg(pressed))
+        .text_color(color)
+        .child(label)
+        .child(Keycaps::parse(keycap))
+}
+
+/// The number that picks a row together with Ctrl. It lights up while Ctrl is held.
+fn digit(row: usize, is_picking: bool, cx: &App) -> impl IntoElement + use<> {
+    let tokens = cx.tokens();
+    let (color, border) = match is_picking {
+        true => (tokens.accent_text, tokens.accent),
+        false => (tokens.text_secondary, tokens.keycap_border),
+    };
+    div()
+        .size(u(20.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(radius::SMALL))
+        .border_1()
+        .border_color(border)
+        .bg(tokens.keycap)
+        .text_size(u(text::SMALL))
+        .line_height(u(16.0))
+        .text_color(color)
+        .child((row + 1).to_string())
 }
 
 /// Goes on with recording.
@@ -1646,12 +2211,17 @@ pub(crate) fn resume_button(cx: &App) -> Button {
     Button::new("resume-recording")
         .outline()
         .named("Resume")
-        .on_click(move |_, _, _| {
-            let engine = services.clipboard.engine();
-            let resumed = engine.map(|engine| engine.resume());
-            if let Ok(Err(error)) = resumed {
-                services.notify.error("Recording stays paused", error);
-            }
+        .on_click(move |_, _, cx| {
+            let services = services.clone();
+            // It writes a file.
+            let resume = cx.background_spawn(async move {
+                let engine = services.clipboard.engine();
+                let resumed = engine.map(|engine| engine.resume());
+                if let Ok(Err(error)) = resumed {
+                    services.notify.error("Recording stays paused", error);
+                }
+            });
+            resume.detach();
         })
 }
 
@@ -1707,17 +2277,20 @@ impl Render for HistoryView {
         }
         let width = self.width(window);
         let is_wide = width >= WIDE;
+        let pane = self.pane(width, window);
+        if is_wide {
+            self.read_full(pane, window, cx);
+        } else {
+            self.drop_full(window, cx);
+        }
         let list = self.render_list(window, cx);
         let separator = cx.tokens().separator;
         let side = match &self.editor {
             Some(editor) => Some(self.render_editor(editor, cx)),
-            None if is_wide => self.render_preview(cx),
+            None if is_wide => self.render_preview(pane, cx),
             None => None,
         };
-        let mut context = LIST_CONTEXT.to_owned();
-        if self.mode == Mode::Popup {
-            context = format!("{LIST_CONTEXT} {POPUP_CONTEXT}");
-        }
+        let context = format!("{LIST_CONTEXT} {}", self.mode.context());
         let has_rows = !self.list.rows().is_empty();
         let only_side = self.editor.is_some() && !is_wide;
         let list = div()
@@ -1742,23 +2315,10 @@ impl Render for HistoryView {
             })
             .children(side.map(|side| div().flex_1().min_w_0().h_full().child(side)));
         let menu = self.menu.as_ref().map(|menu| self.render_menu(menu, cx));
-        let undo = self.removed.as_ref().map(|removed| {
-            let count = removed.what.len();
-            let title = match count {
-                1 => "Removed the entry".to_owned(),
-                count => format!("Removed {count} entries"),
-            };
-            UndoBar::titled(title, cx.listener(|this, _, _, cx| this.undo(cx))).on_close(
-                cx.listener(|this, _, _, cx| {
-                    this.removed = None;
-                    cx.notify();
-                }),
-            )
-        });
         let search = div()
             .key_context(context.as_str())
             .flex_none()
-            .child(self.render_search(width, cx));
+            .child(self.render_search(cx));
         div()
             .id("clipboard-history")
             .key_context(CONTEXT)
@@ -1778,7 +2338,8 @@ impl Render for HistoryView {
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.step_tab(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.step_tab(-1, cx)))
-            .on_action(cx.listener(|this, _: &NextKind, _, cx| this.next_kind(cx)))
+            .on_action(cx.listener(|this, _: &NextKind, _, cx| this.step_kind(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousKind, _, cx| this.step_kind(-1, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.input.update(cx, |input, cx| input.focus(window, cx));
             }))
@@ -1788,6 +2349,10 @@ impl Render for HistoryView {
             .on_action(cx.listener(|this, _: &Save, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                let is_picking = this.mode == Mode::Popup && event.modifiers.secondary();
+                if std::mem::replace(&mut this.is_picking, is_picking) != is_picking {
+                    cx.notify();
+                }
                 if !event.modified() {
                     this.hand_over(cx);
                 }
@@ -1802,7 +2367,7 @@ impl Render for HistoryView {
             .children(self.render_tabs(cx))
             .child(div().h(px(1.0)).flex_none().bg(separator))
             .children(self.render_problem(cx))
-            .child(body.relative().children(undo))
+            .child(body)
             .child(div().h(px(1.0)).flex_none().bg(separator))
             .child(self.render_footer(cx))
             .children(menu)

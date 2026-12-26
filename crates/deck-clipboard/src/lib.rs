@@ -29,7 +29,7 @@ mod store;
 mod transform;
 
 pub use blobs::Blob;
-pub use engine::{Config, Engine, Event, Options, Pause, Snapshot, Status};
+pub use engine::{Config, Engine, Event, Options, Pause, Pixels, Snapshot, Status};
 pub use error::{ClipboardError, Result, Skipped};
 pub use history::{Entry, EntryId, HISTORY, Limits, Picture, Removed, Tab, TabId};
 pub use ignore::{Focus, SourceApp};
