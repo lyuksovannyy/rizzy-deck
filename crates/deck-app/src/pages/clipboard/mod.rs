@@ -394,6 +394,9 @@ fn entries(count: usize) -> String {
     }
 }
 
+/// Something for the engine to do in the background.
+type Work = Box<dyn FnOnce(&Engine) -> Result<(), ClipboardError> + Send>;
+
 /// The button that pauses recording for a while, or goes on with it.
 fn pause_button(compact: bool, cx: &App) -> AnyElement {
     let services = Services::global(cx).clone();
@@ -402,8 +405,7 @@ fn pause_button(compact: bool, cx: &App) -> AnyElement {
         .as_ref()
         .is_some_and(|engine| engine.status().paused.is_some());
     // Both write a file.
-    let work = move |work: Box<dyn FnOnce(&Engine) -> Result<(), ClipboardError> + Send>,
-                     cx: &mut App| {
+    let work = move |work: Work, cx: &mut App| {
         let (engine, notify) = (engine.clone(), services.notify.clone());
         let work = cx.background_spawn(async move {
             if let Some(engine) = engine
