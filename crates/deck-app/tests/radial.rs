@@ -1070,6 +1070,30 @@ fn a_long_shortcut_stays_in_the_column(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_menu_can_open_with_more_modifiers_held(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let id = add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    hand.click_nth("menu", 0);
+    let store = app.services.radial.store().unwrap();
+    store
+        .edit(|library| library.set_shortcut(&id, "F9".parse().ok()))
+        .unwrap();
+    let binding = format!("radial:{id}");
+    let also = |app: &Headless| {
+        let bound = app.keys.bound();
+        let own = bound.iter().find(|spec| spec.id == binding);
+        own.map(|spec| spec.also.len())
+    };
+    settle(hand.cx, "the shortcut", |_| also(&app) == Some(0));
+    hand.act(|_, _| {});
+    hand.act(|window, cx| window.click("more-modifiers", cx));
+    settle(hand.cx, "the combinations", |_| also(&app) > Some(0));
+    assert!(app.services.radial.library().menus[0].more_modifiers);
+}
+
+#[gpui_kit::test]
 fn the_page_is_as_it_was_left(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let app = Headless::start(folder.path()).unwrap();
