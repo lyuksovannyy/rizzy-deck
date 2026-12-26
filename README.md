@@ -21,6 +21,10 @@ One script installs what the build needs, builds the program and installs it. Fr
 It knows Arch, Debian 12, Ubuntu 24.04, Fedora, openSUSE (Leap 16 or Tumbleweed) and what is based on them; on
 others it lists what to install and stops.
 
+On Linux, `scripts/make-desktop-entry.sh` only writes the launcher entry for a program that is already built,
+without installing or copying anything. It takes the program from `--binary FILE`, the script's own folder, the
+folder you are in, or the build output (release before debug), and `--remove` takes the entry away again.
+
 **What was tried**: in containers of Debian 13, installing packages, a ready program and the optional programs, and
 removing the program again; on Debian 12, Ubuntu 24.04, Arch, Fedora 45 and Tumbleweed, the packages to run it. The
 packages for a build were only looked up there, and Rust, the build, device rules, kernel modules and everything on
