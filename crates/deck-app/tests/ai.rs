@@ -1356,6 +1356,20 @@ fn a_right_click_opens_what_can_be_done_with_an_answer(cx: &mut TestAppContext) 
     menus.check(cx, ("message", 1_usize), &["Copy answer"]);
     menus.check(cx, ("message", 2_usize), &["Edit question"]);
     menus.check(cx, ("message", 3_usize), &["Copy answer", "Ask again"]);
+    let is_there = |cx: &mut TestAppContext| {
+        let mut focused = None;
+        fixture.act(cx, |window, _| {
+            focused = window.find(("copy", 1_usize)).focused();
+        });
+        focused == Some(true)
+    };
+    let mut stops = 0;
+    while !is_there(cx) {
+        fixture.press(cx, "shift-tab");
+        stops += 1;
+        assert!(stops < 40, "Tab reaches the button of the answer");
+    }
+    menus.check_keys(cx, &["Copy answer"]);
     menus.take(cx, ("message", 1_usize), "Copy answer");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("You asked: one"));
@@ -1403,6 +1417,9 @@ fn a_right_click_opens_what_can_be_done_with_a_provider(cx: &mut TestAppContext)
     settle(cx, "removing", |_| settings().provider("near").is_none());
 
     // The answer is in the form, which opens for it.
+    fixture.click(cx, "provider-claude");
+    menus.check_keys(cx, &preset);
+    fixture.click(cx, "provider-claude");
     menus.take(cx, "provider-claude", preset[1]);
     settle(cx, "the test", |cx| fixture.shows(cx, "test-worked"));
 }

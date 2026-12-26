@@ -1180,6 +1180,10 @@ fn a_right_click_opens_what_can_be_done_with_a_search_engine_and_a_link(cx: &mut
 
     // An engine that comes with the program can only be switched off.
     menus.check(cx, "entry-DuckDuckGo", &["Turn off"]);
+    for _ in 0..2 {
+        click(cx, window, "engine-duckduckgo");
+    }
+    menus.check_keys(cx, &["Turn off"]);
     menus.take(cx, "entry-DuckDuckGo", "Turn off");
     assert_eq!(palette().disabled_engines.len(), 1);
     menus.take(cx, "entry-DuckDuckGo", "Turn on");

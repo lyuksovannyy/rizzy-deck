@@ -998,6 +998,8 @@ fn a_right_click_opens_what_can_be_done_with_a_shortcut(cx: &mut TestAppContext)
     menus.take(cx, one, "Remove shortcut");
     assert_eq!(bound(&app, "aaa.one"), None);
     let changed = ["Record shortcut", "Reset to default"];
+    click(cx, window, "command-aaa.two", "clear");
+    menus.check_keys(cx, &changed);
     menus.check(cx, one, &changed);
     menus.take(cx, one, "Reset to default");
     assert_eq!(bound(&app, "aaa.one"), Some(keys("Ctrl+F1")));

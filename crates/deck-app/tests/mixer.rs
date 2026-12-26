@@ -2646,6 +2646,12 @@ fn a_right_click_opens_what_can_be_done_with_an_application_and_its_rule(cx: &mu
     let of_rule = ["Use the rule", "Device", "Remove the rule"];
     menus.check(cx, ("rule", 1_usize), &of_rule);
     let config = || settings.get::<RoutingConfig>();
+    for _ in 0..2 {
+        act(cx, window, |window, cx| {
+            window.within(("rule", 1_usize)).click("enabled", cx);
+        });
+    }
+    menus.check_keys(cx, &of_rule);
     menus.take(cx, ("rule", 1_usize), "Use the rule");
     assert!(!config().rules[1].enabled && config().rules[0].enabled);
     menus.take(cx, ("rule", 1_usize), "Use the rule");

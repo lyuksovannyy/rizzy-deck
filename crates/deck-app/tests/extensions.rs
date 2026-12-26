@@ -885,9 +885,9 @@ fn a_right_click_opens_what_can_be_done_with_an_extension(cx: &mut TestAppContex
 
     // A setting is reset, once there is something to reset.
     menus.check_none(cx, "setting-ext.demo.loud");
-    let loud = json!(true);
-    f.host().set_setting("demo", "loud", Some(loud)).unwrap();
+    f.click(cx, "ext.demo.loud");
     settle(cx, "the change", |cx| f.has(cx, "reset-ext.demo.loud"));
+    menus.check_keys(cx, &["Reset to default"]);
     menus.check(cx, "setting-ext.demo.loud", &["Reset to default"]);
     menus.take(cx, "setting-ext.demo.loud", "Reset to default");
     settle(cx, "the default", |cx| !f.has(cx, "reset-ext.demo.loud"));

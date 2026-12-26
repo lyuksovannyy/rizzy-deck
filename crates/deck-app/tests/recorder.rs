@@ -2963,6 +2963,11 @@ fn a_right_click_opens_what_can_be_done_with_a_sound(cx: &mut TestAppContext) {
         "Remove",
     ];
     menus.check(cx, row.clone(), &of_sound);
+    // With the keyboard at something in the row.
+    for _ in 0..2 {
+        test.click_in(cx, &row, "in-program");
+    }
+    menus.check_keys(cx, &of_sound);
     menus.take(cx, row.clone(), of_sound[0]);
     assert_eq!(tracks()[0].in_program, !first.in_program);
     assert_eq!(tracks()[0].record_separately, first.record_separately);
