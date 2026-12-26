@@ -8,7 +8,7 @@
 //! [`Services::shutdown`] stops them in the reverse order:
 //!
 //! 1. [`Routing`]: the virtual devices, which the mixer plays into,
-//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`],
+//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
 //! 3. [`Media`]: the screens and Discord, then [`Recorder`], then [`VirtualCamera`],
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Ai`] and [`Extensions`], then [`Radial`],
@@ -36,6 +36,7 @@ pub mod radial;
 mod rates;
 mod recorder;
 mod renamed;
+mod routes;
 mod routing;
 mod saving;
 mod shortcuts;
@@ -71,6 +72,7 @@ pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use radial::Radial;
 pub use recorder::{Recorder, ffmpeg_command};
+pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
@@ -155,6 +157,8 @@ pub struct Services {
     pub routing: Routing,
     /// The mixer.
     pub audio: Audio,
+    /// Sounds that are sent from one application or device to another.
+    pub routes: Routes,
     /// The sound library.
     pub soundboard: Soundboard,
     /// Live pictures and sounds.
@@ -227,6 +231,7 @@ impl Services {
         );
         let routing = Routing::new(&settings, &diagnostics, &states);
         let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
+        let routes = Routes::new(&settings, &routing, &audio, &diagnostics);
         let recorder = Recorder::new(&settings, &diagnostics, &states);
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
         // Registers the section "palette", with the engines and browsers there are.
@@ -248,6 +253,7 @@ impl Services {
             shortcuts,
             routing,
             audio,
+            routes,
             recorder,
             extensions,
             finder,
@@ -325,6 +331,9 @@ impl Services {
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
         }
+        // Their devices are those of the mixer.
+        let carrier = audio.clone();
+        let has_routing = routing.is_some();
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
                 all.routing.start(&open, &all.paths, &all.lifecycle);
@@ -345,6 +354,11 @@ impl Services {
         if let Some(open) = audio {
             self.step(ServiceId::Audio, move |all| {
                 (all.audio).start(&open, &all.commands, &all.notify, &all.lifecycle);
+            });
+        }
+        if has_routing {
+            self.step(ServiceId::Routing, move |all| {
+                (all.routes).start(carrier, &all.commands, &all.notify, &all.lifecycle);
             });
         }
         if let Some(kit) = plugin {

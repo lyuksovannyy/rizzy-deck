@@ -6,7 +6,8 @@
 //!
 //! The services are the application's own. The audio devices and the applications that play are
 //! made up: the inputs produce tones that rise and fall, and the outputs swallow what they get.
-//! With `--measure` it prints what a frame costs with twelve channels instead.
+//! With `--routes` it renders only the view of the routes, and with `--measure` it prints what a frame
+//! costs with twelve channels instead.
 
 #[path = "../tests/support/sound.rs"]
 mod sound;
@@ -15,7 +16,12 @@ use deck_audio::{ChannelConfig, Meter, Meters, MixId};
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_dsp::{ChainSlot, CompressorParams, EffectConfig, EffectKind, EqBand, ParametricEqParams};
-use deck_routing::{DeviceRef, Direction, MatchField, RouteMode, RoutingConfig, RoutingRule};
+use deck_palette::apps::{App, Launch};
+use deck_palette::open::CommandLine;
+use deck_routing::{
+    AppRef, AudioRoute, DeckSound, DeviceRef, Direction, MatchField, RouteDestination, RouteDevice,
+    RouteMode, RouteSource, RoutingConfig, RoutingRule,
+};
 use gpui_kit::base::Root;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, px, size,
@@ -23,12 +29,15 @@ use gpui_kit::{
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages;
 use rizzy_deck::pages::mixer::effects::EffectsView;
+use rizzy_deck::pages::mixer::route_editor::End;
 use rizzy_deck::pages::mixer::voice::VoiceChanger;
 use rizzy_deck::pages::mixer::{MixerPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless};
-use rizzy_deck::services::{Backends, ChainTarget, OnConflict, Services};
+use rizzy_deck::services::{
+    AudioSettings, Backends, ChainTarget, OnConflict, ServiceError, Services,
+};
 use rizzy_deck::shell::MainWindow;
-use sound::{FakeAudio, fill_mixer};
+use sound::{FakeAudio, RoutesAudio, fill_mixer};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,15 +66,25 @@ fn context() -> HeadlessAppContext {
 impl Studio {
     /// An application with these back ends in a folder of its own.
     fn open(folder: &Path, out: &Path, works: bool) -> Result<(Self, FakeSound)> {
-        let mut app = Headless::prepare(folder)?;
         let system = FakeSound::default();
+        let studio = Self::with(folder, out, &system, move || match works {
+            true => Ok(Box::new(FakeAudio)),
+            false => Err(sound::no_audio()),
+        })?;
+        Ok((studio, system))
+    }
+
+    fn with(
+        folder: &Path,
+        out: &Path,
+        system: &FakeSound,
+        audio: impl Fn() -> Result<Box<dyn deck_audio::Backend>, ServiceError> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let mut app = Headless::prepare(folder)?;
         let apps = system.clone();
         let backends = Backends {
             routing: Some(Arc::new(move || Ok(Arc::new(apps.clone())))),
-            audio: Some(Arc::new(move || match works {
-                true => Ok(Box::new(FakeAudio)),
-                false => Err(sound::no_audio()),
-            })),
+            audio: Some(Arc::new(audio)),
             ..app.backends()
         };
         app.run(backends)?;
@@ -78,7 +97,7 @@ impl Studio {
             out: out.to_owned(),
         };
         studio.wear(Accent::Green, Theme::Dark, 1.0)?;
-        Ok((studio, system))
+        Ok(studio)
     }
 
     fn wear(&self, accent: Accent, theme: Theme, ui_scale: f64) -> Result<()> {
@@ -163,7 +182,8 @@ impl Studio {
 fn main() -> Result<()> {
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let measured = arguments.iter().any(|argument| argument == "--measure");
-    arguments.retain(|argument| argument != "--measure");
+    let only_routes = arguments.iter().any(|argument| argument == "--routes");
+    arguments.retain(|argument| argument != "--measure" && argument != "--routes");
     let mut arguments = arguments.into_iter();
     let out = PathBuf::from(
         arguments
@@ -174,6 +194,10 @@ fn main() -> Result<()> {
     let folder = tempfile::tempdir()?;
     if measured {
         return measure(folder.path(), &out);
+    }
+    routes(&folder.path().join("routes"), &out)?;
+    if only_routes {
+        return Ok(());
     }
 
     let (mut studio, system) = Studio::open(&folder.path().join("full"), &out, true)?;
@@ -292,6 +316,258 @@ fn main() -> Result<()> {
     let (_page, window) = studio.window(WINDOW)?;
     studio.shoot(window, "unavailable")?;
     studio.close(window)?;
+    Ok(())
+}
+
+/// The view of the routes: empty, while a route is made, and with one in each state.
+fn routes(folder: &Path, out: &Path) -> Result<()> {
+    let system = FakeSound::with_links();
+    let mut studio = Studio::with(folder, out, &system, || {
+        Ok(Box::new(RoutesAudio::default()))
+    })?;
+    install(&studio.app, &folder.join("icons"))?;
+    system.plug_in("Desk Speakers");
+    system.play("Celeste");
+    let song = system.play("Firefox");
+    system.title(song, "Nocturne in E-flat major");
+    let talk = system.play("Firefox");
+    system.title(talk, "A talk about sound");
+    system.play("Discord");
+    let call = system.record("Discord");
+    let app = |name: &str| AppRef {
+        name: name.into(),
+        binary: String::new(),
+        ..AppRef::default()
+    };
+    let of = |name: &str| RouteSource::App {
+        app: app(name),
+        title: None,
+    };
+    let to = |name: &str| RouteDestination::App {
+        app: app(name),
+        keep_microphone: false,
+    };
+
+    let (page, window) = studio.window(WINDOW)?;
+    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    studio.shoot(window, "routes-empty")?;
+    let view = page.read_with(&studio.cx, |page, _| page.routes().clone());
+    studio.cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.add(window, cx));
+    })?;
+    studio.shoot(window, "routes-add-source")?;
+    let editor = view.read_with(&studio.cx, |view, _| view.editor().cloned());
+    let editor = editor.ok_or("no editor")?;
+    let choose = |studio: &mut Studio, end, title: &str| -> Result<()> {
+        let id = editor.read_with(&studio.cx, |editor, _| {
+            let offers = editor.offers();
+            let sources = offers.sources.iter().map(|offer| &offer.choice);
+            let destinations = offers.destinations.iter().map(|offer| &offer.choice);
+            let choice = match end {
+                End::Source => sources.into_iter().find(|choice| choice.title == title),
+                End::Destination => destinations
+                    .into_iter()
+                    .find(|choice| choice.title == title),
+            };
+            choice.map(|choice| choice.id.clone())
+        });
+        let id = id.ok_or(format!("no {title}"))?;
+        studio.cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.open_picker(end, false, window, cx);
+                editor.choose(end, &id, window, cx);
+            });
+        })?;
+        Ok(())
+    };
+    choose(&mut studio, End::Source, "Discord")?;
+    studio.shoot(window, "routes-add-destination")?;
+    let search = editor.read_with(&studio.cx, |editor, _| editor.picker().cloned());
+    let search = search.ok_or("no list")?;
+    // A program that does not run is found when it is asked for.
+    studio.cx.update_window(window, |_, window, cx| {
+        search.update(cx, |list, cx| list.search_for("sig", window, cx));
+    })?;
+    studio.shoot(window, "routes-add-search")?;
+    choose(&mut studio, End::Source, "Celeste")?;
+    studio.wait(Duration::from_millis(300));
+    choose(&mut studio, End::Destination, "Discord")?;
+    studio.shoot(window, "routes-add")?;
+    editor.update(&mut studio.cx, |editor, cx| editor.save(cx));
+    studio.wait(Duration::from_millis(300));
+
+    let services = studio.app.services.clone();
+    let speakers = services.routing.graph()?;
+    let speakers = speakers
+        .nodes
+        .values()
+        .find(|node| node.description == "Desk Speakers");
+    let speakers = RouteDevice::of(speakers.ok_or("no speakers")?);
+    let mut to_speakers = AudioRoute::new(
+        "",
+        of("Firefox"),
+        RouteDestination::Output { device: speakers },
+    );
+    to_speakers.keep_audible = false;
+    to_speakers.volume = 60;
+    services.routes.save(to_speakers)?;
+    let podcast = || RouteDestination::Microphone {
+        name: "Podcast Microphone".into(),
+    };
+    let default_input = RouteSource::Input {
+        device: RouteDevice::default(),
+    };
+    let mut voice = AudioRoute::new("shure-mv7-to-podcast-microphone", default_input, podcast());
+    voice.name = "Podcast voice".into();
+    voice.mono = true;
+    services.routes.save(voice)?;
+    services
+        .routes
+        .save(AudioRoute::new("", of("Spotify"), podcast()))?;
+    // One that is off, and one that feeds back since something else has changed.
+    let mut soundboard = AudioRoute::new(
+        "",
+        RouteSource::Deck {
+            sound: DeckSound::Soundboard,
+        },
+        to("Discord"),
+    );
+    soundboard.enabled = false;
+    services.routes.save(soundboard)?;
+    services.settings.update(|config: &mut RoutingConfig| {
+        let output = || RouteDevice::default();
+        let source = RouteSource::Output { device: output() };
+        let destination = RouteDestination::Output { device: output() };
+        config
+            .routes
+            .push(AudioRoute::new("loop", source, destination));
+    })?;
+    studio.wait(Duration::from_millis(1500));
+    studio.shoot(window, "routes")?;
+    studio.wear(Accent::Orange, Theme::Light, 1.0)?;
+    studio.shoot(window, "routes-light")?;
+    studio.wear(Accent::Green, Theme::Dark, 1.0)?;
+    services
+        .settings
+        .update(|audio: &mut AudioSettings| audio.enabled = false)?;
+    studio.shoot(window, "routes-off")?;
+    services
+        .settings
+        .update(|audio: &mut AudioSettings| audio.enabled = true)?;
+    studio.close(window)?;
+    drop((page, view, editor));
+
+    let (page, window) = studio.window(size(px(406.0), px(720.0)))?;
+    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    studio.wait(Duration::from_millis(1500));
+    studio.shoot(window, "routes-narrow")?;
+    system.stop(call);
+    let view = page.read_with(&studio.cx, |page, _| page.routes().clone());
+    studio.cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.add(window, cx));
+    })?;
+    studio.shoot(window, "routes-narrow-add")?;
+    studio.close(window)?;
+    drop((page, view));
+
+    // What is hard: many routes and applications, long names, a warning, silence, and the accent
+    // that problems have too.
+    system.record("Discord");
+    for name in [
+        "Microsoft Flight Simulator 2024 Premium Deluxe Edition",
+        "Audacity",
+        "Blender",
+        "Hades",
+        "Krita",
+        "Telegram",
+        "VLC",
+    ] {
+        system.play(name);
+    }
+    let quad = system.plug_in("HyperX QuadCast S USB Condenser Microphone Analog Stereo");
+    let quad = services.routing.graph()?.node(quad).map(RouteDevice::of);
+    let everything = RouteSource::Output {
+        device: RouteDevice::default(),
+    };
+    let mut call = AudioRoute::new("", everything, to("Discord"));
+    call.name = "Everything into the call".into();
+    services.routes.save(call)?;
+    let flight = of("Microsoft Flight Simulator 2024 Premium Deluxe Edition");
+    let mut flight = AudioRoute::new(
+        "",
+        flight,
+        RouteDestination::Output {
+            device: quad.ok_or("no output")?,
+        },
+    );
+    flight.muted = true;
+    services.routes.save(flight)?;
+    studio.wear(Accent::Red, Theme::Dark, 1.0)?;
+    let (page, window) = studio.window(WINDOW)?;
+    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    studio.wait(Duration::from_millis(1500));
+    studio.shoot(window, "routes-crowded")?;
+    let view = page.read_with(&studio.cx, |page, _| page.routes().clone());
+    studio.cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.add(window, cx));
+    })?;
+    studio.shoot(window, "routes-add-crowded")?;
+    studio.close(window)?;
+    drop((page, view));
+
+    studio.wear(Accent::Green, Theme::Dark, 1.0)?;
+    let (page, window) = studio.window(size(px(1920.0), px(1080.0)))?;
+    page.update(&mut studio.cx, |page, cx| page.open_tab(Tab::Routes, cx));
+    studio.wait(Duration::from_millis(1500));
+    studio.shoot(window, "routes-wide")?;
+    studio.close(window)?;
+    Ok(())
+}
+
+/// Installs some programs with icons of their own, and leaves one of those that play without.
+fn install(app: &Headless, folder: &Path) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let apps = [
+        ("Celeste", "#5b6ee1", "M5 17 L10 7 L13 12 L15 9 L19 17 Z"),
+        ("Discord", "#4c9f70", "M6 8 H18 V15 H12 L8 18 V15 H6 Z"),
+        (
+            "Firefox",
+            "#d9653b",
+            "M12 5 A7 7 0 1 0 19 12 L14 12 L12 9 Z",
+        ),
+        (
+            "Signal",
+            "#3a76f0",
+            "M12 6 A6 5 0 1 0 12 16 L16 18 L15 15 A6 5 0 0 0 12 6 Z",
+        ),
+        (
+            "Audacity",
+            "#8a5bd1",
+            "M6 11 H8 V13 H6 Z M10 7 H12 V17 H10 Z M14 9 H16 V15 H14 Z",
+        ),
+    ];
+    let mut installed = Vec::new();
+    for (name, color, shape) in apps {
+        let file = folder.join(format!("{name}.svg"));
+        let picture = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"64\" \
+             height=\"64\"><rect width=\"24\" height=\"24\" rx=\"6\" fill=\"{color}\"/>\
+             <path d=\"{shape}\" fill=\"#ffffff\"/></svg>"
+        );
+        std::fs::write(&file, picture)?;
+        let program = name.to_lowercase();
+        installed.push(App {
+            id: format!("{program}.desktop"),
+            name: name.into(),
+            description: String::new(),
+            keywords: Vec::new(),
+            icon: Some(deck_palette::Icon::Image(file)),
+            path: None,
+            launch: Launch::Command(CommandLine::new(program, Vec::<String>::new())),
+            actions: Vec::new(),
+        });
+    }
+    app.install_apps(installed);
     Ok(())
 }
 

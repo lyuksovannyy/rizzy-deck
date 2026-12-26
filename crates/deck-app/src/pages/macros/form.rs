@@ -583,6 +583,7 @@ impl ActionForm {
             } else {
                 command.category.into()
             },
+            ..Default::default()
         };
         commands.into_iter().map(choice).collect()
     }
@@ -1295,6 +1296,7 @@ fn all_keys() -> Vec<Choice> {
             },
             icon: SharedString::default(),
             section: section_of(key).into(),
+            ..Default::default()
         })
         .collect();
     let mut sections: Vec<SharedString> = Vec::new();

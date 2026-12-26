@@ -146,6 +146,68 @@ impl Backend for FakeAudio {
     }
 }
 
+/// The same devices with those of some routes, which on a real computer appear with them: an output
+/// that a route is made of, and the input with what plays there.
+#[derive(Default)]
+pub struct RoutesAudio(FakeAudio);
+
+/// The routes, by the names of their devices, whose outputs [`RoutesAudio`] has.
+const ROUTES: [&str; 5] = [
+    "celeste_to_discord",
+    "soundboard_to_discord",
+    "firefox_to_desk_speakers",
+    "shure_mv7_to_podcast_microphone",
+    "spotify_to_podcast_microphone",
+];
+
+impl Backend for RoutesAudio {
+    fn devices(&mut self) -> Result<DeviceList, AudioError> {
+        let mut devices = self.0.devices()?;
+        // The output that `FakeSound` has.
+        devices.0.push(DeviceInfo {
+            id: DeviceId::new("pulseaudio:test.speakers"),
+            ..device("", "Test Speakers", Direction::Output, false)
+        });
+        for route in ROUTES {
+            let id = format!("pulseaudio:{NAMESPACE}.route.{route}");
+            devices.0.push(DeviceInfo {
+                id: DeviceId::new(&id),
+                name: format!("Rizzy Deck Route: {route}"),
+                ..device("", "", Direction::Output, false)
+            });
+            devices.0.push(DeviceInfo {
+                id: DeviceId::new(format!("{id}.monitor")),
+                name: format!("Monitor of Rizzy Deck Route: {route}"),
+                is_loopback: true,
+                ..device("", "", Direction::Input, false)
+            });
+        }
+        Ok(devices)
+    }
+
+    fn format(&mut self, id: &DeviceId, side: Direction) -> Result<AudioFormat, AudioError> {
+        self.0.format(id, side)
+    }
+
+    fn open_input(
+        &mut self,
+        id: &DeviceId,
+        request: StreamRequest,
+        sink: CaptureSink,
+    ) -> Result<OpenStream, AudioError> {
+        self.0.open_input(id, request, sink)
+    }
+
+    fn open_output(
+        &mut self,
+        id: &DeviceId,
+        request: StreamRequest,
+        feed: PlaybackFeed,
+    ) -> Result<OpenStream, AudioError> {
+        self.0.open_output(id, request, feed)
+    }
+}
+
 /// What a computer without a sound system says.
 pub fn no_audio() -> ServiceError {
     ServiceError::unavailable(ServiceId::Audio, "PipeWire does not answer")

@@ -63,6 +63,8 @@ application whose move to a mixer channel was refused before.
 | Mixer, effects, voice changer | Microphone | Devices that come and go |
 | Applications on channels | macOS 14.6, System Audio Recording | One application moves and is silent on its old output; it comes back when the mixer stops; refuse the question, see the problem in the list, then allow it and the application moves |
 | System sound as a source | macOS 14.6, System Audio Recording | Levels in the mixer; nothing of our own is in it. A new recording has it as the track "Desktop Audio" beside the stream mix; an application on a mixer channel is then expected on both, see below |
+| Routes to an output | macOS 14.6, System Audio Recording for an application as the source | An application is heard on two outputs; with "Keep it audible" off only on the second; its sound is back to normal when the route is off or the deck quits |
+| Routes to a microphone | A virtual device such as BlackHole that nothing else uses (BlackHole 2ch and 16ch are two) | The other application hears the source after the device is chosen as its microphone. macOS has no way to choose the microphone of another application, so the route offers only a virtual microphone |
 | Voice changer and soundboard as a microphone | [BlackHole](https://existential.audio/blackhole/) or another virtual device | Discord hears it |
 | Recording | ffmpeg (`brew install ffmpeg`), Screen Recording | VideoToolbox encoders; cameras; separate files |
 | Virtual camera | Our signed camera extension, or OBS Studio 30 with its camera allowed once | The picture in Zoom, FaceTime and a browser; the placeholder while nothing is sent; after an update with a new version, the extension is replaced and the camera comes back by itself |

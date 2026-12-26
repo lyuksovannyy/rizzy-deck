@@ -22,6 +22,8 @@ it on those systems yet.** [Status](#status) has the details.
 - **Mixer**: channels from devices, applications, the soundboard and Discord, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers.
+- **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
+  microphone of another application, or to a virtual microphone with a name of your choice.
 - **Recorder**: scenes of displays, windows, cameras, images and Discord streams. It records the scene, each
   source in a file of its own, or both, and can keep the last seconds as an instant replay.
 - **Virtual camera**: other programs see the scene as a webcam.
@@ -50,6 +52,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
+| Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |

@@ -13,8 +13,9 @@ use deck_core::media::{SourceInfo, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
 use deck_routing::{
-    AppInfo, Capabilities, DeviceSpec, Direction, Graph, GraphEvent, MoveOutcome, Node, NodeClass,
-    NodeId, NodeState, PortId, RoutingBackend, RoutingError, VirtualDevice, Volume,
+    AppInfo, Capabilities, DEFAULT_NAMESPACE, DeviceSpec, Direction, Graph, GraphEvent, Link,
+    MoveOutcome, Node, NodeClass, NodeId, NodeState, OwnerTag, Port, PortDirection, PortId,
+    RoutingBackend, RoutingError, VirtualDevice, Volume, pair_ports,
 };
 use deck_vcam::{
     Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, Setup, VcamConfig,
@@ -428,6 +429,77 @@ impl RunningProgram for Ended {
 struct Sound {
     graph: Graph,
     next: u64,
+    /// Nodes have ports, which can be linked, as with PipeWire.
+    has_links: bool,
+}
+
+/// The ids of the links that somebody asked for start with this.
+const BY_HAND: u64 = 1 << 40;
+
+/// Gives a node its two channels, which is what PipeWire does.
+fn add_ports(graph: &mut Graph, node: NodeId, is_virtual: bool) {
+    let Some(class) = graph.node(node).map(|node| node.class.clone()) else {
+        return;
+    };
+    let (input, output, is_monitor) = match class {
+        NodeClass::Sink => (true, true, true),
+        NodeClass::Source => (is_virtual, true, false),
+        NodeClass::PlaybackStream => (false, true, false),
+        NodeClass::RecordingStream => (true, false, false),
+        _ => return,
+    };
+    let sides = [
+        (PortDirection::Input, input, false),
+        (PortDirection::Output, output, is_monitor),
+    ];
+    for (direction, _, is_monitor) in sides.into_iter().filter(|(_, has, _)| *has) {
+        for (index, channel) in (0..).zip(["FL", "FR"]) {
+            let id = match direction {
+                PortDirection::Input => PortId(node.0 * 10 + index),
+                PortDirection::Output => PortId(node.0 * 10 + index + 4),
+            };
+            let port = Port {
+                id,
+                node,
+                index: index as u32,
+                name: format!("port_{channel}"),
+                direction,
+                channel: channel.to_owned(),
+                is_monitor,
+                is_audio: true,
+            };
+            graph.ports.insert(id, port);
+        }
+    }
+}
+
+/// Connects a stream to its target or the default device, as the session manager does.
+fn connect(graph: &mut Graph, stream: NodeId) {
+    let Some(node) = graph.node(stream) else {
+        return;
+    };
+    let Some(direction) = node.stream_direction() else {
+        return;
+    };
+    let target = node.target.as_ref().and_then(|id| id.parse().ok());
+    let target = target.map(NodeId).filter(|id| graph.nodes.contains_key(id));
+    let device = target.or_else(|| Some(graph.default_device(direction)?.id));
+    let is_own = |link: &Link| link.output_node == stream || link.input_node == stream;
+    (graph.links).retain(|link| link.id >= BY_HAND || !is_own(link));
+    let Some(device) = device else { return };
+    let (from, to) = match direction {
+        Direction::Playback => (stream, device),
+        Direction::Recording => (device, stream),
+    };
+    for (output, input) in pair_ports(graph, from, to) {
+        graph.links.push(Link {
+            id: output.0 * 10_000 + input.0,
+            output_node: from,
+            output_port: output,
+            input_node: to,
+            input_port: input,
+        });
+    }
 }
 
 /// An audio system with speakers, a microphone, and applications that a test starts and stops.
@@ -465,6 +537,18 @@ pub struct FakeSound {
 
 impl Default for FakeSound {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl FakeSound {
+    /// The same with ports and links between them, which routes from one application to another are
+    /// made of.
+    pub fn with_links() -> Self {
+        Self::new(true)
+    }
+
+    fn new(has_links: bool) -> Self {
         let sound = Self {
             state: Arc::new(Mutex::new(Sound {
                 graph: Graph {
@@ -472,6 +556,7 @@ impl Default for FakeSound {
                     ..Graph::default()
                 },
                 next: 1,
+                has_links,
             })),
             events: Bus::new(),
         };
@@ -496,11 +581,46 @@ impl FakeSound {
         self.add(app, app, NodeClass::RecordingStream)
     }
 
+    /// Starts a program with this executable that plays something under another name.
+    pub fn play_as(&self, name: &str, binary: &str) -> NodeId {
+        let stream = self.play(name);
+        // Fails only if the stream has ended.
+        let _ = self.edit(stream, |node| node.app.binary = binary.to_owned());
+        stream
+    }
+
+    /// The same with one that records.
+    pub fn record_as(&self, name: &str, binary: &str) -> NodeId {
+        let stream = self.record(name);
+        // Fails only if the stream has ended.
+        let _ = self.edit(stream, |node| node.app.binary = binary.to_owned());
+        stream
+    }
+
+    /// Connects another output, and returns it.
+    pub fn plug_in(&self, name: &str) -> NodeId {
+        let id = format!("test.{}", name.to_lowercase().replace(' ', "-"));
+        self.add(&id, name, NodeClass::Sink)
+    }
+
+    /// Names what a stream plays, such as the title of a tab.
+    pub fn title(&self, stream: NodeId, title: &str) {
+        // Fails only if the stream has ended.
+        let _ = self.edit(stream, |node| node.media_name = title.to_owned());
+    }
+
     /// Ends a stream, or unplugs a device.
     pub fn stop(&self, node: NodeId) {
         self.change(|graph| {
             graph.nodes.remove(&node);
+            graph.ports.retain(|_, port| port.node != node);
+            let is_gone = |link: &Link| link.output_node == node || link.input_node == node;
+            graph.links.retain(|link| !is_gone(link));
         });
+    }
+
+    fn has_links(&self) -> bool {
+        lock(&self.state).has_links
     }
 
     fn add(&self, name: &str, description: &str, class: NodeClass) -> NodeId {
@@ -541,10 +661,16 @@ impl FakeSound {
             captures_monitor: false,
             attached_to: None,
             target: None,
+            link_group: None,
             owner: None,
         };
+        let has_links = self.has_links();
         self.change(|graph| {
             graph.nodes.insert(id, node);
+            if has_links {
+                add_ports(graph, id, false);
+                connect(graph, id);
+            }
         });
         id
     }
@@ -596,6 +722,8 @@ impl RoutingBackend for FakeSound {
             device_volume: true,
             set_defaults: true,
             live_events: true,
+            port_links: self.has_links(),
+            max_device_level: 1.5,
             ..Capabilities::none()
         }
     }
@@ -618,7 +746,13 @@ impl RoutingBackend for FakeSound {
             Direction::Recording => NodeClass::Source,
         };
         let node = self.add(&spec.name, &spec.description, class);
-        self.edit(node, |node| node.is_virtual = true)?;
+        self.edit(node, |node| {
+            node.is_virtual = true;
+            node.owner = Some(OwnerTag::current(DEFAULT_NAMESPACE));
+        })?;
+        if self.has_links() {
+            self.change(|graph| add_ports(graph, node, true));
+        }
         Ok(VirtualDevice {
             node,
             serial: node.0,
@@ -635,12 +769,28 @@ impl RoutingBackend for FakeSound {
         Ok(Vec::new())
     }
 
-    fn link_ports(&self, output: PortId, _: PortId) -> Result<(), RoutingError> {
-        Err(RoutingError::NotFound(format!("audio port {output}")))
+    fn link_ports(&self, output: PortId, input: PortId) -> Result<(), RoutingError> {
+        self.change(|graph| {
+            let node = |port: PortId| graph.ports.get(&port).map(|port| port.node);
+            let gone = |port: PortId| RoutingError::NotFound(format!("audio port {port}"));
+            let link = Link {
+                id: BY_HAND + output.0 * 10_000 + input.0,
+                output_node: node(output).ok_or_else(|| gone(output))?,
+                output_port: output,
+                input_node: node(input).ok_or_else(|| gone(input))?,
+                input_port: input,
+            };
+            graph.links.push(link);
+            Ok(())
+        })
     }
 
-    fn unlink_ports(&self, output: PortId, _: PortId) -> Result<(), RoutingError> {
-        Err(RoutingError::NotFound(format!("audio port {output}")))
+    fn unlink_ports(&self, output: PortId, input: PortId) -> Result<(), RoutingError> {
+        self.change(|graph| {
+            let is_it = |link: &Link| (link.output_port, link.input_port) == (output, input);
+            graph.links.retain(|link| !is_it(link));
+        });
+        Ok(())
     }
 
     fn move_stream(
@@ -648,10 +798,14 @@ impl RoutingBackend for FakeSound {
         stream: NodeId,
         device: Option<NodeId>,
     ) -> Result<MoveOutcome, RoutingError> {
+        let has_links = self.has_links();
         self.edit(stream, |node| {
-            node.attached_to = device;
+            node.attached_to = device.filter(|_| !has_links);
             node.target = device.map(|device| device.to_string());
         })?;
+        if has_links {
+            self.change(|graph| connect(graph, stream));
+        }
         Ok(MoveOutcome::Moved)
     }
 

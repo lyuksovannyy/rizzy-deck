@@ -86,6 +86,16 @@ pub trait RoutingBackend: Send + Sync {
     /// told where to go; that is [`MoveOutcome::Pending`].
     fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome>;
 
+    /// Lets a private sink ([`Capabilities::private_sinks`]) have what these streams play, and nothing
+    /// else but the streams that are moved to it. They are heard as before.
+    fn copy_streams(&self, device: NodeId, streams: &[NodeId]) -> Result<()> {
+        let _ = (device, streams);
+        Err(RoutingError::unsupported(
+            "copying what an application plays",
+            "link its ports instead",
+        ))
+    }
+
     /// Why no stream gets to a device, although [`move_stream`](Self::move_stream) or
     /// [`set_default`](Self::set_default) agreed to it: the user was asked for a permission and has
     /// refused, for example. `None` if all is well or not known yet. Cheap.

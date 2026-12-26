@@ -117,6 +117,30 @@ impl Cables {
     }
 }
 
+/// The installed cables that no other device of the deck needs.
+pub(super) fn spare_cables(graph: &Graph, config: &RoutingConfig) -> Vec<VirtualCable> {
+    let Cables { microphone, stream } = Cables::find(graph, config);
+    let sink = |name: &Option<String>| {
+        let node = graph.device(Direction::Playback, name.as_deref()?)?;
+        Some(node.id)
+    };
+    let channels = config.channels.iter().filter(|c| c.enabled);
+    let taken: BTreeSet<NodeId> = channels
+        .map(|c| &c.device)
+        .chain([&config.stream_endpoint, &config.microphone_sink])
+        .filter_map(sink)
+        .chain(
+            [microphone, stream]
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.sink),
+        )
+        .collect();
+    let mut spare = detect_cables(graph);
+    spare.retain(|c| c.is_usable() && c.sink.is_some_and(|sink| !taken.contains(&sink)));
+    spare
+}
+
 /// Where a failure to create a device is noted.
 pub(super) fn device_key(device: &DeckDevice) -> String {
     format!("device {device:?}")
@@ -203,8 +227,11 @@ pub(super) fn with_setting(error: RoutingError, device: &DeckDevice) -> RoutingE
         DeckDevice::MicrophoneFeed | DeckDevice::Microphone => {
             "an installed cable is used by itself, or set its two sides as the microphone cable"
         }
-        // Whoever wants it records the default output instead.
-        DeckDevice::Desktop => {
+        // Whoever wants it records the default output instead, and a route says itself what it lacks.
+        DeckDevice::Desktop
+        | DeckDevice::Silence
+        | DeckDevice::Route(_)
+        | DeckDevice::RouteMicrophone(_) => {
             return RoutingError::Unsupported(PlatformError::Unsupported { feature, os, hint });
         }
     };

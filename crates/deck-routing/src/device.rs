@@ -14,6 +14,9 @@ pub struct DeviceSpec {
     pub direction: Direction,
     /// The channels: `["FL", "FR"]` for stereo, `["MONO"]`.
     pub channels: Vec<String>,
+    /// How much the system prefers it when it has to choose a default device by itself, for want of
+    /// hardware. The devices of the deck have the lowest, 1.
+    pub priority: u32,
 }
 
 impl DeviceSpec {
@@ -28,6 +31,7 @@ impl DeviceSpec {
             description: description.into(),
             direction,
             channels: vec!["FL".to_owned(), "FR".to_owned()],
+            priority: 1,
         }
     }
 }

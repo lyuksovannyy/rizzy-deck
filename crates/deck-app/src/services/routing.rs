@@ -20,7 +20,8 @@ use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
-    Node, Router, RouterEvent, RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
+    MixerPath, Node, Router, RouterEvent, RouterOptions, RoutingBackend, RoutingConfig,
+    RoutingError,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,6 +56,8 @@ struct Demand {
     mixer: bool,
     /// How many [`DesktopCopy`] there are.
     desktop: usize,
+    /// How sound passes the mixer, for routes that would feed back through it.
+    paths: Vec<MixerPath>,
 }
 
 /// While one of these exists, so does an output with a copy of everything that plays outside of the
@@ -93,6 +96,7 @@ impl Routing {
         let mut config: RoutingConfig = self.settings.get();
         config.enabled &= demand.mixer;
         config.desktop_device = demand.desktop > 0;
+        config.mixer_paths.clone_from(&demand.paths);
         config
     }
 
@@ -113,6 +117,11 @@ impl Routing {
     /// Creates the devices when the mixer runs, and removes them when it does not.
     pub(super) fn follow_mixer(&self, runs: bool) {
         self.demand(|demand| demand.mixer = runs);
+    }
+
+    /// Notes how sound passes the mixer now.
+    pub(super) fn follow_paths(&self, paths: Vec<MixerPath>) {
+        self.demand(|demand| demand.paths = paths);
     }
 
     /// Whether what plays outside of the mixer can be told from what the mixer plays.

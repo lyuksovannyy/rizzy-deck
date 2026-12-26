@@ -2082,6 +2082,7 @@ fn action_choices() -> Vec<Choice> {
         detail: look::detail_of(info.kind).into(),
         icon: look::icon_of(info.kind).into(),
         section: info.category.title().into(),
+        ..Default::default()
     };
     kinds.into_iter().map(choice).collect()
 }
