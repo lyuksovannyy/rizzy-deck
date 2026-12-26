@@ -20,6 +20,19 @@ pub(super) const fn soundboard_key(target: Target) -> &'static str {
     }
 }
 
+/// Whether the channel of the soundboard with this key is in each mix unless the user changes it, in
+/// the order of [`MixId::ALL`]. `None` for the key of anything else. Each of them belongs to one side:
+/// the other sound comes from the other channel.
+pub(super) fn soundboard_sends(key: &str) -> Option<[bool; MixId::COUNT]> {
+    let target = Target::ALL
+        .into_iter()
+        .find(|target| soundboard_key(*target) == key)?;
+    Some(MixId::ALL.map(|mix| match target {
+        Target::Monitor => mix == MixId::Monitor,
+        Target::Microphone => mix != MixId::Monitor,
+    }))
+}
+
 /// An output of the deck that applications play into, as the mixer sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Route {
@@ -327,7 +340,8 @@ pub(super) fn furnish_desktop(mixer: &MixerHandle) -> Result<(), AudioError> {
 }
 
 /// Gives the channels of a mixer from before the [rename](renamed) their keys and names of today,
-/// and returns whether there were any. Names that the user gave stay.
+/// and returns whether anything is different. The two of the soundboard had other names later, too, when
+/// their keys were those of today. Names that the user gave stay.
 pub(super) fn rename_channels(config: &mut MixerConfig) -> bool {
     let key_of = |channel: &ChannelConfig| match &channel.source {
         SourceConfig::Push { key } => Some(key.clone()),
@@ -341,6 +355,13 @@ pub(super) fn rename_channels(config: &mut MixerConfig) -> bool {
         };
         let new = renamed::current(key).into_owned();
         if new == *key {
+            if soundboard_sends(key).is_some() {
+                let title = renamed::current_title(&channel.name);
+                if title != channel.name {
+                    channel.name = title.to_owned();
+                    found = true;
+                }
+            }
             return true;
         }
         found = true;
@@ -363,8 +384,8 @@ pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioErro
         mixer.add_channel(microphone)?;
     }
     for (target, name) in [
-        (Target::Monitor, "Soundboard (Monitor)"),
-        (Target::Microphone, "Soundboard (Stream)"),
+        (Target::Monitor, "Soundboard (Me)"),
+        (Target::Microphone, "Soundboard (Microphone)"),
     ] {
         let key = soundboard_key(target);
         if mixer.channel_for_key(key).is_some() {
@@ -372,10 +393,11 @@ pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioErro
         }
         let mut channel = ChannelConfig::new(name, SourceConfig::push(key));
         channel.icon = Some("music".into());
-        // Each of them belongs to one mix. The other sound comes from the other channel.
-        channel.monitor.muted = target != Target::Monitor;
-        channel.stream.muted = target != Target::Microphone;
-        channel.to_microphone = target == Target::Microphone;
+        if let Some([monitor, stream, microphone]) = soundboard_sends(key) {
+            channel.monitor.muted = !monitor;
+            channel.stream.muted = !stream;
+            channel.to_microphone = microphone;
+        }
         mixer.add_channel(channel)?;
     }
     Ok(())
@@ -677,7 +699,7 @@ mod tests {
         let config = mixer.config();
         let sent = config.channels.iter().filter(|c| c.to_microphone);
         let sent: Vec<&str> = sent.map(|c| c.name.as_str()).collect();
-        assert_eq!(sent, ["Microphone", "Soundboard (Stream)"]);
+        assert_eq!(sent, ["Microphone", "Soundboard (Microphone)"]);
         let call = config.channel(known["voice-chat"]).unwrap();
         assert!(!call.stream.muted, "the audience hears the call");
     }
@@ -870,7 +892,7 @@ mod tests {
         assert!(rename_channels(&mut config));
         let expected = [
             ChannelConfig {
-                name: "Soundboard (Stream)".into(),
+                name: "Soundboard (Microphone)".into(),
                 source: SourceConfig::push("soundboard.stream"),
                 ..stream.clone()
             },
@@ -890,6 +912,30 @@ mod tests {
         });
         assert!(rename_channels(&mut config));
         assert_eq!(config.channels, expected);
+    }
+
+    /// The file of somebody who had both channels in both mixes, and none in the microphone.
+    #[test]
+    fn the_channels_of_the_soundboard_say_who_hears_them() {
+        let json = r#"{ "version": 2, "next_channel_id": 9, "channels": [
+            { "id": 2, "name": "Soundboard (Monitor)", "source":
+                { "type": "push", "key": "soundboard.monitor" }, "stream": { "gain_db": -4.0 } },
+            { "id": 3, "name": "Soundboard (Stream)", "source":
+                { "type": "push", "key": "soundboard.stream" }, "to_microphone": false },
+            { "id": 4, "name": "Horns", "source":
+                { "type": "push", "key": "soundboard.other" } },
+            { "id": 5, "name": "Soundboard (Stream)", "source": { "type": "none" } }] }"#;
+        let old: MixerConfig = deck_core::serde_json::from_str(json).unwrap();
+        let mut config = old.clone();
+        assert!(rename_channels(&mut config));
+        let mut expected = old;
+        expected.channels[0].name = "Soundboard (Me)".into();
+        expected.channels[1].name = "Soundboard (Microphone)".into();
+        assert_eq!(config, expected, "nothing but the names");
+        assert!(!rename_channels(&mut config));
+        config.channels[1].name = "Horns".into();
+        assert!(!rename_channels(&mut config));
+        assert_eq!(config.channels[1].name, "Horns");
     }
 
     #[test]

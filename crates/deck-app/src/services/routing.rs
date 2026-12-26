@@ -19,13 +19,12 @@ use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{AudioSettings, Factory, Lifecycle, STOP_LIMIT, sentence};
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector};
-use deck_core::paths::Paths;
 use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
-    MicrophoneState, MixerPath, Node, Router, RouterEvent, RouterOptions, RoutingBackend,
-    RoutingConfig, RoutingError, SystemMicrophone, is_routable,
+    MicrophoneMute, MicrophoneState, MixerPath, Node, Router, RouterEvent, RouterOptions,
+    RoutingBackend, RoutingConfig, RoutingError, SystemMicrophone, is_routable,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -352,6 +351,19 @@ impl Routing {
         }
     }
 
+    /// Whether the user is muted in the system, and whether sounds still get through the deck's
+    /// microphone. Returns at once. [`RouterEvent::MicrophoneMute`] says when to ask again.
+    pub fn microphone_mute(&self) -> MicrophoneMute {
+        self.with_router(Router::microphone_mute)
+            .unwrap_or_default()
+    }
+
+    /// Notes that the voice is out of the microphone mix, or may be in it again.
+    pub(super) fn hold_voice(&self, is_held: bool) {
+        // Without a router there is no device that waits for it.
+        let _ = self.with_router(|router| router.hold_voice(is_held));
+    }
+
     /// Notes the microphone that stays in use when the system is not to be followed, so that the
     /// next run uses it as well.
     fn keep_microphone(&self) {
@@ -438,7 +450,7 @@ impl Routing {
     pub(super) fn start(
         &self,
         open: &Factory<Arc<dyn RoutingBackend>>,
-        paths: &Paths,
+        options: RouterOptions,
         lifecycle: &Lifecycle,
     ) {
         self.slot.starting();
@@ -451,7 +463,7 @@ impl Routing {
             self.config(&demand)
         };
         let router = open().and_then(|backend| {
-            Router::start(backend, config, RouterOptions::for_app(paths))
+            Router::start(backend, config, options)
                 .map_err(|error| ServiceError::unavailable(ServiceId::Routing, error))
         });
         let router = match router {
@@ -481,6 +493,7 @@ impl Routing {
             .spawn(move || this.run(&events, &graph, &changes, &ended));
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Routing, STOP_LIMIT, move || {
+            let until = Instant::now() + STOP_LIMIT - STOP_MARGIN;
             drop(quit);
             if let Ok(worker) = worker
                 && worker.join().is_err()
@@ -488,7 +501,7 @@ impl Routing {
                 log::error!("the routing thread panicked");
             }
             if let Some(router) = this.slot.stop() {
-                close(router);
+                close(router, until);
             }
         });
     }
@@ -590,7 +603,7 @@ impl Routing {
         self.graph_changes.subscribe()
     }
 
-    /// The deck's devices that exist now.
+    /// The deck's devices that exist now. Never waits, so the main thread may ask for it.
     pub fn devices(&self) -> Vec<DeckDevice> {
         self.with_router(|router| router.devices().into_keys().collect())
             .unwrap_or_default()
@@ -601,7 +614,7 @@ impl Routing {
         self.events.subscribe()
     }
 
-    /// The device that stands for `device` now.
+    /// The device that stands for `device` now. Never waits, like [`Self::devices`].
     pub fn resolve(&self, device: &DeviceRef, direction: Direction) -> Option<Node> {
         self.with_router(|router| router.resolve(device, direction))
             .ok()
@@ -617,13 +630,23 @@ impl Routing {
         Ok(action(MicControl::new(&**router.backend()))?)
     }
 
-    /// Mutes or unmutes the default microphone, or switches it with `None`. Returns whether it is
-    /// muted now.
+    /// Mutes or unmutes the user in the system, or switches that with `None`. Returns whether the user
+    /// is muted now. Sounds and routes go on, unless the user wants them to be silent as well
+    /// ([`RoutingConfig::sounds_while_muted`]).
     pub fn mute_microphone(&self, muted: Option<bool>) -> Result<bool, RoutingServiceError> {
-        self.with_microphone(|microphone| match muted {
-            Some(muted) => microphone.set_muted(muted).map(|()| muted),
-            None => microphone.toggle(),
-        })
+        Ok(self.with_router(|router| router.mute_microphone(muted))??)
+    }
+
+    /// Ends the mute of the deck's microphone while it silences sounds, and that of the user where it is
+    /// the same one.
+    pub fn unmute_sounds(&self) -> Result<(), RoutingServiceError> {
+        Ok(self.with_router(Router::unmute_sounds)??)
+    }
+
+    /// Whether the deck's microphone can let sounds through while the system has muted it.
+    pub fn can_pass_mute(&self) -> bool {
+        self.with_router(|router| router.backend().capabilities().sounds_through_mute)
+            .unwrap_or_default()
     }
 
     /// Makes the default microphone louder or quieter by `delta`, where 1.0 is its whole range.
@@ -653,13 +676,17 @@ impl Routing {
     }
 }
 
-/// Removes the devices, once nobody uses the router any more.
-fn close(mut router: Arc<Router>) {
+/// How much earlier than it has to be the router is done.
+const STOP_MARGIN: Duration = Duration::from_millis(700);
+
+/// Removes the devices by this time, once nobody uses the router any more.
+fn close(mut router: Arc<Router>, end: Instant) {
     let until = Instant::now() + Duration::from_secs(2);
     loop {
         match Arc::try_unwrap(router) {
             Ok(router) => {
-                for error in router.shutdown() {
+                let left = end.saturating_duration_since(Instant::now());
+                for error in router.shutdown_within(left) {
                     log::error!("while removing the audio devices: {error}");
                 }
                 return;

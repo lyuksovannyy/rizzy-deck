@@ -4,12 +4,17 @@
 //! Every portal call answers twice: the method returns the path of a request object at once, and
 //! that object sends a `Response` signal when the user is done. All signals of the portal are
 //! forwarded to a channel by one thread, from before the first call on, so none is missed.
+//!
+//! A session ends with the connection that it was made on, so each has a [`Portal`] of its own. What
+//! the portal can do is asked whenever sources are listed; [`Questions`] keeps one connection for that, as
+//! long as the [`Capture`](crate::Capture) that lists them lives.
 
 use super::pipewire_stream::{self, Remote, Target};
 use crate::error::CaptureError;
 use crate::source::{CaptureOptions, PickTarget};
 use crate::stream::{Backend, CaptureStream, Sink, Stage, StopSignal, spawn};
 use crate::tokens::TokenStore;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -47,30 +52,186 @@ struct Portal {
     signals: flume::Receiver<Message>,
 }
 
+/// Connects to the bus of the session, or to the one at `address`.
+fn connect(address: Option<&str>, timeout: Duration) -> Result<Connection, CaptureError> {
+    // The timeout is for the immediate answers. The user's time does not count, see above.
+    let builder = match address {
+        Some(address) => Builder::address(address),
+        None => Builder::session(),
+    };
+    let connection = builder.and_then(|builder| builder.method_timeout(timeout).build());
+    connection.map_err(no_bus)
+}
+
+fn no_bus(error: zbus::Error) -> CaptureError {
+    CaptureError::PortalMissing {
+        reason: format!("there is no D-Bus session ({error})"),
+    }
+}
+
+/// A property of the portal, or `None` if it does not have it.
+fn property<T: TryFrom<OwnedValue>>(
+    connection: &Connection,
+    interface: &str,
+    name: &str,
+) -> zbus::Result<Option<T>> {
+    let reply = connection.call_method(
+        Some(BUS_NAME),
+        OBJECT,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(interface, name),
+    );
+    match reply {
+        Ok(reply) => {
+            let value: OwnedValue = reply.body().deserialize()?;
+            Ok(T::try_from(value).ok())
+        }
+        Err(zbus::Error::MethodError(kind, message, _)) if !is_missing(&kind) => {
+            log::debug!("{interface}.{name}: {kind} {message:?}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether this error of the bus means that nobody has the name.
+fn is_missing(kind: &str) -> bool {
+    matches!(
+        kind,
+        "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"
+    )
+}
+
+fn no_answer(error: zbus::Error) -> CaptureError {
+    match &error {
+        zbus::Error::MethodError(kind, ..) if is_missing(kind) => CaptureError::PortalMissing {
+            reason: "xdg-desktop-portal is not running; install it with the backend for your \
+                     desktop (xdg-desktop-portal-kde, -gnome, -wlr, -hyprland)"
+                .into(),
+        },
+        _ => broken(error),
+    }
+}
+
+fn close(connection: Connection) {
+    if let Err(error) = connection.close() {
+        log::debug!("portal: {error}");
+    }
+}
+
+/// Asks the portal what it can do, over one connection for all questions. It shows no dialog.
+#[derive(Debug, Default)]
+pub(super) struct Questions {
+    /// Instead of the bus of the session.
+    address: Option<String>,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl Questions {
+    /// Whether the portal knows of a camera; an error if there is no camera portal.
+    pub fn camera_present(&self) -> Result<bool, CaptureError> {
+        let answer = self.ask(CAMERA, "IsCameraPresent")?;
+        answer.ok_or_else(no_camera_support)
+    }
+
+    /// What the picker of this desktop can offer. An error if it has none.
+    pub fn screen_targets(&self) -> Result<Vec<PickTarget>, CaptureError> {
+        let types = self.ask(SCREEN_CAST, "AvailableSourceTypes")?;
+        let types: u32 = types.unwrap_or(0);
+        let targets: Vec<_> = [
+            (TYPE_MONITOR, PickTarget::Display),
+            (TYPE_WINDOW, PickTarget::Window),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| types & bit != 0)
+        .map(|(_, target)| target)
+        .collect();
+        if targets.is_empty() {
+            return Err(no_screen_cast());
+        }
+        Ok(targets)
+    }
+
+    fn ask<T: TryFrom<OwnedValue>>(
+        &self,
+        interface: &str,
+        name: &str,
+    ) -> Result<Option<T>, CaptureError> {
+        let mut slot = self.connection.lock();
+        if let Some(connection) = &*slot {
+            match property(connection, interface, name) {
+                Err(error) if is_lost(&error) => {
+                    log::debug!("portal: connecting again: {error}");
+                    *slot = None;
+                }
+                answer => return answer.map_err(no_answer),
+            }
+        }
+        let connection = connect(self.address.as_deref(), Duration::from_secs(3))?;
+        let answer = property(&connection, interface, name);
+        match &answer {
+            Err(error) if is_lost(error) => close(connection),
+            _ => *slot = Some(connection),
+        }
+        answer.map_err(no_answer)
+    }
+}
+
+/// Whether the connection is of no use any more. One that takes too long to answer still is.
+fn is_lost(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::InputOutput(error) => error.kind() != std::io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
+
+impl Drop for Questions {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.get_mut().take() {
+            close(connection);
+        }
+    }
+}
+
+fn no_camera_support() -> CaptureError {
+    CaptureError::PortalMissing {
+        reason: "it has no Camera support".into(),
+    }
+}
+
 impl Portal {
-    fn connect(timeout: Duration) -> Result<Self, CaptureError> {
-        let no_bus = |error: zbus::Error| CaptureError::PortalMissing {
-            reason: format!("there is no D-Bus session ({error})"),
-        };
-        // The timeout is for the immediate answers. The user's time does not count, see above.
-        let connection = Builder::session()
-            .and_then(|builder| builder.method_timeout(timeout).build())
-            .map_err(no_bus)?;
+    fn connect() -> Result<Self, CaptureError> {
+        Self::connect_to(None)
+    }
+
+    fn connect_to(address: Option<&str>) -> Result<Self, CaptureError> {
+        let connection = connect(address, Duration::from_secs(10))?;
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
             .sender(BUS_NAME)
             .and_then(|rule| rule.path_namespace(OBJECT))
-            .map(|rule| rule.build())
+            .map(|rule| rule.build().to_string())
             .map_err(no_bus)?;
-        let messages =
-            MessageIterator::for_match_rule(rule, &connection, Some(64)).map_err(no_bus)?;
+        // The iterator does not get the rule: it would take it back from the bus at its end, which
+        // is when the connection is closed already. The bus forgets the rule with the connection.
+        let messages = MessageIterator::from(&connection);
+        connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "AddMatch",
+                &rule,
+            )
+            .map_err(no_bus)?;
         let (tx, signals) = flume::unbounded();
         std::thread::Builder::new()
             .name("capture-portal".into())
             .spawn(move || {
                 // Ends when the connection is closed.
                 for message in messages.map_while(Result::ok) {
-                    if tx.send(message).is_err() {
+                    if is_of_portal(&message) && tx.send(message).is_err() {
                         break;
                     }
                 }
@@ -82,45 +243,12 @@ impl Portal {
         })
     }
 
-    /// A property, or `None` if the portal does not have it.
     fn property<T: TryFrom<OwnedValue>>(
         &self,
         interface: &str,
         name: &str,
     ) -> Result<Option<T>, CaptureError> {
-        let reply = self.connection.call_method(
-            Some(BUS_NAME),
-            OBJECT,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &(interface, name),
-        );
-        match reply {
-            Ok(reply) => {
-                let value: OwnedValue = reply.body().deserialize().map_err(broken)?;
-                Ok(T::try_from(value).ok())
-            }
-            Err(zbus::Error::MethodError(kind, message, _)) => match kind.as_str() {
-                "org.freedesktop.DBus.Error.ServiceUnknown"
-                | "org.freedesktop.DBus.Error.NameHasNoOwner" => Err(CaptureError::PortalMissing {
-                    reason: "xdg-desktop-portal is not running; install it with the backend for \
-                             your desktop (xdg-desktop-portal-kde, -gnome, -wlr, -hyprland)"
-                        .into(),
-                }),
-                _ => {
-                    log::debug!("{interface}.{name}: {kind} {message:?}");
-                    Ok(None)
-                }
-            },
-            Err(error) => Err(broken(error)),
-        }
-    }
-
-    fn camera_present(&self) -> Result<bool, CaptureError> {
-        self.property(CAMERA, "IsCameraPresent")?
-            .ok_or_else(|| CaptureError::PortalMissing {
-                reason: "it has no Camera support".into(),
-            })
+        property(&self.connection, interface, name).map_err(no_answer)
     }
 
     /// Calls a method that answers through a request object, and waits for that.
@@ -202,10 +330,20 @@ impl Portal {
 impl Drop for Portal {
     fn drop(&mut self) {
         // Also ends every session and request of this connection, and the signal thread.
-        if let Err(error) = self.connection.clone().close() {
-            log::debug!("portal: {error}");
-        }
+        close(self.connection.clone());
     }
+}
+
+/// Whether this is a signal of an object of the portal. The bus sends nothing else but answers, and
+/// what is about the connection itself.
+fn is_of_portal(message: &Message) -> bool {
+    let header = message.header();
+    let is_below = |path: &str| path.strip_prefix(OBJECT).is_some_and(is_end_of_path);
+    message.message_type() == Type::Signal && header.path().is_some_and(|path| is_below(path))
+}
+
+fn is_end_of_path(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with('/')
 }
 
 fn broken(error: impl std::fmt::Display) -> CaptureError {
@@ -225,26 +363,6 @@ fn no_screen_cast() -> CaptureError {
                  (xdg-desktop-portal-kde, -gnome, -wlr, -hyprland)"
             .into(),
     }
-}
-
-/// What the picker of this desktop can offer. An error if it has none.
-pub(super) fn screen_targets() -> Result<Vec<PickTarget>, CaptureError> {
-    let portal = Portal::connect(Duration::from_secs(3))?;
-    let types = portal
-        .property(SCREEN_CAST, "AvailableSourceTypes")?
-        .unwrap_or(0u32);
-    let targets: Vec<_> = [
-        (TYPE_MONITOR, PickTarget::Display),
-        (TYPE_WINDOW, PickTarget::Window),
-    ]
-    .into_iter()
-    .filter(|(bit, _)| types & bit != 0)
-    .map(|(_, target)| target)
-    .collect();
-    if targets.is_empty() {
-        return Err(no_screen_cast());
-    }
-    Ok(targets)
 }
 
 /// What to ask the portal for.
@@ -313,7 +431,7 @@ pub(super) fn open_screen(
 ) -> Result<CaptureStream, CaptureError> {
     let (key, own_options) = (key.to_owned(), options.clone());
     spawn(Backend::Portal, options, move |sink, stop| {
-        let portal = Portal::connect(Duration::from_secs(10))?;
+        let portal = Portal::connect()?;
         let (session, screen) = ask_for_screen(
             &portal,
             target,
@@ -464,19 +582,15 @@ fn ask_for_screen(
     Ok((session, remote))
 }
 
-/// Whether the portal knows of a camera; an error if there is no camera portal.
-pub(super) fn camera_present() -> Result<bool, CaptureError> {
-    Portal::connect(Duration::from_secs(3))?.camera_present()
-}
-
 pub(super) fn open_camera(
     name: Option<String>,
     options: &CaptureOptions,
 ) -> Result<CaptureStream, CaptureError> {
     let own_options = options.clone();
     spawn(Backend::Portal, options, move |sink, stop| {
-        let portal = Portal::connect(Duration::from_secs(10))?;
-        if !portal.camera_present()? {
+        let portal = Portal::connect()?;
+        let is_present = portal.property(CAMERA, "IsCameraPresent")?;
+        if !is_present.ok_or_else(no_camera_support)? {
             // Asking for access would only be refused, without a dialog.
             return Err(CaptureError::NotFound("a PipeWire camera".into()));
         }
@@ -500,6 +614,10 @@ pub(super) fn open_camera(
         pipewire_stream::run(remote, &own_options, sink, stop, |_| {})
     })
 }
+
+#[cfg(test)]
+#[path = "portal_tests.rs"]
+mod bus_tests;
 
 #[cfg(test)]
 mod tests {

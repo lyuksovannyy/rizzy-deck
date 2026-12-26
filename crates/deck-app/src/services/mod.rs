@@ -349,6 +349,7 @@ impl Services {
     fn run_start(&self, backends: Backends) {
         let Backends {
             routing,
+            copy_linger,
             soundboard,
             audio,
             capture,
@@ -382,7 +383,11 @@ impl Services {
         });
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
-                all.routing.start(&open, &all.paths, &all.lifecycle);
+                let options = deck_routing::RouterOptions {
+                    linger: copy_linger,
+                    ..deck_routing::RouterOptions::for_app(&all.paths)
+                };
+                all.routing.start(&open, options, &all.lifecycle);
             });
         }
         if soundboard {

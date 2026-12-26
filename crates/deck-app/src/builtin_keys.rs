@@ -112,6 +112,13 @@ impl BuiltinKey {
         pressed.is_some() && pressed == self.shortcut()
     }
 
+    /// The keys for a tooltip, unless a shortcut of the user [has them](is_taken_at).
+    pub fn hint(&self, cx: &App) -> Option<String> {
+        let shortcut = self.shortcut()?;
+        (!is_taken_at(shortcut, Some(self.place), cx))
+            .then(|| shortcut.display_for(Platform::current()))
+    }
+
     /// The key binding for an action within a key context.
     pub fn bind(&self, action: impl Action, context: Option<&str>, cx: &App) -> KeyBinding {
         let context = context.map(|context| {
@@ -163,6 +170,13 @@ builtin_keys! {
     RENAME_CHANNEL: Mixer, "F2", "Rename";
     MOVE_CHANNEL_LEFT: Mixer, "Alt+Left", "Move";
     MOVE_CHANNEL_RIGHT: Mixer, "Alt+Right", "Move";
+    MUTE_MONITOR: Mixer, "M", "Mute for you";
+    MUTE_STREAM: Mixer, "Shift+M", "Mute for the stream";
+    TOGGLE_MICROPHONE: Mixer, "V", "Send to the virtual microphone or not";
+    SOLO_CHANNEL: Mixer, "S", "Solo";
+    LINK_FADERS: Mixer, "L", "Move both faders together or not";
+    OPEN_EFFECTS: Mixer, "E", "Effects";
+    REMOVE_CHANNEL: Mixer, "Delete", "Remove";
     MOVE_EFFECT_UP: Mixer, "Alt+Up", "Move";
     MOVE_EFFECT_DOWN: Mixer, "Alt+Down", "Move";
     UNDO_EFFECT: Mixer, "Mod+Z", "Undo";

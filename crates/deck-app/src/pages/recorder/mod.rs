@@ -225,8 +225,8 @@ impl Page for RecorderPage {
             if changed.contains(&ServiceId::Recorder) {
                 this.connect(cx);
             }
+            // The screens and cameras are listed when their service starts, and a message says so.
             if changed.contains(&ServiceId::Capture) || changed.contains(&ServiceId::Audio) {
-                this.media().refresh();
                 this.list_sources(cx);
             }
             if changed.contains(&ServiceId::VirtualCamera) {

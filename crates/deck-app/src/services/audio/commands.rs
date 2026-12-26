@@ -349,7 +349,8 @@ fn apply(audio: &Audio, place: Place, change: Change) -> Result<Option<String>, 
             let muted = muted.unwrap_or_else(|| !is_muted(&config, place));
             match place {
                 Place::Mix(mix) => mixer.set_mix_muted(mix, muted)?,
-                Place::Channel(id, None) => mixer.set_muted(id, muted)?,
+                Place::Channel(id, None) if !muted => Audio::unmute_channel(&mixer, id)?,
+                Place::Channel(id, None) => mixer.set_muted(id, true)?,
                 Place::Channel(id, Some(mix)) => mixer.set_send_muted(id, mix, muted)?,
             }
             let state = if muted { "muted" } else { "on" };
@@ -393,7 +394,8 @@ fn is_muted(config: &MixerConfig, place: Place) -> bool {
         Place::Mix(mix) => config.mix(mix).muted,
         Place::Channel(id, mix) => config.channel(id).is_some_and(|channel| match mix {
             Some(mix) => channel.send(mix).muted,
-            None => channel.muted,
+            // As the mixer shows it: one that is in no mix is muted as well.
+            None => channel.muted || MixId::ALL.iter().all(|mix| channel.send(*mix).muted),
         }),
     }
 }

@@ -30,11 +30,15 @@ it on those systems yet.** [Status](#status) has the details.
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
-  FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
+  FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
+  from hearing them. In the Mixer, "Soundboard (Me)" is what you hear, and "Soundboard (Microphone)" what calls
+  hear.
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
-  voice with its effects and the soundboard without choosing anything.
+  voice with its effects and the soundboard without choosing anything. Muting your microphone in the system
+  mutes your voice, while sounds and routes stay on; a setting silences them with it [8]. The mute button of the
+  call itself always silences everything: the deck cannot get around that.
 - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
   microphone of another application, or to a virtual microphone with a name of your choice.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
@@ -71,6 +75,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
+| Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
@@ -109,6 +114,13 @@ it on those systems yet.** [Status](#status) has the details.
    shortcut go down and up, so holding a shortcut works, but it has no mouse buttons and no single modifier keys,
    it always keeps the keys from the app in front, and it tells of no other key. A new shortcut is recorded only
    while the window of Rizzy Deck has the keyboard.
+8. The microphone key of the desktop, its applet and the command of Rizzy Deck all switch the same mute, and
+   so may a button on the microphone. Rizzy Deck Microphone shows as muted, and lets everything but the voices
+   through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and
+   a mute of the virtual one silences sounds as well, which the Soundboard page says. "Sounds and routes stay on
+   when the microphone is muted" in the settings goes back to silence for all. The mute button of a call, in
+   Discord for example, works on what the call has received already, so it silences sounds, too. You stay muted
+   when a microphone is plugged in again or another one takes its place.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what

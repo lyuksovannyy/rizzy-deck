@@ -768,13 +768,21 @@ fn muted(fake: &Fake, name: &str) -> bool {
     graph.node_by_name(name).unwrap().volume.unwrap().muted
 }
 
+/// Where a mute is for the voice alone, see the tests in `mute`.
+fn mutes_everything() -> RoutingConfig {
+    RoutingConfig {
+        sounds_while_muted: false,
+        ..RoutingConfig::default()
+    }
+}
+
 #[test]
 fn a_mute_is_carried_over_both_ways() {
     let session = Session::new();
     let fake = &session.fake;
     let toggle = || MicControl::new(fake.as_ref()).toggle().unwrap();
     let both = |is: bool| eventually(|| muted(fake, OURS) == is && muted(fake, "mic") == is);
-    let router = session.start();
+    let router = session.start_with(mutes_everything());
     router.reconcile();
     assert!(!muted(fake, "mic"));
     // Muted in one run and unmuted in the next.
@@ -782,7 +790,7 @@ fn a_mute_is_carried_over_both_ways() {
     both(true);
     drop(router);
     assert!(muted(fake, "mic"));
-    let router = session.start();
+    let router = session.start_with(mutes_everything());
     both(true);
     assert!(!toggle());
     both(false);
@@ -818,7 +826,7 @@ fn a_mute_is_carried_over_both_ways() {
 fn a_new_device_does_not_unmute_the_user() {
     let session = Session::new();
     let fake = &session.fake;
-    let router = session.start();
+    let router = session.start_with(mutes_everything());
     router.reconcile();
     MicControl::new(fake.as_ref()).set_muted(true).unwrap();
     eventually(|| muted(fake, "mic"));

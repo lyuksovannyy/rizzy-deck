@@ -1,5 +1,6 @@
 //! Small controls that the parts of the mixer share.
 
+use crate::builtin_keys::BuiltinKey;
 use crate::services::{Diagnostic, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, SteadyTooltip as _, icon};
@@ -64,6 +65,13 @@ impl IconToggle {
         self
     }
 
+    /// The same for one of the [list](crate::builtin_keys::ALL), which is not named while a shortcut
+    /// of the user has it.
+    pub fn builtin_key(mut self, key: &BuiltinKey, cx: &App) -> Self {
+        self.hint = key.hint(cx).map(Into::into);
+        self
+    }
+
     /// Whether it is switched on. Without this it is a plain button.
     pub fn on(mut self, on: bool) -> Self {
         self.on = Some(on);
@@ -116,6 +124,14 @@ impl IconToggle {
     }
 }
 
+/// What a control does, with the key that does the same.
+pub fn with_key(text: SharedString, key: Option<SharedString>) -> SharedString {
+    match key {
+        Some(key) => format!("{text}  ({key})").into(),
+        None => text,
+    }
+}
+
 impl RenderOnce for IconToggle {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.tokens();
@@ -130,10 +146,7 @@ impl RenderOnce for IconToggle {
                 false => tokens.text_secondary,
             }
         };
-        let tooltip = match self.hint {
-            Some(key) => SharedString::from(format!("{}  ({key})", self.label)),
-            None => self.label.clone(),
-        };
+        let tooltip = with_key(self.label.clone(), self.hint);
         // What is on differs by its background as well, and what warns has another than what is
         // chosen.
         let (rest, hovered, pressed) = match (on && !self.plain, self.on_color) {

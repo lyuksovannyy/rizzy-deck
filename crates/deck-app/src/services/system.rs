@@ -17,9 +17,10 @@ use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
 use deck_input::{InputSimulator, SimulatorOptions, TextOptions, WindowWatcher};
 use deck_recorder::{Ffmpeg, RecorderError, RecorderSettings};
-use deck_routing::RoutingBackend;
+use deck_routing::{RouterOptions, RoutingBackend};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// How the desktop knows the application where it wants a name in reverse domain notation.
 const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
@@ -29,6 +30,8 @@ const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
 pub struct Backends {
     /// Virtual audio devices.
     pub routing: Option<Factory<Arc<dyn RoutingBackend>>>,
+    /// How long an output with a copy of a sound stays after its last use.
+    pub copy_linger: Duration,
     /// The sound library and its player.
     pub soundboard: bool,
     /// The audio devices of the mixer.
@@ -68,6 +71,7 @@ impl Backends {
     pub fn none() -> Self {
         Self {
             routing: None,
+            copy_linger: RouterOptions::default().linger,
             soundboard: false,
             audio: None,
             capture: None,
@@ -135,6 +139,7 @@ impl Backends {
         };
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
+            copy_linger: RouterOptions::default().linger,
             routing: Some(Arc::new(routing)),
             soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::SystemBackend::new())))),

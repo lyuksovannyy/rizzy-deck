@@ -2,7 +2,7 @@
 
 use super::widgets::{IconToggle, note, report};
 use crate::bridge;
-use crate::services::{AudioNews, MixMicrophone, Services};
+use crate::services::{Audio, AudioNews, MixMicrophone, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{Switch, Weight, icon, page_action};
 use deck_audio::AudioEvent;
@@ -29,16 +29,21 @@ struct Now {
     is_mix_muted: bool,
     /// It waits for the user to agree that nobody hears them.
     lacks_microphone: bool,
+    /// The mute of the system is for the voice alone, and the soundboard is in the mix.
+    sounds_go_on: bool,
 }
 
 impl Now {
     fn read(services: &Services) -> Self {
         let config = services.audio.config();
+        let mute = services.routing.microphone_mute();
+        let has_sounds = config.as_ref().is_ok_and(Audio::sends_sounds);
         Self {
             status: services.routing.system_microphone(),
             microphones: services.audio.microphones(),
             is_mix_muted: config.is_ok_and(|config| config.microphone.muted),
             lacks_microphone: services.routing.lacks_microphone(),
+            sounds_go_on: mute.is_muted && !mute.blocks_sounds && has_sounds,
         }
     }
 }
@@ -73,6 +78,7 @@ impl SystemMicrophoneView {
                     matches!(
                         event,
                         RouterEvent::SystemMicrophone(_)
+                            | RouterEvent::MicrophoneMute(_)
                             | RouterEvent::Failed { .. }
                             | RouterEvent::Resolved { .. }
                     )
@@ -330,7 +336,11 @@ fn heard(now: &Now) -> String {
     ] {
         if !muted.is_empty() {
             let is = is(&muted);
-            return format!(", but {} {is} muted in the {place}", list(muted));
+            let rest = match place == "system" && now.sounds_go_on {
+                true => ". Calls still hear sounds",
+                false => "",
+            };
+            return format!(", but {} {is} muted in the {place}{rest}", list(muted));
         }
     }
     match list(names(|_| true)) {
@@ -401,6 +411,16 @@ mod tests {
         assert!(active(&[&muted, &webcam]).ends_with("with Webcam"));
         assert!(active(&[&muted]).ends_with("Shure MV7 is muted in the mixer"));
         assert!(active(&[&silent]).ends_with("Shure MV7 is muted in the system"));
+        let sounds = Now {
+            status: SystemMicrophone {
+                state: MicrophoneState::Active,
+                ..SystemMicrophone::default()
+            },
+            microphones: vec![silent.clone()],
+            sounds_go_on: true,
+            ..Now::default()
+        };
+        assert!(summary(&sounds).ends_with("in the system. Calls still hear sounds"));
         assert!(active(&[&gone]).ends_with("waits for Shure MV7"));
         assert!(active(&[&nothing]).contains("No other one"));
         assert!(

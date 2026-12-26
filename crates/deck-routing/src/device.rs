@@ -86,6 +86,9 @@ pub struct Capabilities {
     pub stream_volume: bool,
     /// The volume and mute of devices can be changed.
     pub device_volume: bool,
+    /// A virtual microphone can let sound through although it is muted; see
+    /// [`set_sounds_through_mute`](crate::RoutingBackend::set_sounds_through_mute).
+    pub sounds_through_mute: bool,
     /// The default devices can be changed.
     pub set_defaults: bool,
     /// Changes are reported as they happen rather than found by polling.
@@ -112,6 +115,7 @@ impl Capabilities {
             moves_whole_process: false,
             stream_volume: false,
             device_volume: false,
+            sounds_through_mute: false,
             set_defaults: false,
             live_events: false,
             max_device_level: 1.0,
