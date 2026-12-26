@@ -68,12 +68,14 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
   category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
+- **Actions on a right click**: a macro, an action in it, a sound, a board, a channel, a route, a scene, a
+  source, a chat, an extension or anything else with actions of its own opens them at the pointer. For what is
+  selected, Shift+F10 and the Menu key do the same.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
   buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
-  and any command of the deck. They can be recorded, except on Wayland. A right click on a macro in the list, or
-  Shift+F10, opens its actions. The keys a macro presses do not run
+  and any command of the deck. They can be recorded, except on Wayland. The keys a macro presses do not run
   your shortcuts and are not recorded. The app in front gets them, also when they are one of your shortcuts,
   except on GNOME and Hyprland, where the desktop keeps them. See
   [Keys that are also a shortcut](#keys-that-are-also-a-shortcut).
