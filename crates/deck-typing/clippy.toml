@@ -1,0 +1,15 @@
+# What is typed must never reach a log or a terminal. `lib.rs` allows itself single lines about being
+# switched on and off, each with an attribute of its own.
+disallowed-macros = [
+    { path = "log::log", reason = "no key may reach the log" },
+    { path = "log::error", reason = "no key may reach the log" },
+    { path = "log::warn", reason = "no key may reach the log" },
+    { path = "log::info", reason = "no key may reach the log" },
+    { path = "log::debug", reason = "no key may reach the log" },
+    { path = "log::trace", reason = "no key may reach the log" },
+    { path = "std::print", reason = "no key may reach the terminal" },
+    { path = "std::println", reason = "no key may reach the terminal" },
+    { path = "std::eprint", reason = "no key may reach the terminal" },
+    { path = "std::eprintln", reason = "no key may reach the terminal" },
+    { path = "std::dbg", reason = "no key may reach the terminal" },
+]

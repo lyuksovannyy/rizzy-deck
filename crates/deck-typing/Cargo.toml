@@ -1,0 +1,23 @@
+[package]
+name = "deck-typing"
+description = "Fixes what was just typed in the wrong keyboard layout: observes only, opt-in, and no key leaves it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Only deck-app may depend on this crate.
+
+[features]
+# `FakeSource`, a keyboard for tests. Never in a build for users.
+testing = []
+
+[dependencies]
+deck-core = { path = "../deck-core" }
+deck-input = { path = "../deck-input" }
+deck-layout = { path = "../deck-layout" }
+deck-macos = { path = "../deck-macos" }
+log = "0.4"
+parking_lot = "0.12"
+
+[dev-dependencies]
+deck-layout = { path = "../deck-layout", features = ["testing"] }
