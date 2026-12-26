@@ -524,7 +524,7 @@ impl RecorderPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_stacked = is_stacked(window);
-        let [scenes, side, inspector, split] = self.sections.clone();
+        let [scenes, side, inspector, split, _] = self.sections.clone();
         let whole = StyleRefinement::default().size_full();
         if self.is_split() {
             self.is_one_scroll = scrolls_whole(window);

@@ -1,6 +1,6 @@
 //! What has been recorded: the folders of the recorder, and those of the Discord call recorder.
 
-use super::text::moment;
+use super::text::{ago, moment};
 use deck_recorder::takes::inside;
 use deck_recorder::{MANIFEST_FILE, Manifest};
 use deck_sunbird::SunbirdSettings;
@@ -69,13 +69,26 @@ impl Session {
     /// What it is called: the call it recorded, or what it is and when it was made.
     pub fn title(&self, now: SystemTime) -> String {
         self.place().unwrap_or_else(|| {
-            let kind = if self.is_replay() {
-                "Replay"
-            } else {
-                "Recording"
-            };
-            format!("{kind}, {}", moment(self.manifest.created_unix_ms, now))
+            let made = moment(self.manifest.created_unix_ms, now);
+            format!("{}, {made}", self.what())
         })
+    }
+
+    /// The same in two lines, for where there is little room.
+    pub fn title_lines(&self, now: SystemTime) -> (String, String) {
+        let created = self.manifest.created_unix_ms;
+        match self.place() {
+            Some(place) => (place, ago(created, &self.manifest.date, now)),
+            None => (self.what().to_owned(), moment(created, now)),
+        }
+    }
+
+    fn what(&self) -> &'static str {
+        if self.is_replay() {
+            "Replay"
+        } else {
+            "Recording"
+        }
     }
 
     /// The name of its folder.
