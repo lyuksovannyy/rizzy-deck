@@ -70,6 +70,7 @@ mod media;
 mod mosaic;
 mod player;
 mod preview;
+mod snap;
 mod sound;
 mod store;
 mod strip;
@@ -93,6 +94,9 @@ pub use player::{
     OnPictures, PlayView, Player, PlayerEvent, PlayerProblem, PlayerState, ProblemWith, Seek, Shown,
 };
 pub use preview::{PREVIEW_PICTURES, PREVIEW_STEP, Preview, PreviewTile, cached_preview, preview};
+pub use snap::{
+    MIN_PLACE, PlaceHandle, SNAP_REACH, SnapGuides, SnapLines, move_place, resize_place,
+};
 pub use sound::{SOUND_RATE, SoundChain, SoundMaker, SoundOut};
 pub use store::{
     EDITS_FILE, EditsFile, OpenedTake, Replacing, TakeStore, VERSION_FILE, VERSIONS_FOLDER,

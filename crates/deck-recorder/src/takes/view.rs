@@ -47,6 +47,27 @@ impl CustomLayout {
         Self { stage, places: all }
     }
 
+    /// What is on the stage now by [rank](ranks), as the custom layout for recordings without one of their
+    /// own: the `usual_custom` of [`arrange`]. `tiles` and `places` are what that takes and gives.
+    pub fn by_rank(
+        take: &Take,
+        tiles: &[usize],
+        places: &[Placed],
+        stage: StageSize,
+    ) -> Arrangement {
+        let ranks = ranks(&sizes_of(take, tiles));
+        let places = places.iter().filter_map(|place| {
+            Some(Placed {
+                input: ranks.iter().position(|input| *input == place.input)?,
+                rect: place.rect,
+            })
+        });
+        Arrangement {
+            stage,
+            places: places.collect(),
+        }
+    }
+
     /// The places of what is not in `shown`, on another stage.
     fn hidden(&self, shown: &[CustomPlace], stage: StageSize) -> Vec<CustomPlace> {
         let places = self.places.iter().enumerate().map(|(input, place)| Placed {
@@ -112,6 +133,23 @@ impl TakeView {
         self.track(id).is_shown.unwrap_or(is_on)
     }
 
+    /// Switches to the custom layout. If neither the take nor the settings, with `usual_custom`, have one, it
+    /// starts with what is on the stage now, so that nothing moves until the user moves it. `tiles` and
+    /// `places` are what [`arrange`] took and gave.
+    pub fn pick_custom(
+        &mut self,
+        usual_custom: Option<&Arrangement>,
+        take: &Take,
+        tiles: &[usize],
+        places: &[Placed],
+        stage: StageSize,
+    ) {
+        self.layout = Some(LayoutMode::Custom);
+        if self.custom.is_none() && usual_custom.is_none() {
+            self.custom = Some(CustomLayout::of(take, tiles, places, stage, None));
+        }
+    }
+
     /// Changes the choices for a video or sound. What is as at first is not kept.
     pub fn change_track(&mut self, id: &str, change: impl FnOnce(&mut TrackView)) {
         let mut track = self.track(id);
@@ -135,6 +173,11 @@ impl Default for TakeView {
     }
 }
 
+fn sizes_of(take: &Take, tiles: &[usize]) -> Vec<(u32, u32)> {
+    let sizes = tiles.iter().map(|index| take.tiles.get(*index)?.size());
+    sizes.map(|size| size.unwrap_or((1280, 720))).collect()
+}
+
 /// Places the videos `tiles` of a take on the stage, as the user has it: with the layout of the take, or
 /// else with `usual`, that of the settings. [`Placed::input`] is a place in `tiles`.
 ///
@@ -150,13 +193,12 @@ pub fn arrange(
     usual_custom: Option<&Arrangement>,
     stage: StageSize,
 ) -> Vec<Placed> {
-    let tile = |index: &usize| take.tiles.get(*index);
-    let sizes = tiles.iter().map(|index| tile(index)?.size());
-    let sizes: Vec<_> = sizes.map(|size| size.unwrap_or((1280, 720))).collect();
+    let sizes = sizes_of(take, tiles);
     let custom = || {
         if let Some(own) = &view.custom {
             let input_of = |id: &str| {
-                let is_it = |index: &usize| tile(index).is_some_and(|tile| tile.id == id);
+                let is_it =
+                    |index: &usize| take.tiles.get(*index).is_some_and(|tile| tile.id == id);
                 tiles.iter().position(is_it)
             };
             let places = own.places.iter().filter_map(|place| {
@@ -269,6 +311,59 @@ mod tests {
         view.layout = Some(LayoutMode::Spiral);
         let spiral = arrange(&take, &[0, 1], &view, LayoutMode::Grid, None, STAGE);
         assert_eq!(nothing, spiral);
+    }
+
+    /// But for rounding.
+    fn assert_same(a: &[Placed], b: &[Placed]) {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            let sides = |place: &Placed| {
+                let StageRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } = place.rect;
+                [x, y, width, height]
+            };
+            let mut sides = sides(a).into_iter().zip(sides(b));
+            let is_near = sides.all(|(a, b)| (a - b).abs() < 0.001);
+            assert!(a.input == b.input && is_near, "{a:?} is not {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_custom_layout_starts_with_what_is_seen() {
+        let take = take(&[(1280, 720), (3440, 1440), (1920, 1080)], 0);
+        let tiles = [0, 1, 2];
+        let mut view = TakeView::default();
+        let rows = arrange(&take, &tiles, &view, LayoutMode::Rows, None, STAGE);
+        view.pick_custom(None, &take, &tiles, &rows, STAGE);
+        let now = arrange(&take, &tiles, &view, LayoutMode::Rows, None, STAGE);
+        assert_same(&now, &rows);
+
+        // As the usual one, it is the same for a recording in another order.
+        let usual = CustomLayout::by_rank(&take, &tiles, &rows, STAGE);
+        let ranks: Vec<_> = usual.places.iter().map(|place| place.input).collect();
+        assert_eq!(ranks, [0, 1, 2]);
+        let mut fresh = TakeView::default();
+        fresh.pick_custom(Some(&usual), &take, &tiles, &[], STAGE);
+        assert_eq!(fresh.custom, None);
+        let other = super::super::fake::take(&[(1920, 1080), (1280, 720), (3440, 1440)], 0);
+        let placed = arrange(
+            &other,
+            &tiles,
+            &fresh,
+            LayoutMode::Grid,
+            Some(&usual),
+            STAGE,
+        );
+        let inputs: Vec<_> = placed.iter().map(|place| place.input).collect();
+        assert_eq!(inputs, [2, 0, 1]);
+        for (place, row) in placed.iter().zip(&rows) {
+            let input = row.input;
+            assert_same(&[Placed { input, ..*place }], &[*row]);
+        }
     }
 
     #[test]
