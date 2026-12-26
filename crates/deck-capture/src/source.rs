@@ -255,8 +255,6 @@ impl SourceSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotShared {
-    /// The user closed the question of the desktop without choosing.
-    Declined,
     /// The desktop ended its question before anything was chosen.
     Dismissed,
     /// The user did not answer in time.
@@ -268,6 +266,10 @@ pub enum NotShared {
     Skipped,
     /// The system does not let this program have it. The system remembers that itself.
     NoPermission,
+    /// The user closed the question of the desktop without choosing. A stored reason that this version does
+    /// not know counts as this, too: it is a no in any case.
+    #[serde(other)]
+    Declined,
 }
 
 impl fmt::Display for NotShared {

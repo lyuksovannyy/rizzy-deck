@@ -2,6 +2,7 @@
 
 use super::super::LinuxPlatform;
 use super::*;
+use crate::Platform as _;
 use crate::source::{CaptureSource, SourceSpec};
 use deck_core::paths::Paths;
 use std::io::{BufRead, BufReader};
@@ -386,6 +387,68 @@ fn a_token_is_used_up_by_every_start_and_an_answer_is_no_fault() {
     let (error, token) = open([ok, ok, ok], long);
     assert_eq!(error.refusal(), None, "{error}");
     assert_eq!(token.as_deref(), Some("new"));
+}
+
+/// The program may be ended while the dialog is open, and must not send the same token again then.
+#[test]
+fn a_token_is_forgotten_before_the_question() {
+    let folder = tempfile::tempdir().unwrap();
+    let answers = Arc::<Answers>::default();
+    let bus = Bus::with_answers(folder.path(), answers.clone());
+    let (capture, tokens) = capture_on(&bus, folder.path());
+    let key = "portal:display:1";
+    let spec = SourceSpec::Picker {
+        target: PickTarget::Display,
+        key: key.into(),
+    };
+    // Some portals ask at the second step, the others at the third.
+    for codes in [[Some(0), None, None], [Some(0), Some(0), None]] {
+        *answers.codes.lock() = codes;
+        tokens.set(key, Some("old")).unwrap();
+        let sent = answers.sent.lock().len();
+        let starts = answers.starts.load(Ordering::SeqCst);
+        let options = CaptureOptions {
+            timeout: Duration::from_secs(4),
+            ..CaptureOptions::default()
+        };
+        std::thread::scope(|scope| {
+            let opening = scope.spawn(|| capture.open(&spec, &options).map(drop));
+            eventually(|| match codes[1] {
+                None => answers.sent.lock().len() > sent,
+                Some(_) => answers.starts.load(Ordering::SeqCst) > starts,
+            });
+            assert_eq!(answers.sent.lock().last(), Some(&Some("old".to_owned())));
+            assert_eq!(tokens.get(key), None);
+            let error = opening.join().unwrap().unwrap_err();
+            assert_eq!(error.refusal(), Some(crate::NotShared::Unanswered));
+        });
+    }
+}
+
+/// Only where it is sure that nobody can be asked, a picker shows something without a question.
+#[test]
+fn a_picker_that_could_ask_has_nothing_in_its_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let bus = Bus::with_portal(folder.path());
+    let platform = |wayland| LinuxPlatform {
+        portal: bus.questions(),
+        wayland,
+        ..LinuxPlatform::new(TokenStore::new(&Paths::with_root(folder.path())))
+    };
+    let x11 = platform(false);
+    for target in [PickTarget::Display, PickTarget::Window, PickTarget::Any] {
+        assert_eq!(x11.without_question(target), None);
+        assert_eq!(platform(true).without_question(target), None);
+    }
+    assert!(!x11.has_no_picker(PickTarget::Display) && !x11.has_no_picker(PickTarget::Any));
+    drop(bus);
+    let bus = Bus::start(folder.path());
+    let bare = LinuxPlatform {
+        portal: bus.questions(),
+        ..x11
+    };
+    assert!(bare.has_no_picker(PickTarget::Display) && bare.has_no_picker(PickTarget::Any));
+    assert_eq!(bare.without_question(PickTarget::Window), None);
 }
 
 #[test]

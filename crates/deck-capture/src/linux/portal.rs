@@ -540,16 +540,31 @@ fn ask_for_screen(
     if let Some(mode) = plan.cursor {
         select.insert("cursor_mode", mode.into());
     }
-    let mut has_token = false;
+    let token = tokens.get(key).filter(|_| plan.persist);
+    let has_token = token.is_some();
     if plan.persist {
         select.insert("persist_mode", PERSIST_UNTIL_REVOKED.into());
-        if let Some(token) = tokens.get(key) {
-            select.insert("restore_token", token.into());
-            has_token = true;
+        if let Some(token) = &token {
+            select.insert("restore_token", token.clone().into());
         }
     }
+    // Forgotten before the question and not after it: the program may be ended while the dialog is open,
+    // and the used token would have the desktop ask again at the next start.
+    let remember = |token: Option<&str>| {
+        if let Err(error) = tokens.set(key, token) {
+            log::warn!("{error}");
+        }
+    };
+    if token.is_some() {
+        remember(None);
+    }
     let body = (&session_path, select);
-    let (code, _) = portal.request(SCREEN_CAST, "SelectSources", &body, stop)?;
+    let selected = portal.request(SCREEN_CAST, "SelectSources", &body, stop);
+    if !matches!(selected, Ok((0, _))) && token.is_some() {
+        // Nothing was started with it.
+        remember(token.as_deref());
+    }
+    let (code, _) = selected?;
     if code != 0 {
         // Those of wlroots and Hyprland ask here already.
         log::info!("{key}: the portal selected no source (code {code})");
@@ -561,15 +576,12 @@ fn ask_for_screen(
     sink.stage(Stage::Picker);
     let body = (&session_path, "", start);
     let answer = portal.request(SCREEN_CAST, "Start", &body, stop);
-    // The old token is used up in any case, also when nobody answered or the wait was given up. A key
-    // that kept it would seem to open without a question, and ask every time.
+    // Only an answer brings a new token. The old one is used up in any case.
     let token = match &answer {
         Ok((0, results)) if plan.persist => text(results, "restore_token"),
         _ => None,
     };
-    if let Err(error) = tokens.set(key, token.as_deref()) {
-        log::warn!("{error}");
-    }
+    remember(token.as_deref());
     let (code, results) = answer.inspect_err(|error| {
         log::info!("{key}: no answer to Start (token sent: {has_token}): {error}");
     })?;
