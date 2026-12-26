@@ -389,8 +389,8 @@ impl Shortcuts {
             if worker.join().is_err() {
                 log::error!("the shortcuts thread panicked");
             }
+            // Nobody is told: this is the end, and the windows go before a message could reach them.
             lock(&this.0.in_force).clear();
-            this.0.changes.publish(());
             if let Some(keys) = keys {
                 keys.cancel_capture();
             }

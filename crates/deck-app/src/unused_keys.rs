@@ -169,7 +169,8 @@ mod tests {
 
     #[test]
     fn navigation_and_typing_keep_their_effect() {
-        let is_for_the_focus = |keys: &str| is_for_the_focus(&Keystroke::parse(keys).unwrap());
+        let is_for_the_focus =
+            |keys: &'static str| is_for_the_focus(&Keystroke::parse(keys).unwrap());
         for keys in ["tab", "shift-tab", "down", "enter", "space", "escape", "a"] {
             assert!(is_for_the_focus(keys), "{keys}");
         }

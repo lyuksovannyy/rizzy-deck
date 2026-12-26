@@ -141,11 +141,11 @@ builtin_keys! {
     QUIT: MainWindow, "Mod+Q", "Quit", "app.quit";
     NEXT_PAGE: MainWindow, "Ctrl+Tab", "Next page";
     PREVIOUS_PAGE: MainWindow, "Ctrl+Shift+Tab", "Previous page";
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     HIDE: Everywhere, "Cmd+H", "Hide";
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     HIDE_OTHERS: Everywhere, "Alt+Cmd+H", "Hide others";
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     MINIMIZE: Everywhere, "Cmd+M", "Minimize";
     // The Kit binds it.
     OPEN_ITEM_MENU: Everywhere, "Shift+F10", "Open the menu of an item";
@@ -392,7 +392,7 @@ mod tests {
         for key in ALL {
             let shortcut = key.shortcut();
             assert!(shortcut.is_some(), "{}", key.keys);
-            let keystroke = Keystroke::parse(&keys::to_gpui(key.keys)).unwrap();
+            let keystroke = Keystroke::parse(keys::to_gpui(key.keys).leak()).unwrap();
             assert_eq!(keys::shortcut_of(&keystroke), shortcut, "{}", key.keys);
             assert!(key.pressed(&keystroke), "{}", key.keys);
         }
