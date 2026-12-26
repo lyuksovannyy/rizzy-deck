@@ -1,10 +1,10 @@
-//! Typing with the keys of a US keyboard, for where the active layout is known to be US.
+//! Typing with the keys of a US keyboard, for text that the active layout has on the same keys.
 
 use super::text::Keys;
 use crate::error::{InputError, Result};
-use crate::session::Session;
+use crate::layouts;
 use deck_core::keys::Key;
-use std::process::Command;
+use deck_layout::{Layout, Level, Out};
 use std::time::Duration;
 
 /// The key and whether Shift is needed for a character on the US layout.
@@ -82,16 +82,38 @@ pub(super) fn type_text(text: &str, delay: Duration, keys: &mut dyn Keys) -> Res
     result
 }
 
-/// The active layout as the desktop reports it, such as "us" or "us(intl)". `None` when there is no
-/// way to know.
-pub(super) fn active_layout(session: &Session) -> Option<String> {
-    if session.is_kde() {
-        kde_layout().ok()
-    } else if session.is_gnome() {
-        gnome_layout()
-    } else {
-        None
+/// Fails unless the active layout types this text with the keys of a US keyboard. The name of a layout
+/// does not tell: KDE leaves the variant out, so that Dvorak is "us" as well, and most layouts have the
+/// letters or the digits where the US one has them.
+pub(super) fn check_active(text: &str) -> Result<(), String> {
+    let read = || -> Result<Option<Layout>> {
+        let layouts = layouts::open()?;
+        let Some(index) = layouts.active()? else {
+            return Ok(None);
+        };
+        Ok(layouts.list()?.into_iter().nth(index))
+    };
+    match read() {
+        Ok(Some(layout)) if types(&layout, text) => Ok(()),
+        Ok(Some(layout)) => Err(format!("the active layout is {}", layout.name)),
+        Ok(None) => Err("the desktop does not tell the active layout".into()),
+        Err(error) => Err(error.to_string()),
     }
+}
+
+/// Whether the keys that type this text on a US keyboard type it with this layout, too.
+fn types(layout: &Layout, text: &str) -> bool {
+    text.chars().all(|character| match us_key(character) {
+        // Enter and Tab are the same everywhere.
+        Some((Key::Enter | Key::Tab, _)) => true,
+        Some((key, shift)) => {
+            let out = layout
+                .table()
+                .and_then(|table| table.get(key, Level::new(shift, false)));
+            out.and_then(Out::as_char) == Some(character)
+        }
+        None => false,
+    })
 }
 
 /// The major and minor version of the KWin that runs, if it tells.
@@ -128,60 +150,10 @@ fn session_bus() -> zbus::Result<zbus::blocking::Connection> {
         .build()
 }
 
-/// KWin has the list only when more than one layout is set up; the call fails otherwise.
-fn kde_layout() -> zbus::Result<String> {
-    let connection = session_bus()?;
-    let call = |method: &str| {
-        connection.call_method(
-            Some("org.kde.keyboard"),
-            "/Layouts",
-            Some("org.kde.KeyboardLayouts"),
-            method,
-            &(),
-        )
-    };
-    let index: u32 = call("getLayout")?.body().deserialize()?;
-    let list: Vec<(String, String, String)> = call("getLayoutsList")?.body().deserialize()?;
-    let (name, variant, _) = list
-        .into_iter()
-        .nth(index as usize)
-        .ok_or_else(|| zbus::Error::Failure("no active layout".into()))?;
-    Ok(if variant.is_empty() {
-        name
-    } else {
-        format!("{name}({variant})")
-    })
-}
-
-fn gnome_layout() -> Option<String> {
-    let read = |key: &str| {
-        let output = Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.input-sources", key])
-            .output()
-            .ok()?;
-        first_gnome_source(&String::from_utf8_lossy(&output.stdout))
-    };
-    // The most recently used one is the active one. The list is empty until the first switch.
-    read("mru-sources").or_else(|| read("sources"))
-}
-
-/// The first layout of a GVariant list such as `[('xkb', 'us+intl'), ('ibus', 'mozc')]`. An input
-/// method is not a layout, so it yields its name with a prefix and is never taken for US.
-fn first_gnome_source(list: &str) -> Option<String> {
-    let mut quoted = list.split('\'').skip(1).step_by(2);
-    let (kind, name) = (quoted.next()?, quoted.next()?);
-    Some(match kind {
-        "xkb" => match name.split_once('+') {
-            Some((layout, variant)) => format!("{layout}({variant})"),
-            None => name.to_owned(),
-        },
-        _ => format!("{kind}:{name}"),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_layout::testing;
 
     #[test]
     fn all_printable_ascii_has_a_key() {
@@ -230,6 +202,19 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_of_the_layout_decide() {
+        let ascii: String = (' '..='~').chain(['\n', '\t']).collect();
+        assert!(types(&testing::us(), &ascii));
+        assert!(!types(&testing::us_intl(), "it's"), "a dead key");
+        assert!(types(&testing::us_intl(), "Hello, World!"));
+        assert!(!types(&testing::ru(), "Hello"));
+        assert!(types(&testing::ru(), "2026 - 12\n"));
+        assert!(!types(&testing::de(), "z"), "it has y there");
+        assert!(!types(&testing::us(), "é"));
+        assert!(!types(&testing::input_method(), "a"));
+    }
+
+    #[test]
     fn kwin_versions_are_read() {
         let text = "KWin Support Information:\n\nVersion\n=======\nKWin version: 6.8.4\n\
                     Qt Version: 6.12.1\n";
@@ -237,14 +222,5 @@ mod tests {
         assert_eq!(parse_kwin_version("KWin version: 6.10.80"), Some((6, 10)));
         assert_eq!(parse_kwin_version("Qt Version: 6.12.1"), None);
         assert_eq!(parse_kwin_version("KWin version: git"), None);
-    }
-
-    #[test]
-    fn gnome_sources_are_read() {
-        let first = |list| first_gnome_source(list);
-        assert_eq!(first("[('xkb', 'us'), ('xkb', 'ru')]\n").unwrap(), "us");
-        assert_eq!(first("[('xkb', 'us+intl')]").unwrap(), "us(intl)");
-        assert_eq!(first("[('ibus', 'mozc-jp')]").unwrap(), "ibus:mozc-jp");
-        assert_eq!(first("@a(ss) []"), None);
     }
 }
