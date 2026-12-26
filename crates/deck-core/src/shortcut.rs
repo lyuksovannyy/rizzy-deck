@@ -7,6 +7,8 @@
 use crate::keys::{Key, Modifiers, MouseButton};
 use crate::platform::Platform;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -271,6 +273,110 @@ impl Shortcut {
             _ => Ok(()),
         }
     }
+
+    /// Whether the system takes these keys before any shortcut: Ctrl+Alt+F1 to F12 on Linux, which
+    /// switch to another terminal.
+    pub fn switches_terminal(self, platform: Platform) -> bool {
+        platform == Platform::Linux
+            && self.modifiers == Modifiers::CTRL | Modifiers::ALT
+            && self.key().is_some_and(is_terminal)
+    }
+
+    /// These keys with every further mix of Ctrl, Shift and Alt, for a shortcut that is to work also
+    /// while the user holds those for something else. Meta stays with the desktop.
+    ///
+    /// Empty where that is not offered: only function, media and launch keys mean the same with a
+    /// modifier. Ctrl+Alt with a letter is how AltGr types on Windows, and Shift makes another sign of a
+    /// digit. Mouse buttons and lone modifiers work with more held anyway.
+    pub fn with_more_modifiers(self) -> Vec<Self> {
+        self.with_more_modifiers_on(Platform::current())
+    }
+
+    fn with_more_modifiers_on(self, platform: Platform) -> Vec<Self> {
+        if !self.key().is_some_and(is_free_of_modifiers) {
+            return Vec::new();
+        }
+        let (ctrl, shift, alt) = (Modifiers::CTRL, Modifiers::SHIFT, Modifiers::ALT);
+        let mixes = [
+            ctrl,
+            shift,
+            alt,
+            ctrl | shift,
+            ctrl | alt,
+            shift | alt,
+            ctrl | shift | alt,
+        ];
+        let closes_window = Self::new(alt, Key::F4);
+        // Which more modifiers still switch depends on the layout.
+        let may_switch = |it: Self| {
+            platform == Platform::Linux
+                && it.modifiers.contains(ctrl | alt)
+                && it.key().is_some_and(is_terminal)
+        };
+        (mixes.into_iter())
+            // Each result once.
+            .filter(|more| more.difference(self.modifiers) == *more)
+            .map(|more| Self::new(self.modifiers | more, self.trigger))
+            .filter(|it| *it != closes_window && !may_switch(*it))
+            .collect()
+    }
+
+    /// Whether a shortcut that was just recorded should work with more modifiers from the start: a lone
+    /// F13 to F24. No program is likely to need Ctrl+F13, while Ctrl+F5 matters in many.
+    pub fn suggests_more_modifiers(self) -> bool {
+        let is_extra = |key| (Key::F13..=Key::F24).contains(&key);
+        self.modifiers.is_empty() && self.key().is_some_and(is_extra)
+    }
+}
+
+/// F1 to F12, which have a terminal each on Linux.
+fn is_terminal(key: Key) -> bool {
+    (Key::F1..=Key::F12).contains(&key)
+}
+
+/// F1 to F24, media and launch keys: see [`Shortcut::with_more_modifiers`].
+fn is_free_of_modifiers(key: Key) -> bool {
+    (Key::F1..=Key::F24).contains(&key)
+        || matches!(
+            key,
+            Key::MediaPlayPause
+                | Key::MediaStop
+                | Key::MediaNext
+                | Key::MediaPrevious
+                | Key::MediaRewind
+                | Key::MediaFastForward
+                | Key::VolumeUp
+                | Key::VolumeDown
+                | Key::VolumeMute
+                | Key::MicMute
+                | Key::BrowserBack
+                | Key::BrowserForward
+                | Key::BrowserRefresh
+                | Key::BrowserSearch
+                | Key::BrowserHome
+                | Key::LaunchMail
+                | Key::LaunchMedia
+                | Key::LaunchCalculator
+        )
+}
+
+/// The further combinations that each shortcut gets, for shortcuts in the order of precedence that say
+/// whether they [want more](Shortcut::with_more_modifiers). The one place that decides who has one:
+///
+/// 1. the shortcut whose own keys these are, whether it wants more or not;
+/// 2. of those that want more, the one with more modifiers of its own;
+/// 3. the first of them.
+pub fn share_out(wanted: &[(Shortcut, bool)]) -> Vec<Vec<Shortcut>> {
+    let mut taken: HashSet<Shortcut> = wanted.iter().map(|(own, _)| *own).collect();
+    let mut order: Vec<usize> = (0..wanted.len()).filter(|index| wanted[*index].1).collect();
+    // A stable sort: among equals the order stays.
+    order.sort_by_key(|index| Reverse(wanted[*index].0.modifiers.iter().count()));
+    let mut shares = vec![Vec::new(); wanted.len()];
+    for index in order {
+        let more = wanted[index].0.with_more_modifiers();
+        shares[index] = more.into_iter().filter(|it| taken.insert(*it)).collect();
+    }
+    shares
 }
 
 /// What goes between keycaps when they are written as text.
@@ -532,6 +638,82 @@ mod tests {
             reason("a").to_string(),
             "A is used for typing; add Ctrl, Alt or Meta"
         );
+    }
+
+    fn names(shortcuts: Vec<Shortcut>) -> Vec<String> {
+        shortcuts.iter().map(Shortcut::to_string).collect()
+    }
+
+    #[test]
+    fn more_modifiers_are_every_further_mix() {
+        let more = |text, platform| names(parse(text).with_more_modifiers_on(platform));
+        let of_f13 = [
+            "Ctrl+F13",
+            "Shift+F13",
+            "Alt+F13",
+            "Ctrl+Shift+F13",
+            "Ctrl+Alt+F13",
+            "Alt+Shift+F13",
+            "Ctrl+Alt+Shift+F13",
+        ];
+        assert_eq!(more("F13", Platform::Linux), of_f13);
+        let of_ctrl_f9 = ["Ctrl+Shift+F9", "Ctrl+Alt+F9", "Ctrl+Alt+Shift+F9"];
+        assert_eq!(more("Ctrl+F9", Platform::Windows), of_ctrl_f9);
+        assert_eq!(more("Ctrl+F9", Platform::Linux), ["Ctrl+Shift+F9"]);
+        assert_eq!(more("Meta+VolumeUp", Platform::MacOs).len(), 7);
+        assert_eq!(more("Ctrl+Alt+Shift+F13", Platform::Linux), [""; 0]);
+        // It closes a window.
+        let of_f4 = more("F4", Platform::Windows);
+        assert!(of_f4.len() == 6 && !of_f4.contains(&"Alt+F4".to_owned()));
+        for keys in [
+            "Ctrl+A",
+            "Ctrl+1",
+            "Ctrl+Numpad5",
+            "Meta+Left",
+            "PrintScreen",
+            "Pause",
+            "ScrollLock",
+            "Mouse4",
+            "ControlRight",
+        ] {
+            assert_eq!(more(keys, Platform::Windows), [""; 0], "{keys}");
+        }
+    }
+
+    #[test]
+    fn only_lone_extra_function_keys_start_with_more_modifiers() {
+        let suggests = |text| parse(text).suggests_more_modifiers();
+        assert!(suggests("F13") && suggests("F24"));
+        for keys in ["F12", "Ctrl+F13", "MediaPlayPause", "Mouse4", "Ctrl+A"] {
+            assert!(!suggests(keys), "{keys}");
+        }
+    }
+
+    #[test]
+    fn each_combination_goes_to_one_shortcut() {
+        let share = |wanted: &[(&str, bool)]| {
+            let wanted: Vec<_> = (wanted.iter())
+                .map(|(text, more)| (parse(text), *more))
+                .collect();
+            share_out(&wanted)
+                .into_iter()
+                .map(names)
+                .collect::<Vec<_>>()
+        };
+        let has = |list: &[String], keys: &str| list.iter().any(|it| it == keys);
+        // One whose own keys they are goes first, wherever it stands.
+        let shares = share(&[("F13", true), ("Ctrl+F13", false)]);
+        assert!(shares[0].len() == 6 && !has(&shares[0], "Ctrl+F13"));
+        assert!(shares[1].is_empty());
+        // Then the one that has more of its own.
+        let shares = share(&[("F13", true), ("Ctrl+F13", true)]);
+        assert_eq!(shares[0], ["Shift+F13", "Alt+F13", "Alt+Shift+F13"]);
+        assert_eq!(shares[1].len(), 3);
+        // Then the first.
+        let shares = share(&[("Shift+F13", true), ("Ctrl+F13", true)]);
+        assert!(has(&shares[0], "Ctrl+Shift+F13") && !has(&shares[1], "Ctrl+Shift+F13"));
+        assert_eq!(share(&[("F13", false), ("F14", false)]), [[""; 0], [""; 0]]);
+        assert!(share(&[]).is_empty());
     }
 
     #[test]
