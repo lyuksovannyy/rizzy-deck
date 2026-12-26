@@ -9,7 +9,7 @@ use crate::ui::icon;
 use deck_recorder::CanvasSize;
 use deck_recorder::takes::{
     CustomLayout, LayoutMode, PlaceHandle, Placed, ProblemWith, SNAP_REACH, SnapGuides, SnapLines,
-    StageRect, StageSize, arrange, move_place, resize_place,
+    StageRect, StageSize, arrange, grow_place, move_place, resize_place,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -40,7 +40,7 @@ struct Gesture {
     lines: SnapLines,
     guides: SnapGuides,
     /// The layout before, to go back to.
-    before: Option<CustomLayout>,
+    before: (Option<LayoutMode>, Option<CustomLayout>),
     has_moved: bool,
 }
 
@@ -74,6 +74,7 @@ impl RecordingPlayer {
     /// Lets the user move the videos of the custom layout.
     pub fn arrange(&mut self, cx: &mut Context<Self>) {
         self.solo = None;
+        self.is_used = true;
         self.arranging = Some(Arranging::default());
         cx.notify();
     }
@@ -90,7 +91,9 @@ impl RecordingPlayer {
         };
         if let Some(gesture) = arranging.gesture.take() {
             if gesture.has_moved {
-                self.view.custom = gesture.before;
+                (self.view.layout, self.view.custom) = gesture.before;
+                // What was dragged so far may have been saved already.
+                self.unsaved.0 = true;
                 self.changed(cx);
             }
         } else if arranging.selected.take().is_none() {
@@ -136,6 +139,8 @@ impl RecordingPlayer {
         let before = self.view.custom.take();
         let new = CustomLayout::of(&take, &videos, &places, self.size, before.as_ref());
         self.view.custom = Some(new);
+        // It may have been the usual layout until now, which another one can take the place of.
+        self.view.layout = Some(LayoutMode::Custom);
         self.unsaved.0 = true;
         self.changed(cx);
     }
@@ -163,11 +168,7 @@ impl RecordingPlayer {
         let Some((tile, rect)) = self.selected_place() else {
             return false;
         };
-        let lines = SnapLines::new(self.size, []);
-        let by = (by, by * rect.height / rect.width.max(1.0));
-        let corner = PlaceHandle { x: 1, y: 1 };
-        let (rect, _) = resize_place(rect, corner, by, true, &lines, 0.0);
-        self.put(tile, rect, cx);
+        self.put(tile, grow_place(rect, by, self.size), cx);
         true
     }
 
@@ -207,7 +208,7 @@ impl RecordingPlayer {
             Some(videos[place.input]) != tile
         });
         let lines = SnapLines::new(self.size, others.map(|place| place.rect));
-        let before = self.view.custom.clone();
+        let before = (self.view.layout, self.view.custom.clone());
         if let Some(arranging) = &mut self.arranging {
             arranging.selected = hit.map(|(tile, ..)| tile);
             arranging.gesture = hit.map(|(_, start, drag)| Gesture {
@@ -334,6 +335,9 @@ impl RecordingPlayer {
             .relative()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::stage_down));
         if let Some((sign, title, about)) = self.message() {
+            // What is not seen is not decoded either.
+            self.rooms.clear();
+            self.tell();
             return stage
                 .child(render_message(sign, title, about, cx))
                 .into_any_element();
@@ -381,7 +385,11 @@ impl RecordingPlayer {
             let name = self.alone()?;
             (
                 "stage-alone",
-                format!("Only {name} is shown. Esc shows all."),
+                match self.full {
+                    FullScreen::Off => format!("Only {name} is shown. Esc shows all."),
+                    // There Esc leaves full screen first.
+                    _ => format!("Only {name} is shown. 0 shows all."),
+                },
             )
         };
         let pill = div()

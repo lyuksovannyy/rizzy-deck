@@ -1,7 +1,7 @@
 //! What a manifest holds, for the player: videos and sounds, each made of the files that follow one
 //! another.
 
-use super::media::{Media, PictureInfo, Probe};
+use super::media::{Halt, Media, PictureInfo, Probe};
 use super::view::TakeView;
 use crate::error::RecorderError;
 use crate::manifest::{Manifest, ManifestTrack, Mark, TrackKind, TrackSource};
@@ -115,8 +115,6 @@ pub struct Take {
 const NOT_KNOWN: Duration = Duration::MAX;
 /// Two files of the same source that follow each other within this time are one video or sound.
 const JOIN_MS: u64 = 1000;
-/// How many files are asked at the same time.
-const AT_ONCE: usize = 4;
 
 /// A file a manifest names, unless it leads out of the folder.
 pub fn inside(folder: &Path, file: &str) -> Option<PathBuf> {
@@ -428,7 +426,9 @@ impl Take {
     /// and sounds that cannot be read, and why; they stay in the lists.
     ///
     /// A file is asked only if there is something to learn from it, so a recent recording is ready at once.
-    pub fn measure(&mut self, media: &dyn Media) -> Vec<(String, RecorderError)> {
+    ///
+    /// `halt` ends it early. Then the take is as it was, and nothing is returned: ask [`Halt::is_set`].
+    pub fn measure(&mut self, media: &dyn Media, halt: &Halt) -> Vec<(String, RecorderError)> {
         let is_whole = self.is_complete && !self.length.is_zero();
         let mut wanted: Vec<PathBuf> = Vec::new();
         for tile in &self.tiles {
@@ -447,7 +447,10 @@ impl Take {
                     .map(|part| part.file.clone()),
             );
         }
-        let mut found = probe_all(media, wanted);
+        let mut found = probe_all(media, wanted, halt);
+        if halt.is_set() {
+            return Vec::new();
+        }
         if !is_whole {
             let ends = found.values().flatten().filter_map(|probe| probe.end);
             self.length = ends.max().unwrap_or(self.length);
@@ -562,16 +565,20 @@ impl Take {
 fn probe_all(
     media: &dyn Media,
     mut files: Vec<PathBuf>,
+    halt: &Halt,
 ) -> BTreeMap<PathBuf, Result<Probe, RecorderError>> {
     files.sort_unstable();
     files.dedup();
     let found = Mutex::new(BTreeMap::new());
-    for some in files.chunks(AT_ONCE) {
+    for some in files.chunks(Halt::AT_ONCE) {
+        if halt.is_set() {
+            break;
+        }
         std::thread::scope(|scope| {
             for file in some {
                 let found = &found;
                 scope.spawn(move || {
-                    let answer = media.probe(file);
+                    let answer = media.probe(file, halt);
                     found.lock().insert(file.clone(), answer);
                 });
             }
@@ -648,9 +655,9 @@ mod tests {
         assert_eq!(tile.size(), Some((100, 100)));
 
         let media = FakeMedia::default();
-        assert_eq!(take.measure(&media).len(), 1);
+        assert_eq!(take.measure(&media, &Halt::default()).len(), 1);
         media.add("/take/second.mkv", FakeFile::video(300, 200));
-        assert!(take.measure(&media).is_empty());
+        assert!(take.measure(&media, &Halt::default()).is_empty());
         assert_eq!(take.tiles[0].size(), Some((300, 200)));
     }
 
@@ -874,7 +881,7 @@ mod tests {
             ..FakeFile::sound()
         };
         media.add(&second, broken);
-        let unreadable = take.measure(&media);
+        let unreadable = take.measure(&media, &Halt::default());
         let ids: Vec<_> = unreadable.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, [PROGRAM]);
         // The third is on instead of the second, which cannot be read.
@@ -887,7 +894,10 @@ mod tests {
         manifest.program.as_mut().unwrap().more_from_ms = vec![3000, 7000];
         let (_dir, mut take) = load(&manifest, &[]);
         assert_eq!(starts(&take.tiles[0].parts), [0, 3000, 7000]);
-        assert!(take.measure(&FakeMedia::default()).is_empty());
+        assert!(
+            take.measure(&FakeMedia::default(), &Halt::default())
+                .is_empty()
+        );
         let (_dir, take) = load(&manifest, &["program.mkv"]);
         assert_eq!(starts(&take.tiles[0].parts), [0, 7000]);
     }
@@ -913,7 +923,7 @@ mod tests {
         media.add(file("Stream"), stream);
         // It should have a video.
         media.add(file("Camera"), FakeFile::sound());
-        let unreadable = take.measure(&media);
+        let unreadable = take.measure(&media, &Halt::default());
         let ids: Vec<_> = unreadable.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["Camera", "Ann"]);
         assert_eq!(take.length, LENGTH);
@@ -922,7 +932,7 @@ mod tests {
         assert_eq!(sounds, ["Ann*", "Stream/0*", "Stream/1*", "Camera/0*"]);
         assert_eq!(take.sounds[2].label, "The Stream, sound 2");
         // Asked again, nothing is added twice.
-        take.measure(&media);
+        take.measure(&media, &Halt::default());
         assert_eq!(take.sounds.len(), 4);
     }
 
@@ -983,7 +993,7 @@ mod tests {
         media.set_others(FakeFile::video(1920, 1080));
         let first = dir.path().join("Screen/stream.mkv");
         media.add(first, FakeFile::video(3440, 1440));
-        assert!(take.measure(&media).is_empty());
+        assert!(take.measure(&media, &Halt::default()).is_empty());
         let tiles = ["Screen/stream*", "Screen 2/stream*", "Screen 3/stream*"];
         let (all, sounds) = listed(&take);
         assert_eq!(

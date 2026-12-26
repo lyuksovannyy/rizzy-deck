@@ -4,9 +4,9 @@
 //! seen and heard a moment ago is kept, so that going back a few pictures, or playing on after a pause,
 //! needs no file to be opened again.
 
-use super::media::{Media, PictureAsk, PictureStream, SoundAsk, SoundInput, SoundStream};
+use super::media::{Halt, Media, PictureAsk, PictureStream, SoundAsk, SoundInput, SoundStream};
 use super::sound::{SOUND_RATE, frame_at, time_of};
-use super::strip::{Halt, within};
+use super::strip::within;
 use super::take::{Part, Sound, Tile};
 use crate::error::RecorderError;
 use crate::pacing::FrameRate;
@@ -208,7 +208,8 @@ impl PictureReader {
         let info = match part.picture {
             Some(info) => info,
             // It says why it could not be measured.
-            None => (self.media.probe(&part.file)?.picture).ok_or(RecorderError::NothingToPlay)?,
+            None => (self.media.probe(&part.file, &self.halt)?.picture)
+                .ok_or(RecorderError::NothingToPlay)?,
         };
         let stream = self.media.pictures(&PictureAsk {
             file: part.file.clone(),
@@ -301,6 +302,8 @@ pub(super) struct SoundFeed {
     blocks: VecDeque<(u64, Vec<f32>)>,
     end: u64,
     problems: Vec<(usize, String)>,
+    /// All that cannot be read, by place in [`Take::sounds`](super::Take::sounds).
+    broken: Vec<usize>,
     halt: Halt,
     reader: Option<JoinHandle<()>>,
 }
@@ -331,6 +334,7 @@ impl SoundFeed {
             })
             .ok();
         Self {
+            broken: problems.iter().map(|(index, _)| *index).collect(),
             sounds,
             start,
             cursor: start,
@@ -354,11 +358,30 @@ impl SoundFeed {
                     self.end += frames as u64;
                 }
                 Ok(SoundItem::Broken(place, problem)) => {
+                    self.broken.push(self.sounds[place]);
                     self.problems.push((self.sounds[place], problem));
                 }
                 Err(_) => break,
             }
         }
+    }
+
+    /// Goes on to this frame, or as far as there is something, past what comes too late to be heard. Otherwise
+    /// a stream that took long to open would stay full of old sound, and never take over from another one.
+    pub fn catch_up(&mut self, to: u64) {
+        loop {
+            self.pull();
+            let late = to.min(self.end).saturating_sub(self.cursor);
+            if late == 0 {
+                return;
+            }
+            self.skip(usize::try_from(late).unwrap_or(usize::MAX));
+        }
+    }
+
+    /// Whether this sound is known to be played by it.
+    pub fn plays(&self, index: usize) -> bool {
+        self.end > self.start && self.sounds.contains(&index) && !self.broken.contains(&index)
     }
 
     /// How many frames are there from the cursor on. All of them if there are no sounds, as silence needs no
@@ -373,7 +396,8 @@ impl SoundFeed {
     /// Goes to a frame that is still or already there. False if it is not.
     pub fn go_to(&mut self, frame: u64) -> bool {
         let first = self.blocks.front().map_or(self.start, |(start, _)| *start);
-        let is_there = self.sounds.is_empty() || (first..=self.end).contains(&frame);
+        let is_silent = self.sounds.is_empty() || self.reader.is_none();
+        let is_there = is_silent || (first..=self.end).contains(&frame);
         if is_there {
             self.cursor = frame;
         }

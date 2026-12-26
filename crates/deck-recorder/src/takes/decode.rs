@@ -14,7 +14,8 @@
 //!   filters `fps` and `aresample` drop what is too early. The latter leaves up to a millisecond as it is.
 
 use super::media::{
-    KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundStream, Stopper,
+    Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundStream,
+    Stopper,
 };
 use super::sound::frame_at;
 use crate::compositor::BufferPool;
@@ -102,9 +103,36 @@ impl FfmpegMedia {
         Running::start(&mut command, format!("reading {}", file.display()))
     }
 
-    fn look_into(&self, file: &Path) -> Result<Probe, RecorderError> {
+    /// What is in a file, from memory if it has not changed.
+    fn know(&self, file: &Path, stop: &StopSwitch) -> Result<Probe, RecorderError> {
+        let data = file.metadata();
+        let data = data.map_err(RecorderError::io(file.display().to_string()))?;
+        let stamp = (data.len(), data.modified().ok());
+        if let Some((then, probe)) = self.known.lock().get(file)
+            && *then == stamp
+        {
+            return Ok(probe.clone());
+        }
+        let probe = self.look_into(file, stop)?;
+        let known = (stamp, probe.clone());
+        self.known.lock().insert(file.to_owned(), known);
+        Ok(probe)
+    }
+
+    fn look_into(&self, file: &Path, stop: &StopSwitch) -> Result<Probe, RecorderError> {
         let what = format!("reading {}", file.display());
-        let found = self.ffmpeg.ask(&what, probe_args(file), PROBE_LIMIT)?;
+        let ask = |args, limit| {
+            if stop.is_off() {
+                return Err(RecorderError::Closed);
+            }
+            let watch = |tree: &Arc<Tree>| stop.watch(tree);
+            let found = self.ffmpeg.ask(&what, args, limit, watch);
+            match stop.is_off() {
+                true => Err(RecorderError::Closed),
+                false => found,
+            }
+        };
+        let found = ask(probe_args(file), PROBE_LIMIT)?;
         let Some(said) = Said::of(&found.stderr) else {
             return Err(RecorderError::Ffmpeg {
                 what,
@@ -120,13 +148,14 @@ impl FfmpegMedia {
         }
         let end = match said.end {
             Some(end) => Some(end),
-            None => {
-                let packets = self.ffmpeg.ask(&what, scan_args(file), SCAN_LIMIT);
-                packets
-                    .inspect_err(|error| log::debug!("the end is not known: {error}"))
-                    .ok()
-                    .and_then(|packets| last_packet(&packets.stdout))
-            }
+            None => match ask(scan_args(file), SCAN_LIMIT) {
+                Ok(packets) => last_packet(&packets.stdout),
+                Err(RecorderError::Closed) => return Err(RecorderError::Closed),
+                Err(error) => {
+                    log::debug!("the end is not known: {error}");
+                    None
+                }
+            },
         };
         Ok(Probe {
             picture,
@@ -137,19 +166,10 @@ impl FfmpegMedia {
 }
 
 impl Media for FfmpegMedia {
-    fn probe(&self, file: &Path) -> Result<Probe, RecorderError> {
-        let data = file.metadata();
-        let data = data.map_err(RecorderError::io(file.display().to_string()))?;
-        let stamp = (data.len(), data.modified().ok());
-        if let Some((then, probe)) = self.known.lock().get(file)
-            && *then == stamp
-        {
-            return Ok(probe.clone());
-        }
-        let probe = self.look_into(file)?;
-        let known = (stamp, probe.clone());
-        self.known.lock().insert(file.to_owned(), known);
-        Ok(probe)
+    fn probe(&self, file: &Path, halt: &Halt) -> Result<Probe, RecorderError> {
+        let stop = StopSwitch::default();
+        halt.watch(stop.stopper());
+        self.know(file, &stop)
     }
 
     fn pictures(&self, ask: &PictureAsk) -> Result<Box<dyn PictureStream>, RecorderError> {
@@ -178,18 +198,11 @@ impl Media for FfmpegMedia {
     }
 
     fn key_pictures(&self, ask: &KeyAsk) -> Result<Box<dyn PictureStream>, RecorderError> {
-        let end = match ask.every >= SEEK_FROM {
-            true => self.probe(&ask.file)?.end,
-            false => None,
-        };
-        let count = end.map(|end| {
-            let every = ask.every.as_nanos().max(1);
-            usize::try_from(end.as_nanos().div_ceil(every)).unwrap_or(usize::MAX)
-        });
         Ok(Box::new(FfmpegKeys {
             media: self.clone(),
             ask: ask.clone(),
-            count,
+            is_counted: ask.every < SEEK_FROM,
+            count: None,
             running: None,
             frames: Frames::new(ask.size),
             stop: StopSwitch::default(),
@@ -715,6 +728,8 @@ impl PictureStream for FfmpegPictures {
 struct FfmpegKeys {
     media: FfmpegMedia,
     ask: KeyAsk,
+    /// Whether `count` is known. The file may have to be read for it, so that can be stopped as well.
+    is_counted: bool,
     /// How many there are, if they are looked up one by one.
     count: Option<usize>,
     running: Option<Running>,
@@ -727,6 +742,16 @@ impl FfmpegKeys {
     fn time_of(&self, index: usize) -> Duration {
         let index = u32::try_from(index).unwrap_or(u32::MAX);
         self.ask.every.saturating_mul(index)
+    }
+
+    fn count(&mut self) -> Result<(), RecorderError> {
+        let end = self.media.know(&self.ask.file, &self.stop)?.end;
+        self.count = end.map(|end| {
+            let every = self.ask.every.as_nanos().max(1);
+            usize::try_from(end.as_nanos().div_ceil(every)).unwrap_or(usize::MAX)
+        });
+        self.is_counted = true;
+        Ok(())
     }
 
     fn start(&mut self) -> Result<(), RecorderError> {
@@ -747,6 +772,9 @@ impl FfmpegKeys {
 
 impl PictureStream for FfmpegKeys {
     fn next(&mut self) -> Result<Option<VideoFrame>, RecorderError> {
+        if !self.is_counted {
+            self.count()?;
+        }
         if self.stop.is_off() || self.count.is_some_and(|count| self.next >= count) {
             return Ok(None);
         }

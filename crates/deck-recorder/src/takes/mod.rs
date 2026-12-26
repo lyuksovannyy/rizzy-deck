@@ -24,7 +24,7 @@
 //!
 //! ```no_run
 //! use deck_recorder::takes::{
-//!     FfmpegMedia, LayoutMode, PlayView, Player, StageSize, Take, TakeStore, arrange,
+//!     FfmpegMedia, Halt, LayoutMode, PlayView, Player, StageSize, Take, TakeStore, arrange,
 //! };
 //! use deck_recorder::{CanvasSize, Ffmpeg, Manifest};
 //! use std::{path::Path, sync::Arc};
@@ -33,7 +33,7 @@
 //! let folder = Path::new("/videos/2026-12-26 13-52-51");
 //! let media = Arc::new(FfmpegMedia::new(Ffmpeg::locate(None)?));
 //! let mut take = Take::load(folder, &Manifest::load(folder)?)?;
-//! let unreadable = take.measure(&*media);
+//! let unreadable = take.measure(&*media, &Halt::default());
 //! let view = TakeStore::open(folder, false).view;
 //!
 //! let shown = take.shown_tiles(&view);
@@ -88,7 +88,7 @@ pub use edit::{
 pub use export::{SaveEnd, SaveJob, SaveProgress, SaveTo, Saved, save};
 pub use look::apply_look;
 pub use media::{
-    KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
+    Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
     SoundStream, Stopper,
 };
 pub use mosaic::{
@@ -97,9 +97,11 @@ pub use mosaic::{
 pub use player::{
     OnPictures, PlayView, Player, PlayerEvent, PlayerProblem, PlayerState, ProblemWith, Seek, Shown,
 };
-pub use preview::{PREVIEW_PICTURES, PREVIEW_STEP, Preview, PreviewTile, cached_preview, preview};
+pub use preview::{
+    PREVIEW_PICTURES, PREVIEW_STEP, Preview, PreviewTile, cached_preview, forget_preview, preview,
+};
 pub use snap::{
-    MIN_PLACE, PlaceHandle, SNAP_REACH, SnapGuides, SnapLines, move_place, resize_place,
+    MIN_PLACE, PlaceHandle, SNAP_REACH, SnapGuides, SnapLines, grow_place, move_place, resize_place,
 };
 pub use sound::{SOUND_RATE, SoundChain, SoundMaker, SoundOut};
 pub use store::{

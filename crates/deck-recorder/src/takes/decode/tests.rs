@@ -205,7 +205,7 @@ fn every_picture_is_shown_once_in_a_file_with_a_steady_rate() {
     for name in ["x.mkv", "x.mp4"] {
         let file = dir.path().join(name);
         numbered(&media, &file, 300, "null", 120);
-        let probe = media.probe(&file).unwrap();
+        let probe = media.probe(&file, &Halt::default()).unwrap();
         let picture = probe.picture.unwrap();
         assert_eq!((picture.width, picture.height), (64, 48));
         assert_eq!(picture.fps, Some(FrameRate::FPS_60));
@@ -260,7 +260,10 @@ fn a_file_that_begins_later_is_black_before() {
     let dir = tempfile::tempdir().unwrap();
     let (media, file) = (media(), dir.path().join("x.mkv"));
     numbered(&media, &file, 120, "setpts=PTS+5/TB", 60);
-    assert_eq!(media.probe(&file).unwrap().end, Some(7 * SECOND));
+    assert_eq!(
+        media.probe(&file, &Halt::default()).unwrap().end,
+        Some(7 * SECOND)
+    );
     let mut ask = ask(&file, 5 * SECOND - SECOND / 30);
     ask.file_start = 5 * SECOND;
     let found = read(&media, &ask, 5);
@@ -324,7 +327,7 @@ fn sounds_begin_within_half_a_millisecond() {
     let (plain, late) = (dir.path().join("a.flac"), dir.path().join("late.mkv"));
     counting(&media, &plain, "anull");
     counting(&media, &late, "asetpts=PTS+2/TB");
-    let probe = media.probe(&late).unwrap();
+    let probe = media.probe(&late, &Halt::default()).unwrap();
     assert_eq!(
         (probe.picture, probe.sounds, probe.end),
         (None, 1, Some(6 * SECOND))
@@ -372,8 +375,12 @@ fn broken_and_missing_files_say_why() {
         let error = first(file).unwrap_err().to_string();
         assert!(!error.contains("no error message"), "{error}");
     }
-    assert!(media.probe(&broken).is_err());
-    assert!(media.probe(&dir.path().join("nowhere.mkv")).is_err());
+    assert!(media.probe(&broken, &Halt::default()).is_err());
+    assert!(
+        media
+            .probe(&dir.path().join("nowhere.mkv"), &Halt::default())
+            .is_err()
+    );
     let no_sound = SoundAsk {
         at: Duration::ZERO,
         sounds: vec![SoundInput {
@@ -401,7 +408,7 @@ fn a_file_that_was_cut_off_is_measured_and_a_full_pipe_can_be_left() {
         .args("-c copy -live 1 -f matroska pipe:1".split(' '));
     let output = command.output().unwrap();
     std::fs::write(&cut, &output.stdout[..output.stdout.len() / 2]).unwrap();
-    let end = media.probe(&cut).unwrap().end.unwrap();
+    let end = media.probe(&cut, &Halt::default()).unwrap().end.unwrap();
     assert!(end > 3 * SECOND && end < 7 * SECOND, "{end:?}");
 
     let mut stream = media.pictures(&ask(&whole, Duration::ZERO)).unwrap();

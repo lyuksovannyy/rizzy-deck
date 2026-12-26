@@ -46,6 +46,8 @@ pub struct Recordings {
     is_scanning: bool,
     /// Something changed while the folders were read.
     is_stale: bool,
+    /// The folders that are being deleted, which a look at the disk may still find.
+    deleting: Vec<PathBuf>,
     pub(super) scroll: ScrollHandle,
 }
 
@@ -74,9 +76,11 @@ impl RecorderPage {
         let sunbird: Option<SunbirdSettings> = is_offered.then(|| self.services.settings.get());
         let found = cx.background_spawn(async move { Sessions::scan(&output, sunbird.as_ref()) });
         cx.spawn(async move |this, cx| {
-            let found = found.await;
+            let mut found = found.await;
             // Fails when the page is gone.
             let _ = this.update(cx, |this, cx| {
+                let deleting = &this.recordings.deleting;
+                (found.list).retain(|session| !deleting.contains(&session.folder));
                 this.recordings.is_scanning = false;
                 this.match_previews(&found, cx);
                 let is_there = |folder: &PathBuf| found.list.iter().any(|s| s.folder == *folder);
@@ -164,14 +168,21 @@ impl RecorderPage {
             bytes(session.bytes)
         );
         let (page, folder) = (cx.weak_entity(), session.folder.clone());
-        confirm(title, text, "Delete recording", window, cx, move |_, cx| {
-            let folder = folder.clone();
-            // Fails when the window is closing.
-            let _ = page.update(cx, |page, cx| page.delete_recording(folder, cx));
-        });
+        confirm(
+            title,
+            text,
+            "Delete recording",
+            window,
+            cx,
+            move |window, cx| {
+                let folder = folder.clone();
+                // Fails when the window is closing.
+                let _ = page.update(cx, |page, cx| page.delete_recording(folder, window, cx));
+            },
+        );
     }
 
-    fn delete_recording(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+    fn delete_recording(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse_busy(&folder) {
             return;
         }
@@ -180,24 +191,37 @@ impl RecorderPage {
         let is_it =
             |player: &mut Entity<RecordingPlayer>| player.read(cx).session().folder == folder;
         let player = self.recordings.player.take_if(is_it);
-        let player = player.and_then(|player| player.update(cx, |player, _| player.give_up()));
+        let left = player.map(|player| player.update(cx, |player, _| player.give_up(window)));
+        self.recordings.deleting.push(folder.clone());
         if let Some(found) = &self.recordings.found {
             // It would be opened again otherwise. If it is not deleted, the next look finds it.
-            let mut left = Sessions::clone(found);
-            left.list.retain(|session| session.folder != folder);
-            self.recordings.found = Some(Rc::new(left));
+            let mut others = Sessions::clone(found);
+            others.list.retain(|session| session.folder != folder);
+            self.recordings.found = Some(Rc::new(others));
         }
         cx.notify();
         let root = self.settings.output_folder();
+        let (playback, notify) = (self.services.playback.clone(), self.services.notify.clone());
+        let deleted = folder.clone();
         let done = cx.background_spawn(async move {
-            if let Some(player) = player {
-                player.close();
+            if let Some(left) = left {
+                left.close().await;
             }
-            delete(&folder, &root)
+            playback.drop_view(&folder);
+            playback.stop_preview(&folder);
+            delete(&folder, &root)?;
+            if let Err(error) = playback.forget_preview(&folder) {
+                notify.error(
+                    "The small pictures of the recording were not deleted",
+                    error,
+                );
+            }
+            Ok::<_, std::io::Error>(())
         });
         cx.spawn(async move |this, cx| {
             let result = done.await;
             let _ = this.update(cx, |this, cx| {
+                this.recordings.deleting.retain(|other| *other != deleted);
                 if let Err(error) = result {
                     let notify = &this.services.notify;
                     notify.error("The recording was not deleted", error);
@@ -236,7 +260,18 @@ impl RecorderPage {
     pub(super) fn follow_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_seen = self.is_shown && self.view == super::View::Recordings;
         if is_seen {
-            let chosen = self.chosen(!is_stacked(window));
+            let is_wide = !is_stacked(window);
+            // The first of the list was opened by itself. Once it is used it stays, also when a new recording
+            // takes the first place.
+            if is_wide
+                && self.recordings.open.is_none()
+                && let Some(player) = &self.recordings.player
+                && player.read(cx).is_used()
+            {
+                let folder = player.read(cx).session().folder.clone();
+                self.recordings.open = Some(folder);
+            }
+            let chosen = self.chosen(is_wide);
             let found = self.recordings.found.clone();
             let session = chosen.and_then(|at| found.as_ref()?.list.get(at));
             let is_busy = session.is_some_and(|session| is_written(&self.state, &session.folder));
@@ -250,7 +285,8 @@ impl RecorderPage {
             if !is_same {
                 self.recordings.was_busy = is_busy;
                 if let Some(player) = self.recordings.player.take() {
-                    player.update(cx, |player, _| player.save());
+                    // It leaves full screen and saves its changes.
+                    player.update(cx, |player, cx| player.set_shown(false, window, cx));
                 }
                 self.recordings.player = session.map(|session| {
                     let services = self.services.clone();
@@ -869,8 +905,8 @@ fn render_owner(session: &Session, cx: &App) -> Option<AnyElement> {
             .line_height(u(16.0))
             .text_color(cx.tokens().text_secondary)
             .child(
-                "Made by the Discord call recorder. Delete it there. The layout and volumes you \
-                 choose here are not kept.",
+                "Made by the Discord call recorder. Delete it there. Your own arrangement, and which \
+                 videos and sounds are on and how loud, are not kept for it.",
             )
             .into_any_element()
     })

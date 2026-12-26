@@ -4,10 +4,10 @@ use super::{Playback, PlaybackError};
 use crate::services::state::lock;
 use deck_core::flume::{self, Receiver, Sender};
 use deck_recorder::Manifest;
-use deck_recorder::takes::{Preview, Take, cached_preview, preview};
+use deck_recorder::RecorderError;
+use deck_recorder::takes::{Halt, Preview, Take, cached_preview, forget_preview, preview};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// How many are made at the same time, so that a long list neither starts hundreds of processes nor takes the
 /// processor from a game. Each has one ffmpeg at a time, or up to four for a moment if it is an old recording
@@ -19,7 +19,7 @@ type Answer = Result<Preview, PlaybackError>;
 /// A preview that was asked for. When this is dropped, it is given up.
 pub struct PreviewTask {
     result: Receiver<Answer>,
-    stop: Arc<AtomicBool>,
+    halt: Halt,
 }
 
 impl PreviewTask {
@@ -31,14 +31,14 @@ impl PreviewTask {
 
 impl Drop for PreviewTask {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.halt.set();
     }
 }
 
 struct Order {
     folder: PathBuf,
     manifest: Manifest,
-    stop: Arc<AtomicBool>,
+    halt: Halt,
     answer: Sender<Answer>,
 }
 
@@ -49,6 +49,8 @@ struct Queue {
     /// These have to be made.
     missing: Vec<(Order, Take)>,
     workers: usize,
+    /// The recordings that are worked on.
+    running: Vec<(PathBuf, Halt)>,
 }
 
 enum Work {
@@ -59,22 +61,27 @@ enum Work {
 impl Queue {
     /// What is looked up quickly goes first, and what was asked for last: that is what the user looks at.
     fn next(&mut self) -> Option<Work> {
-        let is_wanted = |order: &Order| !order.stop.load(Ordering::Relaxed);
+        let is_wanted = |order: &Order| !order.halt.is_set();
         self.new.retain(is_wanted);
         self.missing.retain(|(order, _)| is_wanted(order));
         let new = self.new.pop().map(Work::Look);
-        new.or_else(|| {
+        let work = new.or_else(|| {
             self.missing
                 .pop()
                 .map(|(order, take)| Work::Make(order, take))
-        })
+        })?;
+        let (Work::Look(order) | Work::Make(order, _)) = &work;
+        self.running
+            .push((order.folder.clone(), order.halt.clone()));
+        Some(work)
     }
 }
 
 #[derive(Clone)]
 pub(super) struct Previews {
     cache: PathBuf,
-    queue: Arc<Mutex<Queue>>,
+    /// And whether something of it has ended.
+    queue: Arc<(Mutex<Queue>, Condvar)>,
 }
 
 impl Previews {
@@ -88,12 +95,12 @@ impl Previews {
 
     pub fn ask(&self, playback: &Playback, folder: &Path, manifest: &Manifest) -> PreviewTask {
         let (answer, result) = flume::bounded(1);
-        let stop = Arc::<AtomicBool>::default();
-        let mut queue = lock(&self.queue);
+        let halt = Halt::default();
+        let mut queue = lock(&self.queue.0);
         queue.new.push(Order {
             folder: folder.to_owned(),
             manifest: manifest.clone(),
-            stop: stop.clone(),
+            halt: halt.clone(),
             answer,
         });
         // They end when there is nothing more to do.
@@ -105,13 +112,36 @@ impl Previews {
                 Err(error) => log::warn!("no thread for previews: {error}"),
             }
         }
-        PreviewTask { result, stop }
+        PreviewTask { result, halt }
+    }
+
+    /// Gives up what is made of this recording, and returns when none of its files is open.
+    pub fn stop(&self, folder: &Path) {
+        let mut queue = lock(&self.queue.0);
+        queue.new.retain(|order| order.folder != folder);
+        queue.missing.retain(|(order, _)| order.folder != folder);
+        loop {
+            let mut running = queue.running.iter().filter(|(of, _)| of == folder);
+            let Some((_, halt)) = running.next() else {
+                return;
+            };
+            halt.set();
+            let woken = self.queue.1.wait(queue);
+            queue = woken.unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Deletes the pictures of a recording that is gone.
+    pub fn forget(&self, folder: &Path) -> Result<(), RecorderError> {
+        // It would write them again.
+        self.stop(folder);
+        forget_preview(folder, &self.cache)
     }
 
     fn work(&self, playback: &Playback) {
         loop {
             let work = {
-                let mut queue = lock(&self.queue);
+                let mut queue = lock(&self.queue.0);
                 let work = queue.next();
                 if work.is_none() {
                     // Under the lock, so that whoever asks now starts another one.
@@ -119,21 +149,33 @@ impl Previews {
                 }
                 work
             };
+            let folder = match &work {
+                None => return,
+                Some(Work::Look(order) | Work::Make(order, _)) => order.folder.clone(),
+            };
             // Whoever does not want the answer any more is not there to get it.
             match work {
                 None => return,
                 Some(Work::Look(order)) => match self.look(playback, &order) {
-                    Ok((take, None)) => lock(&self.queue).missing.push((order, take)),
+                    Ok((take, None)) => {
+                        lock(&self.queue.0).missing.push((order, take));
+                    }
                     Ok((_, Some(found))) => drop(order.answer.send(Ok(found))),
                     Err(error) => drop(order.answer.send(Err(error))),
                 },
                 Some(Work::Make(order, take)) => {
                     let made = playback
                         .media()
-                        .and_then(|media| Ok(preview(&*media, &take, &self.cache, &order.stop)?));
+                        .and_then(|media| Ok(preview(&*media, &take, &self.cache, &order.halt)?));
                     drop(order.answer.send(made));
                 }
             }
+            let mut queue = lock(&self.queue.0);
+            if let Some(at) = queue.running.iter().position(|(of, _)| *of == folder) {
+                queue.running.swap_remove(at);
+            }
+            drop(queue);
+            self.queue.1.notify_all();
         }
     }
 
@@ -157,7 +199,6 @@ mod tests {
     use super::*;
     use crate::services::headless::Headless;
     use crate::services::playback::tests::write_recording;
-    use deck_recorder::RecorderError;
     use deck_recorder::takes::fake::{Asked, FakeFile, picture_number};
     use std::time::{Duration, Instant};
 
@@ -214,6 +255,38 @@ mod tests {
         let before = made(&app);
         assert!(get(&ask(0)).is_ok());
         assert_eq!(made(&app), before);
+    }
+
+    #[test]
+    fn a_deleted_recording_leaves_no_pictures() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.media.set_others(FakeFile::video(1920, 1080));
+        let playback = &app.services.playback;
+        let take = folder.path().join("take");
+        write_recording(&take);
+        let manifest = Manifest::load(&take).unwrap();
+        let cache = app.services.paths.cache_dir.join("recording-previews");
+        let kept = || std::fs::read_dir(&cache).map_or(0, |files| files.count());
+        get(&playback.preview(&take, &manifest)).unwrap();
+        assert_eq!(kept(), 1);
+        playback.forget_preview(&take).unwrap();
+        assert_eq!(kept(), 0);
+
+        // It is made just now, by somebody who still wants it.
+        app.media.set_others(FakeFile {
+            delay: Duration::from_secs(600),
+            ..FakeFile::video(1920, 1080)
+        });
+        let task = playback.preview(&take, &manifest);
+        while app.media.open_streams() == 0 {
+            std::thread::yield_now();
+        }
+        playback.stop_preview(&take);
+        assert_eq!(app.media.open_streams(), 0);
+        assert!(get(&task).is_err());
+        playback.forget_preview(&take).unwrap();
+        assert_eq!(kept(), 0);
     }
 
     #[test]

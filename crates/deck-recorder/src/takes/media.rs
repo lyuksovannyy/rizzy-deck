@@ -7,6 +7,7 @@ use crate::error::RecorderError;
 use crate::pacing::FrameRate;
 use crate::scene::CanvasSize;
 use deck_core::media::VideoFrame;
+use parking_lot::Mutex;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -107,6 +108,51 @@ impl fmt::Debug for Stopper {
     }
 }
 
+/// Gives up reading from another thread, whatever that has open at the moment. Clones share it, and once it is
+/// set it stays so.
+#[derive(Debug, Clone, Default)]
+pub struct Halt(Arc<Mutex<Halted>>);
+
+#[derive(Debug, Default)]
+struct Halted {
+    is_set: bool,
+    /// What is open.
+    open: Vec<Stopper>,
+}
+
+impl Halt {
+    /// How many files are read for one of these at the same time, at most.
+    pub(super) const AT_ONCE: usize = 4;
+
+    /// Ends all that is read, and all that would be.
+    pub fn set(&self) {
+        let mut state = self.0.lock();
+        state.is_set = true;
+        for stopper in state.open.drain(..) {
+            stopper.stop();
+        }
+    }
+
+    /// Whether it was given up.
+    pub fn is_set(&self) -> bool {
+        self.0.lock().is_set
+    }
+
+    /// This was opened just now. It is ended at once if nobody wants it any more.
+    pub fn watch(&self, stopper: Stopper) {
+        let mut state = self.0.lock();
+        if state.is_set {
+            stopper.stop();
+        } else {
+            if state.open.len() == Self::AT_ONCE {
+                // Ended long ago.
+                state.open.remove(0);
+            }
+            state.open.push(stopper);
+        }
+    }
+}
+
 /// Pictures, one after the other. When it is dropped, the file is closed.
 pub trait PictureStream: Send {
     /// The next one; blocks until it is there. `None` at the end of the file. The first one is always there:
@@ -138,8 +184,9 @@ pub trait SoundStream: Send {
 
 /// Reads files. Everything blocks, so none of it is for the main thread.
 pub trait Media: Send + Sync {
-    /// What is in a file. An answer is remembered as long as the file does not change.
-    fn probe(&self, file: &Path) -> Result<Probe, RecorderError>;
+    /// What is in a file. An answer is remembered as long as the file does not change. That can take a minute
+    /// for a file that was cut off; `halt` ends it, with [`RecorderError::Closed`].
+    fn probe(&self, file: &Path, halt: &Halt) -> Result<Probe, RecorderError>;
 
     /// Opens a video at any time.
     fn pictures(&self, ask: &PictureAsk) -> Result<Box<dyn PictureStream>, RecorderError>;

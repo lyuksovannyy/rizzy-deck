@@ -514,7 +514,7 @@ async fn play(
 ) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let mut take = deck_recorder::takes::Take::load(folder, &Manifest::load(folder)?)?;
-    let unreadable = take.measure(&*media);
+    let unreadable = take.measure(&*media, &deck_recorder::takes::Halt::default());
     println!(
         "measured in {} ms, not readable: {unreadable:?}",
         start.elapsed().as_millis()

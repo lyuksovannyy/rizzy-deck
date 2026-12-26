@@ -59,7 +59,7 @@ impl Why {
         match self {
             Self::NoVideo => ("audio-lines", "Sound only"),
             Self::NoFfmpeg => ("video-off", "Needs ffmpeg"),
-            Self::Written => ("video", "Still written"),
+            Self::Written => ("video", "Being written"),
             Self::Gone => ("folder-x", "Files missing"),
             Self::Unreadable => ("video-off", "No preview"),
         }

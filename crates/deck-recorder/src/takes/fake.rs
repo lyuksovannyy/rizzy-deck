@@ -33,7 +33,7 @@
 //! ```
 
 use super::media::{
-    KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
+    Halt, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
     SoundStream, Stopper,
 };
 use super::sound::{SOUND_RATE, SoundMaker, SoundOut, frame_at};
@@ -68,6 +68,8 @@ pub struct FakeFile {
     pub end: Duration,
     /// How long every picture, and every read of sound, takes.
     pub delay: Duration,
+    /// How long looking into it takes, and opening its sounds.
+    pub look: Duration,
     /// Why it cannot be read, if so.
     pub broken: Option<String>,
 }
@@ -94,6 +96,7 @@ impl FakeFile {
             start: Duration::ZERO,
             end: LENGTH,
             delay: Duration::ZERO,
+            look: Duration::ZERO,
             broken: None,
         }
     }
@@ -225,8 +228,14 @@ impl FakeMedia {
 type Opened = Result<Box<dyn PictureStream>, RecorderError>;
 
 impl Media for FakeMedia {
-    fn probe(&self, file: &Path) -> Result<Probe, RecorderError> {
+    fn probe(&self, file: &Path, halt: &Halt) -> Result<Probe, RecorderError> {
         self.note(Asked::Probe(file.to_owned()));
+        let look = self.file(file).map_or(Duration::ZERO, |file| file.look);
+        let session = Session::new(self, look);
+        halt.watch(session.stopper());
+        if !session.wait() {
+            return Err(RecorderError::Closed);
+        }
         self.file(file).map(|file| Probe {
             picture: file.picture,
             sounds: file.sounds,
@@ -258,8 +267,10 @@ impl Media for FakeMedia {
         });
         let files: Vec<FakeFile> = files.collect::<Result<_, _>>()?;
         let delay = files.iter().map(|file| file.delay).max();
+        let look = files.iter().map(|file| file.look).max();
         Ok(Box::new(FakeSounds {
             session: Session::new(self, delay.unwrap_or_default()),
+            opening: look.unwrap_or_default(),
             next: frame_at(ask.at),
             files,
         }))
@@ -290,7 +301,11 @@ impl Session {
 
     /// Takes as long as the file does. False if it was stopped.
     fn wait(&self) -> bool {
-        let until = Instant::now() + self.delay;
+        self.wait_for(self.delay)
+    }
+
+    fn wait_for(&self, time: Duration) -> bool {
+        let until = Instant::now() + time;
         loop {
             if self.is_stopped.load(Ordering::SeqCst) {
                 return false;
@@ -351,6 +366,8 @@ impl PictureStream for FakePictures {
 
 struct FakeSounds {
     session: Session,
+    /// How much longer the first block takes.
+    opening: Duration,
     files: Vec<FakeFile>,
     /// The next frame, counted from the start of the take.
     next: u64,
@@ -358,7 +375,8 @@ struct FakeSounds {
 
 impl SoundStream for FakeSounds {
     fn read(&mut self, out: &mut [f32]) -> Result<(), RecorderError> {
-        if !self.session.wait() {
+        let opening = std::mem::take(&mut self.opening);
+        if !self.session.wait_for(opening + self.session.delay) {
             return Err(RecorderError::Closed);
         }
         for moment in out.chunks_mut((2 * self.files.len()).max(1)) {
@@ -648,11 +666,17 @@ mod tests {
         );
 
         media.change(Path::new("/a"), |file| file.broken = Some("Oh no".into()));
-        assert!(media.probe(Path::new("/a")).is_err());
+        assert!(media.probe(Path::new("/a"), &Halt::default()).is_err());
         assert!(media.pictures(&ask("/a", SECOND)).is_err());
-        assert!(media.probe(Path::new("/b")).is_err());
+        assert!(media.probe(Path::new("/b"), &Halt::default()).is_err());
         media.set_others(FakeFile::sound());
-        assert_eq!(media.probe(Path::new("/b")).unwrap().sounds, 1);
+        assert_eq!(
+            media
+                .probe(Path::new("/b"), &Halt::default())
+                .unwrap()
+                .sounds,
+            1
+        );
         assert!(media.pictures(&ask("/b", SECOND)).is_err());
         assert_eq!(media.asked().len(), 7);
     }

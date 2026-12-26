@@ -17,7 +17,8 @@ use deck_core::media::{PixelFormat, VideoFrame};
 use deck_core::settings::{Appearance, Theme};
 use deck_recorder::takes::fake::{FakeFile, FakeMedia};
 use deck_recorder::takes::{
-    KeyAsk, LayoutMode, Media, PictureAsk, PictureStream, Probe, SoundAsk, SoundStream, Stopper,
+    Halt, KeyAsk, LayoutMode, Media, PictureAsk, PictureStream, Probe, SoundAsk, SoundStream,
+    Stopper,
 };
 use deck_recorder::{RecorderError, RecorderSettings};
 use gpui_kit::base::Root;
@@ -79,8 +80,8 @@ impl PictureStream for Drawing {
 }
 
 impl Media for Drawn {
-    fn probe(&self, file: &Path) -> std::result::Result<Probe, RecorderError> {
-        self.0.probe(file)
+    fn probe(&self, file: &Path, halt: &Halt) -> std::result::Result<Probe, RecorderError> {
+        self.0.probe(file, halt)
     }
 
     fn pictures(

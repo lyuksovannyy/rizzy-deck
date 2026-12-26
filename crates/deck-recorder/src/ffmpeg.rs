@@ -26,6 +26,7 @@
 use crate::error::{RecorderError, ffmpeg_install_hint};
 use deck_core::executables;
 use deck_core::platform::Platform;
+use deck_process::Tree;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -111,6 +112,7 @@ impl Ffmpeg {
             command(path).args(["-hide_banner", "-version"]),
             &[],
             Duration::from_secs(10),
+            |_| {},
         )
         .inspect_err(|error| log::warn!("{} does not run: {error}", path.display()))
         .ok()?;
@@ -158,14 +160,16 @@ impl Ffmpeg {
         command
     }
 
-    /// Runs it to the end, also if that is a bad one: for what it says about a file.
+    /// Runs it to the end, also if that is a bad one: for what it says about a file. `started` gets hold of the
+    /// process, to stop it from another thread.
     pub(crate) fn ask<S: AsRef<OsStr>>(
         &self,
         what: &str,
         args: impl IntoIterator<Item = S>,
         limit: Duration,
+        started: impl FnOnce(&Arc<Tree>),
     ) -> Result<Finished, RecorderError> {
-        run(self.command().args(args), &[], limit)
+        run(self.command().args(args), &[], limit, started)
             .map_err(RecorderError::io(format!("{what}: ffmpeg")))
     }
 
@@ -177,7 +181,7 @@ impl Ffmpeg {
         input: &[u8],
         limit: Duration,
     ) -> Result<Finished, RecorderError> {
-        let output = run(self.command().args(args), input, limit)
+        let output = run(self.command().args(args), input, limit, |_| {})
             .map_err(RecorderError::io(format!("{what}: ffmpeg")))?;
         if output.ok {
             Ok(output)
@@ -243,14 +247,25 @@ pub(crate) fn wait(child: &mut Child, limit: Duration) -> std::io::Result<bool> 
     }
 }
 
-fn run(command: &mut Command, input: &[u8], limit: Duration) -> std::io::Result<Finished> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+/// Runs a program to its end, at most until `limit`. Then it is killed with everything it has started, as what is
+/// called ffmpeg may be a script around the real one. `started` gets hold of it, to stop it earlier.
+fn run(
+    command: &mut Command,
+    input: &[u8],
+    limit: Duration,
+    started: impl FnOnce(&Arc<Tree>),
+) -> std::io::Result<Finished> {
+    let (mut child, tree) = deck_process::spawn(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let tree = Arc::new(tree);
+    started(&tree);
     let stdin = child.stdin.take();
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let end = Instant::now() + limit;
     thread::scope(|scope| {
         scope.spawn(move || {
             // It may stop reading early, for example because of an error it is about to report.
@@ -265,11 +280,27 @@ fn run(command: &mut Command, input: &[u8], limit: Duration) -> std::io::Result<
         };
         let stdout = read(stdout.map(|pipe| Box::new(pipe) as _));
         let stderr = read(stderr.map(|pipe| Box::new(pipe) as _));
-        let ok = wait(&mut child, limit);
+        let mut pause = Duration::from_millis(1);
+        let in_time = loop {
+            // Something it left behind may still hold the pipes.
+            if tree.has_exited(&mut child) && stdout.is_finished() && stderr.is_finished() {
+                break true;
+            }
+            if Instant::now() >= end {
+                tree.kill();
+                break false;
+            }
+            thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(50));
+        };
         let text = |thread: thread::ScopedJoinHandle<'_, String>| thread.join().unwrap_or_default();
         let (stdout, stderr) = (text(stdout), text(stderr));
+        let status = tree.reap(&mut child)?;
+        if !in_time {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         Ok(Finished {
-            ok: ok?,
+            ok: status.success(),
             stdout,
             stderr,
         })
@@ -289,6 +320,24 @@ mod tests {
             text.contains("/nonexistent/ffmpeg") && text.contains("Install"),
             "{text}"
         );
+    }
+
+    /// What it started has the pipes, too. Killing only the script would mean waiting for its minute to end.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_is_stopped_with_what_it_started() {
+        let run_it = |limit, started: &dyn Fn(&Arc<Tree>)| {
+            let begun = Instant::now();
+            let mut command = command(Path::new("/bin/sh"));
+            command.args(["-c", "sleep 60 & wait"]);
+            let result = run(&mut command, &[], limit, started);
+            assert!(begun.elapsed() < Duration::from_secs(30));
+            result
+        };
+        let late = run_it(Duration::from_millis(100), &|_| {}).unwrap_err();
+        assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
+        let stopped = run_it(Duration::from_secs(60), &|tree| tree.kill()).unwrap();
+        assert!(!stopped.ok);
     }
 
     #[test]

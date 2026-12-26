@@ -15,14 +15,14 @@
 use super::edit::{Edit, Look, gain, scene};
 use super::feeds::{PICTURES_BEHIND, PictureFeed, PictureSetup, SoundFeed, Wake};
 use super::look::apply_look;
-use super::media::Media;
+use super::media::{Halt, Media};
 use super::player::{
     OnPictures, PlayView, PlayerEvent, PlayerProblem, PlayerState, ProblemWith, Seek, Shown,
 };
 use super::sound::{
     Limiter, Ramp, SOUND_RATE, SoundChain, SoundMaker, SoundOut, frame_at, time_of,
 };
-use super::strip::{Halt, KeyPictures};
+use super::strip::KeyPictures;
 use super::take::{MAX_SOUNDS, Take};
 use crate::compositor::Compositor;
 use crate::error::RecorderError;
@@ -940,12 +940,13 @@ impl Worker {
             self.ending.extend(old.and_then(SoundFeed::close));
         }
         let mut problems = Vec::new();
-        for feed in [&mut self.sound, &mut self.next_sound]
-            .into_iter()
-            .flatten()
-        {
-            feed.pull();
-            problems.extend(feed.take_problems());
+        if let Some(sound) = &mut self.sound {
+            sound.pull();
+            problems.extend(sound.take_problems());
+            if let Some(next) = &mut self.next_sound {
+                next.catch_up(sound.cursor);
+                problems.extend(next.take_problems());
+            }
         }
         for (index, message) in problems {
             let id = self.take.sounds[index].id.clone();
@@ -958,6 +959,17 @@ impl Worker {
         {
             let old = std::mem::replace(&mut self.sound, self.next_sound.take());
             self.ending.extend(old.and_then(SoundFeed::close));
+        }
+        // What could not be read once may be read again after a seek.
+        if let Some(sound) = &self.sound {
+            let all = &self.take.sounds;
+            self.problems.retain(|problem| match &problem.with {
+                ProblemWith::Sound(id) => {
+                    let index = all.iter().position(|sound| sound.id == *id);
+                    !index.is_some_and(|index| sound.plays(index))
+                }
+                _ => true,
+            });
         }
     }
 

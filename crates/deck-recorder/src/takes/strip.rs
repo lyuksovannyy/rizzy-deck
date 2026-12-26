@@ -1,12 +1,10 @@
 //! Small pictures of a whole video, kept in memory: what is seen while dragging, and the timeline.
 
-use super::media::{KeyAsk, Media, Stopper};
+use super::media::{Halt, KeyAsk, Media};
 use super::take::Tile;
 use crate::error::RecorderError;
 use crate::scene::CanvasSize;
 use deck_core::media::VideoFrame;
-use parking_lot::Mutex;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// The longer side of a small picture is at most this.
@@ -101,44 +99,6 @@ pub(super) fn within((width, height): (u32, u32), (most_x, most_y): (u32, u32)) 
     let scale = (f64::from(most_x) / width).min(f64::from(most_y) / height);
     let side = |len: f64| (((len * scale.min(1.0)) / 2.0).round() as u32).max(1) * 2;
     CanvasSize::new(side(width), side(height))
-}
-
-/// Ends what a thread reads, from another one, whatever that has open at the moment.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Halt(Arc<Mutex<Halted>>);
-
-#[derive(Debug, Default)]
-struct Halted {
-    is_set: bool,
-    /// The streams that are open: two at most, as one is opened before the last one ends.
-    open: Vec<Stopper>,
-}
-
-impl Halt {
-    pub fn set(&self) {
-        let mut state = self.0.lock();
-        state.is_set = true;
-        for stopper in state.open.drain(..) {
-            stopper.stop();
-        }
-    }
-
-    pub fn is_set(&self) -> bool {
-        self.0.lock().is_set
-    }
-
-    /// This was opened just now.
-    pub fn watch(&self, stopper: Stopper) {
-        let mut state = self.0.lock();
-        if state.is_set {
-            stopper.stop();
-        } else {
-            if state.open.len() == 2 {
-                state.open.remove(0);
-            }
-            state.open.push(stopper);
-        }
-    }
 }
 
 #[cfg(test)]

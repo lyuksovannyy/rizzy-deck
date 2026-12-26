@@ -429,6 +429,55 @@ fn a_sound_is_turned_on_while_it_plays() {
 }
 
 #[test]
+fn a_sound_that_takes_long_to_open_is_heard_in_the_end() {
+    let rig = Rig::new(0, 2);
+    let mut one = PlayView::default();
+    let off = TrackView {
+        is_shown: Some(false),
+        ..TrackView::default()
+    };
+    one.tracks.insert("Sound 2".into(), off);
+    rig.player.set_view(one);
+    rig.player.play();
+    rig.hear(SECOND / 5);
+    let late = SECOND;
+    let second = &rig.take.sounds[1].parts[0].file;
+    rig.media.change(second, |file| file.look = late);
+    rig.player.set_view(PlayView::default());
+    until("the second stream", || rig.asked(is_sounds) == 2);
+    // Much more than it is opened ahead was heard before its first block comes.
+    rig.hear(2 * SECOND);
+    std::thread::sleep(late);
+    let ratio = || {
+        let heard = rig.sound.heard();
+        let frame = heard.len() / 2 - 1;
+        heard[2 * frame] / sample_at(frame as u64)
+    };
+    until("both sounds", || {
+        rig.hear(SECOND / 100);
+        (ratio() - 2.0).abs() < 1e-3
+    });
+    rig.close();
+}
+
+#[test]
+fn a_sound_that_plays_again_is_no_problem_any_more() {
+    let rig = Rig::new(0, 2);
+    let first = &rig.take.sounds[0].parts[0].file;
+    rig.media
+        .change(first, |file| file.broken = Some("Oh no".into()));
+    rig.player.play();
+    let problems = || rig.player.state().problems;
+    until("the problem", || problems().len() == 1);
+    rig.hear(SECOND / 5);
+    assert_eq!(problems()[0].with, ProblemWith::Sound("Sound".into()));
+    rig.media.change(first, |file| file.broken = None);
+    rig.player.seek(5 * SECOND, Seek::Exact);
+    until("no problem", || problems().is_empty());
+    rig.close();
+}
+
+#[test]
 fn a_video_that_cannot_be_read_does_not_stop_the_rest() {
     let mut taken = take(&[(1280, 720), (1280, 720)], 2);
     taken.sounds[0].is_on = true;

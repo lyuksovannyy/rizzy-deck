@@ -112,6 +112,18 @@ impl RecorderError {
         move |source| Self::Io { what, source }
     }
 
+    /// Whether it is about a place this program may only read, so that trying again would not help.
+    pub fn is_read_only(&self) -> bool {
+        let Self::File(FsError::Write { source, .. }) = self else {
+            return false;
+        };
+        let kind = source.kind();
+        matches!(
+            kind,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        )
+    }
+
     /// The error for a missing ffmpeg, with what to do about it on this system.
     pub fn ffmpeg_missing() -> Self {
         Self::FfmpegMissing {

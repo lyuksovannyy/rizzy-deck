@@ -5,8 +5,8 @@
 //! was made from, with their sizes and times, and then one JPEG per video with all its pictures below each
 //! other. When one of these files changes, or another one is added, the preview is made again in its place.
 
-use super::media::Media;
-use super::strip::{Halt, KeyPictures};
+use super::media::{Halt, Media};
+use super::strip::KeyPictures;
 use super::take::{Take, Tile};
 use crate::error::RecorderError;
 use deck_core::fs::write_atomic;
@@ -14,8 +14,9 @@ use deck_core::media::{PixelFormat, VideoFrame};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageFormat};
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How many pictures a preview has per video: at 0 %, 10 % and so on up to 90 % of the length.
@@ -60,6 +61,10 @@ const BLOCK: usize = 16;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Head {
     schema: u32,
+    /// Set if a video is missing because it could not be read: the run of the program in which that was. The
+    /// next one tries again, as the reason may be gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_in: Option<u64>,
     /// What it was made from.
     files: Vec<Source>,
     tiles: Vec<HeadTile>,
@@ -83,6 +88,15 @@ struct HeadTile {
 
 const SCHEMA: u32 = 1;
 
+/// Another number for every run of the program.
+fn this_run() -> u64 {
+    static RUN: OnceLock<u64> = OnceLock::new();
+    *RUN.get_or_init(|| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.map_or(0, |now| now.as_nanos() as u64) ^ u64::from(std::process::id()).rotate_right(16)
+    })
+}
+
 fn shown(take: &Take) -> impl Iterator<Item = &Tile> {
     take.tiles.iter().filter(|tile| tile.is_on)
 }
@@ -103,9 +117,9 @@ fn sources(take: &Take) -> Vec<Source> {
     sources.collect()
 }
 
-/// The file of the preview of a recording. The name only has to be another one for every folder.
-fn place(take: &Take, cache: &Path) -> PathBuf {
-    let name = take.folder.as_os_str().as_encoded_bytes();
+/// The file of the preview of the recording in this folder. The name only has to be another one for every folder.
+fn place(folder: &Path, cache: &Path) -> PathBuf {
+    let name = folder.as_os_str().as_encoded_bytes();
     let hash = name.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     });
@@ -115,10 +129,11 @@ fn place(take: &Take, cache: &Path) -> PathBuf {
 /// What was made before and still fits the files. `None` if it has to be made. It reads files, so it
 /// blocks, but needs no ffmpeg.
 pub fn cached_preview(take: &Take, cache: &Path) -> Option<Preview> {
-    let data = std::fs::read(place(take, cache)).ok()?;
+    let data = std::fs::read(place(&take.folder, cache)).ok()?;
     let end = data.iter().position(|byte| *byte == b'\n')?;
     let head: Head = serde_json::from_slice(&data[..end]).ok()?;
-    if head.schema != SCHEMA || head.files != sources(take) {
+    let is_whole = head.partial_in.is_none_or(|run| run == this_run());
+    if head.schema != SCHEMA || !is_whole || head.files != sources(take) {
         return None;
     }
     let mut rest = &data[end + 1..];
@@ -134,7 +149,18 @@ pub fn cached_preview(take: &Take, cache: &Path) -> Option<Preview> {
     Some(Preview { tiles })
 }
 
-/// Makes the pictures and keeps them in the folder `cache`. It may take seconds; `stop` ends it early,
+/// Forgets the pictures of the recording that was in this folder.
+pub fn forget_preview(folder: &Path, cache: &Path) -> Result<(), RecorderError> {
+    let place = place(folder, cache);
+    match std::fs::remove_file(&place) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(RecorderError::io(place.display().to_string())(error))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Makes the pictures and keeps them in the folder `cache`. It may take seconds; `halt` ends it early,
 /// with [`RecorderError::Closed`] and nothing kept.
 ///
 /// One video is read after the other. Whoever makes several previews should not make them all at once.
@@ -142,23 +168,22 @@ pub fn preview(
     media: &dyn Media,
     take: &Take,
     cache: &Path,
-    stop: &AtomicBool,
+    halt: &Halt,
 ) -> Result<Preview, RecorderError> {
     // Before they are read, so that a file that grows meanwhile is another one afterwards.
     let files = sources(take);
     let mut take = take.clone();
     // Asks nothing of a new recording.
-    take.measure(media);
+    take.measure(media, halt);
     let count = PREVIEW_PICTURES as u32;
     let every = (take.length / count).max(Duration::from_millis(1));
     let mut problem = None;
     let mut tiles = Vec::new();
     for tile in shown(&take) {
-        if stop.load(Ordering::Relaxed) {
+        if halt.is_set() {
             return Err(RecorderError::Closed);
         }
-        let result = stoppable(stop, |halt| KeyPictures::read(media, tile, every, halt));
-        let pictures = match result {
+        let pictures = match KeyPictures::read(media, tile, every, halt) {
             Ok(strip) => strip.pictures,
             Err(RecorderError::Closed) => return Err(RecorderError::Closed),
             Err(error) => {
@@ -187,11 +212,16 @@ pub fn preview(
             pictures,
         });
     }
+    if halt.is_set() {
+        return Err(RecorderError::Closed);
+    }
+    let is_partial = problem.is_some();
     if let Some(error) = problem.filter(|_| tiles.is_empty()) {
         return Err(error);
     }
     let preview = Preview { tiles };
-    if let Err(error) = keep(&preview, files, &place(&take, cache)) {
+    let kept = keep(&preview, files, is_partial, &place(&take.folder, cache));
+    if let Err(error) = kept {
         // It is there, and is made again the next time.
         log::warn!("a preview is not kept: {error}");
     }
@@ -199,30 +229,15 @@ pub fn preview(
     Ok(preview)
 }
 
-/// Runs `work`, and stops it when `stop` is set.
-fn stoppable<T: Send>(stop: &AtomicBool, work: impl FnOnce(&Halt) -> T + Send) -> T {
-    let halt = Halt::default();
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| {
-            while !done.load(Ordering::Acquire) {
-                if stop.load(Ordering::Relaxed) {
-                    halt.set();
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(50));
-            }
-        });
-        let result = work(&halt);
-        done.store(true, Ordering::Release);
-        watcher.thread().unpark();
-        result
-    })
-}
-
-fn keep(preview: &Preview, files: Vec<Source>, place: &Path) -> Result<(), RecorderError> {
+fn keep(
+    preview: &Preview,
+    files: Vec<Source>,
+    is_partial: bool,
+    place: &Path,
+) -> Result<(), RecorderError> {
     let mut head = Head {
         schema: SCHEMA,
+        partial_in: is_partial.then(this_run),
         files,
         tiles: Vec::new(),
     };
@@ -360,8 +375,8 @@ mod tests {
         take.tiles[1].is_on = false;
         let media = FakeMedia::of(&take);
         assert_eq!(cached_preview(&take, &cache), None);
-        let stop = AtomicBool::new(false);
-        let new = preview(&media, &take, &cache, &stop).unwrap();
+        let halt = Halt::default();
+        let new = preview(&media, &take, &cache, &halt).unwrap();
         let ids: Vec<_> = new.tiles.iter().map(|tile| tile.id.as_str()).collect();
         assert_eq!(ids, ["Screen", "Screen 3"]);
         // Every tenth of ten seconds, at 60 pictures a second.
@@ -378,12 +393,17 @@ mod tests {
 
         std::fs::write(&take.tiles[0].parts[0].file, "longer").unwrap();
         assert_eq!(cached_preview(&take, &cache), None);
-        preview(&media, &take, &cache, &stop).unwrap();
+        preview(&media, &take, &cache, &halt).unwrap();
         assert!(cached_preview(&take, &cache).is_some());
         // It took the place of the old one.
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
-        std::fs::write(place(&take, &cache), "{}\nnonsense").unwrap();
+        std::fs::write(place(&take.folder, &cache), "{}\nnonsense").unwrap();
         assert_eq!(cached_preview(&take, &cache), None);
+
+        forget_preview(&folder, &cache).unwrap();
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        // There is nothing left to forget.
+        forget_preview(&folder, &cache).unwrap();
     }
 
     #[test]
@@ -396,16 +416,27 @@ mod tests {
             media.change(file, |file| file.broken = Some("Oh no".into()));
         };
         break_it(0);
-        let stop = AtomicBool::new(false);
+        let halt = Halt::default();
         let cache = dir.path().join("cache");
-        let found = preview(&media, &take, &cache, &stop).unwrap();
+        let found = preview(&media, &take, &cache, &halt).unwrap();
         assert_eq!(found.tiles.len(), 1);
+        // It is not made again and again, but the next run of the program tries.
+        assert_eq!(cached_preview(&take, &cache).unwrap().tiles.len(), 1);
+        let place = place(&take.folder, &cache);
+        let data = std::fs::read(&place).unwrap();
+        let end = data.iter().position(|byte| *byte == b'\n').unwrap();
+        let mut head: Head = serde_json::from_slice(&data[..end]).unwrap();
+        head.partial_in = head.partial_in.map(|run| run ^ 1);
+        let mut old = serde_json::to_vec(&head).unwrap();
+        old.extend(&data[end..]);
+        std::fs::write(&place, old).unwrap();
+        assert_eq!(cached_preview(&take, &cache), None);
         break_it(1);
-        assert!(preview(&media, &take, &cache, &stop).is_err());
+        assert!(preview(&media, &take, &cache, &halt).is_err());
 
         // Only sounds: nothing to show, and that is no error.
         let sounds = super::super::fake::take(&[], 2);
-        let found = preview(&media, &sounds, &cache, &stop).unwrap();
+        let found = preview(&media, &sounds, &cache, &halt).unwrap();
         assert!(found.tiles.is_empty());
     }
 
@@ -415,8 +446,8 @@ mod tests {
         let take = real(dir.path(), &[(320, 180)]);
         let media = FakeMedia::of(&take);
         media.change(&take.tiles[0].parts[0].file, |file| file.end = LENGTH / 4);
-        let stop = AtomicBool::new(false);
-        let found = preview(&media, &take, dir.path(), &stop).unwrap();
+        let halt = Halt::default();
+        let found = preview(&media, &take, dir.path(), &halt).unwrap();
         let found = numbers(&found.tiles[0]);
         assert_eq!(found[..4], [Some(0), Some(60), Some(120), Some(120)]);
         assert_eq!(found.len(), 10);
@@ -431,18 +462,29 @@ mod tests {
             delay: Duration::from_secs(600),
             ..FakeFile::video(320, 180)
         };
-        media.add(&take.tiles[0].parts[0].file, slow);
-        let stop = AtomicBool::new(false);
+        let slow_to_look_into = FakeFile {
+            look: Duration::from_secs(600),
+            ..FakeFile::video(320, 180)
+        };
         let cache = dir.path().join("cache");
-        std::thread::scope(|scope| {
-            let made = scope.spawn(|| preview(&media, &take, &cache, &stop));
-            while media.open_streams() == 0 {
-                std::thread::yield_now();
-            }
-            stop.store(true, Ordering::Relaxed);
-            assert!(matches!(made.join().unwrap(), Err(RecorderError::Closed)));
-        });
-        assert_eq!(media.open_streams(), 0);
+        for (file, is_complete) in [(slow, true), (slow_to_look_into, false)] {
+            media.add(&take.tiles[0].parts[0].file, file);
+            // One that was cut off is measured first.
+            let take = Take {
+                is_complete,
+                ..take.clone()
+            };
+            let halt = Halt::default();
+            std::thread::scope(|scope| {
+                let made = scope.spawn(|| preview(&media, &take, &cache, &halt));
+                while media.open_streams() == 0 {
+                    std::thread::yield_now();
+                }
+                halt.set();
+                assert!(matches!(made.join().unwrap(), Err(RecorderError::Closed)));
+            });
+            assert_eq!(media.open_streams(), 0);
+        }
         assert!(!cache.exists());
     }
 }

@@ -10,22 +10,27 @@
 
 mod output;
 mod previews;
+mod views;
 
 pub use output::{EngineOutput, SilentOutput};
 pub use previews::PreviewTask;
 
 use super::state::{ServiceError, ServiceId, lock};
-use super::{Recorder, Services};
+use super::{Notifier, Recorder, Services};
+use deck_core::flume::Sender;
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor};
 use deck_recorder::takes::{
-    Arrangement, FfmpegMedia, LayoutMode, Media, OnPictures, Player, SoundMaker, Take,
+    Arrangement, FfmpegMedia, Halt, LayoutMode, Media, OnPictures, Player, SoundMaker, Take,
+    TakeStore, TakeView,
 };
 use deck_recorder::{Ffmpeg, Manifest, RecorderError, RecorderSettings};
 use previews::Previews;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use views::Views;
 
 /// Gives what reads the files. It may look for ffmpeg, which takes a moment, and is asked again for every
 /// recording, as the user may have installed it meanwhile.
@@ -110,14 +115,16 @@ struct Inner {
     system: Mutex<Option<PlaybackSystem>>,
     recorder: Recorder,
     previews: Previews,
+    views: Views,
 }
 
 impl Playback {
-    pub(super) fn new(paths: &Paths, recorder: &Recorder) -> Self {
+    pub(super) fn new(paths: &Paths, recorder: &Recorder, notify: &Notifier) -> Self {
         Self(Arc::new(Inner {
             system: Mutex::default(),
             recorder: recorder.clone(),
             previews: Previews::new(paths.cache_dir.join("recording-previews")),
+            views: Views::new(notify),
         }))
     }
 
@@ -143,14 +150,22 @@ impl Playback {
     }
 
     /// Everything that is needed to play a recording, or a version of one. It may start ffmpeg to look into
-    /// the files, so it is not for the main thread.
-    pub fn load(&self, folder: &Path, manifest: &Manifest) -> Result<Loaded, PlaybackError> {
+    /// the files, so it is not for the main thread. `halt` ends that, with [`RecorderError::Closed`].
+    pub fn load(
+        &self,
+        folder: &Path,
+        manifest: &Manifest,
+        halt: &Halt,
+    ) -> Result<Loaded, PlaybackError> {
         if self.is_written(folder) {
             return Err(PlaybackError::StillWritten);
         }
         let media = self.media()?;
         let mut take = Take::load(folder, manifest)?;
-        let unreadable = take.measure(&*media);
+        let unreadable = take.measure(&*media, halt);
+        if halt.is_set() {
+            return Err(RecorderError::Closed.into());
+        }
         Ok(Loaded {
             media,
             take,
@@ -162,6 +177,34 @@ impl Playback {
     /// at a time, those that were asked for last first. Nothing blocks. Dropping the task gives it up.
     pub fn preview(&self, folder: &Path, manifest: &Manifest) -> PreviewTask {
         self.0.previews.ask(self, folder, manifest)
+    }
+
+    /// Gives up the preview that is made of this recording, and returns when its files are closed. Not for the
+    /// main thread.
+    pub fn stop_preview(&self, folder: &Path) {
+        self.0.previews.stop(folder);
+    }
+
+    /// Deletes the pictures that are kept of a recording, after it was deleted. Not for the main thread.
+    pub fn forget_preview(&self, folder: &Path) -> Result<(), RecorderError> {
+        self.0.previews.forget(folder)
+    }
+
+    /// Writes how a recording is watched, soon and without blocking. Why that does not work goes to `refused`,
+    /// or to the user if nobody is there any more.
+    pub fn keep_view(&self, store: TakeStore, view: TakeView, refused: Sender<RecorderError>) {
+        self.0.views.keep(store, view, refused);
+    }
+
+    /// Writes nothing more for this recording, which is about to be deleted. Not for the main thread.
+    pub fn drop_view(&self, folder: &Path) {
+        self.0.views.drop_for(folder);
+    }
+
+    /// Waits until everything of [`Self::keep_view`] is written for this recording, or for all. False if it is
+    /// not within `limit`.
+    pub fn finish_views(&self, folder: Option<&Path>, limit: Duration) -> bool {
+        self.0.views.finish(folder, limit)
     }
 
     /// What reads the files of recordings: for [`Take::measure`], for previews and for saving. It looks for
@@ -227,7 +270,7 @@ mod tests {
     use deck_core::settings::SettingsStore;
     use deck_recorder::takes::fake::{FakeFile, take};
     use deck_recorder::takes::{Placed, StageRect, StageSize};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// A recording of 65 seconds whose program is a file with nonsense.
     pub(super) fn write_recording(folder: &Path) {
@@ -274,7 +317,7 @@ mod tests {
         app.run(backends).unwrap();
         app.media.add("/a.mkv", FakeFile::video(64, 48));
         let media = playback.media().unwrap();
-        let probe = media.probe(Path::new("/a.mkv")).unwrap();
+        let probe = media.probe(Path::new("/a.mkv"), &Halt::default()).unwrap();
         assert_eq!(probe.picture.unwrap().width, 64);
         let player = playback.open(media, Arc::new(take(&[], 1)), Box::new(|_| {}));
         let player = player.unwrap();
@@ -296,11 +339,11 @@ mod tests {
         let manifest = Manifest::load(&take).unwrap();
         app.media.set_others(FakeFile::video(1920, 1080));
         let playback = &app.services.playback;
-        let loaded = playback.load(&take, &manifest).unwrap();
+        let loaded = playback.load(&take, &manifest, &Halt::default()).unwrap();
         assert_eq!((loaded.take.tiles.len(), loaded.unreadable.len()), (1, 0));
         assert!(!playback.is_written(&take));
         std::fs::remove_file(take.join("program.mkv")).unwrap();
-        let gone = playback.load(&take, &manifest).err();
+        let gone = playback.load(&take, &manifest, &Halt::default()).err();
         let gone = gone.unwrap();
         assert!(matches!(
             gone,

@@ -271,6 +271,26 @@ pub fn resize_place(
     (rect, guides)
 }
 
+/// Makes a video wider by so much, or narrower, with its shape and its middle, for the keys. At an edge of the
+/// stage it is moved away from it, so that it can always grow until it is as wide or as high as the stage.
+pub fn grow_place(start: StageRect, by: f32, stage: StageSize) -> StageRect {
+    let start = start.kept_on(stage);
+    if start.width <= 0.0 || start.height <= 0.0 {
+        return start;
+    }
+    let most = (stage.width / start.width).min(stage.height / start.height);
+    let least = (MIN_PLACE / start.width).max(MIN_PLACE / start.height);
+    let scale = (1.0 + by / start.width).max(least.min(1.0)).min(most);
+    let (width, height) = (start.width * scale, start.height * scale);
+    let grown = StageRect {
+        x: start.x + (start.width - width) / 2.0,
+        y: start.y + (start.height - height) / 2.0,
+        width,
+        height,
+    };
+    grown.kept_on(stage)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +356,29 @@ mod tests {
         assert_eq!(rect, StageRect::new(704.0, 382.0, 96.0, 48.0));
         let (rect, _) = resize_place(VIDEO, handle(1, 1), (10.0, 90.0), false, &lines(), 0.0);
         assert_eq!((rect.width, rect.height), (210.0, 190.0));
+    }
+
+    #[test]
+    fn a_video_grows_wherever_it_is() {
+        let grow = |start, by| grow_place(start, by, STAGE);
+        assert_eq!(
+            grow(VIDEO, 20.0),
+            StageRect::new(590.0, 325.0, 220.0, 110.0)
+        );
+        assert_eq!(grow(grow(VIDEO, 20.0), -20.0), VIDEO);
+        // In a corner it goes to the only sides that have room.
+        let corner = StageRect::new(800.0, 500.0, 200.0, 100.0);
+        assert_eq!(
+            grow(corner, 20.0),
+            StageRect::new(780.0, 490.0, 220.0, 110.0)
+        );
+        assert_eq!(
+            grow(corner, 5000.0),
+            StageRect::new(0.0, 100.0, 1000.0, 500.0)
+        );
+        assert_eq!(grow(VIDEO, -5000.0).height, MIN_PLACE);
+        let whole = StageRect::new(0.0, 100.0, 1000.0, 500.0);
+        assert_eq!(grow(whole, 10.0), whole);
     }
 
     #[test]

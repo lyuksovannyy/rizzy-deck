@@ -274,9 +274,10 @@ impl Services {
             &paths,
         );
         let media = Media::new(&settings, &diagnostics, &audio, &states);
-        let playback = Playback::new(&paths, &recorder);
+        let notify = Notifier::new(requests.clone());
+        let playback = Playback::new(&paths, &recorder, &notify);
         let services = Self {
-            notify: Notifier::new(requests.clone()),
+            notify,
             soundboard: Soundboard::new(&settings, &diagnostics, &states),
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
@@ -339,6 +340,10 @@ impl Services {
         // Nothing is opened before a recording is watched, so there is nothing to wait for.
         if let Some(system) = backends.playback.take() {
             self.playback.set(system);
+            let playback = self.playback.clone();
+            (self.lifecycle).on_stop(ServiceId::Recorder, STOP_LIMIT, move || {
+                playback.finish_views(None, STOP_LIMIT);
+            });
         }
         if self.settings.get::<ExperimentalSettings>().discord {
             self.media.discord().offer();

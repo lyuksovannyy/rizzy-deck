@@ -14,6 +14,7 @@ use gpui_kit::{
     ScrollDelta, TestAppContext, Window, point, px, size,
 };
 use rizzy_deck::pages::recorder::player::RecordingPlayer;
+use rizzy_deck::pages::recorder::player::keys::Press;
 use rizzy_deck::pages::recorder::{RecorderPage, View};
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{
@@ -226,6 +227,37 @@ impl Test {
     fn save(&self, cx: &TestAppContext) {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
+        // It is written by a thread.
+        let playback = &self.app.services.playback;
+        assert!(playback.finish_views(None, Duration::from_secs(30)));
+        cx.run_until_parked();
+    }
+
+    /// Opens the recording at this place in the list.
+    fn choose(&self, cx: &mut TestAppContext, index: usize) {
+        // Two that were made in the same minute have the same title.
+        self.act(cx, |window, cx| {
+            let row = window.find_all("header").remove(index).bounds().center();
+            window.pointer_down(row, MouseButton::Left, cx);
+            window.pointer_up(row, MouseButton::Left, cx);
+        });
+        self.wait(cx);
+    }
+
+    /// Reads the folders again, until there are so many recordings.
+    fn look_again(&self, cx: &mut TestAppContext, count: usize) {
+        self.show(cx, View::Recordings);
+        settle(cx, "the list", |cx| {
+            let titles = |page: &RecorderPage| page.recording_titles().map(|all| all.len());
+            self.page.read_with(cx, |page, _| titles(page)) == Some(count)
+        });
+        self.act(cx, |_, _| {});
+    }
+
+    fn fills_screen(&self, cx: &mut TestAppContext) -> bool {
+        let mut fills = false;
+        self.act(cx, |window, _| fills = window.is_fullscreen());
+        fills
     }
 
     fn saved_view(&self, name: &str) -> Value {
@@ -455,6 +487,171 @@ fn a_custom_layout_can_be_the_usual_one(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_is_arranged_belongs_to_the_recording(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split()), ("two", split())]);
+    test.wait(cx);
+    test.pick_layout(cx, "Custom");
+    test.click(cx, "use-for-new");
+    test.click(cx, "stop-arranging");
+    // This one has the custom layout only because it is the usual one.
+    test.choose(cx, 1);
+    test.click(cx, "arrange");
+    let video = test.bounds(cx, "video-Left").center();
+    test.drag(cx, video, video + point(px(30.0), px(-40.0)));
+    let moved = test.place(cx, "Left");
+    test.choose(cx, 0);
+    test.pick_layout(cx, "Grid");
+    test.choose(cx, 1);
+    near(test.place(cx, "Left"), moved);
+    test.save(cx);
+    assert_eq!(test.saved_view("two")["layout"], "custom");
+}
+
+#[gpui_kit::test]
+fn escape_gives_up_a_drag_that_was_saved_half_way(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    test.pick_layout(cx, "Custom");
+    test.save(cx);
+    let (before, saved) = (test.place(cx, "Left"), test.saved_view("one"));
+    let video = test.bounds(cx, "video-Left").center();
+    let to = video + point(px(30.0), px(-40.0));
+    test.act(cx, |window, cx| {
+        window.pointer_move(video, None, cx);
+        window.pointer_down(video, MouseButton::Left, cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+    });
+    test.save(cx);
+    assert_ne!(test.saved_view("one"), saved);
+    test.press(cx, &["escape"]);
+    test.act(cx, |window, cx| {
+        window.pointer_up(to, MouseButton::Left, cx);
+    });
+    near(test.place(cx, "Left"), before);
+    test.save(cx);
+    assert_eq!(test.saved_view("one"), saved);
+}
+
+#[gpui_kit::test]
+fn a_video_grows_where_the_custom_layout_begins(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    test.pick_layout(cx, "Custom");
+    test.give_keys(cx);
+    for (key, name) in [("2", "Left"), ("3", "Right")] {
+        let before = test.place(cx, name);
+        test.press(cx, &[key, "="]);
+        let after = test.place(cx, name);
+        assert!((after.width - before.width - 10.0).abs() < 0.1, "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_recording_does_not_stop_the_one_that_plays(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    // Nobody clicked its row: it was the first of the list.
+    test.click(cx, "play");
+    settle(cx, "sound", |cx| {
+        test.app.speaker.advance(Duration::from_millis(10));
+        test.position(cx) > Duration::from_millis(300)
+    });
+    write(&test.path("new"), 2_000_000, &split());
+    test.look_again(cx, 2);
+    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "one");
+    assert!(test.ask(cx, RecordingPlayer::is_playing));
+    assert!(test.position(cx) > Duration::from_millis(300));
+}
+
+#[gpui_kit::test]
+fn an_unused_player_shows_the_newest(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    write(&test.path("new"), 2_000_000, &split());
+    test.look_again(cx, 2);
+    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "new");
+}
+
+#[gpui_kit::test]
+fn the_window_leaves_full_screen_with_the_player(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split()), ("two", split())]);
+    test.wait(cx);
+    test.give_keys(cx);
+    test.press(cx, &["f"]);
+    assert!(test.fills_screen(cx));
+    // The recording goes, and another one takes its place.
+    std::fs::remove_dir_all(test.path("one")).unwrap();
+    test.look_again(cx, 1);
+    test.wait(cx);
+    assert!(!test.fills_screen(cx) && !test.has(cx, "full-screen"));
+
+    // Escape first leaves full screen, then shows all videos.
+    test.give_keys(cx);
+    test.press(cx, &["1", "f", "escape"]);
+    assert!(!test.fills_screen(cx));
+    assert_eq!(test.names(cx), ["Wide"]);
+    test.press(cx, &["escape"]);
+    assert_eq!(test.names(cx).len(), 3);
+
+    // Somebody else has made the window fill the screen, so it stays.
+    test.act(cx, |window, _| window.toggle_fullscreen());
+    test.press(cx, &["f"]);
+    assert!(test.has(cx, "full-screen"));
+    test.press(cx, &["escape"]);
+    assert!(test.fills_screen(cx) && !test.has(cx, "full-screen"));
+}
+
+#[gpui_kit::test]
+fn a_key_that_is_held_goes_back_and_forth_only_once(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    let player = test.player(cx);
+    let hold = |cx: &mut TestAppContext, press: Press| {
+        test.act(cx, |window, cx| {
+            for is_held in [false, true, true, true] {
+                let is_taken =
+                    player.update(cx, |player, cx| player.press(press, is_held, window, cx));
+                assert!(is_taken);
+            }
+        });
+    };
+    hold(cx, Press::Video(1));
+    assert_eq!(test.names(cx), ["Left"]);
+    hold(cx, Press::Mute);
+    assert!(test.has_label(cx, "Unmute"));
+    hold(cx, Press::FullScreen);
+    assert!(test.has(cx, "full-screen"));
+    hold(cx, Press::Back);
+    assert!(!test.has(cx, "full-screen"));
+    assert_eq!(test.names(cx), ["Left"], "one step only");
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_folder_that_cannot_be_written_is_said_once(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    let one = test.path("one");
+    let allow = |mode| std::fs::set_permissions(&one, PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o555);
+    if std::fs::write(one.join("x"), "").is_ok() {
+        // The administrator may write everywhere.
+        return;
+    }
+    test.click_label(cx, "Mute Music");
+    test.save(cx);
+    settle(cx, "the note", |cx| test.has(cx, "not-kept"));
+    test.click_label(cx, "Unmute Music");
+    test.save(cx);
+    allow(0o755);
+    test.act(cx, |window, _| {
+        assert_eq!(window.find_all("not-kept").len(), 1);
+    });
+    assert!(!one.join(VIEW_FILE).exists());
+}
+
+#[gpui_kit::test]
 fn one_video_can_be_shown_alone(cx: &mut TestAppContext) {
     let test = Test::open(cx, &[("one", split())]);
     test.wait(cx);
@@ -500,6 +697,9 @@ fn videos_and_sounds_are_turned_on_and_off(cx: &mut TestAppContext) {
     assert_eq!(test.names(cx), ["Left"]);
     test.click_label(cx, "Hide Left");
     assert!(test.has(cx, "player-message"));
+    settle(cx, "nothing to decode", |_| {
+        test.app.media.open_streams() == 0
+    });
     test.click_label(cx, "Show Whole scene");
     test.click_label(cx, "Mute Whole mix");
     test.click_label(cx, "Unmute Microphone");
@@ -561,12 +761,21 @@ fn away_from_the_list_nothing_plays_and_no_file_is_open(cx: &mut TestAppContext)
 fn a_recording_that_is_watched_can_be_deleted(cx: &mut TestAppContext) {
     let test = Test::open(cx, &[("one", split()), ("two", split())]);
     test.wait(cx);
+    settle(cx, "the previews", |cx| {
+        test.act(cx, |_, _| {});
+        test.preview(cx, "one").is_some() && test.preview(cx, "two").is_some()
+    });
     // Something is about to be saved into the folder.
     test.click_label(cx, "Mute Music");
     test.click(cx, "recording-menu");
     test.click_label(cx, "Delete recording\u{2026}");
     test.click_label(cx, "Delete recording");
     settle(cx, "deleting", |_| !test.path("one").exists());
+    // Nor do pictures of it stay in the cache. Only the other one has some.
+    let cache = test.app.services.paths.cache_dir.join("recording-previews");
+    settle(cx, "deleting the preview", |_| {
+        std::fs::read_dir(&cache).map_or(0, |files| files.count()) <= 1
+    });
     test.save(cx);
     assert!(!test.path("one").exists(), "it was written again");
     test.wait(cx);
