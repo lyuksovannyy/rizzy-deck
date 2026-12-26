@@ -1,6 +1,7 @@
 //! File and folder names.
 
 use crate::error::RecorderError;
+use crate::setup::RecorderMode;
 use jiff::{Timestamp, tz::TimeZone};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,10 +98,23 @@ pub struct NameContext {
     pub unix_ms: u64,
     /// `recording` or `replay`.
     pub kind: String,
-    /// The name of the active scene.
+    /// The name of the active scene. Empty in split mode, which has nothing of a scene.
     pub scene: String,
     /// A title given by the caller; may be empty.
     pub title: String,
+}
+
+impl NameContext {
+    /// That of something made now in this mode, while this scene is active.
+    pub fn of(mode: RecorderMode, kind: &str, scene: Option<&str>) -> Self {
+        let scene = scene.filter(|_| mode == RecorderMode::Standard);
+        Self {
+            unix_ms: unix_ms(),
+            kind: kind.to_owned(),
+            scene: scene.unwrap_or_default().to_owned(),
+            title: String::new(),
+        }
+    }
 }
 
 /// Fills in a template such as `{date} {time}` or `{scene}/{year}-{month}/{date} {time}` and returns
@@ -233,6 +247,16 @@ mod tests {
             scene: "Game: 1/2".into(),
             title: String::new(),
         }
+    }
+
+    #[test]
+    fn split_mode_has_no_scene() {
+        let name = |mode| {
+            let context = NameContext::of(mode, "recording", Some("Game"));
+            expand_template("{scene}{kind}", &context)
+        };
+        assert_eq!(name(RecorderMode::Standard), Path::new("Gamerecording"));
+        assert_eq!(name(RecorderMode::Split), Path::new("recording"));
     }
 
     #[test]

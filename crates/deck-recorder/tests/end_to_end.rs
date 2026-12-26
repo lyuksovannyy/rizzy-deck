@@ -633,6 +633,11 @@ fn split_mode_records_every_source_apart() {
     handle.resume().wait().unwrap();
     until("Camera", TrackHealth::Interrupted);
     sleep(ms(2500));
+    // Not the length of the recording, in which it was only for a while.
+    let (all, camera) = (handle.state().elapsed, health("Camera").recorded);
+    assert!(camera > ms(1000) && camera < LASTS + ms(700), "{camera:?}");
+    assert!(all > camera + ms(2000), "{all:?}");
+    assert!(health("Screen").recorded + ms(700) > all);
     let saved = handle.stop().wait().unwrap();
     assert_eq!((saved.program, saved.folder), (None, folder.clone()));
 
@@ -660,13 +665,18 @@ fn split_mode_records_every_source_apart() {
     let in_file = flashes(&folder.join("Screen/stream.mkv"));
     let heard = beeps(&folder.join("Microphone/audio.flac"), 0);
     assert_in_sync(&in_file, &heard, 3);
-    let failed = events.drain().filter(|event| {
-        matches!(
-            event,
-            RecorderEvent::Failed { .. } | RecorderEvent::RateMissed { .. }
-        )
-    });
-    assert_eq!(failed.collect::<Vec<_>>(), []);
+    let mut failed = Vec::new();
+    for event in events.drain() {
+        match event {
+            RecorderEvent::Failed { .. } | RecorderEvent::RateMissed { .. } => failed.push(event),
+            // From the moment on in which it was asked for.
+            RecorderEvent::State(state) if state.phase != Phase::Idle => {
+                assert_eq!(state.mode, RecorderMode::Split, "{:?}", state.phase);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed, []);
 }
 
 #[test]
@@ -679,6 +689,8 @@ fn a_replay_of_split_mode() {
                 sources: vec![
                     IsoSource::video("Screen", flash()),
                     IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
+                    // It comes when the buffer has been filled for a while. And its name is taken.
+                    IsoSource::video("manifest.json", SourceSpec::Camera { id: "late".into() }),
                 ],
                 ..SplitSetup::default()
             },
@@ -692,7 +704,18 @@ fn a_replay_of_split_mode() {
     let saved = handle.save_replay(None).wait().unwrap();
     assert_eq!(saved.program, None);
     let manifest = Manifest::load(&saved.folder).unwrap();
-    assert_eq!(manifest.tracks.len(), 2);
+    assert_eq!(manifest.tracks.len(), 3);
+    for track in &manifest.tracks {
+        let is_late = track.label == "manifest.json";
+        let info = probe(&saved.folder.join(&track.file));
+        let first = info["format"]["start_time"].as_str().unwrap();
+        let first = (first.parse::<f64>().unwrap() * 1000.0).round() as u64;
+        println!("{} {first} {track:?}", track.file);
+        assert!(first.abs_diff(track.file_start_ms) <= 1, "{track:?}");
+        assert_eq!(track.file_start_ms > 500, is_late, "{track:?}");
+        let seen = track.start_offset_ms;
+        assert!(!is_late || seen.abs_diff(first) < 100, "{track:?}");
+    }
     let screen = flashes(&saved.folder.join("Screen/stream.mkv"));
     let beep = beeps(&saved.folder.join("Beep/stream audio.flac"), 0);
     assert_in_sync(&screen, &beep, 2);
@@ -1240,6 +1263,21 @@ fn a_recording_that_waited_for_nobody_says_so() {
     let error = handle.stop().wait().unwrap_err().to_string();
     assert!(error.contains("nobody was in a call"), "{error}");
     assert!(!folder.exists());
+
+    // Split mode is not about calls.
+    let mut split = RecordingSetup {
+        mode: RecorderMode::Split,
+        ..RecordingSetup::default()
+    };
+    split.split.rules.apps = true;
+    handle.set_setup(split);
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(300));
+    let error = handle.stop().wait().unwrap_err().to_string();
+    assert!(
+        error.contains("nothing that the rules are about"),
+        "{error}"
+    );
 
     // Without the rule there is nothing to wait for.
     handle.set_setup(RecordingSetup {

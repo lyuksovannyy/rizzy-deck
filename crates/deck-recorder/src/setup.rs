@@ -6,6 +6,7 @@ use crate::manifest::{Person, TrackKind, TrackSource};
 use crate::naming::sanitize;
 use crate::pacing::FrameRate;
 use crate::scene::SourceSpec;
+use crate::session::{PROGRAM_STEM, VOICES_STEM};
 use deck_core::media::{SourceId, SourceKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,16 @@ impl AudioTrackSpec {
             record_separately: false,
         }
     }
+
+    /// Whether it is the sound of somebody in a call.
+    pub fn is_of_call(&self) -> bool {
+        is_of_call(&self.source_id)
+    }
+}
+
+/// Whether this is the voice or the sound of the stream of somebody in a call.
+fn is_of_call(id: &SourceId) -> bool {
+    id.as_str().starts_with("discord:")
 }
 
 /// What to record into a file of its own.
@@ -153,11 +164,11 @@ impl IsoSource {
     }
 
     /// Whether it is a voice, camera or stream of somebody in a call.
-    pub(crate) fn is_of_call(&self) -> bool {
+    pub fn is_of_call(&self) -> bool {
         match &self.media {
             IsoMedia::Video { source, .. } => source.user_id().is_some(),
             IsoMedia::Audio { source, kind } => {
-                *kind == SourceKind::DiscordUserAudio || source.as_str().starts_with("discord:")
+                *kind == SourceKind::DiscordUserAudio || is_of_call(source)
             }
         }
     }
@@ -170,7 +181,24 @@ impl IsoSource {
             IsoMedia::Audio { .. } => sounds.extension(),
         };
         let name = format!("{}.{extension}", self.kind().file_stem());
-        Path::new(&sanitize(&self.name)).join(name)
+        Path::new(&self.folder_name()).join(name)
+    }
+
+    /// The name of its folder if it has no owner: its own, unless a file of the recording has that.
+    pub(crate) fn folder_name(&self) -> String {
+        let name = sanitize(&self.name);
+        let is_file = |stem: &str| {
+            let end = name.get(stem.len()..).filter(|end| end.starts_with('.'));
+            let start = name.get(..stem.len());
+            end.is_some() && start.is_some_and(|start| start.eq_ignore_ascii_case(stem))
+        };
+        match ["manifest", PROGRAM_STEM, VOICES_STEM]
+            .into_iter()
+            .any(is_file)
+        {
+            true => format!("{name}_"),
+            false => name,
+        }
     }
 
     /// What its file will be.
@@ -514,6 +542,23 @@ mod tests {
             names(setup.sources_in(RecorderMode::Standard, &people)),
             wanted
         );
+    }
+
+    #[test]
+    fn no_source_takes_the_place_of_a_file_of_the_recording() {
+        let folder = |name: &str| {
+            let source = IsoSource::video(name, SourceSpec::Display { id: "a".into() });
+            let path = source.file_path(AudioFileFormat::Flac);
+            path.parent().unwrap().to_str().unwrap().to_owned()
+        };
+        assert_eq!(folder("manifest.json"), "manifest.json_");
+        assert_eq!(folder("Manifest.JSON"), "Manifest.JSON_");
+        assert_eq!(folder("program.mkv"), "program.mkv_");
+        assert_eq!(folder("all audio.flac"), "all audio.flac_");
+        // Folders without a dot are no files.
+        for fine in ["manifest", "Program", "all audio", "ä", "my manifest.json"] {
+            assert_eq!(folder(fine), fine);
+        }
     }
 
     #[test]

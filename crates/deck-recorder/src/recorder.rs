@@ -9,7 +9,7 @@ use crate::feed::Feed;
 use crate::ffmpeg::Ffmpeg;
 use crate::hub::{SourceHub, SourceStatus};
 use crate::manifest::{CallInfo, CallType, ParticipantState, Roster};
-use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template, unix_ms};
+use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template};
 use crate::pacing::FrameRate;
 use crate::program::{PreviewOptions, Program};
 use crate::rates::{FrameReport, Shortfall};
@@ -17,7 +17,7 @@ use crate::ring::length_that_fits;
 use crate::scene::{CanvasSize, Scene, SceneCollection, SceneId, SourceSpec};
 use crate::session::{Destination, Saved, Session, SessionPlan, separate_streams};
 use crate::settings::{RecorderSettings, ReplayStorage};
-use crate::setup::{IsoSource, RecorderMode, RecordingSetup};
+use crate::setup::{AudioTrackSpec, IsoSource, RecorderMode, RecordingSetup};
 use crate::source::SourceProvider;
 use deck_core::fs::{SetAside, set_aside};
 use deck_core::media::{MediaClock, SourceId, VideoRx};
@@ -398,9 +398,11 @@ impl RecorderHandle {
 
     /// Shows at once what was asked for, so that toggling twice in a row starts and stops.
     fn expect_phase(&self, phase: Phase) {
+        let mode = self.shared.setup.lock().mode;
         let mut state = self.shared.state.lock();
         if (state.phase == Phase::Idle) != (phase == Phase::Idle) {
             state.phase = phase;
+            state.mode = mode;
         }
     }
 
@@ -906,6 +908,13 @@ impl Control {
         sources
     }
 
+    /// The sound of the program, without that of people in calls while there can be none.
+    fn audio(&self) -> Vec<AudioTrackSpec> {
+        let mut audio = self.setup.audio.clone();
+        audio.retain(|track| self.has_calls || !track.is_of_call());
+        audio
+    }
+
     /// Whether a recording that is started now may wait for people to come, or for what the rules of
     /// split mode are about.
     fn expects_people(&self) -> bool {
@@ -983,7 +992,7 @@ impl Control {
             events: self.shared.events.clone(),
             call: self.call.clone(),
             program,
-            audio: self.setup.audio.clone(),
+            audio: self.audio(),
             sources: match sources {
                 true => self.sources(),
                 false => Vec::new(),
@@ -1015,21 +1024,15 @@ impl Control {
             Some(call) => call_folder(&output, call)?,
             None => output,
         };
-        // Split mode has nothing of a scene.
-        let scene = match self.setup.mode {
-            RecorderMode::Standard => {
-                let scenes = self.shared.scenes.lock();
-                scenes.active_scene().map(|scene| scene.name.clone())
-            }
-            RecorderMode::Split => None,
+        let scene = {
+            let scenes = self.shared.scenes.lock();
+            scenes.active_scene().map(|scene| scene.name.clone())
         };
         let context = NameContext {
-            unix_ms: unix_ms(),
-            kind: kind.to_owned(),
-            scene: scene.unwrap_or_default(),
             title: title
                 .or_else(|| call.map(|call| call.channel_name.clone()))
                 .unwrap_or_default(),
+            ..NameContext::of(self.setup.mode, kind, scene.as_deref())
         };
         create_unique_dir(&parent.join(expand_template(template, &context)))
     }
@@ -1294,7 +1297,7 @@ impl Control {
                 true => running.session.has_program(),
                 false => self.replay_has_program(),
             };
-            let mut streams = separate_streams(&self.setup.audio);
+            let mut streams = separate_streams(&self.audio());
             let mut now = running.session.separate_streams();
             streams.sort();
             now.sort();
@@ -1306,7 +1309,7 @@ impl Control {
         let kept = self.replay.as_ref().filter(|_| !restart);
         for running in self.recording.iter().chain(kept) {
             if running.session.mode() == RecorderMode::Standard {
-                running.session.set_audio(&self.setup.audio);
+                running.session.set_audio(&self.audio());
             }
         }
         if restart {
@@ -1395,6 +1398,8 @@ impl Control {
             disk_free: self.disk_free,
             scene: Some(scene),
             render_time: self.shared.program.render_time(),
+            // That of one that is starting; one that runs has its own.
+            mode: self.setup.mode,
             ..RecorderState::default()
         };
         if let Some(Running { session, .. }) = &self.recording {
@@ -1563,6 +1568,53 @@ mod tests {
         wait(true);
         wait(false);
         assert_eq!(handle.state().finishing, 0);
+    }
+
+    #[test]
+    fn a_recording_that_starts_has_its_mode_at_once() {
+        // Starting fails, but the states before are those of any other.
+        let (_dir, recorder) = recorder(|s| s.ffmpeg_path = "/nowhere/ffmpeg".into());
+        let handle = recorder.handle();
+        let mut setup = handle.setup();
+        setup.mode = RecorderMode::Split;
+        setup.split.rules.apps = true;
+        handle.set_setup(setup);
+        let events = handle.subscribe();
+        let reply = handle.start(StartOptions::default());
+        assert_eq!(handle.state().mode, RecorderMode::Split);
+        assert!(reply.wait().is_err());
+        let mut seen = 0;
+        for event in events.try_iter() {
+            if let RecorderEvent::State(state) = event {
+                assert_eq!(state.mode, RecorderMode::Split, "{:?}", state.phase);
+                seen += usize::from(state.phase == Phase::Starting);
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn without_calls_no_sound_of_one_is_recorded() {
+        let (_dir, recorder) = recorder(|_| {});
+        let handle = recorder.handle();
+        let mut setup = handle.setup();
+        setup.audio = vec![
+            AudioTrackSpec::new("mix:stream", "Stream"),
+            AudioTrackSpec::new("discord:7:voice", "ann"),
+        ];
+        handle.set_setup(setup.clone());
+        let recorded = |has_calls| {
+            handle.set_calls(has_calls);
+            let (tx, rx) = flume::bounded(1);
+            let run = move |control: &mut Control| {
+                let _ = tx.send(control.audio().len());
+            };
+            let _ = handle.shared.requests.send(Request::Try(Box::new(run)));
+            rx.recv().unwrap()
+        };
+        assert_eq!((recorded(true), recorded(false)), (2, 1));
+        // It is only left out, not forgotten.
+        assert_eq!(handle.setup(), setup);
     }
 
     #[test]

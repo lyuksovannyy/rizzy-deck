@@ -8,7 +8,7 @@
 //! that is late, pauses or ends is black or silent for exactly that time.
 
 use crate::audio::{Limiter, SpeechLog, Stereo};
-use crate::compositor::{BufferPool, Compositor, bgra_to_nv12};
+use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
 use crate::disk;
 use crate::early::EarlySound;
 use crate::encoder::{AudioFileFormat, Backend, Encoder, EncoderCatalog, Room, VideoCodec};
@@ -63,9 +63,9 @@ const BLOCK: u64 = SAMPLE_RATE as u64 / 5;
 /// Replays begin at the key frame before, so this much more than their length is kept.
 const REPLAY_SLACK: Duration = Duration::from_secs(4);
 /// The name of the program file without extension.
-const PROGRAM_STEM: &str = "program";
+pub(crate) const PROGRAM_STEM: &str = "program";
 /// The name of the file with all voices, as the call recorder calls it.
-const VOICES_STEM: &str = "all audio";
+pub(crate) const VOICES_STEM: &str = "all audio";
 
 /// Where a session puts its output.
 pub(crate) enum Destination {
@@ -344,7 +344,21 @@ impl Entry {
         }
     }
 
+    /// For how long it had pictures or sound that were recorded.
+    fn recorded(&self, elapsed: Duration) -> Duration {
+        if self.kind.is_none() {
+            // The program and the mix are always there.
+            return elapsed;
+        }
+        let seen = self.seen.lock();
+        Duration::from_millis(seen.iter().map(|(start, end)| end - start).sum())
+    }
+
     fn note(&self, start_ms: u64, end_ms: u64) {
+        let has_failed = |track: &Track| track.problem().is_some();
+        if self.track.lock().as_ref().is_some_and(has_failed) {
+            return;
+        }
         let mut seen = self.seen.lock();
         match seen.last_mut() {
             Some(last) if start_ms <= last.1 + JOIN_MS => last.1 = last.1.max(end_ms),
@@ -446,6 +460,8 @@ struct Part {
     /// When it takes over from the one before, in milliseconds of the session. It is black and
     /// silent until then.
     from_ms: u64,
+    /// How long after the start of the manifest the file itself begins, in milliseconds.
+    starts_ms: u64,
 }
 
 impl Core {
@@ -1089,7 +1105,7 @@ impl Session {
                 )
                 .into(),
             },
-            None => sanitize(&source.name).into(),
+            None => source.folder_name().into(),
         };
         let stem = core.unique(folder.join(kind.file_stem()));
         let at = core.elapsed();
@@ -1279,11 +1295,13 @@ impl Session {
     /// of the sources of the program.
     pub fn tracks(&self, program: Option<f64>) -> Vec<TrackState> {
         let entries = self.core.entries.lock().clone();
+        let elapsed = self.core.elapsed();
         let state = |entry: &Arc<Entry>| {
             let (health, problem) = entry.health();
             // Before the literal, in which every lock would be held to its end.
             let size = *entry.size.lock();
             let frames = entry.frames(program);
+            let recorded = entry.recorded(elapsed);
             let track = entry.track.lock();
             let track = track.as_ref();
             TrackState {
@@ -1294,6 +1312,7 @@ impl Session {
                 health,
                 problem,
                 size,
+                recorded,
                 encoder: track.and_then(Track::encoder).map(ToString::to_string),
                 bytes: track.map_or(0, Track::bytes),
                 frames,
@@ -1362,6 +1381,8 @@ impl Session {
                         file: file.strip_prefix(folder).ok()?.to_owned(),
                         // Nothing came before the first one, however late it is.
                         from_ms: if n == 0 { 0 } else { begin.as_millis() as u64 },
+                        // Whatever came before is filled in.
+                        starts_ms: 0,
                     })
                 })
                 .collect()
@@ -1451,6 +1472,7 @@ impl Session {
                     user_id: entry.user_id.clone(),
                     file: name(file),
                     start_offset_ms: start,
+                    file_start_ms: file.starts_ms,
                     duration_ms: end.saturating_sub(start),
                     bytes: size_of(&name(file)),
                     marks: activity.marks(),
@@ -1477,6 +1499,7 @@ impl Session {
                     user_id: None,
                     file: name(file),
                     start_offset_ms: start,
+                    file_start_ms: file.starts_ms,
                     duration_ms: end - start,
                     bytes: size_of(&name(file)),
                     marks: Vec::new(),
@@ -1595,7 +1618,13 @@ impl Session {
                 message: match (failure.into_inner(), entries.is_empty()) {
                     // The sources are not to blame if the encoders are why nothing is there.
                     (Some(reason), _) => reason,
-                    (None, true) => "nobody was in a call while it ran".to_owned(),
+                    (None, true) => match self.mode() {
+                        RecorderMode::Standard => "nobody was in a call while it ran",
+                        RecorderMode::Split => {
+                            "nothing that the rules are about was there while it ran"
+                        }
+                    }
+                    .to_owned(),
                     (None, false) => "no source delivered anything".to_owned(),
                 },
             });
@@ -1731,6 +1760,12 @@ impl Session {
             let first_ms = snapshot.first_ms();
             let saved = self.complete_replay(&entry, &raw, folder, first_ms, (cutoff, end_ms))?;
             let part = Part {
+                // Sound is padded, but a picture cannot be put before the others without encoding
+                // them again.
+                starts_ms: match entry.size.lock().is_some() {
+                    true => first_ms,
+                    false => 0,
+                },
                 file: saved,
                 from_ms: 0,
             };
@@ -2176,7 +2211,7 @@ impl Converter {
                 false => self.compositor.fit(&frame, size, Rgb::new(0, 0, 0)),
             };
             let mut data = self.pool.take();
-            bgra_to_nv12(&fitted, &mut data);
+            bgra_to_nv12(Purpose::Recording, &fitted, &mut data);
             self.pool.share(data)
         };
         self.last = Some((frame, picture.clone()));
@@ -2215,6 +2250,7 @@ mod tests {
         let part = |from_ms| Part {
             file: PathBuf::new(),
             from_ms,
+            starts_ms: 0,
         };
         let parts = [part(0), part(3000), part(5000)];
         let span = |n, activity| part_span(&parts, n, (0, 7000), activity);

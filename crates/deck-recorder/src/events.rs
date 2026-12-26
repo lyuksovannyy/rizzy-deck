@@ -69,6 +69,9 @@ pub struct TrackState {
     pub problem: Option<String>,
     /// The size of its pictures, once known.
     pub size: Option<CanvasSize>,
+    /// For how long there was something of its source, which can be less than the recording is long. The
+    /// rest of its file is black or silent.
+    pub recorded: Duration,
     /// What encodes its pictures, such as "NVENC H.264".
     pub encoder: Option<String>,
     /// The size of its files so far.
