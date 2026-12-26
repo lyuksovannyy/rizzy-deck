@@ -1,36 +1,35 @@
 //! Renders the Recorder page to PNG files without opening a window. No device, no desktop and no
 //! network is touched: the services run with stand-ins, below a temporary folder. The states of a
-//! recording are made up, so that they are the same on every machine.
+//! recording are made up, so that they are the same on every machine. The recordings of the past are in the
+//! example `player_screenshots`.
 //!
 //! ```sh
 //! cargo run -p rizzy-deck --example recorder_screenshots -- docs/screenshots
 //! ```
 
 #[path = "../tests/support/recorder.rs"]
-#[allow(dead_code, reason = "only the tests have a call")]
+#[allow(dead_code, reason = "only the tests have a call and recordings")]
 mod support;
 
 use deck_capture::{CaptureError, CaptureSource};
 use deck_core::accent::Accent;
 use deck_core::color::Rgb;
 use deck_core::media::SourceInfo;
-use deck_core::serde_json::{self, Value};
 use deck_core::settings::{Appearance, Theme};
 use deck_macos::Permission;
-use deck_recorder::MANIFEST_FILE;
 use deck_recorder::{
     CanvasSize, FrameRate, FrameReport, IsoSource, Phase, RecorderHandle, RecorderMode,
     RecorderSettings, RecorderState, Scene, SceneCollection, SceneItem, Shortfall, SourceSpec,
     SplitRules, SplitSetup, TextSource, TrackHealth, TrackKind, TrackSource, TrackState,
 };
 use gpui_kit::base::Root;
-use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, MouseButton,
-    Pixels, ScrollDelta, Size, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, Pixels,
+    ScrollDelta, Size, point, px, size,
 };
 use rizzy_deck::assets::Assets;
-use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
+use rizzy_deck::pages::recorder::{RecorderPage, Tab};
 use rizzy_deck::services::headless::{FakeSound, Headless};
 use rizzy_deck::services::{Backends, Diagnostic, Media, ServiceId, Services};
 use rizzy_deck::shell::MainWindow;
@@ -38,7 +37,7 @@ use rizzy_deck::{app, pages};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
 const LARGE: Size<Pixels> = size(px(1720.0), px(1000.0));
@@ -54,7 +53,6 @@ fn main() -> Result<()> {
     );
     std::fs::create_dir_all(&out)?;
     let folder = tempfile::tempdir()?;
-    write_recordings(folder.path())?;
     let sound = FakeSound::default();
     sound.allow_copies();
     for name in ["Spotify", "Firefox", "Celeste"] {
@@ -105,9 +103,6 @@ fn main() -> Result<()> {
     })?;
     settings.record_sources = true;
     app.services.settings.set(&settings)?;
-    shots.take("recorder-recordings", WINDOW, |page, cx| {
-        page.show(View::Recordings, cx);
-    })?;
 
     shots.look(Theme::Dark, Accent::Purple, 1.0)?;
     shots.take("recorder-recording-purple", WINDOW, |page, cx| {
@@ -175,9 +170,6 @@ fn main() -> Result<()> {
         select(page, cx);
         page.open_tab(Tab::Properties, cx);
     })?;
-    shots.take("recorder-narrow-recordings", SMALLEST, |page, cx| {
-        page.show(View::Recordings, cx);
-    })?;
     shots.look(Theme::Dark, Accent::Green, 1.0)?;
 
     recorder.set_scenes(SceneCollection::of(Scene::new("Scene")))?;
@@ -227,9 +219,6 @@ fn main() -> Result<()> {
     });
     shots.take("recorder-no-ffmpeg", WINDOW, |page, cx| {
         page.open_add_source(cx)
-    })?;
-    shots.take("recorder-no-ffmpeg-list", WINDOW, |page, cx| {
-        page.show(View::Recordings, cx);
     })?;
     settings.ffmpeg_path = ffmpeg;
     app.services.settings.set(&settings)?;
@@ -747,33 +736,6 @@ fn shaped(width: u32, height: u32, folder: &Path) -> Scene {
     scene
 }
 
-fn write_recordings(folder: &Path) -> Result<()> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    let hours = |hours: u64| now - hours * 3_600_000;
-    let own = folder.join("recordings");
-    let put = |name: &str, kind: &str, ago: u64, tracks: &[(&str, &str)]| {
-        support::recording(&own.join(name), kind, hours(ago), "", tracks, &[]);
-    };
-    let files = [
-        ("stream_video", "Left Screen"),
-        ("camera_video", "Desk Camera"),
-        ("stream_video", "Release notes"),
-        ("local_mic", "Microphone Mix"),
-        ("stream_audio", "Spotify"),
-    ];
-    put("Game night", "recording", 1, &files);
-    // A recording in split mode has no video of the scene.
-    let file = own.join("Game night").join(MANIFEST_FILE);
-    let mut manifest: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
-    manifest["program"] = Value::Null;
-    std::fs::write(&file, manifest.to_string())?;
-    std::fs::remove_file(own.join("Game night/program.mkv"))?;
-    put("2026-12-24 21-14-03", "replay", 9, &[]);
-    put("Interview", "recording", 30, &files[3..4]);
-    put("Rust study group", "recording", 52, &files[..2]);
-    Ok(())
-}
-
 struct Shots<'a> {
     cx: HeadlessAppContext,
     out: PathBuf,
@@ -885,20 +847,6 @@ impl Shots<'_> {
             })?;
             cx.run_until_parked();
             cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
-        }
-        if name == "recorder-narrow-recordings" {
-            cx.update_window(window, |_, window, cx| {
-                let mut rows = window.elements().into_iter();
-                let row = rows.find(|row| {
-                    let label = row.label().unwrap_or_default();
-                    label.starts_with("Recording, ")
-                });
-                let Some(row) = row else { return };
-                let at = row.bounds().center();
-                window.pointer_down(at, MouseButton::Left, cx);
-                window.pointer_up(at, MouseButton::Left, cx);
-                window.render_frame(cx);
-            })?;
         }
         if matches!(
             name,

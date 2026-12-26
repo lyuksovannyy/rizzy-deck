@@ -1,0 +1,520 @@
+//! Renders the list of recordings and their player to PNG files without opening a window. The recordings and
+//! their pictures are made up, no ffmpeg runs and nothing is heard.
+//!
+//! ```sh
+//! cargo run -p rizzy-deck --example player_screenshots -- docs/screenshots
+//! ```
+//!
+//! With a second folder, a copy of recordings, it shows those instead, read by the real ffmpeg and still
+//! without sound: one picture at the start and one after half a minute, or at the end. The layout is written
+//! beside them, so it has to be a copy.
+
+#[path = "../tests/support/playing.rs"]
+mod support;
+
+use deck_core::accent::Accent;
+use deck_core::media::{PixelFormat, VideoFrame};
+use deck_core::settings::{Appearance, Theme};
+use deck_recorder::takes::fake::{FakeFile, FakeMedia};
+use deck_recorder::takes::{
+    KeyAsk, LayoutMode, Media, PictureAsk, PictureStream, Probe, SoundAsk, SoundStream, Stopper,
+};
+use deck_recorder::{RecorderError, RecorderSettings};
+use gpui_kit::base::Root;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, Modifiers,
+    MouseButton, Pixels, Size, Window, point, px, size,
+};
+use rizzy_deck::assets::Assets;
+use rizzy_deck::pages::recorder::player::RecordingPlayer;
+use rizzy_deck::pages::recorder::player::keys::Press;
+use rizzy_deck::pages::recorder::{RecorderPage, View};
+use rizzy_deck::services::headless::Headless;
+use rizzy_deck::services::{
+    Backends, Diagnostic, PlaybackSettings, PlaybackSystem, ServiceId, SilentOutput,
+};
+use rizzy_deck::shell::MainWindow;
+use rizzy_deck::{app, pages};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use support::{Made, write};
+
+const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
+const LARGE: Size<Pixels> = size(px(1720.0), px(1000.0));
+const SMALLEST: Size<Pixels> = size(px(820.0), px(520.0));
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// The files of the tests, with something to look at in them.
+struct Drawn(FakeMedia);
+
+struct Drawing {
+    inner: Box<dyn PictureStream>,
+    kind: u64,
+}
+
+fn kind_of(file: &Path) -> u64 {
+    // Not by the folder of this run, which is another one every time.
+    let folder = file.parent().and_then(Path::file_name).unwrap_or_default();
+    let name = Path::new(folder).join(file.file_name().unwrap_or_default());
+    let name = name.to_string_lossy();
+    name.bytes()
+        .fold(7, |sum, byte| (sum * 31 + u64::from(byte)) % 1009)
+}
+
+impl PictureStream for Drawing {
+    fn next(&mut self) -> std::result::Result<Option<VideoFrame>, RecorderError> {
+        let Some(frame) = self.inner.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(draw(&frame, self.kind)?))
+    }
+
+    fn stopper(&self) -> Stopper {
+        self.inner.stopper()
+    }
+}
+
+impl Media for Drawn {
+    fn probe(&self, file: &Path) -> std::result::Result<Probe, RecorderError> {
+        self.0.probe(file)
+    }
+
+    fn pictures(
+        &self,
+        ask: &PictureAsk,
+    ) -> std::result::Result<Box<dyn PictureStream>, RecorderError> {
+        let kind = kind_of(&ask.file);
+        let inner = self.0.pictures(ask)?;
+        Ok(Box::new(Drawing { inner, kind }))
+    }
+
+    fn key_pictures(
+        &self,
+        ask: &KeyAsk,
+    ) -> std::result::Result<Box<dyn PictureStream>, RecorderError> {
+        let kind = kind_of(&ask.file);
+        let inner = self.0.key_pictures(ask)?;
+        Ok(Box::new(Drawing { inner, kind }))
+    }
+
+    fn sounds(&self, ask: &SoundAsk) -> std::result::Result<Box<dyn SoundStream>, RecorderError> {
+        self.0.sounds(ask)
+    }
+}
+
+/// Hills under a sun that goes down: another place for every file.
+fn draw(frame: &VideoFrame, kind: u64) -> std::result::Result<VideoFrame, RecorderError> {
+    let (width, height) = (frame.width(), frame.height());
+    let time = frame.pts().as_secs_f32();
+    let shift = kind as f32;
+    let sky = [
+        ([98.0, 52.0, 40.0], [112.0, 148.0, 236.0]),
+        ([90.0, 70.0, 26.0], [190.0, 190.0, 120.0]),
+        ([70.0, 34.0, 62.0], [150.0, 120.0, 220.0]),
+    ][(kind % 3) as usize];
+    let ground = [[34.0, 22.0, 16.0], [30.0, 34.0, 18.0], [38.0, 20.0, 26.0]];
+    let ground: [f32; 3] = ground[(kind % 3) as usize];
+    let across = width as f32 / height as f32;
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (x, y) = (x as f32 / height as f32, y as f32 / height as f32);
+            let sun = (x - across * 0.62).hypot(y - 0.35 - time * 0.02);
+            let hill = |level: f32, wave: f32, off: f32| {
+                level - (x / wave + shift + off).sin() * 0.06 - (x / wave * 2.7).sin() * 0.02
+            };
+            let shade = |by: f32| ground.map(|color| color * by);
+            let color = if y > hill(0.86, 0.2, 1.0) {
+                shade(1.0)
+            } else if y > hill(0.72, 0.31, 4.0) {
+                shade(1.9)
+            } else if y > hill(0.6, 0.43, 2.0) {
+                shade(2.8)
+            } else if sun < 0.08 {
+                [170.0, 226.0, 255.0]
+            } else {
+                let at = (y / 0.7).clamp(0.0, 1.0);
+                [0, 1, 2].map(|c| sky.0[c] + (sky.1[c] - sky.0[c]) * at)
+            };
+            data.extend(color.map(|color| color as u8));
+            data.push(255);
+        }
+    }
+    let format = PixelFormat::Bgra8;
+    Ok(VideoFrame::packed(
+        width,
+        height,
+        format,
+        data,
+        frame.pts(),
+    )?)
+}
+
+fn main() -> Result<()> {
+    let out = std::env::args_os().nth(1);
+    let out = PathBuf::from(out.unwrap_or_else(|| "docs/screenshots".into()));
+    std::fs::create_dir_all(&out)?;
+    if let Some(recordings) = std::env::args_os().nth(2) {
+        return real(&out, Path::new(&recordings));
+    }
+
+    let hd = (1920, 1080);
+    let folder = tempfile::tempdir()?;
+    let split = Made {
+        videos: &[
+            ("Left Screen", (3440, 1440)),
+            ("Right Screen", hd),
+            ("Desk Camera", hd),
+        ],
+        sounds: &["Microphone Mix", "Spotify", "Game", "Voice chat"],
+        seconds: 754,
+        marks: &[95, 412],
+        ..Made::default()
+    };
+    let one = Made {
+        program: Some(hd),
+        videos: &[("Desk Camera", (1280, 720))],
+        sounds: &["Microphone Mix"],
+        seconds: 3725,
+        ..Made::default()
+    };
+    let five = Made {
+        videos: &[
+            ("Left Screen", (3840, 2160)),
+            ("Right Screen", (3440, 1440)),
+            ("Release notes", hd),
+            ("Desk Camera", hd),
+            ("Phone Camera", (1080, 1920)),
+        ],
+        sounds: &["Microphone Mix", "Spotify"],
+        seconds: 81,
+        ..Made::default()
+    };
+    let sounds = Made {
+        sounds: &["Microphone Mix", "Spotify", "Voice chat"],
+        seconds: 1804,
+        ..Made::default()
+    };
+    let gone = Made {
+        videos: &[("Left Screen", hd)],
+        seconds: 12,
+        ..Made::default()
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let own = folder.path().join("recordings");
+    for (name, hours, made) in [
+        ("split", 1, &split),
+        ("one", 9, &one),
+        ("five", 30, &five),
+        ("sounds", 52, &sounds),
+        ("gone", 77, &gone),
+    ] {
+        write(&own.join(name), now - hours * 3_600_000, made);
+    }
+    std::fs::remove_file(own.join("gone/Left Screen.mkv"))?;
+
+    let mut app = Headless::prepare(folder.path())?;
+    app.media.set_others(FakeFile {
+        sounds: 1,
+        end: Duration::from_secs(3725),
+        ..FakeFile::video(1920, 1080)
+    });
+    let (media, sound) = (app.media.clone(), app.speaker.maker());
+    let backends = Backends {
+        playback: Some(PlaybackSystem {
+            media: Arc::new(move || Ok(Arc::new(Drawn(media.clone())))),
+            sound,
+        }),
+        ..app.backends()
+    };
+    app.run(backends)?;
+    let mut shots = Shots {
+        cx: context(&app),
+        out,
+        app: &app,
+    };
+    shots.look(Theme::Dark, 1.0)?;
+    let still = |_: &mut Window, _: &mut App, _: &Entity<RecordingPlayer>| {};
+    shots.take("recorder-recordings", WINDOW, 0, still)?;
+    shots.take(
+        "recorder-recordings-large",
+        LARGE,
+        0,
+        |window, cx, player| {
+            player.update(cx, |player, cx| {
+                player.press(Press::Skip(260), false, window, cx);
+            });
+        },
+    )?;
+    for (name, mode) in [
+        ("rows", LayoutMode::Rows),
+        ("grid", LayoutMode::Grid),
+        ("side-by-side", LayoutMode::SideBySide),
+        ("spiral", LayoutMode::Spiral),
+    ] {
+        let pick = move |_: &mut Window, cx: &mut App, player: &Entity<RecordingPlayer>| {
+            player.update(cx, |player, cx| player.pick_layout(mode, cx));
+        };
+        shots.take(&format!("player-five-{name}"), LARGE, 2, pick)?;
+        shots.take(&format!("player-three-{name}"), WINDOW, 0, pick)?;
+    }
+    shots.take("player-one", WINDOW, 1, still)?;
+    shots.take("player-alone", WINDOW, 0, |window, cx, player| {
+        player.update(cx, |player, cx| {
+            player.press(Press::Video(1), false, window, cx);
+        });
+    })?;
+    shots.take("player-sound-only", WINDOW, 3, still)?;
+    shots.take("player-missing", WINDOW, 4, still)?;
+    shots.take("player-full-screen", LARGE, 0, |window, cx, player| {
+        player.update(cx, |player, cx| {
+            player.press(Press::FullScreen, false, window, cx);
+        });
+    })?;
+    shots.take("player-layouts", WINDOW, 0, |window, cx, _| {
+        window.click("layout", cx);
+    })?;
+    shots.take("player-custom", WINDOW, 0, |window, cx, player| {
+        player.update(cx, |player, cx| {
+            player.pick_layout(LayoutMode::Custom, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        // Held in the middle of a drag, in line with another one.
+        let from = window.find("video-Desk Camera").bounds().center();
+        let to = from + point(px(-20.0), px(-70.0));
+        window.change_modifiers(Modifiers::default(), cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(
+            from + point(px(-8.0), px(-30.0)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+    })?;
+    app.services.settings.set(&PlaybackSettings::default())?;
+    let _ = std::fs::remove_file(own.join("split").join("view.json"));
+    shots.take("player-smallest", SMALLEST, 0, still)?;
+    shots.look(Theme::Light, 1.0)?;
+    shots.take("player-light", WINDOW, 0, still)?;
+    shots.look(Theme::Dark, 2.0)?;
+    shots.take("recorder-narrow-recordings", SMALLEST, usize::MAX, still)?;
+    shots.take("player-narrow", size(px(820.0), px(1300.0)), 0, still)?;
+    shots.look(Theme::Dark, 1.0)?;
+    shots.take("player-stacked", size(px(820.0), px(900.0)), 0, still)?;
+    let out = shots.out.clone();
+    drop(shots);
+    drop(app);
+
+    let mut app = Headless::prepare(folder.path())?;
+    let missing = || RecorderError::FfmpegMissing {
+        hint: String::new(),
+    };
+    let backends = Backends {
+        playback: Some(PlaybackSystem {
+            media: Arc::new(move || Err(missing())),
+            sound: Arc::new(|| Box::new(SilentOutput::new("Nothing is played here."))),
+        }),
+        ..app.backends()
+    };
+    app.run(backends)?;
+    // Without what was made before.
+    let _ = std::fs::remove_dir_all(app.services.paths.cache_dir.join("recording-previews"));
+    let problem = "Recording needs ffmpeg, which was not found.";
+    let problem = Diagnostic::warning(ServiceId::Recorder, "ffmpeg", problem);
+    app.services.diagnostics.report(problem);
+    let mut shots = Shots {
+        cx: context(&app),
+        out,
+        app: &app,
+    };
+    shots.look(Theme::Dark, 1.0)?;
+    shots.take("recorder-no-ffmpeg-list", WINDOW, 0, still)?;
+    println!("{}", shots.out.display());
+    Ok(())
+}
+
+/// Shows the newest recording of a folder with the real ffmpeg.
+fn real(out: &Path, recordings: &Path) -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let mut app = Headless::prepare(folder.path())?;
+    let mut settings: RecorderSettings = app.services.settings.get();
+    settings.output_dir = recordings.display().to_string();
+    app.services.settings.set(&settings)?;
+    let backends = Backends {
+        playback: Some(PlaybackSystem {
+            sound: app.speaker.maker(),
+            ..PlaybackSystem::system(&app.services)
+        }),
+        ..app.backends()
+    };
+    app.run(backends)?;
+    let mut shots = Shots {
+        cx: context(&app),
+        out: out.to_owned(),
+        app: &app,
+    };
+    shots.look(Theme::Dark, 1.0)?;
+    shots.take("real-start", LARGE, 0, |_, _, _| {})?;
+    shots.take("real-later", LARGE, 0, |window, cx, player| {
+        player.update(cx, |player, cx| {
+            player.press(Press::Skip(30), false, window, cx);
+        });
+    })?;
+    Ok(())
+}
+
+fn context(app: &Headless) -> HeadlessAppContext {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    // The services work on threads of their own.
+    cx.allow_parking();
+    let (services, requests) = (app.services.clone(), app.requests.clone());
+    cx.update(|cx: &mut App| app::install(services, requests, cx));
+    cx
+}
+
+struct Shots<'a> {
+    cx: HeadlessAppContext,
+    out: PathBuf,
+    app: &'a Headless,
+}
+
+impl Shots<'_> {
+    fn look(&mut self, theme: Theme, ui_scale: f64) -> Result<()> {
+        self.app.services.settings.set(&Appearance {
+            theme,
+            accent: Accent::Green,
+            glass: false,
+            ui_scale,
+            ..Default::default()
+        })?;
+        self.cx.run_until_parked();
+        Ok(())
+    }
+
+    /// Opens the list and the recording in this row, does something with its player, and saves what that
+    /// looks like.
+    fn take(
+        &mut self,
+        name: &str,
+        size: Size<Pixels>,
+        row: usize,
+        act: impl FnOnce(&mut Window, &mut App, &Entity<RecordingPlayer>),
+    ) -> Result<()> {
+        let cx = &mut self.cx;
+        let entry = pages::find("recorder").ok_or("no such page")?;
+        let mut main = None;
+        let window = cx.open_window(size, |window, cx| {
+            let view = cx.new(|cx| MainWindow::new(entry, window, cx));
+            main = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })?;
+        let main: Entity<MainWindow> = main.ok_or("the window has no view")?;
+        let window: AnyWindowHandle = window.into();
+        let page = cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let page = main.read(cx).current_view()?.downcast::<RecorderPage>();
+            page.ok()
+        })?;
+        let page = page.ok_or("not the page of the recorder")?;
+        page.update(cx, |page: &mut RecorderPage, cx: &mut Context<_>| {
+            page.show(View::Recordings, cx);
+        });
+        settle(cx, window, 10)?;
+        cx.update_window(window, |_, window, cx| {
+            if let Some(row) = window.find_all("header").get(row) {
+                let at = row.bounds().center();
+                window.pointer_down(at, MouseButton::Left, cx);
+                window.pointer_up(at, MouseButton::Left, cx);
+                window.pointer_move(point(px(1.0), px(1.0)), None, cx);
+            }
+        })?;
+        ready(cx, window, &page)?;
+        let player = page.read_with(cx, |page, _| page.recording_player().cloned());
+        if let Some(player) = player {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx, &player);
+                window.render_frame(cx);
+            })?;
+            drop(player);
+            settle(cx, window, 10)?;
+            ready(cx, window, &page)?;
+        }
+        let picture = cx.capture_screenshot(window)?;
+        picture.save(self.out.join(format!("{name}.png")))?;
+        cx.update_window(window, |_, window, _| window.remove_window())?;
+        // Or the page would live on, with its player.
+        drop((main, page));
+        settle_closed(cx);
+        // Every picture starts from the usual layout.
+        self.app
+            .services
+            .settings
+            .set(&PlaybackSettings::default())?;
+        for recording in ["split", "five"] {
+            let root = self.app.services.settings.get::<RecorderSettings>();
+            let view = root.output_folder().join(recording).join("view.json");
+            let _ = std::fs::remove_file(view);
+        }
+        Ok(())
+    }
+}
+
+/// Pictures come from threads, and timers from the clock.
+fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle, times: usize) -> Result<()> {
+    for _ in 0..times {
+        std::thread::sleep(Duration::from_millis(20));
+        cx.advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
+    }
+    Ok(())
+}
+
+fn settle_closed(cx: &mut HeadlessAppContext) {
+    for _ in 0..5 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits for the pictures of the player, if it will have any.
+fn ready(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    page: &Entity<RecorderPage>,
+) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        settle(cx, window, 3)?;
+        let is_done = page.read_with(cx, |page, cx| {
+            let session = |player: &RecordingPlayer| player.session().folder.clone();
+            let folder = page
+                .recording_player()
+                .map(|player| session(player.read(cx)));
+            // The one that takes longest.
+            let five = folder.map(|folder| folder.with_file_name("five"));
+            let is_there = |five: &PathBuf| five.is_dir();
+            if (five.filter(is_there)).is_some_and(|five| page.preview_of(&five, cx).is_none()) {
+                return false;
+            }
+            let player = page.recording_player();
+            player.is_none_or(|player| {
+                let player = player.read(cx);
+                player.has_pictures() || player.placed().is_empty()
+            })
+        });
+        if is_done || Instant::now() > until {
+            return settle(cx, window, 25);
+        }
+    }
+}
