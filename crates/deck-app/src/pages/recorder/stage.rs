@@ -661,12 +661,71 @@ impl Render for Stage {
                 action: None,
             })
         });
+        let unchosen = render_unchosen(self, window, cx);
+        let selection = self.render_selection(window, cx);
+        let picture = self.picture.clone();
+        let (focus, shape) = (self.focus.clone(), self.canvas());
+        let (raised, weak) = (tokens.raised, cx.weak_entity());
+        let picture = move |height: f32, cx: &App| {
+            div()
+                .id("canvas")
+                .test_support()
+                .relative()
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(radius::CONTROL))
+                        .overflow_hidden()
+                        .bg(raised)
+                        .when_some(picture.clone(), |this, picture| {
+                            this.child(img(picture).size_full().object_fit(ObjectFit::Fill))
+                        }),
+                )
+                .when_some(message, |this, message| {
+                    this.child(render_message(message, height, picture.is_some(), weak, cx))
+                })
+                .children(unchosen)
+                .children(selection)
+                // A drag goes on when the pointer leaves the canvas.
+                .child(
+                    canvas(
+                        move |area, _, _| bounds.set(area),
+                        move |_, (), window, _| {
+                            // Also without a drag: one may begin and end before the next
+                            // picture is drawn.
+                            let on_move = stage.clone();
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && on_move.read(cx).gesture.is_some()
+                                    {
+                                        on_move.update(cx, |stage, cx| {
+                                            stage.mouse_move(event, window, cx);
+                                        });
+                                    }
+                                },
+                            );
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && event.button == MouseButton::Left
+                                {
+                                    stage.update(cx, |stage, cx| stage.mouse_up(cx));
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+        };
         div()
             .id("stage")
             .role(Role::Group)
             .aria_label(format!("Canvas of {}", name.unwrap_or_default()))
             .test_support()
-            .track_focus(&self.focus)
+            .track_focus(&focus)
             .size_full()
             .rounded(px(radius::PANEL))
             .border_1()
@@ -679,78 +738,28 @@ impl Render for Stage {
                 cx.listener(|this, event, window, cx| this.mouse_down(event, window, cx)),
             )
             .child(Fitted {
-                shape: self.canvas(),
+                shape,
                 inside: None,
-                picture: Some(
-                    div()
-                        .id("canvas")
-                        .test_support()
-                        .relative()
-                        .child(
-                            div()
-                                .size_full()
-                                .rounded(px(radius::CONTROL))
-                                .overflow_hidden()
-                                .bg(tokens.raised)
-                                .when_some(self.picture.clone(), |this, picture| {
-                                    this.child(img(picture).size_full().object_fit(ObjectFit::Fill))
-                                }),
-                        )
-                        .when_some(message, |this, message| {
-                            this.child(render_message(message, self.picture.is_some(), cx))
-                        })
-                        .children(render_unchosen(self, window, cx))
-                        .children(self.render_selection(window, cx))
-                        // A drag goes on when the pointer leaves the canvas.
-                        .child(
-                            canvas(
-                                move |area, _, _| bounds.set(area),
-                                move |_, (), window, _| {
-                                    // Also without a drag: one may begin and end before the next
-                                    // picture is drawn.
-                                    let on_move = stage.clone();
-                                    window.on_mouse_event(
-                                        move |event: &MouseMoveEvent, phase, window, cx| {
-                                            if phase == DispatchPhase::Capture
-                                                && on_move.read(cx).gesture.is_some()
-                                            {
-                                                on_move.update(cx, |stage, cx| {
-                                                    stage.mouse_move(event, window, cx);
-                                                });
-                                            }
-                                        },
-                                    );
-                                    window.on_mouse_event(
-                                        move |event: &MouseUpEvent, phase, _, cx| {
-                                            if phase == DispatchPhase::Capture
-                                                && event.button == MouseButton::Left
-                                            {
-                                                stage.update(cx, |stage, cx| stage.mouse_up(cx));
-                                            }
-                                        },
-                                    );
-                                },
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                        ),
-                ),
+                picture: Some(picture),
             })
     }
 }
 
 /// Draws a picture as large as its shape can be in the area this gets, in the middle of it. The size is
 /// computed once the area is known, so the picture is right in the first frame of every size.
-struct Fitted<E> {
+struct Fitted<F> {
     shape: (f32, f32),
-    picture: Option<E>,
+    /// Makes it, for its height in design pixels.
+    picture: Option<F>,
     /// The same with its size.
     inside: Option<AnyElement>,
 }
 
-impl<E: IntoElement + Styled + 'static> Element for Fitted<E> {
+impl<F, E> Element for Fitted<F>
+where
+    F: FnOnce(f32, &App) -> E + 'static,
+    E: IntoElement + Styled + 'static,
+{
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -791,6 +800,8 @@ impl<E: IntoElement + Styled + 'static> Element for Fitted<E> {
         let margin = f32::from(crate::theme::to_px(u(MARGIN), window));
         let place = fitted(area, self.shape, margin);
         let (width, height) = (px(place.width), px(place.height));
+        let unit = f32::from(crate::theme::to_px(u(1.0), window));
+        let picture = picture(place.height / unit, cx);
         let mut inside = picture.w(width).h(height).into_any_element();
         let room = size(
             AvailableSpace::Definite(width),
@@ -818,9 +829,18 @@ impl<E: IntoElement + Styled + 'static> Element for Fitted<E> {
     }
 }
 
-fn render_message(message: Message, has_picture: bool, cx: &Context<Stage>) -> impl IntoElement {
+/// On a canvas lower than this, in design pixels, a message has only its title and its button.
+const LOW_MESSAGE: f32 = 176.0;
+
+fn render_message(
+    message: Message,
+    height: f32,
+    has_picture: bool,
+    stage: WeakEntity<Stage>,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let tokens = cx.tokens();
-    let stage = cx.weak_entity();
+    let is_low = height < LOW_MESSAGE;
     div()
         .absolute()
         .inset_0()
@@ -833,26 +853,35 @@ fn render_message(message: Message, has_picture: bool, cx: &Context<Stage>) -> i
                 .role(Role::Status)
                 .aria_label(message.title.clone())
                 .test_support()
-                .max_w(relative(0.9))
+                .max_w(relative(if is_low { 1.0 } else { 0.9 }))
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(u(4.0))
-                .p(u(12.0))
+                .map(|this| match is_low {
+                    // One below the other where the canvas is narrow, too.
+                    true => this
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_x(u(12.0))
+                        .gap_y(u(4.0))
+                        .p(u(4.0)),
+                    false => this.flex_col().gap(u(4.0)).p(u(12.0)),
+                })
                 .rounded(px(radius::CONTROL))
                 // On a picture of any color it needs a ground of its own.
                 .when(has_picture, |this| this.bg(tokens.panel))
                 .text_center()
                 .text_size(u(text::BODY))
                 .line_height(u(20.0))
-                .child(icon(message.icon, 20.0, tokens.text_tertiary))
+                .when(!is_low, |this| {
+                    this.child(icon(message.icon, 20.0, tokens.text_tertiary))
+                })
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text)
                         .child(message.title),
                 )
-                .when(!message.text.is_empty(), |this| {
+                .when(!is_low && !message.text.is_empty(), |this| {
                     this.child(
                         div()
                             .max_w(u(320.0))
@@ -864,7 +893,7 @@ fn render_message(message: Message, has_picture: bool, cx: &Context<Stage>) -> i
                 })
                 .when_some(message.action, |this, action| {
                     this.child(
-                        div().pt(u(8.0)).child(
+                        div().when(!is_low, |this| this.pt(u(8.0))).child(
                             Button::new("stage-action")
                                 .primary()
                                 .small()

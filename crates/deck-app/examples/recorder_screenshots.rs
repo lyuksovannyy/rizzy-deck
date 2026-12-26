@@ -189,6 +189,14 @@ fn main() -> Result<()> {
     let scene = Scene::new("Screen").with_item(screen);
     recorder.set_scenes(SceneCollection::of(scene))?;
     shots.take("recorder-choose", WINDOW, |_, _| {})?;
+    shots.take(
+        "recorder-choose-small",
+        size(px(900.0), px(600.0)),
+        |page, cx| page.pretend(warned(), cx),
+    )?;
+    shots.take("recorder-choose-smallest", SMALLEST, |page, cx| {
+        page.pretend(warned(), cx);
+    })?;
     let mut scene = recorder.scenes().scenes.remove(0);
     let pattern = SourceSpec::Camera {
         id: "camera:test".into(),
@@ -339,6 +347,14 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     }
     if !done() {
         eprintln!("{what} did not happen");
+    }
+}
+
+/// Nothing is recorded, but there is a note above the canvas.
+fn warned() -> RecorderState {
+    RecorderState {
+        phase: Phase::Idle,
+        ..recording(Some(Shortfall::Encoder))
     }
 }
 

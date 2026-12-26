@@ -7,6 +7,7 @@ use super::studio::TIGHT_BELOW;
 use super::text::{item_name, pick};
 use super::widgets::{Titled as _, choice, control_size, toggle_button};
 use crate::services::Media;
+use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, ROW_INSET, Segmented, number, percent};
 use deck_core::color::Rgb;
@@ -404,7 +405,7 @@ impl RecorderPage {
     ) -> Vec<AnyElement> {
         let Some(item) = self.selected_item().cloned() else {
             self.inspector.item = None;
-            return self.render_scene_fields(width, window, cx);
+            return self.render_scene_fields(window, cx);
         };
         self.inspector.sync(&item, window, cx);
         let tokens = cx.tokens().clone();
@@ -729,7 +730,6 @@ impl RecorderPage {
     /// The canvas itself, when nothing on it is selected.
     fn render_scene_fields(
         &mut self,
-        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -782,7 +782,7 @@ impl RecorderPage {
             row("Backdrop", cx, [swatch]),
         ];
         // There is no room for it beside the scenes then.
-        if width < TIGHT_BELOW {
+        if page_width(window) < TIGHT_BELOW {
             rows.push(row("Transition", cx, [self.render_transition(cx)]));
         }
         rows

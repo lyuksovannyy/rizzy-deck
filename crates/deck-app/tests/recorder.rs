@@ -1708,6 +1708,67 @@ fn the_canvas_stays_in_its_area(cx: &mut TestAppContext) {
     }
 }
 
+/// What the first screen asks for is whole in every window, also below a note.
+#[gpui_kit::test]
+fn the_message_on_the_canvas_is_never_cut(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let source = SourceSpec::Display {
+        id: picker(deck_capture::PickTarget::Display),
+    };
+    let item = SceneItem::new(source, 0.0, 0.0, 1920.0, 1080.0);
+    test.put(cx, Scene::new("Test").with_item(item));
+    for has_note in [false, true] {
+        if has_note {
+            let mut slow = split_state();
+            slow.mode = RecorderMode::Standard;
+            test.page.update(cx, |page, cx| page.pretend(slow, cx));
+        }
+        for (across, down) in [
+            (1080.0, 720.0),
+            (900.0, 600.0),
+            (820.0, 520.0),
+            (410.0, 260.0),
+        ] {
+            cx.simulate_window_resize(test.window, size(px(across), px(down)));
+            cx.run_until_parked();
+            // The second frame knows the room that the first one measured.
+            test.act(cx, |_, _| {});
+            test.act(cx, |window, _| {
+                let case = format!("{across} x {down}, a note: {has_note}");
+                let canvas = window.find("canvas").bounds();
+                for part in ["stage-message", "stage-action"] {
+                    let part = window.find(part).bounds();
+                    let whole = part.top() >= canvas.top()
+                        && part.bottom() <= canvas.bottom()
+                        && part.left() >= canvas.left()
+                        && part.right() <= canvas.right();
+                    assert!(whole, "{case}: {part:?} in {canvas:?}");
+                }
+            });
+        }
+    }
+}
+
+/// It is beside the scenes, or with the properties where there is no room for it.
+#[gpui_kit::test]
+fn the_transition_is_shown_once(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.put(cx, Scene::new("Test"));
+    for (across, down) in [(1080.0, 720.0), (900.0, 600.0), (820.0, 520.0)] {
+        cx.simulate_window_resize(test.window, size(px(across), px(down)));
+        cx.run_until_parked();
+        test.act(cx, |window, _| {
+            let all = window.elements().into_iter();
+            let count = all.filter(|element| {
+                element
+                    .label()
+                    .is_some_and(|label| label.starts_with("Change between scenes"))
+            });
+            assert_eq!(count.count(), 1, "{across} x {down}");
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn every_list_is_in_the_same_column(cx: &mut TestAppContext) {
     let test = open(cx);
