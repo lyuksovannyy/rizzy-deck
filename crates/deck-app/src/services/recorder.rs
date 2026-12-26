@@ -4,12 +4,13 @@
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::notify::Level;
 use super::state::{ServiceError, ServiceId, Slot};
-use super::{Audio, Lifecycle, Media, MediaSource, Notice, Notifier};
+use super::{Audio, Lifecycle, Media, MediaSource, Notice, Notifier, Sharing};
 use deck_capture::PickTarget;
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Selector};
 use deck_core::fs::SetAside;
+use deck_core::media::SourceId;
 use deck_core::paths::Paths;
 use deck_core::platform::Platform;
 use deck_core::settings::{Section as _, SettingsStore};
@@ -19,6 +20,7 @@ use deck_recorder::{
     SceneCollection, SceneItem, Shortfall, SourceProvider, SourceSpec, SplitRules, UnreadableFile,
 };
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -109,21 +111,32 @@ impl Recorder {
                     End,
                 }
                 let mut rules = Rules::default();
+                let mut left_out = LeftOut::default();
+                // The replay may have begun with the engine, before anybody listened.
+                let mut first = Some(RecorderEvent::State(Box::new(worker_handle.state())));
                 loop {
                     let pause = rules.follow(&worker_handle, &media);
-                    let next = Selector::new()
-                        .recv(&ended, |_| Next::End)
-                        .recv(&events, |event| event.map_or(Next::End, Next::Event))
-                        .recv(&changes, |change| {
-                            change.map_or(Next::End, |change| Next::Settings(change.section))
-                        })
-                        .wait_timeout(pause)
-                        .unwrap_or(Next::Look);
+                    let next = match first.take() {
+                        Some(event) => Next::Event(event),
+                        None => Selector::new()
+                            .recv(&ended, |_| Next::End)
+                            .recv(&events, |event| event.map_or(Next::End, Next::Event))
+                            .recv(&changes, |change| {
+                                change.map_or(Next::End, |change| Next::Settings(change.section))
+                            })
+                            .wait_timeout(pause)
+                            .unwrap_or(Next::Look),
+                    };
                     match next {
                         Next::Look => {}
                         Next::Event(event) => {
                             if matches!(event, RecorderEvent::State(_)) {
                                 follow_rate(&worker_handle, &media, &this.settings);
+                            }
+                            if left_out.is_about(&event) {
+                                let settings = this.settings.get();
+                                let notice = left_out.look(&worker_handle, &media, &settings);
+                                notice.into_iter().for_each(|notice| notifier.show(notice));
                             }
                             if !media.discord().is_offered() && is_about_discord(&event) {
                                 continue;
@@ -262,6 +275,159 @@ fn follow_rate(recorder: &RecorderHandle, media: &Media, settings: &SettingsStor
     let scenes = recorder.scenes();
     let rate = recorded_rate(&recorder.setup(), scenes.active_scene(), &settings.get());
     media.set_recorded_rate(rate);
+}
+
+/// What a scene or a setup is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// A recording.
+    Recording,
+    /// The instant replay.
+    Replay,
+    /// The virtual camera, which shows a scene in either mode of the recorder.
+    Camera,
+}
+
+/// The screens, windows and cameras that are in use then, each once, with their names. What the rules of
+/// split mode find is not among them: nobody is asked for that.
+pub fn pictures_of(
+    what: Use,
+    setup: &RecordingSetup,
+    scene: Option<&Scene>,
+    settings: &RecorderSettings,
+) -> Vec<(String, SourceSpec)> {
+    let is_split = what != Use::Camera && setup.mode == RecorderMode::Split;
+    let (has_scene, has_files) = match what {
+        Use::Camera => (true, false),
+        _ if is_split => (false, true),
+        Use::Recording => (settings.record_program, settings.record_sources),
+        Use::Replay => (true, settings.replay_sources),
+    };
+    let items = scene.into_iter().filter(|_| has_scene);
+    let items = items.flat_map(|scene| &scene.items);
+    let shown = items.filter(|item| item.visible).map(|item| {
+        let name = match (item.name.trim(), &item.source) {
+            ("", SourceSpec::Window { .. }) => "Window",
+            ("", SourceSpec::Camera { .. }) => "Camera",
+            ("", _) => "Screen",
+            (name, _) => name,
+        };
+        (name.to_owned(), &item.source)
+    });
+    let files: Vec<&IsoSource> = match (has_files, is_split) {
+        (false, _) => Vec::new(),
+        (true, true) => setup.split.recorded().collect(),
+        (true, false) => setup.sources.iter().collect(),
+    };
+    let files = files.into_iter().filter_map(|file| match &file.media {
+        IsoMedia::Video { source, .. } => Some((file.name.clone(), source)),
+        IsoMedia::Audio { .. } => None,
+    });
+    let mut found: Vec<(String, SourceSpec)> = Vec::new();
+    for (name, source) in shown.chain(files) {
+        if Media::shared_id(source).is_some() && !found.iter().any(|(_, other)| other == source) {
+            found.push((name, source.clone()));
+        }
+    }
+    found
+}
+
+/// Those of them that stay empty because the user has not chosen them, or does not share them. Without the
+/// ones that the user is being asked for right now.
+pub(super) fn left_out(
+    media: &Media,
+    pictures: &[(String, SourceSpec)],
+) -> Vec<(SourceId, String)> {
+    let mut left: Vec<(SourceId, String)> = Vec::new();
+    for (name, source) in pictures {
+        if let Some(id) = Media::shared_id(source)
+            && media.sharing(source) != Sharing::Ready
+            && !media.is_asking(source)
+        {
+            left.push((id.clone(), name.clone()));
+        }
+    }
+    left
+}
+
+/// Says what is missing, so that nobody finds out only when it is too late. The desktop does not ask then:
+/// nobody was told that it would, and its dialog could cover a game.
+pub(super) fn left_out_notice(what: Use, left: &[(SourceId, String)]) -> Option<Notice> {
+    let names: Vec<_> = (left.iter())
+        .map(|(_, name)| format!("\u{201c}{name}\u{201d}"))
+        .collect();
+    let (last, others) = names.split_last()?;
+    let (title, it) = match others {
+        [] => (format!("{last} is not shared"), "it"),
+        _ => (
+            format!("{} and {last} are not shared", others.join(", ")),
+            "them",
+        ),
+    };
+    let missing = match (what, others.is_empty()) {
+        (Use::Camera, true) => "The virtual camera leaves it out.",
+        (Use::Camera, false) => "The virtual camera leaves them out.",
+        (_, true) => "It is recorded without a picture.",
+        (_, false) => "They are recorded without a picture.",
+    };
+    let text = format!("{missing} Open the recorder to share {it}.");
+    let tag = match what {
+        Use::Camera => "not shared, camera",
+        _ => "not shared",
+    };
+    Some(Notice::new(Level::Warning, title, text).with_tag(tag))
+}
+
+/// Tells once in every recording and replay of each source that is left out.
+#[derive(Default)]
+struct LeftOut {
+    /// Whether a recording and the replay are on.
+    running: (bool, bool),
+    told: HashSet<SourceId>,
+}
+
+impl LeftOut {
+    /// Whether this may have changed what is left out.
+    fn is_about(&mut self, event: &RecorderEvent) -> bool {
+        match event {
+            RecorderEvent::State(state) => {
+                let now = (state.phase != Phase::Idle, state.replay.active);
+                std::mem::replace(&mut self.running, now) != now
+            }
+            RecorderEvent::SceneChanged(_) => true,
+            RecorderEvent::SourceFailed { error, .. } => Media::is_unshared(error),
+            _ => false,
+        }
+    }
+
+    fn look(
+        &mut self,
+        recorder: &RecorderHandle,
+        media: &Media,
+        settings: &RecorderSettings,
+    ) -> Option<Notice> {
+        let (setup, scenes) = (recorder.setup(), recorder.scenes());
+        let uses = [
+            (self.running.0, Use::Recording),
+            (self.running.1, Use::Replay),
+        ];
+        let mut left: Vec<(SourceId, String)> = Vec::new();
+        for (_, what) in uses.into_iter().filter(|(is_on, _)| *is_on) {
+            let pictures = pictures_of(what, &setup, scenes.active_scene(), settings);
+            for new in left_out(media, &pictures) {
+                if !left.contains(&new) {
+                    left.push(new);
+                }
+            }
+        }
+        if self.running == (false, false) {
+            self.told.clear();
+        }
+        let is_new = left.iter().any(|(id, _)| !self.told.contains(id));
+        // One that is shared now is told again when that ends.
+        self.told = left.iter().map(|(id, _)| id.clone()).collect();
+        left_out_notice(Use::Recording, &left).filter(|_| is_new)
+    }
 }
 
 /// Gives the recorder what the rules of split mode are about.
@@ -560,8 +726,8 @@ fn news(event: &RecorderEvent) -> Option<Notice> {
         RecorderEvent::ReplaySaved { folder: path, .. } => {
             Notice::new(Level::Success, "Replay saved", folder(path)).with_tag("replay")
         }
-        // The page asks for it in the place of the picture.
-        RecorderEvent::SourceFailed { error, .. } if Media::is_not_chosen(error) => return None,
+        // The page says so in the place of the picture, and `LeftOut` while it is recorded.
+        RecorderEvent::SourceFailed { error, .. } if Media::is_unshared(error) => return None,
         RecorderEvent::SourceFailed { source, error } => {
             let source = source_name(source);
             Notice::new(
@@ -636,6 +802,77 @@ mod tests {
             matched(rules),
             ["x11:DP-1", "window:1", "mixer:app:Firefox"]
         );
+    }
+
+    #[test]
+    fn what_a_recording_uses_goes_by_its_mode() {
+        let screen = |n: u32| SourceSpec::Display {
+            id: format!("portal:display:{n}").into(),
+        };
+        let item = |n: u32| SceneItem::new(screen(n), 0.0, 0.0, 10.0, 10.0);
+        let mut hidden = item(2);
+        hidden.visible = false;
+        let mut named = item(3);
+        named.name = "Game".into();
+        let scene = Scene::new("One")
+            .with_item(item(1))
+            .with_item(hidden)
+            .with_item(named);
+        let mut setup = RecordingSetup {
+            sources: vec![
+                IsoSource::video("Game file", screen(3)),
+                IsoSource::video("Chat", screen(4)),
+            ],
+            ..RecordingSetup::default()
+        };
+        setup.split.sources = vec![
+            IsoSource::video("Left", screen(5)),
+            IsoSource::video("Right", screen(6)),
+        ];
+        setup.split.off = vec!["portal:display:6".into()];
+        let mut settings = RecorderSettings {
+            record_program: true,
+            record_sources: true,
+            replay_sources: false,
+            ..RecorderSettings::default()
+        };
+        let names = |what, setup: &RecordingSetup, settings: &RecorderSettings| {
+            let used = pictures_of(what, setup, Some(&scene), settings).into_iter();
+            used.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(Use::Recording, &setup, &settings),
+            ["Screen", "Game", "Chat"]
+        );
+        assert_eq!(names(Use::Replay, &setup, &settings), ["Screen", "Game"]);
+        settings.record_program = false;
+        assert_eq!(
+            names(Use::Recording, &setup, &settings),
+            ["Game file", "Chat"]
+        );
+        setup.mode = RecorderMode::Split;
+        assert_eq!(names(Use::Recording, &setup, &settings), ["Left"]);
+        assert_eq!(names(Use::Camera, &setup, &settings), ["Screen", "Game"]);
+    }
+
+    #[test]
+    fn what_is_left_out_is_told_in_one_notice() {
+        let left = |names: &[&str]| -> Vec<(SourceId, String)> {
+            let names = names
+                .iter()
+                .map(|name| ((*name).into(), (*name).to_owned()));
+            names.collect()
+        };
+        assert_eq!(left_out_notice(Use::Recording, &[]), None);
+        let one = left_out_notice(Use::Recording, &left(&["Screen 2"])).unwrap();
+        assert_eq!(one.title, "\u{201c}Screen 2\u{201d} is not shared");
+        assert!(one.body.starts_with("It is recorded without a picture."));
+        let more = left_out_notice(Use::Camera, &left(&["A", "B", "C"])).unwrap();
+        assert_eq!(
+            more.title,
+            "\u{201c}A\u{201d}, \u{201c}B\u{201d} and \u{201c}C\u{201d} are not shared"
+        );
+        assert_ne!(more.tag, one.tag);
     }
 
     #[test]

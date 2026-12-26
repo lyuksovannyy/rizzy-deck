@@ -7,6 +7,8 @@
 use super::inspector::rate_options;
 use super::meters::MeterView;
 use super::output::free_name;
+use super::sharing::Offer;
+use super::sources::ask_tip;
 use super::studio::{BAR, is_stacked, main_width};
 use super::text::{bytes, clock, count, frames_lost, kind_icon, measured, sentence, source_icon};
 use super::thumbs::Thumb;
@@ -17,7 +19,7 @@ use super::widgets::{
 };
 use super::{RecorderPage, View};
 use crate::builtin_keys;
-use crate::services::{Audio, Media, MediaSource, is_matched, split_source};
+use crate::services::{Audio, Media, MediaSource, Sharing, is_matched, split_source};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, ROW_INSET, SearchField, SectionHeader, SteadyTooltip as _, icon};
 use deck_capture::PickTarget;
@@ -433,11 +435,12 @@ impl RecorderPage {
                     SourceKind::Display | SourceKind::Window => true,
                     _ => return false,
                 };
-                // Never one that would open a dialog.
-                is_quiet
-                    && !pick.is_missing
-                    && media.remembers_choice(&pick.id)
-                    && !media.is_withdrawn(&pick.id)
+                let IsoMedia::Video { source, .. } = &pick.source.media else {
+                    return false;
+                };
+                // Never one that is not shared, unless the user is being asked for it.
+                let is_open = media.sharing(source) == Sharing::Ready || media.is_asking(source);
+                is_quiet && !pick.is_missing && is_open
             })
             .map(|pick| (pick.id.clone(), pick.is_on()))
             .collect();
@@ -481,6 +484,28 @@ impl RecorderPage {
                 let meter = cx.new(|cx| MeterView::new(&media, &pick.id, name, 1.0, cx).small());
                 self.split.meters.insert(pick.id.clone(), meter);
             }
+        }
+    }
+
+    /// Whether the card of this source has a picture, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_thumb_picture(&self, id: &SourceId, cx: &App) -> bool {
+        let thumb = self.split.thumbs.get(id);
+        thumb.is_some_and(|thumb| thumb.read(cx).has_picture())
+    }
+
+    /// Starts the picture of a source over, which has given up when the source was refused.
+    pub(super) fn renew_thumb(&mut self, id: &SourceId, cx: &mut Context<Self>) {
+        self.split.thumbs.remove(id);
+        self.follow_split(cx);
+    }
+
+    /// What to say about something that is not shared.
+    fn offer_for(&self, pick: &Pick) -> Option<Offer> {
+        match &pick.source.media {
+            // Also one that is in no list: nothing is listed that the system does not allow.
+            IsoMedia::Video { source, .. } => self.offer(source, &pick.source.name),
+            IsoMedia::Audio { .. } => None,
         }
     }
 
@@ -629,6 +654,14 @@ impl RecorderPage {
             "end" => last,
             "space" | "enter" => {
                 self.toggle_pick(&pick, cx);
+                at
+            }
+            _ if builtin_keys::SHARE_AGAIN.pressed(&event.keystroke) => {
+                if let IsoMedia::Video { source, .. } = &pick.source.media
+                    && self.offer_for(&pick).is_some()
+                {
+                    self.ask_for(source, cx);
+                }
                 at
             }
             "delete" | "backspace" if group == Group::Asked => {
@@ -1147,9 +1180,12 @@ impl RecorderPage {
         let thumb = self.split.thumbs.get(&pick.id);
         let seen = thumb.map(|thumb| thumb.read(cx));
         let error = seen.and_then(|thumb| thumb.error.clone());
-        let has_picture = seen.is_some_and(Thumb::has_picture);
+        let offer = self.offer_for(pick);
+        let has_picture = seen.is_some_and(Thumb::has_picture) && offer.is_none();
         let size = seen.and_then(|thumb| thumb.size);
-        let about = if pick.is_missing {
+        let about = if let Some(offer) = &offer {
+            offer.state.to_owned()
+        } else if pick.is_missing {
             "Not here now".to_owned()
         } else if let Some(error) = &error {
             error.clone()
@@ -1173,11 +1209,37 @@ impl RecorderPage {
         } else {
             None
         };
-        let tip = match why {
-            Some(why) => format!("{name}. {why}."),
-            None if about.is_empty() => name.to_string(),
-            None => format!("{name}. {about}"),
+        let tip = match (why, &offer) {
+            (_, Some(offer)) => format!("{name}. {}", ask_tip(&offer.reason, &offer.button, cx)),
+            (Some(why), _) => format!("{name}. {why}."),
+            _ if about.is_empty() => name.to_string(),
+            _ => format!("{name}. {about}"),
         };
+        let label = match &offer {
+            Some(offer) => format!(
+                "Record {name} into its own file, {}",
+                offer.state.to_lowercase()
+            ),
+            None => format!("Record {name} into its own file"),
+        };
+        let ask = offer.map(|offer| {
+            let source = pick.source.media.clone();
+            Button::new("ask-again")
+                .outline()
+                .xsmall()
+                // The key does the same.
+                .tab_stop(false)
+                .title(offer.short)
+                .accessibility_label(offer.label)
+                .disabled(offer.is_waiting)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // The card has a tick of its own.
+                    cx.stop_propagation();
+                    if let IsoMedia::Video { source, .. } = &source {
+                        this.ask_for(source, cx);
+                    }
+                }))
+        });
         let height = (width * 9.0 / 16.0).round();
         let clicked = pick.clone();
         let (rest, hovered) = if is_on {
@@ -1223,11 +1285,13 @@ impl RecorderPage {
                     .bg(tokens.window)
                     .when(!has_picture, |this| {
                         let sign = kind_icon(pick.kind);
-                        this.flex().items_center().justify_center().child(icon(
-                            sign,
-                            24.0,
-                            tokens.text_tertiary,
-                        ))
+                        this.flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(u(8.0))
+                            .child(icon(sign, 24.0, tokens.text_tertiary))
+                            .children(ask)
                     })
                     .children(thumb.filter(|_| has_picture).cloned())
                     .child(
@@ -1275,7 +1339,7 @@ impl RecorderPage {
             .id(SharedString::from(format!("split-{}", pick.id)))
             .group("card")
             .role(Role::CheckBox)
-            .aria_label(format!("Record {name} into its own file"))
+            .aria_label(label)
             .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
             .aria_disabled(is_fixed)
             .test_support()

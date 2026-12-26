@@ -79,14 +79,14 @@ pub use lifecycle::Stopped;
 pub(crate) use lifecycle::{Lifecycle, STOP_LIMIT};
 pub use macros::{MacroServiceError, MacroSystem, Macros, Trial, raw_input};
 pub use media::{
-    CaptureBackend, CaptureSettings, DeckSources, DialogHold, Discord, Media, MediaError,
-    MediaSource, PluginError, PluginKit, PluginLibrary, PluginState, Stream, Subscription,
-    VideoSource, person, sources_of,
+    CaptureBackend, CaptureSettings, DeckSources, Discord, Media, MediaError, MediaSource,
+    PluginError, PluginKit, PluginLibrary, PluginState, Sharing, Stream, Subscription, VideoSource,
+    person, sources_of,
 };
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use radial::Radial;
-pub use recorder::{Recorder, ffmpeg_command, is_matched, split_source};
+pub use recorder::{Recorder, Use, ffmpeg_command, is_matched, pictures_of, split_source};
 pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use shortcuts::{
