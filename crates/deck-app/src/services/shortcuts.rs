@@ -170,47 +170,35 @@ pub struct BindingFailure {
 impl BindingFailure {
     /// Explains a binding in the state [`BindingState::Failed`], which is a part of `status`.
     pub fn of(binding: &BindingStatus, status: &HotkeyStatus) -> Self {
-        let backend = |kind| (status.backends.iter()).find(|found| found.backend == kind);
-        let attempt = |kind| {
-            let mut attempts = binding.attempts.iter();
-            attempts
-                .find(|attempt| attempt.backend == kind && attempt.state == BindingState::Failed)
-        };
-        // The desktop runs, but did not give out these keys.
-        if let Some(refusal) = attempt(BackendKind::Portal)
-            && backend(BackendKind::Portal).is_some_and(|portal| portal.available)
-        {
-            let (reason, rest) = match refusal.message.split_once(". ") {
-                Some((reason, rest)) => (format!("{reason}."), rest),
-                None => (super::sentence(&refusal.message), ""),
-            };
-            let or = "Or choose other keys.";
+        let failed = (binding.attempts.iter()).find(|attempt| {
+            attempt.backend == BackendKind::Portal && attempt.state == BindingState::Failed
+        });
+        let Some(failed) = failed else {
             return Self {
-                reason,
-                fix: if rest.is_empty() {
-                    "Set them in the desktop's shortcut settings. ".to_owned() + or
-                } else {
-                    format!("{rest} {or}")
-                },
-                desktop_settings: true,
-            };
-        }
-        let needs_devices =
-            binding.shortcut.mouse().is_some() || attempt(BackendKind::Evdev).is_some();
-        if let Some(devices) = backend(BackendKind::Evdev)
-            && needs_devices
-            && !devices.available
-        {
-            return Self {
-                reason: "The input devices cannot be read.".to_owned(),
-                fix: devices.message.clone(),
+                reason: super::sentence(&binding.reason),
+                fix: "Choose other keys.".to_owned(),
                 desktop_settings: false,
             };
-        }
+        };
+        let (reason, rest) = match failed.message.split_once(". ") {
+            Some((reason, rest)) => (format!("{reason}."), rest),
+            None => (super::sentence(&failed.message), ""),
+        };
+        let portal = (status.backends.iter()).find(|it| it.backend == BackendKind::Portal);
+        // Whether the desktop runs, but did not give out these keys. Other keys help then.
+        let desktop_settings = portal.is_some_and(|portal| portal.available);
+        let fix = match (desktop_settings, rest) {
+            (true, "") => {
+                "Set them in the desktop's shortcut settings. Or choose other keys.".to_owned()
+            }
+            (true, rest) => format!("{rest} Or choose other keys."),
+            (false, "") => "Start Rizzy Deck again if this does not end by itself.".to_owned(),
+            (false, rest) => rest.to_owned(),
+        };
         Self {
-            reason: super::sentence(&binding.reason),
-            fix: "Choose other keys.".to_owned(),
-            desktop_settings: false,
+            reason,
+            fix,
+            desktop_settings,
         }
     }
 }
@@ -311,6 +299,8 @@ struct Inner {
     let_go: Condvar,
     /// The bindings that did not get to the system, and why.
     rejected: Mutex<BTreeMap<BindingId, BindingHealth>>,
+    /// The keys that carry out a binding right now; see [`in_force`].
+    in_force: Mutex<BTreeMap<BindingId, Shortcut>>,
     capture_problem: Mutex<Option<String>>,
     settings: SettingsStore,
     commands: CommandRegistry,
@@ -341,6 +331,7 @@ impl Shortcuts {
             held: Mutex::default(),
             let_go: Condvar::new(),
             rejected: Mutex::default(),
+            in_force: Mutex::default(),
             capture_problem: Mutex::default(),
             settings: settings.clone(),
             commands: commands.clone(),
@@ -386,8 +377,7 @@ impl Shortcuts {
             Ok(worker) => worker,
             Err(error) => {
                 let error = ServiceError::unavailable(ServiceId::Shortcuts, error);
-                self.0.diagnostics.report_failure(&error);
-                self.0.slot.failed(error);
+                self.give_up(error);
                 return;
             }
         };
@@ -398,10 +388,20 @@ impl Shortcuts {
             if worker.join().is_err() {
                 log::error!("the shortcuts thread panicked");
             }
+            // Nobody is told: this is the end, and the windows go before a message could reach them.
+            lock(&this.0.in_force).clear();
             if let Some(keys) = keys {
                 keys.cancel_capture();
             }
         });
+    }
+
+    /// Nothing will carry out a shortcut, although some may have been registered already.
+    fn give_up(&self, error: ServiceError) {
+        self.0.diagnostics.report_failure(&error);
+        self.0.slot.failed(error);
+        lock(&self.0.in_force).clear();
+        self.0.changes.publish(());
     }
 
     fn run(&self, sources: &Sources, ended: &Receiver<()>) {
@@ -543,7 +543,9 @@ impl Shortcuts {
                 .with_fix(failure.fix)
             })
             .collect();
-        let titles: BTreeMap<BindingId, String> = (self.wanted().into_iter())
+        let wanted = self.wanted();
+        *lock(&self.0.in_force) = in_force(&wanted, status);
+        let titles: BTreeMap<BindingId, String> = (wanted.into_iter())
             .map(|(id, title, _)| (id, title))
             .collect();
         problems.extend(lock(&self.0.rejected).iter().map(|(id, health)| {
@@ -679,6 +681,26 @@ impl Shortcuts {
                 }
             })
             .collect()
+    }
+
+    /// Whether pressing these keys carries out a binding right now. Cheap: it does not ask the
+    /// system.
+    pub fn is_in_force(&self, shortcut: Shortcut) -> bool {
+        (lock(&self.0.in_force).values()).any(|keys| *keys == shortcut)
+    }
+
+    /// The bindings that these keys carry out right now.
+    pub fn in_force_on(&self, shortcut: Shortcut) -> Vec<BindingId> {
+        let in_force = lock(&self.0.in_force);
+        let found = in_force.iter().filter(|(_, keys)| **keys == shortcut);
+        found.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The keys that carry out this binding right now, which are not those that were asked for
+    /// where the desktop gave it others. `None` while pressing them does nothing. Cheap, like
+    /// [`Self::is_in_force`].
+    pub fn keys_in_force(&self, id: &BindingId) -> Option<Shortcut> {
+        lock(&self.0.in_force).get(id).copied()
     }
 
     /// The system's own view, with the backends and why some are not available. May take a moment.
@@ -830,6 +852,16 @@ impl Shortcuts {
         }
     }
 
+    /// Whether the app in front never gets the keys of a shortcut, whatever
+    /// [`ShortcutOwner::set_pass_through`] says: only the desktop has them here. May look at the
+    /// system, like [`Self::system_status`].
+    pub fn always_keeps_keys(&self) -> bool {
+        self.system_status().is_ok_and(|status| {
+            let mut backends = status.backends.iter().peekable();
+            backends.peek().is_some() && backends.all(|it| it.backend == BackendKind::Portal)
+        })
+    }
+
     /// Whether shortcuts can be recorded anywhere, not only in our own window. Cheap.
     pub fn can_capture(&self) -> bool {
         self.0.slot.get().is_ok() && lock(&self.0.capture_problem).is_none()
@@ -904,6 +936,35 @@ struct Sources {
     statuses: Receiver<BindingStatus>,
     settings: Receiver<deck_core::settings::SettingsChange>,
     registry: Receiver<deck_core::command::RegistryChange>,
+}
+
+/// The bindings that work, with the keys that carry them out. One that is about to work counts, so
+/// that nothing flickers while it is set up. One that waits for an answer of the user, that failed
+/// or that was refused does not: its keys do nothing.
+fn in_force(
+    wanted: &[(BindingId, String, Shortcut)],
+    status: &HotkeyStatus,
+) -> BTreeMap<BindingId, Shortcut> {
+    let keys_of = |id: &BindingId, wanted: Shortcut| {
+        let binding = status.binding(&id.to_string())?;
+        // The system has not heard of a change yet.
+        if binding.shortcut != wanted {
+            return None;
+        }
+        let keys = match binding.state {
+            BindingState::Active => binding.effective.unwrap_or(wanted),
+            BindingState::Starting => wanted,
+            BindingState::WaitingForUser | BindingState::Disabled | BindingState::Failed => {
+                return None;
+            }
+        };
+        // Whatever the desktop's wording was read as, typing and moving must go on.
+        keys.is_valid_global().is_ok().then_some(keys)
+    };
+    let wanted = wanted.iter();
+    wanted
+        .filter_map(|(id, _, shortcut)| Some((id.clone(), keys_of(id, *shortcut)?)))
+        .collect()
 }
 
 /// Gives each shortcut to the first binding that wants it.
@@ -1077,40 +1138,95 @@ mod tests {
             reason: "All of it".into(),
             attempts,
         };
-        let group = "It needs the \"input\" group. Run \"sudo usermod -aG input $USER\".";
         let mut status = HotkeyStatus {
             bindings: Vec::new(),
-            backends: vec![
-                backend(BackendKind::Portal, true, "Works."),
-                backend(BackendKind::Evdev, false, group),
-            ],
+            backends: vec![backend(BackendKind::Portal, true, "Works.")],
             capture_problem: None,
         };
         let refusal = "It gave no keys. You can still set them.";
-        let refused = binding(
-            "Ctrl+Alt+X",
-            vec![
-                failed(BackendKind::Portal, refusal),
-                failed(BackendKind::Evdev, group),
-            ],
-        );
+        let refused = binding("Ctrl+Alt+X", vec![failed(BackendKind::Portal, refusal)]);
         let found = BindingFailure::of(&refused, &status);
         assert!(found.desktop_settings);
         assert_eq!(found.reason, "It gave no keys.");
-        assert!(found.fix.starts_with("You can still set them. "));
+        assert_eq!(found.fix, "You can still set them. Or choose other keys.");
 
-        let mouse = binding("Mouse4", vec![failed(BackendKind::Evdev, group)]);
-        let found = BindingFailure::of(&mouse, &status);
-        assert_eq!((found.fix.as_str(), found.desktop_settings), (group, false));
-
-        // Without the portal its settings have nothing to offer.
+        // Without a portal its settings have nothing to offer, and other keys do not help.
         status.backends[0].available = false;
-        assert_eq!(BindingFailure::of(&refused, &status).fix, group);
+        let missing = "There is no portal. KDE Plasma has one.";
+        let none = binding("Ctrl+Alt+X", vec![failed(BackendKind::Portal, missing)]);
+        let found = BindingFailure::of(&none, &status);
+        assert_eq!(found.reason, "There is no portal.");
+        assert_eq!(found.fix, "KDE Plasma has one.");
+        assert!(!found.desktop_settings);
 
-        status.backends.clear();
-        let found = BindingFailure::of(&refused, &status);
+        let taken = binding("Ctrl+Alt+X", vec![failed(BackendKind::X11, "Taken.")]);
+        let found = BindingFailure::of(&taken, &status);
         assert_eq!(found.reason, "All of it.");
         assert_eq!(found.fix, "Choose other keys.");
+    }
+
+    #[test]
+    fn a_binding_is_in_force_with_the_keys_that_work() {
+        let id = BindingId::Owned {
+            owner: "macros".into(),
+            id: "one".into(),
+        };
+        let other = BindingId::Command("a.b".into());
+        let found = |asked: &str, state, effective: Option<&str>| {
+            let status = HotkeyStatus {
+                bindings: vec![BindingStatus {
+                    id: id.to_string(),
+                    description: "One".into(),
+                    shortcut: keys("F2"),
+                    effective_text: None,
+                    effective: effective.map(keys),
+                    state,
+                    backend: None,
+                    consumed: true,
+                    reason: String::new(),
+                    attempts: Vec::new(),
+                }],
+                backends: Vec::new(),
+                capture_problem: None,
+            };
+            let wanted = [
+                (id.clone(), "One".into(), keys(asked)),
+                // It lost its keys to the other one, so the system does not know it.
+                (other.clone(), "Command".into(), keys(asked)),
+            ];
+            let found = in_force(&wanted, &status);
+            assert!(!found.contains_key(&other));
+            found.get(&id).copied()
+        };
+        use BindingState::*;
+        assert_eq!(found("F2", Active, Some("F2")), Some(keys("F2")));
+        assert_eq!(found("F2", Active, None), Some(keys("F2")));
+        assert_eq!(found("F2", Active, Some("F9")), Some(keys("F9")));
+        assert_eq!(found("F2", Active, Some("A")), None);
+        assert_eq!(found("F2", Starting, None), Some(keys("F2")));
+        for state in [WaitingForUser, Disabled, Failed] {
+            assert_eq!(found("F2", state, Some("F2")), None, "{state:?}");
+        }
+        assert_eq!(found("F3", Active, Some("F2")), None, "old news");
+    }
+
+    #[test]
+    fn nothing_is_in_force_once_the_service_failed() {
+        let shortcuts = Shortcuts::new(
+            &SettingsStore::in_memory(),
+            &CommandRegistry::new(),
+            flume::unbounded().0,
+            &Diagnostics::default(),
+            &Bus::new(),
+        );
+        let id = BindingId::Command("a.b".into());
+        lock(&shortcuts.0.in_force).insert(id.clone(), keys("F2"));
+        assert!(shortcuts.is_in_force(keys("F2")));
+        assert_eq!(shortcuts.in_force_on(keys("F2")), [id]);
+        let changes = shortcuts.subscribe();
+        shortcuts.give_up(ServiceError::unavailable(ServiceId::Shortcuts, "no thread"));
+        assert!(!shortcuts.is_in_force(keys("F2")));
+        assert!(changes.try_recv().is_ok(), "the windows hear of it");
     }
 
     #[test]

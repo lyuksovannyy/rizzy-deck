@@ -1,6 +1,7 @@
 //! The Shortcuts and Diagnostics pages, and the welcome, over stand-ins for the system.
 
 use deck_core::command::Command;
+use deck_core::paths::Paths;
 use deck_core::settings::Appearance;
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::{BackendKind, BackendStatus, BindingState, HotkeyStatus};
@@ -278,21 +279,12 @@ fn everything_can_be_reset_at_once(cx: &mut TestAppContext) {
 }
 
 fn wayland(status: &mut HotkeyStatus) {
-    status.backends = vec![
-        BackendStatus {
-            backend: BackendKind::Portal,
-            available: true,
-            message: "Registers keys with the desktop.".into(),
-        },
-        BackendStatus {
-            backend: BackendKind::Evdev,
-            available: false,
-            message: "Reading keys and mouse buttons needs the \"input\" group. Run \"sudo \
-                      usermod -aG input $USER\", then log out and in again."
-                .into(),
-        },
-    ];
-    status.capture_problem = Some(status.backends[1].message.clone());
+    status.backends = vec![BackendStatus {
+        backend: BackendKind::Portal,
+        available: true,
+        message: "Registers keys with the desktop.".into(),
+    }];
+    status.capture_problem = Some("only the desktop sees the keyboard".into());
 }
 
 #[gpui_kit::test]
@@ -317,21 +309,15 @@ fn the_situation_of_the_system_is_explained(cx: &mut TestAppContext) {
         "The desktop gave it no keys."
     );
     let line = |cx: &mut TestAppContext| label(cx, window, "system-panel", "system");
-    assert!(line(cx).contains("Mouse buttons need access"));
+    assert!(line(cx).contains("Mouse buttons do not work"));
     act(cx, window, |window, cx| {
-        assert!(window.try_find("Input devices").is_none());
+        assert!(window.try_find("Recording").is_none());
         window.click("system", cx);
-        window.find("Input devices");
+        let recording = window.find("Recording");
+        assert_eq!(recording.label(), Some("Recording: Off"));
         window.click("remedy", cx);
     });
     settle(cx, "the settings", |_| app.keys.settings_opened() == 1);
-    act(cx, window, |window, cx| {
-        window
-            .within("copy-advice-Input devices-1")
-            .click("copy", cx);
-    });
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("sudo usermod -aG input $USER"));
 
     // A question of the desktop is urgent.
     app.keys.report(|status| {
@@ -811,18 +797,15 @@ fn a_dialog_of_the_desktop_does_not_unfold_the_explanation(cx: &mut TestAppConte
 fn a_refusal_of_the_desktop_leads_to_its_settings(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let (app, _owner, _page, window) = open(cx, folder.path());
+    app.keys.refuse(keys("Ctrl+F2"));
+    bind(&app, "aaa.three", Some("Ctrl+F3"));
     app.keys.report(|status| {
         wayland(status);
         for binding in &mut status.bindings {
-            if ["command:aaa.one", "voices:robot"].contains(&binding.id.as_str()) {
+            if binding.id == "command:aaa.one" {
                 binding.state = BindingState::Failed;
-                let backend = if binding.id == "command:aaa.one" {
-                    BackendKind::Portal
-                } else {
-                    BackendKind::Evdev
-                };
                 binding.attempts = vec![deck_hotkeys::BackendAttempt {
-                    backend,
+                    backend: BackendKind::Portal,
                     state: BindingState::Failed,
                     message: "The desktop gave it no keys.".into(),
                 }];
@@ -837,15 +820,10 @@ fn a_refusal_of_the_desktop_leads_to_its_settings(cx: &mut TestAppContext) {
     click(cx, window, refused, "desktop-settings");
     settle(cx, "the settings", |_| app.keys.settings_opened() == 1);
 
-    // Here the input group helps, and the desktop does not.
-    let unreadable = "problem-Shortcuts-binding:voices:robot";
-    assert!(find(cx, window, unreadable, Some("desktop-settings")).is_none());
-    act(cx, window, |window, cx| {
-        let copy = format!("copy-fix-{unreadable}-1");
-        window.within(copy).click("copy", cx);
-    });
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("sudo usermod -aG input $USER"));
+    // Keys that can never work here are not in the desktop's settings.
+    let impossible = "problem-Shortcuts-binding:command:aaa.two";
+    settle(cx, "the other problem", |cx| shows(cx, window, impossible));
+    assert!(find(cx, window, impossible, Some("desktop-settings")).is_none());
 
     // The sidebar marks what is open.
     let is_marked = |cx: &mut TestAppContext, id: &'static str| {
@@ -915,6 +893,11 @@ fn the_shortcuts_that_come_with_it_do_not_collide(cx: &mut TestAppContext) {
     for (at, (shortcut, id)) in defaults.iter().enumerate() {
         let twin = defaults[..at].iter().find(|(other, _)| other == shortcut);
         assert_eq!(twin, None, "{id} has it, too");
+        // Nor do they take a key away from the windows.
+        for key in rizzy_deck::builtin_keys::ALL {
+            let is_free = key.shortcut() != Some(*shortcut) || key.same_as.contains(&id.as_str());
+            assert!(is_free, "{id} replaces {} ({})", key.title, key.keys);
+        }
     }
 
     // The page has them with their state, also when the desktop keeps the keys for itself.
@@ -948,5 +931,43 @@ fn the_shortcuts_that_come_with_it_do_not_collide(cx: &mut TestAppContext) {
             let note = label(cx, window, row, "note");
             !note.is_empty() && (note == "Active") == works
         });
+    }
+}
+
+/// Earlier versions read the input devices, and took mouse buttons on every desktop.
+#[gpui_kit::test]
+fn settings_of_the_version_that_read_the_input_devices_still_load(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let file = Paths::with_root(folder.path())
+        .config_dir
+        .join("settings.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let old = "[appearance]\naccent = \"blue\"\n\n\
+               [shortcuts]\nbackend = \"evdev\"\nbackends = [\"portal\", \"evdev\"]\n\
+               ignored_devices = [\"rizzy-deck\"]\n\n\
+               [keybindings.commands]\n\"aaa.one\" = \"Mouse4\"\n\"aaa.two\" = \"Ctrl+F7\"\n";
+    std::fs::write(&file, old).unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    register_commands(&app);
+    let services = &app.services;
+    assert_eq!(services.settings.path(), Some(file.as_path()));
+    let accent = services.settings.get::<Appearance>().accent;
+    assert_eq!(accent, deck_core::accent::Accent::Blue);
+    assert_eq!(bound(&app, "aaa.one"), Some(keys("Mouse4")));
+    assert_eq!(bound(&app, "aaa.two"), Some(keys("Ctrl+F7")));
+
+    // Nothing was set aside, and saving keeps what this version does not know.
+    bind(&app, "aaa.three", Some("Ctrl+F8"));
+    services.save_settings();
+    let folder = std::fs::read_dir(file.parent().unwrap()).unwrap();
+    let names: Vec<_> = folder.map(|entry| entry.unwrap().file_name()).collect();
+    let is_copy = |name: &&std::ffi::OsString| {
+        name.to_string_lossy().starts_with("settings") && *name != "settings.toml"
+    };
+    assert_eq!(names.iter().find(is_copy), None);
+    let stored = std::fs::read_to_string(&file).unwrap();
+    for kept in ["blue", "Mouse4", "Ctrl+F7", "Ctrl+F8", "evdev"] {
+        assert!(stored.contains(kept), "{kept} is gone: {stored}");
     }
 }

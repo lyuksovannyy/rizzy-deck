@@ -11,12 +11,13 @@ mod review;
 mod settings;
 
 use super::Page;
-use crate::bridge;
-use crate::mod_key;
 use crate::services::{Request, ServiceError, ServiceId, Services, sentence, spawn};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, PageScaffold, Unavailable, Weight, icon, page_action, step};
+use crate::ui::{
+    ActionTooltip as _, EmptyState, PageScaffold, Unavailable, Weight, icon, page_action, step,
+};
+use crate::{bridge, builtin_keys};
 use deck_core::APP_NAME;
 use deck_core::command::{Command, CommandError, Invocation, category};
 use deck_core::flume;
@@ -171,9 +172,9 @@ impl Page for ExtensionsPage {
         let context = Some(CONTEXT);
         cx.bind_keys([
             KeyBinding::new("escape", Back, Some(BACK_CONTEXT)),
-            KeyBinding::new("alt-left", Back, context),
-            KeyBinding::new(mod_key!("r"), Reload, context),
-            KeyBinding::new(mod_key!("o"), InstallFolder, context),
+            builtin_keys::BACK_TO_EXTENSIONS.bind(Back, context, cx),
+            builtin_keys::RELOAD_EXTENSION.bind(Reload, context, cx),
+            builtin_keys::INSTALL_EXTENSION.bind(InstallFolder, context, cx),
             KeyBinding::new("enter", OpenSelected, Some(LIST_CONTEXT)),
             KeyBinding::new("space", ToggleSelected, Some(LIST_CONTEXT)),
         ]);
@@ -734,7 +735,7 @@ impl ExtensionsPage {
                             .ghost()
                             .icon(icon("arrow-left", 16.0, tokens.text_secondary))
                             .accessibility_label("Back to extensions")
-                            .tooltip_with_action("Back to extensions", &Back, Some(CONTEXT))
+                            .tooltip_with_keys("Back to extensions", &Back, CONTEXT, cx)
                             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
                     .child(
@@ -779,7 +780,7 @@ impl ExtensionsPage {
                             .ghost()
                             .icon(icon("refresh-cw", 14.0, tokens.text_secondary))
                             .accessibility_label("Reload this page")
-                            .tooltip_with_action("Reload this page", &Reload, Some(CONTEXT))
+                            .tooltip_with_keys("Reload this page", &Reload, CONTEXT, cx)
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             )
@@ -903,10 +904,11 @@ impl Render for ExtensionsPage {
                             false,
                             cx,
                         )
-                        .tooltip_with_action(
+                        .tooltip_with_keys(
                             "Choose a folder with a manifest.json",
                             &InstallFolder,
-                            Some(CONTEXT),
+                            CONTEXT,
+                            cx,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.ask_folder(window, cx);

@@ -16,8 +16,8 @@
 //! between a click and [`move_to`](Backend::move_to), and once more when it is dropped. A desktop
 //! that hangs for longer than that can still mix up the order or miss the last event.
 //!
-//! Other parts of the app that read `/dev/input`, such as global shortcuts, can tell these devices
-//! by [`DEVICE_NAME_PREFIX`] and ignore them.
+//! The pointer capture of the radial menus, which reads `/dev/input`, tells these devices by
+//! [`DEVICE_NAME_PREFIX`] and ignores them.
 
 use super::text::{Keys, Typist};
 use crate::display::{Point, Rect};

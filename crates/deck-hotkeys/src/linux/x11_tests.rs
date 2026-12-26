@@ -202,6 +202,20 @@ fn orders_during_an_outage_include_what_to_observe() {
     assert_eq!(client.observe, observe);
 }
 
+#[test]
+fn keys_to_pass_on_are_watched_and_not_grabbed() {
+    let binding = |keys: &str, pass_through| Binding {
+        token: 1,
+        id: "a".into(),
+        shortcut: keys.parse().unwrap(),
+        pass_through,
+        description: String::new(),
+    };
+    assert!(!is_watched(&binding("Ctrl+F9", false)));
+    assert!(is_watched(&binding("Ctrl+F9", true)));
+    assert!(is_watched(&binding("Mouse4", false)));
+}
+
 /// Key presses the focused window gets.
 fn leaked(typist: &Typist) -> usize {
     let mut presses = 0;
@@ -259,6 +273,28 @@ fn what_is_recorded_neither_runs_nor_leaks_while_it_is_held() {
         typist.send(&[(F16, true), (F16, false)]);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(leaked(&typist), 1, "exclusive: {exclusive}");
+    }
+    hub.close();
+}
+
+#[test]
+#[ignore = "sends input (XTEST): run only when asked by the user"]
+fn keys_to_pass_on_run_and_reach_the_window() {
+    let typist = Typist::new();
+    typist.listen();
+    let hub = start();
+    let events = hub.events();
+    for (pass_through, reached) in [(true, 1), (false, 0), (true, 1)] {
+        let spec = HotkeySpec::new("a", "F16".parse().unwrap(), "");
+        let spec = spec.with_pass_through(pass_through);
+        hub.update(false, |router, _| router.insert(spec, vec![KIND]))
+            .unwrap();
+        assert!(hub.wait_settled(Duration::from_secs(5)));
+        assert_eq!(hub.status().0[0].consumed, !pass_through);
+        std::thread::sleep(Duration::from_millis(200));
+        typist.send(&[(F16, true), (F16, false)]);
+        assert_eq!(heard(&events), "+a -a");
+        assert_eq!(leaked(&typist), reached);
     }
     hub.close();
 }

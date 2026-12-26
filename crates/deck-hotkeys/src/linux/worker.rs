@@ -1,4 +1,4 @@
-//! The thread of a backend and the orders it gets, for the two backends that wait with `poll`.
+//! The thread of a backend and the orders it gets, for a backend that waits with `poll`.
 
 use super::sys::{self, Waker};
 use crate::BackendKind;
@@ -212,7 +212,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    const KIND: BackendKind = BackendKind::Evdev;
+    const KIND: BackendKind = BackendKind::X11;
 
     struct Dying(Worker);
 

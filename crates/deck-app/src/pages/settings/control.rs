@@ -3,7 +3,8 @@
 use super::appearance;
 use super::entries::{EntryKind, EntryList};
 use super::linked::{self, DeviceSetting, Owner};
-use crate::services::Services;
+use crate::commands::TOGGLE_PALETTE;
+use crate::services::{BindingId, Services};
 use crate::theme::{self, ActiveTokens as _, text, u};
 use crate::ui::{DISABLED, Segmented, ShortcutField, ShortcutFieldEvent, icon, number, percent};
 use deck_core::accent::Accent;
@@ -298,7 +299,11 @@ impl SettingControl {
     ) -> Entity<ShortcutField> {
         let title = setting.title.clone();
         let shortcut = as_shortcut(value);
-        let field = cx.new(|cx| ShortcutField::new(title, shortcut, window, cx).without_error());
+        let field = cx.new(|cx| {
+            let field = ShortcutField::new(title, shortcut, window, cx).without_error();
+            // The only setting of this kind.
+            field.belonging_to(BindingId::Command(TOGGLE_PALETTE.into()))
+        });
         cx.subscribe(&field, |this, field, event, cx| {
             let ShortcutFieldEvent::Changed(shortcut) = event else {
                 return;

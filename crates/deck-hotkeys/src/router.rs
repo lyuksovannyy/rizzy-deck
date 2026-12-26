@@ -19,6 +19,9 @@ pub(crate) struct Binding {
     pub token: u64,
     pub id: String,
     pub shortcut: Shortcut,
+    /// Whether the focused program should get the keys, too. Only set if one of the backends can
+    /// do that, so that switching it does not make the desktop bind everything again for nothing.
+    pub pass_through: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub description: String,
 }
@@ -111,8 +114,11 @@ impl Router {
 
     /// Adds a binding or replaces the one with its id. One that is there already is left alone.
     pub fn insert(&mut self, spec: HotkeySpec, candidates: Vec<BackendKind>) {
+        let leaves_keys = |kind: &BackendKind| !kind.consumes(spec.shortcut, true);
+        let pass_through = spec.pass_through && candidates.iter().any(leaves_keys);
         if let Some(entry) = self.entries.get(&spec.id)
             && entry.binding.shortcut == spec.shortcut
+            && entry.binding.pass_through == pass_through
             && entry.binding.description == spec.description
             && entry.candidates == candidates
         {
@@ -126,6 +132,7 @@ impl Router {
                 token: self.next_token,
                 id: spec.id.clone(),
                 shortcut: spec.shortcut,
+                pass_through,
                 description: spec.description,
             },
             candidates,
@@ -302,6 +309,7 @@ fn offer(entry: &mut Entry, dirty: &mut BTreeSet<BackendKind>) {
 
 fn status_of(entry: &Entry) -> BindingStatus {
     let shortcut = entry.binding.shortcut;
+    let consumes = |kind: BackendKind| kind.consumes(shortcut, entry.binding.pass_through);
     let attempts: Vec<BackendAttempt> = entry
         .candidates
         .iter()
@@ -310,7 +318,9 @@ fn status_of(entry: &Entry) -> BindingStatus {
             let (state, message) = match state {
                 BackendState::Starting => (BindingState::Starting, String::new()),
                 BackendState::Waiting(why) => (BindingState::WaitingForUser, why.clone()),
-                BackendState::Active(_) => (BindingState::Active, serves(backend, shortcut)),
+                BackendState::Active(_) => {
+                    (BindingState::Active, serves(backend, consumes(backend)))
+                }
                 BackendState::Disabled(why) => (BindingState::Disabled, why.clone()),
                 BackendState::Failed(why) => (BindingState::Failed, why.clone()),
             };
@@ -353,19 +363,16 @@ fn status_of(entry: &Entry) -> BindingStatus {
         effective_text: effective.map(|effective| effective.text),
         state,
         backend,
-        consumed: backend.is_some_and(|kind| kind.consumes(shortcut)),
+        consumed: backend.is_some_and(consumes),
         reason: reasons.join(" "),
         attempts,
     }
 }
 
-fn serves(kind: BackendKind, shortcut: Shortcut) -> String {
+fn serves(kind: BackendKind, consumes: bool) -> String {
     let how = match kind {
         BackendKind::Portal => "Registered with the desktop, which can also change its keys.",
-        BackendKind::Evdev => {
-            "Read from the input devices. The focused program sees the press as well."
-        }
-        BackendKind::X11 if kind.consumes(shortcut) => "Grabbed from the X11 server.",
+        BackendKind::X11 if consumes => "Grabbed from the X11 server.",
         BackendKind::X11 => {
             "Watched on the X11 server. The focused program sees the press as well."
         }
@@ -384,7 +391,7 @@ fn serves(kind: BackendKind, shortcut: Shortcut) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use BackendKind::{Evdev, Portal, X11};
+    use BackendKind::{Portal, X11};
 
     fn spec(id: &str, keys: &str) -> HotkeySpec {
         HotkeySpec::new(id, keys.parse().unwrap(), "test")
@@ -414,35 +421,35 @@ mod tests {
 
     #[test]
     fn a_failure_moves_on_to_the_next_backend() {
-        let (mut r, t) = router(&[Portal, Evdev]);
+        let (mut r, t) = router(&[Portal, X11]);
         assert_eq!(dirty(&mut r), [Portal]);
-        assert!(r.bindings_of(Evdev).is_empty() && !r.is_settled());
+        assert!(r.bindings_of(X11).is_empty() && !r.is_settled());
         r.report(Portal, t, BackendState::Failed("No portal.".into()));
-        assert_eq!(dirty(&mut r), [Evdev]);
-        r.report(Evdev, t, BackendState::Active(None));
+        assert_eq!(dirty(&mut r), [X11]);
+        r.report(X11, t, BackendState::Active(None));
         let status = &r.status()[0];
         assert_eq!(
             (status.state, status.backend),
-            (BindingState::Active, Some(Evdev))
+            (BindingState::Active, Some(X11))
         );
-        assert!(!status.consumed && status.reason.starts_with("No portal. Read from"));
+        assert!(status.consumed && status.reason.starts_with("No portal. Grabbed from"));
         assert!(r.is_settled());
     }
 
     #[test]
     fn the_next_backend_fills_in_while_the_user_is_asked() {
-        let (mut r, t) = router(&[Portal, Evdev]);
+        let (mut r, t) = router(&[Portal, X11]);
         r.report(Portal, t, BackendState::Waiting("Asking.".into()));
-        r.report(Evdev, t, BackendState::Active(None));
-        press(&mut r, Evdev, t, true);
+        r.report(X11, t, BackendState::Active(None));
+        press(&mut r, X11, t, true);
         press(&mut r, Portal, t, true);
         assert_eq!(events(&mut r), [("a".into(), true)]);
         r.take_dirty();
         // The answer comes while it is held: the other backend is stopped and released.
         r.report(Portal, t, BackendState::Active(None));
-        assert_eq!(dirty(&mut r), [Evdev]);
+        assert_eq!(dirty(&mut r), [X11]);
         assert_eq!(events(&mut r), [("a".into(), false)]);
-        press(&mut r, Evdev, t, true);
+        press(&mut r, X11, t, true);
         press(&mut r, Portal, t, true);
         press(&mut r, Portal, t, false);
         assert_eq!(events(&mut r), [("a".into(), true), ("a".into(), false)]);
@@ -450,9 +457,9 @@ mod tests {
 
     #[test]
     fn what_the_user_disabled_is_not_served_by_another_backend() {
-        let (mut r, t) = router(&[Portal, Evdev]);
+        let (mut r, t) = router(&[Portal, X11]);
         r.report(Portal, t, BackendState::Disabled("Off.".into()));
-        assert!(r.bindings_of(Evdev).is_empty());
+        assert!(r.bindings_of(X11).is_empty());
         assert_eq!(r.status()[0].state, BindingState::Disabled);
     }
 
@@ -501,6 +508,30 @@ mod tests {
         r.insert(spec("a", "Ctrl+F10"), vec![X11]);
         assert_eq!(dirty(&mut r), [X11]);
         assert_eq!(r.status()[0].state, BindingState::Starting);
+    }
+
+    #[test]
+    fn keys_to_pass_on_are_only_watched_where_that_is_possible() {
+        let passing = |candidates: &[BackendKind]| {
+            let (mut r, _) = router(candidates);
+            r.take_dirty();
+            r.insert(
+                spec("a", "Ctrl+F9").with_pass_through(true),
+                candidates.to_vec(),
+            );
+            r
+        };
+        let mut r = passing(&[X11]);
+        assert_eq!(dirty(&mut r), [X11], "the grab has to go");
+        assert!(r.bindings_of(X11)[0].pass_through);
+        r.report(X11, r.next_token, BackendState::Active(None));
+        let status = &r.status()[0];
+        assert!(!status.consumed && status.reason.starts_with("Watched"));
+        // The desktop takes them either way, so it is not bothered.
+        let mut r = passing(&[Portal]);
+        assert!(dirty(&mut r).is_empty());
+        r.report(Portal, r.next_token, BackendState::Active(None));
+        assert!(r.status()[0].consumed);
     }
 
     #[test]

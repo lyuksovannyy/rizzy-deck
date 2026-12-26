@@ -5,6 +5,7 @@ use super::level;
 use super::look::Named as _;
 use crate::services::{Request, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, text, u};
+use crate::ui::SteadyTooltip as _;
 use crate::ui::{icon, percent};
 use deck_audio::{DeviceSelection, Endpoint, MixId, StreamState};
 use deck_routing::{DeckDevice, RoutingConfig};
@@ -358,7 +359,7 @@ impl Volumes {
             .gap(u(8.0))
             .text_size(u(text::SMALL))
             .text_color(quiet)
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .child(volume.short())
             .child(
                 div()

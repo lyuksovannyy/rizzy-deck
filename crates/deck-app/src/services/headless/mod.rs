@@ -77,6 +77,7 @@ use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
 use deck_core::keys::Modifiers;
 use deck_core::paths::{Paths, PathsError};
+use deck_core::platform::PlatformError;
 use deck_core::settings::{SettingsError, SettingsStore};
 use deck_core::shortcut::{Shortcut, Trigger};
 use deck_hotkeys::{
@@ -344,6 +345,8 @@ struct Keys {
     /// The ids whose keys are down.
     held: BTreeSet<String>,
     change: Option<StatusChange>,
+    /// Why nobody can watch the keyboard, if so.
+    blind: Option<HotkeyError>,
     settings_opened: usize,
 }
 
@@ -380,6 +383,13 @@ impl FakeKeys {
     /// Makes the system refuse a shortcut from now on.
     pub fn refuse(&self, shortcut: Shortcut) {
         lock(&self.keys).refused.push(shortcut);
+    }
+
+    /// Lets the system report nothing but its shortcuts from now on, as a Wayland desktop does.
+    pub fn hide_keyboard(&self) {
+        let why = PlatformError::unsupported("Watching the keyboard", "the test hides it");
+        lock(&self.keys).blind = Some(why.into());
+        self.report(|_| {});
     }
 
     /// Lets the system report something else than that all is well: `change` edits the status
@@ -482,7 +492,7 @@ impl GlobalKeys for FakeKeys {
         let mut status = HotkeyStatus {
             bindings: keys.bound.iter().map(active).collect(),
             backends: Vec::new(),
-            capture_problem: None,
+            capture_problem: keys.blind.as_ref().map(ToString::to_string),
         };
         if let Some(change) = &keys.change {
             change(&mut status);
@@ -513,7 +523,10 @@ impl GlobalKeys for FakeKeys {
     }
 
     fn raw_events(&self) -> Result<Receiver<RawEvent>, HotkeyError> {
-        Ok(self.raw.subscribe())
+        match &lock(&self.keys).blind {
+            Some(why) => Err(why.clone()),
+            None => Ok(self.raw.subscribe()),
+        }
     }
 
     fn open_desktop_settings(&self) -> Result<(), HotkeyError> {

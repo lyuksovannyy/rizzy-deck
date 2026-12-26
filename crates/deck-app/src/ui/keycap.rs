@@ -1,3 +1,4 @@
+use crate::builtin_keys::{self, Where};
 use crate::keys;
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use deck_core::platform::Platform;
@@ -13,6 +14,10 @@ const GAP: f32 = 4.0;
 #[derive(IntoElement)]
 pub struct Keycaps {
     parts: Vec<SharedString>,
+    /// The keys of something that this application does in its own window.
+    builtin: Option<Shortcut>,
+    /// Where it does that.
+    place: Option<Where>,
     wraps: bool,
 }
 
@@ -25,20 +30,40 @@ impl Keycaps {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            builtin: None,
+            place: None,
             wraps: false,
         }
     }
 
-    /// A shortcut in its written form, such as "Mod+K", where `Mod` is Cmd on macOS and Ctrl
+    /// The keys of something in a window of this application, not of a shortcut of the user. Nothing
+    /// is drawn while such a shortcut [has them](builtin_keys), because they do nothing here then.
+    pub fn builtin(shortcut: Shortcut) -> Self {
+        Self {
+            builtin: Some(shortcut),
+            ..Self::new(shortcut)
+        }
+    }
+
+    /// The same in the written form, such as "Mod+K", where `Mod` is Cmd on macOS and Ctrl
     /// elsewhere. Nothing is drawn for one that does not parse.
     pub fn parse(shortcut: &str) -> Self {
         match keys::parse(shortcut) {
-            Some(shortcut) => Self::new(shortcut),
+            Some(shortcut) => Self::builtin(shortcut),
             None => Self {
                 parts: Vec::new(),
+                builtin: None,
+                place: None,
                 wraps: false,
             },
         }
+    }
+
+    /// Says where the keys work. They are still drawn then when the user's shortcut is for a command
+    /// that does the same as they do there.
+    pub fn at(mut self, place: Where) -> Self {
+        self.place = Some(place);
+        self
     }
 
     /// How wide they are, for a row that leaves something out when there is no room.
@@ -71,6 +96,10 @@ impl Keycaps {
 
 impl RenderOnce for Keycaps {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        if (self.builtin).is_some_and(|keys| builtin_keys::is_taken_at(keys, self.place, cx)) {
+            // Without a gap around it, either.
+            return div().hidden();
+        }
         let tokens = cx.tokens();
         div()
             .flex()

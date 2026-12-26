@@ -931,7 +931,16 @@ impl ActionForm {
             .words("From a list")
             .dropdown_caret(true);
         let list = self.picker_button("key", list, cx).into_any_element();
-        row_of([capture.into_any_element(), list])
+        // The window hears of a modifier only together with another key.
+        let is_limited = (self.capture.as_ref()).is_some_and(|capture| !capture.is_global);
+        let hint = is_limited.then(|| {
+            div()
+                .text_size(u(text::SMALL))
+                .text_color(tokens.text_tertiary)
+                .child("Choose a modifier key, such as Shift, from the list.")
+                .into_any_element()
+        });
+        row_of([capture.into_any_element(), list].into_iter().chain(hint))
     }
 
     fn render_menu(

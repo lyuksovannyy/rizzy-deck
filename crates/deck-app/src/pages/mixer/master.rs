@@ -6,6 +6,7 @@ use super::strip::{mix_icon, mix_name, mute_icon};
 use super::widgets::{IconToggle, Typing, picker, report, value_button};
 use crate::services::{ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::SteadyTooltip as _;
 use crate::ui::icon;
 use deck_audio::{
     AudioError, DeviceSelection, Direction, Endpoint, MixConfig, MixId, MixerHandle, SoloScope,
@@ -340,7 +341,7 @@ impl Master {
             .line_height(u(18.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(cx.tokens().text)
-            .tooltip(move |window, cx| Tooltip::new(what).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(what).build(window, cx))
             .child(mix_name(self.mix))
     }
 

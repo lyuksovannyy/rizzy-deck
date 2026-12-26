@@ -14,7 +14,7 @@ use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, Named as _, ROW_INSET, Removed, SEARCH_HEIGHT,
     SectionHeader, Unavailable, edge_fades, icon, step,
 };
-use crate::{bridge, keys, mod_key};
+use crate::{bridge, builtin_keys, keys, mod_key};
 use deck_clipboard::{
     ClipboardError, Engine, Entry, EntryId, Event, Found, HISTORY, Kind, Snapshot, Status, Tab,
     TabId, excerpt, highlight, highlight_note,
@@ -823,6 +823,10 @@ impl HistoryView {
     /// Carries out an action whose keys were pressed. Comes before the key bindings, because the
     /// search field has some of its own.
     fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // Every reader of key presses hears of one, also after another has stopped it.
+        if builtin_keys::is_replaced(keystroke, cx) {
+            return;
+        }
         if self.editor.is_some() || !self.focus.contains_focused(window, cx) {
             return;
         }
@@ -2146,7 +2150,7 @@ impl HistoryView {
                                     .destructive(item.is_destructive)
                                     .position(index, count)
                                     .when_some(item.shortcut, |row, keys| {
-                                        row.trailing(Keycaps::new(keys))
+                                        row.trailing(Keycaps::builtin(keys))
                                     })
                                     .when(item.is_chosen, |row| {
                                         row.trailing(icon("check", 16.0, tokens.accent_text))
@@ -2196,7 +2200,7 @@ fn key_button(
         .active(move |style| style.bg(pressed))
         .text_color(color)
         .child(label)
-        .child(Keycaps::parse(keycap))
+        .child(Keycaps::parse(keycap).at(builtin_keys::Where::Clipboard))
 }
 
 /// The number that picks a row together with Ctrl. It lights up while Ctrl is held.

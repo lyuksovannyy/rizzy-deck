@@ -58,6 +58,7 @@ application whose move to a mixer channel was refused before.
 | Palette, calculator, web search, settings | Nothing | Icons of applications; Command-Q, Command-W, copy and paste through the menus |
 | AI, HTTP and command line tools | Nothing | Tools installed with Homebrew or npm are found when started from the Finder |
 | Shortcuts with ordinary keys | Nothing (`RegisterEventHotKey`) | Press and release while another application has the focus |
+| Shortcuts with keys that the app uses itself | Nothing | With Command-Q on a macro, the app does not quit, with a window in front and without one: the menu bar has the same keys |
 | Other shortcuts | Input Monitoring | A mouse button, a media key, a lone modifier |
 | Emoji picker | Accessibility to paste, else it copies | Control+Command+. over another application; Command-V arrives there and what was on the clipboard is as before; no emoji is missing or in pieces |
 | Macros | Accessibility | Typing text; a macro's own keys do not set off shortcuts |

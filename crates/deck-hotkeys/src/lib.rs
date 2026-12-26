@@ -5,7 +5,7 @@
 //!
 //! let manager = HotkeyManager::new(HotkeyConfig::new("io.github.someone.App", "App"));
 //! let events = manager.events();
-//! manager.register("talk", "Mouse4".parse()?, "Push to talk")?;
+//! manager.register("talk", "Ctrl+F9".parse()?, "Push to talk")?;
 //! for event in events {
 //!     match event.state {
 //!         HotkeyState::Pressed => println!("{} is down", event.id),
@@ -36,16 +36,23 @@
 //!
 //! | System | Keys | Mouse buttons, lone modifiers | Recording, raw events |
 //! |---|---|---|---|
-//! | Wayland | [`Portal`], then [`Evdev`] | [`Evdev`] | [`Evdev`] |
-//! | X11 | [`X11`], then [`Evdev`] | [`X11`], then [`Evdev`] | [`X11`], then [`Evdev`] |
+//! | Wayland | [`Portal`] | not available | not available |
+//! | X11 | [`X11`] | [`X11`] | [`X11`] |
 //! | Windows | [`WindowsHotkey`], then [`WindowsHook`] | [`WindowsHook`] | [`WindowsHook`] |
 //! | macOS | [`MacHotkey`], then [`MacEventTap`] | [`MacEventTap`] | [`MacEventTap`] |
 //!
-//! The first backend for keys keeps them from the focused program. The others only watch, so that
-//! program gets the key or click too ([`BindingStatus::consumed`]).
+//! The first backend for keys keeps them from the focused program. Everything else is only watched,
+//! so that program gets the key or click too ([`BindingStatus::consumed`]). On X11, Windows and
+//! macOS, keys with [`HotkeySpec::pass_through`] are only watched as well.
+//!
+//! On Wayland only the desktop sees the keyboard and mouse. Through its portal it reports the presses
+//! and releases of registered keys, and nothing else: a mouse button or a lone modifier is refused
+//! with [`HotkeyError::KeysOnly`], every key is taken from the focused program also with
+//! [`HotkeySpec::pass_through`], and [`HotkeyManager::capture_next`] and
+//! [`HotkeyManager::raw_events`] return an error. A Linux session without a display server that is
+//! known counts as Wayland.
 //!
 //! [`Portal`]: BackendKind::Portal
-//! [`Evdev`]: BackendKind::Evdev
 //! [`X11`]: BackendKind::X11
 //! [`WindowsHotkey`]: BackendKind::WindowsHotkey
 //! [`WindowsHook`]: BackendKind::WindowsHook
@@ -58,29 +65,26 @@
 //!   ([`HotkeyConfig::desktop_entry`] can create it), and the user's yes in a dialog of the
 //!   desktop, once per shortcut. The desktop then lists the shortcuts in its settings, and keys
 //!   changed there are taken over ([`BindingStatus::effective`]).
-//! - **Linux, evdev**: membership of the `input` group. Without it, Wayland has no mouse buttons
-//!   and no recording outside the app's own window. Desktops open some gamepads to every program;
-//!   that is not enough, so one keyboard or mouse that cannot be read counts as no access.
+//! - **Linux, X11**: nothing.
 //! - **Windows**: nothing.
 //! - **macOS**: nothing for keys, as long as the app runs an event loop on its main thread. The
 //!   rest needs the Input Monitoring permission; an exclusive recording needs Accessibility.
 //!
-//! With the environment variable `RIZZY_DECK_NO_INPUT_DEVICES=1`, only the portal is used: no input
-//! device is read or grabbed, no key is taken from another program and no hook is installed. The
+//! With the environment variable `RIZZY_DECK_NO_INPUT_DEVICES=1`, only the portal is used: no key
+//! is taken from another program, no input is watched and no hook is installed. The
 //! status of the other backends says so. Use it to run the app next to somebody's work.
 //!
 //! # Status
 //!
-//! - Linux ran on KDE Plasma 6.8: evdev with `/dev/uinput` devices, the portal with KDE's own
-//!   services in a virtual Wayland session (asking, refusing, changing and removing keys), and X11
-//!   on Xwayland. Not run on GNOME, Hyprland or an X11 session.
+//! - Linux ran on KDE Plasma 6.8: the portal with KDE's own services in a virtual Wayland session
+//!   (asking, refusing, changing and removing keys), and X11 on Xwayland. Not run on GNOME, Hyprland or an X11 session.
 //! - Windows and macOS are complete, but were only compiled. They have not run yet.
 //!
 //! # Privacy
 //!
-//! No backend listens to more than it needs. The Linux kernel is asked for the keys of the
-//! shortcuts and the modifiers only, and the hook and tap of Windows and macOS exist only while a
-//! binding, a recording or a receiver of [`HotkeyManager::raw_events`] needs them.
+//! No backend listens to more than it needs. The portal only ever tells of registered shortcuts. The
+//! raw events of X11 and the hook and tap of Windows and macOS exist only while a binding, a
+//! recording or a receiver of [`HotkeyManager::raw_events`] needs them.
 
 #![warn(missing_docs)]
 
@@ -117,6 +121,15 @@ pub use types::{
 /// `deck-input` sets it as `dwExtraInfo` with `SendInput` on Windows, and as the event's
 /// `kCGEventSourceUserData` on macOS. The hook and the event tap then skip it. `RegisterHotKey`
 /// and `RegisterEventHotKey` do not know such marks; for them the simulator notes its keys, see
-/// [`deck_core::injected`]. On Linux, devices are left out by name, see
-/// [`HotkeyConfig::ignored_devices`].
+/// [`deck_core::injected`]. On Linux neither the desktop nor the X11 server tells simulated keys from
+/// real ones, so there a macro that types the keys of a shortcut runs it.
 pub const INJECTED_MARKER: usize = deck_core::injected::MARKER;
+
+/// Whether shortcuts can only come from the desktop's portal here: on Linux, everywhere but in an X11
+/// session. An app that must stay out of the desktop's list has none then.
+pub fn only_the_desktop() -> bool {
+    #[cfg(target_os = "linux")]
+    return platform::only_the_desktop();
+    #[cfg(not(target_os = "linux"))]
+    false
+}

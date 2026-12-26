@@ -3,13 +3,13 @@
 use super::look;
 use super::look::Words as _;
 use crate::bridge;
-use crate::services::{Input, Services, raw_input};
+use crate::services::{CaptureError, Input, ServiceError, Services, raw_input, sentence};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{ROW_INSET, Switch, icon};
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::keys::Key;
 use deck_core::shortcut::Trigger;
-use deck_hotkeys::{HotkeyState, RawEvent};
+use deck_hotkeys::{HotkeyError, HotkeyState, RawEvent};
 use deck_macros::{Action, MacroRecorder, RawInput, RecorderOptions};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
@@ -47,7 +47,11 @@ enum Update {
 
 enum State {
     /// The keyboard cannot be watched.
-    Impossible(SharedString),
+    Impossible {
+        problem: SharedString,
+        /// Whether that can change while the application runs.
+        is_final: bool,
+    },
     Recording {
         stop: Sender<Stop>,
         last: SharedString,
@@ -100,7 +104,15 @@ impl RecordPanel {
         let events = match services.shortcuts.raw_events() {
             Ok(events) => events,
             Err(error) => {
-                self.state = State::Impossible(error.to_string().into());
+                let is_final = is_final(&error);
+                let mut problem = sentence(&error.to_string());
+                if is_final {
+                    problem.push_str(" Add the actions one by one instead.");
+                }
+                self.state = State::Impossible {
+                    problem: problem.into(),
+                    is_final,
+                };
                 return;
             }
         };
@@ -111,7 +123,10 @@ impl RecordPanel {
             .name("macro recorder".into())
             .spawn(move || record(&events, &stopped, &updates, &input));
         if let Err(error) = spawned {
-            self.state = State::Impossible(error.to_string().into());
+            self.state = State::Impossible {
+                problem: sentence(&error.to_string()).into(),
+                is_final: false,
+            };
             return;
         }
         let updates = bridge::deliver(receiver, cx, |this: &mut Self, updates, cx| {
@@ -278,6 +293,15 @@ impl RecordPanel {
     }
 }
 
+/// Whether trying again is of no use: this system has no way to watch the keyboard, or the shortcuts
+/// do not work in this run.
+fn is_final(error: &CaptureError) -> bool {
+    match error {
+        CaptureError::Hotkey(error) => matches!(error, HotkeyError::Unsupported(_)),
+        CaptureError::Service(error) => !matches!(error, ServiceError::Starting(_)),
+    }
+}
+
 fn is_wait(action: &Action) -> bool {
     matches!(action, Action::Delay { .. })
 }
@@ -394,7 +418,7 @@ impl Render for RecordPanel {
                 .child(text)
         };
         let content = match &self.state {
-            State::Impossible(problem) => line()
+            State::Impossible { problem, is_final } => line()
                 .child(
                     div()
                         .id("record-problem")
@@ -413,13 +437,15 @@ impl Render for RecordPanel {
                                 .child(problem.clone()),
                         ),
                 )
-                .child(
-                    Button::new("record-again")
-                        .outline()
-                        .small()
-                        .words("Try again")
-                        .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
-                )
+                .when(!is_final, |this| {
+                    this.child(
+                        Button::new("record-again")
+                            .outline()
+                            .small()
+                            .words("Try again")
+                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+                    )
+                })
                 .child(close("Close", cx))
                 .into_any_element(),
             State::Recording { last, count, .. } => {
@@ -585,6 +611,18 @@ mod tests {
     use deck_core::keys::MouseButton as Pressed;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
+
+    #[test]
+    fn trying_again_is_only_offered_when_it_can_help() {
+        use crate::services::ServiceId::Shortcuts;
+        let missing = ServiceError::unavailable(Shortcuts, "a folder of its own");
+        for error in [missing, ServiceError::Off(Shortcuts)] {
+            assert!(is_final(&error.into()));
+        }
+        assert!(!is_final(&ServiceError::Starting(Shortcuts).into()));
+        // A permission can be given at any time.
+        assert!(!is_final(&HotkeyError::System("not yet".into()).into()));
+    }
 
     #[test]
     fn the_click_that_stops_is_not_recorded() {

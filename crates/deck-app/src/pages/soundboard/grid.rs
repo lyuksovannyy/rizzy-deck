@@ -3,8 +3,9 @@
 use super::boards::DragLabel;
 use super::look::{length, pad_paint, picture, stop_mark};
 use super::{Playing, SoundboardPage};
+use crate::builtin_keys;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, Keycaps, confirm, icon};
+use crate::ui::{DISABLED, Keycaps, SteadyTooltip as _, confirm, icon};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use deck_soundboard::{BoardId, PlayMode, Sound, SoundId, Soundboard, SoundboardError};
@@ -319,14 +320,14 @@ impl SoundboardPage {
         let Some(cursor) = self.cursor() else { return };
         let id = self.items[cursor].sound.id.clone();
         let (columns, last) = (self.columns.max(1), self.items.len() - 1);
-        if modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift {
-            let by = match key {
-                "left" => -1,
-                "right" => 1,
-                "up" => -(columns as isize),
-                "down" => columns as isize,
-                _ => return,
-            };
+        let moves = [
+            (builtin_keys::MOVE_SOUND_LEFT, -1),
+            (builtin_keys::MOVE_SOUND_RIGHT, 1),
+            (builtin_keys::MOVE_SOUND_UP, -(columns as isize)),
+            (builtin_keys::MOVE_SOUND_DOWN, columns as isize),
+        ];
+        let mut moves = moves.into_iter();
+        if let Some((_, by)) = moves.find(|(key, _)| key.pressed(&event.keystroke)) {
             cx.stop_propagation();
             if self.query.is_empty() {
                 self.selected = Some(id.clone());
@@ -360,8 +361,10 @@ impl SoundboardPage {
                     self.press_pad(&id, HeldBy::key(key), cx);
                 }
             }
-            "e" => self.open_details(&id, window, cx),
-            "f2" => {
+            _ if builtin_keys::EDIT_SOUND.pressed(&event.keystroke) => {
+                self.open_details(&id, window, cx)
+            }
+            _ if builtin_keys::RENAME_SOUND.pressed(&event.keystroke) => {
                 self.open_details(&id, window, cx);
                 if let Some(details) = self.details.clone() {
                     details.update(cx, |details, cx| details.focus_name(window, cx));
@@ -552,6 +555,12 @@ impl SoundboardPage {
             .bg(paint.fill)
             .when(is_dragged, |this| this.opacity(DISABLED))
             .children(playing.map(|playing| sweep(playing, paint.sweep)))
+            // Before the sign of a failure, which has a tooltip of its own.
+            .when_some(hidden, |this, hidden| {
+                this.steady_tooltip(move |window, cx| {
+                    Tooltip::new(hidden.clone()).build(window, cx)
+                })
+            })
             // Over the fill, whatever color that has.
             .child(
                 div()
@@ -590,7 +599,7 @@ impl SoundboardPage {
                             .test_support()
                             .flex_none()
                             .child(icon("circle-alert", 14.0, tokens.danger))
-                            .tooltip(move |window, cx| {
+                            .steady_tooltip(move |window, cx| {
                                 Tooltip::new(failure.clone()).build(window, cx)
                             })
                     }))
@@ -607,9 +616,6 @@ impl SoundboardPage {
                         )
                     }),
             )
-            .when_some(hidden, |this, hidden| {
-                this.tooltip(move |window, cx| Tooltip::new(hidden.clone()).build(window, cx))
-            })
             .on_drag(dragged, move |dragged, _, _, cx| {
                 // Fails when the page is gone.
                 let _ =

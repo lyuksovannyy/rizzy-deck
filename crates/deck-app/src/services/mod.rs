@@ -307,6 +307,11 @@ impl Services {
         cx.global::<Self>()
     }
 
+    /// The services, or `None` where the application is not set up, as in tests of a part alone.
+    pub fn try_global(cx: &App) -> Option<&Self> {
+        cx.try_global::<Self>()
+    }
+
     /// Makes these the services of the application and starts saving the settings.
     pub fn install(self, cx: &mut App) {
         saving::follow(&self, cx);

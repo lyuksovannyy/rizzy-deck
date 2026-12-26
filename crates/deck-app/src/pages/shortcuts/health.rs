@@ -48,7 +48,6 @@ impl Note {
 const fn server(backend: BackendKind) -> &'static str {
     match backend {
         BackendKind::Portal => "Active through the desktop",
-        BackendKind::Evdev => "Active through the input devices",
         BackendKind::X11 => "Active through X11",
         BackendKind::WindowsHotkey => "Active through Windows",
         BackendKind::WindowsHook => "Active through the Windows input hook",
@@ -163,7 +162,7 @@ mod tests {
     fn says_who_serves_it_only_when_that_is_unusual() {
         let system = HotkeyStatus {
             bindings: Vec::new(),
-            backends: [BackendKind::Portal, BackendKind::Evdev]
+            backends: [BackendKind::WindowsHotkey, BackendKind::WindowsHook]
                 .map(|backend| BackendStatus {
                     backend,
                     available: true,
@@ -172,22 +171,25 @@ mod tests {
                 .into(),
             capture_problem: None,
         };
-        let status = sample(keys("Ctrl+F5"), BindingState::Active);
+        let status = BindingStatus {
+            backend: Some(BackendKind::WindowsHotkey),
+            ..sample(keys("Ctrl+F5"), BindingState::Active)
+        };
         let say = |status: &BindingStatus, shortcut| {
             let health = BindingHealth::System(status.clone());
             note(&health, keys(shortcut), Some(&system))
         };
         let usual = say(&status, "Ctrl+F5").unwrap();
         assert_eq!((usual.tone, usual.text.as_str()), (Tone::Quiet, "Active"));
-        assert_eq!(usual.full(), "Active through the desktop");
+        assert_eq!(usual.full(), "Active through Windows");
         assert_eq!(say(&status, "Ctrl+F6"), None, "news of the old keys");
         let watched = BindingStatus {
-            backend: Some(BackendKind::Evdev),
+            backend: Some(BackendKind::WindowsHook),
             consumed: false,
             ..status
         };
         let other = say(&watched, "Ctrl+F5").unwrap();
-        assert_eq!(other.text, "Active through the input devices");
+        assert_eq!(other.text, "Active through the Windows input hook");
         assert!(
             (other.full()).ends_with("The app in front gets the keys, too."),
             "{other:?}"

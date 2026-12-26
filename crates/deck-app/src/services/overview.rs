@@ -187,7 +187,11 @@ impl Services {
             }
             ServiceId::Macros => {
                 self.macros.engine()?;
-                working("Macros can be recorded and run.")
+                working(if self.shortcuts.can_capture() {
+                    "Macros can be recorded and run."
+                } else {
+                    "Macros can be run, but not recorded. The Shortcuts page says why."
+                })
             }
             ServiceId::Clipboard => {
                 let engine = self.clipboard.engine()?;
@@ -247,6 +251,21 @@ mod tests {
             .update::<RadialSettings>(|radial| radial.enabled = false)
             .unwrap();
         assert_eq!(services.report(ServiceId::Radial).condition, Condition::Off);
+    }
+
+    #[test]
+    fn macros_say_whether_they_can_be_recorded() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        let detail = || app.services.report(ServiceId::Macros).detail;
+        assert_eq!(detail(), "Macros can be recorded and run.");
+        app.keys.hide_keyboard();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.services.shortcuts.can_capture() {
+            assert!(std::time::Instant::now() < deadline, "nobody noticed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(detail().starts_with("Macros can be run, but not recorded."));
     }
 
     #[test]

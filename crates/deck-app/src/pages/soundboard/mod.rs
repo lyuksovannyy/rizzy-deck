@@ -26,8 +26,6 @@ mod waveform;
 pub use details::SoundDetails;
 
 use super::Page;
-use crate::bridge;
-use crate::mod_key;
 use crate::services::{Notifier, ServiceError, ServiceId, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
@@ -35,6 +33,7 @@ use crate::ui::{
     DISABLED, EmptyState, Keycaps, PageScaffold, SearchField, Unavailable, Weight, icon,
     page_action,
 };
+use crate::{bridge, builtin_keys};
 use boards::Renaming;
 use deck_core::APP_NAME;
 use deck_core::command::CommandId;
@@ -151,11 +150,11 @@ impl Page for SoundboardPage {
     fn install(cx: &mut App) {
         let context = Some("Soundboard");
         cx.bind_keys([
-            KeyBinding::new(mod_key!("f"), Search, context),
+            builtin_keys::SEARCH_SOUNDS.bind(Search, context, cx),
             // Beats the search inside a text field.
-            KeyBinding::new(mod_key!("f"), Search, Some("Soundboard > Input")),
-            KeyBinding::new(mod_key!("o"), AddSounds, context),
-            KeyBinding::new(mod_key!("n"), AddBoard, context),
+            builtin_keys::SEARCH_SOUNDS.bind(Search, Some("Soundboard > Input"), cx),
+            builtin_keys::ADD_SOUNDS.bind(AddSounds, context, cx),
+            builtin_keys::ADD_BOARD.bind(AddBoard, context, cx),
         ]);
     }
 
@@ -854,23 +853,29 @@ impl SoundboardPage {
     }
 
     fn render_hint(&self, cx: &App) -> impl IntoElement + use<> {
-        let hint = |keys: &'static str, text: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(u(8.0))
-                .child(Keycaps::parse(keys))
-                .child(text)
-        };
+        let hints = [
+            builtin_keys::PLAY_SOUND,
+            builtin_keys::EDIT_SOUND,
+            builtin_keys::MOVE_SOUND_RIGHT,
+        ];
+        let hints = hints.into_iter();
+        let hints = hints.filter(|hint| !builtin_keys::are_replaced(hint.keys, cx));
         div()
+            .id("sound-keys")
+            .test_support()
             .flex_none()
             .flex()
             .gap(u(16.0))
             .text_size(u(text::SMALL))
             .text_color(cx.tokens().text_tertiary)
-            .child(hint("Enter", "Play"))
-            .child(hint("E", "Edit"))
-            .child(hint("Alt+Right", "Move"))
+            .children(hints.map(|hint| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.0))
+                    .child(Keycaps::parse(hint.keys))
+                    .child(hint.title)
+            }))
     }
 }
 

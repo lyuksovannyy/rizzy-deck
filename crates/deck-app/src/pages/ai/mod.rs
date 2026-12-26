@@ -20,11 +20,14 @@ pub mod session;
 pub mod thread;
 
 use super::Page;
-use crate::mod_key;
+use crate::builtin_keys;
 use crate::services::{Prompt, Request, Services};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{EmptyState, Named as _, PageScaffold, Unavailable, Weight, icon, page_action};
+use crate::ui::{
+    ActionTooltip as _, EmptyState, Named as _, PageScaffold, Unavailable, Weight, icon,
+    page_action,
+};
 use composer::Composer;
 use deck_core::command::{Command, Invocation, category};
 use gpui_kit::base::TestSupportExt as _;
@@ -166,20 +169,20 @@ impl Page for AiPage {
         register_commands(Services::global(cx), &wishes);
         let (page, field) = (Some(CONTEXT), Some("Ai > Input"));
         cx.bind_keys([
-            KeyBinding::new(mod_key!("n"), NewChat, page),
-            KeyBinding::new(mod_key!("l"), FocusQuestion, page),
-            KeyBinding::new(mod_key!("f"), Search, page),
-            KeyBinding::new(mod_key!("shift-c"), CopyAnswer, page),
-            KeyBinding::new(mod_key!("r"), AskAgain, page),
+            builtin_keys::NEW_CHAT.bind(NewChat, page, cx),
+            builtin_keys::FOCUS_QUESTION.bind(FocusQuestion, page, cx),
+            builtin_keys::SEARCH_CHATS.bind(Search, page, cx),
+            builtin_keys::COPY_ANSWER.bind(CopyAnswer, page, cx),
+            builtin_keys::ASK_AGAIN.bind(AskAgain, page, cx),
             KeyBinding::new("escape", Back, page),
             KeyBinding::new("pageup", ScrollUp, page),
             KeyBinding::new("pagedown", ScrollDown, page),
             // These beat what a text field does with them.
-            KeyBinding::new(mod_key!("n"), NewChat, field),
-            KeyBinding::new(mod_key!("l"), FocusQuestion, field),
-            KeyBinding::new(mod_key!("f"), Search, field),
-            KeyBinding::new(mod_key!("shift-c"), CopyAnswer, field),
-            KeyBinding::new(mod_key!("r"), AskAgain, field),
+            builtin_keys::NEW_CHAT.bind(NewChat, field, cx),
+            builtin_keys::FOCUS_QUESTION.bind(FocusQuestion, field, cx),
+            builtin_keys::SEARCH_CHATS.bind(Search, field, cx),
+            builtin_keys::COPY_ANSWER.bind(CopyAnswer, field, cx),
+            builtin_keys::ASK_AGAIN.bind(AskAgain, field, cx),
             KeyBinding::new("pageup", ScrollUp, field),
             KeyBinding::new("pagedown", ScrollDown, field),
         ]);
@@ -479,7 +482,7 @@ impl Render for AiPage {
                     // A new chat is there already while nothing was said in it.
                     let weight = Weight::beside_empty(self.session.read(cx).is_blank());
                     page_action("ai-new", "New chat", Some("square-pen"), weight, single, cx)
-                        .tooltip_with_action("New chat", &NewChat, Some(CONTEXT))
+                        .tooltip_with_keys("New chat", &NewChat, CONTEXT, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx)))
                 });
         }

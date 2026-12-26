@@ -6,9 +6,10 @@ use super::studio::{DragLabel, keyed_item};
 use super::text::{free_name, item_name, source_icon, source_kind};
 use super::undo::Gone;
 use super::widgets::{Lead, Row, Titled as _, hint, reveal, toggle_button};
+use crate::builtin_keys;
 use crate::services::Media;
 use crate::theme::{ActiveTokens as _, u};
-use crate::ui::{ROW_INSET, icon};
+use crate::ui::{ROW_INSET, SteadyTooltip as _, icon};
 use deck_capture::PickTarget;
 use deck_recorder::{IsoMedia, ItemId, SceneItem, SourceSpec};
 use deck_sunbird::protocol::{SourceType, parse_source_id};
@@ -81,7 +82,7 @@ impl RecorderPage {
                 div()
                     .id("sources-title")
                     .text_color(cx.tokens().text_secondary)
-                    .tooltip(|window, cx| {
+                    .steady_tooltip(|window, cx| {
                         Tooltip::new("The top one covers the ones below").build(window, cx)
                     })
                     .child("Sources"),
@@ -128,8 +129,12 @@ impl RecorderPage {
         let at = items.position(|item| Some(&item.id) == self.selected.as_ref());
         let on = at.and_then(|at| Some((at, scene.items.get(at)?.id.clone())));
         match (keys.key.as_str(), modifiers.alt, on) {
-            ("up", true, Some((at, id))) => self.move_item(&id, at + 1, cx),
-            ("down", true, Some((at, id))) => self.move_item(&id, at.saturating_sub(1), cx),
+            (_, _, Some((at, id))) if builtin_keys::MOVE_SOURCE_UP.pressed(keys) => {
+                self.move_item(&id, at + 1, cx)
+            }
+            (_, _, Some((at, id))) if builtin_keys::MOVE_SOURCE_DOWN.pressed(keys) => {
+                self.move_item(&id, at.saturating_sub(1), cx)
+            }
             ("up", false, _) => self.step_item(1, cx),
             ("down", false, _) => self.step_item(-1, cx),
             ("home", false, _) => self.select_at(last, cx),
@@ -223,7 +228,9 @@ impl RecorderPage {
                     .test_support()
                     .pr(u(4.0))
                     .child(icon("triangle-alert", 14.0, tokens.danger))
-                    .tooltip(move |window, cx| Tooltip::new(warning.clone()).build(window, cx))
+                    .steady_tooltip(move |window, cx| {
+                        Tooltip::new(warning.clone()).build(window, cx)
+                    })
             }))
             .child(toggle(
                 "lock",
@@ -488,11 +495,7 @@ fn item_menu(
         };
     menu.item(item(
         "Duplicate",
-        if cfg!(target_os = "macos") {
-            "Cmd+D"
-        } else {
-            "Ctrl+D"
-        },
+        builtin_keys::DUPLICATE_SOURCE.keys,
         |page, id, _, cx| {
             page.select(Some(id.clone()), cx);
             page.duplicate_item(cx);
@@ -514,15 +517,21 @@ fn item_menu(
     ))
     .separator()
     .item(
-        item("Move up", "Alt+Up", |page, id, at, cx| {
-            page.move_item(id, at + 1, cx)
-        })
+        item(
+            "Move up",
+            builtin_keys::MOVE_SOURCE_UP.keys,
+            |page, id, at, cx| page.move_item(id, at + 1, cx),
+        )
         .disabled(index + 1 >= count),
     )
     .item(
-        item("Move down", "Alt+Down", |page, id, at, cx| {
-            page.move_item(id, at.saturating_sub(1), cx);
-        })
+        item(
+            "Move down",
+            builtin_keys::MOVE_SOURCE_DOWN.keys,
+            |page, id, at, cx| {
+                page.move_item(id, at.saturating_sub(1), cx);
+            },
+        )
         .disabled(index == 0),
     )
     .item(

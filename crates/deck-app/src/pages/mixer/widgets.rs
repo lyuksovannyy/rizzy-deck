@@ -2,7 +2,7 @@
 
 use crate::services::{Diagnostic, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, icon};
+use crate::ui::{DISABLED, SteadyTooltip as _, icon};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -170,7 +170,7 @@ impl RenderOnce for IconToggle {
             .bg(rest)
             .text_size(u(text::SMALL))
             .text_color(color)
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .when(self.disabled, |this| this.opacity(DISABLED))
             .when(!self.disabled, |this| {
                 this.tab_index(index)
@@ -239,7 +239,7 @@ impl RenderOnce for Name {
             .truncate()
             .when_some(whole, |this, whole| {
                 this.aria_label(whole.clone())
-                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+                    .steady_tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
             })
             .child(measure.absolute().inset_0())
             .child(text)

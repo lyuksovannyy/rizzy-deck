@@ -55,7 +55,10 @@ const GATHER: Duration = Duration::from_millis(80);
 const PATIENCE: Duration = Duration::from_millis(1500);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_secs(2);
-const RETRIES: u32 = 8;
+/// The delay doubles this many times and then stays.
+const DOUBLINGS: u32 = 5;
+/// How often a request is made again that the desktop refused. It may have asked the user before.
+const REFUSALS: u32 = 8;
 
 type Options<'a> = HashMap<&'a str, Value<'a>>;
 type Listed = Vec<(String, HashMap<String, OwnedValue>)>;
@@ -150,7 +153,9 @@ impl Backend for Portal {
             backend: KIND,
             available: availability.is_ok(),
             message: match availability {
-                Ok(()) => "Registers keys with the desktop. It has no mouse buttons.".to_owned(),
+                Ok(()) => {
+                    "Registers keys with the desktop, which takes no mouse buttons.".to_owned()
+                }
                 Err(problem) => problem,
             },
         }
@@ -158,8 +163,8 @@ impl Backend for Portal {
 
     fn can_observe(&self) -> Result<(), HotkeyError> {
         Err(PlatformError::unsupported(
-            "Watching the keyboard",
-            "the desktop portal only reports registered shortcuts",
+            "Watching the keyboard and mouse",
+            "only the desktop sees them, and it reports nothing but registered shortcuts",
         )
         .into())
     }
@@ -272,7 +277,17 @@ fn outdated(
 #[derive(Debug)]
 enum End {
     Stopped,
+    /// There is no working portal at the moment.
     Failed(String),
+    /// The portal works and does not want to.
+    Refused(String),
+}
+
+/// When to try again after `failures` failures before this one. Without end while there is no
+/// portal, as nothing else tells that it has come and nothing else can serve the shortcuts.
+fn retry_after(failures: u32, was_refused: bool) -> Option<Duration> {
+    let delay = FIRST_RETRY * 2u32.pow(failures.min(DOUBLINGS));
+    (!was_refused || failures < REFUSALS).then_some(delay)
 }
 
 impl From<zbus::Error> for End {
@@ -286,7 +301,9 @@ impl From<zbus::Error> for End {
                         | "org.freedesktop.DBus.Error.UnknownMethod"
                 ) =>
             {
-                "This desktop has no portal for global shortcuts.".to_owned()
+                "This desktop has no portal for global shortcuts. KDE Plasma, GNOME 48 and Hyprland \
+                 have one."
+                    .to_owned()
             }
             zbus::Error::MethodError(_, Some(text), _) => {
                 format!(
@@ -484,7 +501,8 @@ impl Worker {
                                 *self.availability.lock() = Ok(());
                             }
                             Err(End::Stopped) => break,
-                            Err(End::Failed(why)) => self.fail(&why),
+                            Err(End::Failed(why)) => self.fail(&why, false),
+                            Err(End::Refused(why)) => self.fail(&why, true),
                         }
                         continue;
                     }
@@ -503,11 +521,11 @@ impl Worker {
                 }
                 Message::Signal(number, signal) if self.is_current(number) => {
                     if let Err(why) = self.hear(&signal) {
-                        self.fail(&why);
+                        self.fail(&why, false);
                     }
                 }
                 Message::Lost(number) if self.is_current(number) => {
-                    self.fail("The connection to the desktop ended.");
+                    self.fail("The connection to the desktop ended.", false);
                 }
                 // Left over from an earlier connection.
                 Message::Signal(..) | Message::Lost(_) => {}
@@ -552,7 +570,7 @@ impl Worker {
                 log::debug!("the desktop has version {version} of the shortcut portal");
                 Ok(())
             }
-            Err(End::Failed(why)) => Err(why),
+            Err(End::Failed(why) | End::Refused(why)) => Err(why),
             Err(End::Stopped) => return,
         };
         *self.availability.lock() = result;
@@ -589,7 +607,7 @@ impl Worker {
     }
 
     /// Everything stopped working. Tries again later, as the portal may be restarting.
-    fn fail(&mut self, why: &str) {
+    fn fail(&mut self, why: &str, was_refused: bool) {
         self.disconnect();
         self.hub.release_backend(KIND);
         self.working.clear();
@@ -597,14 +615,22 @@ impl Worker {
         if self.wanted.is_empty() {
             return;
         }
-        log::warn!("shortcuts are not registered with the desktop: {why}");
+        // Said once, not with every try.
+        let level = match self.failures {
+            0 => log::Level::Warn,
+            _ => log::Level::Debug,
+        };
+        log::log!(
+            level,
+            "shortcuts are not registered with the desktop: {why}"
+        );
         for binding in &self.wanted {
             let state = BackendState::Failed(why.to_owned());
             self.hub.report(KIND, binding.token, state);
         }
-        if self.failures < RETRIES {
-            self.due = Some(Instant::now() + FIRST_RETRY * 2u32.pow(self.failures.min(5)));
-            self.failures += 1;
+        if let Some(delay) = retry_after(self.failures, was_refused) {
+            self.due = Some(Instant::now() + delay);
+            self.failures = self.failures.saturating_add(1);
         }
     }
 
@@ -670,7 +696,7 @@ impl Worker {
                     if is(&signal, "Response") && signal.header().path() == Some(&handle) {
                         let (code, results) = signal.body().deserialize()?;
                         if code > 1 {
-                            return Err(End::Failed(format!("The desktop refused {method}.")));
+                            return Err(End::Refused(format!("The desktop refused {method}.")));
                         }
                         return Ok((code, results));
                     }
@@ -939,7 +965,7 @@ impl Worker {
         match client.call(PATH, SHORTCUTS, "ConfigureShortcuts", &body) {
             Ok(_) => Ok(()),
             Err(error) => match End::from(error) {
-                End::Failed(why) => Err(HotkeyError::System(why)),
+                End::Failed(why) | End::Refused(why) => Err(HotkeyError::System(why)),
                 End::Stopped => Err(HotkeyError::Closed),
             },
         }

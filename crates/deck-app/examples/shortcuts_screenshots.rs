@@ -36,9 +36,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
 const SMALLEST: Size<Pixels> = size(px(820.0), px(1200.0));
 
-const NEEDS_GROUP: &str = "Reading keys and mouse buttons needs the \"input\" group. Run \"sudo \
-     usermod -aG input $USER\", then log out and in again. Every program you run can then read \
-     your keyboard.";
+/// Why macros and the keys of other programs cannot be recorded under Wayland.
+const NO_KEYBOARD: &str = "Watching the keyboard and mouse is not available on this Linux system: \
+                           only the desktop sees them, and it reports nothing but registered \
+                           shortcuts";
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -105,7 +106,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
     let shortcuts = &services.shortcuts;
     let voices = shortcuts.owner("voices");
     voices.register("robot", "Ctrl+Alt+R".parse()?, "Robot voice")?;
-    voices.register("talk", "Mouse4".parse()?, "Push to talk")?;
+    voices.register("talk", "Ctrl+Alt+T".parse()?, "Push to talk")?;
     let macros = shortcuts.owner("macros");
     macros.register("desk", "Ctrl+Alt+D".parse()?, "Macro: Tidy the desk")?;
     let bind = |id: &str, keys: &str| {
@@ -116,7 +117,10 @@ fn usual(studio: &mut Studio) -> Result<()> {
     bind("recorder.toggle", "Ctrl+F9")?;
     bind("microphone.toggle_mute", "Ctrl+Alt+M")?;
     bind("mixer.open", "Ctrl+Alt+X")?;
-    studio.headless.keys.report(|status| wayland(status, true));
+    // These do something in the windows of the application, which the rows say.
+    bind("soundboard.stop_all", "F2")?;
+    voices.register("robot", "Ctrl+N".parse()?, "Robot voice")?;
+    studio.headless.keys.report(wayland);
     let plain = |_: &Entity<ShortcutsPage>, _: &mut Window, _: &mut App| {};
 
     for problem in services.diagnostics.list() {
@@ -149,7 +153,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
     )?;
 
     studio.headless.keys.report(|status| {
-        wayland(status, false);
+        wayland(status);
         for binding in &mut status.bindings {
             match binding.id.as_str() {
                 "command:palette.toggle" => binding.state = BindingState::WaitingForUser,
@@ -188,6 +192,14 @@ fn usual(studio: &mut Studio) -> Result<()> {
             page.show_only_bound(true, cx);
             page.unfold(false, cx);
         });
+    })?;
+    studio.page("shortcuts-narrow-replaced", SMALLEST, |page, window, cx| {
+        page.update(cx, |page, cx| {
+            page.show_only_bound(true, cx);
+            page.unfold(false, cx);
+        });
+        window.press(rizzy_deck::mod_key!("f"), cx);
+        window.input("robot v", cx);
     })?;
     studio.diagnostics("diagnostics-narrow", SMALLEST)?;
     let mark = "recorder.mark";
@@ -231,7 +243,7 @@ fn usual(studio: &mut Studio) -> Result<()> {
     for problem in services.diagnostics.list() {
         services.diagnostics.clear(problem.service, &problem.key);
     }
-    studio.headless.keys.report(|status| wayland(status, true));
+    studio.headless.keys.report(wayland);
     studio.welcome("shortcuts-welcome", WINDOW)
 }
 
@@ -256,34 +268,16 @@ fn unavailable(studio: &mut Studio) -> Result<()> {
     studio.problem("startup-damaged", &damaged)
 }
 
-/// What a Wayland desktop reports, with or without access to the input devices.
-fn wayland(status: &mut HotkeyStatus, input: bool) {
-    let backend = |backend, available, message: &str| BackendStatus {
-        backend,
-        available,
-        message: message.into(),
-    };
-    status.backends = vec![
-        backend(
-            BackendKind::Portal,
-            true,
-            "Registers keys with the desktop.",
-        ),
-        backend(BackendKind::Evdev, input, NEEDS_GROUP),
-    ];
-    status.capture_problem = (!input).then(|| NEEDS_GROUP.to_owned());
+/// What a Wayland desktop reports.
+fn wayland(status: &mut HotkeyStatus) {
+    status.backends = vec![BackendStatus {
+        backend: BackendKind::Portal,
+        available: true,
+        message: "Registers keys with the desktop, which takes no mouse buttons.".into(),
+    }];
+    status.capture_problem = Some(NO_KEYBOARD.to_owned());
     for binding in &mut status.bindings {
-        let is_mouse = binding.shortcut.mouse().is_some();
-        binding.consumed = !is_mouse;
-        binding.backend = Some(if is_mouse {
-            BackendKind::Evdev
-        } else {
-            BackendKind::Portal
-        });
-        if is_mouse && !input {
-            binding.state = BindingState::Failed;
-            binding.attempts = failed(BackendKind::Evdev, NEEDS_GROUP);
-        }
+        binding.backend = Some(BackendKind::Portal);
     }
 }
 
@@ -426,7 +420,7 @@ impl Studio {
             }
             window.press("enter", cx);
         })?;
-        // Without access to the input devices the window records the keys itself.
+        // Under Wayland the window records the keys itself.
         if let Some(taken) = taken
             && !self.headless.services.shortcuts.can_capture()
         {

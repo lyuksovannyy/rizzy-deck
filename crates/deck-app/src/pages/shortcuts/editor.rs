@@ -3,10 +3,13 @@
 use super::guide::labeled;
 use super::health::{Note, Tone};
 use super::is_narrow;
+use crate::builtin_keys::{self, Replaced};
 use crate::pages::{self, PageEntry};
 use crate::services::{BindError, BindingId, OnConflict, Request, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, icon};
+use crate::ui::{
+    ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, replaced_note,
+};
 use deck_core::command::CommandId;
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -425,12 +428,14 @@ const LEAST_SENTENCE: f32 = 260.0;
 /// The number of characters from which a title may not fit.
 const LONG_TITLE: usize = 32;
 
-/// A row: what the keys do, what there is to say about them, and the controls. Where the controls
+/// A row: what the keys do, what there is to say about them, what they replace in this application,
+/// and the controls. Where the controls
 /// do not fit beside the text, they have a line of their own.
 pub(super) fn line(
     title: SharedString,
     description: SharedString,
     note: Option<Note>,
+    replaced: Option<Replaced>,
     controls: impl IntoElement,
     window: &Window,
     cx: &App,
@@ -447,7 +452,7 @@ pub(super) fn line(
         Some(note) if description.is_empty() && is_beside(&note) => (Some(note), None),
         other => (None, other),
     };
-    let is_wordy = !description.is_empty() || below.is_some();
+    let is_wordy = !description.is_empty() || below.is_some() || replaced.is_some();
     let plain = description.is_empty();
     let is_long = title.chars().count() > LONG_TITLE;
     let status = status.map(|note| {
@@ -499,7 +504,7 @@ pub(super) fn line(
                         })
                         .when(is_long, |this| {
                             let title = title.clone();
-                            this.tooltip(move |window, cx| {
+                            this.steady_tooltip(move |window, cx| {
                                 Tooltip::new(title.clone()).build(window, cx)
                             })
                         })
@@ -508,7 +513,8 @@ pub(super) fn line(
                 .when(!plain, |this| {
                     this.child(div().text_color(tokens.text_secondary).child(description))
                 })
-                .children(below.map(|below| said(below, cx))),
+                .children(below.map(|below| said(below, cx)))
+                .children(replaced.map(|replaced| replaced_note(replaced, cx))),
         )
         .child(
             div()
@@ -566,7 +572,7 @@ fn said(note: Note, cx: &App) -> impl Styled + IntoElement + use<> {
         })
         .child(div().min_w_0().child(SharedString::from(note.text)))
         .when(has_more, |this| {
-            this.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            this.steady_tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
         })
 }
 
@@ -592,6 +598,10 @@ impl Render for Editor {
         let note = note.filter(|_| self.conflict.is_none());
         let conflict = (self.conflict.as_ref()).map(|conflict| self.render_conflict(conflict, cx));
         let is_asking = conflict.is_some();
+        // Keys that are being chosen replace nothing yet.
+        let replaced = (!is_asking && !is_recording)
+            .then(|| builtin_keys::replaced_by(&BindingId::Command(self.command.clone()), cx))
+            .flatten();
         let controls = div()
             .flex()
             .items_center()
@@ -617,6 +627,7 @@ impl Render for Editor {
             self.title.clone(),
             self.description.clone(),
             note,
+            replaced,
             controls,
             window,
             cx,

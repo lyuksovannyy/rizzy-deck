@@ -38,14 +38,13 @@ use self::studio::Section;
 use self::undo::Gone;
 use self::widgets::{FocusRows, Titled as _};
 use super::Page;
-use crate::bridge;
-use crate::mod_key;
 use crate::services::{
     CameraScene, Diagnostic, DialogHold, Media, MediaSource, Request, ServiceError, ServiceId,
     Services,
 };
 use crate::theme::{ActiveTokens as _, text as size, u};
 use crate::ui::{EmptyState, PageScaffold, Removed, Unavailable};
+use crate::{bridge, builtin_keys};
 use deck_core::APP_NAME;
 use deck_core::command::CommandId;
 use deck_core::media::SourceId;
@@ -185,11 +184,11 @@ impl Page for RecorderPage {
 
     fn install(cx: &mut App) {
         cx.bind_keys([
-            KeyBinding::new(mod_key!("r"), ToggleRecording, Some("Recorder")),
-            KeyBinding::new(mod_key!("p"), TogglePause, Some("Recorder")),
-            KeyBinding::new(mod_key!("b"), SetMark, Some("Recorder")),
-            KeyBinding::new(mod_key!("d"), DuplicateItem, Some("Recorder")),
-            KeyBinding::new(mod_key!("z"), UndoRemoval, Some("Recorder")),
+            builtin_keys::TOGGLE_RECORDING.bind(ToggleRecording, Some("Recorder"), cx),
+            builtin_keys::TOGGLE_PAUSE.bind(TogglePause, Some("Recorder"), cx),
+            builtin_keys::SET_MARK.bind(SetMark, Some("Recorder"), cx),
+            builtin_keys::DUPLICATE_SOURCE.bind(DuplicateItem, Some("Recorder"), cx),
+            builtin_keys::UNDO_REMOVAL.bind(UndoRemoval, Some("Recorder"), cx),
         ]);
     }
 
