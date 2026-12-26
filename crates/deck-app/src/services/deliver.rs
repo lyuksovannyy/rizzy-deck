@@ -15,9 +15,9 @@
 //!
 //! Without permission to press keys the content is copied, and the user is told once.
 
+use super::input::{Focus, HAND_OVER, LOOK, LOOKS};
 use super::state::lock;
 use super::{Clipboard, Input, InputServiceError, Level, Notice, Notifier, Services, Shortcuts};
-use crate::shell::APP_ID;
 use deck_clipboard::backend::Backend;
 use deck_clipboard::content::Content;
 use deck_core::flume::{self, Sender};
@@ -35,12 +35,6 @@ use std::time::{Duration, Instant};
 /// How long to wait for the user to let go of the shortcut that asked for this. Its modifiers would
 /// make another shortcut of the one that pastes.
 const LET_GO: Duration = Duration::from_millis(1500);
-
-/// How long the desktop gets to give the focus back, at least.
-const HAND_OVER: Duration = Duration::from_millis(60);
-/// How often to look whether it has, and for how long.
-const LOOK: Duration = Duration::from_millis(20);
-const LOOKS: usize = 25;
 
 /// How long clipboard managers get to look at the new content before the paste shortcut, so that
 /// they are not mistaken for the application that pastes.
@@ -358,26 +352,16 @@ impl Courier {
     /// Waits until keys go to a window that is not ours, or for as long as that usually takes. False
     /// if they still go to ours.
     fn wait_for_focus(&self) -> bool {
-        // Not all watchers notice our windows without a frame, so the window that had the focus
-        // before may be the focused one all the time. That it has the keyboard again takes a moment
-        // even so.
         std::thread::sleep(HAND_OVER);
-        let mut is_ours = false;
+        let mut focus = self.input.focus();
         for _ in 0..LOOKS {
-            match self.input.focused_window() {
-                // Nobody can tell.
-                Err(_) => return true,
-                Ok(Some(window)) => {
-                    is_ours = window.pid == Some(std::process::id()) || window.app_id == APP_ID;
-                    if !is_ours {
-                        return true;
-                    }
-                }
-                Ok(None) => is_ours = false,
+            if focus.is_settled() {
+                break;
             }
             std::thread::sleep(LOOK);
+            focus = self.input.focus();
         }
-        !is_ours
+        focus != Focus::Ours
     }
 
     /// Presses the paste shortcut of the focused window, and waits until that is done.

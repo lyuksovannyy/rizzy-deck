@@ -3,6 +3,7 @@
 use super::diagnostics::Diagnostics;
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Factory, Lifecycle, Request, STOP_LIMIT};
+use crate::shell::APP_ID;
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector, Sender};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
@@ -68,6 +69,47 @@ pub enum InputServiceError {
 
 /// Copies a text without a focused window. [`InputError::Unsupported`] leaves it to the toolkit.
 pub type Copier = Arc<dyn Fn(&str) -> Result<(), InputError> + Send + Sync>;
+
+/// How long the desktop gets to give the focus to another window after one of ours has closed, at
+/// least. Not all watchers notice our windows without a frame, so the window that had the focus before
+/// may be the focused one all the time. That it has the keyboard again takes a moment even so.
+pub const HAND_OVER: Duration = Duration::from_millis(60);
+/// How often to look after that whether it has, and how many times.
+pub const LOOK: Duration = Duration::from_millis(20);
+pub const LOOKS: usize = 25;
+
+/// Whose window has the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// Keys go to this application.
+    Ours,
+    /// They go to another one.
+    Another,
+    /// No window has the focus.
+    Nobody,
+    /// This system does not tell.
+    Unknown,
+}
+
+impl Focus {
+    fn of(window: Result<Option<FocusedWindow>, ServiceError>) -> Self {
+        match window {
+            Ok(Some(window)) => {
+                match window.pid == Some(std::process::id()) || window.app_id == APP_ID {
+                    true => Self::Ours,
+                    false => Self::Another,
+                }
+            }
+            Ok(None) => Self::Nobody,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// Whether waiting for another window is over.
+    pub fn is_settled(self) -> bool {
+        matches!(self, Self::Another | Self::Unknown)
+    }
+}
 
 type Job = Box<dyn FnOnce(&mut dyn InputSimulator) + Send>;
 
@@ -332,6 +374,11 @@ impl Input {
         Ok(lock(&self.focused).clone())
     }
 
+    /// Whose window has the focus. Cheap.
+    pub fn focus(&self) -> Focus {
+        Focus::of(self.focused_window())
+    }
+
     fn remember(&self, window: Option<FocusedWindow>) {
         let now = Instant::now();
         let mut recent = lock(&self.recent);
@@ -409,5 +456,31 @@ pub(super) fn input_error(service: ServiceId, error: &InputError) -> ServiceErro
             ServiceError::unavailable(service, format!("no permission for {what}")).with_fix(fix)
         }
         other => ServiceError::unavailable(service, other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whose_window_has_the_focus() {
+        let window = |app_id: &str, pid| {
+            Ok(Some(FocusedWindow {
+                app_id: app_id.into(),
+                pid,
+                ..FocusedWindow::default()
+            }))
+        };
+        let me = std::process::id();
+        assert_eq!(Focus::of(window("kate", Some(me))), Focus::Ours);
+        assert_eq!(Focus::of(window(APP_ID, None)), Focus::Ours);
+        assert_eq!(Focus::of(window("kate", None)), Focus::Another);
+        assert_eq!(Focus::of(Ok(None)), Focus::Nobody);
+        let unknown = Focus::of(Err(ServiceError::Stopped(ServiceId::Input)));
+        assert_eq!(unknown, Focus::Unknown);
+        let settled = [Focus::Another, Focus::Unknown];
+        assert!(settled.iter().all(|focus| focus.is_settled()));
+        assert!(![Focus::Ours, Focus::Nobody].iter().any(|f| f.is_settled()));
     }
 }

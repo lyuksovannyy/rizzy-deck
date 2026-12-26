@@ -32,7 +32,7 @@ mod experimental;
 mod extensions;
 mod finder;
 pub mod headless;
-mod input;
+pub(crate) mod input;
 mod keybindings;
 mod lifecycle;
 mod macros;

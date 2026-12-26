@@ -13,6 +13,7 @@
 use super::{APP_ID, Shell, Slot, clipboard_window, emoji_window};
 use crate::palette::{After, PaletteEvent, PaletteView, SubView};
 use crate::services::Services;
+use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::system::{foreground, native_window};
 use crate::theme::{self, radius};
 use deck_ext::{ExtensionSurface, Target};
@@ -24,13 +25,6 @@ use std::time::Duration;
 const SIZE: (f32, f32) = (750.0, 480.0);
 /// The shadow that the Kit draws around client-decorated windows on Linux, inside the window.
 const SHADOW: f32 = if cfg!(target_os = "linux") { 20.0 } else { 0.0 };
-
-/// How long the desktop gets to give the focus back, at least.
-const HAND_OVER: Duration = Duration::from_millis(60);
-/// How often to look whether it has.
-const LOOK: Duration = Duration::from_millis(20);
-/// How often to look at most, so that a macro runs even if no other window ever gets the focus.
-const LOOKS: usize = 25;
 
 /// How long Windows gets to bring the palette to the front, before it is asked again.
 const FRONT: Duration = Duration::from_millis(80);
@@ -218,11 +212,9 @@ fn follow(after: After, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx| {
-        // Not all watchers notice the palette, so the window that had the focus before may be the
-        // focused one all the time. That it has the keyboard again takes a moment even so.
         cx.background_executor().timer(HAND_OVER).await;
         for _ in 0..LOOKS {
-            if cx.update(|cx| another_window_has_focus(cx)) {
+            if cx.update(|cx| Services::global(cx).input.focus().is_settled()) {
                 break;
             }
             cx.background_executor().timer(LOOK).await;
@@ -230,15 +222,6 @@ fn follow(after: After, cx: &mut App) {
         cx.update(|cx| after.run(cx));
     })
     .detach();
-}
-
-/// Whether keys go to a window that is not ours. True as well where nobody can tell.
-fn another_window_has_focus(cx: &App) -> bool {
-    match Services::global(cx).input.focused_window() {
-        Ok(Some(window)) => window.pid != Some(std::process::id()) && window.app_id != APP_ID,
-        Ok(None) => false,
-        Err(_) => true,
-    }
 }
 
 pub(super) fn close(window: WindowHandle<Root>, cx: &mut App) {
