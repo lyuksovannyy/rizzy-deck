@@ -38,7 +38,7 @@ pub struct MicRule {
 
 /// A microphone rule without a name in it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0:?} names no app; write \"discord\", \"!discord\", \"all\" or \"!all\"")]
+#[error("{0:?} names no app; write \"obs\", \"!obs\", \"all\" or \"!all\"")]
 pub struct ParseMicRuleError(pub String);
 
 impl FromStr for MicRule {

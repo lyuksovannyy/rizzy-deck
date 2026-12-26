@@ -123,11 +123,15 @@ impl Shared {
     }
 }
 
+/// Pictures that wait for the reader. With one, a reader that woke up a single picture late cost one.
+const WAITING: usize = 3;
+
 /// A running source. Dropping it stops the capture and releases the device or the portal session.
 ///
-/// Frames wait in a channel that holds one: whoever is slow gets the newest picture, never a queue
-/// of old ones. Screens send a frame only when something changes, still pictures send exactly one,
-/// so keep the last frame and go on showing it.
+/// Frames wait in a channel that holds a few: a reader that is held up for a moment misses none,
+/// and one that is slow gets the newest pictures, never a long queue of old ones. Screens send a frame
+/// only when something changes, still pictures send exactly one, so keep the last frame and go on
+/// showing it.
 ///
 /// The channel disconnects when the source ends by itself; [`Self::error`] then says why.
 pub struct CaptureStream {
@@ -527,7 +531,7 @@ pub(crate) fn spawn(
     options: &CaptureOptions,
     work: impl FnOnce(&mut Sink, &StopSignal) -> Result<(), CaptureError> + Send + 'static,
 ) -> Result<CaptureStream, CaptureError> {
-    let (tx, frames) = lossy_channel(1);
+    let (tx, frames) = lossy_channel(WAITING);
     let (stop, stop_rx) = flume::bounded(1);
     let (ready_tx, ready) = flume::bounded(1);
     let (done_tx, done) = flume::bounded::<()>(0);
@@ -637,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_consumers_get_the_newest_frame() {
+    fn slow_consumers_get_the_newest_frames() {
         let stream = spawn(Backend::Generator, &options(), |sink, stop| {
             for value in 0..10 {
                 let data = pixel(value);
@@ -649,11 +653,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let frame = stream.next_frame(Duration::from_secs(1)).unwrap();
-        assert_eq!(frame.data()[0], 9);
-        assert!(stream.frames().is_empty());
+        let waiting: Vec<u8> = stream.frames().drain().map(|it| it.data()[0]).collect();
+        assert_eq!(waiting, [7, 8, 9]);
         let info = stream.info();
-        assert_eq!((info.frames, info.skipped), (10, 9));
+        assert_eq!((info.frames, info.skipped), (10, 10 - WAITING as u64));
         assert_eq!(info.stage, Stage::Streaming);
         assert!(stream.is_running());
     }

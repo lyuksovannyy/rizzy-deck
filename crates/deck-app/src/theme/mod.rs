@@ -16,7 +16,7 @@ use deck_core::color::Rgb;
 use deck_core::settings::{Appearance, Theme as ThemeChoice};
 use deck_ext::HostTheme;
 use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, window_paddings};
 use gpui_kit::{
     App, Hsla, Pixels, Rems, Rgba, Size, Window, WindowAppearance, WindowBackgroundAppearance, px,
     size,
@@ -214,9 +214,19 @@ pub fn window_size(wanted: (f32, f32), cx: &App) -> Size<Pixels> {
     }
 }
 
-/// The width of the window in design pixels, for layouts that depend on the room there is.
+/// The width inside the frame of the window in design pixels, for layouts that depend on the room there
+/// is. On Linux the window is larger than what is seen of it: the shadow around it is a part of it.
 pub fn design_width(window: &Window) -> f32 {
-    window.viewport_size().width / u(1.0).to_pixels(window.rem_size())
+    let paddings = window_paddings(window);
+    let width = window.viewport_size().width - paddings.left - paddings.right;
+    width / u(1.0).to_pixels(window.rem_size())
+}
+
+/// The height inside the frame of the window in design pixels.
+pub fn design_height(window: &Window) -> f32 {
+    let paddings = window_paddings(window);
+    let height = window.viewport_size().height - paddings.top - paddings.bottom;
+    height / u(1.0).to_pixels(window.rem_size())
 }
 
 /// `length` in the pixels of this window, for code that computes with lengths.

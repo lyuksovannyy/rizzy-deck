@@ -37,22 +37,23 @@ impl BackendKind {
     pub const fn consumers(self) -> &'static str {
         match self {
             Self::V4l2Loopback => {
-                "every program that reads /dev/video*: Discord, Chromium and Electron programs, \
-                 Firefox, Zoom, OBS, ffmpeg. Flatpak programs need access to devices. Version 0.15 \
+                "every program that reads /dev/video*: Chromium and Electron programs, Firefox, \
+                 Zoom, OBS, ffmpeg. Flatpak programs need access to devices. Version 0.15 \
                  of the module serves one program at a time."
             }
             Self::PipeWire => {
                 "programs that take cameras from PipeWire or the desktop's camera portal: OBS, \
                  GNOME Camera, GStreamer, Firefox with media.webrtc.camera.allow-pipewire, \
-                 Chromium with its PipeWire camera flag. Discord and Zoom do not see it."
+                 Chromium with its PipeWire camera flag. Zoom and most Electron programs do not \
+                 see it."
             }
             Self::MediaFoundation => {
                 "every program that uses the Windows camera stack, through Media Foundation, \
                  DirectShow or WinRT."
             }
             Self::ObsCamera if cfg!(windows) => {
-                "programs that support DirectShow cameras: Discord, browsers, Zoom, Teams. The \
-                 Windows Camera app does not see it."
+                "programs that support DirectShow cameras: browsers, Zoom, Teams. The Windows \
+                 Camera app does not see it."
             }
             Self::MacCamera | Self::ObsCamera => "every program that uses the macOS camera stack.",
         }

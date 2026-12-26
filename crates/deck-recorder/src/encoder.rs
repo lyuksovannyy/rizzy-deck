@@ -433,6 +433,47 @@ fn parse_encoders(text: &str) -> HashSet<&str> {
         .collect()
 }
 
+/// The largest number up to `wanted` that works, if every smaller one does, too.
+fn most(wanted: usize, mut works: impl FnMut(usize) -> bool) -> usize {
+    // Nearly always all of them.
+    if wanted == 0 || works(wanted) {
+        return wanted;
+    }
+    let (mut good, mut bad) = (0, wanted);
+    while good + 1 < bad {
+        let middle = good.midpoint(bad);
+        match works(middle) {
+            true => good = middle,
+            false => bad = middle,
+        }
+    }
+    good
+}
+
+/// How many encoders of the graphics card a session may start.
+#[derive(Debug, Default)]
+pub(crate) struct Room {
+    /// So many were tried together.
+    proven: usize,
+    used: usize,
+}
+
+impl Room {
+    /// That there is room for so many was tried, or is taken for granted.
+    pub fn prove(&mut self, count: usize) {
+        self.proven = self.used + count;
+    }
+
+    /// Whether one more can be started; `probe` tries it if that is not known yet.
+    pub fn take(&mut self, probe: impl FnOnce() -> bool) -> bool {
+        if self.used >= self.proven && !probe() {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
 /// What the test encodes for a codec showed.
 #[derive(Debug, Clone)]
 struct Tested {
@@ -535,6 +576,17 @@ impl EncoderCatalog {
 
     /// Encodes a few frames. The error is what ffmpeg says.
     fn test(&self, encoder: &Encoder) -> Result<(), String> {
+        self.test_encode(encoder, 1).map_err(|error| {
+            log::info!("{encoder} is not usable: {error}");
+            match error {
+                RecorderError::Ffmpeg { message, .. } => message,
+                other => other.to_string(),
+            }
+        })
+    }
+
+    /// Encodes a few frames, as often as this at once.
+    fn test_encode(&self, encoder: &Encoder, times: usize) -> Result<(), RecorderError> {
         let video = RawVideo {
             width: 320,
             height: 240,
@@ -548,20 +600,27 @@ impl EncoderCatalog {
         }
         let mut args = encoder.device_args();
         args.extend(INPUT_ARGS.map(str::to_owned));
-        args.extend(["-map", "0:v"].map(str::to_owned));
-        args.extend(encoder.output_args(Quality::High, (320, 240), video.rate));
-        args.extend(["-f", "null", "-"].map(str::to_owned));
-        let limit = Duration::from_secs(20);
-        match self.ffmpeg.run("test encode", args, &input, limit) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                log::info!("{encoder} is not usable: {error}");
-                Err(match error {
-                    RecorderError::Ffmpeg { message, .. } => message,
-                    other => other.to_string(),
-                })
-            }
+        for _ in 0..times {
+            args.extend(["-map", "0:v"].map(str::to_owned));
+            args.extend(encoder.output_args(Quality::High, (320, 240), video.rate));
+            args.extend(["-f", "null", "-"].map(str::to_owned));
         }
+        let limit = Duration::from_secs(20);
+        self.ffmpeg.run("test encode", args, &input, limit)?;
+        Ok(())
+    }
+
+    /// How many of `wanted` more encoders like this one can run at the same time, by trying it.
+    /// Graphics drivers have a limit for all programs together: three to twelve on NVIDIA's cards for
+    /// players, depending on the version.
+    pub(crate) fn room(&self, encoder: &Encoder, wanted: usize) -> usize {
+        if encoder.backend == Backend::Software {
+            return wanted;
+        }
+        most(wanted, |count| {
+            let result = self.test_encode(encoder, count);
+            result.is_ok()
+        })
     }
 
     /// Why there is nothing for pictures of this size.
@@ -788,5 +847,25 @@ mod tests {
             .pick(VideoCodec::Hevc, EncoderPreference::Software, (32, 32))
             .unwrap();
         assert_eq!(picked[0].ffmpeg_name(), "libx264");
+    }
+
+    #[test]
+    fn a_driver_with_a_limit() {
+        for limit in 0..=12 {
+            let mut tries = 0;
+            let works = |count| {
+                tries += 1;
+                count <= limit
+            };
+            assert_eq!(most(9, works), limit.min(9));
+            assert!(tries <= 5, "{tries}");
+        }
+        let mut room = Room::default();
+        room.prove(2);
+        assert!(room.take(|| false) && room.take(|| false));
+        assert!(!room.take(|| false));
+        // Another program has ended meanwhile.
+        assert!(room.take(|| true));
+        assert!(!room.take(|| false));
     }
 }

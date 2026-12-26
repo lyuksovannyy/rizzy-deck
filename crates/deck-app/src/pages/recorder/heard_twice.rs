@@ -1,6 +1,6 @@
 //! What a recording has in its video twice, because two of its sounds have it.
 
-use crate::services::{Audio, DiscordChannels, DiscordPlace, Media};
+use crate::services::{DiscordChannels, DiscordPlace, Media, Services};
 use deck_recorder::AudioTrackSpec;
 
 /// The sounds that are in the video, as far as one may have what another has.
@@ -23,13 +23,23 @@ pub struct Program {
 
 impl Program {
     /// What is in the video of a recording with these tracks.
-    pub fn of(tracks: &[AudioTrackSpec], audio: &Audio) -> Self {
-        Self {
+    pub fn of(tracks: &[AudioTrackSpec], services: &Services) -> Self {
+        let audio = &services.audio;
+        let program = Self {
             desktop_has_mixer: audio.desktop_has_mixer(),
             stream_has_desktop: audio.has_desktop_channel(),
+            ..Self::from_tracks(tracks)
+        };
+        if !services.media.discord().is_offered() {
+            return Self {
+                discord: Vec::new(),
+                ..program
+            };
+        }
+        Self {
             place: audio.discord_place(),
             discord_in_stream: audio.discord_in_stream(),
-            ..Self::from_tracks(tracks)
+            ..program
         }
     }
 

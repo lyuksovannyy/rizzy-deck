@@ -4,18 +4,20 @@ use crate::commands::Bindings;
 use crate::disk;
 use crate::encoder::{Encoder, EncoderCatalog, VideoCodec};
 use crate::error::RecorderError;
-use crate::events::{Events, Phase, RecorderEvent, RecorderState, ReplayState};
+use crate::events::{Events, Phase, RecorderEvent, RecorderState, ReplayState, TrackState};
+use crate::feed::Feed;
 use crate::ffmpeg::Ffmpeg;
 use crate::hub::{SourceHub, SourceStatus};
 use crate::manifest::{CallInfo, CallType, ParticipantState, Roster};
-use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template, unix_ms};
+use crate::naming::{NameContext, create_unique_dir, ensure_id_folder, expand_template};
 use crate::pacing::FrameRate;
 use crate::program::{PreviewOptions, Program};
+use crate::rates::{FrameReport, Shortfall};
 use crate::ring::length_that_fits;
 use crate::scene::{CanvasSize, Scene, SceneCollection, SceneId, SourceSpec};
 use crate::session::{Destination, Saved, Session, SessionPlan, separate_streams};
 use crate::settings::{RecorderSettings, ReplayStorage};
-use crate::setup::{IsoSource, RecordingSetup};
+use crate::setup::{AudioTrackSpec, IsoSource, RecorderMode, RecordingSetup};
 use crate::source::SourceProvider;
 use deck_core::fs::{SetAside, set_aside};
 use deck_core::media::{MediaClock, SourceId, VideoRx};
@@ -24,7 +26,7 @@ use flume::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -117,8 +119,10 @@ enum Request {
     SaveReplay(Duration, Option<Duration>, ReplyTo<SavedRecording>),
     Settings(Box<RecorderSettings>),
     Setup(RecordingSetup),
+    Calls(bool),
     Call(Option<CallInfo>),
     People(Vec<ParticipantState>),
+    Matched(Vec<IsoSource>),
     SaveScenes,
     Encoders(VideoCodec, ReplyTo<Vec<Encoder>>),
     /// The thread with this number has done its work.
@@ -137,6 +141,8 @@ struct Shared {
     setup: Mutex<RecordingSetup>,
     settings: Mutex<RecorderSettings>,
     hub: SourceHub,
+    /// Those that have a scene of their own.
+    feeds: Mutex<Vec<Weak<Feed>>>,
     /// The running sessions. The recorder's thread can be busy starting something for seconds, and
     /// pausing, marking and stopping has to happen when it is asked for.
     recording: Mutex<Option<Arc<Session>>>,
@@ -146,6 +152,26 @@ struct Shared {
 }
 
 impl Shared {
+    /// Makes a feed show what it should, with the scenes as they are now.
+    fn follow_feed(&self, feed: &Feed) {
+        let fade = self.settings.lock().transition();
+        let scenes = self.scenes.lock().clone();
+        feed.follow(&scenes, &self.program, &self.hub, fade);
+    }
+
+    fn follow_feeds(&self) {
+        let mut feeds = self.feeds.lock();
+        feeds.retain(|feed| feed.strong_count() > 0);
+        let feeds: Vec<_> = {
+            let open = feeds.iter().filter_map(Weak::upgrade).collect();
+            drop(feeds);
+            open
+        };
+        for feed in feeds {
+            self.follow_feed(&feed);
+        }
+    }
+
     /// Sets a mark in what is running. The time is that in the recording, if there is one.
     fn mark(&self, at: Duration, label: Option<String>) -> Option<Duration> {
         let set = |session: &Mutex<Option<Arc<Session>>>| {
@@ -228,6 +254,7 @@ impl Recorder {
             setup: Mutex::new(setup.clone()),
             settings: Mutex::new(settings.clone()),
             hub: hub.clone(),
+            feeds: Mutex::default(),
             recording: Mutex::default(),
             replay: Mutex::default(),
             commands: Bindings::default(),
@@ -242,9 +269,11 @@ impl Recorder {
             settings,
             setup,
             catalog: None,
+            has_calls: true,
             call: None,
             roster: Roster::default(),
             people: Vec::new(),
+            matched: Vec::new(),
             recording: None,
             replay: None,
             finishing: Vec::new(),
@@ -369,9 +398,11 @@ impl RecorderHandle {
 
     /// Shows at once what was asked for, so that toggling twice in a row starts and stops.
     fn expect_phase(&self, phase: Phase) {
+        let mode = self.shared.setup.lock().mode;
         let mut state = self.shared.state.lock();
         if (state.phase == Phase::Idle) != (phase == Phase::Idle) {
             state.phase = phase;
+            state.mode = mode;
         }
     }
 
@@ -505,6 +536,12 @@ impl RecorderHandle {
         self.send(Request::Setup(setup));
     }
 
+    /// Says whether there can be calls at all, which is so without this. If not, no recording waits for
+    /// one, and what the setup has of people in calls is left out until there can be again.
+    pub fn set_calls(&self, has_calls: bool) {
+        self.send(Request::Calls(has_calls));
+    }
+
     /// Says which call is being recorded, for the folder and the manifest of the next recording.
     pub fn set_call(&self, call: Option<CallInfo>) {
         self.send(Request::Call(call));
@@ -513,6 +550,12 @@ impl RecorderHandle {
     /// Says who is in the call now and whether they are muted. Call it on every change.
     pub fn set_participants(&self, people: Vec<ParticipantState>) {
         self.send(Request::People(people));
+    }
+
+    /// Says what [`SplitSetup::rules`](crate::SplitSetup::rules) add to the sources of split mode now.
+    /// Call it on every change; a running recording gets what is new, and goes on with what is gone.
+    pub fn set_matched(&self, sources: Vec<IsoSource>) {
+        self.send(Request::Matched(sources));
     }
 
     /// All scenes.
@@ -541,6 +584,7 @@ impl RecorderHandle {
             Some(scene) => self.show(scene, None),
             None => self.send(Request::SaveScenes),
         }
+        self.shared.follow_feeds();
         self.sync_commands();
         Ok(())
     }
@@ -587,6 +631,54 @@ impl RecorderHandle {
     pub fn frames(&self, options: PreviewOptions) -> VideoRx {
         self.shared.program.subscribe(options)
     }
+
+    /// Like [`Self::frames`] for one scene, whichever is on: it is drawn beside the program, in its
+    /// own size and frame rate. `None` is the scene that is on. [`SceneFeed::set_scene`] changes that
+    /// while the receiver stays the same.
+    pub fn scene_frames(
+        &self,
+        scene: Option<SceneId>,
+        options: PreviewOptions,
+    ) -> (SceneFeed, VideoRx) {
+        let (feed, frames) = Feed::new(options, scene);
+        self.shared.feeds.lock().push(Arc::downgrade(&feed));
+        self.shared.follow_feed(&feed);
+        let feed = SceneFeed {
+            shared: self.shared.clone(),
+            feed,
+        };
+        (feed, frames)
+    }
+}
+
+/// Chooses the scene of the frames of [`RecorderHandle::scene_frames`]. They end when it is dropped.
+pub struct SceneFeed {
+    shared: Arc<Shared>,
+    feed: Arc<Feed>,
+}
+
+impl SceneFeed {
+    /// Shows another scene from now on, or with `None` the one that is on.
+    pub fn set_scene(&self, scene: Option<SceneId>) {
+        self.feed.want(scene);
+        self.shared.follow_feed(&self.feed);
+    }
+
+    /// The scene that was asked for; `None` for the one that is on.
+    pub fn scene(&self) -> Option<SceneId> {
+        Some(self.feed.wanted()?.0)
+    }
+
+    /// Whether the scene that was asked for does not exist, so that the one that is on is shown.
+    pub fn is_missing(&self) -> bool {
+        self.feed.wanted().is_some_and(|(_, exists)| !exists)
+    }
+}
+
+impl Drop for SceneFeed {
+    fn drop(&mut self) {
+        self.feed.close(&self.shared.program);
+    }
 }
 
 /// A session in use.
@@ -614,10 +706,14 @@ struct Control {
     setup: RecordingSetup,
     /// With the setting it was made for.
     catalog: Option<(String, EncoderCatalog)>,
+    /// Whether there can be calls at all.
+    has_calls: bool,
     call: Option<CallInfo>,
     roster: Roster,
     /// What can be recorded of the people in the call now.
     people: Vec<IsoSource>,
+    /// What the rules of split mode add now.
+    matched: Vec<IsoSource>,
     recording: Option<Running>,
     replay: Option<Running>,
     /// Threads that complete recordings and save replays.
@@ -735,6 +831,7 @@ impl Control {
             Request::SaveReplay(end, length, reply) => self.save_replay(end, length, reply),
             Request::Settings(settings) => self.set_settings(*settings),
             Request::Setup(setup) => self.set_setup(setup),
+            Request::Calls(has_calls) => self.has_calls = has_calls,
             Request::Call(call) => {
                 let running = self.recording.iter().filter(|running| running.sources);
                 for (running, call) in running.zip(&call) {
@@ -757,6 +854,12 @@ impl Control {
                     if self.sources() != before {
                         self.follow_sources();
                     }
+                }
+            }
+            Request::Matched(sources) => {
+                if self.matched != sources {
+                    self.matched = sources;
+                    self.follow_sources();
                 }
             }
             Request::SaveScenes => {
@@ -790,18 +893,47 @@ impl Control {
         }
     }
 
-    /// Everything with a file of its own: what is selected, and what the rule for the call adds.
-    fn sources(&self) -> Vec<IsoSource> {
-        self.setup.sources_with(&self.people)
+    /// Everything with a file of its own in this mode: what is selected, and what the rule for the
+    /// call adds.
+    fn sources_in(&self, mode: RecorderMode) -> Vec<IsoSource> {
+        let mut sources = self.setup.sources_in(mode, &self.people);
+        if mode == RecorderMode::Split && self.setup.split.rules.is_any() {
+            for source in &self.matched {
+                if !sources.iter().any(|other| other.same_media(source)) {
+                    sources.push(source.clone());
+                }
+            }
+        }
+        sources.retain(|source| self.has_calls || !source.is_of_call());
+        sources
     }
 
-    /// Makes what is running record [`Self::sources`].
+    /// The sound of the program, without that of people in calls while there can be none.
+    fn audio(&self) -> Vec<AudioTrackSpec> {
+        let mut audio = self.setup.audio.clone();
+        audio.retain(|track| self.has_calls || !track.is_of_call());
+        audio
+    }
+
+    /// Whether a recording that is started now may wait for people to come, or for what the rules of
+    /// split mode are about.
+    fn expects_people(&self) -> bool {
+        let is_split = self.setup.mode == RecorderMode::Split;
+        (is_split || self.has_calls) && self.setup.expects_people(self.setup.mode)
+    }
+
+    /// The same for what is started now.
+    fn sources(&self) -> Vec<IsoSource> {
+        self.sources_in(self.setup.mode)
+    }
+
+    /// Makes what is running record its [`Self::sources_in`]. It keeps the mode it began in.
     fn follow_sources(&self) {
-        let sources = self.sources();
         for running in self.recording.iter().chain(&self.replay) {
             if !running.sources {
                 continue;
             }
+            let sources = self.sources_in(running.session.mode());
             for (name, error) in running.session.set_sources(&sources) {
                 self.report(&format!("recording {name}"), Err(error));
             }
@@ -850,7 +982,9 @@ impl Control {
         program: bool,
         sources: bool,
     ) -> Result<SessionPlan, RecorderError> {
+        let mode = self.setup.mode;
         Ok(SessionPlan {
+            mode,
             destination,
             settings: self.settings.clone(),
             catalog: self.catalog()?,
@@ -858,17 +992,20 @@ impl Control {
             events: self.shared.events.clone(),
             call: self.call.clone(),
             program,
-            audio: self.setup.audio.clone(),
+            audio: self.audio(),
             sources: match sources {
                 true => self.sources(),
                 false => Vec::new(),
             },
-            expects_sources: sources && self.setup.call.is_any(),
-            rate: {
-                let scenes = self.shared.scenes.lock();
-                scenes
-                    .active_scene()
-                    .map_or(FrameRate::FPS_60, |scene| scene.fps)
+            expects_sources: sources && self.expects_people(),
+            rate: match mode {
+                RecorderMode::Split => self.setup.split.fps,
+                RecorderMode::Standard => {
+                    let scenes = self.shared.scenes.lock();
+                    scenes
+                        .active_scene()
+                        .map_or(FrameRate::FPS_60, |scene| scene.fps)
+                }
             },
         })
     }
@@ -887,19 +1024,15 @@ impl Control {
             Some(call) => call_folder(&output, call)?,
             None => output,
         };
-        let scene = self
-            .shared
-            .scenes
-            .lock()
-            .active_scene()
-            .map(|scene| scene.name.clone());
+        let scene = {
+            let scenes = self.shared.scenes.lock();
+            scenes.active_scene().map(|scene| scene.name.clone())
+        };
         let context = NameContext {
-            unix_ms: unix_ms(),
-            kind: kind.to_owned(),
-            scene: scene.unwrap_or_default(),
             title: title
                 .or_else(|| call.map(|call| call.channel_name.clone()))
                 .unwrap_or_default(),
+            ..NameContext::of(self.setup.mode, kind, scene.as_deref())
         };
         create_unique_dir(&parent.join(expand_template(template, &context)))
     }
@@ -909,10 +1042,16 @@ impl Control {
             return Err(RecorderError::AlreadyRecording);
         }
         self.publish_state(Some(Phase::Starting));
-        let program = options.program.unwrap_or(self.settings.record_program);
-        let sources = options.sources.unwrap_or(self.settings.record_sources);
+        let mode = self.setup.mode;
+        let (program, sources) = match mode {
+            RecorderMode::Split => (false, true),
+            RecorderMode::Standard => (
+                options.program.unwrap_or(self.settings.record_program),
+                options.sources.unwrap_or(self.settings.record_sources),
+            ),
+        };
         // It can also begin before the call does, and waits for it.
-        let has_sources = self.setup.call.is_any() || !self.sources().is_empty();
+        let has_sources = self.expects_people() || !self.sources().is_empty();
         if !program && (!sources || !has_sources) {
             return Err(RecorderError::NothingToRecord);
         }
@@ -1020,7 +1159,7 @@ impl Control {
             length: self.settings.replay_length().into(),
             folder,
         };
-        let sources = self.settings.replay_sources;
+        let sources = self.settings.replay_sources || self.setup.mode == RecorderMode::Split;
         let plan = self.plan(destination, self.replay_has_program(), sources)?;
         let session = Arc::new(Session::start(plan, &self.shared.program)?);
         *self.shared.replay.lock() = Some(session.clone());
@@ -1035,7 +1174,10 @@ impl Control {
 
     /// The program is also kept if there would be nothing else, as long as there is no call.
     fn replay_has_program(&self) -> bool {
-        let waits_for_people = self.setup.call.is_any() && self.call.is_some();
+        if self.setup.mode == RecorderMode::Split {
+            return false;
+        }
+        let waits_for_people = self.expects_people() && self.call.is_some();
         self.settings.record_program
             || !self.settings.replay_sources
             || (self.sources().is_empty() && !waits_for_people)
@@ -1139,7 +1281,11 @@ impl Control {
     }
 
     fn set_setup(&mut self, setup: RecordingSetup) {
-        let selected = |setup: &RecordingSetup| (setup.sources.clone(), setup.call);
+        let selected = |setup: &RecordingSetup| {
+            let sources = setup.sources_in(setup.mode, &[]);
+            (setup.mode, sources, setup.call)
+        };
+        let split_rate = self.setup.split.fps;
         let same_sources = selected(&self.setup) == selected(&setup);
         self.setup = setup;
         let result = save(&self.setup_file, |file| self.setup.save(file));
@@ -1151,15 +1297,20 @@ impl Control {
                 true => running.session.has_program(),
                 false => self.replay_has_program(),
             };
-            let mut streams = separate_streams(&self.setup.audio);
+            let mut streams = separate_streams(&self.audio());
             let mut now = running.session.separate_streams();
             streams.sort();
             now.sort();
-            running.session.has_program() != program || (program && streams != now)
+            running.session.mode() != self.setup.mode
+                || (self.setup.mode == RecorderMode::Split && split_rate != self.setup.split.fps)
+                || running.session.has_program() != program
+                || (program && streams != now)
         });
         let kept = self.replay.as_ref().filter(|_| !restart);
         for running in self.recording.iter().chain(kept) {
-            running.session.set_audio(&self.setup.audio);
+            if running.session.mode() == RecorderMode::Standard {
+                running.session.set_audio(&self.audio());
+            }
         }
         if restart {
             self.restart_replay();
@@ -1247,6 +1398,8 @@ impl Control {
             disk_free: self.disk_free,
             scene: Some(scene),
             render_time: self.shared.program.render_time(),
+            // That of one that is starting; one that runs has its own.
+            mode: self.setup.mode,
             ..RecorderState::default()
         };
         if let Some(Running { session, .. }) = &self.recording {
@@ -1255,6 +1408,9 @@ impl Control {
                 true => Phase::Paused,
                 false => Phase::Recording,
             };
+            state.mode = session.mode();
+            state.tracks = session.tracks(self.shared.program.source_rate());
+            state.frames = overall(&state.tracks);
             state.waits_for_call = session.is_waiting();
             state.elapsed = stats.elapsed;
             state.bytes_written = stats.bytes;
@@ -1303,6 +1459,26 @@ fn answer<T>(events: &Events, what: &str, result: Result<T, RecorderError>, repl
     }
     // Nobody has to wait for it.
     let _ = reply.send(result);
+}
+
+/// The frames of the program, which comes first, or else of the track that does worst.
+fn overall(tracks: &[TrackState]) -> Option<FrameReport> {
+    let program = tracks.iter().find(|track| track.source.is_none());
+    if let Some(frames) = program.and_then(|track| track.frames) {
+        return Some(frames);
+    }
+    let part = |report: &FrameReport| {
+        // One that loses frames is worse than one whose source is slow.
+        let loses = report.shortfall.is_some_and(Shortfall::loses_frames);
+        let rate = report.measured.unwrap_or(report.wanted);
+        (!loses, rate / report.wanted.max(1.0))
+    };
+    let worst = |a: &FrameReport, b: &FrameReport| {
+        let (a, b) = (part(a), part(b));
+        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+    };
+    let reports = tracks.iter().filter_map(|track| track.frames);
+    reports.min_by(worst)
 }
 
 /// Whether the replay buffer has to start again after a change.
@@ -1392,6 +1568,53 @@ mod tests {
         wait(true);
         wait(false);
         assert_eq!(handle.state().finishing, 0);
+    }
+
+    #[test]
+    fn a_recording_that_starts_has_its_mode_at_once() {
+        // Starting fails, but the states before are those of any other.
+        let (_dir, recorder) = recorder(|s| s.ffmpeg_path = "/nowhere/ffmpeg".into());
+        let handle = recorder.handle();
+        let mut setup = handle.setup();
+        setup.mode = RecorderMode::Split;
+        setup.split.rules.apps = true;
+        handle.set_setup(setup);
+        let events = handle.subscribe();
+        let reply = handle.start(StartOptions::default());
+        assert_eq!(handle.state().mode, RecorderMode::Split);
+        assert!(reply.wait().is_err());
+        let mut seen = 0;
+        for event in events.try_iter() {
+            if let RecorderEvent::State(state) = event {
+                assert_eq!(state.mode, RecorderMode::Split, "{:?}", state.phase);
+                seen += usize::from(state.phase == Phase::Starting);
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn without_calls_no_sound_of_one_is_recorded() {
+        let (_dir, recorder) = recorder(|_| {});
+        let handle = recorder.handle();
+        let mut setup = handle.setup();
+        setup.audio = vec![
+            AudioTrackSpec::new("mix:stream", "Stream"),
+            AudioTrackSpec::new("discord:7:voice", "ann"),
+        ];
+        handle.set_setup(setup.clone());
+        let recorded = |has_calls| {
+            handle.set_calls(has_calls);
+            let (tx, rx) = flume::bounded(1);
+            let run = move |control: &mut Control| {
+                let _ = tx.send(control.audio().len());
+            };
+            let _ = handle.shared.requests.send(Request::Try(Box::new(run)));
+            rx.recv().unwrap()
+        };
+        assert_eq!((recorded(true), recorded(false)), (2, 1));
+        // It is only left out, not forgotten.
+        assert_eq!(handle.setup(), setup);
     }
 
     #[test]

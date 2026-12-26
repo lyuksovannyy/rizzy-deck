@@ -9,7 +9,8 @@
 //!
 //! 1. [`Routing`]: the virtual devices, which the mixer plays into,
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
-//! 3. [`Media`]: the screens and Discord, then [`Recorder`], then [`VirtualCamera`],
+//! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
+//!    [`VirtualCamera`],
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Ai`] and [`Extensions`], then [`Radial`],
 //! 6. [`Shortcuts`], last, because the desktop is told of all of them at once.
@@ -22,6 +23,7 @@ mod audio;
 mod camera;
 mod diagnostics;
 mod discord_channels;
+mod experimental;
 mod extensions;
 mod finder;
 pub mod headless;
@@ -50,11 +52,13 @@ pub use audio::{
     MixMicrophone, Spectrum, TapStream, tap_id,
 };
 pub use camera::{
-    CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
+    CameraBackend, CameraError, CameraOutput, CameraScene, CameraSettings, CameraSink,
+    VirtualCamera,
 };
 pub(crate) use deck_core::text::sentence;
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
+pub use experimental::ExperimentalSettings;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
@@ -71,9 +75,9 @@ pub use media::{
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use radial::Radial;
-pub use recorder::{Recorder, ffmpeg_command};
+pub use recorder::{Recorder, ffmpeg_command, is_matched, split_source};
 pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
-pub use routing::{Routing, RoutingServiceError};
+pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
@@ -299,6 +303,10 @@ impl Services {
             *starting = Some(running);
         }
         register_microphone(self);
+        if self.settings.get::<ExperimentalSettings>().discord {
+            self.media.discord().offer();
+            self.register_section::<deck_sunbird::SunbirdSettings>();
+        }
         let this = self.clone();
         let spawned = spawn("services", move || {
             let _done = done;
@@ -328,6 +336,11 @@ impl Services {
             extensions,
             shortcuts,
         } = backends;
+        let has_discord = self.media.discord().is_offered();
+        let (discord, plugin) = (
+            discord.filter(|_| has_discord),
+            plugin.filter(|_| has_discord),
+        );
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
         }
@@ -563,7 +576,6 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CaptureSettings>();
         store.register::<deck_recorder::RecorderSettings>();
         store.register::<CameraSettings>();
-        store.register::<deck_sunbird::SunbirdSettings>();
         store.register::<InputSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();

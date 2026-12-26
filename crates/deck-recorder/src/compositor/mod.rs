@@ -4,7 +4,7 @@
 //! the canvas, as premultiplied BGRA. A layer is kept until its source has a new frame or the item
 //! changes, so a still image or a 30 fps camera in a 60 fps scene costs next to nothing. The layers
 //! are then blended from the bottom to the top, in bands of a few rows that fit in the cache, on a
-//! pool of a few threads.
+//! pool of a few threads. Recordings have one of their own; see [`Purpose`].
 //!
 //! `cargo run --release -p deck-recorder --example compositor_bench` prints the times; some are in
 //! the crate documentation.
@@ -31,21 +31,67 @@ use std::time::Duration;
 /// Rows a thread works on at a time.
 const BAND: usize = 24;
 
+/// What a picture is drawn for. Both have threads of their own, so that a preview or a virtual camera
+/// waits for the recording and never the other way around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Purpose {
+    /// Recordings and the replay buffer: a picture that is late is missing in the file.
+    #[default]
+    Recording,
+    /// Previews and virtual cameras: one that is late is left out, and nobody sees it later on.
+    Watching,
+}
+
 /// Half of the cores, as the encoder, the game and everything else want some as well.
-static POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
-    let cores = std::thread::available_parallelism().map_or(4, usize::from);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads((cores / 2).clamp(1, 8))
-        .thread_name(|n| format!("deck-render-{n}"))
+static RECORDING: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let threads = (cores() / 2).clamp(1, 8);
+    pool(rayon::ThreadPoolBuilder::new().num_threads(threads), "draw")
+});
+
+/// Fewer, and they only get what the others leave.
+static WATCHING: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let threads = (cores() / 4).clamp(1, 4);
+    let builder = rayon::ThreadPoolBuilder::new().num_threads(threads);
+    pool(builder.start_handler(|_| step_back()), "show")
+});
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(4, usize::from)
+}
+
+fn pool(builder: rayon::ThreadPoolBuilder, name: &'static str) -> Option<rayon::ThreadPool> {
+    builder
+        .thread_name(move |n| format!("deck-{name}-{n}"))
         .build()
         .inspect_err(|error| log::warn!("no render threads, drawing on one: {error}"))
         .ok()
-});
+}
+
+/// Gives this thread a lower priority than the others of the application. Elsewhere than on Linux it
+/// only has the smaller number of threads.
+fn step_back() {
+    #[cfg(target_os = "linux")]
+    {
+        // For Linux, "this process" is the thread that asks.
+        if let Err(error) = rustix::process::setpriority_process(None, 10) {
+            log::debug!("the threads for previews keep their priority: {error}");
+        }
+    }
+}
 
 /// Calls `work(first row, rows)` for all bands of a picture whose rows have `row_len` bytes.
-fn parallel_bands(out: &mut [u8], row_len: usize, work: impl Fn(usize, &mut [u8]) + Sync) {
+fn parallel_bands(
+    purpose: Purpose,
+    out: &mut [u8],
+    row_len: usize,
+    work: impl Fn(usize, &mut [u8]) + Sync,
+) {
     let bands = out.len() / row_len.max(1) / BAND;
-    match &*POOL {
+    let pool = match purpose {
+        Purpose::Recording => &*RECORDING,
+        Purpose::Watching => &*WATCHING,
+    };
+    match pool {
         Some(pool) if bands > 1 => pool.install(|| {
             out.par_chunks_mut(row_len * BAND)
                 .enumerate()
@@ -175,6 +221,8 @@ pub struct Compositor {
     cache: HashMap<ItemId, Cached>,
     pool: BufferPool,
     round: u64,
+    /// What it draws for now.
+    pub(crate) purpose: Purpose,
 }
 
 impl std::fmt::Debug for Compositor {
@@ -192,6 +240,14 @@ impl Compositor {
     /// A compositor.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// One whose pictures are only looked at.
+    pub(crate) fn for_watching() -> Self {
+        Self {
+            purpose: Purpose::Watching,
+            ..Self::default()
+        }
     }
 
     /// Draws `scene` as an opaque BGRA frame of `size`.
@@ -264,7 +320,7 @@ impl Compositor {
         let mut out = self.pool.take();
         out.resize(row_len * out_height, 0);
         let Rgb { r, g, b } = scene.background;
-        parallel_bands(&mut out, row_len, |first, band| {
+        parallel_bands(self.purpose, &mut out, row_len, |first, band| {
             for (i, row) in band.chunks_exact_mut(row_len).enumerate() {
                 draw_row(row, first + i, &layers, &inside, [b, g, r, 255]);
             }
@@ -296,7 +352,7 @@ impl Compositor {
             }) => data,
             _ => Vec::new(),
         };
-        let layer = make_layer(&frame, &placement, &mut recycled);
+        let layer = make_layer(self.purpose, &frame, &placement, &mut recycled);
         let cached = Cached {
             placement,
             frame,
@@ -319,7 +375,7 @@ impl Compositor {
         let row_len = b.stride();
         let mut out = self.pool.take();
         out.resize(row_len * b.height() as usize, 0);
-        parallel_bands(&mut out, row_len, |first, band| {
+        parallel_bands(self.purpose, &mut out, row_len, |first, band| {
             let range = first * row_len..first * row_len + band.len();
             let (a, b) = (&a.data()[range.clone()], &b.data()[range]);
             for ((out, a), b) in band.iter_mut().zip(a).zip(b) {
@@ -346,13 +402,13 @@ impl Compositor {
             clip: (0..width, 0..height),
         };
         let mut spare = self.pool.take();
-        let layer = make_layer(frame, &placement, &mut spare);
+        let layer = make_layer(self.purpose, frame, &placement, &mut spare);
         let layers: Vec<(&Layer, u32)> = layer.iter().map(|layer| (layer, 256)).collect();
         let row_len = width * 4;
         let mut out = self.pool.take();
         out.resize(row_len * height, 0);
         let Rgb { r, g, b } = background;
-        parallel_bands(&mut out, row_len, |first, band| {
+        parallel_bands(self.purpose, &mut out, row_len, |first, band| {
             for (i, row) in band.chunks_exact_mut(row_len).enumerate() {
                 let inside = (0..width, 0..height);
                 draw_row(row, first + i, &layers, &inside, [b, g, r, 255]);
@@ -444,7 +500,12 @@ fn blend_row(dest: &mut [u8], source: &[u8], opacity: u32) {
 }
 
 /// `buffer` is taken if the pixels have to be made.
-fn make_layer(frame: &VideoFrame, place: &Placement, buffer: &mut Vec<u8>) -> Option<Layer> {
+fn make_layer(
+    purpose: Purpose,
+    frame: &VideoFrame,
+    place: &Placement,
+    buffer: &mut Vec<u8>,
+) -> Option<Layer> {
     let (source_width, source_height) = (frame.width() as usize, frame.height() as usize);
     let side = |from: f32, to: f32, len: usize| {
         let cut = |part: f32| f64::from(if part.is_finite() { part } else { 0.0 }).clamp(0.0, 1.0);
@@ -543,7 +604,7 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: &mut Vec<u8>) -> Op
     );
 
     let has_alpha = matches!(frame.format(), PixelFormat::Bgra8 | PixelFormat::Rgba8);
-    let (data, stride) = yuv::to_bgra(frame);
+    let (data, stride) = yuv::to_bgra(purpose, frame);
     let radius = place
         .radius
         .min(dest_width.min(dest_height) as f64 / 2.0)
@@ -565,10 +626,10 @@ fn make_layer(frame: &VideoFrame, place: &Placement, buffer: &mut Vec<u8>) -> Op
             width: source_width,
         };
         let mut scaled = std::mem::take(buffer);
-        resize::resize(picture, &across, &down, &mut scaled);
+        resize::resize(purpose, picture, &across, &down, &mut scaled);
         if turned {
             let mut upright = Vec::new();
-            resize::transpose(&scaled, across.len(), &mut upright);
+            resize::transpose(purpose, &scaled, across.len(), &mut upright);
             scaled = upright;
         }
         if radius >= 0.5 {

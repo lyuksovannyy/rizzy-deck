@@ -348,7 +348,9 @@ impl Render for Welcome {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens().clone();
         let line = || div().h(px(1.0)).mx(u(ROW_INSET)).bg(tokens.separator);
+        let has_discord = Services::global(cx).media.discord().is_offered();
         let features = (FEATURES.iter())
+            .filter(|feature| feature.id != "discord" || has_discord)
             .map(|feature| feature_row(feature, state(feature, &self.reports), cx));
         let features: Vec<_> = features.collect();
         // What the list above does not tell, such as that no shortcut works.

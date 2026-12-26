@@ -219,7 +219,11 @@ impl Channels {
         if !discord::is_channel_key(key) {
             return source_name(channel, route, mixer);
         }
-        let sources = self.services.media.discord().sources();
+        let discord = self.services.media.discord();
+        if !discord.is_offered() {
+            return "Not available".into();
+        }
+        let sources = discord.sources();
         let here = sources.iter().any(|source| source.info.id.as_str() == key);
         match here {
             true => "Discord".into(),
@@ -307,7 +311,7 @@ impl Channels {
         if self.add_channel(channel, cx) {
             let recorder = self.services.recorder.handle();
             let is_twice = recorder.is_ok_and(|recorder| {
-                heard_twice::Program::of(&recorder.setup().audio, &self.services.audio)
+                heard_twice::Program::of(&recorder.setup().audio, &self.services)
                     .has_call_beside_stream()
             });
             let twice = match is_twice {
@@ -430,6 +434,9 @@ impl Channels {
                         });
                     }),
             );
+        }
+        if !this.read(cx).services.media.discord().is_offered() {
+            return menu;
         }
         Self::discord_entries(this, menu.separator().label("Discord"), cx)
     }

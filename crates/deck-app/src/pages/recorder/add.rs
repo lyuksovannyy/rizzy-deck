@@ -10,7 +10,7 @@ use super::widgets::{
     Lead, Row, Tone, commands, copy_button, hint, icon_button, line, list_focus, note, reveal,
 };
 use super::{RecorderPage, Tab, View};
-use crate::services::{Media, MediaSource, PluginState, Request, Services};
+use crate::services::{Audio, Media, MediaSource, PluginState, Request, Services};
 use crate::system::permissions;
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{SectionHeader, icon, step};
@@ -323,8 +323,10 @@ impl RecorderPage {
             }
             lines.extend(entries);
         }
-        lines.push(Line::Title("Discord"));
-        self.add_people(&mut lines, cx);
+        if self.media().discord().is_offered() {
+            lines.push(Line::Title("Discord"));
+            self.add_people(&mut lines, cx);
+        }
         lines.push(Line::Title("Other"));
         let text = SourceSpec::Text(TextSource {
             text: "Text".into(),
@@ -364,7 +366,7 @@ impl RecorderPage {
     }
 
     /// How to get the screens and windows that macOS keeps from us.
-    fn render_screen_permission(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_screen_permission(&self, cx: &mut Context<Self>) -> AnyElement {
         let allow = Button::new("allow-screens")
             .primary()
             .small()
@@ -474,9 +476,11 @@ impl RecorderPage {
         let has = |id: &SourceId| self.setup.audio.iter().any(|track| track.source_id == *id);
         let free: Vec<_> = (self.listed.iter())
             .filter(|source| source.audio && !has(&source.info.id))
+            // These would be heard twice beside the mixer.
+            .filter(|source| !Audio::is_apart(&source.info.id))
             .cloned()
             .collect();
-        let program = Program::of(&self.setup.audio, &self.services.audio);
+        let program = Program::of(&self.setup.audio, &self.services);
         let mut lines = Vec::new();
         for source in &free {
             let info = &source.info;
@@ -509,6 +513,9 @@ impl RecorderPage {
         if lines.len() == before {
             let text = "Every mix and channel of the mixer is in the recording.";
             lines.push(Line::Note(hint(text, cx)));
+        }
+        if !self.media().discord().is_offered() {
+            return lines;
         }
         lines.push(Line::Title("Discord"));
         if let Some(explanation) = self.render_discord_problem(cx) {
@@ -560,8 +567,13 @@ impl RecorderPage {
         lines
     }
 
+    /// Whether something of a call can be recorded, as far as anybody can tell.
+    pub(super) fn has_calls(&self) -> bool {
+        self.media().discord().is_offered() && !self.is_tap_unsupported()
+    }
+
     /// Whether the plugin runs where it can tell who is in a call, and nothing more.
-    pub(super) fn is_tap_unsupported(&self) -> bool {
+    fn is_tap_unsupported(&self) -> bool {
         let tap = self.media().discord().tap();
         tap.is_ok_and(|tap| tap.state == TapState::Unsupported)
     }
@@ -781,10 +793,11 @@ impl RecorderPage {
     /// Whether the open list is about sound.
     pub(super) fn is_adding(&self) -> bool {
         self.view == View::Studio
+            && !self.is_split()
             && match self.tab {
                 Tab::Sources => self.adding,
                 Tab::Audio => self.audio.adding,
-                Tab::Output | Tab::Properties => false,
+                Tab::Output | Tab::Properties | Tab::Choose => false,
             }
     }
 }

@@ -897,6 +897,7 @@ impl Apps {
             DeckDevice::Stream => "device-stream".into(),
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "device-microphone".into(),
             DeckDevice::Desktop
+            | DeckDevice::App(_)
             | DeckDevice::Silence
             | DeckDevice::Route(_)
             | DeckDevice::RouteMicrophone(_) => "device-other".into(),
@@ -939,6 +940,7 @@ impl Apps {
             DeckDevice::Stream => "radio",
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "mic",
             DeckDevice::Desktop => "monitor",
+            DeckDevice::App(_) => "app-window",
             DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => "route",
         };
         let device_picker = (wanted && !can_create).then(|| self.device_picker(device, cx));
@@ -986,7 +988,7 @@ impl Apps {
             DeckDevice::Microphone
             | DeckDevice::MicrophoneFeed
             | DeckDevice::RouteMicrophone(_) => capabilities.virtual_sources,
-            DeckDevice::Stream | DeckDevice::Desktop => {
+            DeckDevice::Stream | DeckDevice::Desktop | DeckDevice::App(_) => {
                 capabilities.virtual_sinks && !capabilities.private_sinks
             }
             DeckDevice::Channel(_) | DeckDevice::Silence | DeckDevice::Route(_) => {
@@ -1136,7 +1138,7 @@ impl Apps {
             DeckDevice::Stream => self.config.stream_device,
             DeckDevice::Microphone | DeckDevice::MicrophoneFeed => self.config.microphone_device,
             // It comes and goes by itself.
-            DeckDevice::Desktop => false,
+            DeckDevice::Desktop | DeckDevice::App(_) => false,
             // The view of the routes has those.
             DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => false,
         }
@@ -1217,7 +1219,7 @@ impl Apps {
         rows.push(self.render_device(
             &DeckDevice::Microphone,
             format!("{prefix} Microphone"),
-            "Choose it as the microphone in Discord or a game",
+            "Choose it as the microphone in a call or a game",
             self.config.microphone_device,
             cx,
         ));
@@ -1287,6 +1289,7 @@ fn name_in(config: &RoutingConfig, graph: &Graph, device: &DeviceRef) -> SharedS
         DeviceRef::Stream => format!("{prefix} Stream").into(),
         DeviceRef::Microphone => format!("{prefix} Microphone").into(),
         DeviceRef::Desktop => format!("{prefix} Desktop Audio").into(),
+        DeviceRef::App(name) => format!("{prefix}: only {name}").into(),
         DeviceRef::Device(name) => match graph.node_by_name(name) {
             Some(node) => node.label().to_owned().into(),
             None => format!("{name} (not connected)").into(),
@@ -1399,6 +1402,7 @@ fn use_device(
             config.microphone_source = source;
         }
         DeckDevice::Desktop
+        | DeckDevice::App(_)
         | DeckDevice::Silence
         | DeckDevice::Route(_)
         | DeckDevice::RouteMicrophone(_) => {}

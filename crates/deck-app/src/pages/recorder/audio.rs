@@ -33,14 +33,25 @@ pub struct AudioPanel {
 }
 
 impl RecorderPage {
+    /// The sound of the recording that can be there: that of a call only while there can be calls.
+    fn tracks(&self) -> Vec<AudioTrackSpec> {
+        let is_offered = self.media().discord().is_offered();
+        let mut tracks = self.setup.audio.clone();
+        tracks.retain(|track| is_offered || !track.is_of_call());
+        tracks
+    }
+
     /// Listens to the tracks while they are on the screen.
     pub(super) fn follow_meters(&mut self, cx: &mut Context<Self>) {
-        let is_seen = self.is_shown && self.view == View::Studio && self.tab == Tab::Audio;
+        let is_seen = self.is_shown
+            && self.view == View::Studio
+            && self.tab == Tab::Audio
+            && !self.is_split();
         if !is_seen || self.recorder.is_err() {
             self.audio.meters.clear();
             return;
         }
-        let tracks = self.setup.audio.clone();
+        let tracks = self.tracks();
         let is_there = |id: &SourceId| tracks.iter().any(|track| track.source_id == *id);
         self.audio.meters.retain(|id, _| is_there(id));
         self.audio.volumes.retain(|id, _| is_there(id));
@@ -124,7 +135,7 @@ impl RecorderPage {
         if self.audio.adding {
             return self.render_adder(window, cx);
         }
-        let tracks = self.setup.audio.clone();
+        let tracks = self.tracks();
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, track) in tracks.iter().enumerate() {
             if index > 0 {
@@ -135,12 +146,17 @@ impl RecorderPage {
         }
         if rows.is_empty() {
             rows.push(hint(
-                "The recording has no sound. Add the sound of the desktop, a channel of the mixer, \
-                 or a voice of a call.",
+                if self.has_calls() {
+                    "The recording has no sound. Add the sound of the desktop, a channel of the \
+                     mixer, or a voice of a call."
+                } else {
+                    "The recording has no sound. Add the sound of the desktop or a channel of the \
+                     mixer."
+                },
                 cx,
             ));
         }
-        let program = Program::of(&tracks, &self.services.audio);
+        let program = Program::of(&tracks, &self.services);
         rows.extend(
             program
                 .warnings()
@@ -303,7 +319,7 @@ impl RecorderPage {
         self.audio.must_show = true;
         // Discord plays everybody, so the video would have them twice.
         let is_heard = DiscordChannels::is_played(id.as_str())
-            && Program::of(&self.setup.audio, &self.services.audio).has_call();
+            && Program::of(&self.setup.audio, &self.services).has_call();
         self.edit_setup(
             |setup| {
                 if !setup.audio.iter().any(|track| track.source_id == id) {

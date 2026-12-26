@@ -82,6 +82,10 @@ pub struct RoutingConfig {
     /// records the desktop. Not a setting: it exists while somebody records from it.
     #[serde(skip)]
     pub desktop_device: bool,
+    /// Applications whose sound is wanted apart, by name: each gets a sink with a copy of what it
+    /// plays, wherever that goes. Not a setting: whoever records them asks for it.
+    #[serde(skip)]
+    pub app_devices: Vec<String>,
     /// The default output while Rizzy Deck runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_sink: Option<DeviceRef>,
@@ -136,6 +140,7 @@ impl Default for RoutingConfig {
             routes: Vec::new(),
             mixer_paths: Vec::new(),
             desktop_device: false,
+            app_devices: Vec::new(),
             default_sink: None,
             default_source: None,
             restore_defaults: true,
@@ -172,6 +177,8 @@ pub enum DeckDevice {
     Route(String),
     /// The source that an [`AudioRoute`] is heard from, by the name or the application it is for.
     RouteMicrophone(String),
+    /// The sink with what one application plays, by its name; see [`RoutingConfig::app_devices`].
+    App(String),
 }
 
 impl DeckDevice {
@@ -183,6 +190,7 @@ impl DeckDevice {
             Self::Stream => DeviceRef::Stream,
             Self::MicrophoneFeed | Self::Microphone => DeviceRef::Microphone,
             Self::Desktop => DeviceRef::Desktop,
+            Self::App(name) => DeviceRef::App(name.clone()),
             Self::Silence | Self::Route(_) | Self::RouteMicrophone(_) => return None,
         })
     }
@@ -247,6 +255,20 @@ impl RoutingConfig {
             let spec = DeviceSpec::stereo(name, description, Direction::Playback);
             specs.push((DeckDevice::Desktop, spec));
         }
+        for app in &self.app_devices {
+            // Two names may differ only in what a node cannot be called.
+            let id = node_name_part(app);
+            let name = (1..)
+                .map(|n| match n {
+                    1 => format!("{namespace}.app.{id}"),
+                    n => format!("{namespace}.app.{id}.{n}"),
+                })
+                .find(|name| !specs.iter().any(|(_, spec)| spec.name == *name))
+                .unwrap_or_default();
+            let spec =
+                DeviceSpec::stereo(name, format!("{prefix}: only {app}"), Direction::Playback);
+            specs.push((DeckDevice::App(app.clone()), spec));
+        }
         self.route_specs(&namespace, prefix, &mut specs);
         specs
     }
@@ -273,6 +295,12 @@ impl RoutingConfig {
         if self.desktop_device {
             rules.push(RoutingRule::playback("*", DeviceRef::Desktop).copying());
         }
+        let apps = self.app_devices.iter();
+        rules.extend(
+            apps.map(|app| {
+                RoutingRule::playback(app.as_str(), DeviceRef::App(app.clone())).copying()
+            }),
+        );
         rules
     }
 
@@ -389,7 +417,7 @@ impl Section for RoutingConfig {
             .with_description(
                 "Calls and games hear your effects and the soundboard with nothing to set up.",
             )
-            .with_keywords(["default", "input", "call", "discord", "soundboard"]),
+            .with_keywords(["default", "input", "call", "voice chat", "soundboard"]),
             toggle(
                 "follow_system_microphone",
                 "Follow the microphone of the system",
@@ -407,7 +435,7 @@ impl Section for RoutingConfig {
                 "Applications that were set to your own microphone hear Rizzy Deck instead, until \
                  it quits.",
             )
-            .with_keywords(["pinned", "discord", "obs"]),
+            .with_keywords(["pinned", "voice chat", "obs"]),
             toggle("sounds_only", "System microphone with sounds only")
                 .with_description(
                     "Rizzy Deck Microphone is the system microphone also when the mixer sends no \

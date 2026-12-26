@@ -67,6 +67,8 @@ pub enum DeviceRef {
     Microphone,
     /// The deck's copy of what plays outside its channels.
     Desktop,
+    /// The deck's copy of what one application plays, by the application's name.
+    App(String),
     /// Any device, by name or description.
     Device(String),
 }
@@ -79,6 +81,7 @@ impl fmt::Display for DeviceRef {
             Self::Stream => f.write_str("stream"),
             Self::Microphone => f.write_str("microphone"),
             Self::Desktop => f.write_str("desktop"),
+            Self::App(name) => write!(f, "app:{name}"),
             Self::Device(name) => write!(f, "device:{name}"),
         }
     }
@@ -95,6 +98,7 @@ impl FromStr for DeviceRef {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Ok(match text.split_once(':') {
             Some(("channel", id)) if !id.is_empty() => Self::Channel(id.to_owned()),
+            Some(("app", name)) if !name.is_empty() => Self::App(name.to_owned()),
             Some(("device", name)) if !name.is_empty() => Self::Device(name.to_owned()),
             None if text == "default" => Self::Default,
             None if text == "stream" => Self::Stream,

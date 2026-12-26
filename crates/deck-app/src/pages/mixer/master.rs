@@ -331,7 +331,7 @@ impl Master {
             MixId::Monitor => "What you hear",
             MixId::Stream => "What your stream and recordings get",
             MixId::Microphone => {
-                "What others hear through the virtual microphone, in Discord or a game"
+                "What others hear through the virtual microphone, in a call or a game"
             }
         };
         div()

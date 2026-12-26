@@ -18,11 +18,6 @@ start it.
 | Cameras as sources, on the N editions only | The Media Feature Pack: Settings > System > Optional features | Displays and windows can be captured, cameras cannot |
 | AI through a command-line tool | That tool, such as `claude` or `codex` | The HTTP providers work |
 
-Not possible on Windows so far: the voices, cameras and streams of a Discord call one by one, as the plugin
-reads them from Discord's Linux build. Who is in the call is shown. Who is speaking is not, because that is
-worked out from the same sound. For the rest, capture Discord's window, and add "The whole call" to the
-mixer and that channel to the recording.
-
 ## Sound of the computer
 
 A new mixer has a "Desktop" channel. It records what programs play on any device, except for the deck

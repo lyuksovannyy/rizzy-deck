@@ -1,6 +1,7 @@
 //! The virtual camera, which other programs see as a webcam.
 //!
-//! It shows the program of the recorder: `vcam.start`, `vcam.stop` and `vcam.toggle` are commands,
+//! It shows the program of the recorder, or one scene that is set in [`CameraSettings::scene`],
+//! whichever is recorded: `vcam.start`, `vcam.stop` and `vcam.toggle` are commands,
 //! and [`VirtualCamera::start_with`] takes any other picture. The camera itself comes from a
 //! [`CameraBackend`], so that tests need no device.
 
@@ -11,8 +12,10 @@ use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry, category};
 use deck_core::flume::{self, Receiver, Selector};
 use deck_core::media::{VideoFrame, VideoRx};
-use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsChange, SettingsStore};
-use deck_recorder::{CanvasSize, FrameRate, PreviewOptions};
+use deck_core::settings::{
+    Section, SettingDescriptor, SettingKind, SettingsChange, SettingsError, SettingsStore,
+};
+use deck_recorder::{CanvasSize, FrameRate, PreviewOptions, SceneFeed, SceneId};
 use deck_vcam::{
     BackendInfo, Fit, VcamConfig, VcamError, VcamEvent, VcamStatus, VirtualCamera as Device,
 };
@@ -37,6 +40,21 @@ pub struct CameraSettings {
     pub fps: u32,
     /// How a picture of another shape is fitted in.
     pub fit: Fit,
+    /// The id of the scene to show. Empty for the one that is on in the recorder. A change counts at
+    /// once and does not restart the camera. [`VirtualCamera::scene`] says what is shown. It is chosen
+    /// on the Recorder page and not among the settings, where it would be an id.
+    pub scene: String,
+}
+
+/// What the camera shows, from [`VirtualCamera::scene`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CameraScene {
+    /// The scene that is on in the recorder, whichever that is.
+    Active,
+    /// This one, whatever the recorder does.
+    Own(SceneId),
+    /// The scene that was chosen is gone, so the one that is on is shown.
+    Missing(SceneId),
 }
 
 impl Default for CameraSettings {
@@ -49,11 +67,17 @@ impl Default for CameraSettings {
             height: config.height,
             fps: config.fps,
             fit: config.fit,
+            scene: String::new(),
         }
     }
 }
 
 impl CameraSettings {
+    /// The scene that is chosen; `None` for the one that is on.
+    fn own_scene(&self) -> Option<SceneId> {
+        (!self.scene.is_empty()).then(|| SceneId::new(self.scene.as_str()))
+    }
+
     fn config(&self) -> VcamConfig {
         VcamConfig {
             name: self.name.clone(),
@@ -179,8 +203,9 @@ const SETTLE: Duration = Duration::from_millis(800);
 struct Running {
     /// What it was opened with.
     config: VcamConfig,
-    /// It shows the program of the recorder, and so can be started again.
-    is_program: bool,
+    /// Chooses the scene of the recorder it shows. `None` if it has another picture, which cannot be
+    /// started again.
+    feed: Option<SceneFeed>,
     device: Mutex<Option<Box<dyn CameraOutput>>>,
     /// Dropped to end the thread that feeds it.
     quit: Mutex<Option<flume::Sender<()>>>,
@@ -317,7 +342,10 @@ impl VirtualCamera {
             };
             match next {
                 Some(Next::End) => return,
-                Some(Next::Changed) => changed_at = Some(Instant::now()),
+                Some(Next::Changed) => {
+                    changed_at = Some(Instant::now());
+                    self.follow_scene();
+                }
                 Some(Next::Other) => {}
                 None => {
                     changed_at = None;
@@ -331,11 +359,46 @@ impl VirtualCamera {
         }
     }
 
+    /// Shows the scene that is chosen now, if the camera is on.
+    fn follow_scene(&self) {
+        let wanted = self.0.settings.get::<CameraSettings>().own_scene();
+        if let Ok(running) = self.0.slot.get()
+            && let Some(feed) = &running.feed
+            && feed.scene() != wanted
+        {
+            feed.set_scene(wanted);
+        }
+        self.0.changes.publish(());
+    }
+
+    /// The scene the camera shows, or would show if it was on.
+    pub fn scene(&self) -> CameraScene {
+        let Some(id) = self.0.settings.get::<CameraSettings>().own_scene() else {
+            return CameraScene::Active;
+        };
+        let exists = self.0.recorder.handle().is_ok_and(|recorder| {
+            let scenes = recorder.scenes();
+            scenes.scenes.iter().any(|scene| scene.id == id)
+        });
+        match exists {
+            true => CameraScene::Own(id),
+            false => CameraScene::Missing(id),
+        }
+    }
+
+    /// Chooses the scene the camera shows, at once and for later; `None` for the one that is on in the
+    /// recorder.
+    pub fn set_scene(&self, scene: Option<&SceneId>) -> Result<(), SettingsError> {
+        self.0.settings.update::<CameraSettings>(|camera| {
+            camera.scene = scene.map(|id| id.as_str().to_owned()).unwrap_or_default();
+        })
+    }
+
     /// Whether it is on with other settings than there are now.
     fn is_outdated(&self) -> bool {
         let wanted = self.0.settings.get::<CameraSettings>().config();
         let running = self.0.slot.get();
-        running.is_ok_and(|running| running.is_program && running.config != wanted)
+        running.is_ok_and(|running| running.feed.is_some() && running.config != wanted)
     }
 
     /// What makes the camera, or why the service cannot turn one on.
@@ -359,23 +422,24 @@ impl VirtualCamera {
         self.backend()?;
         let recorder = self.0.recorder.handle()?;
         let settings: CameraSettings = self.0.settings.get();
-        let frames = recorder.frames(PreviewOptions {
+        let options = PreviewOptions {
             max_size: Some(CanvasSize::new(settings.width, settings.height)),
             max_fps: Some(FrameRate::whole(settings.fps.max(1))),
-        });
-        self.open(frames, &settings, true)
+        };
+        let (feed, frames) = recorder.scene_frames(settings.own_scene(), options);
+        self.open(frames, &settings, Some(feed))
     }
 
     /// Turns it on with this picture, or changes to it. Blocks for up to 5 s.
     pub fn start_with(&self, frames: VideoRx) -> Result<(), CameraError> {
-        self.open(frames, &self.0.settings.get(), false)
+        self.open(frames, &self.0.settings.get(), None)
     }
 
     fn open(
         &self,
         frames: VideoRx,
         settings: &CameraSettings,
-        is_program: bool,
+        feed: Option<SceneFeed>,
     ) -> Result<(), CameraError> {
         let config = settings.config();
         let _switching = lock(&self.0.switching);
@@ -409,7 +473,7 @@ impl VirtualCamera {
         let (quit, ended) = flume::bounded::<()>(0);
         let running = Arc::new(Running {
             config,
-            is_program,
+            feed,
             device: Mutex::new(Some(device)),
             quit: Mutex::new(Some(quit)),
         });
