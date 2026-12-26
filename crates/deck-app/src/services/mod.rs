@@ -418,15 +418,7 @@ impl Services {
         }
         if let Some(open) = clipboard_history {
             self.step(ServiceId::Clipboard, move |all| {
-                all.clipboard.start(
-                    &open,
-                    &all.paths,
-                    &all.input,
-                    &all.commands,
-                    &all.notify,
-                    &all.requests,
-                    &all.lifecycle,
-                );
+                all.clipboard.start(&open, all);
             });
         }
         if let Some(open) = ai {

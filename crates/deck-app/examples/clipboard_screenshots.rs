@@ -103,7 +103,7 @@ fn main() -> Result<()> {
     };
     studio.page("clipboard-bulk", WINDOW, View::History, mark)?;
     // All of it, without scrolling.
-    let tall = size(px(1080.0), px(1560.0));
+    let tall = size(px(1080.0), px(1680.0));
     studio.page("clipboard-settings", tall, View::Settings, |_, _, _| {})?;
     studio.page("clipboard-narrow", SMALLEST, View::History, |_, _, _| {})?;
 

@@ -6,7 +6,7 @@ use crate::pages::settings::SettingControl;
 use crate::services::{ClipboardSettings, OPEN_HISTORY, Services};
 use crate::theme::{ActiveTokens as _, u};
 use crate::ui::{DISABLED, Named as _, ROW_INSET, SectionHeader, ShortcutField};
-use deck_core::settings::{Section, SettingDescriptor};
+use deck_core::settings::{Section, SettingDescriptor, SettingKind};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
@@ -101,6 +101,7 @@ impl ClipboardSettingsView {
             description: description.into(),
             error: state.error(),
             is_wide: state.is_wide(),
+            is_tall: matches!(setting.kind, SettingKind::List),
             is_disabled,
         };
         Some(row.render(control.clone(), cx))
@@ -114,6 +115,8 @@ struct Row {
     description: SharedString,
     error: Option<SharedString>,
     is_wide: bool,
+    /// The control is a list, and the title belongs at its top.
+    is_tall: bool,
     is_disabled: bool,
 }
 
@@ -125,6 +128,7 @@ impl Row {
             description: description.into(),
             error: None,
             is_wide: false,
+            is_tall: false,
             is_disabled: false,
         }
     }
@@ -137,7 +141,10 @@ impl Row {
             .flex()
             // The control goes below the text where there is no room for it beside it.
             .flex_wrap()
-            .items_center()
+            .map(|this| match self.is_tall {
+                true => this.items_start(),
+                false => this.items_center(),
+            })
             .justify_end()
             .gap_x(u(24.0))
             .gap_y(u(8.0))

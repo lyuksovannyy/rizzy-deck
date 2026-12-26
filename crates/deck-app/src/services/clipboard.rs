@@ -3,7 +3,7 @@
 use super::deliver::{Delivery, deliver};
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot};
-use super::{Factory, Input, Level, Lifecycle, Notice, Notifier, Request, STOP_LIMIT, Services};
+use super::{Factory, Input, Level, Notice, Notifier, Request, STOP_LIMIT, Services};
 use deck_clipboard::backend::Backend;
 use deck_clipboard::content::{Content, Keep};
 use deck_clipboard::ignore::{PASSWORD_MANAGERS, SourceApp};
@@ -14,7 +14,6 @@ use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandRegistry};
 use deck_core::flume::{self, Selector, Sender};
 use deck_core::keys::{Key, Modifiers};
-use deck_core::paths::Paths;
 use deck_core::platform::{Platform, PlatformError};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_core::shortcut::Shortcut;
@@ -235,16 +234,7 @@ impl Clipboard {
 
     /// Loads the history and starts recording. A history without a clipboard to watch can still be
     /// read.
-    pub(super) fn start(
-        &self,
-        open: &Factory<Arc<dyn Backend>>,
-        paths: &Paths,
-        input: &Input,
-        commands: &CommandRegistry,
-        notify: &Notifier,
-        requests: &Sender<Request>,
-        lifecycle: &Lifecycle,
-    ) {
+    pub(super) fn start(&self, open: &Factory<Arc<dyn Backend>>, services: &Services) {
         self.slot.starting();
         let fail = |error: ServiceError| {
             self.diagnostics.report_failure(&error);
@@ -252,11 +242,11 @@ impl Clipboard {
         };
         let unavailable =
             |error: &dyn std::fmt::Display| ServiceError::unavailable(ServiceId::Clipboard, error);
-        let dir = match paths.data_subdir("clipboard") {
+        let dir = match services.paths.data_subdir("clipboard") {
             Ok(dir) => dir,
             Err(error) => return fail(unavailable(&error)),
         };
-        let input = input.clone();
+        let input = services.input.clone();
         let options = Options {
             focused: Box::new(move || source_app(&input)),
             ..Options::new(dir, self.settings.get::<ClipboardSettings>().config())
@@ -315,8 +305,9 @@ impl Clipboard {
             engine.stop();
             return;
         }
-        self.register(commands, notify, requests);
+        self.register(&services.commands, &services.notify, &services.requests);
         let this = self.clone();
+        let lifecycle = &services.lifecycle;
         lifecycle.on_stop(ServiceId::Clipboard, STOP_LIMIT, move || {
             this.slot.stop();
             drop(quit);
