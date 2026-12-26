@@ -4,8 +4,10 @@ use deck_audio::{ChannelConfig, ChannelId, DeviceId, DeviceSelection, MixerConfi
 use deck_capture::PickTarget;
 use deck_core::command::{Command, CommandError, Invocation};
 use deck_core::flume::unbounded;
+use deck_core::keys::{Key, MouseButton};
 use deck_core::paths::Paths;
 use deck_core::shortcut::Shortcut;
+use deck_input::{Backend, InputError, Point, Recorder, Rect, Simulator};
 use deck_recorder::{FrameRate, RecorderMode, TrackKind};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -149,6 +151,76 @@ fn keys_work_as_soon_as_macos_lets_them() {
     // Nobody starts the program again, or changes a setting.
     soon("the second try", || app.services.input.status().is_ok());
     assert_eq!(tries.load(Ordering::Relaxed), 2);
+}
+
+/// A keyboard that can be opened but not used any more.
+struct Lost(Recorder);
+
+impl Backend for Lost {
+    fn name(&self) -> &'static str {
+        "lost"
+    }
+    fn prepare(&mut self, _: Shortcut) -> deck_input::Result<()> {
+        Err(InputError::NoDisplay)
+    }
+    fn is_broken(&self) -> bool {
+        true
+    }
+    fn key(&mut self, _: Key, _: bool) -> deck_input::Result<()> {
+        Err(InputError::NoDisplay)
+    }
+    fn button(&mut self, button: MouseButton, down: bool) -> deck_input::Result<()> {
+        self.0.button(button, down)
+    }
+    fn move_to(&mut self, point: Point, desktop: Rect) -> deck_input::Result<()> {
+        self.0.move_to(point, desktop)
+    }
+    fn move_by(&mut self, dx: i32, dy: i32) -> deck_input::Result<()> {
+        self.0.move_by(dx, dy)
+    }
+    fn scroll(&mut self, dx: f64, dy: f64) -> deck_input::Result<()> {
+        self.0.scroll(dx, dy)
+    }
+    fn type_text(&mut self, text: &str) -> deck_input::Result<()> {
+        self.0.type_text(text)
+    }
+}
+
+#[test]
+fn input_that_stops_working_says_so_and_comes_back() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let backends = app.backends();
+    let open = backends.input.clone().unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let (seen, typed) = (tries.clone(), app.typed.clone());
+    let input: Factory<_> = Arc::new(move || match seen.fetch_add(1, Ordering::Relaxed) {
+        0 => Ok(Box::new(Simulator::new(Lost(typed.clone()), Duration::ZERO)) as _),
+        1 => {
+            let error = ServiceError::unavailable(ServiceId::Input, "no access to /dev/uinput");
+            Err(error)
+        }
+        _ => open(),
+    });
+    app.run(Backends {
+        input: Some(input),
+        ..backends
+    })
+    .unwrap();
+    let all = &app.services;
+    soon("the start", || all.input.status().is_ok());
+    assert!(all.diagnostics.of(ServiceId::Input).is_empty());
+    let press = || all.input.simulate(|input| input.key_tap(Key::A));
+    assert!(press().is_err());
+    soon("the failure", || {
+        matches!(all.input.status(), Err(ServiceError::Unavailable { .. }))
+    });
+    assert_eq!(all.diagnostics.of(ServiceId::Input).len(), 1);
+    // Nobody starts the program again.
+    soon("the next try", || all.input.status().is_ok());
+    assert!(all.diagnostics.of(ServiceId::Input).is_empty());
+    press().unwrap();
+    assert_eq!(app.typed.events().len(), 2);
 }
 
 #[test]

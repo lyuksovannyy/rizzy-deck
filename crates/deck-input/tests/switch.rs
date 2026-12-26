@@ -12,15 +12,20 @@ const INNER: &str = "DECK_INPUT_TEST_INNER";
 #[test]
 fn nothing_opens_while_the_variable_is_set() {
     if std::env::var_os(INNER).is_some() {
-        // Never uinput or the automatic choice here: were the check broken, that would create
-        // devices on the computer that runs the tests. Without a DISPLAY this one cannot.
-        let options = SimulatorOptions {
-            backend: BackendChoice::X11,
-            ..SimulatorOptions::default()
-        };
-        let error = open_simulator(options).err().expect("it opened");
-        assert!(matches!(error, InputError::Unsupported(_)), "{error}");
-        assert!(error.to_string().contains(NO_INPUT_DEVICES_ENV), "{error}");
+        // Opening alone creates no device, so nothing happens even if the check is broken.
+        for backend in [
+            BackendChoice::Auto,
+            BackendChoice::Uinput,
+            BackendChoice::X11,
+        ] {
+            let options = SimulatorOptions {
+                backend,
+                ..SimulatorOptions::default()
+            };
+            let error = open_simulator(options).err().expect("it opened");
+            assert!(matches!(error, InputError::Unsupported(_)), "{error}");
+            assert!(error.to_string().contains(NO_INPUT_DEVICES_ENV), "{error}");
+        }
         return;
     }
     let status = Command::new(std::env::current_exe().unwrap())

@@ -1,7 +1,7 @@
 //! The Linux backends.
 //!
-//! [`uinput`] creates a keyboard, a mouse and an absolute pointer in the kernel. Every compositor
-//! and X server reads them like hardware, so it is the first choice; it needs write access to
+//! [`uinput`] creates a keyboard, a mouse and an absolute pointer in the kernel, each when it is
+//! first needed. Every compositor and X server reads them like hardware, so it is the first choice; it needs write access to
 //! `/dev/uinput`, which [`uinput::UDEV_RULE`] grants. [`x11`] uses the XTEST extension and needs no
 //! permission, but only reaches everything in a real X11 session.
 //!

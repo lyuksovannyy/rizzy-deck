@@ -339,6 +339,11 @@ impl Courier {
 
     /// Waits until keys may be pressed, and go to another application.
     fn wait_for_window(&self) -> Result<(), String> {
+        // The first keys of a run can take a moment. It must not pass between the new content and the
+        // paste shortcut, nor between that and a look at whose window it goes to.
+        self.input
+            .simulate(|input| input.prepare(paste_keys(false)))
+            .map_err(|error| error.to_string())?;
         if !self.shortcuts.wait_until_released(LET_GO) {
             log::debug!("the keys of a shortcut are still down");
         }
@@ -473,7 +478,8 @@ mod tests {
     use crate::services::headless::{Headless, settle};
     use crate::services::{Backends, ServiceError, ServiceId};
     use deck_clipboard::content::{HTML, KDE_SECRET};
-    use deck_input::SimulatedEvent;
+    use deck_core::keys::MouseButton;
+    use deck_input::{InputError, Point, Rect, SimulatedEvent, Simulator};
     use gpui_kit::{ClipboardString, ExternalPaths, Image, ImageFormat, TestAppContext};
 
     // GPUI has a `test` of its own.
@@ -544,6 +550,76 @@ mod tests {
         assert_eq!(app.clipboard.paste(), old);
         let passing: Vec<bool> = app.clipboard.puts().iter().map(|put| put.passing).collect();
         assert_eq!(passing, [true, false]);
+    }
+
+    /// A keyboard that writes down what was on the clipboard when it was made ready, and refuses if
+    /// asked to.
+    struct Slow {
+        typed: deck_input::Recorder,
+        clipboard: deck_clipboard::backend::fake::Fake,
+        found: Arc<Mutex<Vec<Content>>>,
+        refuses: bool,
+    }
+
+    impl deck_input::Backend for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn prepare(&mut self, _: Shortcut) -> Result<(), InputError> {
+            lock(&self.found).push(self.clipboard.paste());
+            match self.refuses {
+                true => Err(InputError::NoDisplay),
+                false => Ok(()),
+            }
+        }
+        fn key(&mut self, key: Key, down: bool) -> Result<(), InputError> {
+            self.typed.key(key, down)
+        }
+        fn button(&mut self, button: MouseButton, down: bool) -> Result<(), InputError> {
+            self.typed.button(button, down)
+        }
+        fn move_to(&mut self, to: Point, desktop: Rect) -> Result<(), InputError> {
+            self.typed.move_to(to, desktop)
+        }
+        fn move_by(&mut self, dx: i32, dy: i32) -> Result<(), InputError> {
+            self.typed.move_by(dx, dy)
+        }
+        fn scroll(&mut self, dx: f64, dy: f64) -> Result<(), InputError> {
+            self.typed.scroll(dx, dy)
+        }
+        fn type_text(&mut self, text: &str) -> Result<(), InputError> {
+            self.typed.type_text(text)
+        }
+    }
+
+    #[test]
+    fn the_keyboard_is_ready_before_the_clipboard_changes() {
+        for refuses in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut app = Headless::prepare(folder.path()).unwrap();
+            let found = Arc::new(Mutex::new(Vec::new()));
+            let (typed, clipboard, finds) =
+                (app.typed.clone(), app.clipboard.clone(), found.clone());
+            let backends = Backends {
+                input: Some(Arc::new(move || {
+                    let slow = Slow {
+                        typed: typed.clone(),
+                        clipboard: clipboard.clone(),
+                        found: finds.clone(),
+                        refuses,
+                    };
+                    Ok(Box::new(Simulator::new(slow, Duration::ZERO)) as _)
+                })),
+                ..app.backends()
+            };
+            app.run(backends).unwrap();
+            app.clipboard.copy(Content::text("old"));
+            courier(&app).deliver(&Content::text("new"), Delivery::CopyAndPaste);
+            assert_eq!(lock(&found)[0], Content::text("old"));
+            assert_eq!(app.clipboard.paste(), Content::text("new"));
+            assert_eq!(pressed(&app).contains(&Key::V), !refuses);
+            assert_eq!(notices(&app), usize::from(refuses));
+        }
     }
 
     #[test]
