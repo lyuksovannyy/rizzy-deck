@@ -502,9 +502,9 @@ fn a_push_source_closes_when_its_channel_moves_on() {
     let mut rig = Rig::new();
     let id = rig
         .handle
-        .add_channel(ChannelConfig::new("", SourceConfig::push("soundpad")))
+        .add_channel(ChannelConfig::new("", SourceConfig::push("soundboard")))
         .unwrap();
-    assert_eq!(rig.handle.channel_for_key("soundpad"), Some(id));
+    assert_eq!(rig.handle.channel_for_key("soundboard"), Some(id));
     assert_eq!(rig.handle.channel_for_key("other"), None);
     let spec = PushSpec::fed(AudioFormat::STEREO_48K);
     let first = rig.handle.push_source(id, spec).unwrap();

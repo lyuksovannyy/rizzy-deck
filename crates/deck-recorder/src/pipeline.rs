@@ -31,8 +31,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Video waiting for the encoder: over a second of 1080p60.
-const MAX_QUEUED_VIDEO: u64 = 256 << 20;
+/// How much video may wait for the encoder. The graphics card can take a second to start, and longer
+/// when the computer is busy.
+const VIDEO_QUEUE: Duration = Duration::from_millis(1500);
+/// The memory that takes at least and at most, for one encoder.
+const VIDEO_QUEUE_BYTES: std::ops::RangeInclusive<u64> = (256 << 20)..=(1 << 30);
+/// For all videos of a recording together, as long as each has the least.
+const ALL_QUEUES_BYTES: u64 = 2 << 30;
 /// Sound waiting for the encoder. If this much piles up, ffmpeg does not work any more.
 const MAX_QUEUED_AUDIO: u64 = 64 << 20;
 /// An ffmpeg that takes nothing for this long is stuck.
@@ -55,6 +60,8 @@ pub(crate) struct VideoPart {
     pub raw: RawVideo,
     pub encoder: Encoder,
     pub quality: Quality,
+    /// How many videos share the memory for pictures that wait.
+    pub share: u64,
 }
 
 /// The sound part of a pipeline: one stream for each title.
@@ -110,6 +117,15 @@ struct Shared {
     silent: AtomicBool,
     progress: Mutex<Option<Instant>>,
     messages: Mutex<VecDeque<String>>,
+}
+
+/// The bytes of pictures that may wait.
+fn queue_limit(raw: RawVideo, share: u64) -> u64 {
+    let picture = f64::from(raw.width) * f64::from(raw.height) * 1.5;
+    let bytes = picture * raw.rate.as_f64() * VIDEO_QUEUE.as_secs_f64();
+    let (least, most) = VIDEO_QUEUE_BYTES.into_inner();
+    let most = most.min(ALL_QUEUES_BYTES / share.max(1)).max(least);
+    (bytes as u64).clamp(least, most)
 }
 
 /// Measures whether the encoder keeps up: what part of the pictures of the last seconds it took.
@@ -168,6 +184,7 @@ impl Meter {
 pub(crate) struct Pipeline {
     input: Option<Sender<Input>>,
     shared: Arc<Shared>,
+    max_queued_video: u64,
     child: Child,
     writer: Option<JoinHandle<()>>,
     readers: Vec<JoinHandle<()>>,
@@ -190,6 +207,7 @@ pub(crate) fn arguments(
         raw,
         encoder,
         quality,
+        ..
     }) = video
     {
         args.extend(own(&["-map", "0:v"]));
@@ -346,6 +364,7 @@ impl Pipeline {
         Ok(Self {
             input: Some(tx),
             shared,
+            max_queued_video: video.map_or(0, |video| queue_limit(video.raw, video.share)),
             child,
             writer: Some(writer),
             readers,
@@ -363,7 +382,7 @@ impl Pipeline {
     pub fn push_video(&self, at: Duration, picture: Bytes) -> bool {
         let size = picture.len() as u64;
         let queued = self.shared.queued_video.fetch_add(size, Ordering::Relaxed);
-        let accepted = queued == 0 || queued + size <= MAX_QUEUED_VIDEO;
+        let accepted = queued == 0 || queued + size <= self.max_queued_video;
         self.shared.meter.lock().offer(at);
         if accepted {
             self.shared.accepted.fetch_add(1, Ordering::Relaxed);
@@ -407,6 +426,11 @@ impl Pipeline {
     /// Frames there was no room for.
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Frames ffmpeg took, nearly all of which are encoded.
+    pub fn taken(&self) -> u64 {
+        self.shared.meter.lock().now.taken
     }
 
     /// Something to ask, after [`Self::finish`], how many of the pictures it had room for are not in
@@ -737,7 +761,24 @@ mod tests {
                 device: None,
             },
             quality: Quality::Small,
+            share: 1,
         }
+    }
+
+    #[test]
+    fn many_videos_share_the_memory_for_what_waits() {
+        let raw = |width, height, fps| RawVideo {
+            width,
+            height,
+            rate: FrameRate::whole(fps),
+        };
+        let screen = raw(3440, 1440, 60);
+        let wanted = 3440 * 1440 * 3 / 2 * 90;
+        assert_eq!([1, 2, 3].map(|n| queue_limit(screen, n)), [wanted; 3]);
+        assert_eq!(queue_limit(screen, 4), 512 << 20);
+        assert_eq!(queue_limit(screen, 40), 256 << 20, "never less");
+        assert_eq!(queue_limit(raw(3840, 2160, 120), 1), 1 << 30);
+        assert_eq!(queue_limit(raw(640, 480, 30), 1), 256 << 20);
     }
 
     fn audio(titles: &[&str]) -> AudioPart {

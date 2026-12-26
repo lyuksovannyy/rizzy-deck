@@ -58,10 +58,14 @@ fn needs(detail: &str) -> State {
 }
 
 impl Services {
-    /// How every service is doing, in the order of [`ServiceId::ALL`]. It asks the system, so do
-    /// not call it on the main thread.
+    /// How every service is doing, in the order of [`ServiceId::ALL`], without those that are not
+    /// offered. It asks the system, so do not call it on the main thread.
     pub fn overview(&self) -> Vec<ServiceReport> {
+        let is_offered = |service: &&ServiceId| {
+            **service != ServiceId::Discord || self.media.discord().is_offered()
+        };
         (ServiceId::ALL.iter())
+            .filter(is_offered)
             .map(|service| self.report(*service))
             .collect()
     }
@@ -131,8 +135,8 @@ impl Services {
                     )),
                 }
             }
-            ServiceId::Soundpad => {
-                self.soundpad.pad()?;
+            ServiceId::Soundboard => {
+                self.soundboard.pad()?;
                 working("Sounds can be played.")
             }
             ServiceId::Capture => {
@@ -185,6 +189,14 @@ impl Services {
                 self.macros.engine()?;
                 working("Macros can be recorded and run.")
             }
+            ServiceId::Clipboard => {
+                let engine = self.clipboard.engine()?;
+                self.clipboard.backend()?;
+                working(match engine.status().paused {
+                    Some(_) => "Recording is paused.",
+                    None => "What you copy is kept.",
+                })
+            }
             ServiceId::Radial => {
                 let store = self.radial.store()?;
                 if !self.settings.get::<RadialSettings>().enabled {
@@ -205,6 +217,10 @@ impl Services {
                      tool such as claude or codex",
                 ),
             },
+            ServiceId::Emoji => {
+                self.emoji.status()?;
+                working("Emojis and symbols can be picked.")
+            }
             ServiceId::Extensions => {
                 self.extensions.host()?;
                 working("Extensions can be installed and run.")
@@ -253,6 +269,13 @@ mod tests {
         let error = ServiceError::unavailable(ServiceId::Routing, "PipeWire does not run");
         services.diagnostics.report_failure(&error);
         assert_eq!(of(ServiceId::Routing), Condition::NeedsSetup);
-        assert_eq!(services.overview().len(), ServiceId::ALL.len());
+        // Nobody hears of Discord.
+        let overview = services.overview();
+        assert_eq!(overview.len(), ServiceId::ALL.len() - 1);
+        assert!(
+            overview
+                .iter()
+                .all(|report| report.service != ServiceId::Discord)
+        );
     }
 }

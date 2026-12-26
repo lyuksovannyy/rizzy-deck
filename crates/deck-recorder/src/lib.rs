@@ -71,6 +71,14 @@
 //! - **Sources** are opened once however many use them, and again when they fail, after a growing
 //!   time. One that was refused ([`SourceError::Denied`]) waits for
 //!   [`RecorderHandle::retry_source`].
+//! - **Two modes.** [`RecorderMode::Standard`] composes a scene, and may record sources apart beside
+//!   it. [`RecorderMode::Split`] records only sources, each with an encoder of its own, all on one
+//!   timeline. A source that fails, ends or comes late is a matter of its own file:
+//!   [`RecorderState::tracks`] says how each of them is doing.
+//! - **Speed.** Drawing, encoding and the previews each have a thread, so that a slow one does not
+//!   hold up the others, and frames that are up to 100 ms late are still made. What is lost all the
+//!   same is counted in a [`FrameReport`], which also says what was too slow. `examples/frame_rate.rs`
+//!   measures all of it with real encoders.
 //! - **Growing sources.** A file of a single source has the size of its first picture. If the source
 //!   gets larger for good, it goes on in another file with the new size, `camera 2.mkv`, which is
 //!   listed in the manifest with its own time.
@@ -135,6 +143,7 @@ mod early;
 mod encoder;
 mod error;
 mod events;
+mod feed;
 mod ffmpeg;
 mod hub;
 mod manifest;
@@ -143,6 +152,7 @@ mod naming;
 mod pacing;
 mod pipeline;
 mod program;
+mod rates;
 mod recorder;
 mod ring;
 mod scene;
@@ -160,22 +170,28 @@ pub use encoder::{
     VideoCodec,
 };
 pub use error::{RecorderError, SourceError, ffmpeg_install_hint};
-pub use events::{Phase, RecorderEvent, RecorderState, ReplayState};
+pub use events::{Phase, RecorderEvent, RecorderState, ReplayState, TrackHealth, TrackState};
 pub use ffmpeg::Ffmpeg;
 pub use hub::SourceStatus;
 pub use manifest::*;
 pub use naming::{NameContext, expand_template, local_time, sanitize};
 pub use pacing::{Clock, FrameRate, Pacer, SystemClock, Tick};
 pub use program::PreviewOptions;
-pub use recorder::{Recorder, RecorderHandle, Reply, SavedRecording, StartOptions, UnreadableFile};
+pub use rates::{FrameReport, Shortfall};
+pub use recorder::{
+    Recorder, RecorderHandle, Reply, SavedRecording, SceneFeed, StartOptions, UnreadableFile,
+};
 pub use scene::*;
 pub use settings::{Container, RecorderSettings, ReplayStorage};
-pub use setup::{AudioTrackSpec, CallRule, IsoMedia, IsoSource, RecordingSetup};
+pub use setup::{
+    AudioTrackSpec, CallRule, IsoMedia, IsoSource, RecorderMode, RecordingSetup, SplitRules,
+    SplitSetup,
+};
 pub use source::{AudioStream, NoSources, SourceEnd, SourceGuard, SourceProvider, VideoStream};
 pub use timeline::Timeline;
 
 /// The conversion for the encoders, public only to be measured by the example.
 #[doc(hidden)]
 pub fn convert_to_nv12(frame: &deck_core::media::VideoFrame, out: &mut Vec<u8>) {
-    compositor::bgra_to_nv12(frame, out);
+    compositor::bgra_to_nv12(compositor::Purpose::Recording, frame, out);
 }

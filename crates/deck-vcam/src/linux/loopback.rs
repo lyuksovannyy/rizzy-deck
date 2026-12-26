@@ -67,8 +67,8 @@ impl Loopback {
         device.exclusive_caps = Some(exclusive);
         if !exclusive {
             log::warn!(
-                "{path} was made without exclusive_caps=1, so Chromium, Discord and other programs \
-                 built on it will not list it as a camera"
+                "{path} was made without exclusive_caps=1, so Chromium and the programs built on \
+                 it will not list it as a camera"
             );
         }
 

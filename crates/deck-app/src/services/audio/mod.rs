@@ -1,4 +1,4 @@
-//! The mixer of the application: one engine, its effects, the soundpad in it, and its taps.
+//! The mixer of the application: one engine, its effects, the soundboard in it, and its taps.
 //!
 //! # For the Mixer page
 //!
@@ -17,11 +17,11 @@
 //! - Shortcuts, the palette and macros reach every channel and mix through commands, see
 //!   `audio/commands.rs`.
 //!
-//! # For the Soundpad page
+//! # For the Soundboard page
 //!
-//! [`super::Soundpad`] is all it needs. The player is a source of two channels, one for what the user
-//! hears and one for the others, so a sound for "both" plays in both. Their faders are the levels of the soundpad
-//! ([`Audio::soundpad_channel`]).
+//! [`super::Soundboard`] is all it needs. The player is a source of two channels, one for what the user
+//! hears and one for the others, so a sound for "both" plays in both. Their faders are the levels of the
+//! soundboard ([`Audio::soundboard_channel`]).
 //!
 //! # For the recorder
 //!
@@ -33,11 +33,12 @@
 mod chain;
 mod commands;
 mod layout;
+mod own;
 
 pub use chain::ChainTarget;
 
 use super::diagnostics::{Diagnostic, Diagnostics};
-use super::routing::DesktopCopy;
+use super::routing::{Copied, MicrophoneInputs, SoundCopy};
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{DiscordChannels, Factory, Lifecycle, Notifier, Routing, STOP_LIMIT};
 use chain::{Entry, SharedAnalyzer, StoredChain};
@@ -53,9 +54,10 @@ use deck_core::media::{AudioRx, SourceId, SourceInfo, SourceKind};
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_dsp::{ChainHandle, ProcessSpec, SpectrumAnalyzer};
-use deck_routing::{DeckDevice, DeviceRef, Direction, RouterEvent, RoutingConfig};
-use deck_soundpad::{Player, Target};
+use deck_routing::{DeckDevice, DeckSound, DeviceRef, Direction, RouterEvent, RoutingConfig};
+use deck_soundboard::{Player, Target};
 use layout::FeedbackGuard;
+use own::{Guarded, OwnInputs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -73,6 +75,10 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// What the ids of the taps start with.
 const TAP_PREFIX: &str = "mixer:";
+/// The same for what one application plays.
+const APP_PREFIX: &str = "mixer:app:";
+/// The same for a microphone or another input as it is, without the mixer.
+const INPUT_PREFIX: &str = "mixer:input:";
 /// The source with what the computer plays outside of the mixer; see [`Audio::desktop_source`].
 pub const DESKTOP: &str = "mixer:desktop";
 
@@ -99,8 +105,8 @@ impl Section for AudioSettings {
                 .with_description(
                     "Off closes every audio device, the microphone included, and removes its \
                      own devices. Applications that played into a channel play on the real output \
-                     again. The soundpad and the virtual microphone are silent, and recordings \
-                     have no sound, except for voices of a Discord call.",
+                     again. The soundboard and the virtual microphone are silent, and recordings \
+                     have no sound.",
                 )
                 .with_keywords(["microphone", "sound", "engine", "recording"]),
         ]
@@ -200,6 +206,8 @@ struct Inner {
     player: Mutex<Option<Player>>,
     /// The names of the deck's own devices.
     own: Mutex<Vec<String>>,
+    /// What the mixer may record as the default input.
+    inputs: Arc<OwnInputs>,
     settings: SettingsStore,
     diagnostics: Diagnostics,
     routing: Routing,
@@ -224,6 +232,19 @@ pub struct DiscordPlace {
     pub on_desktop: bool,
     /// It plays into a channel that the stream mix has.
     pub in_stream: bool,
+}
+
+/// A microphone in the microphone mix, from [`Audio::microphones`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixMicrophone {
+    /// The device, for the user. `None` if the channel follows the default input and there is none.
+    pub name: Option<String>,
+    /// Whether the device is there.
+    pub is_present: bool,
+    /// Whether its channel is muted in the mixer.
+    pub is_muted: bool,
+    /// Whether the device is muted in the system.
+    pub is_muted_in_system: bool,
 }
 
 /// The sound of a source, from [`Audio::open_tap`].
@@ -254,6 +275,7 @@ impl Audio {
             known: Mutex::default(),
             player: Mutex::default(),
             own: Mutex::default(),
+            inputs: Arc::default(),
             settings: settings.clone(),
             diagnostics: diagnostics.clone(),
             routing: routing.clone(),
@@ -318,6 +340,7 @@ impl Audio {
         if is_old {
             self.split_microphone(&mut config, &mut extras);
         }
+        let is_renamed = layout::rename_channels(&mut config);
         *lock(&self.0.extras) = extras;
         *lock(&self.0.known) = Some(config.clone());
         let awaits_desktop = is_new && layout::HAS_DESKTOP;
@@ -332,11 +355,10 @@ impl Audio {
             events: None,
             config,
             is_new,
-            changed_at: is_old.then(Instant::now),
+            changed_at: (is_old || is_renamed).then(Instant::now),
             restart_at: None,
             is_metering: true,
             guard: FeedbackGuard::default(),
-            last_defaults: [None, None],
         };
         keeper.follow_settings();
         let (quit, ended) = flume::bounded::<()>(0);
@@ -494,14 +516,14 @@ impl Audio {
         Ok(entry)
     }
 
-    /// The sound of the soundpad, if this is one of its channels.
-    fn renderer(&self, mixer: &MixerHandle, id: ChannelId) -> Option<deck_soundpad::Renderer> {
+    /// The sound of the soundboard, if this is one of its channels.
+    fn renderer(&self, mixer: &MixerHandle, id: ChannelId) -> Option<deck_soundboard::Renderer> {
         let SourceConfig::Push { key } = mixer.channel(id)?.source else {
             return None;
         };
         let target = Target::ALL
             .into_iter()
-            .find(|target| layout::soundpad_key(*target) == key)?;
+            .find(|target| layout::soundboard_key(*target) == key)?;
         let player = lock(&self.0.player);
         Some(player.as_ref()?.renderer(target))
     }
@@ -529,10 +551,10 @@ impl Audio {
         &self.0.presets
     }
 
-    /// The mixer channel in which the soundpad plays for this target.
-    pub fn soundpad_channel(&self, target: Target) -> Option<ChannelId> {
+    /// The mixer channel in which the soundboard plays for this target.
+    pub fn soundboard_channel(&self, target: Target) -> Option<ChannelId> {
         let mixer = self.mixer().ok()?;
-        mixer.channel_for_key(layout::soundpad_key(target))
+        mixer.channel_for_key(layout::soundboard_key(target))
     }
 
     /// The channel of the routing whose applications play into this mixer channel. Rules refer to
@@ -616,7 +638,9 @@ impl Audio {
         ];
         sources.extend(config.channels.iter().map(|channel| {
             let kind = match &channel.source {
-                SourceConfig::Push { key } if key.starts_with("soundpad") => SourceKind::Soundpad,
+                SourceConfig::Push { key } if key.starts_with("soundboard") => {
+                    SourceKind::Soundboard
+                }
                 SourceConfig::Device { .. } if self.app_channel(channel.id).is_some() => {
                     SourceKind::AppAudio
                 }
@@ -629,7 +653,33 @@ impl Audio {
             SourceInfo::new(tap_id(channel.id), kind, channel.name.clone())
                 .with_detail("Mixer channel")
         }));
+        sources.extend(self.0.routing.playing().into_iter().map(|app| {
+            SourceInfo::new(app_id(&app.key), SourceKind::AppAudio, app.name)
+                .with_detail("Application")
+        }));
+        let inputs = self.foreign_devices();
+        let inputs = inputs.of(deck_audio::Direction::Input);
+        sources.extend(inputs.filter(|input| !input.is_loopback).map(|input| {
+            let id = format!("{INPUT_PREFIX}{}", input.id.as_str());
+            SourceInfo::new(id, SourceKind::Microphone, input.name.clone()).with_detail("Input")
+        }));
         sources
+    }
+
+    /// Whether this is what one application plays, and not a mix or a channel.
+    pub fn is_app(id: &SourceId) -> bool {
+        id.as_str().starts_with(APP_PREFIX)
+    }
+
+    /// Whether this is a sound that is taken past the mixer, from an application or an input. What the
+    /// mixer has can be the same, so it is for a file of its own and not for the mix.
+    pub fn is_apart(id: &SourceId) -> bool {
+        Self::is_app(id) || id.as_str().starts_with(INPUT_PREFIX)
+    }
+
+    /// Whether this is what one channel of the mixer has.
+    pub fn is_channel(id: &SourceId) -> bool {
+        (id.as_str().strip_prefix(TAP_PREFIX)).is_some_and(|rest| rest.starts_with("channel:"))
     }
 
     /// Whether [`Self::open_tap`] is for this id.
@@ -643,6 +693,16 @@ impl Audio {
         if id.as_str() == DESKTOP {
             return self.open_desktop();
         }
+        if let Some(app) = id.as_str().strip_prefix(APP_PREFIX) {
+            return self.open_app(id, app);
+        }
+        if let Some(input) = id.as_str().strip_prefix(INPUT_PREFIX) {
+            let device = DeviceSelection::Id(DeviceId::new(input));
+            return Ok(TapStream {
+                chunks: self.mixer()?.capture_device(device)?.into_receiver(),
+                guard: None,
+            });
+        }
         let point = parse_tap(id).ok_or_else(|| AudioServiceError::UnknownSource(id.clone()))?;
         Ok(TapStream {
             chunks: self.mixer()?.tap(point)?.into_receiver(),
@@ -650,11 +710,69 @@ impl Audio {
         })
     }
 
+    /// A sound of the deck, for a route that nothing else can carry.
+    pub(super) fn open_sound(&self, sound: &DeckSound) -> Result<AudioRx, AudioServiceError> {
+        let point = match sound {
+            DeckSound::Stream => TapPoint::Mix(MixId::Stream),
+            DeckSound::Monitor => TapPoint::Mix(MixId::Monitor),
+            DeckSound::Microphone => TapPoint::Mix(MixId::Microphone),
+            // What the others hear of it: a sound that only the user hears is not meant for them.
+            DeckSound::Soundboard => self
+                .soundboard_channel(Target::Microphone)
+                .map(TapPoint::ChannelPreFader)
+                .ok_or_else(|| AudioServiceError::UnknownSource("soundboard".into()))?,
+            DeckSound::Channel(id) => {
+                let channel = lock(&self.0.extras).routes.get(id).copied();
+                let channel =
+                    channel.ok_or_else(|| AudioServiceError::UnknownSource(id.as_str().into()))?;
+                TapPoint::ChannelPreFader(channel)
+            }
+        };
+        Ok(self.mixer()?.tap(point)?.into_receiver())
+    }
+
+    /// The input that has what a device records, or what is played into it, by its name in the
+    /// routing.
+    pub(super) fn input_of(&self, name: &str, side: Direction) -> Option<DeviceId> {
+        let devices = self.mixer().ok()?.devices();
+        match side {
+            Direction::Playback => layout::playing_into(name, &devices),
+            Direction::Recording => layout::device_id(name, deck_audio::Direction::Input, &devices),
+        }
+    }
+
+    /// The output with this name in the routing.
+    pub(super) fn output_of(&self, name: &str) -> Option<DeviceId> {
+        let devices = self.mixer().ok()?.devices();
+        layout::device_id(name, deck_audio::Direction::Output, &devices)
+    }
+
+    /// Records what one application plays, wherever that goes, also in the mixer. It need not play yet.
+    fn open_app(&self, id: &SourceId, app: &str) -> Result<TapStream, AudioServiceError> {
+        let mixer = self.mixer()?;
+        if cfg!(windows) {
+            let device = DeviceSelection::Id(DeviceId::new(format!("wasapi-process:{app}")));
+            return Ok(TapStream {
+                chunks: mixer.capture_device(device)?.into_receiver(),
+                guard: None,
+            });
+        }
+        let copy = self.0.routing.copy(Copied::App(app.to_owned()));
+        let copy = copy.ok_or_else(|| AudioServiceError::UnknownSource(id.clone()))?;
+        let device = DeviceId::new(format!("pulseaudio:{}", copy.monitor));
+        Ok(TapStream {
+            chunks: mixer
+                .capture_device(DeviceSelection::Id(device))?
+                .into_receiver(),
+            guard: Some(Box::new(copy)),
+        })
+    }
+
     /// Records everything that plays outside of the mixer. Where a sound cannot go to two outputs,
     /// it is what the default output plays, which has the monitor mix in it if that plays there.
     fn open_desktop(&self) -> Result<TapStream, AudioServiceError> {
         let mixer = self.mixer()?;
-        let copy: Option<DesktopCopy> = self.0.routing.copy_desktop();
+        let copy: Option<SoundCopy> = self.0.routing.copy(Copied::Desktop);
         let device = match &copy {
             // There a moment later; the mixer waits for it.
             Some(copy) => {
@@ -782,10 +900,119 @@ impl Audio {
     }
 
     /// Whether [`DESKTOP`] has what the mixer plays in it, too, because this system cannot tell them
-    /// apart. Recorded besides a mix, the soundpad would then be heard twice.
+    /// apart. Recorded besides a mix, the soundboard would then be heard twice.
     pub fn desktop_has_mixer(&self) -> bool {
         // Windows and macOS leave the deck out of the sound of the desktop.
         !cfg!(any(windows, target_os = "macos")) && !self.0.routing.can_copy_desktop()
+    }
+
+    /// The real microphones that whoever records the deck's microphone hears.
+    pub fn microphones(&self) -> Vec<MixMicrophone> {
+        let config = self.config().unwrap_or_default();
+        let devices = (self.mixer().map(|mixer| mixer.devices())).unwrap_or_default();
+        let graph = self.0.routing.graph().ok();
+        let channels = config.channels.iter();
+        let channels = channels.filter(|channel| self.is_voice(channel, &devices));
+        let find = |channel: &deck_audio::ChannelConfig| {
+            let SourceConfig::Device { device } = &channel.source else {
+                return None;
+            };
+            let input = devices.resolve(deck_audio::Direction::Input, device);
+            let name = input.map(|input| input.id.name().to_owned());
+            let (name, label, is_present) = match device {
+                DeviceSelection::Id(id) => {
+                    let label = input.map_or(id.name(), |input| &input.name);
+                    let name = Some(id.name().to_owned());
+                    (name, Some(label.to_owned()), input.is_some())
+                }
+                // What it stands for is the routing's to say, and the list may be a little older.
+                _ => match self.0.routing.system_microphone().inherited {
+                    Some(real) => (Some(real.name), Some(real.label), real.is_present),
+                    None => (name, input.map(|input| input.name.clone()), input.is_some()),
+                },
+            };
+            let node = graph.as_ref().zip(name.as_deref());
+            let node = node.and_then(|(graph, name)| graph.node_by_name(name));
+            let volume = node.and_then(|node| node.volume);
+            Some(MixMicrophone {
+                name: label,
+                is_present,
+                is_muted: channel.muted,
+                is_muted_in_system: volume.is_some_and(|volume| volume.muted),
+            })
+        };
+        channels.filter_map(find).collect()
+    }
+
+    /// Whether a channel gives the user's voice to the microphone mix, muted or not.
+    fn is_voice(
+        &self,
+        channel: &deck_audio::ChannelConfig,
+        devices: &deck_audio::DeviceList,
+    ) -> bool {
+        let is_microphone = match &channel.source {
+            SourceConfig::Device {
+                device: DeviceSelection::None,
+            } => false,
+            SourceConfig::Device { device } => {
+                let input = devices.resolve(deck_audio::Direction::Input, device);
+                channel.source.is_microphone() && !input.is_some_and(|input| input.is_loopback)
+            }
+            _ => false,
+        };
+        channel.to_microphone && is_microphone && self.app_channel(channel.id).is_none()
+    }
+
+    /// What the channels record: the inputs in the microphone mix, and the names of the others.
+    fn inputs(
+        &self,
+        config: &MixerConfig,
+        devices: &deck_audio::DeviceList,
+    ) -> (MicrophoneInputs, Vec<String>) {
+        let mut inputs = MicrophoneInputs {
+            recorded: Vec::new(),
+            has_microphone: false,
+        };
+        let mut apart = Vec::new();
+        for channel in &config.channels {
+            let SourceConfig::Device { device } = &channel.source else {
+                continue;
+            };
+            inputs.has_microphone |= self.is_voice(channel, devices);
+            let input = devices.resolve(deck_audio::Direction::Input, device);
+            let name = match device {
+                DeviceSelection::Id(id) => Some(id.name().to_owned()),
+                _ => input.map(|input| input.id.name().to_owned()),
+            };
+            let device = match device {
+                DeviceSelection::Default => Some(DeviceRef::Default),
+                _ => name.clone().map(DeviceRef::Device),
+            };
+            match channel.to_microphone {
+                true => inputs.recorded.extend(device),
+                false => apart.extend(name),
+            }
+        }
+        // One that both kinds of channels record counts for the call.
+        let recorded = |name: &String| inputs.recorded.contains(&DeviceRef::Device(name.clone()));
+        apart.retain(|name| !recorded(name));
+        (inputs, apart)
+    }
+
+    /// Whether the deck's microphone is heard in an input, through a filter for example.
+    fn hears_itself(&self, input: &str) -> bool {
+        let Ok(graph) = self.0.routing.graph() else {
+            return false;
+        };
+        // "x.monitor" records what is played into "x".
+        let monitored = input.strip_suffix(".monitor");
+        let input = graph.node_by_name(input);
+        let Some(input) = input.or_else(|| graph.node_by_name(monitored?)) else {
+            return false;
+        };
+        let ours = self.0.inputs.microphone();
+        let mut ours = ours.iter().filter_map(|name| graph.node_by_name(name));
+        ours.any(|ours| graph.is_heard_in(ours.id, input.id))
     }
 
     /// The names under which the deck's own devices may appear in a list of devices.
@@ -817,7 +1044,10 @@ impl Audio {
             .map(|mixer| mixer.devices())
             .unwrap_or_default();
         let own = lock(&self.0.own);
-        devices.0.retain(|device| !is_named(device, &own));
+        let copies = format!("{}.app.", deck_routing::DEFAULT_NAMESPACE);
+        devices
+            .0
+            .retain(|device| !is_named(device, &own) && !device.id.name().starts_with(&copies));
         devices
     }
 
@@ -870,6 +1100,11 @@ fn spec_for(format: deck_core::media::AudioFormat) -> ProcessSpec {
 /// The id under which a channel can be recorded, before its faders and behind its effects.
 pub fn tap_id(channel: ChannelId) -> SourceId {
     SourceId::new(format!("{TAP_PREFIX}channel:{}", channel.0))
+}
+
+/// The id under which what one application plays can be recorded.
+fn app_id(key: &str) -> SourceId {
+    SourceId::new(format!("{APP_PREFIX}{key}"))
 }
 
 fn parse_tap(id: &SourceId) -> Option<TapPoint> {
@@ -933,8 +1168,6 @@ struct Keeper {
     /// Whether the engine measures levels.
     is_metering: bool,
     guard: FeedbackGuard,
-    /// The default input and output that were not ours.
-    last_defaults: [Option<DeviceId>; 2],
 }
 
 impl Keeper {
@@ -980,10 +1213,17 @@ impl Keeper {
                 Ok(Next::Settings(section)) if section == AudioSettings::NAME => {
                     self.follow_settings();
                 }
-                Ok(Next::Settings(section)) if section == RoutingConfig::NAME => self.arrange(),
+                Ok(Next::Settings(section)) if section == RoutingConfig::NAME => {
+                    self.follow_microphone();
+                    self.arrange();
+                }
                 Ok(Next::Routing(
                     RouterEvent::DeviceCreated(..) | RouterEvent::DeviceRemoved(_),
-                )) => self.arrange(),
+                )) => {
+                    self.follow_microphone();
+                    self.arrange();
+                }
+                Ok(Next::Routing(RouterEvent::SystemMicrophone(_))) => self.follow_microphone(),
                 Ok(Next::Graph) => self.look_for_listeners(),
                 Ok(_) | Err(_) => {}
             }
@@ -1032,7 +1272,11 @@ impl Keeper {
         let inner = &self.service.0;
         let is_restart = self.restart_at.take().is_some();
         inner.slot.starting();
+        self.follow_microphone();
         let engine = (self.open)().and_then(|backend| {
+            let service = self.service.clone();
+            let hears = Box::new(move |input: &str| service.hears_itself(input));
+            let backend = Box::new(Guarded::new(backend, inner.inputs.clone(), hears));
             let engine = AudioEngine::start_with(EngineConfig::default(), backend);
             let engine = engine.map_err(AudioServiceError::from);
             let ready = engine.and_then(|engine| {
@@ -1107,7 +1351,7 @@ impl Keeper {
         self.service.0.news.publish(AudioNews::Engine(event));
     }
 
-    /// Puts the chain back without its effects, since a soundpad channel is silent without it.
+    /// Puts the chain back without its effects, since a soundboard channel is silent without it.
     fn on_crashed_chain(&mut self, point: MeterPoint, reason: &str) {
         let target = match point {
             MeterPoint::Channel(id) => ChainTarget::Channel(id),
@@ -1190,8 +1434,7 @@ impl Keeper {
             }
             result
         };
-        let result = result
-            .and_then(|()| (self.guard).follow(&mixer, &devices, ours, &mut self.last_defaults));
+        let result = result.and_then(|()| (self.guard).follow(&mixer, &devices, ours));
         match result {
             Ok(()) => inner.diagnostics.clear(ServiceId::Audio, "layout"),
             Err(error) => {
@@ -1202,6 +1445,56 @@ impl Keeper {
         }
         self.check_server(&devices);
         self.look_for_listeners();
+        self.tell_paths(&mixer);
+        self.tell_feed();
+    }
+
+    /// Lets the routing know how sound passes the mixer.
+    fn tell_paths(&self, mixer: &MixerHandle) {
+        let routes = lock(&self.service.0.extras).routes.clone();
+        let route_of = |id| {
+            let mut routes = routes.iter();
+            routes.find_map(|(route, channel)| (*channel == id).then(|| route.clone()))
+        };
+        let without_us = deck_audio::desktop_is_without_us();
+        let paths = layout::mixer_paths(&mixer.config(), &mixer.devices(), without_us, route_of);
+        self.service.0.routing.follow_paths(paths);
+    }
+
+    /// Tells the guard of the inputs which devices are the deck's own, and which microphone the
+    /// deck's stands for.
+    fn follow_microphone(&self) {
+        let inner = &self.service.0;
+        let own = self.service.own_names(&inner.settings.get());
+        let resolve = |direction| inner.routing.resolve(&DeviceRef::Microphone, direction);
+        let sides = [Direction::Playback, Direction::Recording].map(resolve);
+        let sides = sides.into_iter().flatten().map(|node| node.name);
+        let inherited = inner.routing.system_microphone().inherited;
+        inner.inputs.set(own, sides.collect(), inherited);
+    }
+
+    /// Tells the routing whether anything would be heard in the deck's microphone, without which it
+    /// must not become the microphone of the system, and which inputs those are.
+    fn tell_feed(&self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let mixer = engine.handle();
+        let inner = &self.service.0;
+        let devices = mixer.devices();
+        let config = mixer.config();
+        let (inputs, apart) = self.service.inputs(&config, &devices);
+        inner.inputs.set_apart(apart);
+        let feed = (inner.routing).resolve(&DeviceRef::Microphone, Direction::Playback);
+        let mut outputs = devices.of(deck_audio::Direction::Output);
+        let feed = feed.and_then(|feed| outputs.find(|device| device.id.name() == feed.name));
+        // Neither yes nor no while the device is being made.
+        let plays = feed.map(|feed| {
+            config.mix(MixId::Microphone).device == DeviceSelection::Id(feed.id.clone())
+        });
+        if let Some(plays) = plays {
+            inner.routing.follow_feed(plays, inputs);
+        }
     }
 
     /// On Linux the deck's own devices are in the sound server. The mixer falls back to the hardware
@@ -1309,6 +1602,15 @@ impl Keeper {
         let outputs = |config: &MixerConfig| MixId::ALL.map(|mix| config.mix(mix).device.clone());
         if outputs(&config) != outputs(&self.config) {
             self.look_for_listeners();
+        }
+        self.tell_paths(&mixer);
+        let inputs = |config: &MixerConfig| -> Vec<_> {
+            let channels = config.channels.iter();
+            let input = channels.map(|channel| (channel.source.clone(), channel.to_microphone));
+            input.collect()
+        };
+        if outputs(&config) != outputs(&self.config) || inputs(&config) != inputs(&self.config) {
+            self.tell_feed();
         }
         *lock(&self.service.0.known) = Some(config.clone());
         self.commands.sync(&config);

@@ -2,10 +2,11 @@
 
 use crate::device::DeviceSpec;
 use crate::graph::Direction;
+use crate::route::{AudioRoute, MixerPath, RouteDestination};
 use crate::rules::{DeviceRef, RoutingRule};
 use deck_core::settings::{Section, SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A mixer channel that applications can play into.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,10 +72,20 @@ pub struct RoutingConfig {
     pub auto_capture: bool,
     /// Give the deck's microphone to every application that records, besides its own source.
     pub auto_streaming: bool,
+    /// Sounds that are sent from one place to another, next to the mixer.
+    pub routes: Vec<AudioRoute>,
+    /// The ways of sound through the mixer, for telling which routes would feed back. Not a setting:
+    /// whoever runs the mixer says so.
+    #[serde(skip)]
+    pub mixer_paths: Vec<MixerPath>,
     /// Create a sink with a copy of everything that plays outside the mixer channels, for whoever
     /// records the desktop. Not a setting: it exists while somebody records from it.
     #[serde(skip)]
     pub desktop_device: bool,
+    /// Applications whose sound is wanted apart, by name: each gets a sink with a copy of what it
+    /// plays, wherever that goes. Not a setting: whoever records them asks for it.
+    #[serde(skip)]
+    pub app_devices: Vec<String>,
     /// The default output while Rizzy Deck runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_sink: Option<DeviceRef>,
@@ -83,6 +94,26 @@ pub struct RoutingConfig {
     pub default_source: Option<DeviceRef>,
     /// Put the previous defaults back on exit.
     pub restore_defaults: bool,
+    /// Make the deck's microphone the default input of the system for as long as it exists. The
+    /// microphone that was the default is the mixer's to use; see
+    /// [`Router::system_microphone`](crate::Router::system_microphone).
+    pub system_microphone: bool,
+    /// When another microphone becomes the default of the system meanwhile, use that one from then
+    /// on. Otherwise the first one stays in use.
+    pub follow_system_microphone: bool,
+    /// The one that stays in use, by [`Node::name`](crate::Node::name), also in the next run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_microphone: Option<String>,
+    /// Move the applications that record from a real microphone by name to the deck's as well.
+    pub move_direct_recorders: bool,
+    /// Be the microphone of the system although no real microphone is heard in it. The router does
+    /// not look at this: whoever has the mixer decides before.
+    pub sounds_only: bool,
+    /// What is recorded for the deck's microphone: names of inputs, and [`DeviceRef::Default`] for
+    /// the inherited one. If the deck's microphone is heard in one of them, everybody would hear an
+    /// echo, so it stays silent then and is not the default. Not a setting: the mixer says so.
+    #[serde(skip)]
+    pub recorded: Vec<DeviceRef>,
 }
 
 impl Default for RoutingConfig {
@@ -106,10 +137,19 @@ impl Default for RoutingConfig {
             rules: Vec::new(),
             auto_capture: false,
             auto_streaming: false,
+            routes: Vec::new(),
+            mixer_paths: Vec::new(),
             desktop_device: false,
+            app_devices: Vec::new(),
             default_sink: None,
             default_source: None,
             restore_defaults: true,
+            system_microphone: true,
+            follow_system_microphone: true,
+            fixed_microphone: None,
+            move_direct_recorders: false,
+            sounds_only: false,
+            recorded: vec![DeviceRef::Default],
         }
     }
 }
@@ -118,6 +158,11 @@ impl Default for RoutingConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeckDevice {
+    /// A sink that nobody hears, for as long as there are routes. When the last real output is
+    /// unplugged, the system makes another sink the default by itself, and everything that plays goes
+    /// there. That must not be a [`Self::Route`], or the people in a call would hear it. The first
+    /// one, so that it is the last to be removed.
+    Silence,
     /// The sink of a mixer channel, by its id. The mixer records its monitor.
     Channel(String),
     /// The sink with the stream mix, for streaming software to record.
@@ -128,18 +173,26 @@ pub enum DeckDevice {
     Microphone,
     /// The sink with what plays outside the channels; see [`RoutingConfig::desktop_device`].
     Desktop,
+    /// The sink that an [`AudioRoute`] passes through, by its id.
+    Route(String),
+    /// The source that an [`AudioRoute`] is heard from, by the name or the application it is for.
+    RouteMicrophone(String),
+    /// The sink with what one application plays, by its name; see [`RoutingConfig::app_devices`].
+    App(String),
 }
 
 impl DeckDevice {
     /// How rules and settings refer to it. Both sides of the microphone are
-    /// [`DeviceRef::Microphone`].
-    pub fn reference(&self) -> DeviceRef {
-        match self {
+    /// [`DeviceRef::Microphone`]. Nothing refers to the devices of a route.
+    pub fn reference(&self) -> Option<DeviceRef> {
+        Some(match self {
             Self::Channel(id) => DeviceRef::Channel(id.clone()),
             Self::Stream => DeviceRef::Stream,
             Self::MicrophoneFeed | Self::Microphone => DeviceRef::Microphone,
             Self::Desktop => DeviceRef::Desktop,
-        }
+            Self::App(name) => DeviceRef::App(name.clone()),
+            Self::Silence | Self::Route(_) | Self::RouteMicrophone(_) => return None,
+        })
     }
 }
 
@@ -202,7 +255,32 @@ impl RoutingConfig {
             let spec = DeviceSpec::stereo(name, description, Direction::Playback);
             specs.push((DeckDevice::Desktop, spec));
         }
+        for app in &self.app_devices {
+            // Two names may differ only in what a node cannot be called.
+            let id = node_name_part(app);
+            let name = (1..)
+                .map(|n| match n {
+                    1 => format!("{namespace}.app.{id}"),
+                    n => format!("{namespace}.app.{id}.{n}"),
+                })
+                .find(|name| !specs.iter().any(|(_, spec)| spec.name == *name))
+                .unwrap_or_default();
+            let spec =
+                DeviceSpec::stereo(name, format!("{prefix}: only {app}"), Direction::Playback);
+            specs.push((DeckDevice::App(app.clone()), spec));
+        }
+        self.route_specs(&namespace, prefix, &mut specs);
         specs
+    }
+
+    /// Whether the deck's microphone is to be the default input. Another device that was chosen as
+    /// the default input comes first.
+    pub fn takes_microphone(&self) -> bool {
+        let is_free = matches!(
+            self.default_source,
+            None | Some(DeviceRef::Default | DeviceRef::Microphone)
+        );
+        self.enabled && self.system_microphone && is_free
     }
 
     /// The rules in effect: the list, then what the automatic modes stand for.
@@ -217,8 +295,83 @@ impl RoutingConfig {
         if self.desktop_device {
             rules.push(RoutingRule::playback("*", DeviceRef::Desktop).copying());
         }
+        let apps = self.app_devices.iter();
+        rules.extend(
+            apps.map(|app| {
+                RoutingRule::playback(app.as_str(), DeviceRef::App(app.clone())).copying()
+            }),
+        );
         rules
     }
+
+    /// Adds the devices of the routes that are on.
+    fn route_specs(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        specs: &mut Vec<(DeckDevice, DeviceSpec)>,
+    ) {
+        // Different names may look the same as the name of a node. The routes that are off count as
+        // well, so that no device gets another name when one is switched.
+        let mut taken: BTreeSet<String> = BTreeSet::new();
+        let mut free = |name: String| {
+            let numbered = (2..).map(|n| format!("{name}_{n}"));
+            let mut names = std::iter::once(name.clone()).chain(numbered);
+            let name = names.find(|name| !taken.contains(name)).unwrap_or(name);
+            taken.insert(name.clone());
+            name
+        };
+        let mut microphones: BTreeMap<DeckDevice, String> = BTreeMap::new();
+        if self.routes.iter().any(|route| route.enabled) {
+            let name = format!("{namespace}.silence");
+            let description = format!("{prefix} Silence");
+            let mut spec = DeviceSpec::stereo(name, description, Direction::Playback);
+            spec.priority = 2;
+            specs.push((DeckDevice::Silence, spec));
+        }
+        for route in &self.routes {
+            let (bus, microphone) = crate::route::devices(route);
+            let name = free(format!(
+                "{namespace}{ROUTE_PART}{}",
+                node_name_part(&route.id)
+            ));
+            let mut add = |device: DeckDevice, spec: DeviceSpec| {
+                if route.enabled && !specs.iter().any(|(known, _)| *known == device) {
+                    specs.push((device, spec));
+                }
+            };
+            let description = format!("{prefix} Route: {}", route.title(self));
+            add(
+                bus,
+                DeviceSpec::stereo(name, description, Direction::Playback),
+            );
+            let Some(microphone) = microphone else {
+                continue;
+            };
+            let label = route.destination_label();
+            let part = node_name_part(&label);
+            let (name, description) = match &route.destination {
+                RouteDestination::Microphone { .. } => (format!("{namespace}.input.{part}"), label),
+                _ => (
+                    format!("{namespace}.input.for_{part}"),
+                    format!("{prefix} for {label}"),
+                ),
+            };
+            let name = microphones
+                .entry(microphone.clone())
+                .or_insert_with(|| free(name));
+            let spec = DeviceSpec::stereo(name.clone(), description, Direction::Recording);
+            add(microphone, spec);
+        }
+    }
+}
+
+/// What follows the namespace in the name of a route's bus.
+const ROUTE_PART: &str = ".route.";
+
+/// Whether a device with this internal name is the bus of a route.
+pub(crate) fn is_route_name(name: &str) -> bool {
+    name.contains(ROUTE_PART)
 }
 
 /// Whether a device with this internal name is the sink of a mixer channel.
@@ -257,6 +410,38 @@ impl Section for RoutingConfig {
             toggle("microphone_device", "Virtual microphone")
                 .with_description("A microphone with effects that other applications can pick.")
                 .with_keywords(["mic", "voicemod", "input"]),
+            toggle(
+                "system_microphone",
+                "Use Rizzy Deck Microphone as the system microphone",
+            )
+            .with_description(
+                "Calls and games hear your effects and the soundboard with nothing to set up.",
+            )
+            .with_keywords(["default", "input", "call", "voice chat", "soundboard"]),
+            toggle(
+                "follow_system_microphone",
+                "Follow the microphone of the system",
+            )
+            .with_description(
+                "When you pick another microphone in the sound settings of the system, the mixer \
+                 records that one. Off keeps the one it has.",
+            )
+            .with_keywords(["default", "headset"]),
+            toggle(
+                "move_direct_recorders",
+                "Also move applications that record from my real microphone",
+            )
+            .with_description(
+                "Applications that were set to your own microphone hear Rizzy Deck instead, until \
+                 it quits.",
+            )
+            .with_keywords(["pinned", "voice chat", "obs"]),
+            toggle("sounds_only", "System microphone with sounds only")
+                .with_description(
+                    "Rizzy Deck Microphone is the system microphone also when the mixer sends no \
+                     real one to it, so calls do not hear you.",
+                )
+                .with_keywords(["default", "soundboard"]),
             new("stream_endpoint", "Stream device", SettingKind::Text)
                 .with_description("An existing output to use as the stream output."),
             new(
@@ -282,6 +467,9 @@ impl Section for RoutingConfig {
             toggle("auto_streaming", "Microphone for everyone")
                 .with_description("Give the virtual microphone to every application that records.")
                 .with_keywords(["auto streaming"]),
+            new("routes", "Audio routes", SettingKind::Entries)
+                .with_description("Sounds that are sent from one application or device to another.")
+                .with_keywords(["loopback", "send", "virtual microphone", "stream"]),
             new("default_sink", "Default output", SettingKind::Text)
                 .with_description("What applications play into by default while Rizzy Deck runs."),
             new("default_source", "Default input", SettingKind::Text).with_description(

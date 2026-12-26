@@ -87,6 +87,11 @@ impl Session {
         self.manifest.kind == "replay"
     }
 
+    /// Whether every source has a file of its own and nothing puts them together.
+    pub fn is_split(&self) -> bool {
+        !self.is_foreign && self.manifest.program.is_none() && !self.manifest.tracks.is_empty()
+    }
+
     /// The file to open: the program, everybody's sound together, or the first track.
     pub fn main_file(&self) -> Option<PathBuf> {
         let program = self.manifest.program.as_ref().map(|program| &program.file);
@@ -129,14 +134,14 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    /// Reads the folder of the recorder and that of the Discord call recorder. Blocks.
-    pub fn scan(output: &Path, sunbird: &SunbirdSettings) -> Self {
+    /// Reads the folder of the recorder, and with these settings that of the Discord call recorder.
+    /// Blocks.
+    pub fn scan(output: &Path, sunbird: Option<&SunbirdSettings>) -> Self {
         let mut found = Self::default();
         found.add(&Library::at(output), false);
-        let calls = sunbird.library();
-        if same_folder(calls.root(), output) {
-            // The recorder writes into the library of the other one.
-        } else {
+        let calls = sunbird.map(SunbirdSettings::library);
+        // The recorder may write into the library of the other one.
+        if let Some(calls) = calls.filter(|calls| !same_folder(calls.root(), output)) {
             found.add(&calls, true);
         }
         found
@@ -228,7 +233,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(own.join("broken")).unwrap();
         std::fs::write(own.join("broken").join(MANIFEST_FILE), "{").unwrap();
 
-        let found = Sessions::scan(&own, &calls(&other));
+        let found = Sessions::scan(&own, Some(&calls(&other)));
         let titles: Vec<_> = found
             .list
             .iter()
@@ -253,7 +258,7 @@ pub(crate) mod tests {
         assert!(found.list[0].main_file().is_some());
         assert_eq!(found.list[0].size("other.mkv"), None);
         // The same folder for both is listed once, as our own.
-        let found = Sessions::scan(&own, &calls(&own));
+        let found = Sessions::scan(&own, Some(&calls(&own)));
         assert_eq!(found.list.len(), 2);
         assert!(found.list.iter().all(|session| !session.is_foreign));
     }
@@ -272,6 +277,7 @@ pub(crate) mod tests {
             user_id: None,
             file: file.into(),
             start_offset_ms: 0,
+            file_start_ms: 0,
             duration_ms: 1,
             bytes,
             marks: Vec::new(),

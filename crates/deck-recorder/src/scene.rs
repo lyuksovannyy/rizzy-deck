@@ -339,6 +339,22 @@ impl SourceSpec {
         }
     }
 
+    /// Whether it is something that moves by itself: a screen, a window, a camera or a stream.
+    pub const fn is_live(&self) -> bool {
+        !matches!(
+            self,
+            Self::Image { .. } | Self::Color { .. } | Self::Text(_)
+        )
+    }
+
+    /// Whether both are the same source. A window stays the same when its title changes.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Window { id, .. }, Self::Window { id: other, .. }) => id == other,
+            _ => self == other,
+        }
+    }
+
     /// The Discord user it belongs to.
     pub fn user_id(&self) -> Option<&str> {
         match self {

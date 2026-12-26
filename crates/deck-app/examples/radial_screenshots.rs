@@ -12,14 +12,16 @@ use deck_core::command::Invocation;
 use deck_core::settings::{Appearance as Look, Theme};
 use deck_radial::{Icon, RadialItem, RadialMenu, RadialPage as Page, RadialSettings, Slots};
 use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::*;
 use rizzy_deck::app;
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::pages::radial::{Panel, RadialPage};
+use rizzy_deck::services::Services;
 use rizzy_deck::services::headless::Headless;
-use rizzy_deck::services::radial::OpenMenu;
+use rizzy_deck::services::radial::{Aimed, OpenMenu};
 use rizzy_deck::shell::MainWindow;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -27,8 +29,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const WINDOW: Size<Pixels> = size(px(1080.0), px(720.0));
-/// Without room for the list of menus.
-const MEDIUM: Size<Pixels> = size(px(960.0), px(640.0));
 const SMALLEST: Size<Pixels> = size(px(820.0), px(520.0));
 const OVERLAY: Size<Pixels> = size(px(520.0), px(440.0));
 
@@ -146,22 +146,69 @@ fn main() -> Result<(), Box<dyn Error>> {
         library.add_menu(stream)?;
         library.add_menu(quick)
     })?;
+    // Each window goes on where the last one was closed.
+    editor_then(
+        &mut cx,
+        &out,
+        "radial-editor-list",
+        WINDOW,
+        |window, cx| window.press("escape", cx),
+        open_first,
+    )?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-menu",
+        WINDOW,
+        |page, window, cx| {
+            open_first(page, window, cx);
+        },
+    )?;
+    editor_then(
+        &mut cx,
+        &out,
+        "radial-editor-menu-scrolled",
+        WINDOW,
+        |window, cx| {
+            let far = ScrollDelta::Pixels(point(px(0.0), px(-2000.0)));
+            window.scroll("menu-settings", far, cx);
+        },
+        open_first,
+    )?;
+    let shortcut = |keys: &str| -> Result<(), Box<dyn Error>> {
+        let keys = keys.parse()?;
+        store.edit(|library| {
+            let id = library.menus[0].id.clone();
+            library.set_shortcut(&id, Some(keys))
+        })?;
+        Ok(())
+    };
+    shortcut("Ctrl+Alt+Shift+Super+F12")?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-long-shortcut",
+        SMALLEST,
+        open_first,
+    )?;
+    shortcut("Ctrl+Alt+R")?;
     editor(
         &mut cx,
         &out,
         "radial-editor",
         WINDOW,
         |page, window, cx| {
+            open_first(page, window, cx);
             page.select_slot(6, window, cx);
         },
     )?;
-    editor(&mut cx, &out, "radial-editor-menu", WINDOW, |_, _, _| {})?;
     editor(
         &mut cx,
         &out,
         "radial-editor-actions",
         WINDOW,
         |page, window, cx| {
+            open_first(page, window, cx);
             page.select_slot(3, window, cx);
         },
     )?;
@@ -171,6 +218,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "radial-editor-icons",
         WINDOW,
         |page, window, cx| {
+            open_first(page, window, cx);
             page.select_slot(0, window, cx);
             page.show(Panel::Icons, window, cx);
         },
@@ -179,15 +227,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         &mut cx,
         &out,
         "radial-editor-center",
-        MEDIUM,
-        |page, window, cx| page.select_center(window, cx),
+        WINDOW,
+        |page, window, cx| {
+            open_first(page, window, cx);
+            page.select_center(window, cx);
+        },
     )?;
     editor(
         &mut cx,
         &out,
         "radial-editor-narrow",
         SMALLEST,
-        |_, _, _| {},
+        |page, window, cx| {
+            open_first(page, window, cx);
+        },
     )?;
     editor(
         &mut cx,
@@ -198,6 +251,40 @@ fn main() -> Result<(), Box<dyn Error>> {
             page.select_slot(1, window, cx);
         },
     )?;
+    let large = Look {
+        ui_scale: 1.5,
+        ..look(Theme::Dark, Accent::Green)
+    };
+    wear(&mut cx, large)?;
+    editor(
+        &mut cx,
+        &out,
+        "radial-editor-large-scale",
+        WINDOW,
+        |page, window, cx| {
+            open_first(page, window, cx);
+        },
+    )?;
+    editor_then(
+        &mut cx,
+        &out,
+        "radial-editor-large-scale-list",
+        WINDOW,
+        |window, cx| window.press("escape", cx),
+        open_first,
+    )?;
+    editor_then(
+        &mut cx,
+        &out,
+        "radial-editor-large-scale-menu",
+        WINDOW,
+        |window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+        },
+        open_first,
+    )?;
     wear(&mut cx, look(Theme::Light, Accent::Blue))?;
     editor(
         &mut cx,
@@ -205,6 +292,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "radial-editor-light",
         WINDOW,
         |page, window, cx| {
+            open_first(page, window, cx);
             page.select_slot(2, window, cx);
         },
     )?;
@@ -215,12 +303,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         "radial-editor-undo",
         WINDOW,
         |page, window, cx| {
+            open_first(page, window, cx);
             page.select_slot(1, window, cx);
             page.remove_item(cx);
         },
     )?;
     println!("{}", out.display());
     Ok(())
+}
+
+/// Opens the settings of the first menu.
+fn open_first(page: &mut RadialPage, window: &mut Window, cx: &mut Context<RadialPage>) {
+    let library = Services::global(cx).radial.library();
+    if let Some(menu) = library.menus.first() {
+        page.open_menu(&menu.id, window, cx);
+    }
 }
 
 /// The main window with the editor, and what somebody did there.
@@ -231,8 +328,20 @@ fn editor(
     size: Size<Pixels>,
     act: impl FnOnce(&mut RadialPage, &mut Window, &mut Context<RadialPage>) + 'static,
 ) -> Result<(), Box<dyn Error>> {
+    editor_then(cx, out, name, size, |_, _| {}, act)
+}
+
+/// [`editor`], with something done in the window afterwards.
+fn editor_then(
+    cx: &mut HeadlessAppContext,
+    out: &Path,
+    name: &str,
+    size: Size<Pixels>,
+    then: fn(&mut Window, &mut App),
+    act: impl FnOnce(&mut RadialPage, &mut Window, &mut Context<RadialPage>) + 'static,
+) -> Result<(), Box<dyn Error>> {
     let entry = rizzy_deck::pages::find(RadialPage::ID).ok_or("the page is not listed")?;
-    shoot(cx, out, name, size, move |window, cx| {
+    shoot(cx, out, name, size, then, move |window, cx| {
         let main = MainWindow::new(entry, window, cx);
         if let Some(Ok(page)) = main
             .current_view()
@@ -359,14 +468,26 @@ fn overlay(
         session: 0,
         menu: Arc::new(RadialSettings::default().prepare(menu, 1.0)),
         page,
-        highlighted,
+        aimed: Aimed {
+            page,
+            highlighted,
+            ..Default::default()
+        },
+        shows_cursor: true,
         placement: Default::default(),
         needs_pointer: false,
     };
-    shoot(cx, out, name, OVERLAY, move |_, cx| InFrontOf {
-        desktop,
-        overlay: cx.new(|_| OverlayView::of(&open, None)),
-    })
+    shoot(
+        cx,
+        out,
+        name,
+        OVERLAY,
+        |_, _| {},
+        move |_, cx| InFrontOf {
+            desktop,
+            overlay: cx.new(|_| OverlayView::of(&open, None)),
+        },
+    )
 }
 
 fn shoot<V: Render>(
@@ -374,14 +495,16 @@ fn shoot<V: Render>(
     out: &Path,
     name: &str,
     size: Size<Pixels>,
+    then: fn(&mut Window, &mut App),
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) -> Result<(), Box<dyn Error>> {
-    use gpui_kit::test::TestWindowExt as _;
     let window = cx.open_window(size, |window, cx| {
         let view = cx.new(|cx| build(window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     })?;
     let handle = window.into();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| then(window, cx))?;
     for _ in 0..4 {
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))?;

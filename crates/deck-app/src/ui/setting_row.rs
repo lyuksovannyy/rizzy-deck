@@ -1,0 +1,135 @@
+//! Settings on the page of a feature: rows with lines between them, below a title.
+
+use super::{DISABLED, ROW_INSET, SectionHeader};
+use crate::theme::{ActiveTokens as _, u};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+/// A title with what it is about on the left, and something to change it with on the right, or below
+/// where there is no room for it.
+pub struct SettingRow {
+    id: SharedString,
+    title: SharedString,
+    about: SharedString,
+    error: Option<SharedString>,
+    is_wide: bool,
+    is_tall: bool,
+    is_disabled: bool,
+}
+
+impl SettingRow {
+    /// `about` may be empty.
+    pub fn new(
+        id: impl Into<SharedString>,
+        title: impl Into<SharedString>,
+        about: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            about: about.into(),
+            error: None,
+            is_wide: false,
+            is_tall: false,
+            is_disabled: false,
+        }
+    }
+
+    /// Why the value was refused.
+    pub fn error(mut self, error: Option<SharedString>) -> Self {
+        self.error = error;
+        self
+    }
+
+    /// The control takes the whole width, below the text.
+    pub fn wide(mut self, is_wide: bool) -> Self {
+        self.is_wide = is_wide;
+        self
+    }
+
+    /// The control is a list, and the title belongs at its top.
+    pub fn tall(mut self, is_tall: bool) -> Self {
+        self.is_tall = is_tall;
+        self
+    }
+
+    /// It cannot be changed now.
+    pub fn disabled(mut self, is_disabled: bool) -> Self {
+        self.is_disabled = is_disabled;
+        self
+    }
+
+    /// The row with this control.
+    pub fn render(self, control: impl IntoElement, cx: &App) -> AnyElement {
+        let tokens = cx.tokens();
+        let has_about = !self.about.is_empty();
+        div()
+            .id(self.id)
+            .test_support()
+            .flex()
+            .flex_wrap()
+            .map(|this| match self.is_tall {
+                true => this.items_start(),
+                false => this.items_center(),
+            })
+            .justify_end()
+            .gap_x(u(24.0))
+            .gap_y(u(8.0))
+            .px(u(ROW_INSET))
+            .py(u(if has_about { 12.0 } else { 8.0 }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(u(200.0))
+                    .line_height(u(20.0))
+                    .child(
+                        div()
+                            .when(self.is_disabled, |this| this.opacity(DISABLED))
+                            .child(self.title),
+                    )
+                    .when(has_about, |this| {
+                        this.child(div().text_color(tokens.text_secondary).child(self.about))
+                    })
+                    .when_some(self.error, |this, error| {
+                        this.child(
+                            div()
+                                .id("error")
+                                .role(Role::Alert)
+                                .aria_label(error.clone())
+                                .test_support()
+                                .text_color(tokens.danger)
+                                .child(error),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .max_w_full()
+                    .when(self.is_wide, |this| this.w_full())
+                    .child(control),
+            )
+            .into_any_element()
+    }
+}
+
+/// Rows below a title, with lines between them.
+pub fn setting_group(
+    title: &'static str,
+    rows: Vec<AnyElement>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let separator = cx.tokens().separator;
+    let rows = rows.into_iter().enumerate().map(move |(index, row)| {
+        div()
+            .when(index > 0, |this| {
+                this.child(div().h(px(1.0)).mx(u(ROW_INSET)).bg(separator))
+            })
+            .child(row)
+    });
+    div()
+        .flex_none()
+        .pb(u(16.0))
+        .child(SectionHeader::new(title))
+        .children(rows)
+}

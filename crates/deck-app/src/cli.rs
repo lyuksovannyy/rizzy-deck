@@ -9,7 +9,8 @@ use std::ffi::OsString;
 
 /// What `--help` prints.
 pub const HELP: &str = "\
-rizzy-deck: command palette, macros, soundpad, mixer and recorder
+rizzy-deck: command palette, clipboard history, emoji picker, macros, radial menus,
+soundboard, mixer and recorder
 
 Usage: rizzy-deck [--minimized]
        rizzy-deck <command>
@@ -20,7 +21,9 @@ Commands, carried out by the running rizzy-deck (which is started if need be):
   hide                  Close the palette and the main window, and keep running
   quit                  Quit rizzy-deck
   settings [id]         Open the settings, at a setting such as \"appearance.accent\"
-  invoke <id> [json]    Run any command of the palette by its id, with JSON arguments
+  invoke <id> [json]    Run any command of the palette by its id, with JSON arguments:
+                        \"invoke clipboard.history\" opens the clipboard history, and
+                        \"invoke emoji.toggle\" the emoji picker
 
 Options:
   --minimized           Start in the tray without opening a window; does nothing when

@@ -7,7 +7,7 @@
 //! - **An application** ([`Source::Process`]): what it and its child processes play, into whatever
 //!   output. The id has the name of the program, so it is found again after a restart.
 //! - **The desktop** ([`DESKTOP_SOUND`], [`Source::Desktop`]): everything except this program, so
-//!   that the monitor mix and the soundpad are not recorded a second time.
+//!   that the monitor mix and the soundboard are not recorded a second time.
 //!
 //! The last two need Windows 10 2004. Before that, the desktop is what the default output plays, the
 //! deck's own sound included, and there are no applications.
@@ -28,6 +28,15 @@ pub const DESKTOP_SOUND: &str = if cfg!(target_os = "macos") {
 } else {
     "wasapi-loopback:desktop"
 };
+
+/// Whether [`DESKTOP_SOUND`] is really without the sound of this program. Before Windows 10 2004 it
+/// is what the default output plays, whoever plays it.
+pub fn desktop_is_without_us() -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::has_process_loopback();
+    #[cfg(not(target_os = "windows"))]
+    true
+}
 
 #[cfg(any(target_os = "windows", test))]
 const PROCESS: &str = "wasapi-process:";

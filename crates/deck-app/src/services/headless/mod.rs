@@ -42,7 +42,9 @@
 //! | Global shortcuts | [`FakeKeys`] |
 //! | Simulated keys and mouse | [`Headless::typed`] |
 //! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
+//! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
+//! | The installed programs | None, or those of [`Headless::install_apps`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
 //! | The virtual camera | [`FakeCamera`] |
 //! | The mouse of radial menus, and where it is | [`FakeRadial`] |
@@ -52,8 +54,9 @@
 //!
 //! The virtual audio devices, Discord and the focused window are off, and their handles return
 //! [`ServiceError::Off`](super::ServiceError::Off). For the first there is [`FakeSound`]. For a
-//! Discord call, let [`deck_sunbird::sender::Server`] listen at an address in the folder of the
-//! test, and give [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
+//! Discord call, switch Discord sources on with [`Headless::offer_discord`], let
+//! [`deck_sunbird::sender::Server`] listen at an address in the folder of the test, and give
+//! [`Backends::discord`] a [`deck_sunbird::Receiver`] whose
 //! [`ReceiverConfig::endpoint`](deck_sunbird::ReceiverConfig::endpoint) is that address.
 
 mod fakes;
@@ -67,7 +70,8 @@ pub use radial::FakeRadial;
 pub use window::settle;
 
 use super::state::lock;
-use super::{Backends, GlobalKeys, PluginKit, Request, Services};
+use super::{Backends, ExperimentalSettings, GlobalKeys, PluginKit, Request, Services};
+use deck_clipboard::backend::fake::Fake as FakeClipboard;
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
@@ -80,6 +84,7 @@ use deck_hotkeys::{
     HotkeyStatus, RawEvent,
 };
 use deck_input::Simulator;
+use deck_palette::apps::App;
 use deck_palette::cache::Catalog;
 use deck_palette::open::{CommandLine, OpenError, Opener};
 use deck_palette::{PaletteDeps, Start};
@@ -121,12 +126,15 @@ pub struct Headless {
     pub opened: Opened,
     /// Texts that were copied without a window.
     pub copied: Copied,
+    /// The clipboard.
+    pub clipboard: FakeClipboard,
     /// The screens, windows and cameras.
     pub screens: FakeScreens,
     /// The virtual camera.
     pub camera: FakeCamera,
     /// The mouse, as radial menus take it.
     pub radial: FakeRadial,
+    installed: Arc<Mutex<Vec<App>>>,
 }
 
 impl Headless {
@@ -154,11 +162,16 @@ impl Headless {
         let screens = FakeScreens::new(&paths);
         let opened = Opened::default();
         let opener = opened.clone();
+        let installed: Arc<Mutex<Vec<App>>> = Arc::default();
+        let apps = installed.clone();
         let (services, requests) =
             Services::build(paths, settings, |settings, commands, paths| PaletteDeps {
                 opener: Arc::new(opener),
+                apps: Catalog::new(None, move || lock(&apps).clone()),
                 ..palette(settings, commands, paths)
             });
+        // The same answers on every desktop that runs the tests.
+        services.media.set_desktop("");
         Ok(Self {
             services,
             requests,
@@ -166,10 +179,25 @@ impl Headless {
             typed: deck_input::Recorder::new(),
             opened,
             copied: Copied::default(),
+            clipboard: FakeClipboard::new(),
             screens,
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
+            installed,
         })
+    }
+
+    /// Installs these programs, in place of those there were.
+    pub fn install_apps(&self, apps: Vec<App>) {
+        *lock(&self.installed) = apps;
+        self.services.finder.engine().apps().refresh();
+    }
+
+    /// Switches Discord sources on, which are off for the user so far. Before [`Self::run`].
+    pub fn offer_discord(&self) -> Result<(), HeadlessError> {
+        let settings = &self.services.settings;
+        settings.update::<ExperimentalSettings>(|experimental| experimental.discord = true)?;
+        Ok(())
     }
 
     /// The back ends that stand in for the real ones.
@@ -178,9 +206,10 @@ impl Headless {
         let typed = self.typed.clone();
         let paths = self.services.paths.clone();
         let settings = self.services.settings.clone();
+        let clipboard = self.clipboard.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
         Backends {
-            soundpad: true,
+            soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::NullBackend)))),
             capture: Some(Arc::new(move || Ok(Arc::new(screens.clone())))),
             // Never the Sunbird of the user.
@@ -197,6 +226,7 @@ impl Headless {
                 copied.write_down(text);
                 Ok(())
             })),
+            clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
             ai: Some(Arc::new(move || {

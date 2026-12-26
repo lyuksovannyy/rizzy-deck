@@ -135,10 +135,10 @@ pub(super) fn store(
     Ok(())
 }
 
-/// The shortcuts that were settings of the soundpad before its commands had them.
+/// The shortcuts that were settings of the soundboard before its commands had them.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct OldSoundpad {
+struct OldSoundboard {
     #[serde(with = "deck_core::shortcut::optional")]
     stop_all_shortcut: Option<Shortcut>,
     #[serde(with = "deck_core::shortcut::optional")]
@@ -147,22 +147,22 @@ struct OldSoundpad {
     previous_board_shortcut: Option<Shortcut>,
 }
 
-impl Section for OldSoundpad {
-    const NAME: &'static str = "soundpad";
+impl Section for OldSoundboard {
+    const NAME: &'static str = "soundboard";
 
     fn descriptors() -> Vec<SettingDescriptor> {
         Vec::new()
     }
 }
 
-/// Moves the shortcuts out of the soundpad's settings to its commands. One that the user gave the
+/// Moves the shortcuts out of the soundboard's settings to its commands. One that the user gave the
 /// command as well stays, and so do keys that another command has.
-pub(super) fn adopt_soundpad_shortcuts(settings: &SettingsStore) {
-    let old: OldSoundpad = settings.get();
+pub(super) fn adopt_soundboard_shortcuts(settings: &SettingsStore) {
+    let old: OldSoundboard = settings.get();
     let old = [
-        ("soundpad.stop_all", old.stop_all_shortcut),
-        ("soundpad.board.next", old.next_board_shortcut),
-        ("soundpad.board.previous", old.previous_board_shortcut),
+        ("soundboard.stop_all", old.stop_all_shortcut),
+        ("soundboard.board.next", old.next_board_shortcut),
+        ("soundboard.board.previous", old.previous_board_shortcut),
     ];
     if old.iter().all(|(_, shortcut)| shortcut.is_none()) {
         return;
@@ -176,9 +176,9 @@ pub(super) fn adopt_soundpad_shortcuts(settings: &SettingsStore) {
             }
         }
     });
-    let result = moved.and_then(|()| settings.set(&OldSoundpad::default()));
+    let result = moved.and_then(|()| settings.set(&OldSoundboard::default()));
     if let Err(error) = result {
-        log::error!("the shortcuts of the soundpad were not moved to its commands: {error}");
+        log::error!("the shortcuts of the soundboard were not moved to its commands: {error}");
     }
 }
 
@@ -263,15 +263,15 @@ mod tests {
     }
 
     #[test]
-    fn the_shortcuts_of_the_soundpad_move_to_its_commands_once() {
+    fn the_shortcuts_of_the_soundboard_move_to_its_commands_once() {
         let settings = settings();
-        settings.register::<deck_soundpad::SoundpadSettings>();
+        settings.register::<deck_soundboard::SoundboardSettings>();
         let volume = |settings: &SettingsStore| {
-            let soundpad: deck_soundpad::SoundpadSettings = settings.get();
-            soundpad.volume
+            let soundboard: deck_soundboard::SoundboardSettings = settings.get();
+            soundboard.volume
         };
-        (settings.update::<deck_soundpad::SoundpadSettings>(|all| all.volume = 0.5)).unwrap();
-        let old = OldSoundpad {
+        (settings.update::<deck_soundboard::SoundboardSettings>(|all| all.volume = 0.5)).unwrap();
+        let old = OldSoundboard {
             stop_all_shortcut: Some(keys("Ctrl+F12")),
             next_board_shortcut: Some(keys("Ctrl+F11")),
             previous_board_shortcut: Some(keys("Ctrl+F10")),
@@ -286,20 +286,22 @@ mod tests {
                 let taken = Binding::Keys(keys("Ctrl+F10"));
                 bindings.commands.insert("recorder.mark".into(), taken);
                 let own = Binding::Keys(keys("Ctrl+F1"));
-                bindings.commands.insert("soundpad.board.next".into(), own);
+                bindings
+                    .commands
+                    .insert("soundboard.board.next".into(), own);
             })
             .unwrap();
-        adopt_soundpad_shortcuts(&settings);
+        adopt_soundboard_shortcuts(&settings);
         let is = |text| Some(Binding::Keys(keys(text)));
-        assert_eq!(chosen("soundpad.stop_all"), is("Ctrl+F12"));
-        assert_eq!(chosen("soundpad.board.next"), is("Ctrl+F1"));
-        assert_eq!(chosen("soundpad.board.previous"), None);
+        assert_eq!(chosen("soundboard.stop_all"), is("Ctrl+F12"));
+        assert_eq!(chosen("soundboard.board.next"), is("Ctrl+F1"));
+        assert_eq!(chosen("soundboard.board.previous"), None);
         assert_eq!(volume(&settings), 0.5);
 
         // What the user removes afterwards does not come back.
         settings.set(&Keybindings::default()).unwrap();
-        adopt_soundpad_shortcuts(&settings);
-        assert_eq!(chosen("soundpad.stop_all"), None);
+        adopt_soundboard_shortcuts(&settings);
+        assert_eq!(chosen("soundboard.stop_all"), None);
     }
 
     #[test]

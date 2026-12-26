@@ -311,7 +311,8 @@ mod tests {
         // Both changes were one write.
         assert_eq!(written.try_iter().count(), 1);
 
-        writer.delete(makro.id.clone());
+        // Like `delete`, but not before it was looked at.
+        writer.change(makro.id.clone(), None, true);
         writer.overlay(&mut seen);
         assert!(seen.is_empty());
         assert!(writer.flush(Duration::from_secs(20)));

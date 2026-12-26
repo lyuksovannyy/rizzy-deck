@@ -1,4 +1,4 @@
-use super::{icon, step};
+use super::{RevealOnTab as _, icon, step};
 use crate::theme::{ActiveTokens as _, u};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
@@ -152,6 +152,7 @@ impl RenderOnce for Swatches {
                     .child(swatch_separator(cx))
                     .child(custom)
             }))
+            .reveal_on_tab()
     }
 }
 

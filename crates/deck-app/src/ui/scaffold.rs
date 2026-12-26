@@ -14,6 +14,7 @@ pub struct PageScaffold {
     actions: Vec<AnyElement>,
     views: Option<Segmented>,
     toolbar: Option<AnyElement>,
+    about: Option<SharedString>,
     content: Option<AnyElement>,
 }
 
@@ -26,6 +27,7 @@ impl PageScaffold {
             actions: Vec::new(),
             views: None,
             toolbar: None,
+            about: None,
             content: None,
         }
     }
@@ -53,6 +55,12 @@ impl PageScaffold {
     /// A second row under the header, for controls that need the width.
     pub fn toolbar(mut self, toolbar: impl IntoElement) -> Self {
         self.toolbar = Some(toolbar.into_any_element());
+        self
+    }
+
+    /// One line below that row, about what is chosen in it.
+    pub fn about(mut self, about: impl Into<SharedString>) -> Self {
+        self.about = Some(about.into());
         self
     }
 
@@ -117,6 +125,18 @@ impl RenderOnce for PageScaffold {
                         })),
                 )
             })
+            .children(self.about.map(|about| {
+                div()
+                    .flex_none()
+                    .px(u(20.0))
+                    // Closer to the row that it is about than to what follows.
+                    .mt(u(-4.0))
+                    .pb(u(12.0))
+                    .text_size(u(text::SMALL))
+                    .line_height(u(16.0))
+                    .text_color(tokens.text_secondary)
+                    .child(about)
+            }))
             .child(div().h(px(1.0)).flex_none().bg(tokens.separator))
             .child(div().flex_1().min_h_0().children(self.content))
     }

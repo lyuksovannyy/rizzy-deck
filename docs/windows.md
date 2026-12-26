@@ -18,11 +18,6 @@ start it.
 | Cameras as sources, on the N editions only | The Media Feature Pack: Settings > System > Optional features | Displays and windows can be captured, cameras cannot |
 | AI through a command-line tool | That tool, such as `claude` or `codex` | The HTTP providers work |
 
-Not possible on Windows so far: the voices, cameras and streams of a Discord call one by one, as the plugin
-reads them from Discord's Linux build. Who is in the call is shown. Who is speaking is not, because that is
-worked out from the same sound. For the rest, capture Discord's window, and add "The whole call" to the
-mixer and that channel to the recording.
-
 ## Sound of the computer
 
 A new mixer has a "Desktop" channel. It records what programs play on any device, except for the deck
@@ -40,6 +35,27 @@ channel with a virtual cable: it would be in the stream mix twice.
 
 The recorder also offers the same sound as "Desktop Audio". Add it only without the Desktop channel, or while
 that is muted in the stream mix. Otherwise everything is in the video twice, and the Recorder page warns of it.
+
+## Routes
+
+A route in the mixer sends the sound of a program, a microphone or a device somewhere else. Windows has no way to
+connect programs directly, so the deck records the source (process loopback for a program) and plays it to the
+destination, which adds some tens of milliseconds, and only while the deck runs.
+
+- To an output: works without a driver.
+- Into the microphone of a program, or as a microphone of its own: needs a virtual cable that nothing else uses,
+  as the deck plays into the cable and the other program records from it. The deck's own microphone takes one
+  cable, so this needs a second one. The route says so when there is none.
+- The microphone that a program keeps besides goes into the same cable, once, and the volume and the mute of a
+  route are not for it. To try: mute a route into a call, and talk.
+
+## The system microphone
+
+Windows lets no program create an audio device, so the microphone of the deck is the output side of a cable.
+With one set as the virtual microphone, the deck makes it the default input, for ordinary programs and for
+calls (Windows has a default for each), and gives both back when the mixer stops. The interface for that,
+`IPolicyConfig`, is not documented by Microsoft; where it does not answer, the Mixer says so, and you
+choose the cable under Settings > System > Sound > Input.
 
 ## The installer
 
@@ -65,10 +81,25 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 4. The Desktop channel, "Sound of" a device and of a program: silence between sounds, a program that quits
    and comes back, and another default device in the middle of it.
 5. With VB-CABLE as the microphone in a Discord call and a new mixer, the others hear the user's microphone
-   and the soundpad, and neither themselves nor a video that plays. The recording has all of it.
+   and the soundboard, and neither themselves nor a video that plays. The recording has all of it.
    A program moved to a channel with a second cable is heard once in the headphones, and once in the
    recording after the Desktop channel was muted.
-6. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
-7. Capturing displays, windows and a camera, with two displays of the same model.
-8. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
-9. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
+6. The system microphone: with the mixer on, Sound > Input shows the cable, for calls too, and Discord set to
+   "Default" hears the soundboard. Another microphone picked there is recorded by the mixer within a second, and
+   the cable is the default again. After quitting, and after ending the program in the Task Manager and starting
+   it again with the switch off, the real microphone is back.
+7. Routes, in the mixer: a program to a second output, heard on both; the same with "Keep it audible" off, for
+   which the program is moved to a spare cable. A program to the microphone of another one with VB-CABLE: the
+   other program is moved to the cable's input, hears the first, and has its own microphone again when the route
+   is off or the deck quits. Each route's meter, and what it says without a cable. The delay between the
+   original and the copy, which should be some tens of milliseconds.
+8. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
+9. Capturing displays, windows and a camera, with two displays of the same model.
+10. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
+11. The clipboard history: a text from a browser, a screenshot and files from the Explorer are each kept once and go
+    back with their formats; a password copied from a password manager is not kept. Windows has Win+V for its own
+    history, so the page either says that the keys are taken, or they open ours alone.
+12. The emoji picker: Win+. opens ours and not the panel of Windows, or the page Emojis says that the keys are
+    taken. A picked emoji arrives in the app that was in front, and what was on the clipboard is as before.
+    Windows has no flags, so those show as letters.
+13. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.

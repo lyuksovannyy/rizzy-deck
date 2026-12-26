@@ -4,7 +4,7 @@
 //! when shrinking, so that text in a shrunken window neither shimmers nor loses strokes. Crop, flip
 //! and clipping are part of the coefficient tables and cost nothing extra.
 
-use super::parallel_bands;
+use super::{Purpose, parallel_bands};
 use std::ops::Range;
 
 /// Weights are fixed-point numbers with this many fractional bits.
@@ -147,10 +147,16 @@ impl<'a> Picture<'a> {
 }
 
 /// Scales `picture` into `out`, which becomes `x.len()` by `y.len()` pixels without padding.
-pub(super) fn resize(picture: Picture<'_>, x: &Axis, y: &Axis, out: &mut Vec<u8>) {
+pub(super) fn resize(
+    purpose: Purpose,
+    picture: Picture<'_>,
+    x: &Axis,
+    y: &Axis,
+    out: &mut Vec<u8>,
+) {
     let row_len = x.len() * 4;
     out.resize(row_len * y.len(), 0);
-    parallel_bands(out, row_len, |first_row, band| {
+    parallel_bands(purpose, out, row_len, |first_row, band| {
         let mut cache = RowCache::new(picture, x, y.taps);
         for (i, out) in band.chunks_exact_mut(row_len).enumerate() {
             let dest = first_row + i;
@@ -300,11 +306,11 @@ fn weigh_rows(rows: &[&[u8]], weights: &[i32], out: &mut [u8]) {
 }
 
 /// Swaps rows and columns of a picture `width` pixels wide without padding.
-pub(super) fn transpose(source: &[u8], width: usize, out: &mut Vec<u8>) {
+pub(super) fn transpose(purpose: Purpose, source: &[u8], width: usize, out: &mut Vec<u8>) {
     let height = source.len() / 4 / width;
     out.resize(source.len(), 0);
     let source = source.as_chunks::<4>().0;
-    parallel_bands(out, height * 4, |first_row, band| {
+    parallel_bands(purpose, out, height * 4, |first_row, band| {
         // Small blocks, as every pixel of a column is in another cache line.
         const BLOCK: usize = 16;
         let band = band.as_chunks_mut::<4>().0;
@@ -382,7 +388,7 @@ mod tests {
     fn transposes() {
         let source: Vec<u8> = (0..6).flat_map(|i| [i, 0, 0, 255]).collect();
         let mut out = Vec::new();
-        transpose(&source, 3, &mut out);
+        transpose(Purpose::Recording, &source, 3, &mut out);
         let first: Vec<u8> = out.chunks(4).map(|p| p[0]).collect();
         assert_eq!(first, [0, 3, 1, 4, 2, 5]);
     }

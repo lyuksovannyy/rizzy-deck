@@ -28,12 +28,20 @@
 //! Such an output is only seen by this program, so the stream output and the microphone, which are
 //! for others to record from, still need a driver. An application cannot be moved to a real device.
 //!
+//! # Routes
+//!
+//! Applications cannot be connected to each other either, so the deck carries the sound of a route
+//! ([`CarryJob`](crate::CarryJob)): a tap of its own reads the applications, silencing them or not,
+//! and is played to the output or into a spare virtual device. Which microphone an application
+//! records from cannot be changed from outside, so such routes end at a virtual microphone that the
+//! user chooses in the application.
+//!
 //! # Changes
 //!
 //! The graph is polled about once a second.
 
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
-use crate::config::is_channel_name;
+use crate::config::{is_channel_name, is_route_name};
 use crate::device::{
     AggregateSpec, Capabilities, DeviceSpec, VirtualDevice, detect_cables, virtual_product,
 };
@@ -327,13 +335,14 @@ impl TapMaker for ProcessTaps {
         &self,
         spec: &DeviceSpec,
         contents: &Contents,
+        silences: bool,
     ) -> std::result::Result<ProcessTap, NoTap> {
         let scope = scope_of(contents);
         Ok(ProcessTap::new(
             &spec.name,
             &spec.description,
             &scope,
-            true,
+            silences,
         )?)
     }
 
@@ -522,7 +531,8 @@ impl RoutingBackend for CoreAudio {
     }
 
     fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice> {
-        if spec.direction != Direction::Playback || !is_channel_name(&spec.name) {
+        let is_private = is_channel_name(&spec.name) || is_route_name(&spec.name);
+        if spec.direction != Direction::Playback || !is_private {
             return Err(no_driver(&format!("creating {:?}", spec.description)));
         }
         if !tap::is_supported() {
@@ -666,6 +676,14 @@ impl RoutingBackend for CoreAudio {
             true => MoveOutcome::Moved,
             false => MoveOutcome::Pending,
         })
+    }
+
+    fn copy_streams(&self, device: NodeId, streams: &[NodeId]) -> Result<()> {
+        let graph = self.live.get();
+        let processes = streams.iter().filter_map(|stream| graph.node(*stream));
+        let processes = processes.filter_map(|stream| stream.app.process_id);
+        self.taps.lock().copy(device, processes.collect())?;
+        self.refresh().map(drop)
     }
 
     fn device_problem(&self, device: NodeId) -> Option<RoutingError> {

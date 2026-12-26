@@ -26,6 +26,14 @@ pub(super) fn row_icon(icon: Option<&Icon>, fallback: &'static str) -> RowIcon {
     }
 }
 
+/// The image of an installed application, if it has one that can be shown.
+pub(crate) fn app_image(app: &deck_palette::apps::App) -> Option<std::sync::Arc<Path>> {
+    match row_icon(app.icon.as_ref(), "app-window") {
+        RowIcon::File(path) => Some(path),
+        _ => None,
+    }
+}
+
 /// The Lucide name of an icon of the engine: most are the same, and search engines have a name of
 /// their own, which Lucide, without brands, does not know.
 fn symbol(name: &str) -> Option<String> {

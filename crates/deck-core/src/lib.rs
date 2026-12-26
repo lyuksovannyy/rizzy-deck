@@ -50,6 +50,7 @@ pub mod keys;
 pub mod media;
 pub mod paths;
 pub mod platform;
+pub mod renamed;
 pub mod settings;
 pub mod shortcut;
 pub mod text;

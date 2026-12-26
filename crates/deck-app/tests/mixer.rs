@@ -42,6 +42,7 @@ fn start_with(
     change: impl FnOnce(&mut Backends),
 ) -> (Headless, FakeSound) {
     let mut app = Headless::prepare(folder).unwrap();
+    app.offer_discord().unwrap();
     let sound = FakeSound::default();
     let system = sound.clone();
     let mut backends = Backends {
@@ -1334,7 +1335,7 @@ fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let window = mixer.window;
-    assert_eq!(sent(&mixer), ["Microphone", "Soundpad (Stream)"]);
+    assert_eq!(sent(&mixer), ["Microphone", "Soundboard (Stream)"]);
     let audio = mixer.services().audio.clone();
     let output = |mix| audio.config().unwrap().mix(mix).device.clone();
     let on = |name: &str| {
@@ -1761,4 +1762,357 @@ fn a_damaged_voice_file_is_kept_and_a_failed_write_is_told(cx: &mut TestAppConte
     std::fs::remove_dir_all(&file).unwrap();
     voice.off().unwrap();
     settle(cx, "a write that works", |_| found("voice").is_none());
+}
+
+/// What the line about the system microphone says.
+fn microphone_line(mixer: &Mixer, cx: &mut TestAppContext) -> String {
+    cx.update_window(mixer.window, |_, window, cx| {
+        window.render_frame(cx);
+        let line = window.find("system-microphone-status");
+        line.label().unwrap_or_default().to_owned()
+    })
+    .unwrap()
+}
+
+/// The default input of the made-up system.
+fn default_input(sound: &FakeSound) -> String {
+    use deck_routing::RoutingBackend as _;
+    sound.graph().defaults.source.clone().unwrap_or_default()
+}
+
+const OWN_MICROPHONE: &str = "rizzy_deck.microphone";
+
+#[gpui_kit::test]
+fn the_deck_is_the_system_microphone_until_it_is_switched_off(cx: &mut TestAppContext) {
+    use deck_routing::RoutingBackend as _;
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (sound, window) = (mixer.sound.clone(), mixer.window);
+    let says = |cx: &mut TestAppContext, words: &str| {
+        settle(cx, words, |cx| microphone_line(&mixer, cx).contains(words));
+    };
+    says(cx, "is the system microphone, with Test Microphone");
+    assert_eq!(default_input(&sound), OWN_MICROPHONE);
+    // The channel goes on recording the real one, and is not the deck's.
+    let source = mixer.channel("Microphone").source;
+    assert_eq!(source, deck_audio::SourceConfig::default_input());
+
+    // The user chooses another one in the system.
+    let headset = sound.plug_in_microphone("test.headset", "Test Headset");
+    sound.choose_microphone("test.headset");
+    says(cx, "with Test Headset");
+    assert_eq!(default_input(&sound), OWN_MICROPHONE);
+
+    // An application with a microphone of its own is listed, and moved on request.
+    let call = sound.record("Old Call");
+    sound.move_stream(call, Some(headset)).unwrap();
+    act(cx, window, |window, cx| {
+        window.click("system-microphone-options", cx);
+    });
+    let on = |name: &'static str| {
+        let sound = sound.clone();
+        move || {
+            let graph = sound.graph();
+            let devices = graph.devices_of(call);
+            devices.iter().any(|id| graph.nodes[id].name == name)
+        }
+    };
+    settle(cx, "the list", |_| {
+        mixer.services().routing.system_microphone().direct.len() == 1
+    });
+    assert!(on("test.headset")());
+    act(cx, window, |window, cx| {
+        window.click("move-direct-recorders", cx);
+    });
+    settle(cx, "the move", |_| on(OWN_MICROPHONE)());
+
+    act(cx, window, |window, cx| {
+        window.click("system-microphone", cx)
+    });
+    says(cx, "without effects and the soundboard");
+    let is_back = |_: &mut TestAppContext| default_input(&sound) == "test.headset";
+    settle(cx, "the return", is_back);
+    act(cx, window, |window, cx| {
+        window.click("system-microphone", cx)
+    });
+    says(cx, "with Test Headset");
+
+    // Without its output, nobody would hear the microphone mix.
+    let handle = mixer.services().audio.mixer().unwrap();
+    let speakers = deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new("test:speakers"));
+    handle.select_output(MixId::Microphone, speakers).unwrap();
+    says(cx, "plays into another output");
+    settle(cx, "the return", is_back);
+    let feed = "pulseaudio:rizzy_deck.microphone_feed";
+    let feed = deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new(feed));
+    handle.select_output(MixId::Microphone, feed).unwrap();
+    says(cx, "with Test Headset");
+}
+
+#[test]
+fn the_system_gets_its_microphone_back_on_every_way_out() {
+    let folder = tempfile::tempdir().unwrap();
+    let until = |what: &str, condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (app, sound) = start(folder.path(), true);
+    let is_ours = || default_input(&sound) == OWN_MICROPHONE;
+    until("the takeover", &is_ours);
+    // The mixer is switched off, and the virtual devices.
+    let mix = |on: bool| {
+        let change = |audio: &mut AudioSettings| audio.enabled = on;
+        app.services.settings.update(change).unwrap();
+    };
+    let route = |on: bool| {
+        let change = |routing: &mut RoutingConfig| routing.enabled = on;
+        app.services.settings.update(change).unwrap();
+    };
+    for switch in [&mix as &dyn Fn(bool), &route] {
+        switch(false);
+        until("the end", &|| default_input(&sound) == "test.microphone");
+        switch(true);
+        until("the beginning", &is_ours);
+    }
+    // The way of a signal, of a panic and of a normal end.
+    app.services.shutdown();
+    assert_eq!(default_input(&sound), "test.microphone");
+    drop(app);
+
+    // Without a mixer nobody gets a silent microphone.
+    let (app, sound) = start(folder.path(), false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(default_input(&sound), "test.microphone");
+    drop(app);
+}
+
+#[test]
+fn a_microphone_that_is_kept_is_kept_in_the_next_run() {
+    let folder = tempfile::tempdir().unwrap();
+    let inherits = |app: &Headless, name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let found = || app.services.routing.system_microphone().inherited;
+        while found().is_none_or(|found| found.name != name) {
+            assert!(Instant::now() < deadline, "{name}: {:?}", found());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let follow = |app: &Headless, on: bool| {
+        let change = |routing: &mut RoutingConfig| routing.follow_system_microphone = on;
+        app.services.settings.update(change).unwrap();
+    };
+    let kept = |app: &Headless| {
+        let routing: RoutingConfig = app.services.settings.get();
+        routing.fixed_microphone
+    };
+    let (app, _sound) = start(folder.path(), true);
+    inherits(&app, "test.microphone");
+    follow(&app, false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while kept(&app).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.services.save_settings();
+    drop(app);
+
+    // The system has another default when it starts again.
+    let (app, _sound) = start_with(folder.path(), true, |backends| {
+        let sound = FakeSound::default();
+        sound.plug_in_microphone("test.headset", "Test Headset");
+        sound.choose_microphone("test.headset");
+        backends.routing = Some(Arc::new(move || Ok(Arc::new(sound.clone()))));
+    });
+    inherits(&app, "test.microphone");
+    follow(&app, true);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while kept(&app).is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn records(name: &str) -> deck_audio::SourceConfig {
+    let device = deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new(name));
+    deck_audio::SourceConfig::Device { device }
+}
+
+/// What is said about the system microphone outside of the Mixer.
+fn obstacle(app: &Headless) -> Option<String> {
+    let known = app.services.diagnostics.of(ServiceId::Routing);
+    let mut known = known.into_iter();
+    let found = known.find(|problem| problem.key == "system-microphone")?;
+    Some(format!("{} {}", found.problem, found.fix?))
+}
+
+#[gpui_kit::test]
+fn the_line_names_the_microphones_that_calls_hear(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let (sound, window) = (mixer.sound.clone(), mixer.window);
+    let says = |cx: &mut TestAppContext, words: &str| {
+        settle(cx, words, |cx| microphone_line(&mixer, cx).ends_with(words));
+    };
+    says(cx, "is the system microphone, with Test Microphone");
+    let handle = mixer.services().audio.mixer().unwrap();
+    let voice = mixer.id("Microphone");
+
+    // The user has chosen a device in the mixer.
+    handle.set_source(voice, records("test:line")).unwrap();
+    says(cx, "with Scarlett 2i2 Line In");
+    handle.set_muted(voice, true).unwrap();
+    says(cx, "Scarlett 2i2 Line In is muted in the mixer");
+    let second = deck_audio::ChannelConfig::new("Second", records("test:gone"));
+    let second = handle.add_channel(second).unwrap();
+    says(cx, "Scarlett 2i2 Line In is muted in the mixer");
+    handle.set_source(second, records("test:shure")).unwrap();
+    says(cx, "with Shure MV7");
+    handle.set_muted(voice, false).unwrap();
+    says(cx, "with Scarlett 2i2 Line In and Shure MV7");
+    handle.remove_channel(second).unwrap();
+    handle
+        .set_source(voice, deck_audio::SourceConfig::default_input())
+        .unwrap();
+    says(cx, "with Test Microphone");
+    let routing = mixer.services().routing.clone();
+    assert!(routing.mute_microphone(None).unwrap());
+    says(cx, "Test Microphone is muted in the system");
+    assert!(!routing.mute_microphone(None).unwrap());
+    says(cx, "with Test Microphone");
+    handle.set_mix_muted(MixId::Microphone, true).unwrap();
+    says(cx, "the microphone mix is muted");
+    handle.set_mix_muted(MixId::Microphone, false).unwrap();
+
+    // Taken out of the mix in the middle of a call: the call must not get the real one instead.
+    let alone = "no microphone is in the microphone mix, so calls hear only sounds";
+    handle
+        .set_send_muted(voice, MixId::Microphone, true)
+        .unwrap();
+    says(cx, alone);
+    assert_eq!(default_input(&sound), OWN_MICROPHONE);
+    handle
+        .set_send_muted(voice, MixId::Microphone, false)
+        .unwrap();
+    says(cx, "with Test Microphone");
+    handle
+        .set_source(voice, deck_audio::SourceConfig::None)
+        .unwrap();
+    says(cx, alone);
+    handle.remove_channel(voice).unwrap();
+    says(cx, alone);
+    assert_eq!(default_input(&sound), OWN_MICROPHONE);
+    assert_eq!(obstacle(&mixer.app), None);
+
+    // Switched on anew, it asks first.
+    for _ in 0..2 {
+        act(cx, window, |window, cx| {
+            window.click("system-microphone", cx)
+        });
+    }
+    let asks = "no microphone is in the microphone mix, so calls would hear only sounds";
+    says(cx, asks);
+    settle(cx, "the return", |_| {
+        default_input(&sound) == "test.microphone"
+    });
+    assert!(
+        obstacle(&mixer.app)
+            .unwrap()
+            .contains("calls would hear only sounds")
+    );
+    act(cx, window, |window, cx| window.click("sounds-only", cx));
+    says(cx, alone);
+    settle(cx, "the takeover", |_| {
+        default_input(&sound) == OWN_MICROPHONE
+    });
+    assert_eq!(obstacle(&mixer.app), None);
+}
+
+/// A mixer from before this, from which the user has taken the microphone.
+#[test]
+fn a_mixer_without_a_microphone_asks_before_it_takes_over() {
+    let folder = tempfile::tempdir().unwrap();
+    let until = |what: &str, condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (app, sound) = start(folder.path(), true);
+    until("the takeover", &|| default_input(&sound) == OWN_MICROPHONE);
+    let mixer = app.services.audio.mixer().unwrap();
+    let channels = mixer.config().channels;
+    let voice = channels.iter().find(|channel| channel.name == "Microphone");
+    mixer.remove_channel(voice.unwrap().id).unwrap();
+    app.services.shutdown();
+    drop(app);
+
+    let (app, sound) = start(folder.path(), true);
+    until("the question", &|| app.services.routing.lacks_microphone());
+    until("the report", &|| obstacle(&app).is_some());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(default_input(&sound), "test.microphone");
+    // A microphone is as good as an answer.
+    let voice = deck_audio::SourceConfig::default_input();
+    let mixer = app.services.audio.mixer().unwrap();
+    mixer.add_channel(ChannelConfig::new("Me", voice)).unwrap();
+    until("the takeover", &|| default_input(&sound) == OWN_MICROPHONE);
+    assert_eq!(obstacle(&app), None);
+}
+
+/// What keeps the deck from being the system microphone is told outside of the Mixer, too.
+#[test]
+fn a_takeover_that_cannot_be_is_reported() {
+    let folder = tempfile::tempdir().unwrap();
+    let (app, sound) = start(folder.path(), true);
+    let until = |what: &str, condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{what}: {:?}", obstacle(&app));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let is_ours = || default_input(&sound) == OWN_MICROPHONE;
+    until("the takeover", &is_ours);
+    assert_eq!(obstacle(&app), None);
+    let says = |words: &str| obstacle(&app).is_some_and(|text| text.contains(words));
+
+    let mixer = app.services.audio.mixer().unwrap();
+    let feed = mixer.config().microphone.device;
+    for output in [
+        deck_audio::DeviceSelection::Id(deck_audio::DeviceId::new("test:speakers")),
+        deck_audio::DeviceSelection::None,
+    ] {
+        mixer.select_output(MixId::Microphone, output).unwrap();
+        until("the report", &|| says("plays into another output"));
+        mixer
+            .select_output(MixId::Microphone, feed.clone())
+            .unwrap();
+        until("the end", &|| obstacle(&app).is_none() && is_ours());
+    }
+    type Change = fn(&mut RoutingConfig);
+    let changes: [(&str, Change); 3] = [
+        ("devices are switched off", |c| c.enabled = false),
+        ("microphone is switched off", |c| {
+            c.microphone_device = false
+        }),
+        ("another default input", |c| {
+            c.default_source = Some(DeviceRef::Device("test.microphone".into()));
+        }),
+    ];
+    let before: RoutingConfig = app.services.settings.get();
+    for (words, change) in changes {
+        app.services.settings.update(change).unwrap();
+        until(words, &|| says(words));
+        app.services.settings.set(&before).unwrap();
+        until("the end", &|| obstacle(&app).is_none() && is_ours());
+    }
+    // Whoever does not want it is not told, nor whoever has switched off the mixer.
+    let off = |config: &mut AudioSettings| config.enabled = false;
+    app.services.settings.update(off).unwrap();
+    until("the end", &|| !is_ours());
+    assert_eq!(obstacle(&app), None);
 }

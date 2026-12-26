@@ -2,6 +2,8 @@
 //! does not cover.
 
 pub mod autostart;
+#[cfg(target_os = "linux")]
+pub mod blur;
 #[cfg(test)]
 mod bundle;
 pub mod console;

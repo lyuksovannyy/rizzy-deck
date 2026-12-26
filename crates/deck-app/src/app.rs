@@ -5,7 +5,7 @@ use crate::cli::{Cli, HELP, RemoteCommand};
 use crate::ipc::{self, IpcError};
 use crate::services::{Backends, Request, Services};
 use crate::system::{autostart, console, signals};
-use crate::{bridge, commands, logging, pages, palette, shell, startup, theme};
+use crate::{bridge, clipboard, commands, emoji, logging, pages, palette, shell, startup, theme};
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
 use deck_core::settings::{General, SettingsStore};
@@ -229,11 +229,13 @@ fn for_running_instance(command: Option<RemoteCommand>, minimized: bool) -> Opti
 /// Sets up everything but the tray icon and the windows. The Kit must not be initialized yet. The
 /// UI tests and the screenshots start here, too.
 pub fn install(services: Services, requests: flume::Receiver<Request>, cx: &mut App) {
-    gpui_kit::init(cx);
+    theme::install_kit(cx);
     commands::register(&services);
     services.install(cx);
     theme::install(cx);
     palette::install(cx);
+    clipboard::install(cx);
+    emoji::install(cx);
     pages::install(cx);
     shell::install(requests, cx);
 }

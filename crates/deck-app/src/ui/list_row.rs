@@ -1,4 +1,4 @@
-use super::{DISABLED, ICON_GAP, ROW_INSET, icon};
+use super::{DISABLED, ICON_GAP, ROW_INSET, RevealOnTab as _, icon};
 use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -47,6 +47,7 @@ pub struct ListRow {
     title: SharedString,
     label: Option<SharedString>,
     highlights: Vec<Range<usize>>,
+    fonts: Vec<(Range<usize>, Font)>,
     subtitle: SharedString,
     trailing: Option<AnyElement>,
     selected: bool,
@@ -54,6 +55,8 @@ pub struct ListRow {
     disabled: bool,
     compact: bool,
     tab_stop: bool,
+    has_outline: bool,
+    focus: Option<FocusHandle>,
     height: f32,
     role: Role,
     position: Option<(usize, usize)>,
@@ -80,6 +83,7 @@ impl ListRow {
             title: title.into(),
             label: None,
             highlights: Vec::new(),
+            fonts: Vec::new(),
             subtitle: SharedString::default(),
             trailing: None,
             selected: false,
@@ -87,6 +91,8 @@ impl ListRow {
             disabled: false,
             compact: false,
             tab_stop: false,
+            has_outline: false,
+            focus: None,
             height: Self::HEIGHT,
             role: Role::ListBoxOption,
             position: None,
@@ -131,6 +137,13 @@ impl ListRow {
         self
     }
 
+    /// Other fonts for parts of the title, by their byte ranges in ascending order, such as one for
+    /// emojis. There are no highlights then.
+    pub fn title_fonts(mut self, fonts: Vec<(Range<usize>, Font)>) -> Self {
+        self.fonts = fonts;
+        self
+    }
+
     /// Secondary text after the title.
     pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
         self.subtitle = subtitle.into();
@@ -171,6 +184,17 @@ impl ListRow {
     /// Lets Tab reach the row, and Enter and Space click it.
     pub fn tab_stop(mut self) -> Self {
         self.tab_stop = true;
+        self.has_outline = true;
+        self
+    }
+
+    /// For a list where the arrow keys move the selection, and the keyboard with it: the selected
+    /// row has this handle and is a [`Self::tab_stop`]. The others are given `None`, and line up
+    /// with it.
+    pub fn track_focus(mut self, focus: Option<&FocusHandle>) -> Self {
+        self.focus = focus.map(|focus| focus.clone().tab_index(0).tab_stop(true));
+        self.tab_stop = focus.is_some();
+        self.has_outline = true;
         self
     }
 
@@ -208,7 +232,7 @@ const MIN_SUBTITLE: f32 = 48.0;
 const LINE_HEIGHT: f32 = 20.0;
 
 impl RenderOnce for ListRow {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.tokens();
         let (selected, disabled, compact) = (self.selected, self.disabled, self.compact);
         let ring = tokens.accent;
@@ -238,8 +262,27 @@ impl RenderOnce for ListRow {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let title = StyledText::new(self.title.clone())
-            .with_highlights(self.highlights.into_iter().map(|range| (range, highlight)));
+        let title = StyledText::new(self.title.clone());
+        let title = if self.fonts.is_empty() {
+            title.with_highlights(self.highlights.into_iter().map(|range| (range, highlight)))
+        } else {
+            let mut style = window.text_style();
+            style.color = title_color;
+            let mut runs = Vec::new();
+            let mut at = 0;
+            for (range, font) in self.fonts {
+                if range.start > at {
+                    runs.push(style.to_run(range.start - at));
+                }
+                at = range.end;
+                let run = style.to_run(range.len());
+                runs.push(TextRun { font, ..run });
+            }
+            if at < self.title.len() {
+                runs.push(style.to_run(self.title.len() - at));
+            }
+            title.with_runs(runs)
+        };
 
         div()
             .id(self.id)
@@ -267,10 +310,14 @@ impl RenderOnce for ListRow {
                 this.hover(|style| style.bg(hovered))
                     .active(|style| style.bg(pressed))
             })
+            .when_some(self.focus.filter(|_| !disabled), |this, focus| {
+                this.track_focus(&focus)
+            })
+            .when(self.has_outline, |this| {
+                this.border_1().border_color(ring.opacity(0.0))
+            })
             .when(self.tab_stop, |this| {
-                this.border_1()
-                    .border_color(ring.opacity(0.0))
-                    .when(!disabled, |this| this.tab_index(0))
+                this.when(!disabled, |this| this.tab_index(0))
                     .focus_visible(|style| style.border_color(ring))
             })
             .when_some(self.icon, |this, name| {
@@ -346,5 +393,6 @@ impl RenderOnce for ListRow {
             .when_some(self.on_click.filter(|_| !disabled), |this, handler| {
                 this.on_click(handler)
             })
+            .reveal_on_tab()
     }
 }

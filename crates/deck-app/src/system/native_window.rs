@@ -1,9 +1,7 @@
 //! Window details that GPUI has no option for.
 //!
-//! On Linux GPUI draws the rounded corners and shadow of client-decorated windows itself, and asks
-//! Wayland to blur what is inside them. KWin 6.8 moves that area of a normal window by the width of
-//! the shadow, so the upper and left 20 px of the main window are translucent without a blur; the
-//! palette, a layer, is not affected. Nothing here can move it back: GPUI computes the area.
+//! On Linux the application draws the rounded corners and the shadow of its windows itself; see
+//! [`crate::theme::Frame`] for those and `system::blur` for the blur behind them.
 //!
 //! Windows and macOS blur the whole window rectangle, so the borderless
 //! palette asks the system for round corners there. Not run on Windows or macOS yet.

@@ -1,7 +1,11 @@
 //! Keeps the audio graph the way the configuration wants it.
 
 mod failure;
+mod microphone;
 mod resolve;
+mod routes;
+
+pub use microphone::{DirectRecorder, MicrophoneState, RealMicrophone, SystemMicrophone};
 
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend};
 use crate::config::{DeckDevice, RoutingConfig};
@@ -9,12 +13,16 @@ use crate::device::VirtualDevice;
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Node, NodeId, PortId, pair_ports};
 use crate::ownership::{DEFAULT_NAMESPACE, process_start};
+use crate::route::{AudioRoute, CarryJob, RouteStatus};
 use crate::rules::{DeviceRef, PlannedRoute, RouteMode, RoutingRule, plan_routes};
 use deck_core::bus::Bus;
+use deck_core::fs::Loaded;
 use deck_core::paths::Paths;
 use failure::{Failure, is_temporary, is_timeout};
+use microphone::Takeover;
 use parking_lot::Mutex;
 use resolve::{device_key, own_node, resolve, unresolved, with_setting};
+use routes::{Seen, Work, has_device, route_moves};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -29,6 +37,15 @@ const SETTLE: Duration = Duration::from_millis(30);
 const PAUSE: Duration = Duration::from_millis(100);
 /// How often to try to move a stream. One that still refuses is not meant to be moved.
 const STREAM_TRIES: u32 = 3;
+const DIRECTIONS: [Direction; 2] = [Direction::Playback, Direction::Recording];
+
+/// Where a default that could not be put back is noted.
+const fn restore_key(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Playback => "restore the output",
+        Direction::Recording => "restore the input",
+    }
+}
 
 /// How to run a [`Router`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +108,10 @@ pub enum RouterEvent {
         /// What was attempted, in the same words.
         action: String,
     },
+    /// Something is new about the routes: ask [`Router::route_statuses`] and [`Router::carry_jobs`].
+    RoutesChanged,
+    /// [`Router::system_microphone`] is different now.
+    SystemMicrophone(SystemMicrophone),
 }
 
 /// Creates the deck's devices, applies the rules to streams as they appear, and puts everything
@@ -125,12 +146,16 @@ struct Inner {
     options: RouterOptions,
     config: Mutex<RoutingConfig>,
     state: Mutex<State>,
+    /// How the routes are doing. Only held for a moment.
+    seen: Mutex<Seen>,
     events: Bus<RouterEvent>,
     /// Makes the worker look at the graph.
     wake: flume::Sender<()>,
     stop: AtomicBool,
     /// The configuration is new: what failed before may work now.
     retry: AtomicBool,
+    /// As it was reported last. A lock of its own, so that asking does not wait for the work.
+    microphone: Mutex<SystemMicrophone>,
 }
 
 #[derive(Default)]
@@ -153,7 +178,12 @@ struct State {
     moves: HashMap<StreamKey, Moved>,
     /// By the serials of the output and input node.
     copies: HashMap<(u64, u64), Copied>,
+    /// The defaults to put back. Stays until that has worked.
     defaults: SavedDefaults,
+    routes: Work,
+    takeover: Takeover,
+    /// The input through which the deck's microphone would hear itself, and since when.
+    echo: Option<(String, Instant)>,
 }
 
 /// What a move is remembered by.
@@ -182,6 +212,8 @@ struct Moved {
     previous: Option<String>,
     /// Moved here by hand, which no rule overrides.
     manual: Option<DeviceRef>,
+    /// Moved here for an [`AudioRoute`], which comes before rules and earlier moves by hand.
+    route: bool,
     /// Told to go there, but not connected to it yet.
     pending: bool,
     /// The session manager is new and may not know about the move.
@@ -197,6 +229,7 @@ impl Moved {
             name: device.name.clone(),
             previous: None,
             manual,
+            route: false,
             pending: false,
             check: false,
             failure: None,
@@ -258,6 +291,9 @@ struct SavedDefault {
     previous: Option<String>,
     /// What the router set.
     set: String,
+    /// The default microphone for calls before that, where there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calls: Option<String>,
 }
 
 impl SavedDefaults {
@@ -284,10 +320,12 @@ impl Router {
             options,
             config: Mutex::new(config),
             state: Mutex::default(),
+            seen: Mutex::default(),
             events: Bus::new(),
             wake,
             stop: AtomicBool::new(false),
             retry: AtomicBool::new(false),
+            microphone: Mutex::default(),
         });
         let worker = {
             let inner = inner.clone();
@@ -329,6 +367,35 @@ impl Router {
         self.inner.wake();
     }
 
+    /// How each [`AudioRoute`] is doing, by its id. Returns at once.
+    pub fn route_statuses(&self) -> BTreeMap<String, RouteStatus> {
+        self.inner.seen.lock().statuses.clone()
+    }
+
+    /// The routes that whoever runs the router has to carry, because the audio system cannot. Returns
+    /// at once.
+    pub fn carry_jobs(&self) -> Vec<CarryJob> {
+        self.inner.seen.lock().jobs.clone()
+    }
+
+    /// What would become of a route if it was added now, or changed if there is one with its id.
+    /// [`RoutingError::Feedback`] says that its sound would come back to where it is taken from.
+    pub fn check_route(&self, route: &AudioRoute) -> Result<RouteStatus> {
+        self.inner.try_route(route)
+    }
+
+    /// Changes the volume and mute of a route, without trying again what failed. For following a
+    /// slider. Returns at once.
+    pub fn set_route_level(&self, id: &str, volume: u16, muted: bool) {
+        let mut config = self.inner.config.lock();
+        if let Some(route) = config.routes.iter_mut().find(|route| route.id == id) {
+            route.volume = volume.min(crate::route::MAX_ROUTE_VOLUME);
+            route.muted = muted;
+        }
+        drop(config);
+        self.inner.wake();
+    }
+
     /// Brings the audio graph in line with the configuration now and returns everything that does
     /// not work at present, whether it failed now or before. The worker does the same after every
     /// change.
@@ -350,6 +417,12 @@ impl Router {
         failures
             .map(|f| (f.action.clone(), f.error.clone()))
             .collect()
+    }
+
+    /// Whether the deck's microphone is the default input of the system, and which real one it
+    /// stands for. Returns at once.
+    pub fn system_microphone(&self) -> SystemMicrophone {
+        self.inner.microphone.lock().clone()
     }
 
     /// The virtual devices that exist.
@@ -453,7 +526,10 @@ impl Inner {
                 state.moves.clear();
                 state.copies.clear();
                 state.failed.clear();
+                state.routes = Work::default();
                 state.check_defaults = true;
+                state.takeover.lose();
+                state.echo = None;
             }
             if again {
                 self.state.lock().failures().for_each(Failure::retry_now);
@@ -468,7 +544,10 @@ impl Inner {
         if state.unfinished {
             return Some(Instant::now());
         }
-        state.failures().filter_map(|f| f.retry_at()).min()
+        let takeover = state.takeover.wake_at();
+        let echo = state.echo_at();
+        let failures = state.failures().filter_map(|f| f.retry_at());
+        failures.chain(takeover).chain(echo).min()
     }
 
     fn reconcile(&self) -> Vec<RoutingError> {
@@ -495,6 +574,7 @@ impl Inner {
             });
             self.note(&mut state.failed, MANAGER, "route audio", error);
             self.tell_resolved(state);
+            self.suspend_routes(&config);
             return state.errors(Vec::new());
         }
         state.failed.remove(MANAGER);
@@ -506,12 +586,12 @@ impl Inner {
         let mut errors = Vec::new();
         if !state.started {
             state.started = true;
-            self.recover(&mut errors);
+            self.recover(state, &mut errors);
         }
         // Each step stops when the system does not keep up, and lets others have the state before
         // it goes on.
         let finished = self.sync_devices(&config, state)
-            && self.sync_defaults(&config, state, &mut errors)
+            && self.sync_defaults(&config, state)
             && self.sync_routes(&config, state, &mut errors);
         state.unfinished = !finished && !self.is_stopping();
         if finished {
@@ -529,6 +609,7 @@ impl Inner {
             let action = action.clone();
             self.events.publish(RouterEvent::Resolved { action });
         }
+        self.tell_microphone(state);
     }
 
     /// Reports a failure, unless it is the same as before.
@@ -574,14 +655,14 @@ impl Inner {
     }
 
     /// Cleans up after a run that did not end properly.
-    fn recover(&self, errors: &mut Vec<RoutingError>) {
+    fn recover(&self, state: &mut State, errors: &mut Vec<RoutingError>) {
         if let Some(file) = &self.options.state_file {
-            match deck_core::fs::load_json::<SavedDefaults>(file) {
-                Ok(mut saved) => {
-                    self.restore_defaults(&mut saved, errors);
-                    self.save_defaults(&saved);
+            match deck_core::fs::load_json_or_set_aside::<SavedDefaults>(file) {
+                Ok(Loaded::Read(saved)) => {
+                    state.defaults = saved;
+                    self.restore_defaults(&DIRECTIONS, state);
                 }
-                Err(error) if error.is_not_found() => {}
+                Ok(Loaded::Missing | Loaded::SetAside(_)) => {}
                 Err(error) => log::warn!("ignoring the saved default devices: {error}"),
             }
         }
@@ -600,7 +681,8 @@ impl Inner {
             // Missing for the same reason as the microphone, which people know by its name.
             specs.retain(|(device, _)| *device != DeckDevice::MicrophoneFeed);
         }
-        let unwanted: Vec<_> = state
+        specs.retain(|(device, _)| has_device(device, config, &capabilities));
+        let mut unwanted: Vec<_> = state
             .devices
             .iter()
             .filter(|(device, existing)| {
@@ -610,6 +692,7 @@ impl Inner {
             })
             .map(|(device, existing)| (device.clone(), existing.clone()))
             .collect();
+        unwanted.sort_by_key(|(device, _)| *device == DeckDevice::Silence);
         for (device, existing) in unwanted {
             if self.is_stopping() {
                 return false;
@@ -649,8 +732,9 @@ impl Inner {
             let key = device_key(&device);
             let can_create = match spec.direction {
                 Direction::Playback => {
-                    let is_channel = matches!(device, DeckDevice::Channel(_));
-                    capabilities.virtual_sinks && (is_channel || !capabilities.private_sinks)
+                    let is_private =
+                        matches!(device, DeckDevice::Channel(_) | DeckDevice::Route(_));
+                    capabilities.virtual_sinks && (is_private || !capabilities.private_sinks)
                 }
                 Direction::Recording => capabilities.virtual_sources,
             };
@@ -659,10 +743,18 @@ impl Inner {
             let exists = existing.is_some_and(|d| own_node(&graph, d).is_some())
                 // An installed cable takes its place.
                 || !can_create
-                    && resolve(&graph, config, state, &device.reference(), spec.direction)
-                        .is_some();
+                    && device.reference().is_some_and(|device| {
+                        resolve(&graph, config, state, &device, spec.direction).is_some()
+                    });
             if exists {
                 state.failed.remove(&key);
+                continue;
+            }
+            // Without it a bus could become the default output.
+            let is_early = matches!(device, DeckDevice::Route(_))
+                && names.contains(&DeckDevice::Silence)
+                && !state.devices.contains_key(&DeckDevice::Silence);
+            if is_early {
                 continue;
             }
             let paused = state.devices_paused.is_some_and(|at| at > Instant::now());
@@ -691,26 +783,7 @@ impl Inner {
         }
         self.check_devices(config, state, &names);
 
-        let pair = [DeckDevice::MicrophoneFeed, DeckDevice::Microphone];
-        let [Some(feed), Some(microphone)] = pair.map(|d| state.devices.get(&d).map(|d| d.node))
-        else {
-            return true;
-        };
-        const LINK: &str = "microphone link";
-        if self.backend.graph().is_linked(feed, microphone) {
-            state.failed.remove(LINK);
-        } else if !state.failed.get(LINK).is_some_and(Failure::blocks) {
-            match self.backend.link_nodes(feed, microphone) {
-                Ok(()) => drop(state.failed.remove(LINK)),
-                Err(error) => {
-                    let timeout = is_timeout(&error);
-                    let action = "connect the virtual microphone";
-                    self.note(&mut state.failed, LINK, action, error);
-                    return !timeout;
-                }
-            }
-        }
-        true
+        self.link_microphone(config, state)
     }
 
     /// Reports the existing devices that are to be used in place of virtual ones and are missing.
@@ -741,7 +814,9 @@ impl Inner {
                 continue;
             }
             let key = format!("existing {device:?}");
-            let reference = device.reference();
+            let Some(reference) = device.reference() else {
+                continue;
+            };
             if resolve(&graph, config, state, &reference, direction).is_some() {
                 state.failed.remove(&key);
             } else if !state.failed.contains_key(&key) {
@@ -757,12 +832,7 @@ impl Inner {
     }
 
     /// Changes and restores the default devices. Returns `false` if it had to stop early.
-    fn sync_defaults(
-        &self,
-        config: &RoutingConfig,
-        state: &mut State,
-        errors: &mut Vec<RoutingError>,
-    ) -> bool {
+    fn sync_defaults(&self, config: &RoutingConfig, state: &mut State) -> bool {
         for (direction, wanted) in [
             (Direction::Playback, &config.default_sink),
             (Direction::Recording, &config.default_source),
@@ -770,17 +840,25 @@ impl Inner {
             if self.is_stopping() {
                 return false;
             }
+            if direction == Direction::Recording {
+                if config.takes_microphone() {
+                    if !self.sync_microphone(config, state) {
+                        return false;
+                    }
+                    continue;
+                }
+                let was_on_trial = state.takeover.is_on_trial();
+                state.takeover = Takeover::default();
+                if was_on_trial && !self.link_microphone(config, state) {
+                    return false;
+                }
+            }
             let graph = self.backend.graph();
             let wanted = wanted
                 .as_ref()
                 .filter(|device| config.enabled && **device != DeviceRef::Default);
             let Some(wanted) = wanted else {
-                if state.defaults.slot(direction).is_some() {
-                    let mut saved = SavedDefaults::default();
-                    *saved.slot(direction) = state.defaults.slot(direction).take();
-                    self.restore_defaults(&mut saved, errors);
-                    self.save_defaults(&state.defaults);
-                }
+                self.restore_defaults(&[direction], state);
                 continue;
             };
             let missing = format!("default device {direction:?}");
@@ -828,13 +906,21 @@ impl Inner {
                 None => configured.map(str::to_owned),
             };
             let set = node.name.clone();
-            *state.defaults.slot(direction) = Some(SavedDefault { previous, set });
+            let calls = saved.and_then(|s| s.calls.clone());
+            *state.defaults.slot(direction) = Some(SavedDefault {
+                previous,
+                set,
+                calls,
+            });
             // Noted before the change, in case of a crash right after it.
             if config.restore_defaults {
                 self.save_defaults(&state.defaults);
             }
             match self.backend.set_default(direction, Some(&node.name)) {
-                Ok(()) => drop(state.failed.remove(&key)),
+                Ok(()) => {
+                    state.failed.remove(&key);
+                    self.forget_restoring(direction, state);
+                }
                 Err(error) => {
                     let timeout = is_timeout(&error);
                     let action = format!("make {} the default", node.label());
@@ -849,22 +935,38 @@ impl Inner {
         true
     }
 
-    /// Puts back the defaults that are still the ones the router set, and empties `saved`.
-    fn restore_defaults(&self, saved: &mut SavedDefaults, errors: &mut Vec<RoutingError>) {
-        for direction in [Direction::Playback, Direction::Recording] {
-            let Some(default) = saved.slot(direction).take() else {
+    /// Puts back the defaults that are still the ones the router set. What does not work stays noted,
+    /// for the next attempt and the next run.
+    fn restore_defaults(&self, directions: &[Direction], state: &mut State) {
+        for direction in directions {
+            let key = restore_key(*direction);
+            let Some(saved) = state.defaults.slot(*direction).clone() else {
+                state.failed.remove(key);
                 continue;
             };
-            let graph = self.backend.graph();
-            if graph.configured_defaults.get(direction) != Some(&default.set) {
-                log::debug!("{} is no longer the default", default.set);
+            if state.failed.get(key).is_some_and(Failure::blocks) {
                 continue;
             }
-            let previous = default.previous.as_deref();
-            if let Err(error) = self.backend.set_default(direction, previous) {
-                self.fail("restore the default audio device", error, errors);
+            match self.restore_default(*direction, &saved) {
+                Ok(()) => {
+                    *state.defaults.slot(*direction) = None;
+                    state.failed.remove(key);
+                }
+                Err(error) => {
+                    let action = "restore the default audio device";
+                    self.note(&mut state.failed, key, action, error);
+                    if let Some(failure) = state.failed.get_mut(key) {
+                        failure.keep_trying();
+                    }
+                }
             }
+            self.save_defaults(&state.defaults);
         }
+    }
+
+    /// The default to put back is another matter now.
+    fn forget_restoring(&self, direction: Direction, state: &mut State) {
+        state.failed.remove(restore_key(direction));
     }
 
     fn save_defaults(&self, defaults: &SavedDefaults) {
@@ -891,6 +993,9 @@ impl Inner {
         errors: &mut Vec<RoutingError>,
     ) -> bool {
         let graph = self.backend.graph();
+        self.follow_streams(&graph, config, state);
+        let planned = self.plan_audio_routes(&graph, config, state, false);
+        let forced = route_moves(&planned);
         let mut rules = if config.enabled {
             config.effective_rules()
         } else {
@@ -898,11 +1003,14 @@ impl Inner {
         };
         rules.retain(|rule| rule.enabled);
         self.check_rules(&graph, config, &mut rules, state);
-        let plan = plan_routes(&graph, &rules, std::process::id(), |device, direction| {
+        let mut plan = plan_routes(&graph, &rules, std::process::id(), |device, direction| {
             resolve(&graph, config, state, device, direction)
         });
-        let (moves, copies): (Vec<_>, Vec<_>) =
+        self.plan_direct_recorders(&graph, config, state, &mut plan);
+        let (mut moves, copies): (Vec<_>, Vec<_>) =
             plan.into_iter().partition(|r| r.mode == RouteMode::Move);
+        moves.retain(|rule| !forced.iter().any(|route| route.stream == rule.stream));
+        moves.extend(&forced);
         let mut copies = self.wanted_copies(&graph, &moves, &copies, state);
         // What plays into a channel is in the mixer already.
         if let Some(desktop) = resolve(
@@ -918,7 +1026,15 @@ impl Inner {
         // The session manager can only connect a moved stream to ports that no copy has taken, and
         // the links of a move are not to be taken for those of a copy.
         self.undo_copies(&graph, &copies, state, errors);
-        self.sync_moves(&moves, config, state, errors) && self.make_copies(&copies, state)
+        self.send_strays_away(&graph, &forced, state);
+        self.undo_route_links(&graph, &planned, state, errors);
+        self.sync_route_levels(&graph, &planned, state);
+        let finished = self.sync_moves(&forced, &moves, config, state, errors)
+            && self.make_copies(&copies, state)
+            && self.make_route_links(&planned, state);
+        self.sync_route_copies(&planned, state);
+        self.tell_routes(planned, config, state);
+        finished
     }
 
     /// Reports the rules that cannot work, and drops those of a kind this system does not have.
@@ -994,9 +1110,10 @@ impl Inner {
     }
 
     /// Moves streams to where the plan or the user wants them. Returns `false` if it had to stop
-    /// early.
+    /// early. `forced` is the part of the plan that comes before the user's own moves.
     fn sync_moves(
         &self,
+        forced: &[PlannedRoute],
         plan: &[PlannedRoute],
         config: &RoutingConfig,
         state: &mut State,
@@ -1025,9 +1142,18 @@ impl Inner {
 
         // Where each stream belongs. What the user did comes first, then the rules in their order.
         let mut wanted: Vec<(StreamKey, NodeId)> = Vec::new();
+        for route in forced {
+            if let Some(stream) = graph.node(route.stream) {
+                let key = self.key_of(stream, by_process);
+                if !wanted.iter().any(|(known, _)| *known == key) {
+                    wanted.push((key, route.device));
+                }
+            }
+        }
+        let forced: Vec<StreamKey> = wanted.iter().map(|(key, _)| *key).collect();
         let mut dropped = Vec::new();
         for (key, moved) in &state.moves {
-            if !streams.contains_key(key) {
+            if !streams.contains_key(key) || forced.contains(key) {
                 continue;
             }
             let direction = streams[key][0].stream_direction().unwrap_or_default();
@@ -1080,14 +1206,21 @@ impl Inner {
             }
             let mut moved = match state.moves.remove(&key) {
                 Some(mut known) => {
+                    known.route = forced.contains(&key);
                     if self.stays(&graph, streams, stream, device, &mut known) {
                         state.moves.insert(key, known);
                         continue;
                     }
                     known
                 }
-                None => Moved::new(device, stream.target.clone(), None),
+                None => {
+                    // An earlier run or route may have left it on a device that is not for it.
+                    let is_stray = self.route_target(&graph, state, stream).is_some();
+                    let previous = stream.target.clone().filter(|_| !is_stray);
+                    Moved::new(device, previous, None)
+                }
             };
+            moved.route = forced.contains(&key);
             let in_time = self.move_to(&graph, stream, device, &mut moved);
             // Noted even if it fails, so that it is not tried again and again.
             state.moves.insert(key, moved);
@@ -1200,6 +1333,12 @@ impl Inner {
         })?;
         let key = self.key_of(node, self.backend.capabilities().moves_whole_process);
         let Some(device) = device else {
+            state.routes.release(&key);
+            if let Some(moved) = state.moves.get_mut(&key).filter(|moved| moved.route) {
+                // It goes back when the route ends.
+                moved.manual = None;
+                return Ok(MoveOutcome::Moved);
+            }
             return match state.moves.remove(&key) {
                 Some(moved) => self.undo_move(&graph, node, &moved),
                 None => self.backend.move_stream(stream, None),
@@ -1220,10 +1359,15 @@ impl Inner {
             self.undo_copy(&graph, pair, &copy)?;
         }
         let outcome = self.backend.move_stream(stream, Some(target.id))?;
-        let previous = match state.moves.remove(&key) {
+        let earlier = state.moves.remove(&key);
+        let bus = earlier.as_ref().filter(|m| m.route).map(|m| m.device);
+        let previous = match earlier {
             Some(moved) => moved.previous,
             None => node.target.clone(),
         };
+        if let Some(bus) = bus {
+            state.routes.leave(key, bus);
+        }
         let mut moved = Moved::new(target, previous, Some(device.clone()));
         moved.pending = outcome == MoveOutcome::Pending;
         state.moves.insert(key, moved);
@@ -1440,13 +1584,17 @@ impl Inner {
     }
 
     fn teardown(&self) -> Vec<RoutingError> {
-        let restore = self.config.lock().restore_defaults;
+        let (restore, takes_microphone) = {
+            let config = self.config.lock();
+            (config.restore_defaults, config.takes_microphone())
+        };
         let state = &mut *self.state.lock();
         let mut errors = Vec::new();
         if std::mem::replace(&mut state.closed, true) {
             return errors;
         }
         let graph = self.backend.graph();
+        self.show_routes(Seen::default());
         if graph.nodes.is_empty() {
             // The server is gone, and so is everything in it.
             return errors;
@@ -1458,10 +1606,17 @@ impl Inner {
         // on file, and the next run restores them.
         if graph.has_session_manager {
             // First the defaults, so that streams have somewhere to go.
-            if restore {
-                let mut saved = std::mem::take(&mut state.defaults);
-                self.restore_defaults(&mut saved, &mut errors);
-                self.save_defaults(&saved);
+            // The deck's microphone goes with this program, so nobody can be left with it.
+            if !restore {
+                state.defaults.sink = None;
+                state.defaults.source.take_if(|_| !takes_microphone);
+            }
+            for direction in DIRECTIONS {
+                // Whenever it was tried last, this is the last time.
+                self.forget_restoring(direction, state);
+                self.restore_defaults(&[direction], state);
+                let failure = state.failed.get(restore_key(direction));
+                errors.extend(failure.map(|failure| failure.error.clone()));
             }
             let streams = self.streams(&graph);
             for (key, moved) in state.moves.drain() {
@@ -1486,17 +1641,29 @@ impl Inner {
                 Err(error) => errors.push(error),
             }
         }
+        state.takeover = Takeover::default();
+        self.show_microphone(SystemMicrophone::default());
         errors
     }
 }
 
 impl State {
+    /// When an echo has lasted long enough to be reported.
+    fn echo_at(&self) -> Option<Instant> {
+        let at = self
+            .echo
+            .as_ref()
+            .map(|(_, since)| *since + microphone::FOLLOWING);
+        at.filter(|at| *at > Instant::now())
+    }
+
     /// What does not work.
     fn failures(&mut self) -> impl Iterator<Item = &mut Failure> {
         let moves = self.moves.values_mut().map(|m| &mut m.failure);
         let copies = self.copies.values_mut().map(|c| &mut c.failure);
         let streams = moves.chain(copies).flatten();
-        self.failed.values_mut().chain(streams)
+        let routes = self.routes.failures();
+        self.failed.values_mut().chain(streams).chain(routes)
     }
 
     /// Tries everything again that may work now.
@@ -1505,6 +1672,7 @@ impl State {
         let moves = self.moves.values_mut().map(|m| &mut m.failure);
         let copies = self.copies.values_mut().map(|c| &mut c.failure);
         moves.chain(copies).flatten().for_each(Failure::reset);
+        self.routes.failures().for_each(Failure::reset);
     }
 
     /// Everything that does not work, after what failed for good just now.

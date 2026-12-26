@@ -41,11 +41,13 @@ services! {
     /// Virtual audio devices and the routing of applications.
     Routing = "Virtual audio devices",
     /// The sound library and its player.
-    Soundpad = "Soundpad",
+    Soundboard = "Soundboard",
     /// The macro engine and its library.
     Macros = "Macros",
     /// Radial menus.
     Radial = "Radial menus",
+    /// The clipboard history.
+    Clipboard = "Clipboard history",
     /// Simulated keys and mouse.
     Input = "Simulated input",
     /// The focused window.
@@ -56,6 +58,8 @@ services! {
     Ai = "AI",
     /// Calls, voices and streams from Discord.
     Discord = "Discord sources",
+    /// The emoji picker.
+    Emoji = "Emoji picker",
     /// Native Shell extensions.
     Extensions = "Extensions",
     /// The file with the settings.

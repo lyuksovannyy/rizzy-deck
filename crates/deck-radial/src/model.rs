@@ -308,17 +308,6 @@ pub enum Activation {
     Tap,
 }
 
-/// The page a menu opens with.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StartPage {
-    /// Always [`RadialMenu::initial_page`].
-    #[default]
-    Initial,
-    /// The one it was closed with. The initial one the first time after the app starts.
-    LastUsed,
-}
-
 /// What the wheel does after the last page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -425,11 +414,8 @@ pub struct RadialMenu {
     pub activation: Activation,
     /// At least one.
     pub pages: Vec<RadialPage>,
-    /// One of the pages. An unknown one counts as the first.
+    /// The page it opens with. An unknown one counts as the first.
     pub initial_page: PageId,
-    /// Whether it opens with the initial page or with the last one used.
-    #[serde(default)]
-    pub start_page: StartPage,
     /// What the wheel does after the last page.
     #[serde(default)]
     pub paging: Paging,
@@ -455,7 +441,6 @@ impl RadialMenu {
             activation: Activation::default(),
             initial_page: page.id.clone(),
             pages: vec![page],
-            start_page: StartPage::default(),
             paging: Paging::default(),
             center: None,
             open_at: None,
@@ -473,19 +458,16 @@ impl RadialMenu {
         self.pages.iter().find(|page| page.id == *id)
     }
 
-    /// The page to open with. `last` is the one it was closed with.
-    pub fn start_index(&self, last: Option<&PageId>) -> usize {
-        let last = last.filter(|_| self.start_page == StartPage::LastUsed);
-        last.and_then(|id| self.page_index(id))
-            .or_else(|| self.page_index(&self.initial_page))
-            .unwrap_or(0)
+    /// Where the page is that it opens with.
+    pub fn start_index(&self) -> usize {
+        self.page_index(&self.initial_page).unwrap_or(0)
     }
 
     /// The same menu with ids of its own and without the shortcut, which only one can have.
     #[must_use]
     pub fn duplicate(&self) -> Self {
         let pages: Vec<_> = self.pages.iter().map(RadialPage::duplicate).collect();
-        let initial = self.start_index(None);
+        let initial = self.start_index();
         Self {
             id: MenuId::random(),
             shortcut: None,
@@ -538,7 +520,7 @@ mod tests {
     fn holes_and_icons_survive_a_round_trip() {
         let mut page = RadialPage::new("One");
         page.slots.as_mut()[3] = Some(
-            RadialItem::new("Horn", Invocation::new("soundpad.play"))
+            RadialItem::new("Horn", Invocation::new("soundboard.play"))
                 .with_icon(Icon::Emoji("📯".into()))
                 .with_color(Rgb::new(1, 2, 3)),
         );
@@ -549,19 +531,26 @@ mod tests {
     }
 
     #[test]
-    fn the_start_page_follows_the_setting() {
+    fn commands_with_their_former_id_are_stored_with_the_new_one() {
+        let mut page = RadialPage::new("One");
+        let horn = RadialItem::new("Horn", Invocation::new("soundboard.play"));
+        page.slots.as_mut()[3] = Some(horn);
+        let new = deck_core::serde_json::to_string(&page).unwrap();
+        let old = new.replace("soundboard.play", "soundpad.play");
+        assert_ne!(old, new);
+        let read: RadialPage = deck_core::serde_json::from_str(&old).unwrap();
+        assert_eq!(read, page);
+        assert_eq!(deck_core::serde_json::to_string(&read).unwrap(), new);
+    }
+
+    #[test]
+    fn a_menu_starts_at_its_initial_page() {
         let mut menu = RadialMenu::new("m");
         menu.pages.push(RadialPage::new("b"));
-        menu.pages.push(RadialPage::new("c"));
         menu.initial_page = menu.pages[1].id.clone();
-        let last = menu.pages[2].id.clone();
-        assert_eq!(menu.start_index(Some(&last)), 1);
-        menu.start_page = StartPage::LastUsed;
-        assert_eq!(menu.start_index(Some(&last)), 2);
-        assert_eq!(menu.start_index(None), 1);
-        assert_eq!(menu.start_index(Some(&PageId::new("gone"))), 1);
+        assert_eq!(menu.start_index(), 1);
         menu.initial_page = PageId::new("gone");
-        assert_eq!(menu.start_index(None), 0);
+        assert_eq!(menu.start_index(), 0);
     }
 
     #[test]

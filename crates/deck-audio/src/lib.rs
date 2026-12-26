@@ -16,7 +16,7 @@
 //! let mic = mixer.add_channel(ChannelConfig::new("Microphone", SourceConfig::default_input()))?;
 //! mixer.set_fader(mic, MixId::Stream, -3.0)?;
 //!
-//! let pads = mixer.add_channel(ChannelConfig::new("Soundpad", SourceConfig::push("soundpad")))?;
+//! let pads = mixer.add_channel(ChannelConfig::new("Soundboard", SourceConfig::push("soundboard")))?;
 //! let mut source = mixer.push_source(pads, PushSpec::fed(AudioFormat::STEREO_48K))?;
 //! source.push(&[0.0; 960]);
 //!
@@ -114,6 +114,7 @@ mod priority;
 mod processor;
 #[cfg(target_os = "linux")]
 mod pulse;
+mod relay;
 mod ring;
 mod source;
 mod supervisor;
@@ -135,9 +136,10 @@ pub use error::AudioError;
 pub use handle::{
     AudioEvent, Endpoint, MeterPoint, Meters, MixerHandle, StreamState, StreamStatus,
 };
-pub use loopback::DESKTOP_SOUND;
+pub use loopback::{DESKTOP_SOUND, desktop_is_without_us};
 pub use meter::{METER_RATE, Meter};
 pub use processor::Processor;
+pub use relay::{Relay, RelayInput, RelayProblem};
 pub use source::{PushSource, PushSpec};
 pub use system::SystemBackend;
 pub use tap::{Tap, TapPoint};

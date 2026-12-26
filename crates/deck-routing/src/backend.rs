@@ -86,6 +86,16 @@ pub trait RoutingBackend: Send + Sync {
     /// told where to go; that is [`MoveOutcome::Pending`].
     fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome>;
 
+    /// Lets a private sink ([`Capabilities::private_sinks`]) have what these streams play, and nothing
+    /// else but the streams that are moved to it. They are heard as before.
+    fn copy_streams(&self, device: NodeId, streams: &[NodeId]) -> Result<()> {
+        let _ = (device, streams);
+        Err(RoutingError::unsupported(
+            "copying what an application plays",
+            "link its ports instead",
+        ))
+    }
+
     /// Why no stream gets to a device, although [`move_stream`](Self::move_stream) or
     /// [`set_default`](Self::set_default) agreed to it: the user was asked for a permission and has
     /// refused, for example. `None` if all is well or not known yet. Cheap.
@@ -105,6 +115,21 @@ pub trait RoutingBackend: Send + Sync {
     /// Sets the default device by [`Node::name`](crate::Node::name). `None` lets the system pick,
     /// if [`Graph::configured_defaults`] can be `None` on this system.
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()>;
+
+    /// The default microphone for calls, on systems that keep it apart from the default one
+    /// (Windows). `None` where there is one default for everything.
+    fn default_call_microphone(&self) -> Option<String> {
+        None
+    }
+
+    /// Sets [`default_call_microphone`](Self::default_call_microphone).
+    fn set_default_call_microphone(&self, name: &str) -> Result<()> {
+        let _ = name;
+        Err(RoutingError::unsupported(
+            "a microphone for calls only",
+            "set the default microphone instead",
+        ))
+    }
 
     /// Links every channel of a node to the matching channel of another; see
     /// [`pair_ports`](crate::pair_ports).

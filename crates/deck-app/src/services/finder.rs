@@ -333,7 +333,7 @@ fn start() -> Start {
     let commands = |ids: &[&str]| ids.iter().map(|id| format!("command:{id}")).collect();
     let mut suggested: Vec<String> = commands(&[
         "recorder.start",
-        "soundpad.open",
+        "soundboard.open",
         "macros.open",
         "ai.ask",
         "microphone.toggle_mute",

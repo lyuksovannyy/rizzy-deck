@@ -1,4 +1,5 @@
-//! The window around the palette.
+//! The window around the palette, and what every small window that opens above the others has in
+//! common with it: a [`Popup`].
 //!
 //! - **Linux, Wayland**: a layer above every window, centered on the active screen by the
 //!   compositor. Where the compositor has no layers (GNOME), a normal borderless window.
@@ -9,9 +10,10 @@
 //! Closing a window gives the focus back to the previous one on every system, so nothing has to be
 //! remembered for that.
 
-use super::{APP_ID, Shell, Slot};
+use super::{APP_ID, Shell, Slot, clipboard_window, emoji_window};
 use crate::palette::{After, PaletteEvent, PaletteView, SubView};
 use crate::services::Services;
+use crate::services::input::{HAND_OVER, LOOK, LOOKS};
 use crate::system::{foreground, native_window};
 use crate::theme::{self, radius};
 use deck_ext::{ExtensionSurface, Target};
@@ -24,44 +26,82 @@ const SIZE: (f32, f32) = (750.0, 480.0);
 /// The shadow that the Kit draws around client-decorated windows on Linux, inside the window.
 const SHADOW: f32 = if cfg!(target_os = "linux") { 20.0 } else { 0.0 };
 
-/// How long the desktop gets to give the focus back, at least.
-const HAND_OVER: Duration = Duration::from_millis(60);
-/// How often to look whether it has.
-const LOOK: Duration = Duration::from_millis(20);
-/// How often to look at most, so that a macro runs even if no other window ever gets the focus.
-const LOOKS: usize = 25;
-
 /// How long Windows gets to bring the palette to the front, before it is asked again.
 const FRONT: Duration = Duration::from_millis(80);
 /// How often it is asked.
 const FRONT_TRIES: usize = 4;
 
+/// A window that opens above the others, on the screen the user is at, and closes when it loses the
+/// focus.
+#[derive(Clone, Copy)]
+pub(super) struct Popup {
+    /// What it is called in the log: "the palette".
+    pub name: &'static str,
+    /// The title of the window, for the desktop.
+    pub title: &'static str,
+    /// The size, in design pixels.
+    pub size: (f32, f32),
+    /// Where the shell keeps the window.
+    pub slot: fn(&mut Shell) -> &mut Slot,
+    /// Makes the view, with the keyboard where it belongs.
+    pub build: fn(&mut Window, &mut App) -> Entity<Root>,
+}
+
+impl Popup {
+    fn slot(self, cx: &mut App) -> &mut Slot {
+        (self.slot)(cx.global_mut::<Shell>())
+    }
+
+    /// Whether it is in this window.
+    fn is_in(self, window: WindowHandle<Root>, cx: &mut App) -> bool {
+        matches!(self.slot(cx), Slot::Open(open) if *open == window)
+    }
+}
+
+/// All of them. Only one is open at a time, as two would take the focus from each other.
+const POPUPS: [Popup; 3] = [PALETTE, clipboard_window::POPUP, emoji_window::POPUP];
+
+const PALETTE: Popup = Popup {
+    name: "the palette",
+    title: "Rizzy Deck palette",
+    size: SIZE,
+    slot: |shell| &mut shell.palette,
+    build,
+};
+
 /// Opens the palette unless it is open.
 pub(super) fn show(cx: &mut App) {
+    show_popup(PALETTE, cx);
+}
+
+/// Opens a popup, or brings it to the front if it is open.
+pub(super) fn show_popup(popup: Popup, cx: &mut App) {
+    for other in POPUPS.into_iter().filter(|other| other.name != popup.name) {
+        hide_popup(other, cx);
+    }
     foreground::claim();
-    match &cx.global::<Shell>().palette {
+    match popup.slot(cx) {
         Slot::Closed => {}
         Slot::Opening => return,
         Slot::Open(window) => {
+            let window = *window;
             // Fails when the window is closing already.
-            let _ = window
-                .clone()
-                .update(cx, |_, window, _| window.activate_window());
+            let _ = window.update(cx, |_, window, _| window.activate_window());
             return;
         }
     }
-    cx.global_mut::<Shell>().palette = Slot::Opening;
+    *popup.slot(cx) = Slot::Opening;
     cx.spawn(async move |cx| {
         let kinds = cx.update(|cx| window_kinds(cx));
         for kind in kinds {
-            let opened = cx.update(|cx| open(kind.clone(), cx)).await;
+            let opened = cx.update(|cx| open(popup, kind.clone(), cx)).await;
             match opened {
                 Ok(window) => {
                     cx.update(|cx| {
-                        let slot = &mut cx.global_mut::<Shell>().palette;
+                        let slot = popup.slot(cx);
                         if matches!(slot, Slot::Opening) {
                             *slot = Slot::Open(window);
-                            bring_to_front(window, cx);
+                            bring_to_front(popup, window, cx);
                         } else {
                             // Asked to hide while it was opening, or even to show again, and then
                             // another window was faster.
@@ -70,17 +110,17 @@ pub(super) fn show(cx: &mut App) {
                     });
                     return;
                 }
-                Err(error) => log::warn!("the palette did not open as {kind:?}: {error:#}"),
+                Err(error) => log::warn!("{} did not open as {kind:?}: {error:#}", popup.name),
             }
         }
-        cx.update(|cx| cx.global_mut::<Shell>().palette = Slot::Closed);
+        cx.update(|cx| *popup.slot(cx) = Slot::Closed);
     })
     .detach();
 }
 
-/// Sees to it that the palette gets the keyboard, which Windows may refuse. One that does not would
+/// Sees to it that a popup gets the keyboard, which Windows may refuse. One that does not would
 /// stay on top of everything, as it closes when it loses the focus.
-fn bring_to_front(window: WindowHandle<Root>, cx: &mut App) {
+fn bring_to_front(popup: Popup, window: WindowHandle<Root>, cx: &mut App) {
     if !cfg!(windows) {
         return;
     }
@@ -89,9 +129,7 @@ fn bring_to_front(window: WindowHandle<Root>, cx: &mut App) {
             cx.background_executor().timer(FRONT).await;
             // The user may have closed it, and opened another one.
             let done = cx.update(|cx| {
-                let is_open =
-                    matches!(&cx.global::<Shell>().palette, Slot::Open(open) if *open == window);
-                if !is_open || foreground::is_ours() {
+                if !popup.is_in(window, cx) || foreground::is_ours() {
                     return true;
                 }
                 foreground::claim();
@@ -105,14 +143,13 @@ fn bring_to_front(window: WindowHandle<Root>, cx: &mut App) {
         }
         cx.background_executor().timer(FRONT).await;
         cx.update(|cx| {
-            let is_open =
-                matches!(&cx.global::<Shell>().palette, Slot::Open(open) if *open == window);
-            if is_open && !foreground::is_ours() {
+            if popup.is_in(window, cx) && !foreground::is_ours() {
                 log::warn!(
-                    "Windows did not let the palette have the keyboard; a program that runs as \
-                     administrator may be in front"
+                    "Windows did not let {} have the keyboard; a program that runs as \
+                     administrator may be in front",
+                    popup.name
                 );
-                hide(cx);
+                hide_popup(popup, cx);
             }
         });
     })
@@ -156,7 +193,12 @@ fn push_panel(view: &mut PaletteView, window: &mut Window, cx: &mut Context<Pale
 
 /// Closes the palette if it is open.
 pub(super) fn hide(cx: &mut App) {
-    let slot = std::mem::replace(&mut cx.global_mut::<Shell>().palette, Slot::Closed);
+    hide_popup(PALETTE, cx);
+}
+
+/// Closes a popup if it is open.
+pub(super) fn hide_popup(popup: Popup, cx: &mut App) {
+    let slot = std::mem::replace(popup.slot(cx), Slot::Closed);
     if let Slot::Open(window) = slot {
         close(window, cx);
     }
@@ -170,11 +212,9 @@ fn follow(after: After, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx| {
-        // Not all watchers notice the palette, so the window that had the focus before may be the
-        // focused one all the time. That it has the keyboard again takes a moment even so.
         cx.background_executor().timer(HAND_OVER).await;
         for _ in 0..LOOKS {
-            if cx.update(|cx| another_window_has_focus(cx)) {
+            if cx.update(|cx| Services::global(cx).input.focus().is_settled()) {
                 break;
             }
             cx.background_executor().timer(LOOK).await;
@@ -184,17 +224,8 @@ fn follow(after: After, cx: &mut App) {
     .detach();
 }
 
-/// Whether keys go to a window that is not ours. True as well where nobody can tell.
-fn another_window_has_focus(cx: &App) -> bool {
-    match Services::global(cx).input.focused_window() {
-        Ok(Some(window)) => window.pid != Some(std::process::id()) && window.app_id != APP_ID,
-        Ok(None) => false,
-        Err(_) => true,
-    }
-}
-
-fn close(window: WindowHandle<Root>, cx: &mut App) {
-    // The palette hides itself while its window is being updated.
+pub(super) fn close(window: WindowHandle<Root>, cx: &mut App) {
+    // A popup hides itself while its window is being updated.
     cx.defer(move |cx| {
         // Fails when the system closed the window first.
         let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -203,13 +234,13 @@ fn close(window: WindowHandle<Root>, cx: &mut App) {
 
 /// The kinds of window to try, best first.
 #[cfg(not(target_os = "linux"))]
-fn window_kinds(_: &App) -> Vec<WindowKind> {
+pub(super) fn window_kinds(_: &App) -> Vec<WindowKind> {
     vec![WindowKind::PopUp]
 }
 
 /// The kinds of window to try, best first.
 #[cfg(target_os = "linux")]
-fn window_kinds(cx: &App) -> Vec<WindowKind> {
+pub(super) fn window_kinds(cx: &App) -> Vec<WindowKind> {
     use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 
     if cx.compositor_name() != "Wayland" {
@@ -227,8 +258,8 @@ fn window_kinds(cx: &App) -> Vec<WindowKind> {
     vec![WindowKind::LayerShell(layer), WindowKind::Normal]
 }
 
-fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
-    let size = theme::window_size(SIZE, cx) + size(px(2.0 * SHADOW), px(2.0 * SHADOW));
+fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
+    let size = theme::window_size(popup.size, cx) + size(px(2.0 * SHADOW), px(2.0 * SHADOW));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size, cx)),
         titlebar: None,
@@ -243,37 +274,58 @@ fn open(kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
-        window.set_window_title("Rizzy Deck palette");
+    let is_layer = is_layer(&options.kind);
+    cx.open_window(options, move |window, cx| {
+        window.set_window_title(popup.title);
         native_window::round_corners(window, radius::PANEL);
         theme::follow_system(window);
-        let view = cx.new(|cx| PaletteView::new(window, cx));
-        cx.subscribe(&view, |view, event, cx| match event {
-            PaletteEvent::Dismiss => {
-                let after = view.update(cx, |view, _| view.take_after());
-                hide(cx);
-                if let Some(after) = after {
-                    follow(after, cx);
-                }
+        let root = (popup.build)(window, cx);
+        root.update(cx, |root, cx| {
+            if is_layer {
+                theme::Frame::set_layer(root, cx);
             }
-        })
-        .detach();
-        view.update(cx, |view, cx| {
-            view.focus(window, cx);
-            push_panel(view, window, cx);
             // The first change is the window getting the focus.
-            cx.observe_window_activation(window, |_, window, cx| {
+            cx.observe_window_activation(window, move |_, window, cx| {
                 if !window.is_window_active() {
-                    log::debug!("the palette lost the focus");
-                    cx.defer(hide);
+                    log::debug!("{} lost the focus", popup.name);
+                    cx.defer(move |cx| hide_popup(popup, cx));
                 }
             })
             .detach();
         });
-        window.on_window_should_close(cx, |_, cx| {
-            cx.defer(hide);
+        window.on_window_should_close(cx, move |_, cx| {
+            cx.defer(move |cx| hide_popup(popup, cx));
             false
         });
-        cx.new(|cx| Root::new(view, window, cx))
+        root
     })
+}
+
+fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {
+    let view = cx.new(|cx| PaletteView::new(window, cx));
+    cx.subscribe(&view, |view, event, cx| match event {
+        PaletteEvent::Dismiss => {
+            let after = view.update(cx, |view, _| view.take_after());
+            hide(cx);
+            if let Some(after) = after {
+                follow(after, cx);
+            }
+        }
+    })
+    .detach();
+    view.update(cx, |view, cx| {
+        view.focus(window, cx);
+        push_panel(view, window, cx);
+    });
+    cx.new(|cx| Root::new(view, window, cx))
+}
+
+#[cfg(target_os = "linux")]
+fn is_layer(kind: &WindowKind) -> bool {
+    matches!(kind, WindowKind::LayerShell(_))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_layer(_: &WindowKind) -> bool {
+    false
 }

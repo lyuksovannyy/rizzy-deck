@@ -116,6 +116,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     shoot_lists(&mut cx, &out)?;
     shoot_settings(&mut cx, &out, "settings-calculator", "calculator")?;
     shoot_settings(&mut cx, &out, "settings-routing", RoutingConfig::NAME)?;
+    shoot_settings(&mut cx, &out, "settings-recorder", "recorder")?;
+    shoot_settings(&mut cx, &out, "settings-radial", "radial")?;
     shoot_settings(&mut cx, &out, "settings-ai", AiSettings::NAME)?;
     shoot_palette(&mut cx, &out, "palette-rates", "100 EUR to USD", &[])?;
     // Up from the first action goes to the last.

@@ -161,7 +161,7 @@ pub enum FieldKind {
     TextList,
     /// App names (list of strings).
     AppList,
-    /// Microphone rules such as "discord" and "!all" (list of strings).
+    /// Microphone rules such as "obs" and "!all" (list of strings).
     MicRuleList,
     /// The id of a command from the registry (string).
     Command,
@@ -501,7 +501,7 @@ static CATALOG: &[ActionInfo] = &[
             field(
                 "rules",
                 "Apps",
-                "\"discord\" hears you, \"!discord\" does not, \"all\" and \"!all\" are everyone else.",
+                "\"obs\" hears you, \"!obs\" does not, \"all\" and \"!all\" are everyone else.",
                 FieldKind::MicRuleList,
             ),
             field(
@@ -875,7 +875,7 @@ mod tests {
             FieldKind::RepeatCount => json!("forever"),
             FieldKind::TextList | FieldKind::AppList => json!(["one"]),
             FieldKind::MicRuleList => json!(["!discord"]),
-            FieldKind::Command => json!("soundpad.stop"),
+            FieldKind::Command => json!("soundboard.stop"),
             FieldKind::Json => json!({ "a": [1] }),
             FieldKind::Actions => json!([{ "type": "stop" }]),
         }

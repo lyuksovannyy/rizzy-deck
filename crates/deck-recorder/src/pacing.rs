@@ -106,6 +106,11 @@ impl FrameRate {
         u64::try_from(index).unwrap_or(u64::MAX)
     }
 
+    /// The frames that are late before those of this time are given up.
+    pub(crate) fn patience(self, patience: Duration) -> u64 {
+        (self.index_at(patience) + 1).max(PATIENCE)
+    }
+
     /// The frame whose start is closest to `time`.
     pub fn nearest(self, time: Duration) -> u64 {
         self.index_at(time + self.interval() / 2)
@@ -163,20 +168,30 @@ pub struct Pacer {
     rate: FrameRate,
     origin: Duration,
     next: u64,
+    patience: u64,
 }
 
-impl Pacer {
-    /// Frames that may be late before the pacer gives up on them. One late frame is still made, or
-    /// a wake-up a little over a frame too late would cost one every time.
-    const PATIENCE: u64 = 2;
+/// Frames that may be late before they are given up, at least. One late frame is still made, or a
+/// wake-up a little over a frame too late would cost one every time.
+const PATIENCE: u64 = 2;
 
+impl Pacer {
     /// Frame 0 is due at `origin`.
     pub const fn new(rate: FrameRate, origin: Duration) -> Self {
         Self {
             rate,
             origin,
             next: 0,
+            patience: PATIENCE,
         }
+    }
+
+    /// Gives up on frames only when they are this late, instead of after two. For whoever can still
+    /// make them then: a computer that is busy for a moment costs no frame.
+    #[must_use]
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = self.rate.patience(patience);
+        self
     }
 
     /// The frame rate.
@@ -196,7 +211,7 @@ impl Pacer {
         }
         let current = self.rate.index_at(now - self.origin);
         let skipped = match current.saturating_sub(self.next) {
-            late if late >= Self::PATIENCE => late,
+            late if late >= self.patience => late,
             _ => 0,
         };
         let index = self.next + skipped;
@@ -293,6 +308,22 @@ mod tests {
         assert_eq!(pacer.poll(Duration::from_millis(30)), None);
         let late = pacer.poll(Duration::from_millis(70)).unwrap();
         assert_eq!((late.index, late.skipped), (1, 0));
+    }
+
+    #[test]
+    fn with_patience_a_short_stall_costs_no_frame() {
+        let patience = Duration::from_millis(100);
+        let mut pacer = Pacer::new(FrameRate::FPS_60, Duration::ZERO).with_patience(patience);
+        assert!(pacer.poll(Duration::ZERO).is_some());
+        // Everything that is late is made one after the other.
+        for index in 1..=5 {
+            let tick = pacer.poll(Duration::from_millis(90)).unwrap();
+            assert_eq!((tick.index, tick.skipped), (index, 0));
+        }
+        assert_eq!(pacer.poll(Duration::from_millis(90)), None);
+        // Later than that it is given up.
+        let tick = pacer.poll(Duration::from_millis(600)).unwrap();
+        assert_eq!((tick.index, tick.skipped), (36, 30));
     }
 
     #[test]

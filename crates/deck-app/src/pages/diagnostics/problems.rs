@@ -38,15 +38,17 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Shortcuts => Place::Page("shortcuts"),
         ServiceId::Audio => Place::Page("mixer"),
         ServiceId::Routing => Place::Settings(deck_routing::RoutingConfig::NAME),
-        ServiceId::Soundpad => Place::Page("soundpad"),
+        ServiceId::Soundboard => Place::Page("soundboard"),
         ServiceId::Capture | ServiceId::VirtualCamera | ServiceId::Recorder => {
             Place::Page("recorder")
         }
         ServiceId::Discord => Place::Settings(deck_sunbird::SunbirdSettings::NAME),
         ServiceId::Input | ServiceId::Windows => Place::Settings(InputSettings::NAME),
         ServiceId::Macros => Place::Page("macros"),
+        ServiceId::Clipboard => Place::Page("clipboard"),
         ServiceId::Radial => Place::Page("radial_menus"),
         ServiceId::Ai => Place::Page("ai"),
+        ServiceId::Emoji => Place::Page("emoji"),
         ServiceId::Extensions => Place::Page("extensions"),
     })
 }
@@ -618,11 +620,12 @@ mod tests {
     fn every_service_has_a_place_that_exists() {
         let known = [
             ServiceId::Audio,
-            ServiceId::Soundpad,
+            ServiceId::Soundboard,
             ServiceId::Capture,
             ServiceId::Recorder,
             ServiceId::VirtualCamera,
             ServiceId::Macros,
+            ServiceId::Emoji,
             ServiceId::Radial,
             ServiceId::Ai,
             ServiceId::Extensions,

@@ -152,7 +152,7 @@ fn build() -> u32 {
     }
 }
 
-fn has_process_loopback() -> bool {
+pub(super) fn has_process_loopback() -> bool {
     build() >= PROCESS_LOOPBACK_BUILD
 }
 

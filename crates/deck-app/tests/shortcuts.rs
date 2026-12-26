@@ -439,7 +439,9 @@ fn every_service_is_listed_with_its_state(cx: &mut TestAppContext) {
     assert!(ServiceId::ALL.contains(&ServiceId::Radial));
     for &service in ServiceId::ALL {
         let is_listed = shows(cx, window, &format!("service-{service:?}"));
-        assert_eq!(is_listed, !with_problems.contains(&service), "{service:?}");
+        // Nobody hears of Discord.
+        let is_expected = !with_problems.contains(&service) && service != ServiceId::Discord;
+        assert_eq!(is_listed, is_expected, "{service:?}");
     }
     let macros = label_of(cx, window, "service-Macros");
     assert!(macros.starts_with("Macros: Working."), "{macros}");
@@ -541,7 +543,8 @@ fn the_welcome_says_what_works_and_leads_to_the_rest(cx: &mut TestAppContext) {
             .advance_clock(std::time::Duration::from_millis(100));
         label_of(cx, window, "feature-macros") == "Macros: Ready"
     });
-    // Eight features, each with a state.
+    // Seven features, each with a state. Nobody hears of Discord.
+    assert!(!shows(cx, window, "feature-discord"));
     for id in [
         "recording",
         "camera",
@@ -550,7 +553,6 @@ fn the_welcome_says_what_works_and_leads_to_the_rest(cx: &mut TestAppContext) {
         "macros",
         "radial",
         "ai",
-        "discord",
     ] {
         let label = label_of(cx, window, &format!("feature-{id}"));
         assert!(!label.is_empty() && !label.contains("Checking"), "{label}");
@@ -887,5 +889,64 @@ fn a_low_window_shows_the_way_out_of_the_welcome(cx: &mut TestAppContext) {
         press(cx, window, "shift-tab");
         presses += 1;
         assert!(presses < 40, "Tab does not reach the field");
+    }
+}
+
+/// What the application binds from the start, every part of it together.
+#[gpui_kit::test]
+fn the_shortcuts_that_come_with_it_do_not_collide(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    app.install(cx);
+    let commands = app.services.commands.list();
+    let defaults: Vec<_> = (commands.iter())
+        .filter_map(|command| Some((command.default_shortcut?, command.id.to_string())))
+        .collect();
+    let by_id = |id: &str| {
+        let mut defaults = defaults.iter();
+        defaults
+            .find(|(_, it)| it == id)
+            .map(|(shortcut, _)| *shortcut)
+    };
+    for id in ["palette.toggle", "clipboard.history", "emoji.toggle"] {
+        assert!(by_id(id).is_some(), "{id}");
+        assert_eq!(bound(&app, id), by_id(id));
+    }
+    for (at, (shortcut, id)) in defaults.iter().enumerate() {
+        let twin = defaults[..at].iter().find(|(other, _)| other == shortcut);
+        assert_eq!(twin, None, "{id} has it, too");
+    }
+
+    // The page has them with their state, also when the desktop keeps the keys for itself.
+    assert!(app.keys.wait_for(|bound| {
+        let has = |id: &str| bound.iter().any(|spec| spec.id == id);
+        has("command:clipboard.history") && has("command:emoji.toggle")
+    }));
+    app.keys.report(|status| {
+        wayland(status);
+        let bindings = status.bindings.iter_mut();
+        for binding in bindings.filter(|binding| binding.id == "command:clipboard.history") {
+            binding.state = BindingState::Failed;
+            binding.attempts = vec![deck_hotkeys::BackendAttempt {
+                backend: BackendKind::Portal,
+                state: BindingState::Failed,
+                message: "The desktop gave it no keys.".into(),
+            }];
+        }
+    });
+    let (_page, window) = app.open_page::<ShortcutsPage>(cx);
+    for (search, row, works) in [
+        ("Clipboard History", "command-clipboard.history", false),
+        ("Emoji Picker", "command-emoji.toggle", true),
+    ] {
+        act(cx, window, |window, cx| {
+            window.press(rizzy_deck::mod_key!("f"), cx);
+            window.press(rizzy_deck::mod_key!("a"), cx);
+            window.input(search, cx);
+        });
+        settle(cx, row, |cx| {
+            let note = label(cx, window, row, "note");
+            !note.is_empty() && (note == "Active") == works
+        });
     }
 }

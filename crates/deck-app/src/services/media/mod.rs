@@ -42,7 +42,7 @@ use deck_vcam::CameraDevice;
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,12 +50,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const VIDEO_QUEUE: usize = 2;
 /// Chunks of sound that wait for a slow reader, about 0.6 s.
 const AUDIO_QUEUE: usize = 64;
+/// What [`Media::refresh`] does: nothing, making the list, or making it and once more after that.
+const IDLE: u8 = 0;
+const LISTING: u8 = 1;
+const LIST_AGAIN: u8 = 2;
 
 /// The section "capture" of the settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaptureSettings {
-    /// The most pictures per second to take from a screen, window or camera.
+    /// The pictures per second to take from a screen, window or camera at most. What is recorded with
+    /// more gets more.
     pub frame_rate: u32,
     /// Whether the mouse pointer is in the picture of a screen.
     pub cursor: bool,
@@ -82,8 +87,8 @@ impl Section for CaptureSettings {
                 SettingKind::number_in(1.0, 240.0, 1.0, "fps"),
             )
             .with_description(
-                "The most pictures per second to take from a screen, window or camera. Applies \
-                 to sources opened from now on.",
+                "The pictures per second to take from a screen, window or camera. A scene with a \
+                 higher frame rate gets as many as it has. Applies to sources opened from now on.",
             )
             .with_keywords(["fps", "screen"]),
             new("cursor", "Show the mouse pointer", SettingKind::Toggle)
@@ -91,6 +96,33 @@ impl Section for CaptureSettings {
                 .with_keywords(["cursor", "screen"]),
         ]
     }
+}
+
+/// The pictures per second to ask a capture for, if `wanted` are recorded.
+///
+/// Other desktops than KDE's hold back a screen's picture if the last was sent less than the asked time
+/// ago, and send only what they draw anyway. So what comes is the rate of the screen divided by a whole
+/// number, and never more than was asked for: 48 of a screen with 144 Hz that is asked for 60. Asked for
+/// twice as many, every screen that is fast enough sends as many as are recorded, or more.
+///
+/// KDE's has a clock of its own for every stream (`VsyncSource` in KWin), which keeps the asked rate
+/// whatever the screen has. There, more would do harm: of 75 pictures per second, 60 are recorded with
+/// uneven steps between them, which is seen as a judder. Of every other source just as many are wanted as
+/// are recorded, too.
+fn asked_rate(spec: &CaptureSpec, wanted: u32, keeps_rate: bool) -> FrameRate {
+    let wanted = wanted.clamp(1, 1000);
+    match spec {
+        CaptureSpec::Picker { .. } if !keeps_rate => FrameRate::new(wanted * 2, 1),
+        _ => FrameRate::new(wanted, 1),
+    }
+}
+
+/// Whether the desktop sends its screens at exactly the asked rate. `desktop` is the value of
+/// `XDG_CURRENT_DESKTOP`.
+fn keeps_rate(desktop: &str) -> bool {
+    desktop
+        .split(':')
+        .any(|name| name.eq_ignore_ascii_case("KDE"))
 }
 
 /// Why a source is not available. The text is for the user.
@@ -233,11 +265,15 @@ struct Inner {
     dialogs: Mutex<Dialogs>,
     capture: Slot<Arc<dyn CaptureBackend>>,
     listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
-    listing_runs: AtomicBool,
+    listing_state: AtomicU8,
     /// The virtual camera while it is on, which must not be in the picture that it shows.
     own_camera: Mutex<Option<CameraDevice>>,
     /// The system does not let this program see the screen.
     screens_denied: AtomicBool,
+    /// The highest frame rate somebody records with.
+    recorded_rate: AtomicU32,
+    /// Whether the desktop keeps the asked rate, see [`asked_rate`].
+    keeps_rate: AtomicBool,
     videos: Hub<VideoSource, VideoFrame>,
     sounds: Hub<SourceId, AudioChunk>,
     discord: Discord,
@@ -265,9 +301,13 @@ impl Media {
             dialogs: Mutex::default(),
             capture: Slot::new(ServiceId::Capture, states.clone()),
             listing: Mutex::default(),
-            listing_runs: AtomicBool::new(false),
+            listing_state: AtomicU8::new(IDLE),
             own_camera: Mutex::default(),
             screens_denied: AtomicBool::new(false),
+            recorded_rate: AtomicU32::new(0),
+            keeps_rate: AtomicBool::new(keeps_rate(
+                &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            )),
             videos: Hub::new(VIDEO_QUEUE, true),
             sounds: Hub::new(AUDIO_QUEUE, false),
             discord: Discord::new(settings, diagnostics, states),
@@ -322,7 +362,8 @@ impl Media {
         *lock(&self.0.plugin) = Some(kit);
     }
 
-    /// Installs the plugin that passes on Discord calls. `None` where there is no place for it.
+    /// Installs the plugin that passes on Discord calls. `None` where there is no place for it, and
+    /// while Discord sources are off, see [`super::ExperimentalSettings`].
     pub fn plugin(&self) -> Option<PluginKit> {
         lock(&self.0.plugin).clone()
     }
@@ -340,9 +381,11 @@ impl Media {
         let mut named = taps.iter().filter(|tap| tap.id == desktop);
         let name = named.next().map_or("Desktop Audio", |tap| &tap.name);
         let desktop = AudioTrackSpec::new(desktop, name);
-        let mut microphones = taps.iter().filter(|t| t.kind == SourceKind::Microphone);
+        let is_channel =
+            |t: &&SourceInfo| t.kind == SourceKind::Microphone && !Audio::is_apart(&t.id);
+        let mut microphones = taps.iter().filter(is_channel);
         match microphones.next() {
-            // Not the stream mix: the soundpad and the applications in it are heard on the desktop,
+            // Not the stream mix: the soundboard and the applications in it are heard on the desktop,
             // too.
             Some(tap) if audio.desktop_has_mixer() => {
                 vec![desktop, AudioTrackSpec::new(tap.id.clone(), &tap.name)]
@@ -410,19 +453,34 @@ impl Media {
     /// Looks for screens, windows and cameras again, in the background. [`Self::subscribe`] tells
     /// when that is done. Do it when a list of sources opens.
     pub fn refresh(&self) {
-        if self.0.listing_runs.swap(true, Ordering::AcqRel) {
+        let next = |state| Some(if state == IDLE { LISTING } else { LIST_AGAIN });
+        let listing = &self.0.listing_state;
+        // Whoever asks while the list is made may know of something that is not in it.
+        if listing.try_update(Ordering::AcqRel, Ordering::Acquire, next) != Ok(IDLE) {
             return;
         }
         let this = self.clone();
         let spawned = std::thread::Builder::new()
             .name("media list".into())
             .spawn(move || {
-                this.list_captures();
-                this.0.listing_runs.store(false, Ordering::Release);
-                this.0.changes.publish(());
+                let listing = &this.0.listing_state;
+                loop {
+                    listing.store(LISTING, Ordering::Release);
+                    this.list_captures();
+                    this.0.changes.publish(());
+                    let done = listing.compare_exchange(
+                        LISTING,
+                        IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    if done.is_ok() {
+                        break;
+                    }
+                }
             });
         if let Err(error) = spawned {
-            self.0.listing_runs.store(false, Ordering::Release);
+            self.0.listing_state.store(IDLE, Ordering::Release);
             log::error!("the sources could not be listed: {error}");
         }
     }
@@ -475,6 +533,13 @@ impl Media {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let stamp = now.unwrap_or_default().as_nanos();
         SourceId::new(format!("{}:{stamp:x}", picker_name(target)))
+    }
+
+    /// Takes the desktop to be this one, whatever the program runs on: a value of
+    /// `XDG_CURRENT_DESKTOP`.
+    pub(super) fn set_desktop(&self, desktop: &str) {
+        let keeps_rate = keeps_rate(desktop);
+        self.0.keeps_rate.store(keeps_rate, Ordering::Release);
     }
 
     /// Whether this id asks the user with a dialog when it is opened for the first time.
@@ -537,7 +602,9 @@ impl Media {
 
     fn find_video(&self, id: &SourceId) -> Result<VideoSource, MediaError> {
         if let Some((_, kind)) = parse_source_id(id.as_str()) {
-            return if kind.has_video() {
+            return if !self.0.discord.is_offered() {
+                Err(not_offered())
+            } else if kind.has_video() {
                 Ok(VideoSource::Discord(id.clone()))
             } else {
                 Err(MediaError::NotFound(id.clone()))
@@ -563,6 +630,37 @@ impl Media {
             .ok_or_else(|| MediaError::NotFound(id.clone()))
     }
 
+    /// The pictures per second to take from a capture.
+    fn capture_rate(&self) -> u32 {
+        let settings: CaptureSettings = self.0.settings.get();
+        let recorded = self.0.recorded_rate.load(Ordering::Acquire);
+        settings.frame_rate.max(recorded).max(1)
+    }
+
+    /// Says with how many frames per second is recorded at most, so that screens, windows and cameras
+    /// give as many. Those that are open and give fewer are opened anew.
+    pub(super) fn set_recorded_rate(&self, rate: u32) {
+        let before = self.capture_rate();
+        self.0.recorded_rate.store(rate, Ordering::Release);
+        if self.capture_rate() > before {
+            log::info!("screens and cameras are opened anew for {rate} pictures per second");
+            let is_live = |source: &VideoSource| match source {
+                VideoSource::Capture(CaptureSpec::Picker { key, .. }) => {
+                    // Never one for which the desktop would ask the user again.
+                    (self.0.capture.get()).is_ok_and(|capture| capture.remembers(key))
+                }
+                VideoSource::Capture(spec) => matches!(
+                    spec,
+                    CaptureSpec::Display { .. }
+                        | CaptureSpec::Window { .. }
+                        | CaptureSpec::Camera { .. }
+                ),
+                _ => false,
+            };
+            self.0.videos.renew(is_live);
+        }
+    }
+
     /// Opens a picture that is described, such as an image file or a test pattern. Blocks.
     pub fn open_video_source(&self, source: VideoSource) -> Result<Stream<VideoFrame>, MediaError> {
         let this = self.clone();
@@ -574,8 +672,9 @@ impl Media {
                     return Err(MediaError::OwnCamera);
                 }
                 let settings: CaptureSettings = this.0.settings.get();
+                let keeps_rate = this.0.keeps_rate.load(Ordering::Acquire);
                 let options = CaptureOptions {
-                    frame_rate: FrameRate::new(settings.frame_rate.max(1), 1),
+                    frame_rate: asked_rate(spec, this.capture_rate(), keeps_rate),
                     cursor: settings.cursor,
                     ..CaptureOptions::default()
                 };
@@ -583,6 +682,7 @@ impl Media {
                 let items = stream.frames().clone();
                 let stream = Arc::new(stream);
                 let ended = stream.clone();
+                let (this, wanted) = (this.clone(), wanted.clone());
                 Ok(Opened {
                     items,
                     // Asked once, before anybody hears of the end.
@@ -627,9 +727,12 @@ impl Media {
                 guard = tap.guard;
                 tap.chunks
             } else if parse_source_id(wanted.as_str()).is_some_and(|(_, kind)| kind.has_audio()) {
+                if !this.0.discord.is_offered() {
+                    return Err(not_offered());
+                }
                 this.0.discord.open_audio(&wanted)?
             } else {
-                return Err(MediaError::NotFound(wanted));
+                return Err(MediaError::NotFound(wanted.clone()));
             };
             Ok(Opened {
                 items,
@@ -683,6 +786,11 @@ impl Media {
                 })),
                 other => Err(other),
             }),
+            SourceSpec::DiscordCamera { .. } | SourceSpec::DiscordStream { .. }
+                if !self.0.discord.is_offered() =>
+            {
+                Err(not_offered())
+            }
             SourceSpec::DiscordCamera { user_id } => discord(user_id, SourceType::Camera),
             SourceSpec::DiscordStream { user_id } => discord(user_id, SourceType::Stream),
             other => Err(MediaError::Failed(format!(
@@ -691,6 +799,11 @@ impl Media {
             ))),
         }
     }
+}
+
+/// A source of a call in a scene that was made while [`super::ExperimentalSettings::discord`] was on.
+fn not_offered() -> MediaError {
+    MediaError::Failed("This source is not available in this version.".into())
 }
 
 /// Whether this opens the device that the virtual camera writes to.
@@ -761,9 +874,9 @@ impl SourceProvider for DeckSources {
 fn source_error(error: MediaError) -> SourceError {
     let text = error.to_string();
     match error {
-        MediaError::NotFound(_) | MediaError::Capture(CaptureError::NotFound(_)) => {
-            SourceError::NotFound(text)
-        }
+        // These want only the name of what is missing.
+        MediaError::NotFound(id) => SourceError::NotFound(format!("the source \"{id}\"")),
+        MediaError::Capture(CaptureError::NotFound(what)) => SourceError::NotFound(what),
         MediaError::Capture(
             CaptureError::PermissionDenied { .. } | CaptureError::Cancelled | CaptureError::Stopped,
         )
@@ -791,13 +904,47 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_is_asked_for_what_gives_the_recorded_rate() {
+        let picker = CaptureSpec::Picker {
+            target: PickTarget::Display,
+            key: "portal:display:1".into(),
+        };
+        let camera = CaptureSpec::Camera { id: "cam".into() };
+        assert_eq!(asked_rate(&camera, 60, false).fps(), 60.0);
+        assert!(keeps_rate("KDE") && keeps_rate("plasma:kde"));
+        assert!(!keeps_rate("GNOME") && !keeps_rate(""));
+        // More than are recorded would come with uneven steps.
+        for wanted in [30, 60, 120] {
+            assert_eq!(
+                asked_rate(&picker, wanted, true).fps(),
+                f64::from(wanted),
+                "KDE"
+            );
+        }
+        // What others make of it: a multiple of the time between two of their own pictures.
+        let sent = |screen: f64, wanted: u32| {
+            let steps = (screen / asked_rate(&picker, wanted, false).fps() - 0.01).ceil();
+            screen / steps.max(1.0)
+        };
+        for screen in [60.0, 75.0, 100.0, 120.0, 144.0, 165.0, 170.0, 180.0, 240.0] {
+            for wanted in [30, 60, 120] {
+                let least = f64::from(wanted).min(screen);
+                assert!(sent(screen, wanted) >= least, "{wanted} of {screen}");
+            }
+        }
+    }
+
+    #[test]
     fn a_refusal_is_not_tried_again() {
         let denied = source_error(MediaError::Capture(CaptureError::Cancelled));
         assert!(matches!(denied, SourceError::Denied(_)));
         assert!(!Media::is_not_chosen(&denied));
         assert!(Media::is_not_chosen(&source_error(MediaError::NotChosen)));
         let missing = source_error(MediaError::NotFound("x".into()));
-        assert!(matches!(missing, SourceError::NotFound(_)));
+        assert_eq!(missing.to_string(), "the source \"x\" is not available");
+        let missing = CaptureError::NotFound("the camera Webcam".into());
+        let missing = source_error(MediaError::Capture(missing));
+        assert_eq!(missing.to_string(), "the camera Webcam is not available");
         let off = source_error(ServiceError::Off(ServiceId::Capture).into());
         assert!(matches!(off, SourceError::Failed(_)));
     }

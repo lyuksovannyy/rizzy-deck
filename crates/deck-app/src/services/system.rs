@@ -1,6 +1,7 @@
 //! The back ends of the running system.
 
 use super::camera::SystemCamera;
+use super::clipboard::clipboard_error;
 use super::input::input_error;
 use super::macros::ThisComputer;
 use super::radial::RadialSystem;
@@ -10,6 +11,7 @@ use super::{
 };
 use crate::shell::APP_ID;
 use deck_capture::CaptureError;
+use deck_clipboard::backend::Backend as ClipboardBackend;
 use deck_core::paths::HOME_ENV;
 use deck_ext::BuiltIn;
 use deck_hotkeys::{BackendKind, DesktopEntry, HotkeyConfig, HotkeyManager};
@@ -28,7 +30,7 @@ pub struct Backends {
     /// Virtual audio devices.
     pub routing: Option<Factory<Arc<dyn RoutingBackend>>>,
     /// The sound library and its player.
-    pub soundpad: bool,
+    pub soundboard: bool,
     /// The audio devices of the mixer.
     pub audio: Option<Factory<Box<dyn deck_audio::Backend>>>,
     /// Screens, windows and cameras.
@@ -47,6 +49,8 @@ pub struct Backends {
     pub windows: Option<Factory<Box<dyn WindowWatcher>>>,
     /// Copies texts while none of our windows has the focus. Without it, the toolkit does it.
     pub clipboard: Option<Copier>,
+    /// The clipboard, for its history.
+    pub clipboard_history: Option<Factory<Arc<dyn ClipboardBackend>>>,
     /// The macro engine, and what it needs besides simulated keys.
     pub macros: Option<Arc<dyn MacroSystem>>,
     /// Radial menus, and what takes the mouse for them.
@@ -64,7 +68,7 @@ impl Backends {
     pub fn none() -> Self {
         Self {
             routing: None,
-            soundpad: false,
+            soundboard: false,
             audio: None,
             capture: None,
             discord: None,
@@ -74,6 +78,7 @@ impl Backends {
             input: None,
             windows: None,
             clipboard: None,
+            clipboard_history: None,
             macros: None,
             radial: None,
             ai: None,
@@ -129,7 +134,7 @@ impl Backends {
         let (ai_paths, ai_settings) = (services.paths.clone(), services.settings.clone());
         Self {
             routing: Some(Arc::new(routing)),
-            soundpad: true,
+            soundboard: true,
             audio: Some(Arc::new(|| Ok(Box::new(deck_audio::SystemBackend::new())))),
             capture: Some(Arc::new(capture)),
             discord: Some(Arc::new(discord)),
@@ -139,6 +144,12 @@ impl Backends {
             input: Some(Arc::new(input)),
             windows: Some(Arc::new(windows)),
             clipboard: Some(Arc::new(deck_input::copy_without_focus)),
+            clipboard_history: Some(Arc::new(|| {
+                let backend = deck_clipboard::backend::open();
+                backend
+                    .map(Arc::from)
+                    .map_err(|error| clipboard_error(&error))
+            })),
             macros: Some(Arc::new(ThisComputer)),
             radial: Some(RadialSystem::system()),
             ai: Some(Arc::new(move || {

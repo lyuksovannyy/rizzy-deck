@@ -1,7 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
+radial menus, a clipboard history, an emoji picker, a soundboard, an audio mixer with effects and routes, and a
+scene recorder with a virtual camera.
 
 It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
 it on those systems yet.** [Status](#status) has the details.
@@ -12,24 +13,35 @@ it on those systems yet.** [Status](#status) has the details.
 
 - **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
   bases, units, dates), finds settings, searches the web and asks a language model.
+- **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
+  category. The search knows the names, keywords and shortcodes of Unicode, GitHub, Slack and Discord, and
+  writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
 - **Global shortcuts** for every command, sound, voice and macro, including mouse buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
   and any command of the deck. They can be recorded.
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
-- **Soundpad**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
+- **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
+  formatting, links, images, lists of files and colors. Search it, pin entries, keep them in tabs, edit, merge,
+  and paste them as plain text or changed on the way. What a password manager marks as secret is never kept,
+  and recording can be paused, limited, or kept in memory only.
+- **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
-- **Mixer**: channels from devices, applications, the soundpad and Discord, with separate volumes for what
+- **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
-  delay and voice changers.
-- **Recorder**: scenes of displays, windows, cameras, images and Discord streams. It records the scene, each
-  source in a file of its own, or both, and can keep the last seconds as an instant replay.
-- **Virtual camera**: other programs see the scene as a webcam.
+  delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
+  voice with its effects and the soundboard without choosing anything.
+- **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
+  microphone of another application, or to a virtual microphone with a name of your choice.
+- **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
+  source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
+  you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
+- **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
 - **Extensions** in TypeScript, which run in a sandbox. See [Extensions](#extensions).
 
-[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned.
+[docs/ROADMAP.md](docs/ROADMAP.md) lists what is planned, Discord sources among it.
 
 ## Status
 
@@ -42,22 +54,27 @@ it on those systems yet.** [Status](#status) has the details.
 | Feature | Linux | Windows | macOS |
 |---|---|---|---|
 | Palette, calculator, application search | Works | Not run | Not run |
+| Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
+| Emoji picker: pasting into the app you were in | Partly: tested with a pretended keyboard and clipboard; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
 | Mouse buttons as shortcuts | Works, needs the `input` group | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
-| Mixer and soundpad | Works on PipeWire | Not run | Not run |
+| Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
+| Clipboard history: pasting into the app in front | Partly: tested over a pretended keyboard, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Mixer and soundboard | Works on PipeWire | Not run | Not run |
+| Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
+| Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
-| Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in Discord or a browser | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
-| Discord: who is in the call and who speaks | Partly: tested without a live call | Not run; without who speaks | Not run; without who speaks |
-| Discord: voices, streams and cameras | Partly: 64-bit PCs only, tested without a live call | No | No |
+| Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
 | AI: Anthropic, OpenAI and OpenRouter servers | Partly: tested against a local stand-in, no real answer yet | Not run | Not run |
 | Extensions | Works | Not run | Not run |
@@ -68,6 +85,19 @@ it on those systems yet.** [Status](#status) has the details.
 3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
    locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
    middle of the screen on other Wayland desktops.
+4. On Wayland it needs a compositor with `ext-data-control-v1` or `wlr-data-control-unstable-v1`, such as KDE
+   Plasma, Sway or Hyprland; only the first one, on KDE, was tried. GNOME has neither, and the page says so. On
+   KDE another clipboard manager usually has Super+V, which KDE calls Meta+V: the Clipboard page says how to free it.
+5. While the mixer runs, Rizzy Deck Microphone is the default input of the system and the mixer records the
+   microphone that was the default before. The line above the channels in the Mixer shows it and switches it
+   off. An application that was set to another microphone by name keeps that one, unless you ask for it to be
+   moved. If the program is killed, the next start puts the default right. Muting it mutes the real microphone,
+   too. A noise filter as the mixer's microphone has to record your real microphone by name: one that records
+   the default input would record Rizzy Deck, so the default is given back then and the Mixer says why. A mixer
+   without a microphone in its microphone mix asks before it takes over.
+6. KDE gives Super+. to its own emoji selector. Free it in System Settings under Keyboard, Shortcuts, "Emoji
+   Selector", or choose other keys for the picker on the page Emojis. Super+. also opens the panel of Windows;
+   macOS gets Control+Command+. because Command+. cancels there.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -90,7 +120,8 @@ rest keeps working.
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
 | Recording | `ffmpeg` 5.1 or later in the `PATH` |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
-| Simulated keys and mouse | write access to `/dev/uinput` |
+| Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
+| Simulated keys and mouse, pasting an emoji | write access to `/dev/uinput` |
 | Mouse buttons as shortcuts, recording macros, keeping the mouse from games in radial menus | the group `input` |
 
 Access to `/dev/uinput` for whoever sits at the computer:
@@ -130,16 +161,14 @@ too.
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
 
 macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
-the sound of applications, Camera, Microphone, Accessibility for macros and radial menus, and Input Monitoring
-for mouse buttons as shortcuts.
+the sound of applications, Camera, Microphone, Accessibility for macros, radial menus and pasting, and Input
+Monitoring for mouse buttons as shortcuts.
 
 ## Build
 
 You need Rust through [rustup](https://rustup.rs). `rust-toolchain.toml` picks the version (1.101).
 
-A release build compiles several hundred crates and takes several minutes. The program is about 140 MB. The
-build also makes the native library of the Discord plugin and includes it; `RIZZY_DECK_BUNDLE_PLUGIN=0` leaves
-it out.
+A release build compiles several hundred crates and takes several minutes. The program is about 140 MB.
 
 ### Build on Linux
 
@@ -222,22 +251,12 @@ rizzy-deck --help
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Settings | `~/.config/rizzy-deck` | `%APPDATA%\rizzy-deck` | `~/Library/Application Support/rizzy-deck` |
-| Macros, radial menus, sounds, scenes | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
+| Macros, radial menus, sounds, scenes, clipboard history, recent emojis | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
 | Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
 
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
 `RIZZY_DECK_NO_INPUT_DEVICES=1` the program creates no virtual keyboard or mouse, reads no input device and
 installs no input hook.
-
-## Discord
-
-This part is not a requirement for now and has not been tried in a live call; [docs/ROADMAP.md](docs/ROADMAP.md)
-lists what is left.
-
-Discord calls come from a plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), which runs in Discord
-Phoenix. It passes on who is in the call and, on 64-bit Linux PCs, every voice, stream and camera.
-[sunbird-plugin/README.md](sunbird-plugin/README.md) describes how to install it, what it does inside Discord
-and its limits.
 
 ## Extensions
 
@@ -247,6 +266,13 @@ approve. Install one from its folder on the Extensions page.
 
 [extensions/examples/color-tools-tsx](extensions/examples/color-tools-tsx) is a complete example, and
 [extensions/types/deck-ui.d.ts](extensions/types/deck-ui.d.ts) has the types of the components.
+
+## Data of others
+
+The emoji picker has names, keywords and shortcodes from [Unicode](https://www.unicode.org) and its CLDR, and
+from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.dev),
+[emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
+licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
 
 ## Development
 

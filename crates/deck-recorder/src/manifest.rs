@@ -96,7 +96,7 @@ impl TrackKind {
             SourceKind::DiscordUserAudio => Self::UserAudio,
             SourceKind::SystemAudio
             | SourceKind::AppAudio
-            | SourceKind::Soundpad
+            | SourceKind::Soundboard
             | SourceKind::Mix => Self::StreamAudio,
             SourceKind::Display
             | SourceKind::Window
@@ -214,8 +214,15 @@ pub struct ManifestTrack {
     pub user_id: Option<String>,
     /// The file, relative to the manifest, with `/` between folders.
     pub file: String,
-    /// When the source was first seen or heard. The file itself starts with the recording.
+    /// When the source was first seen or heard. The file is black or silent until then, from
+    /// [`Self::file_start_ms`] on.
     pub start_offset_ms: u64,
+    /// When the file begins: the time of its first picture or sound, which is also its first timestamp.
+    /// Zero, and not written, for all files of a recording. A replay can have videos that begin later,
+    /// as their source was not there before; what puts the first picture of every file at zero has to
+    /// move them by this much.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub file_start_ms: u64,
     /// From then until it was last seen or heard.
     pub duration_ms: u64,
     /// The size of the file.
@@ -286,6 +293,11 @@ pub struct Participant {
     /// Muted and deafened.
     #[serde(default)]
     pub states: Vec<VoiceChange>,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref)] // As serde calls it.
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 const fn yes() -> bool {
@@ -639,6 +651,7 @@ mod tests {
                 user_id: Some("1".into()),
                 file: "name1 (1)/audio.flac".into(),
                 start_offset_ms: 100,
+                file_start_ms: 0,
                 duration_ms: 800,
                 bytes: 7,
                 marks: voice.marks(),

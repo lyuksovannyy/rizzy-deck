@@ -45,10 +45,12 @@ pub(super) fn resolve(
             None => own(DeckDevice::Stream).or_else(|| Cables::find(graph, config).stream?.sink),
         },
         (DeviceRef::Desktop, Direction::Playback) => own(DeckDevice::Desktop),
+        (DeviceRef::App(name), Direction::Playback) => own(DeckDevice::App(name.clone())),
         // Applications record from sources; a sink is not one.
-        (DeviceRef::Channel(_) | DeviceRef::Stream | DeviceRef::Desktop, Direction::Recording) => {
-            None
-        }
+        (
+            DeviceRef::Channel(_) | DeviceRef::Stream | DeviceRef::Desktop | DeviceRef::App(_),
+            Direction::Recording,
+        ) => None,
         (DeviceRef::Microphone, _) => {
             let (endpoint, ours) = match direction {
                 Direction::Playback => (&config.microphone_sink, DeckDevice::MicrophoneFeed),
@@ -117,6 +119,30 @@ impl Cables {
     }
 }
 
+/// The installed cables that no other device of the deck needs.
+pub(super) fn spare_cables(graph: &Graph, config: &RoutingConfig) -> Vec<VirtualCable> {
+    let Cables { microphone, stream } = Cables::find(graph, config);
+    let sink = |name: &Option<String>| {
+        let node = graph.device(Direction::Playback, name.as_deref()?)?;
+        Some(node.id)
+    };
+    let channels = config.channels.iter().filter(|c| c.enabled);
+    let taken: BTreeSet<NodeId> = channels
+        .map(|c| &c.device)
+        .chain([&config.stream_endpoint, &config.microphone_sink])
+        .filter_map(sink)
+        .chain(
+            [microphone, stream]
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.sink),
+        )
+        .collect();
+    let mut spare = detect_cables(graph);
+    spare.retain(|c| c.is_usable() && c.sink.is_some_and(|sink| !taken.contains(&sink)));
+    spare
+}
+
 /// Where a failure to create a device is noted.
 pub(super) fn device_key(device: &DeckDevice) -> String {
     format!("device {device:?}")
@@ -143,7 +169,7 @@ pub(super) fn unresolved(
         DeviceRef::Default => return None,
         DeviceRef::Device(name) => return absent(name),
         _ if !config.enabled => return off(&format!("the device {device}")),
-        DeviceRef::Channel(_) | DeviceRef::Stream | DeviceRef::Desktop
+        DeviceRef::Channel(_) | DeviceRef::Stream | DeviceRef::Desktop | DeviceRef::App(_)
             if direction == Direction::Recording =>
         {
             return Some(RoutingError::Invalid(format!(
@@ -170,6 +196,10 @@ pub(super) fn unresolved(
         },
         DeviceRef::Desktop if !config.desktop_device => off("the copy of the desktop's sound"),
         DeviceRef::Desktop => own(&[DeckDevice::Desktop]),
+        DeviceRef::App(name) if !config.app_devices.contains(name) => {
+            off(&format!("the copy of what {name} plays"))
+        }
+        DeviceRef::App(name) => own(&[DeckDevice::App(name.clone())]),
         _ => {
             let (this, other) = match direction {
                 Direction::Playback => (&config.microphone_sink, &config.microphone_source),
@@ -203,8 +233,12 @@ pub(super) fn with_setting(error: RoutingError, device: &DeckDevice) -> RoutingE
         DeckDevice::MicrophoneFeed | DeckDevice::Microphone => {
             "an installed cable is used by itself, or set its two sides as the microphone cable"
         }
-        // Whoever wants it records the default output instead.
-        DeckDevice::Desktop => {
+        // Whoever wants it records the default output instead, and a route says itself what it lacks.
+        DeckDevice::Desktop
+        | DeckDevice::App(_)
+        | DeckDevice::Silence
+        | DeckDevice::Route(_)
+        | DeckDevice::RouteMicrophone(_) => {
             return RoutingError::Unsupported(PlatformError::Unsupported { feature, os, hint });
         }
     };

@@ -214,6 +214,13 @@ impl RadialSession {
         self.offset
     }
 
+    /// Whether the pointer is on a slot that cannot be picked, because it is empty or its item
+    /// disabled.
+    pub fn is_blocked(&self) -> bool {
+        self.pointed()
+            .is_some_and(|slot| self.usable(slot).is_none())
+    }
+
     /// Whether [`Effect::Close`] was returned.
     pub fn is_over(&self) -> bool {
         self.is_over
@@ -427,9 +434,7 @@ impl RadialSession {
         match button {
             MouseButton::Right => self.close(CloseReason::Cancelled),
             MouseButton::Left if !is_early => {
-                let nothing_there =
-                    (self.pointed()).is_some_and(|slot| self.usable(slot).is_none());
-                if nothing_there && self.menu.activation == Activation::Tap {
+                if self.is_blocked() && self.menu.activation == Activation::Tap {
                     return Vec::new();
                 }
                 self.pick()
@@ -601,7 +606,9 @@ mod tests {
     #[test]
     fn holes_and_disabled_items_are_not_picked() {
         let mut run = Run::new(menu(Activation::Hold));
+        assert!(!run.session.is_blocked());
         assert_eq!(run.send(10, DOWN), []);
+        assert!(run.session.is_blocked());
         assert_eq!(
             run.send(200, ShortcutReleased),
             closed(CloseReason::NothingThere)

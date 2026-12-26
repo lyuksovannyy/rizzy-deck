@@ -1,13 +1,19 @@
 use crate::keys;
-use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+const SIDE: f32 = 20.0;
+const PADDING: f32 = 4.0;
+const GAP: f32 = 4.0;
 
 /// The keys of a shortcut, each on its own cap: `Ctrl` `K`.
 #[derive(IntoElement)]
 pub struct Keycaps {
     parts: Vec<SharedString>,
+    wraps: bool,
 }
 
 impl Keycaps {
@@ -19,6 +25,7 @@ impl Keycaps {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            wraps: false,
         }
     }
 
@@ -27,8 +34,38 @@ impl Keycaps {
     pub fn parse(shortcut: &str) -> Self {
         match keys::parse(shortcut) {
             Some(shortcut) => Self::new(shortcut),
-            None => Self { parts: Vec::new() },
+            None => Self {
+                parts: Vec::new(),
+                wraps: false,
+            },
         }
+    }
+
+    /// How wide they are, for a row that leaves something out when there is no room.
+    pub fn width(&self, window: &Window) -> Pixels {
+        let size = to_px(u(text::SMALL), window);
+        let widths = self.parts.iter().map(|part| {
+            let run = TextRun {
+                len: part.len(),
+                font: window.text_style().font(),
+                color: black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let system = window.text_system();
+            let text = system.layout_line(part, size, &[run], None).width;
+            let padding = to_px(u(2.0 * PADDING), window) + px(2.0);
+            (text + padding).max(to_px(u(SIDE), window))
+        });
+        let gaps = self.parts.len().saturating_sub(1) as f32;
+        widths.fold(to_px(u(GAP), window) * gaps, |sum, width| sum + width)
+    }
+
+    /// Goes on in another line where there is no room for all of them, in the middle of it.
+    pub fn wrap(mut self) -> Self {
+        self.wraps = true;
+        self
     }
 }
 
@@ -37,17 +74,24 @@ impl RenderOnce for Keycaps {
         let tokens = cx.tokens();
         div()
             .flex()
-            .flex_none()
+            .map(|this| {
+                if self.wraps {
+                    this.min_w_0().flex_wrap().justify_center()
+                } else {
+                    this.flex_none()
+                }
+            })
             .items_center()
-            .gap(u(4.0))
+            .gap(u(GAP))
             .children(self.parts.into_iter().map(|part| {
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
-                    .h(u(20.0))
-                    .min_w(u(20.0))
-                    .px(u(4.0))
+                    .h(u(SIDE))
+                    .min_w(u(SIDE))
+                    .px(u(PADDING))
                     .rounded(px(radius::SMALL))
                     .border_1()
                     .border_color(tokens.keycap_border)

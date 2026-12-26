@@ -27,12 +27,19 @@
 //!   no session at that time.
 //! - Applications that open a device by name rather than the default one ignore it.
 //!
+//! # Routes
+//!
+//! Endpoints cannot be connected to each other, so the application carries the sound of a route
+//! ([`CarryJob`](crate::CarryJob)): it records the source, with process loopback for an
+//! application, and plays it to the output or into a spare virtual cable. The application that is
+//! to hear the route is moved to the input of that cable, like above. Not run on this OS yet.
+//!
 //! # Default devices
 //!
 //! Changing the default device has no documented interface either. `IPolicyConfig` is what the
-//! control panel uses and has been the same since Windows 7. It sets the console and multimedia
-//! roles; the communications role, which calls use, is left as it is. Windows always has a default
-//! chosen, so [`Graph::configured_defaults`] is the same as [`Graph::defaults`], and there is no
+//! control panel uses and has been the same since Windows 7. [`RoutingBackend::set_default`] sets
+//! the console and multimedia roles. The communications role, which calls use, is a default of its
+//! own: [`RoutingBackend::set_default_call_microphone`]. Windows always has a default chosen, so [`Graph::configured_defaults`] is the same as [`Graph::defaults`], and there is no
 //! way back to "no choice".
 //!
 //! # Volumes
@@ -60,7 +67,8 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
     IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator, eAll, eCapture, eConsole, eMultimedia, eRender,
+    ISimpleAudioVolume, MMDeviceEnumerator, eAll, eCapture, eCommunications, eConsole, eMultimedia,
+    eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
@@ -379,6 +387,21 @@ impl RoutingBackend for Wasapi {
         let name = name.ok_or_else(|| {
             RoutingError::Invalid("Windows always has a default device; choose one".to_owned())
         })?;
+        self.set_roles(direction, name, &[eConsole, eMultimedia])
+    }
+
+    fn default_call_microphone(&self) -> Option<String> {
+        default_endpoint(&enumerator().ok()?, eCapture, eCommunications)
+    }
+
+    fn set_default_call_microphone(&self, name: &str) -> Result<()> {
+        self.set_roles(Direction::Recording, name, &[eCommunications])
+    }
+}
+
+impl Wasapi {
+    /// Makes a device the default one for some of the roles.
+    fn set_roles(&self, direction: Direction, name: &str, roles: &[ERole]) -> Result<()> {
         let graph = self.snapshot()?;
         let device = graph
             .device(direction, name)
@@ -388,7 +411,7 @@ impl RoutingBackend for Wasapi {
             unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
                 .map_err(os("CoCreateInstance(PolicyConfigClient)"))?;
         let id = HSTRING::from(&device.name);
-        for role in [eConsole, eMultimedia] {
+        for role in roles {
             // SAFETY: the string outlives the call, and the signature is the one the control panel
             // has used since Windows 7.
             unsafe { config.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role.0) }
@@ -398,6 +421,17 @@ impl RoutingBackend for Wasapi {
         self.refresh();
         Ok(())
     }
+}
+
+/// The id of the default device for a role. `None` if there is no device at all.
+fn default_endpoint(devices: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+    // SAFETY: plain COM calls on live interfaces; `take_string` frees the string.
+    let id = unsafe {
+        devices
+            .GetDefaultAudioEndpoint(flow, role)
+            .and_then(|device| device.GetId())
+    };
+    id.ok().map(take_string)
 }
 
 /// A device or a session, as [`visit`] finds them.
@@ -496,14 +530,7 @@ fn read_graph() -> Result<Graph> {
         (Direction::Playback, eRender),
         (Direction::Recording, eCapture),
     ] {
-        // SAFETY: plain COM calls on live interfaces; `take_string` frees the string.
-        let id = unsafe {
-            devices
-                .GetDefaultAudioEndpoint(flow, eMultimedia)
-                .and_then(|d| d.GetId())
-        };
-        // Fails when there is no device at all.
-        let id = id.ok().map(take_string);
+        let id = default_endpoint(&devices, flow, eMultimedia);
         graph.defaults.set(direction, id.clone());
         graph.configured_defaults.set(direction, id);
     }

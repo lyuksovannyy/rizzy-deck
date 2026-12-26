@@ -17,6 +17,10 @@ path = "src/main.rs"
 [[example]]
 name = "screenshots"
 
+# The same for the clipboard history.
+[[example]]
+name = "clipboard_screenshots"
+
 # The same for radial menus.
 [[example]]
 name = "radial_screenshots"
@@ -40,8 +44,10 @@ test-support = ["gpui-kit/test-support"]
 deck-ai = { path = "../deck-ai" }
 deck-audio = { path = "../deck-audio" }
 deck-capture = { path = "../deck-capture", default-features = false }
+deck-clipboard = { path = "../deck-clipboard" }
 deck-core = { path = "../deck-core" }
 deck-dsp = { path = "../deck-dsp" }
+deck-emoji = { path = "../deck-emoji" }
 deck-ext = { path = "../deck-ext" }
 deck-hotkeys = { path = "../deck-hotkeys" }
 deck-input = { path = "../deck-input" }
@@ -52,7 +58,7 @@ deck-palette = { path = "../deck-palette" }
 deck-radial = { path = "../deck-radial" }
 deck-recorder = { path = "../deck-recorder" }
 deck-routing = { path = "../deck-routing" }
-deck-soundpad = { path = "../deck-soundpad" }
+deck-soundboard = { path = "../deck-soundboard" }
 deck-sunbird = { path = "../deck-sunbird" }
 deck-vcam = { path = "../deck-vcam" }
 gpui-kit.workspace = true
@@ -78,6 +84,12 @@ signal-hook = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+# The blur behind windows, over GPUI's connection to the compositor; see src/system/blur.rs.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Asks KWin for its version.
+zbus = "5.19"
 # GPUI makes the ids of Wayland displays from their names with it.
 uuid = { version = "1", features = ["v5"] }
 

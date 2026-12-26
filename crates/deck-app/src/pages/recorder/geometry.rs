@@ -7,6 +7,39 @@ pub const MIN_SIDE: f32 = 16.0;
 /// The part of a source that a crop always leaves.
 const MIN_VISIBLE: f32 = 0.02;
 
+/// The largest place for a picture of this shape in an area, in the middle, with `margin` left free on
+/// every side. It is never outside of the area, however small that is.
+pub fn fitted(area: (f32, f32), shape: (f32, f32), margin: f32) -> Rect {
+    let across = (area.0 - 2.0 * margin).max(0.0);
+    let down = (area.1 - 2.0 * margin).max(0.0);
+    let ratio = shape.0 / shape.1;
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        16.0 / 9.0
+    };
+    let (width, height) = if across / ratio <= down {
+        (across, across / ratio)
+    } else {
+        (down * ratio, down)
+    };
+    Rect::new(
+        ((area.0 - width) / 2.0).max(0.0),
+        ((area.1 - height) / 2.0).max(0.0),
+        width,
+        height,
+    )
+}
+
+/// How high the area of a picture of this shape is in a column: what the picture takes at the whole
+/// width, but at most `most`, and not less than a look at it needs, if the column has that.
+pub fn area_height(across: f32, shape: (f32, f32), margin: f32, most: f32, room: f32) -> f32 {
+    /// Less than this shows nothing.
+    const LEAST: f32 = 112.0;
+    let wanted = (across - 2.0 * margin).max(0.0) * shape.1 / shape.0.max(1.0) + 2.0 * margin;
+    wanted.min(most.max(LEAST)).min(room).max(0.0)
+}
+
 /// The box of an item.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -48,6 +81,21 @@ impl Rect {
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
+    }
+
+    /// The part of it that is inside of `outer`. What is wholly outside becomes a line at the edge it is
+    /// nearest to.
+    pub fn within(self, outer: Self) -> Self {
+        let cut = |start: f32, length: f32, from: f32, room: f32| {
+            let start_in = start.clamp(from, from + room);
+            (
+                start_in,
+                (start + length).clamp(from, from + room) - start_in,
+            )
+        };
+        let (x, width) = cut(self.x, self.width, outer.x, outer.width);
+        let (y, height) = cut(self.y, self.height, outer.y, outer.height);
+        Self::new(x, y, width, height)
     }
 
     /// Whole pixels, so that the fields of the inspector stay readable.
@@ -422,6 +470,70 @@ mod tests {
 
     fn near(a: f32, b: f32) {
         assert!((a - b).abs() < 0.01, "{a} is not {b}");
+    }
+
+    #[test]
+    fn a_canvas_never_leaves_its_area() {
+        let shapes = [
+            (1920.0, 1080.0),
+            (3440.0, 1440.0),
+            (1440.0, 1080.0),
+            (1080.0, 1920.0),
+            (16384.0, 16.0),
+            (16.0, 16384.0),
+            (0.0, 0.0),
+        ];
+        let sides = [0.0, 1.0, 15.0, 90.0, 300.5, 591.0, 1280.0, 3440.0];
+        for shape in shapes {
+            for (across, down) in sides.iter().flat_map(|a| sides.map(|b| (*a, b))) {
+                let place = fitted((across, down), shape, 12.0);
+                let case = format!("{shape:?} in {across} x {down}: {place:?}");
+                assert!(place.x >= 0.0 && place.y >= 0.0, "{case}");
+                assert!(place.width >= 0.0 && place.height >= 0.0, "{case}");
+                assert!(place.x + place.width <= across + 0.01, "{case}");
+                assert!(place.y + place.height <= down + 0.01, "{case}");
+                if across < 40.0 || down < 40.0 {
+                    continue;
+                }
+                // It touches the margin on two sides and has its shape.
+                let touches = (place.x - 12.0).abs() < 0.01 || (place.y - 12.0).abs() < 0.01;
+                assert!(touches, "{case}");
+                if shape.1 > 0.0 {
+                    let ratio = place.width / place.height;
+                    assert!((ratio * shape.1 / shape.0 - 1.0).abs() < 0.01, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_area_of_the_canvas_leaves_room_below() {
+        let wide = (1920.0, 1080.0);
+        // As high as the picture is, and not higher.
+        assert_eq!(area_height(664.0, wide, 12.0, 600.0, 900.0), 384.0);
+        assert_eq!(area_height(664.0, wide, 12.0, 300.0, 900.0), 300.0);
+        assert_eq!(
+            area_height(664.0, (1080.0, 1920.0), 12.0, 300.0, 900.0),
+            300.0
+        );
+        assert_eq!(area_height(664.0, wide, 12.0, -20.0, 900.0), 112.0);
+        assert_eq!(area_height(664.0, wide, 12.0, -20.0, 60.0), 60.0);
+    }
+
+    #[test]
+    fn what_goes_over_the_canvas_is_marked_at_its_edge() {
+        let canvas = Rect::new(-10.0, -10.0, 1940.0, 1100.0);
+        let inside = Rect::new(100.0, 50.0, 400.0, 300.0);
+        assert_eq!(inside.within(canvas), inside);
+        let larger = Rect::new(-768.0, -432.0, 3456.0, 1944.0);
+        assert_eq!(larger.within(canvas), canvas);
+        let over_one_side = Rect::new(1800.0, 50.0, 400.0, 300.0);
+        assert_eq!(
+            over_one_side.within(canvas),
+            Rect::new(1800.0, 50.0, 130.0, 300.0)
+        );
+        let away = Rect::new(3000.0, 50.0, 400.0, 300.0);
+        assert_eq!(away.within(canvas), Rect::new(1930.0, 50.0, 0.0, 300.0));
     }
 
     #[test]

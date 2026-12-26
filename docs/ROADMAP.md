@@ -9,6 +9,19 @@ Written in part, not a requirement for now. Nothing else in the app depends on i
 Voices, cameras and streams of a Discord call as sources in the mixer and the recorder, through the Sunbird
 plugin in `sunbird-plugin/` and `crates/deck-sunbird*`.
 
+- Switched off: the app shows nothing of it, does not look for the plugin, and is built without the plugin's
+  native library. To work on it, stop the app and add this to `settings.toml` in the settings folder; it is
+  not in Settings and counts from the next start:
+
+  ```toml
+  [experimental]
+  discord = true
+  ```
+
+  A build with `RIZZY_DECK_BUNDLE_PLUGIN=1` includes the native library, so that the app can install the
+  plugin. Without it, the app takes the library that lies next to the program, if there is one, and
+  `sunbird-plugin/scripts/install.sh` builds and installs it alone. What the plugin does is in
+  `sunbird-plugin/README.md`.
 - State: the plugin, the protocol and the receiver exist for 64-bit Linux and are tested with a pretended
   call only. They have not been tried in a live call or installed into a real Sunbird.
 - Still to do on Linux: a pass with a live call (who is in the call, who speaks, each voice, camera and

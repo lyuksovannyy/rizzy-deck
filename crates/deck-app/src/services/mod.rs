@@ -7,12 +7,15 @@
 //! [`Services::start`] starts the back ends in the background, in this order, and
 //! [`Services::shutdown`] stops them in the reverse order:
 //!
-//! 1. [`Routing`]: the virtual devices, which the mixer plays into,
-//! 2. [`Soundpad`], whose player is a source of the mixer, then [`Audio`],
-//! 3. [`Media`]: the screens and Discord, then [`Recorder`], then [`VirtualCamera`],
+//! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays
+//!    into,
+//! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
+//! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
+//!    [`VirtualCamera`],
 //! 4. [`Input`], then [`Macros`], which press keys through it,
-//! 5. [`Ai`] and [`Extensions`], then [`Radial`],
-//! 6. [`Shortcuts`], last, because the desktop is told of all of them at once.
+//! 5. [`Clipboard`], which pastes through [`Input`], too,
+//! 6. [`Ai`] and [`Extensions`], then [`Radial`],
+//! 7. [`Shortcuts`], last, because the desktop is told of all of them at once.
 //!
 //! A back end that cannot start adds a [`Diagnostic`] to [`Services::diagnostics`] and nothing else
 //! stops. [`headless`] has back ends for tests, which touch no device.
@@ -20,12 +23,16 @@
 mod ai;
 mod audio;
 mod camera;
+mod clipboard;
+mod deliver;
 mod diagnostics;
 mod discord_channels;
+mod emoji;
+mod experimental;
 mod extensions;
 mod finder;
 pub mod headless;
-mod input;
+pub(crate) mod input;
 mod keybindings;
 mod lifecycle;
 mod macros;
@@ -35,24 +42,34 @@ mod overview;
 pub mod radial;
 mod rates;
 mod recorder;
+mod renamed;
+mod routes;
 mod routing;
 mod saving;
 mod shortcuts;
-mod soundpad;
+mod soundboard;
 mod state;
 mod system;
 
 pub use ai::{Ai, AiNews, AiServiceError, Prompt};
 pub use audio::{
     Audio, AudioNews, AudioServiceError, AudioSettings, ChainTarget, DESKTOP, DiscordPlace,
-    Spectrum, TapStream, tap_id,
+    MixMicrophone, Spectrum, TapStream, tap_id,
 };
 pub use camera::{
-    CameraBackend, CameraError, CameraOutput, CameraSettings, CameraSink, VirtualCamera,
+    CameraBackend, CameraError, CameraOutput, CameraScene, CameraSettings, CameraSink,
+    VirtualCamera,
+};
+pub use clipboard::{
+    CATEGORY as CLIPBOARD_CATEGORY, Clipboard, ClipboardSettings, ForgetAfter, Form, OPEN_HISTORY,
+    PAUSES, deliver_entries, deliver_place, describe_pause, history_shortcut,
 };
 pub(crate) use deck_core::text::sentence;
+pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
+pub use emoji::{Emoji, EmojiSettings, StyleRows};
+pub use experimental::ExperimentalSettings;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
 pub use finder::{Calculator, CalculatorSettings, Finder};
@@ -69,17 +86,19 @@ pub use media::{
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use radial::Radial;
-pub use recorder::{Recorder, ffmpeg_command};
-pub use routing::{Routing, RoutingServiceError};
+pub use recorder::{Recorder, ffmpeg_command, is_matched, split_source};
+pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
+pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
     CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
 };
-pub use soundpad::Soundpad;
+pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
 use crate::cli::RemoteCommand;
+use crate::emoji::EmojiStart;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
@@ -109,6 +128,12 @@ pub enum Request {
     ShowPalette,
     /// Close the palette.
     HidePalette,
+    /// Open the clipboard history above the other windows, or close it.
+    ToggleClipboard,
+    /// Deliver the entry of the clipboard history at this place, counted from 1.
+    PasteEntry(usize),
+    /// Open the emoji picker, or close it if it is open and nothing special was asked for.
+    ToggleEmoji(EmojiStart),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -154,8 +179,10 @@ pub struct Services {
     pub routing: Routing,
     /// The mixer.
     pub audio: Audio,
+    /// Sounds that are sent from one application or device to another.
+    pub routes: Routes,
     /// The sound library.
-    pub soundpad: Soundpad,
+    pub soundboard: Soundboard,
     /// Live pictures and sounds.
     pub media: Media,
     /// Scenes and recordings.
@@ -164,12 +191,16 @@ pub struct Services {
     pub camera: VirtualCamera,
     /// Simulated keys, the focused window, the clipboard.
     pub input: Input,
+    /// The clipboard history.
+    pub clipboard: Clipboard,
     /// Macros.
     pub macros: Macros,
     /// Radial menus.
     pub radial: Radial,
     /// Language models.
     pub ai: Ai,
+    /// The emojis that were picked.
+    pub emoji: Emoji,
     /// Extensions.
     pub extensions: Extensions,
     /// The search engine of the palette.
@@ -214,7 +245,8 @@ impl Services {
         }
         let defaults = SettingsStore::in_memory();
         register_sections(&settings, &defaults);
-        keybindings::adopt_soundpad_shortcuts(&settings);
+        renamed::bring_up_to_date(&settings);
+        keybindings::adopt_soundboard_shortcuts(&settings);
 
         let shortcuts = Shortcuts::new(
             &settings,
@@ -225,6 +257,7 @@ impl Services {
         );
         let routing = Routing::new(&settings, &diagnostics, &states);
         let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
+        let routes = Routes::new(&settings, &routing, &audio, &diagnostics);
         let recorder = Recorder::new(&settings, &diagnostics, &states);
         let extensions = Extensions::new(&diagnostics, requests.clone(), &states);
         // Registers the section "palette", with the engines and browsers there are.
@@ -236,16 +269,19 @@ impl Services {
         let media = Media::new(&settings, &diagnostics, &audio, &states);
         let services = Self {
             notify: Notifier::new(requests.clone()),
-            soundpad: Soundpad::new(&settings, &diagnostics, &states),
+            soundboard: Soundboard::new(&settings, &diagnostics, &states),
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
             input: Input::new(&settings, &diagnostics, requests.clone(), &states),
+            clipboard: Clipboard::new(&settings, &diagnostics, &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
+            emoji: Emoji::new(&settings, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
             audio,
+            routes,
             recorder,
             extensions,
             finder,
@@ -291,6 +327,10 @@ impl Services {
             *starting = Some(running);
         }
         register_microphone(self);
+        if self.settings.get::<ExperimentalSettings>().discord {
+            self.media.discord().offer();
+            self.register_section::<deck_sunbird::SunbirdSettings>();
+        }
         let this = self.clone();
         let spawned = spawn("services", move || {
             let _done = done;
@@ -304,7 +344,7 @@ impl Services {
     fn run_start(&self, backends: Backends) {
         let Backends {
             routing,
-            soundpad,
+            soundboard,
             audio,
             capture,
             discord,
@@ -314,23 +354,35 @@ impl Services {
             input,
             windows,
             clipboard,
+            clipboard_history,
             macros,
             radial,
             ai,
             extensions,
             shortcuts,
         } = backends;
+        let has_discord = self.media.discord().is_offered();
+        let (discord, plugin) = (
+            discord.filter(|_| has_discord),
+            plugin.filter(|_| has_discord),
+        );
         if let Some(copier) = clipboard {
             self.input.set_copier(copier);
         }
+        // Their devices are those of the mixer.
+        let carrier = audio.clone();
+        let has_routing = routing.is_some();
+        self.step(ServiceId::Emoji, |all| {
+            all.emoji.start(&all.paths, &all.lifecycle);
+        });
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
                 all.routing.start(&open, &all.paths, &all.lifecycle);
             });
         }
-        if soundpad {
-            self.step(ServiceId::Soundpad, |all| {
-                all.soundpad.start(
+        if soundboard {
+            self.step(ServiceId::Soundboard, |all| {
+                all.soundboard.start(
                     &all.paths,
                     &all.audio,
                     &all.shortcuts,
@@ -343,6 +395,11 @@ impl Services {
         if let Some(open) = audio {
             self.step(ServiceId::Audio, move |all| {
                 (all.audio).start(&open, &all.commands, &all.notify, &all.lifecycle);
+            });
+        }
+        if has_routing {
+            self.step(ServiceId::Routing, move |all| {
+                (all.routes).start(carrier, &all.commands, &all.notify, &all.lifecycle);
             });
         }
         if let Some(kit) = plugin {
@@ -398,6 +455,11 @@ impl Services {
                     &all.notify,
                     &all.lifecycle,
                 );
+            });
+        }
+        if let Some(open) = clipboard_history {
+            self.step(ServiceId::Clipboard, move |all| {
+                all.clipboard.start(&open, all);
             });
         }
         if let Some(open) = ai {
@@ -543,14 +605,15 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<CalculatorSettings>();
         store.register::<AudioSettings>();
         store.register::<deck_routing::RoutingConfig>();
-        store.register::<deck_soundpad::SoundpadSettings>();
+        store.register::<deck_soundboard::SoundboardSettings>();
         store.register::<CaptureSettings>();
         store.register::<deck_recorder::RecorderSettings>();
         store.register::<CameraSettings>();
-        store.register::<deck_sunbird::SunbirdSettings>();
         store.register::<InputSettings>();
+        store.register::<ClipboardSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
+        store.register::<EmojiSettings>();
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);

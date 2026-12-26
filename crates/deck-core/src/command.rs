@@ -5,10 +5,12 @@
 
 use crate::bus::Bus;
 use crate::platform::PlatformError;
+use crate::renamed;
 use crate::shortcut::Shortcut;
 use flume::Receiver;
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
@@ -18,9 +20,18 @@ use std::sync::Arc;
 ///
 /// Cheap to clone. Use lowercase letters, digits, "-" and "_" in segments;
 /// [`CommandId::is_well_formed`] checks this, and the registry logs a warning otherwise.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(into = "String", from = "String")]
+///
+/// Stored ids of commands that were [renamed](crate::renamed) are read as the new ones.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(into = "String")]
 pub struct CommandId(Arc<str>);
+
+impl<'de> Deserialize<'de> for CommandId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let id = String::deserialize(deserializer)?;
+        Ok(Self::new(renamed::current(&id)))
+    }
+}
 
 impl CommandId {
     /// An id from its text, which is not checked.
@@ -101,7 +112,7 @@ pub mod category {
     /// Scenes, recording, replay and the virtual camera.
     pub const RECORDER: &str = "Recorder";
     /// Sounds and boards.
-    pub const SOUNDPAD: &str = "Soundpad";
+    pub const SOUNDBOARD: &str = "Soundboard";
     /// The user's macros.
     pub const MACROS: &str = "Macros";
     /// Conversations and questions.
@@ -293,6 +304,9 @@ pub enum RegistryChange {
 
 /// The set of commands. Clones share it; every method can be called from any thread, including from
 /// inside a handler and from the `Drop` of what a handler owns.
+///
+/// [`get`](Self::get) and [`invoke`](Self::invoke) also take the [former](crate::renamed) id of a
+/// command. [`list`](Self::list) only has the new one.
 #[derive(Clone)]
 pub struct CommandRegistry {
     commands: Arc<RwLock<BTreeMap<CommandId, (Command, CommandHandler)>>>,
@@ -366,10 +380,11 @@ impl CommandRegistry {
 
     /// The command with this id.
     pub fn get(&self, id: &str) -> Option<Command> {
-        self.commands
-            .read()
+        let commands = self.commands.read();
+        let found = commands
             .get(id)
-            .map(|(command, _)| command.clone())
+            .or_else(|| commands.get(&*renamed::current(id)));
+        found.map(|(command, _)| command.clone())
     }
 
     /// Every command, ordered by id.
@@ -389,9 +404,12 @@ impl CommandRegistry {
             .read()
             .get(&invocation.command)
             .map(|(_, handler)| handler.clone());
-        match handler {
-            Some(handler) => handler(invocation),
-            None => Err(CommandError::NotFound(invocation.command.clone())),
+        if let Some(handler) = handler {
+            return handler(invocation);
+        }
+        match renamed::current(invocation.command.as_str()) {
+            Cow::Owned(id) => self.invoke(&Invocation::with_args(id, invocation.args.clone())),
+            Cow::Borrowed(_) => Err(CommandError::NotFound(invocation.command.clone())),
         }
     }
 
@@ -468,6 +486,33 @@ mod tests {
     }
 
     #[test]
+    fn the_former_id_of_a_command_still_works() {
+        let registry = CommandRegistry::new();
+        registry.register(
+            Command::new("soundboard.stop", "Stop"),
+            Arc::new(|invocation| Err(CommandError::failed(&invocation.command))),
+        );
+        let old = Invocation::with_args("soundpad.stop", 1);
+        assert_eq!(
+            registry.invoke(&old),
+            Err(CommandError::Failed("soundboard.stop".into()))
+        );
+        assert_eq!(registry.get("soundpad.stop").unwrap().title, "Stop");
+        assert_eq!(registry.list().len(), 1, "the old id is not offered");
+        assert_eq!(
+            registry.invoke(&Invocation::new("soundpad.gone")),
+            Err(CommandError::NotFound("soundboard.gone".into()))
+        );
+
+        // What macros and menus have stored is written with the new id the next time.
+        let stored = json!({ "command": "soundpad.stop", "args": 1 });
+        let read: Invocation = serde_json::from_value(stored).unwrap();
+        assert_eq!(read, Invocation::with_args("soundboard.stop", 1));
+        let written = serde_json::to_value(&read).unwrap();
+        assert_eq!(written["command"], "soundboard.stop");
+    }
+
+    #[test]
     fn registering_again_replaces_and_reports_it() {
         let registry = CommandRegistry::new();
         let changes = registry.subscribe();
@@ -498,10 +543,15 @@ mod tests {
 
     #[test]
     fn prefixes_respect_segments() {
-        let ids = ["soundpad", "soundpad.play.1", "soundpad.playlist", "sound"];
+        let ids = [
+            "soundboard",
+            "soundboard.play.1",
+            "soundboard.playlist",
+            "sound",
+        ];
         let registry = with(&ids);
-        assert_eq!(registry.unregister_prefix("soundpad.play"), 1);
-        assert_eq!(registry.unregister_prefix("soundpad."), 2);
+        assert_eq!(registry.unregister_prefix("soundboard.play"), 1);
+        assert_eq!(registry.unregister_prefix("soundboard."), 2);
         let left: Vec<_> = registry.list().into_iter().map(|c| c.id).collect();
         assert_eq!(left, ["sound".into()]);
     }
@@ -575,7 +625,7 @@ mod tests {
 
     #[test]
     fn ids_are_checked_for_form() {
-        for good in ["a", "recorder.toggle", "soundpad.play.3f-2_a"] {
+        for good in ["a", "recorder.toggle", "soundboard.play.3f-2_a"] {
             assert!(CommandId::new(good).is_well_formed(), "{good}");
         }
         for bad in ["", ".", "a.", ".a", "a..b", "A.b", "a b"] {

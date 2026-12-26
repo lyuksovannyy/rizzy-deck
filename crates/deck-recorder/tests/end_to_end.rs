@@ -326,6 +326,7 @@ fn program_with_separate_tracks() {
             call: CallRule::NOBODY,
             audio: vec![separate_beep, tone],
             sources: vec![],
+            ..RecordingSetup::default()
         },
         |_| {},
     );
@@ -392,6 +393,7 @@ fn pause_marks_and_mp4() {
             call: CallRule::NOBODY,
             audio: vec![beep()],
             sources: vec![],
+            ..RecordingSetup::default()
         },
         |settings| settings.container = Container::Mp4,
     );
@@ -452,6 +454,7 @@ fn sources_in_their_own_files() {
                 IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
                 IsoSource::audio("Nobody", "missing", SourceKind::Microphone),
             ],
+            ..RecordingSetup::default()
         },
         |settings| {
             settings.record_program = false;
@@ -552,6 +555,172 @@ fn sources_in_their_own_files() {
     );
 }
 
+#[test]
+#[ignore = "runs ffmpeg"]
+fn split_mode_records_every_source_apart() {
+    let window = SourceSpec::Window {
+        id: "gone".into(),
+        title: "Gone".into(),
+    };
+    let mut split = SplitSetup {
+        sources: vec![
+            IsoSource::video("Screen", flash()),
+            IsoSource::video("Camera", SourceSpec::Camera { id: "late".into() }),
+            IsoSource::audio("Microphone", "test:beep", SourceKind::Microphone),
+            IsoSource::audio("Nobody", "missing", SourceKind::AppAudio),
+        ],
+        fps: FrameRate::FPS_60,
+        ..SplitSetup::default()
+    };
+    let studio = studio(
+        RecordingSetup {
+            // None of this belongs to split mode.
+            audio: vec![beep()],
+            sources: vec![IsoSource::video("Other", window)],
+            mode: RecorderMode::Split,
+            split: split.clone(),
+            ..RecordingSetup::default()
+        },
+        |settings| settings.source_fps = 10,
+    );
+    let handle = studio.recorder.handle();
+    let events = handle.subscribe();
+    let folder = handle.start(StartOptions::default()).wait().unwrap();
+    let health = |name: &str| {
+        let tracks = handle.state().tracks;
+        let track = tracks.into_iter().find(|track| track.name == name);
+        track.unwrap_or_else(|| panic!("no track {name}"))
+    };
+    sleep(ms(600));
+    assert_eq!(handle.state().mode, RecorderMode::Split);
+    assert_eq!(handle.state().tracks.len(), 4);
+    assert_eq!(health("Camera").health, TrackHealth::Waiting);
+    let until = |name: &str, wanted: TrackHealth| {
+        let end = Instant::now() + ms(6000);
+        while health(name).health != wanted {
+            assert!(Instant::now() < end, "{name} is not {wanted:?}");
+            sleep(ms(50));
+        }
+    };
+    until("Camera", TrackHealth::Recording);
+    sleep(ms(600));
+    assert_eq!(health("Camera").size, Some(CanvasSize::new(162, 92)));
+    let nobody = health("Nobody");
+    assert_eq!(nobody.health, TrackHealth::Waiting);
+    assert!(nobody.problem.unwrap().contains("missing"));
+    let screen = health("Screen");
+    let frames = screen.frames.unwrap();
+    println!("{frames:?}");
+    assert_eq!(
+        (screen.health, frames.wanted),
+        (TrackHealth::Recording, 60.0)
+    );
+    assert!(frames.composed > 100 && frames.lost() == 0);
+    // One more, and the other mode for the next recording: this one stays what it is.
+    let more = SourceSpec::TestPattern {
+        pattern: TestPattern::Flash,
+        width: 160,
+        height: 90,
+        fps: FrameRate::FPS_60,
+    };
+    split.sources.push(IsoSource::video("More", more));
+    let mut setup = handle.setup();
+    setup.split = split;
+    setup.mode = RecorderMode::Standard;
+    handle.set_setup(setup);
+    handle.pause().wait().unwrap();
+    sleep(ms(700));
+    handle.resume().wait().unwrap();
+    until("Camera", TrackHealth::Interrupted);
+    sleep(ms(2500));
+    // Not the length of the recording, in which it was only for a while.
+    let (all, camera) = (handle.state().elapsed, health("Camera").recorded);
+    assert!(camera > ms(400) && camera < LASTS + ms(700), "{camera:?}");
+    assert!(all > camera + ms(2000), "{all:?}");
+    assert!(health("Screen").recorded + ms(700) > all);
+    let saved = handle.stop().wait().unwrap();
+    assert_eq!((saved.program, saved.folder), (None, folder.clone()));
+
+    let manifest = Manifest::load(&folder).unwrap();
+    let mut files: Vec<_> = manifest.tracks.iter().map(|t| t.file.as_str()).collect();
+    files.sort_unstable();
+    assert_eq!(
+        files,
+        [
+            "Camera/camera.mkv",
+            "Microphone/audio.flac",
+            "More/stream.mkv",
+            "Screen/stream.mkv",
+        ]
+    );
+    assert_eq!((manifest.full_audio, manifest.program), (None, None));
+    let length = manifest.duration_ms as f64 / 1000.0;
+    for file in &files {
+        let info = probe(&folder.join(file));
+        assert!((duration(&info) - length).abs() < 0.06, "{file}");
+        let rate = &info["streams"][0]["avg_frame_rate"];
+        assert!(!file.ends_with("mkv") || rate == "60/1", "{file}: {rate}");
+    }
+    // The pause took the same out of all of them.
+    let in_file = flashes(&folder.join("Screen/stream.mkv"));
+    let heard = beeps(&folder.join("Microphone/audio.flac"), 0);
+    assert_in_sync(&in_file, &heard, 3);
+    let mut failed = Vec::new();
+    for event in events.drain() {
+        match event {
+            RecorderEvent::Failed { .. } | RecorderEvent::RateMissed { .. } => failed.push(event),
+            // From the moment on in which it was asked for.
+            RecorderEvent::State(state) if state.phase != Phase::Idle => {
+                assert_eq!(state.mode, RecorderMode::Split, "{:?}", state.phase);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed, []);
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn a_replay_of_split_mode() {
+    let studio = studio(
+        RecordingSetup {
+            mode: RecorderMode::Split,
+            split: SplitSetup {
+                sources: vec![
+                    IsoSource::video("Screen", flash()),
+                    IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
+                    // It comes when the buffer has been filled for a while. And its name is taken.
+                    IsoSource::video("manifest.json", SourceSpec::Camera { id: "late".into() }),
+                ],
+                ..SplitSetup::default()
+            },
+            ..RecordingSetup::default()
+        },
+        |_| {},
+    );
+    let handle = studio.recorder.handle();
+    handle.start_replay().wait().unwrap();
+    sleep(ms(4000));
+    let saved = handle.save_replay(None).wait().unwrap();
+    assert_eq!(saved.program, None);
+    let manifest = Manifest::load(&saved.folder).unwrap();
+    assert_eq!(manifest.tracks.len(), 3);
+    for track in &manifest.tracks {
+        let is_late = track.label == "manifest.json";
+        let info = probe(&saved.folder.join(&track.file));
+        let first = info["format"]["start_time"].as_str().unwrap();
+        let first = (first.parse::<f64>().unwrap() * 1000.0).round() as u64;
+        println!("{} {first} {track:?}", track.file);
+        assert!(first.abs_diff(track.file_start_ms) <= 1, "{track:?}");
+        assert_eq!(track.file_start_ms > 500, is_late, "{track:?}");
+        let seen = track.start_offset_ms;
+        assert!(!is_late || seen.abs_diff(first) < 100, "{track:?}");
+    }
+    let screen = flashes(&saved.folder.join("Screen/stream.mkv"));
+    let beep = beeps(&saved.folder.join("Beep/stream audio.flac"), 0);
+    assert_in_sync(&screen, &beep, 2);
+}
+
 fn replay(storage: ReplayStorage) {
     let studio = studio(
         RecordingSetup {
@@ -561,6 +730,7 @@ fn replay(storage: ReplayStorage) {
                 IsoSource::video("Screen", flash()).with_audio("test:beep"),
                 IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
             ],
+            ..RecordingSetup::default()
         },
         |settings| {
             settings.replay_seconds = 5;
@@ -662,6 +832,7 @@ fn every_codec_with_the_best_encoder() {
             call: CallRule::NOBODY,
             audio: vec![beep()],
             sources: vec![],
+            ..RecordingSetup::default()
         };
         let studio = studio(setup, |settings| {
             settings.codec = codec;
@@ -739,6 +910,7 @@ fn a_dead_encoder_is_replaced() {
         call: CallRule::NOBODY,
         audio: vec![beep()],
         sources: vec![],
+        ..RecordingSetup::default()
     };
     let studio = studio(setup, |_| {});
     let handle = studio.recorder.handle();
@@ -877,6 +1049,7 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
             IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
             camera("slow").with_audio("test:beep"),
         ],
+        ..RecordingSetup::default()
     };
     let studio = studio_with(Cameras::default(), setup, |settings| {
         settings.record_program = false;
@@ -888,12 +1061,13 @@ fn a_late_picture_keeps_its_size_and_the_sound_before_it() {
     let events = handle.subscribe();
     handle.start_replay().wait().unwrap();
     let folder = handle.start(StartOptions::default()).wait().unwrap();
-    sleep(ms(5200));
-    assert!(
-        folder.join("hd/camera.flac").exists(),
-        "the sound by itself"
-    );
-    sleep(ms(11_500));
+    let begun = Instant::now();
+    // After five seconds without a picture, or later on a busy computer.
+    while !folder.join("hd/camera.flac").exists() {
+        assert!(begun.elapsed() < ms(9000), "the sound by itself");
+        sleep(ms(50));
+    }
+    sleep(ms(16_700).saturating_sub(begun.elapsed()));
     let replay = handle.save_replay(None).wait().unwrap();
     let saved = handle.stop().wait().unwrap();
     handle.stop_replay().wait().unwrap();
@@ -943,6 +1117,7 @@ fn a_source_that_grows_goes_on_in_a_larger_file() {
         call: CallRule::NOBODY,
         audio: vec![],
         sources: vec![camera("grows").with_audio("test:beep")],
+        ..RecordingSetup::default()
     };
     let studio = studio_with(Cameras::default(), setup, |settings| {
         settings.record_program = false;
@@ -992,6 +1167,7 @@ fn a_short_recording_keeps_the_sound_of_a_source_without_a_picture() {
         call: CallRule::NOBODY,
         audio: vec![],
         sources: vec![camera("slow").with_audio("test:beep")],
+        ..RecordingSetup::default()
     };
     let studio = studio_with(Cameras::default(), setup, |settings| {
         settings.record_sources = true;
@@ -1088,6 +1264,21 @@ fn a_recording_that_waited_for_nobody_says_so() {
     assert!(error.contains("nobody was in a call"), "{error}");
     assert!(!folder.exists());
 
+    // Split mode is not about calls.
+    let mut split = RecordingSetup {
+        mode: RecorderMode::Split,
+        ..RecordingSetup::default()
+    };
+    split.split.rules.apps = true;
+    handle.set_setup(split);
+    handle.start(StartOptions::default()).wait().unwrap();
+    sleep(ms(300));
+    let error = handle.stop().wait().unwrap_err().to_string();
+    assert!(
+        error.contains("nothing that the rules are about"),
+        "{error}"
+    );
+
     // Without the rule there is nothing to wait for.
     handle.set_setup(RecordingSetup {
         call: CallRule::NOBODY,
@@ -1144,6 +1335,7 @@ fn a_replay_buffer_closes_removed_sources() {
         call: CallRule::NOBODY,
         audio: vec![],
         sources: vec![camera("a"), camera("b")],
+        ..RecordingSetup::default()
     };
     let studio = studio_with(cameras, setup.clone(), |settings| {
         settings.replay_sources = true;
@@ -1251,6 +1443,7 @@ fn marks_and_pauses_are_taken_when_asked_for() {
         call: CallRule::NOBODY,
         audio: vec![beep()],
         sources: vec![camera("slow")],
+        ..RecordingSetup::default()
     };
     let studio = studio_with(Cameras::default(), setup, |settings| {
         settings.replay_sources = true;
@@ -1292,6 +1485,7 @@ fn the_speed_is_one_when_nothing_is_behind() {
         call: CallRule::NOBODY,
         audio: vec![beep()],
         sources: vec![],
+        ..RecordingSetup::default()
     };
     let studio = studio(setup, |_| {});
     let handle = studio.recorder.handle();

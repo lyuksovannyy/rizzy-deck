@@ -414,6 +414,18 @@ impl SettingControl {
         picker
     }
 
+    /// Says in the empty field of a list what belongs there.
+    pub fn set_placeholder(
+        &self,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Kind::List(field) = &self.kind {
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+    }
+
     /// Whether it needs a line of its own, below the text of the setting.
     pub fn is_wide(&self) -> bool {
         matches!(self.kind, Kind::Entries(_))
@@ -821,8 +833,10 @@ impl SettingControl {
                     )
                     .child(
                         div()
-                            .w(u(56.0))
+                            // The slider gives way to a long one, such as "192 kbit/s".
+                            .min_w(u(56.0))
                             .flex_none()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_color(tokens.text_secondary)
                             .child(self.number_label(shown)),
@@ -1019,9 +1033,7 @@ impl SettingControl {
     /// The number next to a slider. A share of one reads better in percent.
     fn number_label(&self, value: f64) -> String {
         match &self.setting.kind {
-            SettingKind::Number { min, max, unit, .. }
-                if unit.is_empty() && *min >= 0.0 && *max <= 2.0 =>
-            {
+            SettingKind::Number { min, max, unit, .. } if crate::ui::is_share(*min, *max, unit) => {
                 percent(value)
             }
             SettingKind::Number { unit, .. } => {

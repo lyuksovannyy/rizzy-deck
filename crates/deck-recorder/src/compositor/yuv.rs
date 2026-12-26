@@ -1,12 +1,12 @@
 //! Conversion between BGRA and YUV on several threads, with the formulas of
 //! [`VideoFrame::convert_to`], which runs on one.
 
-use super::parallel_bands;
+use super::{Purpose, parallel_bands};
 use bytes::Bytes;
 use deck_core::media::{PixelFormat, VideoFrame};
 
 /// The pixels as BGRA together with the stride. A BGRA frame is not copied.
-pub(super) fn to_bgra(frame: &VideoFrame) -> (Bytes, usize) {
+pub(super) fn to_bgra(purpose: Purpose, frame: &VideoFrame) -> (Bytes, usize) {
     let width = frame.width() as usize;
     let row_len = width * 4;
     let rows = frame.height() as usize;
@@ -15,7 +15,7 @@ pub(super) fn to_bgra(frame: &VideoFrame) -> (Bytes, usize) {
         PixelFormat::Rgba8 => {
             let mut out = vec![0; row_len * rows];
             let (data, stride) = (frame.data(), frame.stride());
-            parallel_bands(&mut out, row_len, |first, band| {
+            parallel_bands(purpose, &mut out, row_len, |first, band| {
                 for (i, out) in band.chunks_exact_mut(row_len).enumerate() {
                     let row = &data[(first + i) * stride..][..row_len];
                     let pixels = row.as_chunks::<4>().0.iter();
@@ -30,7 +30,7 @@ pub(super) fn to_bgra(frame: &VideoFrame) -> (Bytes, usize) {
             let mut out = vec![0; row_len * rows];
             let chroma = Chroma::of(frame);
             let luma = frame.plane_data(0).unwrap_or_default();
-            parallel_bands(&mut out, row_len, |first, band| {
+            parallel_bands(purpose, &mut out, row_len, |first, band| {
                 let mut columns = Vec::new();
                 for (i, out) in band.chunks_exact_mut(row_len).enumerate() {
                     let y = first + i;
@@ -125,7 +125,7 @@ impl<'a> Chroma<'a> {
 
 /// Writes an opaque or premultiplied BGRA frame as NV12 with even sides, repeating the last column
 /// or row of an odd one.
-pub(crate) fn bgra_to_nv12(frame: &VideoFrame, out: &mut Vec<u8>) {
+pub(crate) fn bgra_to_nv12(purpose: Purpose, frame: &VideoFrame, out: &mut Vec<u8>) {
     let (width, height) = (frame.width() as usize, frame.height() as usize);
     let (stride, out_height) = (width.next_multiple_of(2), height.next_multiple_of(2));
     out.resize(stride * out_height * 3 / 2, 0);
@@ -135,7 +135,7 @@ pub(crate) fn bgra_to_nv12(frame: &VideoFrame, out: &mut Vec<u8>) {
         row.as_chunks::<4>().0
     };
     let (luma, chroma) = out.split_at_mut(stride * out_height);
-    parallel_bands(luma, stride, |first, band| {
+    parallel_bands(purpose, luma, stride, |first, band| {
         for (i, out) in band.chunks_exact_mut(stride).enumerate() {
             let row = row(first + i);
             for ([b, g, r, _], y) in row.iter().zip(out.iter_mut()) {
@@ -147,7 +147,7 @@ pub(crate) fn bgra_to_nv12(frame: &VideoFrame, out: &mut Vec<u8>) {
             }
         }
     });
-    parallel_bands(chroma, stride, |first, band| {
+    parallel_bands(purpose, chroma, stride, |first, band| {
         // The sums of two rows, with one column more on each side.
         let mut sums = vec![[0i32; 4]; stride + 2];
         for (i, out) in band.chunks_exact_mut(stride).enumerate() {
@@ -196,13 +196,13 @@ mod tests {
             let frame = noise(width, height);
             if width % 2 == 0 && height % 2 == 0 {
                 let mut nv12 = Vec::new();
-                bgra_to_nv12(&frame, &mut nv12);
+                bgra_to_nv12(Purpose::Recording, &frame, &mut nv12);
                 let core = frame.convert_to(PixelFormat::Nv12).unwrap();
                 assert!(nv12 == *core.data(), "{width}x{height}");
             }
             for format in [PixelFormat::Nv12, PixelFormat::I420, PixelFormat::Rgba8] {
                 let other = frame.convert_to(format).unwrap();
-                let (ours, stride) = to_bgra(&other);
+                let (ours, stride) = to_bgra(Purpose::Recording, &other);
                 let core = other.convert_to(PixelFormat::Bgra8).unwrap();
                 assert_eq!(stride, width as usize * 4);
                 assert!(ours == core.data(), "{width}x{height} {format:?}");
@@ -214,7 +214,7 @@ mod tests {
     fn odd_sizes_become_even() {
         let frame = VideoFrame::packed(3, 3, PixelFormat::Bgra8, vec![255; 36], Duration::ZERO);
         let mut out = Vec::new();
-        bgra_to_nv12(&frame.unwrap(), &mut out);
+        bgra_to_nv12(Purpose::Recording, &frame.unwrap(), &mut out);
         assert_eq!(out.len(), 4 * 4 * 3 / 2);
         assert!(out[..16].iter().all(|y| *y == 235));
         assert!(out[16..].iter().all(|c| *c == 128));

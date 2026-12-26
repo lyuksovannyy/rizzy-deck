@@ -5,15 +5,18 @@ use deck_audio::{
     MixerConfig, MixerHandle, SourceConfig,
 };
 use deck_core::color::Rgb;
-use deck_routing::{DEFAULT_NAMESPACE, DeckDevice, Graph, NodeId, RoutingConfig};
-use deck_soundpad::Target;
-use std::collections::BTreeMap;
+use deck_core::renamed;
+use deck_routing::{
+    DEFAULT_NAMESPACE, DeckDevice, DeckSound, Graph, MixerEnd, MixerPath, NodeId, RoutingConfig,
+};
+use deck_soundboard::Target;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The key of the channel in which the soundpad plays into a mix.
-pub(super) const fn soundpad_key(target: Target) -> &'static str {
+/// The key of the channel in which the soundboard plays into a mix.
+pub(super) const fn soundboard_key(target: Target) -> &'static str {
     match target {
-        Target::Monitor => "soundpad.monitor",
-        Target::Microphone => "soundpad.stream",
+        Target::Monitor => "soundboard.monitor",
+        Target::Microphone => "soundboard.stream",
     }
 }
 
@@ -52,7 +55,7 @@ pub(super) fn routes(config: &RoutingConfig, devices: &DeviceList) -> Vec<Route>
 }
 
 /// The input device that hears what is played into the output `name`.
-fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
+pub(super) fn playing_into(name: &str, devices: &DeviceList) -> Option<DeviceId> {
     let same = |other: &str| other.eq_ignore_ascii_case(name);
     let output = devices
         .of(Direction::Output)
@@ -95,6 +98,125 @@ fn recorded_from(name: &str, devices: &DeviceList) -> Option<DeviceId> {
     // An output that nothing records is still named, so that the channel says what is missing.
     let input = loopback.or_else(namesake).or(output);
     input.map(|device| device.id.clone())
+}
+
+/// The device with this name in the routing. On Linux it is known before it is in the list.
+pub(super) fn device_id(
+    name: &str,
+    direction: Direction,
+    devices: &DeviceList,
+) -> Option<DeviceId> {
+    let same = |other: &str| other.eq_ignore_ascii_case(name);
+    let mut of_side = devices.of(direction).filter(|device| !device.is_loopback);
+    let found = of_side.find(|device| same(device.id.name()) || same(&device.name));
+    found
+        .map(|device| device.id.clone())
+        .or_else(|| cfg!(target_os = "linux").then(|| DeviceId::new(format!("pulseaudio:{name}"))))
+}
+
+/// How sound passes the mixer: from devices and applications into the mixes, and from those to their
+/// outputs. `route_of` is the channel of the routing that plays into a mixer channel, and
+/// `without_us` says whether the sound of the desktop leaves out what this program plays.
+///
+/// A channel that is muted as a whole still counts, because that is switched often and a route that
+/// feeds back must not begin to howl with it.
+pub(super) fn mixer_paths(
+    config: &MixerConfig,
+    devices: &DeviceList,
+    without_us: bool,
+    route_of: impl Fn(ChannelId) -> Option<String>,
+) -> Vec<MixerPath> {
+    let id_of = |direction, device: &DeviceSelection| match device {
+        DeviceSelection::Id(id) => Some(id.clone()),
+        other => devices
+            .resolve(direction, other)
+            .map(|device| device.id.clone()),
+    };
+    let sound_of = |mix| match mix {
+        MixId::Monitor => DeckSound::Monitor,
+        MixId::Stream => DeckSound::Stream,
+        MixId::Microphone => DeckSound::Microphone,
+    };
+    let mut paths = BTreeSet::new();
+    let mut add = |from: &MixerEnd, to: &MixerEnd| {
+        paths.insert(MixerPath {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    };
+    for channel in &config.channels {
+        let from = match &channel.source {
+            SourceConfig::Push { key } if Target::ALL.iter().any(|t| soundboard_key(*t) == key) => {
+                MixerEnd::Sound(DeckSound::Soundboard)
+            }
+            SourceConfig::Device { device } => {
+                let Some(id) = id_of(Direction::Input, device) else {
+                    continue;
+                };
+                let device = recorded_end(&id, devices, without_us);
+                match (route_of(channel.id), device) {
+                    (Some(route), device) => {
+                        let sound = MixerEnd::Sound(DeckSound::Channel(route));
+                        if let Some(device) = device {
+                            add(&device, &sound);
+                        }
+                        sound
+                    }
+                    (None, Some(device)) => device,
+                    (None, None) => continue,
+                }
+            }
+            _ => continue,
+        };
+        for (mix, hears) in [
+            (MixId::Monitor, !channel.monitor.muted),
+            (MixId::Stream, !channel.stream.muted),
+            (MixId::Microphone, channel.to_microphone),
+        ] {
+            if hears {
+                add(&from, &MixerEnd::Sound(sound_of(mix)));
+            }
+        }
+    }
+    for mix in MixId::ALL {
+        if let Some(id) = id_of(Direction::Output, &config.mix(mix).device) {
+            let output = MixerEnd::Device(id.name().to_owned(), deck_routing::Direction::Playback);
+            add(&MixerEnd::Sound(sound_of(mix)), &output);
+        }
+    }
+    paths.into_iter().collect()
+}
+
+/// What an input records, in the names of the routing: a microphone, or what plays on an output.
+/// `None` for a single program, which has its sound from nowhere else.
+fn recorded_end(id: &DeviceId, devices: &DeviceList, without_us: bool) -> Option<MixerEnd> {
+    use deck_routing::Direction as Side;
+    if id.as_str().starts_with("wasapi-process:") {
+        return None;
+    }
+    if id.as_str() == deck_audio::DESKTOP_SOUND {
+        // A route that plays on the default output is played by this program, and does not come back.
+        if without_us {
+            return Some(MixerEnd::Programs);
+        }
+        let output = devices.default_device(Direction::Output)?;
+        return Some(MixerEnd::Device(
+            output.id.name().to_owned(),
+            Side::Playback,
+        ));
+    }
+    let name = id.name();
+    if let Some(output) = name.strip_suffix(".monitor") {
+        return Some(MixerEnd::Device(output.to_owned(), Side::Playback));
+    }
+    let is_loopback = (devices.find(Direction::Input, id)).is_some_and(|device| device.is_loopback);
+    // The outputs that the deck makes on macOS are inputs whose ids end with the name.
+    let name = name.rsplit_once('/').map_or(name, |(_, end)| end);
+    let side = match is_loopback {
+        true => Side::Playback,
+        false => Side::Recording,
+    };
+    Some(MixerEnd::Device(name.to_owned(), side))
 }
 
 /// The output a mix plays into: `MicrophoneFeed` becomes the deck's microphone, and `Stream` is what
@@ -204,7 +326,36 @@ pub(super) fn furnish_desktop(mixer: &MixerHandle) -> Result<(), AudioError> {
     mixer.add_channel(desktop).map(|_| ())
 }
 
-/// Adds what every mixer has: a microphone in a new one, and the two channels of the soundpad.
+/// Gives the channels of a mixer from before the [rename](renamed) their keys and names of today,
+/// and returns whether there were any. Names that the user gave stay.
+pub(super) fn rename_channels(config: &mut MixerConfig) -> bool {
+    let key_of = |channel: &ChannelConfig| match &channel.source {
+        SourceConfig::Push { key } => Some(key.clone()),
+        _ => None,
+    };
+    let taken: Vec<String> = config.channels.iter().filter_map(key_of).collect();
+    let mut found = false;
+    config.channels.retain_mut(|channel| {
+        let SourceConfig::Push { key } = &mut channel.source else {
+            return true;
+        };
+        let new = renamed::current(key).into_owned();
+        if new == *key {
+            return true;
+        }
+        found = true;
+        // An older version ran in between and made its own besides the ones of the user.
+        if taken.contains(&new) {
+            return false;
+        }
+        *key = new;
+        channel.name = renamed::current_title(&channel.name).to_owned();
+        true
+    });
+    found
+}
+
+/// Adds what every mixer has: a microphone in a new one, and the two channels of the soundboard.
 pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioError> {
     if is_new {
         let mut microphone = ChannelConfig::new("Microphone", SourceConfig::default_input());
@@ -212,10 +363,10 @@ pub(super) fn furnish(mixer: &MixerHandle, is_new: bool) -> Result<(), AudioErro
         mixer.add_channel(microphone)?;
     }
     for (target, name) in [
-        (Target::Monitor, "Soundpad (Monitor)"),
-        (Target::Microphone, "Soundpad (Stream)"),
+        (Target::Monitor, "Soundboard (Monitor)"),
+        (Target::Microphone, "Soundboard (Stream)"),
     ] {
-        let key = soundpad_key(target);
+        let key = soundboard_key(target);
         if mixer.channel_for_key(key).is_some() {
             continue;
         }
@@ -297,138 +448,71 @@ pub(super) fn sync_routes(
     Ok(())
 }
 
-/// Something that follows the default device of the system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Follower {
-    /// A channel that records the default input.
-    Channel(ChannelId),
-    /// The monitor mix on the default output.
-    Monitor,
-}
-
-/// Keeps the mixer from hearing itself.
+/// Keeps the monitor mix from playing into itself.
 ///
-/// The user may make a device of the deck the default of the system, so that every application uses
-/// it. What follows the default in the mixer then has to use a real device, or the deck's microphone
-/// would record itself, and the monitor mix would play into its own channel.
+/// The user may make a channel of the deck the default output, so that every application plays into
+/// it. The monitor mix then has to play on a real device if it follows the default. The same for the
+/// default input is up to [`super::own::Guarded`].
 #[derive(Debug, Default)]
 pub(super) struct FeedbackGuard {
-    /// Who was moved off the default, and onto what.
-    moved: BTreeMap<Follower, DeviceId>,
+    /// Where the monitor mix was moved off the default: another device, or none if there is none.
+    moved: Option<DeviceSelection>,
+    /// The default output that was not ours.
+    last: Option<DeviceId>,
 }
 
 impl FeedbackGuard {
-    /// Moves the followers off a default device that is `ours`, and back when it is not any more.
-    /// `last` is the default device before, in the order input, output.
+    /// Moves the monitor mix off a default device that is `ours`, and back when it is not any more.
     pub fn follow(
         &mut self,
         mixer: &MixerHandle,
         devices: &DeviceList,
         ours: impl Fn(&deck_audio::DeviceInfo) -> bool,
-        last: &mut [Option<DeviceId>; 2],
     ) -> Result<(), AudioError> {
-        let config = mixer.config();
-        for (index, direction) in [Direction::Input, Direction::Output]
-            .into_iter()
-            .enumerate()
-        {
-            let default = devices.default_device(direction);
-            let substitute = match default {
-                Some(device) if ours(device) => {
-                    let real =
-                        |device: &&deck_audio::DeviceInfo| !ours(device) && !device.is_loopback;
-                    let before = last[index].as_ref();
-                    let before = before
-                        .and_then(|id| devices.find(direction, id))
-                        .filter(real);
-                    before
-                        .or_else(|| devices.of(direction).find(real))
-                        .map(|device| device.id.clone())
-                }
-                Some(device) => {
-                    last[index] = Some(device.id.clone());
-                    None
-                }
-                None => None,
-            };
-            let is_ours = default.is_some_and(&ours);
-            let followers: Vec<(Follower, DeviceSelection)> = match direction {
-                Direction::Input => config
-                    .channels
-                    .iter()
-                    .filter_map(|channel| match &channel.source {
-                        SourceConfig::Device { device } => {
-                            Some((Follower::Channel(channel.id), device.clone()))
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-                Direction::Output => vec![(Follower::Monitor, config.monitor.device.clone())],
-            };
-            for (follower, device) in followers {
-                let current = match &device {
-                    DeviceSelection::Id(id) => Some(id),
-                    _ => None,
-                };
-                let moved = self.moved.get(&follower);
-                if moved.is_some() && moved != current {
-                    // The user chose another device meanwhile.
-                    self.moved.remove(&follower);
-                }
-                let follows =
-                    device == DeviceSelection::Default || self.moved.contains_key(&follower);
-                if !follows {
-                    continue;
-                }
-                let wanted = match (&substitute, is_ours) {
-                    (Some(id), _) => {
-                        self.moved.insert(follower, id.clone());
-                        DeviceSelection::Id(id.clone())
-                    }
-                    // Better silent than howling.
-                    (None, true) => continue,
-                    (None, false) => {
-                        self.moved.remove(&follower);
-                        DeviceSelection::Default
-                    }
-                };
-                if wanted == device {
-                    continue;
-                }
-                match follower {
-                    Follower::Channel(id) => {
-                        mixer.set_source(id, SourceConfig::Device { device: wanted })?;
-                    }
-                    Follower::Monitor => mixer.select_output(MixId::Monitor, wanted)?,
-                }
-            }
+        let direction = Direction::Output;
+        let default = devices.default_device(direction);
+        if default.is_none() {
+            return Ok(());
         }
-        // Channels that were removed.
-        self.moved.retain(|follower, _| match follower {
-            Follower::Channel(id) => config.channel(*id).is_some(),
-            Follower::Monitor => true,
-        });
+        let is_ours = default.is_some_and(&ours);
+        if let Some(device) = default.filter(|_| !is_ours) {
+            self.last = Some(device.id.clone());
+        }
+        let device = mixer.config().monitor.device;
+        if self.moved.as_ref().is_some_and(|moved| *moved != device) {
+            // The user chose another device meanwhile.
+            self.moved = None;
+        }
+        if device != DeviceSelection::Default && self.moved.is_none() {
+            return Ok(());
+        }
+        let wanted = if is_ours {
+            let real = |device: &&deck_audio::DeviceInfo| !ours(device);
+            let before = self.last.as_ref();
+            let before = before.and_then(|id| devices.find(direction, id));
+            let found = before
+                .filter(real)
+                .or_else(|| devices.of(direction).find(real));
+            // Better silent than howling.
+            let wanted = found.map_or(DeviceSelection::None, |real| {
+                DeviceSelection::Id(real.id.clone())
+            });
+            self.moved = Some(wanted.clone());
+            wanted
+        } else {
+            self.moved = None;
+            DeviceSelection::Default
+        };
+        if wanted != device {
+            mixer.select_output(MixId::Monitor, wanted)?;
+        }
         Ok(())
     }
 
     /// The configuration as the user made it, for the file.
     pub fn restore(&self, config: &mut MixerConfig) {
-        for (follower, id) in &self.moved {
-            let ours = DeviceSelection::Id(id.clone());
-            match follower {
-                Follower::Monitor if config.monitor.device == ours => {
-                    config.monitor.device = DeviceSelection::Default;
-                }
-                Follower::Channel(channel) => {
-                    let mut channels = config.channels.iter_mut();
-                    if let Some(channel) = channels.find(|c| c.id == *channel)
-                        && channel.source == (SourceConfig::Device { device: ours })
-                    {
-                        channel.source = SourceConfig::default_input();
-                    }
-                }
-                Follower::Monitor => {}
-            }
+        if self.moved.as_ref() == Some(&config.monitor.device) {
+            config.monitor.device = DeviceSelection::Default;
         }
     }
 }
@@ -451,6 +535,69 @@ mod tests {
 
     fn offline() -> OfflineMixer {
         OfflineMixer::new(EngineConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn paths_say_how_sound_passes_the_mixer() {
+        use deck_routing::Direction as Side;
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish(&mixer, true).unwrap();
+        let mut music = ChannelConfig::new(
+            "Music",
+            SourceConfig::Device {
+                device: DeviceSelection::Id(DeviceId::new("pulseaudio:deck.music.monitor")),
+            },
+        );
+        music.stream.muted = true;
+        music.to_microphone = false;
+        music.monitor.muted = false;
+        // This does not take the way away.
+        music.muted = true;
+        let music = mixer.add_channel(music).unwrap();
+        let output = DeviceSelection::Id(DeviceId::new("pulseaudio:headphones"));
+        mixer.select_output(MixId::Monitor, output).unwrap();
+        let devices = DeviceList(vec![device("pulseaudio:mic", Direction::Input, true)]);
+        let paths = mixer_paths(&mixer.config(), &devices, true, |id| {
+            (id == music).then(|| "music".to_owned())
+        });
+        let has = |from: MixerEnd, to: MixerEnd| paths.contains(&MixerPath { from, to });
+        let sound = MixerEnd::Sound;
+        let device = |name: &str, side| MixerEnd::Device(name.into(), side);
+        let channel = || sound(DeckSound::Channel("music".into()));
+        assert!(has(
+            device("mic", Side::Recording),
+            sound(DeckSound::Stream)
+        ));
+        assert!(has(sound(DeckSound::Soundboard), sound(DeckSound::Monitor)));
+        assert!(has(device("deck.music", Side::Playback), channel()));
+        assert!(has(channel(), sound(DeckSound::Monitor)));
+        assert!(!has(channel(), sound(DeckSound::Stream)));
+        assert!(!has(channel(), sound(DeckSound::Microphone)));
+        let headphones = device("headphones", Side::Playback);
+        assert!(has(sound(DeckSound::Monitor), headphones));
+        let none = paths
+            .iter()
+            .filter(|path| path.from == sound(DeckSound::Microphone));
+        assert_eq!(none.count(), 0, "it has no output here");
+    }
+
+    #[test]
+    fn the_desktop_is_what_the_other_programs_play() {
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish_desktop(&mixer).unwrap();
+        let devices = DeviceList(vec![device("wasapi:out", Direction::Output, true)]);
+        let from = |without_us| {
+            let paths = mixer_paths(&mixer.config(), &devices, without_us, |_| None);
+            let stream = MixerEnd::Sound(DeckSound::Stream);
+            let into = paths.into_iter().filter(|path| path.to == stream);
+            into.map(|path| path.from).collect::<Vec<_>>()
+        };
+        assert_eq!(from(true), [MixerEnd::Programs]);
+        // An old Windows records what the default output plays, a route to it included.
+        let output = MixerEnd::Device("out".into(), deck_routing::Direction::Playback);
+        assert_eq!(from(false), [output]);
     }
 
     #[test]
@@ -530,7 +677,7 @@ mod tests {
         let config = mixer.config();
         let sent = config.channels.iter().filter(|c| c.to_microphone);
         let sent: Vec<&str> = sent.map(|c| c.name.as_str()).collect();
-        assert_eq!(sent, ["Microphone", "Soundpad (Stream)"]);
+        assert_eq!(sent, ["Microphone", "Soundboard (Stream)"]);
         let call = config.channel(known["voice-chat"]).unwrap();
         assert!(!call.stream.muted, "the audience hears the call");
     }
@@ -706,62 +853,135 @@ mod tests {
     }
 
     #[test]
-    fn the_soundpad_plays_into_one_mix_per_channel() {
+    fn channels_with_the_old_name_keep_everything_else() {
+        let mut stream =
+            ChannelConfig::new("Soundpad (Stream)", SourceConfig::push("soundpad.stream"));
+        stream.id = ChannelId(7);
+        stream.stream.gain_db = -12.0;
+        stream.muted = true;
+        let mut monitor = ChannelConfig::new("Horns", SourceConfig::push("soundpad.monitor"));
+        monitor.id = ChannelId(4);
+        let mut discord = ChannelConfig::new("Ann", SourceConfig::push("discord:20"));
+        discord.id = ChannelId(9);
+        let mut config = MixerConfig {
+            channels: vec![stream.clone(), monitor.clone(), discord.clone()],
+            ..MixerConfig::default()
+        };
+        assert!(rename_channels(&mut config));
+        let expected = [
+            ChannelConfig {
+                name: "Soundboard (Stream)".into(),
+                source: SourceConfig::push("soundboard.stream"),
+                ..stream.clone()
+            },
+            ChannelConfig {
+                source: SourceConfig::push("soundboard.monitor"),
+                ..monitor
+            },
+            discord,
+        ];
+        assert_eq!(config.channels, expected);
+        assert!(!rename_channels(&mut config));
+
+        // Those that an older version added since do not double the ones there are.
+        config.channels.push(ChannelConfig {
+            id: ChannelId(10),
+            ..stream
+        });
+        assert!(rename_channels(&mut config));
+        assert_eq!(config.channels, expected);
+    }
+
+    #[test]
+    fn the_soundboard_plays_into_one_mix_per_channel() {
         let offline = offline();
         let mixer = offline.handle();
         furnish(&mixer, true).unwrap();
-        let id = mixer.channel_for_key("soundpad.stream").unwrap();
+        let id = mixer.channel_for_key("soundboard.stream").unwrap();
         let channel = mixer.channel(id).unwrap();
         assert!(channel.monitor.muted && !channel.stream.muted);
-        let id = mixer.channel_for_key("soundpad.monitor").unwrap();
+        let id = mixer.channel_for_key("soundboard.monitor").unwrap();
         let channel = mixer.channel(id).unwrap();
         assert!(!channel.monitor.muted && channel.stream.muted);
     }
 
     #[test]
-    fn the_mixer_never_records_its_own_microphone() {
+    fn the_monitor_mix_never_plays_into_its_own_channel() {
         let offline = offline();
         let mixer = offline.handle();
-        mixer
-            .select_output(MixId::Monitor, DeviceSelection::Default)
-            .unwrap();
-        furnish(&mixer, true).unwrap();
+        let select = |device| mixer.select_output(MixId::Monitor, device).unwrap();
+        select(DeviceSelection::Default);
         let ours = |device: &DeviceInfo| device.name.starts_with("deck");
-        let source = || mixer.config().channels[0].source.clone();
-        let on = |id: &str| SourceConfig::Device {
-            device: DeviceSelection::Id(DeviceId::new(id)),
-        };
+        let output = || mixer.config().monitor.device.clone();
+        let on = |id: &str| DeviceSelection::Id(DeviceId::new(id));
         let list = |deck: bool| {
             DeviceList(vec![
-                device("webcam", Direction::Input, false),
-                device("headset", Direction::Input, !deck),
-                device("deck mic", Direction::Input, deck),
+                device("screen", Direction::Output, false),
                 device("speakers", Direction::Output, !deck),
                 device("deck system", Direction::Output, deck),
             ])
         };
         let mut guard = FeedbackGuard::default();
-        let mut last = [None, None];
-        guard.follow(&mixer, &list(false), ours, &mut last).unwrap();
-        assert_eq!(source(), SourceConfig::default_input());
+        guard.follow(&mixer, &list(false), ours).unwrap();
+        assert_eq!(output(), DeviceSelection::Default);
 
-        guard.follow(&mixer, &list(true), ours, &mut last).unwrap();
-        assert_eq!(source(), on("headset"), "the default from before");
-        let speakers = DeviceSelection::Id(DeviceId::new("speakers"));
-        assert_eq!(mixer.config().monitor.device, speakers);
+        guard.follow(&mixer, &list(true), ours).unwrap();
+        assert_eq!(output(), on("speakers"), "the default from before");
         let mut stored = mixer.config();
         guard.restore(&mut stored);
-        assert_eq!(stored.channels[0].source, SourceConfig::default_input());
         assert_eq!(stored.monitor.device, DeviceSelection::Default);
-
-        guard.follow(&mixer, &list(false), ours, &mut last).unwrap();
-        assert_eq!(source(), SourceConfig::default_input());
+        guard.follow(&mixer, &list(false), ours).unwrap();
+        assert_eq!(output(), DeviceSelection::Default);
 
         // A device that the user picks is left alone.
-        guard.follow(&mixer, &list(true), ours, &mut last).unwrap();
-        let id = mixer.config().channels[0].id;
-        mixer.set_source(id, on("webcam")).unwrap();
-        guard.follow(&mixer, &list(false), ours, &mut last).unwrap();
-        assert_eq!(source(), on("webcam"));
+        guard.follow(&mixer, &list(true), ours).unwrap();
+        select(on("screen"));
+        guard.follow(&mixer, &list(false), ours).unwrap();
+        assert_eq!(output(), on("screen"));
+    }
+
+    /// The monitor is off, or the headset not connected yet.
+    #[test]
+    fn the_monitor_mix_is_silent_without_a_real_output() {
+        let offline = offline();
+        let mixer = offline.handle();
+        let output = || mixer.config().monitor.device.clone();
+        mixer
+            .select_output(MixId::Monitor, DeviceSelection::Default)
+            .unwrap();
+        let ours = |device: &DeviceInfo| device.name.starts_with("deck");
+        let deck = || device("deck game", Direction::Output, true);
+        let alone = DeviceList(vec![deck()]);
+        let mut guard = FeedbackGuard::default();
+        for _ in 0..2 {
+            guard.follow(&mixer, &alone, ours).unwrap();
+            assert_eq!(output(), DeviceSelection::None);
+        }
+        let mut stored = mixer.config();
+        guard.restore(&mut stored);
+        assert_eq!(stored.monitor.device, DeviceSelection::Default);
+
+        // A real one that is not the default, then one that is.
+        let speakers = |is_default| device("speakers", Direction::Output, is_default);
+        let both = DeviceList(vec![deck(), speakers(false)]);
+        guard.follow(&mixer, &both, ours).unwrap();
+        let on = DeviceSelection::Id(DeviceId::new("speakers"));
+        assert_eq!(output(), on);
+        guard.follow(&mixer, &alone, ours).unwrap();
+        assert_eq!(output(), DeviceSelection::None);
+        let real = DeviceList(vec![speakers(true)]);
+        guard.follow(&mixer, &real, ours).unwrap();
+        assert_eq!(output(), DeviceSelection::Default);
+
+        // No output that the user chose stays.
+        let none = || mixer.select_output(MixId::Monitor, DeviceSelection::None);
+        none().unwrap();
+        for list in [&alone, &both, &real] {
+            guard.follow(&mixer, list, ours).unwrap();
+            assert_eq!(output(), DeviceSelection::None);
+        }
+        let mut stored = mixer.config();
+        guard.restore(&mut stored);
+        assert_eq!(stored.monitor.device, DeviceSelection::None);
     }
 }

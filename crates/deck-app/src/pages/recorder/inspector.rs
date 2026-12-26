@@ -1,12 +1,13 @@
 //! What can be said about the selected source, or about the scene when nothing is selected.
 
 use super::RecorderPage;
-use super::geometry::Rect;
+use super::geometry::{Rect, fitted};
 use super::sources::describe;
 use super::studio::TIGHT_BELOW;
 use super::text::{item_name, pick};
 use super::widgets::{Titled as _, choice, control_size, toggle_button};
 use crate::services::Media;
+use crate::shell::page_width;
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, ROW_INSET, Segmented, number, percent};
 use deck_core::color::Rgb;
@@ -31,6 +32,8 @@ const SECOND_LABEL: f32 = 56.0;
 const COLUMN: f32 = 256.0;
 /// From here on the fields are in two columns.
 const TWO_COLUMNS: f32 = 580.0;
+/// From here on four numbers stand side by side in one.
+const FOUR_FIELDS: f32 = 484.0;
 /// The height of a line: that of a switch with several choices, the highest there is.
 const LINE: f32 = 28.0;
 
@@ -332,6 +335,17 @@ impl Inspector {
     }
 }
 
+/// The frame rates to choose from, and the one that is set even if it is another.
+pub fn rate_options(set: FrameRate) -> Vec<(FrameRate, SharedString)> {
+    let mut rates: Vec<(FrameRate, SharedString)> = [24, 25, 30, 50, 60, 120]
+        .map(|rate| (FrameRate::whole(rate), format!("{rate} fps").into()))
+        .into();
+    if !rates.iter().any(|(rate, _)| *rate == set) {
+        rates.push((set, format!("{} fps", number(set.as_f64())).into()));
+    }
+    rates
+}
+
 fn color_of(source: &SourceSpec) -> Option<Rgb> {
     match source {
         SourceSpec::Color { color } => Some(*color),
@@ -391,7 +405,7 @@ impl RecorderPage {
     ) -> Vec<AnyElement> {
         let Some(item) = self.selected_item().cloned() else {
             self.inspector.item = None;
-            return self.render_scene_fields(width, window, cx);
+            return self.render_scene_fields(window, cx);
         };
         self.inspector.sync(&item, window, cx);
         let tokens = cx.tokens().clone();
@@ -431,13 +445,21 @@ impl RecorderPage {
             .disabled(is_locked)
             .on_click(cx.listener(|this, _, _, cx| this.fill_canvas(cx)))
             .into_any_element();
+        let fit_in = Button::new("fit-canvas")
+            .outline()
+            .small()
+            .title("Fit")
+            .tooltip("As large as it fits on the canvas, in its own shape")
+            .disabled(is_locked)
+            .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx)))
+            .into_any_element();
         let mut place: Vec<AnyElement> = fields.place.iter().map(number).collect();
         let mut size: Vec<AnyElement> = fields.size.iter().map(number).collect();
         if is_wide {
-            name.extend([center, fill]);
+            name.extend([center, fit_in, fill]);
         } else {
             place.push(center);
-            size.push(fill);
+            size.extend([fit_in, fill]);
         }
         let is_cropping = self.stage.read(cx).cropping;
         let is_cropped = item.crop != deck_recorder::Crop::default();
@@ -460,7 +482,18 @@ impl RecorderPage {
             });
             cx.notify();
         }));
-        crop.push(crop_mode.into_any_element());
+        // Two and two, where the fourth would be alone in a second line.
+        let mut crop_rest = Vec::new();
+        if width < FOUR_FIELDS {
+            let [left, top, right, bottom]: [_; 4] = std::array::from_fn(|_| crop.remove(0));
+            crop.extend([left, right]);
+            crop_rest.extend([top, bottom]);
+        }
+        let end = match crop_rest.is_empty() {
+            true => &mut crop,
+            false => &mut crop_rest,
+        };
+        end.push(crop_mode.into_any_element());
         if is_cropped {
             let reset = Button::new("reset-crop")
                 .ghost()
@@ -470,7 +503,7 @@ impl RecorderPage {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.edit_selected(|item| item.crop = Default::default(), cx);
                 }));
-            crop.push(reset.into_any_element());
+            end.push(reset.into_any_element());
         }
         const FITS: [FitMode; 3] = [FitMode::Contain, FitMode::Cover, FitMode::Stretch];
         const TURNS: [Rotation; 4] = [
@@ -576,6 +609,9 @@ impl RecorderPage {
             rows.push(row("Position", cx, place));
             rows.push(row("Size", cx, size));
             rows.push(row("Crop %", cx, crop));
+            if !crop_rest.is_empty() {
+                rows.push(row("", cx, crop_rest));
+            }
             if has_picture {
                 rows.push(row("Picture", cx, [fit.into_any_element()]));
                 rows.push(row("Rotation", cx, [rotation.into_any_element()]));
@@ -694,7 +730,6 @@ impl RecorderPage {
     /// The canvas itself, when nothing on it is selected.
     fn render_scene_fields(
         &mut self,
-        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -720,12 +755,6 @@ impl RecorderPage {
             let title = format!("{} \u{d7} {}", canvas.width, canvas.height);
             sizes.push((canvas, title.into()));
         }
-        let mut rates: Vec<(FrameRate, SharedString)> = [24, 25, 30, 50, 60, 120]
-            .map(|rate| (FrameRate::whole(rate), format!("{rate} fps").into()))
-            .into();
-        if !rates.iter().any(|(rate, _)| *rate == fps) {
-            rates.push((fps, format!("{} fps", number(fps.as_f64())).into()));
-        }
         let canvas = choice(
             "canvas-size",
             "Size of the canvas",
@@ -737,7 +766,7 @@ impl RecorderPage {
         let fps = choice(
             "canvas-fps",
             "Frame rate",
-            rates,
+            rate_options(fps),
             &fps,
             |page, rate, cx| page.edit_scene(|scene| scene.fps = rate, cx),
             cx,
@@ -753,7 +782,7 @@ impl RecorderPage {
             row("Backdrop", cx, [swatch]),
         ];
         // There is no room for it beside the scenes then.
-        if width < TIGHT_BELOW {
+        if page_width(window) < TIGHT_BELOW {
             rows.push(row("Transition", cx, [self.render_transition(cx)]));
         }
         rows
@@ -789,6 +818,19 @@ impl RecorderPage {
             |item| {
                 item.position.x = ((canvas.width as f32 - item.size.width) / 2.0).round();
                 item.position.y = ((canvas.height as f32 - item.size.height) / 2.0).round();
+            },
+            cx,
+        );
+    }
+
+    fn fit_canvas(&mut self, cx: &mut Context<Self>) {
+        let Some(canvas) = self.scene().map(|scene| scene.canvas) else {
+            return;
+        };
+        self.edit_selected(
+            |item| {
+                let area = (canvas.width as f32, canvas.height as f32);
+                fitted(area, (item.size.width, item.size.height), 0.0).write_to(item);
             },
             cx,
         );

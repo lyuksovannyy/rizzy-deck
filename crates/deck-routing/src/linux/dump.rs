@@ -1,5 +1,6 @@
 //! Reads the JSON of `pw-dump` and `pw-dump --monitor`.
 
+use crate::config::is_route_name;
 use crate::graph::{
     AppInfo, Defaults, Graph, Link, Node, NodeClass, NodeId, NodeState, Port, PortDirection,
     PortId, Volume, linear_to_level,
@@ -216,7 +217,8 @@ impl Objects {
         };
         let from_sink = |l: &&Link| {
             let output = graph.nodes.get(&l.output_node);
-            output.is_some_and(|n| n.class == NodeClass::Sink)
+            // The bus of a route stands for whatever the route sends.
+            output.is_some_and(|n| n.class == NodeClass::Sink && !is_ours_for_route(n))
         };
         let on_monitor = graph.links.iter().filter(from_sink);
         let on_monitor: Vec<_> = on_monitor.map(|l| l.input_node).collect();
@@ -255,7 +257,10 @@ impl Objects {
         let is_device = node.is_sink() || node.is_source();
         node.is_virtual =
             is_device && (props.flag("node.virtual") || !props.0.contains_key("device.id"));
-        node.is_filter = props.text("node.link-group").is_some();
+        node.link_group = props.text("node.link-group");
+        node.is_filter = node.link_group.is_some();
+        let priority = props.text("priority.session");
+        node.priority = priority.and_then(|p| p.parse().ok()).unwrap_or(0);
         node.captures_monitor = props.flag("stream.capture.sink")
             || props.flag("stream.monitor")
             || props
@@ -294,6 +299,10 @@ impl Objects {
             .unwrap_or_else(|| node.name.clone());
         node
     }
+}
+
+fn is_ours_for_route(node: &Node) -> bool {
+    node.owner.is_some() && is_route_name(&node.name)
 }
 
 fn node_class(media_class: String) -> NodeClass {
@@ -424,6 +433,41 @@ mod tests {
             assert!(!stream.captures_monitor);
             assert!(graph.devices_of(stream.id).contains(&source.id));
         }
+    }
+
+    #[test]
+    fn filters_and_priorities_are_known() {
+        let node = |id: u64, class: &str, group: &str, priority: &str| {
+            format!(
+                r#"{{"id": {id}, "type": "PipeWire:Interface:Node", "info": {{"props": {{
+                    "media.class": "{class}", "node.link-group": "{group}",
+                    "priority.session": {priority} }}}}}}"#
+            )
+        };
+        let link = r#"{"id": 9, "type": "PipeWire:Interface:Link", "info": {
+            "output-node-id": 1, "output-port-id": 11, "input-node-id": 2, "input-port-id": 12}}"#;
+        let port = |id: u64, node: u64, direction: &str| {
+            format!(
+                r#"{{"id": {id}, "type": "PipeWire:Interface:Port", "info": {{
+                    "direction": "{direction}", "props": {{"node.id": {node}}}}}}}"#
+            )
+        };
+        let objects = [
+            node(1, "Audio/Source", "", "2009"),
+            node(2, "Stream/Input/Audio", "denoise-1", "\"7\""),
+            node(3, "Audio/Source", "denoise-1", "0"),
+            port(11, 1, "output"),
+            port(12, 2, "input"),
+            link.to_owned(),
+        ];
+        let json = format!("[{}]", objects.join(","));
+        let graph = Objects::parse(json.as_bytes()).unwrap().graph();
+        let node = |id| graph.node(NodeId(id)).unwrap();
+        assert_eq!((node(1).priority, node(2).priority), (2009, 7));
+        assert!(node(2).is_filter && !node(1).is_filter);
+        // Through the filter, and not the other way.
+        assert!(graph.is_heard_in(NodeId(1), NodeId(3)));
+        assert!(!graph.is_heard_in(NodeId(3), NodeId(1)));
     }
 
     #[test]

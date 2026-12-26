@@ -2,7 +2,7 @@
 
 use deck_core::media::SourceKind;
 use deck_recorder::{
-    Backend, EncoderPreference, Scene, SceneItem, SourceSpec, TrackKind, local_time,
+    Backend, EncoderPreference, FrameReport, Scene, SceneItem, SourceSpec, TrackKind, local_time,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,39 @@ pub fn count(count: usize, one: &str) -> String {
     } else {
         format!("{count} {one}s")
     }
+}
+
+/// A reason on a line of its own: "The window was closed.". Names of programs that are written small
+/// stay as they are.
+pub fn sentence(reason: &str) -> String {
+    const SMALL: [&str; 2] = ["ffmpeg", "x264"];
+    let reason = reason.trim().trim_end_matches('.');
+    let first = reason.split(|c: char| !c.is_alphanumeric()).next();
+    if first.is_some_and(|first| SMALL.contains(&first)) {
+        return format!("{reason}.");
+    }
+    let mut letters = reason.chars();
+    match letters.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), letters.as_str()),
+        None => String::new(),
+    }
+}
+
+/// "3 frames lost".
+pub fn frames_lost(lost: u64) -> String {
+    let frames = count(lost.try_into().unwrap_or(usize::MAX), "frame");
+    format!("{frames} lost")
+}
+
+/// The frame rate a file gets, with the one that was asked for if `is_whole`: "59.9 of 60 fps". `None`
+/// for the first second.
+pub fn measured(frames: &FrameReport, is_whole: bool) -> Option<String> {
+    let round = |rate: f64| crate::ui::number((rate * 10.0).round() / 10.0);
+    let rate = round(frames.measured?);
+    Some(match is_whole {
+        true => format!("{rate} of {} fps", round(frames.wanted)),
+        false => format!("{rate} fps"),
+    })
 }
 
 /// "24 Dec, 21:14" in the local time zone, with the year if it is not this one.
@@ -109,7 +142,7 @@ pub const fn kind_icon(kind: SourceKind) -> &'static str {
         SourceKind::DiscordStream => "screen-share",
         SourceKind::Microphone | SourceKind::DiscordUserAudio => "mic",
         SourceKind::SystemAudio | SourceKind::AppAudio => "volume-2",
-        SourceKind::Soundpad => "drum",
+        SourceKind::Soundboard => "drum",
         SourceKind::Mix => "sliders-vertical",
     }
 }
@@ -132,8 +165,8 @@ pub const fn source_kind(source: &SourceSpec) -> &'static str {
         SourceSpec::Color { .. } => "Color",
         SourceSpec::Text(_) => "Text",
         SourceSpec::TestPattern { .. } => "Test pattern",
-        SourceSpec::DiscordCamera { .. } => "Discord camera",
-        SourceSpec::DiscordStream { .. } => "Discord stream",
+        SourceSpec::DiscordCamera { .. } => "Camera of a call",
+        SourceSpec::DiscordStream { .. } => "Stream of a call",
     }
 }
 
@@ -245,6 +278,27 @@ mod tests {
     }
 
     #[test]
+    fn reasons_are_sentences() {
+        assert_eq!(sentence("the window was closed"), "The window was closed.");
+        assert_eq!(sentence("ffmpeg: no space."), "ffmpeg: no space.");
+        assert_eq!(sentence(" "), "");
+    }
+
+    #[test]
+    fn a_measured_rate_is_told_beside_the_wanted_one() {
+        let mut frames = FrameReport {
+            wanted: 60.0,
+            ..FrameReport::default()
+        };
+        assert_eq!(measured(&frames, true), None);
+        frames.measured = Some(59.94);
+        assert_eq!(measured(&frames, true).unwrap(), "59.9 of 60 fps");
+        assert_eq!(measured(&frames, false).unwrap(), "59.9 fps");
+        assert_eq!(frames_lost(1), "1 frame lost");
+        assert_eq!(frames_lost(12), "12 frames lost");
+    }
+
+    #[test]
     fn ages() {
         let now = UNIX_EPOCH + Duration::from_secs(2_000_000);
         let at = |age: u64| ago((2_000_000 - age) * 1000, "1970-01-01", now);
@@ -304,6 +358,13 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_is_a_sentence() {
+        assert_eq!(sentence("the window was closed"), "The window was closed.");
+        assert_eq!(sentence("NVENC is busy."), "NVENC is busy.");
+        assert_eq!(sentence(" "), "");
+    }
+
+    #[test]
     fn hashes_of_avatars() {
         let url = deck_sunbird::avatar_url("80351110224678912", Some("abc123"));
         assert_eq!(avatar_hash(&url).as_deref(), Some("abc123"));
@@ -327,6 +388,8 @@ mod tests {
             include_str!("widgets.rs"),
             include_str!("add.rs"),
             include_str!("undo.rs"),
+            include_str!("split.rs"),
+            include_str!("thumbs.rs"),
         ];
         let mut names: Vec<&str> = [
             SourceKind::Display,
@@ -338,7 +401,7 @@ mod tests {
             SourceKind::DiscordStream,
             SourceKind::Microphone,
             SourceKind::AppAudio,
-            SourceKind::Soundpad,
+            SourceKind::Soundboard,
             SourceKind::Mix,
         ]
         .map(kind_icon)

@@ -4,6 +4,7 @@
 //! count about as much as one today. The file holds row ids only, never what was typed.
 
 use deck_core::fs;
+use deck_core::renamed;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -50,6 +51,24 @@ struct File {
     items: HashMap<String, Usage>,
 }
 
+impl File {
+    /// Files the rows that were [renamed](renamed) since under the ids they have now. Returns
+    /// whether there were any.
+    fn rename(&mut self) -> bool {
+        let old: Vec<String> = (self.items.keys())
+            .filter(|id| *renamed::current(id) != **id)
+            .cloned()
+            .collect();
+        for id in &old {
+            if let Some(usage) = self.items.remove(id) {
+                let id = renamed::current(id).into_owned();
+                self.items.entry(id).or_insert(usage);
+            }
+        }
+        !old.is_empty()
+    }
+}
+
 /// The usage of all rows. Every method can be called from any thread.
 #[derive(Debug)]
 pub struct UsageStore {
@@ -74,7 +93,7 @@ impl UsageStore {
     /// Loads `path`. A file that is missing or damaged starts empty, and the damaged one is kept
     /// under another name. `None` keeps everything in memory, as does a file that cannot be read.
     pub fn open(path: Option<PathBuf>) -> Self {
-        let (path, file) = match path {
+        let (path, mut file) = match path {
             None => (None, File::default()),
             Some(path) => match fs::load_json_or_set_aside::<File>(&path) {
                 Ok(loaded) => (Some(path), loaded.or_default().0),
@@ -85,9 +104,10 @@ impl UsageStore {
                 }
             },
         };
+        let dirty = file.rename();
         let inner = Arc::new(Inner {
             path,
-            state: Mutex::new(State { file, dirty: false }),
+            state: Mutex::new(State { file, dirty }),
         });
         let writer = inner.path.is_some().then(|| {
             let (tx, rx) = deck_core::flume::bounded::<()>(1);
@@ -255,6 +275,31 @@ mod tests {
             store.record_at(&format!("row {i}"), 90 * DAY);
         }
         assert_eq!(store.inner.state.lock().file.items.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn renamed_rows_keep_their_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let usage = r#"{ "count": 3, "weight": 2.5, "last": 4000000000 }"#;
+        let text = format!(
+            r#"{{ "items": {{ "command:soundpad.stop_all": {usage}, "setting:soundpad.volume": {usage},
+                 "command:recorder.start": {usage} }} }}"#
+        );
+        std::fs::write(&path, text).unwrap();
+        // The second time from what the first one wrote.
+        for _ in 0..2 {
+            let store = UsageStore::open(Some(path.clone()));
+            for id in [
+                "command:soundboard.stop_all",
+                "setting:soundboard.volume",
+                "command:recorder.start",
+            ] {
+                assert_eq!(store.get(id).unwrap().count, 3, "{id}");
+            }
+            assert_eq!(store.inner.state.lock().file.items.len(), 3);
+        }
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("soundpad"));
     }
 
     #[test]

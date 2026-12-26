@@ -59,6 +59,7 @@ use crate::accent::Accent;
 use crate::bus::Bus;
 use crate::fs::{self, FsError, SetAside};
 use crate::paths::Paths;
+use crate::renamed;
 use crate::shortcut::Shortcut;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -452,6 +453,24 @@ impl SettingsStore {
         Ok(())
     }
 
+    /// Gives a section that has another name now its values from under the old one, and returns
+    /// whether it did. The next [`Self::save`] writes that.
+    ///
+    /// When the file has the new section already, both stay as they are: the new one applies.
+    /// Subscribers are not told, so call this before anything reads the section.
+    pub fn rename_section(&self, old: &str, new: &str) -> bool {
+        let mut state = self.inner.state.write();
+        if state.root.contains_key(new) {
+            return false;
+        }
+        let Some(section) = state.root.remove(old) else {
+            return false;
+        };
+        state.root.insert(new.to_owned(), section);
+        state.revision += 1;
+        true
+    }
+
     /// The value of a setting by descriptor id, defaults included. `None` if the id is unknown or
     /// the value is an unset `Option`.
     pub fn get_value(&self, id: &str) -> Option<Value> {
@@ -591,6 +610,7 @@ impl fmt::Debug for SettingsStore {
 
 impl State {
     fn describe(&self, id: &str) -> Option<(&Registered, &SettingDescriptor)> {
+        let id = &*renamed::current(id);
         self.sections.iter().find_map(|section| {
             let descriptor = section.descriptors.iter().find(|d| d.id == id)?;
             Some((section, descriptor))
@@ -1162,6 +1182,48 @@ mod tests {
                 start_minimized: true,
             }
         );
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Renamed {
+        volume: u32,
+    }
+
+    impl Section for Renamed {
+        const NAME: &'static str = "soundboard";
+
+        fn descriptors() -> Vec<SettingDescriptor> {
+            let kind = SettingKind::number(0.0, 10.0, 1.0);
+            vec![SettingDescriptor::new(Self::NAME, "volume", "Volume", kind)]
+        }
+    }
+
+    #[test]
+    fn a_renamed_section_keeps_its_values() {
+        let files = Files::new("[soundpad]\nvolume = 3\nfuture = 'x'\n");
+        let store = files.open();
+        store.register::<Renamed>();
+        assert!(store.rename_section("soundpad", "soundboard"));
+        assert_eq!(store.get::<Renamed>().volume, 3);
+        assert!(!store.rename_section("soundpad", "soundboard"));
+        assert!(store.is_dirty());
+        store.save().unwrap();
+        let table = files.read();
+        assert!(!table.contains_key("soundpad"));
+        assert_eq!(table["soundboard"]["future"].as_str(), Some("x"));
+
+        // What has the old id of a setting still finds it.
+        store.set_value("soundpad.volume", 4).unwrap();
+        assert_eq!(store.get_value("soundpad.volume"), Some(4.into()));
+        assert_eq!(store.get_value("soundboard.volume"), Some(4.into()));
+
+        // The new one wins, and nothing is thrown away.
+        let files = Files::new("[soundpad]\nvolume = 3\n[soundboard]\nvolume = 5\n");
+        let store = files.open();
+        assert!(!store.rename_section("soundpad", "soundboard"));
+        assert_eq!(store.get::<Renamed>().volume, 5);
+        assert!(!store.is_dirty());
     }
 
     #[test]

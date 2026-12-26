@@ -123,11 +123,15 @@ impl Shared {
     }
 }
 
+/// Pictures that wait for the reader. With one, a reader that woke up a single picture late cost one.
+const WAITING: usize = 3;
+
 /// A running source. Dropping it stops the capture and releases the device or the portal session.
 ///
-/// Frames wait in a channel that holds one: whoever is slow gets the newest picture, never a queue
-/// of old ones. Screens send a frame only when something changes, still pictures send exactly one,
-/// so keep the last frame and go on showing it.
+/// Frames wait in a channel that holds a few: a reader that is held up for a moment misses none,
+/// and one that is slow gets the newest pictures, never a long queue of old ones. Screens send a frame
+/// only when something changes, still pictures send exactly one, so keep the last frame and go on
+/// showing it.
 ///
 /// The channel disconnects when the source ends by itself; [`Self::error`] then says why.
 pub struct CaptureStream {
@@ -208,15 +212,17 @@ impl StreamEnder {
     /// Ends it. [`CaptureStream::error`] then gives this reason.
     pub fn end(&self, reason: CaptureError) {
         self.shared.error.lock().get_or_insert(reason);
-        let _ = self.stop.try_send(());
+        // The mark first: a worker that wakes up without it takes this for an end of its own, and
+        // writes another reason over the one given here.
         self.shared.stop();
+        let _ = self.stop.try_send(());
     }
 }
 
 impl Drop for CaptureStream {
     fn drop(&mut self) {
-        let _ = self.stop.try_send(());
         self.shared.stop();
+        let _ = self.stop.try_send(());
         // The thread closes devices on its way out, and opening the same one again right after
         // this must work. A driver that hangs must not hang the caller, though.
         if self.done.recv_timeout(Duration::from_secs(3)) == Err(flume::RecvTimeoutError::Timeout) {
@@ -527,7 +533,7 @@ pub(crate) fn spawn(
     options: &CaptureOptions,
     work: impl FnOnce(&mut Sink, &StopSignal) -> Result<(), CaptureError> + Send + 'static,
 ) -> Result<CaptureStream, CaptureError> {
-    let (tx, frames) = lossy_channel(1);
+    let (tx, frames) = lossy_channel(WAITING);
     let (stop, stop_rx) = flume::bounded(1);
     let (ready_tx, ready) = flume::bounded(1);
     let (done_tx, done) = flume::bounded::<()>(0);
@@ -637,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_consumers_get_the_newest_frame() {
+    fn slow_consumers_get_the_newest_frames() {
         let stream = spawn(Backend::Generator, &options(), |sink, stop| {
             for value in 0..10 {
                 let data = pixel(value);
@@ -649,11 +655,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let frame = stream.next_frame(Duration::from_secs(1)).unwrap();
-        assert_eq!(frame.data()[0], 9);
-        assert!(stream.frames().is_empty());
+        let waiting: Vec<u8> = stream.frames().drain().map(|it| it.data()[0]).collect();
+        assert_eq!(waiting, [7, 8, 9]);
         let info = stream.info();
-        assert_eq!((info.frames, info.skipped), (10, 9));
+        assert_eq!((info.frames, info.skipped), (10, 10 - WAITING as u64));
         assert_eq!(info.stage, Stage::Streaming);
         assert!(stream.is_running());
     }
@@ -742,6 +747,29 @@ mod tests {
         .unwrap();
         assert!(stream.is_running());
         stream.ender().end(CaptureError::Stopped);
+        let ended = stream.next_frame(Duration::from_secs(5));
+        assert_eq!(ended.unwrap_err(), CaptureError::Stopped);
+    }
+
+    #[test]
+    fn a_worker_is_marked_as_stopped_before_it_is_woken() {
+        // Woken without the mark, it would replace the reason that was given with one of its own.
+        let (tx, rx) = flume::bounded(1);
+        let stream = spawn(Backend::Generator, &options(), move |sink, stop| {
+            let waiting = stop.receiver().clone();
+            stop.on_stop(move || {
+                // Called right after the mark was made.
+                let _ = tx.try_send(waiting.is_empty());
+            });
+            sink.ready();
+            while !stop.is_set() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        })
+        .unwrap();
+        stream.ender().end(CaptureError::Stopped);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         let ended = stream.next_frame(Duration::from_secs(5));
         assert_eq!(ended.unwrap_err(), CaptureError::Stopped);
     }

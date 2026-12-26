@@ -1,21 +1,32 @@
 //! The program: the active scene, drawn frame after frame.
 //!
 //! One thread draws for everybody: recording, replay, preview and whoever subscribes, such as the
-//! virtual camera. It sleeps while there is nobody. Frame `n` stands for the moment
+//! virtual camera. It sleeps while there is nobody, and leaves out the frames that nobody takes. Two
+//! more take what it has drawn: one converts it for the encoders, the other makes the small pictures
+//! for previews. So each of the three has the whole time of a frame for its part.
+//!
+//! What is only looked at is drawn by other threads than what is recorded, with a lower priority (see
+//! [`Purpose`]), and in no larger size than somebody wants. A computer that is too slow for both loses
+//! pictures of the preview first, though the two still share its memory and its cores: the numbers are
+//! in `examples/frame_rate.rs`.
+//!
+//! Frame `n` stands for the moment
 //! `origin + n / fps` of the media clock and is drawn [`VIDEO_DELAY`] later, from the pictures that
 //! were on at that moment.
 
-use crate::compositor::{BufferPool, Compositor, bgra_to_nv12};
-use crate::hub::{SourceHub, VIDEO_DELAY, VideoSource};
+use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
+use crate::hub::{CATCH_UP, SourceHub, VIDEO_DELAY, VideoSource};
 use crate::pacing::{Clock, FrameRate, Pacer, SystemClock};
 use crate::scene::{CanvasSize, Scene, SceneId, SourceSpec};
 use bytes::Bytes;
 use deck_core::color::Rgb;
 use deck_core::media::{LossySender, MediaClock, VideoFrame, VideoRx, lossy_channel};
+use flume::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -68,8 +79,10 @@ impl Format {
 /// A frame for the encoders.
 pub(crate) struct ProgramFrame<'a> {
     pub frame: &'a VideoFrame,
-    /// Frames left out right before it.
+    /// Frames left out right before it, because drawing or converting took too long.
     pub skipped: u64,
+    /// Whether no source had a new picture since the frame before.
+    pub repeated: bool,
     nv12: OnceCell<Bytes>,
     pool: &'a BufferPool,
 }
@@ -80,7 +93,7 @@ impl ProgramFrame<'_> {
         self.nv12
             .get_or_init(|| {
                 let mut data = self.pool.take();
-                bgra_to_nv12(self.frame, &mut data);
+                bgra_to_nv12(Purpose::Recording, self.frame, &mut data);
                 self.pool.share(data)
             })
             .clone()
@@ -90,12 +103,64 @@ impl ProgramFrame<'_> {
 /// Receives every frame; returns false when it wants no more.
 pub(crate) type Sink = Box<dyn FnMut(&ProgramFrame<'_>) -> bool + Send>;
 
-struct Tap {
+/// Somebody who gets frames. It can be moved from one program to another.
+#[derive(Clone)]
+pub(crate) struct Tap {
+    /// Clones have the same.
+    number: u64,
     tx: LossySender<VideoFrame>,
     options: PreviewOptions,
     /// The time from which on the next frame is wanted.
     next: Duration,
 }
+
+impl Tap {
+    pub fn new(options: PreviewOptions) -> (Self, VideoRx) {
+        let (tx, rx) = lossy_channel(2);
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        let tap = Self {
+            number: NUMBER.fetch_add(1, Ordering::Relaxed),
+            tx,
+            options,
+            next: Duration::ZERO,
+        };
+        (tap, rx)
+    }
+
+    /// Whether it gets the frame of this time of a program with this rate.
+    fn takes(&mut self, time: Duration, rate: FrameRate) -> bool {
+        if time < self.next {
+            return false;
+        }
+        if let Some(limit) = self.options.max_fps {
+            // Half a frame of slack, or 60 fps limited to 30 would sometimes give 20.
+            let slack = rate.interval() / 2;
+            let next = (self.next + limit.interval()).max(time);
+            self.next = if limit.interval() > slack * 2 {
+                next.max(time + slack)
+            } else {
+                time
+            };
+        }
+        true
+    }
+}
+
+/// A frame on its way to the encoders.
+struct Drawn {
+    frame: VideoFrame,
+    skipped: u64,
+    repeated: bool,
+}
+
+/// A frame on its way to those who watch, with their largest sizes.
+struct Shown {
+    frame: VideoFrame,
+    to: Vec<(LossySender<VideoFrame>, Option<CanvasSize>)>,
+}
+
+/// Frames that may wait to be converted. When there are more, drawing waits.
+const WAITING: usize = 2;
 
 struct Fade {
     from: Arc<Scene>,
@@ -119,6 +184,8 @@ struct State {
     locks: usize,
     format: Option<Format>,
     sinks: Vec<Sink>,
+    /// They are taken out while they get a frame.
+    sinks_busy: bool,
     taps: Vec<Tap>,
     render_time: Duration,
     stop: bool,
@@ -133,7 +200,8 @@ struct Shared {
 /// Draws the active scene.
 pub(crate) struct Program {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    /// The one that draws, and those that end after it.
+    threads: Vec<JoinHandle<()>>,
 }
 
 /// Keeps size and frame rate of the program unchanged while it exists.
@@ -178,8 +246,17 @@ impl State {
         }
     }
 
+    fn has_sinks(&self) -> bool {
+        self.sinks_busy || !self.sinks.is_empty()
+    }
+
+    /// Whether frames are, or are about to be, recorded.
+    fn is_recorded(&self) -> bool {
+        self.locks > 0 || self.has_sinks()
+    }
+
     fn is_used(&self) -> bool {
-        self.locks > 0 || !self.sinks.is_empty() || !self.taps.is_empty()
+        self.is_recorded() || !self.taps.is_empty()
     }
 
     fn is_settled(&self, scene: &Scene) -> bool {
@@ -220,6 +297,7 @@ impl Program {
                 locks: 0,
                 format: None,
                 sinks: Vec::new(),
+                sinks_busy: false,
                 taps: Vec::new(),
                 render_time: Duration::ZERO,
                 stop: false,
@@ -227,16 +305,22 @@ impl Program {
             wake: Condvar::new(),
             hub,
         });
-        let run = {
-            let shared = shared.clone();
-            move || draw_frames(&shared)
+        // These end when the one that draws does, or if it was never started.
+        let (to_sinks, drawn) = flume::bounded(WAITING);
+        let (to_taps, shown) = lossy_channel(1);
+        let for_sinks = shared.clone();
+        let for_drawing = shared.clone();
+        let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
+            thread::Builder::new().name(name.into()).spawn(run)
         };
-        let thread = thread::Builder::new()
-            .name("deck-program".into())
-            .spawn(run)?;
+        let feed = move || feed_sinks(&for_sinks, &drawn);
+        let feeding = spawn("deck-program-out", Box::new(feed))?;
+        let showing = spawn("deck-preview", Box::new(move || feed_taps(&shown)))?;
+        let draw = move || draw_frames(&for_drawing, &to_sinks, &to_taps);
+        let drawing = spawn("deck-program", Box::new(draw))?;
         Ok(Self {
             shared,
-            thread: Some(thread),
+            threads: vec![drawing, feeding, showing],
         })
     }
 
@@ -290,14 +374,20 @@ impl Program {
 
     /// Frames for a preview or another program. The oldest is dropped when nobody takes them.
     pub fn subscribe(&self, options: PreviewOptions) -> VideoRx {
-        let (tx, rx) = lossy_channel(2);
-        self.shared.state.lock().taps.push(Tap {
-            tx,
-            options,
-            next: Duration::ZERO,
-        });
-        self.shared.wake.notify_all();
+        let (tap, rx) = Tap::new(options);
+        self.add_tap(tap);
         rx
+    }
+
+    pub fn add_tap(&self, tap: Tap) {
+        self.shared.state.lock().taps.push(tap);
+        self.shared.wake.notify_all();
+    }
+
+    /// Sends it nothing more.
+    pub fn remove_tap(&self, tap: &Tap) {
+        let mut state = self.shared.state.lock();
+        state.taps.retain(|other| other.number != tap.number);
     }
 
     /// Goes to another scene, fading for this long.
@@ -334,6 +424,14 @@ impl Program {
         }
     }
 
+    /// The pictures per second of the fastest screen, window or camera in the scene.
+    pub fn source_rate(&self) -> Option<f64> {
+        let state = self.shared.state.lock();
+        let live = state.sources.iter().filter(|(spec, _)| spec.is_live());
+        live.filter_map(|(_, source)| source.status().fps)
+            .reduce(f64::max)
+    }
+
     /// How long drawing the last frame took.
     pub fn render_time(&self) -> Duration {
         self.shared.state.lock().render_time
@@ -344,16 +442,18 @@ impl Drop for Program {
     fn drop(&mut self) {
         self.shared.state.lock().stop = true;
         self.shared.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
 }
 
-fn draw_frames(shared: &Shared) {
+/// What the sources showed in a frame, by the time of their pictures.
+type Seen = HashMap<SourceSpec, Option<Duration>>;
+
+fn draw_frames(shared: &Shared, to_sinks: &Sender<Drawn>, to_taps: &LossySender<Shown>) {
     let mut compositor = Compositor::new();
-    let mut preview = Compositor::new();
-    let pool = BufferPool::default();
+    let mut seen = Seen::new();
     let mut pacer: Option<(Format, Pacer)> = None;
     loop {
         let format = {
@@ -378,29 +478,102 @@ fn draw_frames(shared: &Shared) {
         let pacer = match &mut pacer {
             Some((old, pacer)) if *old == format => pacer,
             slot => {
-                let mut pacer = Pacer::new(format.rate, format.origin);
+                let mut pacer = Pacer::new(format.rate, format.origin).with_patience(CATCH_UP);
                 // The frames before now are nobody's loss.
                 let _ = pacer.poll(SystemClock.now().saturating_sub(VIDEO_DELAY));
                 &mut slot.insert((format, pacer)).1
             }
         };
         let tick = pacer.wait(&SystemClock, VIDEO_DELAY);
-        draw_frame(shared, format, tick, &mut compositor, &mut preview, &pool);
+        let Some((drawn, shown)) = draw_frame(shared, format, tick, &mut compositor, &mut seen)
+        else {
+            continue;
+        };
+        if !shown.to.is_empty() {
+            // One that is not finished with the frame before does not hold up anybody.
+            let _ = to_taps.send(shown);
+        }
+        if let Some(drawn) = drawn {
+            // Waits if the ones before are still being converted, and is late itself then.
+            let _ = to_sinks.send(drawn);
+        }
     }
 }
 
+/// Converts and hands out what was drawn, until nothing more is.
+fn feed_sinks(shared: &Shared, drawn: &Receiver<Drawn>) {
+    let pool = BufferPool::default();
+    for drawn in drawn {
+        // Taken out, so that a sink may use the program without a deadlock.
+        let mut sinks = {
+            let mut state = shared.state.lock();
+            state.sinks_busy = true;
+            std::mem::take(&mut state.sinks)
+        };
+        let program = ProgramFrame {
+            frame: &drawn.frame,
+            skipped: drawn.skipped,
+            repeated: drawn.repeated,
+            nv12: OnceCell::new(),
+            pool: &pool,
+        };
+        sinks.retain_mut(|sink| sink(&program));
+        let mut state = shared.state.lock();
+        // Some may have been added meanwhile.
+        sinks.append(&mut state.sinks);
+        state.sinks = sinks;
+        state.sinks_busy = false;
+    }
+}
+
+/// Makes the pictures for previews and the like.
+fn feed_taps(shown: &Receiver<Shown>) {
+    let mut compositor = Compositor::for_watching();
+    for Shown { frame, to } in shown {
+        let size = CanvasSize::new(frame.width(), frame.height());
+        for (tx, max_size) in to {
+            let small = max_size.and_then(|max| shrink(size, max));
+            let sent = match small {
+                None => frame.clone(),
+                Some(size) => compositor.fit(&frame, size, Rgb::new(0, 0, 0)),
+            };
+            // Closed ones are removed before the next frame.
+            let _ = tx.send(sent);
+        }
+    }
+}
+
+/// `None` for a frame that nobody takes.
 fn draw_frame(
     shared: &Shared,
     format: Format,
     tick: crate::pacing::Tick,
     compositor: &mut Compositor,
-    preview: &mut Compositor,
-    pool: &BufferPool,
-) {
+    seen: &mut Seen,
+) -> Option<(Option<Drawn>, Shown)> {
     let time = tick.due;
     let started = Instant::now();
-    let (scene, fade, sources) = {
+    let (scene, fade, sources, to, size) = {
         let mut state = shared.state.lock();
+        let taps = state.taps.iter_mut();
+        let to: Vec<_> = taps
+            .filter_map(|tap| {
+                let takes = tap.takes(time, format.rate);
+                takes.then(|| (tap.tx.clone(), tap.options.max_size))
+            })
+            .collect();
+        let is_recorded = state.is_recorded();
+        if to.is_empty() && !is_recorded {
+            return None;
+        }
+        compositor.purpose = match is_recorded {
+            true => Purpose::Recording,
+            false => Purpose::Watching,
+        };
+        let size = match is_recorded {
+            true => format.size,
+            false => largest(format.size, to.iter().map(|(_, max)| *max)),
+        };
         let ready = state.pending.as_ref().is_some_and(|pending| {
             Instant::now() >= pending.deadline || state.is_settled(&pending.scene)
         });
@@ -423,61 +596,42 @@ fn draw_frame(
         if fade.is_none() && state.fade.take().is_some() {
             state.update_sources(&shared.hub);
         }
-        (state.scene.clone(), fade, state.sources.clone())
+        (state.scene.clone(), fade, state.sources.clone(), to, size)
     };
-    let picture = |spec: &SourceSpec| sources.get(spec)?.frame_at(time);
-    let mut frame = compositor.render(&scene, format.size, time, picture);
+    let now = RefCell::new(Seen::with_capacity(sources.len()));
+    let picture = |spec: &SourceSpec| {
+        let frame = sources.get(spec)?.frame_at(time);
+        let pts = frame.as_ref().map(VideoFrame::pts);
+        now.borrow_mut().insert(spec.clone(), pts);
+        frame
+    };
+    let mut frame = compositor.render(&scene, size, time, picture);
     if let Some((from, amount)) = fade {
-        let from = compositor.render(&from, format.size, time, picture);
+        let from = compositor.render(&from, size, time, picture);
         frame = compositor.mix(&from, &frame, amount);
     }
     let render_time = started.elapsed();
 
-    // Taken out, so that a sink may use the program without a deadlock.
-    let (mut sinks, taps) = {
-        let mut state = shared.state.lock();
-        state.render_time = render_time;
-        let mut due = Vec::new();
-        for tap in &mut state.taps {
-            if time < tap.next {
-                continue;
-            }
-            if let Some(rate) = tap.options.max_fps {
-                // Half a frame of slack, or 60 fps limited to 30 would sometimes give 20.
-                let slack = format.rate.interval() / 2;
-                let next = (tap.next + rate.interval()).max(time);
-                tap.next = if rate.interval() > slack * 2 {
-                    next.max(time + slack)
-                } else {
-                    time
-                };
-            }
-            due.push((tap.tx.clone(), tap.options.max_size));
-        }
-        (std::mem::take(&mut state.sinks), due)
-    };
-    let program = ProgramFrame {
-        frame: &frame,
+    let now = now.into_inner();
+    let repeated = *seen == now;
+    *seen = now;
+
+    let mut state = shared.state.lock();
+    state.render_time = render_time;
+    let drawn = state.has_sinks().then(|| Drawn {
+        frame: frame.clone(),
         skipped: tick.skipped,
-        nv12: OnceCell::new(),
-        pool,
-    };
-    sinks.retain_mut(|sink| sink(&program));
-    {
-        let mut state = shared.state.lock();
-        // Some may have been added meanwhile.
-        sinks.append(&mut state.sinks);
-        state.sinks = sinks;
-    }
-    for (tx, max_size) in taps {
-        let small = max_size.and_then(|max| shrink(format.size, max));
-        let sent = match small {
-            None => frame.clone(),
-            Some(size) => preview.fit(&frame, size, Rgb::new(0, 0, 0)),
-        };
-        // Closed ones are removed before the next frame.
-        let _ = tx.send(sent);
-    }
+        repeated,
+    });
+    Some((drawn, Shown { frame, to }))
+}
+
+/// The smallest size of the program from which everybody gets what they want.
+fn largest(size: CanvasSize, wanted: impl Iterator<Item = Option<CanvasSize>>) -> CanvasSize {
+    let wanted = wanted.map(|max| max.and_then(|max| shrink(size, max)).unwrap_or(size));
+    wanted
+        .max_by_key(|size| u64::from(size.width) * u64::from(size.height))
+        .unwrap_or(size)
 }
 
 /// The size of a picture of `size` that has to fit in `max`; `None` if it does already.
@@ -614,6 +768,52 @@ mod tests {
             }
         }
         panic!("the format did not follow the scene");
+    }
+
+    #[test]
+    fn only_what_somebody_takes_is_drawn() {
+        let hd = CanvasSize::FULL_HD;
+        let max = |width, height| Some(CanvasSize::new(width, height));
+        let size = |wanted: &[Option<CanvasSize>]| largest(hd, wanted.iter().copied());
+        let small = size(&[max(640, 640), max(320, 90)]);
+        assert_eq!(small, CanvasSize::new(640, 360));
+        assert_eq!(size(&[max(640, 640), None]), hd);
+        assert_eq!(size(&[max(4000, 4000)]), hd);
+
+        // A preview with 5 of the 30 frames.
+        let program = program(colored(Rgb::new(255, 0, 0)));
+        let frames = program.subscribe(PreviewOptions {
+            max_size: max(32, 32),
+            max_fps: Some(FrameRate::whole(5)),
+        });
+        let frame = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((frame.width(), frame.height()), (32, 18));
+        let shared = &program.shared;
+        let format = shared.state.lock().format.unwrap();
+        let mut compositor = Compositor::new();
+        let mut drawn = 0;
+        for n in 1000..1030 {
+            let tick = crate::pacing::Tick {
+                index: n,
+                due: format.origin + format.rate.time_of(n),
+                skipped: 0,
+            };
+            let made = draw_frame(shared, format, tick, &mut compositor, &mut Seen::new());
+            drawn += usize::from(made.is_some());
+            assert!(made.is_none_or(|(_, shown)| shown.frame.width() == 32));
+        }
+        assert!((1..=10).contains(&drawn), "{drawn}");
+        assert_eq!(compositor.purpose, Purpose::Watching);
+        // Every frame counts for a recording, in the whole size.
+        let _lock = program.lock_format();
+        let tick = crate::pacing::Tick {
+            index: 1031,
+            due: format.origin + format.rate.time_of(1031),
+            skipped: 0,
+        };
+        let made = draw_frame(shared, format, tick, &mut compositor, &mut Seen::new());
+        assert_eq!(made.map(|(_, shown)| shown.frame.width()), Some(64));
+        assert_eq!(compositor.purpose, Purpose::Recording);
     }
 
     #[test]

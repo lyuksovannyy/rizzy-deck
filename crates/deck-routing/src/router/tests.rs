@@ -15,6 +15,15 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     /// Errors for the next attempts to create a device.
     failures: Mutex<Vec<RoutingError>>,
+    /// There is always a chosen default, and it exists.
+    is_strict: Mutex<bool>,
+    call_microphone: Mutex<Option<String>>,
+    /// How many of the next changes of a default do not work.
+    refused_defaults: Mutex<usize>,
+    /// What the mixer records for the deck's microphone.
+    recorded: Mutex<Vec<String>>,
+    /// How often the router has left the deck's microphone with sound that comes back to it.
+    echoes: Mutex<usize>,
 }
 
 /// Marks a link that no session manager made.
@@ -29,6 +38,7 @@ impl Fake {
             move_playback: true,
             move_recording: true,
             live_events: true,
+            set_defaults: true,
             max_device_level: 2.0,
             max_stream_level: 2.0,
             ..Capabilities::none()
@@ -44,6 +54,11 @@ impl Fake {
             capabilities,
             calls: Mutex::default(),
             failures: Mutex::default(),
+            is_strict: Mutex::default(),
+            call_microphone: Mutex::default(),
+            refused_defaults: Mutex::default(),
+            recorded: Mutex::default(),
+            echoes: Mutex::default(),
         };
         fake.boot();
         Arc::new(fake)
@@ -109,6 +124,57 @@ impl Fake {
 
     fn call(&self, text: String) {
         self.calls.lock().push(text);
+    }
+
+    /// A program that makes the input `name` out of `from`, or out of the default input.
+    fn add_filter(&self, name: &str, from: Option<&str>) {
+        self.add(name, NodeClass::Source);
+        let input = self.add(&format!("{name} input"), NodeClass::RecordingStream);
+        self.change(|g| {
+            let from = from.map(|from| g.node_by_name(from).unwrap().serial.to_string());
+            for node in g.nodes.values_mut().filter(|n| n.name.starts_with(name)) {
+                node.link_group = Some(name.to_owned());
+                node.is_virtual = true;
+            }
+            let node = g.nodes.get_mut(&input).unwrap();
+            node.is_filter = true;
+            node.target = from;
+            settle_filters(g);
+        });
+    }
+
+    /// Counts the echo that there would be after a change by the router.
+    fn listen(&self) {
+        let graph = self.live.get();
+        let find = |name: &str| graph.node_by_name(name).map(|n| n.id);
+        let pair = ["test.microphone_feed", "test.microphone"].map(find);
+        let [Some(feed), Some(ours)] = pair else {
+            return;
+        };
+        let recorded = self.recorded.lock();
+        let mut recorded = recorded.iter().filter_map(|name| find(name));
+        if graph.links_between(feed, ours).next().is_some()
+            && recorded.any(|input| graph.is_heard_in(ours, input))
+        {
+            *self.echoes.lock() += 1;
+        }
+    }
+}
+
+/// Filters follow the default input at once, but do not record themselves.
+fn settle_filters(g: &mut Graph) {
+    let inputs = g.nodes.values().filter(|n| n.is_filter);
+    let inputs: Vec<_> = inputs.map(|n| (n.id, n.link_group.clone())).collect();
+    for (input, group) in inputs {
+        settle(g, input);
+        let itself = |id| g.nodes[&id].link_group == group;
+        if g.devices_of(input).into_iter().any(itself) {
+            g.links.retain(|l| l.input_node != input);
+            let mic = g.node_by_name("mic").map(|n| n.id);
+            if let Some(mic) = mic {
+                link(g, mic, input);
+            }
+        }
     }
 }
 
@@ -244,6 +310,7 @@ impl RoutingBackend for Fake {
                 input_port: input,
             });
         });
+        self.listen();
         Ok(())
     }
     fn unlink_ports(&self, output: PortId, input: PortId) -> Result<()> {
@@ -308,6 +375,17 @@ impl RoutingBackend for Fake {
     }
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()> {
         self.call(format!("default {direction:?} {name:?}"));
+        let refused = &mut *self.refused_defaults.lock();
+        if *refused > 0 {
+            *refused -= 1;
+            return Err(RoutingError::NotApplied("no answer".into()));
+        }
+        if *self.is_strict.lock() {
+            let graph = self.live.get();
+            let name = name.ok_or_else(|| RoutingError::Invalid("choose one".into()))?;
+            let node = graph.node_by_name(name);
+            node.ok_or_else(|| RoutingError::NotFound(name.into()))?;
+        }
         self.change(|g| {
             g.configured_defaults
                 .set(direction, name.map(str::to_owned));
@@ -317,7 +395,16 @@ impl RoutingBackend for Fake {
             };
             let effective = name.unwrap_or(fallback);
             g.defaults.set(direction, Some(effective.to_owned()));
+            settle_filters(g);
         });
+        self.listen();
+        Ok(())
+    }
+    fn default_call_microphone(&self) -> Option<String> {
+        self.call_microphone.lock().clone()
+    }
+    fn set_default_call_microphone(&self, name: &str) -> Result<()> {
+        *self.call_microphone.lock() = Some(name.to_owned());
         Ok(())
     }
 }
@@ -493,6 +580,7 @@ fn defaults_are_changed_and_restored() {
     let config = RoutingConfig {
         default_sink: Some(DeviceRef::Channel("system".into())),
         default_source: Some(DeviceRef::Microphone),
+        system_microphone: false,
         ..Default::default()
     };
     let options = RouterOptions {
@@ -597,6 +685,7 @@ fn what_needs_a_driver_is_reported() {
     let fake = Fake::with(Capabilities {
         move_playback: true,
         moves_whole_process: true,
+        set_defaults: true,
         ..Capabilities::none()
     });
     let (router, events) = quiet(&fake);
@@ -989,7 +1078,10 @@ fn sleeper() {
 
 #[test]
 fn without_virtual_devices_an_installed_cable_is_used() {
-    let fake = Fake::with(Capabilities::none());
+    let fake = Fake::with(Capabilities {
+        set_defaults: true,
+        ..Capabilities::none()
+    });
     let sink = fake.add("CABLE Input (VB-Audio Virtual Cable)", NodeClass::Sink);
     let source = fake.add("CABLE Output (VB-Audio Virtual Cable)", NodeClass::Source);
     let mut config = RoutingConfig {
@@ -1106,6 +1198,42 @@ fn the_desktop_is_what_plays_outside_the_channels() {
     assert!(!router.devices().contains_key(&DeckDevice::Desktop));
 }
 
+#[test]
+fn an_application_is_copied_apart_wherever_it_plays() {
+    let fake = Fake::new();
+    let [game, ruled] = ["game", "ruled"].map(|name| fake.add(name, NodeClass::PlaybackStream));
+    fake.change(|g| {
+        for (id, name) in [(game, "Game: One"), (ruled, "Ruled")] {
+            g.nodes.get_mut(&id).unwrap().app.name = name.into();
+        }
+    });
+    let music = DeviceRef::Channel("music".into());
+    let config = RoutingConfig {
+        rules: vec![RoutingRule::playback("Ruled", music)],
+        ..RoutingConfig::default()
+    };
+    let router = start(&fake, config);
+    let both = |c: &mut RoutingConfig| {
+        c.app_devices = vec!["Game: One".into(), "Ruled".into()];
+        c.desktop_device = true;
+    };
+    assert_eq!(reconfigure(&router, both), []);
+    let devices_of = |stream| {
+        let mut devices = fake.device_of(stream);
+        devices.sort();
+        devices
+    };
+    // They go on where they were.
+    assert_eq!(
+        devices_of(game),
+        ["speakers", "test.app.game__one", "test.desktop"]
+    );
+    assert_eq!(devices_of(ruled), ["test.app.ruled", "test.channel.music"]);
+    assert_eq!(reconfigure(&router, |c| c.app_devices.clear()), []);
+    assert_eq!(fake.device_of(game), ["speakers", "test.desktop"]);
+    assert_eq!(fake.device_of(ruled), ["test.channel.music"]);
+}
+
 /// On macOS the outputs of the channels are taps, which nobody else can record from.
 #[test]
 fn private_sinks_serve_the_channels_and_cables_the_rest() {
@@ -1134,6 +1262,10 @@ fn private_sinks_serve_the_channels_and_cables_the_rest() {
     assert_eq!(stream.map(|node| node.id), Some(cable));
 }
 
+mod microphone;
+
+mod routes;
+
 /// Core Audio in small: the channels are taps, for which macOS asks the user.
 mod taps {
     use super::*;
@@ -1155,7 +1287,7 @@ mod taps {
 
     impl TapMaker for Answer {
         type Tap = ();
-        fn make(&self, _: &DeviceSpec, _: &Contents) -> std::result::Result<(), NoTap> {
+        fn make(&self, _: &DeviceSpec, _: &Contents, _: bool) -> std::result::Result<(), NoTap> {
             self.check()
         }
         fn change(&self, _: &(), _: &Contents) -> std::result::Result<(), NoTap> {
@@ -1173,9 +1305,9 @@ mod taps {
         }
     }
 
-    struct Mac {
+    pub(super) struct Mac {
         /// The devices and applications without the taps.
-        system: Mutex<Graph>,
+        pub system: Mutex<Graph>,
         live: Arc<crate::live::LiveGraph>,
         taps: Mutex<Taps<Answer>>,
         answer: Answer,
@@ -1186,7 +1318,7 @@ mod taps {
     const PID: u32 = 1;
 
     impl Mac {
-        fn new(answer: Option<bool>) -> Arc<Self> {
+        pub fn new(answer: Option<bool>) -> Arc<Self> {
             let mut graph = Graph {
                 has_session_manager: true,
                 ..Graph::default()
@@ -1212,7 +1344,7 @@ mod taps {
         }
 
         /// What the thread that polls does every second.
-        fn poll(&self) {
+        pub fn poll(&self) {
             self.live.update(|| self.snapshot()).unwrap();
         }
 
@@ -1221,7 +1353,7 @@ mod taps {
             self.poll();
         }
 
-        fn plays_on(&self) -> String {
+        pub fn plays_on(&self) -> String {
             let graph = self.live.get();
             graph.nodes[&graph.nodes[&APP].attached_to.unwrap()]
                 .name
@@ -1295,6 +1427,12 @@ mod taps {
                 false => MoveOutcome::Pending,
             })
         }
+        fn copy_streams(&self, device: NodeId, streams: &[NodeId]) -> Result<()> {
+            let processes = streams.iter().map(|_| PID).collect();
+            self.taps.lock().copy(device, processes)?;
+            self.poll();
+            Ok(())
+        }
         fn device_problem(&self, device: NodeId) -> Option<RoutingError> {
             self.taps.lock().problem_of(device)
         }
@@ -1312,6 +1450,10 @@ mod taps {
             self.poll();
             Ok(())
         }
+    }
+
+    pub(super) fn music_only() -> RoutingConfig {
+        channels(Vec::new())
     }
 
     /// Only the channels, so that nothing else can fail.

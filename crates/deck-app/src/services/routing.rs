@@ -8,6 +8,10 @@
 //! The devices exist while the mixer runs. Without it nobody would hear an application that plays
 //! into a channel, so the applications go back to the real output for as long as it is off.
 //!
+//! The microphone is also the default input of the system while the mixer plays into it, so that a
+//! call hears the deck without being told ([`Routing::system_microphone`]). The real microphone that
+//! was the default is what the mixer records then; `audio/own.rs` sees to that.
+//!
 //! The devices are removed when the application quits. After a crash the next start removes them.
 
 use super::diagnostics::{Diagnostic, Diagnostics};
@@ -20,8 +24,10 @@ use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
-    Node, Router, RouterEvent, RouterOptions, RoutingBackend, RoutingConfig, RoutingError,
+    MicrophoneState, MixerPath, Node, Router, RouterEvent, RouterOptions, RoutingBackend,
+    RoutingConfig, RoutingError, SystemMicrophone, is_routable,
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +52,19 @@ pub struct Routing {
     events: Bus<RouterEvent>,
     graph_changes: Bus<()>,
     demand: Arc<Mutex<Demand>>,
+    /// What was told last.
+    obstacle: Arc<Mutex<Option<Obstacle>>>,
+    /// See [`Self::playing`].
+    playing: Arc<Mutex<Vec<PlayingApp>>>,
+}
+
+/// An application that plays something and can be recorded apart.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PlayingApp {
+    /// What it is called.
+    pub name: String,
+    /// What it is found by, also after a restart: its name, or the file of its program on Windows.
+    pub key: String,
 }
 
 /// What the rest of the application needs of the devices, besides the settings.
@@ -53,21 +72,139 @@ pub struct Routing {
 struct Demand {
     /// The mixer runs, so somebody records the channels.
     mixer: bool,
-    /// How many [`DesktopCopy`] there are.
+    /// Whether the mixer plays its microphone mix into the deck's microphone. `None` while that is
+    /// not known.
+    feed: Option<bool>,
+    /// What else the mixer says about that mix.
+    inputs: MicrophoneInputs,
+    /// There was a real microphone in it since the mixer or the option was switched on. Whoever takes
+    /// it out after that wants to be silent, so the deck's stays the microphone of the system: a call
+    /// would hear the real one otherwise.
+    had_microphone: bool,
+    /// How many [`SoundCopy`] of the desktop there are.
     desktop: usize,
+    /// The same for applications, by name.
+    apps: BTreeMap<String, usize>,
+    /// How sound passes the mixer, for routes that would feed back through it.
+    paths: Vec<MixerPath>,
 }
 
-/// While one of these exists, so does an output with a copy of everything that plays outside of the
-/// mixer's channels. The applications go on playing where they do.
-pub(super) struct DesktopCopy {
+/// What the microphone mix gets from the inputs of the system.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct MicrophoneInputs {
+    /// The names of the inputs, and [`DeviceRef::Default`].
+    pub recorded: Vec<DeviceRef>,
+    /// Whether a microphone is among them, and not only what the computer plays.
+    pub has_microphone: bool,
+}
+
+impl Default for MicrophoneInputs {
+    fn default() -> Self {
+        Self {
+            recorded: RoutingConfig::default().recorded,
+            has_microphone: false,
+        }
+    }
+}
+
+impl Demand {
+    fn add(&mut self, copied: &Copied) {
+        match copied {
+            Copied::Desktop => self.desktop += 1,
+            Copied::App(name) => *self.apps.entry(name.clone()).or_default() += 1,
+        }
+    }
+
+    fn remove(&mut self, copied: &Copied) {
+        match copied {
+            Copied::Desktop => self.desktop -= 1,
+            Copied::App(name) => {
+                let count = self.apps.entry(name.clone()).or_default();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.apps.remove(name);
+                }
+            }
+        }
+    }
+}
+
+/// Why the application does not even ask the router to make the deck's microphone the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Obstacle {
+    MixerOff,
+    DevicesOff,
+    MicrophoneOff,
+    OtherInput,
+    OtherOutput,
+    NoMicrophone,
+}
+
+impl Obstacle {
+    fn text(self) -> &'static str {
+        match self {
+            Self::MixerOff => "the mixer does not run",
+            Self::DevicesOff => "the virtual audio devices are switched off in the settings",
+            Self::MicrophoneOff => "the virtual microphone is switched off in the settings",
+            Self::OtherInput => {
+                "another default input is chosen in the settings of the audio devices"
+            }
+            Self::OtherOutput => {
+                "the microphone mix plays into another output. Choose Rizzy Deck Microphone Feed as \
+                 its output"
+            }
+            Self::NoMicrophone => {
+                "no microphone is in the microphone mix, so calls would hear only sounds"
+            }
+        }
+    }
+
+    /// `None` for what is reported elsewhere.
+    fn diagnostic(self) -> Option<Diagnostic> {
+        let fix = match self {
+            Self::MixerOff => return None,
+            Self::DevicesOff => "Switch on Virtual audio devices in the settings.",
+            Self::MicrophoneOff => "Switch on Virtual microphone in the settings.",
+            Self::OtherInput => "Clear Default input in the settings.",
+            Self::OtherOutput => "Choose it for the microphone mix in the Mixer.",
+            Self::NoMicrophone => {
+                "Send your microphone to the microphone mix in the Mixer, or allow it there without \
+                 one."
+            }
+        };
+        let what = self.text().split(". ").next().unwrap_or_default();
+        let problem = format!("Rizzy Deck is not the system microphone: {what}");
+        let fix = format!(
+            "{fix} If calls need not hear Rizzy Deck, switch off its use as the system microphone."
+        );
+        Some(Diagnostic::warning(ServiceId::Routing, OBSTACLE, problem).with_fix(fix))
+    }
+}
+
+/// The key of the [`Obstacle`] among the diagnostics.
+const OBSTACLE: &str = "system-microphone";
+
+/// What a [`SoundCopy`] is of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Copied {
+    /// Everything that plays outside of the mixer's channels.
+    Desktop,
+    /// What one application plays, by its name.
+    App(String),
+}
+
+/// While one of these exists, so does an output with a copy of this sound. The applications go on
+/// playing where they do.
+pub(super) struct SoundCopy {
     routing: Routing,
+    copied: Copied,
     /// The name of the input that records it.
     pub monitor: String,
 }
 
-impl Drop for DesktopCopy {
+impl Drop for SoundCopy {
     fn drop(&mut self) {
-        self.routing.demand(|demand| demand.desktop -= 1);
+        self.routing.demand(|demand| demand.remove(&self.copied));
     }
 }
 
@@ -85,6 +222,8 @@ impl Routing {
             // One message says it all, however many changes it stands for.
             graph_changes: Bus::with_capacity(1),
             demand: Arc::default(),
+            obstacle: Arc::default(),
+            playing: Arc::default(),
         }
     }
 
@@ -93,6 +232,12 @@ impl Routing {
         let mut config: RoutingConfig = self.settings.get();
         config.enabled &= demand.mixer;
         config.desktop_device = demand.desktop > 0;
+        config.mixer_paths.clone_from(&demand.paths);
+        // A call would hear nothing at all, or nothing of the user.
+        config.system_microphone &=
+            demand.feed == Some(true) && (demand.had_microphone || config.sounds_only);
+        config.recorded.clone_from(&demand.inputs.recorded);
+        config.app_devices = demand.apps.keys().cloned().collect();
         config
     }
 
@@ -100,6 +245,7 @@ impl Routing {
         // Held until the router has it, so that the last change wins.
         let mut demand = lock(&self.demand);
         change(&mut demand);
+        demand.had_microphone |= demand.inputs.has_microphone;
         if let Ok(router) = self.slot.get() {
             let config = self.config(&demand);
             if router.config() != config {
@@ -108,11 +254,127 @@ impl Routing {
                 router.set_config(config);
             }
         }
+        drop(demand);
+        self.tell_obstacle();
     }
 
     /// Creates the devices when the mixer runs, and removes them when it does not.
     pub(super) fn follow_mixer(&self, runs: bool) {
-        self.demand(|demand| demand.mixer = runs);
+        self.demand(|demand| {
+            demand.mixer = runs;
+            if !runs {
+                demand.feed = None;
+                demand.inputs = MicrophoneInputs::default();
+                demand.had_microphone = false;
+            }
+        });
+    }
+
+    /// Makes the deck's microphone that of the system when the mixer `plays` into it, and `inputs`
+    /// have the user in them.
+    pub(super) fn follow_feed(&self, plays: bool, inputs: MicrophoneInputs) {
+        self.demand(|demand| {
+            demand.feed = Some(plays);
+            demand.inputs = inputs;
+        });
+    }
+
+    fn obstacle(&self) -> Option<Obstacle> {
+        let config: RoutingConfig = self.settings.get();
+        let demand = lock(&self.demand);
+        if !config.system_microphone || self.slot.get().is_err() {
+            return None;
+        }
+        if !demand.mixer {
+            Some(Obstacle::MixerOff)
+        } else if !config.enabled {
+            Some(Obstacle::DevicesOff)
+        } else if !config.takes_microphone() {
+            Some(Obstacle::OtherInput)
+        } else if demand.feed == Some(false) {
+            Some(Obstacle::OtherOutput)
+        } else if demand.feed.is_some() && !demand.had_microphone && !config.sounds_only {
+            Some(Obstacle::NoMicrophone)
+        } else if !config.microphone_device
+            && config.microphone_sink.is_none()
+            && config.microphone_source.is_none()
+        {
+            Some(Obstacle::MicrophoneOff)
+        } else {
+            None
+        }
+    }
+
+    /// Reports an obstacle that is new, and takes back one that is gone.
+    fn tell_obstacle(&self) {
+        let mut told = lock(&self.obstacle);
+        let now = self.obstacle();
+        if *told == now {
+            return;
+        }
+        *told = now;
+        match now.and_then(Obstacle::diagnostic) {
+            Some(diagnostic) => self.diagnostics.report(diagnostic),
+            None => self.diagnostics.clear(ServiceId::Routing, OBSTACLE),
+        }
+        // The state of the router may be the same as before.
+        let status = self.system_microphone();
+        self.events.publish(RouterEvent::SystemMicrophone(status));
+    }
+
+    /// Whether the deck would be the microphone of the system, but for the user, who is not heard in
+    /// it. [`RoutingConfig::sounds_only`] allows it all the same.
+    pub fn lacks_microphone(&self) -> bool {
+        self.obstacle() == Some(Obstacle::NoMicrophone)
+    }
+
+    /// Whether the deck's microphone is the one of the system, which real one it stands for, and if
+    /// it is not the system's, why. Returns at once. [`RouterEvent::SystemMicrophone`] and a change
+    /// of the settings say when to ask again.
+    pub fn system_microphone(&self) -> SystemMicrophone {
+        let config: RoutingConfig = self.settings.get();
+        let new = |state| SystemMicrophone {
+            state,
+            ..SystemMicrophone::default()
+        };
+        let failed = |why: &str| new(MicrophoneState::Failed(why.to_owned()));
+        if !config.system_microphone {
+            return new(MicrophoneState::Off);
+        }
+        if let Some(obstacle) = self.obstacle() {
+            return failed(obstacle.text());
+        }
+        match self.with_router(Router::system_microphone) {
+            Err(error) => failed(&error.to_string()),
+            // Not told to do it yet.
+            Ok(found) if found.state == MicrophoneState::Off => new(MicrophoneState::Waiting),
+            Ok(found) => found,
+        }
+    }
+
+    /// Notes the microphone that stays in use when the system is not to be followed, so that the
+    /// next run uses it as well.
+    fn keep_microphone(&self) {
+        let config: RoutingConfig = self.settings.get();
+        let inherited = self.system_microphone().inherited;
+        let wanted = match (config.follow_system_microphone, &config.fixed_microphone) {
+            (true, _) => None,
+            (false, Some(fixed)) => Some(fixed.clone()),
+            (false, None) => inherited.map(|microphone| microphone.name),
+        };
+        if wanted != config.fixed_microphone {
+            let result = self.settings.update::<RoutingConfig>(|config| {
+                config.fixed_microphone = wanted;
+            });
+            if let Err(error) = result {
+                log::warn!("the microphone is not kept for the next start: {error}");
+            }
+        }
+    }
+
+    /// Notes how sound passes the mixer now.
+    pub(super) fn follow_paths(&self, paths: Vec<MixerPath>) {
+        self.demand(|demand| demand.paths = paths);
     }
 
     /// Whether what plays outside of the mixer can be told from what the mixer plays.
@@ -122,26 +384,53 @@ impl Routing {
         is_enabled && capabilities.is_ok_and(|able| able.port_links && able.virtual_sinks)
     }
 
-    /// Asks for the copy of what plays outside of the mixer. `None` where the system cannot send a
-    /// sound to two outputs, or where the devices are switched off.
-    pub(super) fn copy_desktop(&self) -> Option<DesktopCopy> {
+    /// The applications that play something now and can be recorded apart. Cheap;
+    /// [`Self::subscribe_graph`] says when to ask again.
+    pub fn playing(&self) -> Vec<PlayingApp> {
+        lock(&self.playing).clone()
+    }
+
+    /// Whether [`Self::playing`] can find anybody. On Windows a program is recorded by its file, without
+    /// a copy.
+    pub fn can_copy_apps(&self) -> bool {
+        cfg!(windows) || self.can_copy_desktop()
+    }
+
+    /// Looks who plays. Before anybody hears of the new graph.
+    fn follow_playing(&self) {
+        let playing = match self.graph() {
+            Ok(graph) if self.can_copy_apps() => playing_in(&graph),
+            _ => Vec::new(),
+        };
+        *lock(&self.playing) = playing;
+    }
+
+    /// Asks for the copy of a sound. `None` where the system cannot send a sound to two outputs, or
+    /// where the devices are switched off.
+    pub(super) fn copy(&self, copied: Copied) -> Option<SoundCopy> {
         if !self.can_copy_desktop() {
             return None;
         }
         let mut name = None;
         self.demand(|demand| {
-            demand.desktop += 1;
+            demand.add(&copied);
             let specs = self.config(demand).device_specs(DEFAULT_NAMESPACE);
             let mut specs = specs.into_iter();
             name = specs.find_map(|(device, spec)| {
-                (device == DeckDevice::Desktop).then(|| format!("{}.monitor", spec.name))
+                let is_it = match (&device, &copied) {
+                    (DeckDevice::Desktop, Copied::Desktop) => true,
+                    (DeckDevice::App(name), Copied::App(wanted)) => name == wanted,
+                    _ => false,
+                };
+                is_it.then(|| format!("{}.monitor", spec.name))
             });
             if name.is_none() {
-                demand.desktop -= 1;
+                demand.remove(&copied);
             }
         });
-        Some(DesktopCopy {
+        Some(SoundCopy {
             routing: self.clone(),
+            copied,
             monitor: name?,
         })
     }
@@ -180,8 +469,10 @@ impl Routing {
         if !self.slot.ready(Arc::new(router)) {
             return;
         }
+        self.follow_playing();
         // Whoever listened before the start has not seen this graph.
         self.graph_changes.publish(());
+        self.tell_obstacle();
 
         let (quit, ended) = flume::bounded::<()>(0);
         let this = self.clone();
@@ -234,15 +525,21 @@ impl Routing {
                             let key = format!("failed:{action}");
                             self.diagnostics.clear(ServiceId::Routing, &key);
                         }
+                        RouterEvent::SystemMicrophone(_) => self.keep_microphone(),
                         _ => {}
                     }
                     self.events.publish(event);
                 }
                 Next::Graph => {
                     for _ in graph.try_iter() {}
+                    self.follow_playing();
                     self.graph_changes.publish(());
                 }
-                Next::Settings(section) if section == RoutingConfig::NAME => self.demand(|_| {}),
+                Next::Settings(section) if section == RoutingConfig::NAME => {
+                    let is_on = self.settings.get::<RoutingConfig>().system_microphone;
+                    self.demand(|demand| demand.had_microphone &= is_on);
+                    self.keep_microphone();
+                }
                 Next::Settings(_) => {}
                 Next::End => break,
             }
@@ -377,6 +674,29 @@ fn close(mut router: Arc<Router>) {
             }
         }
     }
+}
+
+/// Everybody who plays in this graph, except for this program.
+fn playing_in(graph: &Graph) -> Vec<PlayingApp> {
+    let streams = graph.streams(Direction::Playback);
+    let apps = streams.filter(|node| is_routable(node, std::process::id()));
+    let mut apps: Vec<PlayingApp> = apps
+        .filter_map(|node| {
+            let name = match node.app.name.trim() {
+                "" => return None,
+                name => name.to_owned(),
+            };
+            let key = match cfg!(windows) {
+                true if node.app.binary.is_empty() => return None,
+                true => node.app.binary.to_lowercase(),
+                false => name.clone(),
+            };
+            Some(PlayingApp { name, key })
+        })
+        .collect();
+    apps.sort();
+    apps.dedup();
+    apps
 }
 
 fn failure(action: &str, error: &RoutingError) -> Diagnostic {
