@@ -13,8 +13,18 @@ struct Fake {
     owner: OwnerTag,
     capabilities: Capabilities,
     calls: Mutex<Vec<String>>,
+    /// Those that played into a sink when it was removed. WirePlumber asks them to pause.
+    paused: Mutex<Vec<String>>,
+    /// While there is one, a removal waits for a message.
+    gate: Mutex<Option<flume::Receiver<()>>>,
+    /// How many devices were removed together, each time.
+    removals: Mutex<Vec<usize>>,
+    /// Whether there was a deadline, at each change of it.
+    deadlines: Mutex<Vec<Option<Instant>>>,
     /// Errors for the next attempts to create a device.
     failures: Mutex<Vec<RoutingError>>,
+    /// Moves and removed links are not confirmed, as after the deadline.
+    is_unconfirmed: Mutex<bool>,
     /// There is always a chosen default, and it exists.
     is_strict: Mutex<bool>,
     call_microphone: Mutex<Option<String>>,
@@ -55,7 +65,12 @@ impl Fake {
             owner: OwnerTag::current("test"),
             capabilities,
             calls: Mutex::default(),
+            paused: Mutex::default(),
+            gate: Mutex::default(),
+            removals: Mutex::default(),
+            deadlines: Mutex::default(),
             failures: Mutex::default(),
+            is_unconfirmed: Mutex::default(),
             is_strict: Mutex::default(),
             call_microphone: Mutex::default(),
             refused_defaults: Mutex::default(),
@@ -123,6 +138,26 @@ impl Fake {
             .iter()
             .map(|d| graph.nodes[d].name.clone())
             .collect()
+    }
+
+    /// What to call the change of a link.
+    fn link_name(&self, change: &str, output: PortId, input: PortId) -> String {
+        let graph = self.live.get();
+        let name = |port| {
+            let node = graph
+                .ports
+                .get(&port)
+                .and_then(|port| graph.node(port.node));
+            node.map_or("nothing", |node| &node.name).to_owned()
+        };
+        format!("{change} {} {}", name(output), name(input))
+    }
+
+    fn confirm<T>(&self, done: T) -> Result<T> {
+        if *self.is_unconfirmed.lock() {
+            return Err(RoutingError::NotApplied("no answer".into()));
+        }
+        Ok(done)
     }
 
     fn call(&self, text: String) {
@@ -289,8 +324,25 @@ impl RoutingBackend for Fake {
             spec: spec.clone(),
         })
     }
+    fn remove_devices(&self, devices: &[VirtualDevice]) -> Vec<Result<()>> {
+        self.removals.lock().push(devices.len());
+        devices.iter().map(|d| self.remove_device(d)).collect()
+    }
+    fn set_deadline(&self, at: Option<Instant>) {
+        self.deadlines.lock().push(at);
+    }
     fn remove_device(&self, device: &VirtualDevice) -> Result<()> {
         self.call(format!("remove {}", device.spec.name));
+        let gate = self.gate.lock().clone();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(20));
+        }
+        let graph = self.live.get();
+        let into = graph.links.iter().filter(|l| l.input_node == device.node);
+        let from = into.filter_map(|l| graph.node(l.output_node));
+        let players = from.filter(|n| n.stream_direction() == Some(Direction::Playback));
+        let names = players.map(|n| format!("{} by {}", n.name, device.spec.name));
+        self.paused.lock().extend(names);
         self.change(|g| remove_node(g, device.node));
         Ok(())
     }
@@ -304,6 +356,7 @@ impl RoutingBackend for Fake {
         }))
     }
     fn link_ports(&self, output: PortId, input: PortId) -> Result<()> {
+        self.call(self.link_name("link", output, input));
         self.change(|g| {
             g.links.push(crate::graph::Link {
                 id: BY_HAND | (output.0 * 10_000 + input.0),
@@ -317,9 +370,10 @@ impl RoutingBackend for Fake {
         Ok(())
     }
     fn unlink_ports(&self, output: PortId, input: PortId) -> Result<()> {
+        self.call(self.link_name("unlink", output, input));
         let same = |l: &crate::graph::Link| l.output_port == output && l.input_port == input;
         self.change(|g| g.links.retain(|l| !same(l)));
-        Ok(())
+        self.confirm(())
     }
     fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome> {
         let id = *self.next.lock() + 1;
@@ -333,7 +387,7 @@ impl RoutingBackend for Fake {
             }
             if !self.capabilities.moves_whole_process {
                 settle(g, stream);
-                return Ok(MoveOutcome::Moved);
+                return self.confirm(MoveOutcome::Moved);
             }
             // The application opens a new stream on the other device.
             *self.next.lock() = id;
@@ -407,6 +461,12 @@ impl RoutingBackend for Fake {
             };
             let effective = name.unwrap_or(fallback);
             g.defaults.set(direction, Some(effective.to_owned()));
+            if direction == Direction::Playback {
+                // Those that nobody has sent elsewhere follow it.
+                let streams = g.streams(direction).filter(|s| s.target.is_none());
+                let streams: Vec<_> = streams.map(|s| s.id).collect();
+                streams.into_iter().for_each(|stream| settle(g, stream));
+            }
             settle_filters(g);
         });
         self.listen();
@@ -424,7 +484,8 @@ impl RoutingBackend for Fake {
 fn options() -> RouterOptions {
     RouterOptions {
         namespace: "test".into(),
-        state_file: None,
+        linger: Duration::from_millis(300),
+        ..RouterOptions::default()
     }
 }
 
@@ -1208,6 +1269,229 @@ fn the_desktop_is_what_plays_outside_the_channels() {
     };
     assert_eq!(reconfigure(&router, ended), []);
     assert!(!router.devices().contains_key(&DeckDevice::Desktop));
+}
+
+/// Whoever looks at the level of the desktop's sound changes nothing for those who play.
+#[test]
+fn a_copy_comes_and_goes_beside_what_plays() {
+    let fake = Fake::new();
+    let player = fake.add("Player", NodeClass::PlaybackStream);
+    let router = start(&fake, RoutingConfig::default());
+    let is_heard = |g: &Graph| {
+        let speakers = g.node_by_name("speakers").unwrap().id;
+        g.links_between(player, speakers)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let before = fake.live.get();
+    let calls = || std::mem::take(&mut *fake.calls.lock());
+    calls();
+    let events = router.subscribe();
+    let removed = |events: &flume::Receiver<RouterEvent>| {
+        let gone = RouterEvent::DeviceRemoved(DeckDevice::Desktop);
+        events.try_iter().filter(|event| *event == gone).count()
+    };
+
+    assert_eq!(reconfigure(&router, |c| c.desktop_device = true), []);
+    let link = "link Player test.desktop";
+    assert_eq!(calls(), ["create test.desktop", link, link]);
+    let sink = router.devices()[&DeckDevice::Desktop].node;
+    assert_eq!(reconfigure(&router, |c| c.desktop_device = false), []);
+    let unlink = "unlink Player test.desktop";
+    assert_eq!(calls(), [unlink, unlink]);
+    assert_eq!(removed(&events), 1, "it is not for use any more");
+    assert_eq!(
+        router.resolve(&DeviceRef::Desktop, Direction::Playback),
+        None
+    );
+
+    // Back in time: the same sink.
+    assert_eq!(reconfigure(&router, |c| c.desktop_device = true), []);
+    assert_eq!(calls(), [link, link]);
+    assert_eq!(router.devices()[&DeckDevice::Desktop].node, sink);
+    assert_eq!(reconfigure(&router, |c| c.desktop_device = false), []);
+    assert_eq!(calls(), [unlink, unlink]);
+
+    // Later it goes by itself, without anybody in it.
+    eventually(|| fake.live.get().node(sink).is_none());
+    assert_eq!(calls(), ["remove test.desktop"]);
+    assert_eq!(*fake.paused.lock(), [""; 0]);
+    let after = fake.live.get();
+    assert_eq!(is_heard(&after), is_heard(&before));
+    assert_eq!(after.node(player), before.node(player));
+    assert_eq!(after.defaults, before.defaults);
+    assert_eq!(after.configured_defaults, before.configured_defaults);
+}
+
+/// The pages ask while they are drawn, and are invited to by the message that a device goes.
+#[test]
+fn nobody_waits_for_a_removal_to_see_the_devices() {
+    let fake = Fake::new();
+    let router = Arc::new(start(&fake, RoutingConfig::default()));
+    let kind = DeckDevice::Channel("music".into());
+    let resolved = |router: &Router| router.resolve(&music(), Direction::Playback);
+    assert!(router.devices().contains_key(&kind) && resolved(&router).is_some());
+    let old = resolved(&router).unwrap().serial;
+    let events = router.subscribe();
+    let (open, gate) = flume::unbounded();
+    *fake.gate.lock() = Some(gate);
+
+    // With another name it is made anew.
+    let mut config = router.config();
+    let channel = config.channels.iter_mut().find(|c| c.id == "music");
+    channel.unwrap().name = "Tunes".into();
+    router.set_config(config);
+    let gone = RouterEvent::DeviceRemoved(kind.clone());
+    eventually(|| events.try_iter().any(|event| event == gone));
+    eventually(|| fake.calls("remove test.channel.music") == 1);
+    let (tell, told) = flume::bounded(1);
+    let asked = router.clone();
+    std::thread::spawn(move || {
+        let seen = (asked.devices(), resolved(&asked), asked.config());
+        let _ = tell.send(seen);
+    });
+    let seen = told.recv_timeout(Duration::from_secs(5));
+    let (devices, node, _) = seen.expect("it waits for the removal");
+    assert!(!devices.contains_key(&kind) && node.is_none(), "half gone");
+    assert!(fake.live.get().node_by_serial(old).is_some(), "still there");
+
+    *fake.gate.lock() = None;
+    open.send(()).unwrap();
+    eventually(|| router.devices().contains_key(&kind));
+    assert_ne!(router.devices()[&kind].serial, old);
+}
+
+#[test]
+fn the_end_empties_all_outputs_together_and_in_time() {
+    let fake = Fake::new();
+    let router = start(&fake, RoutingConfig::default());
+    reconfigure(&router, |c| c.desktop_device = true);
+    // One that lingers goes along.
+    reconfigure(&router, |c| c.desktop_device = false);
+    let count = router.devices().len() + 1;
+    assert_eq!(*fake.removals.lock(), [0; 0]);
+    let limit = Duration::from_secs(3);
+    let started = Instant::now();
+    assert_eq!(router.shutdown_within(limit), []);
+    assert_eq!(*fake.removals.lock(), [count]);
+    let deadlines = fake.deadlines.lock();
+    let [Some(first), Some(last), None] = deadlines[..] else {
+        panic!("{deadlines:?}");
+    };
+    assert!(first < last && last <= started + limit + Duration::from_millis(500));
+    assert_eq!(fake.live.get().devices(Direction::Playback).count(), 1);
+}
+
+/// Three applications that play into the headphones, which are not the deck's: one is copied there and
+/// two are moved. The copied one is also heard by the deck's microphone.
+fn with_headphones(fake: &Arc<Fake>) -> (Router, NodeId, [NodeId; 2]) {
+    fake.add("headphones", NodeClass::Sink);
+    let copied = fake.add("Copied", NodeClass::PlaybackStream);
+    let moved = ["Moved 1", "Moved 2"].map(|name| fake.add(name, NodeClass::PlaybackStream));
+    let rule = |name: &str| RoutingRule::playback(name, DeviceRef::Device("headphones".into()));
+    let copy = |rule: RoutingRule| RoutingRule {
+        mode: RouteMode::Copy,
+        ..rule
+    };
+    let config = with_rules(vec![
+        copy(rule("Copied")),
+        copy(RoutingRule::playback("Copied", DeviceRef::Microphone)),
+        rule("Moved 1"),
+        rule("Moved 2"),
+    ]);
+    let router = start(fake, config);
+    let mut devices = fake.device_of(copied);
+    devices.sort();
+    assert_eq!(devices, ["headphones", "speakers", "test.microphone_feed"]);
+    for stream in moved {
+        assert_eq!(fake.device_of(stream), ["headphones"]);
+    }
+    (router, copied, moved)
+}
+
+/// The worker may have used up the first half of the time.
+#[test]
+fn a_late_end_still_undoes_what_would_outlast_it() {
+    let fake = Fake::new();
+    let (router, copied, moved) = with_headphones(&fake);
+    *fake.is_unconfirmed.lock() = true;
+    let now = Instant::now();
+    let errors = router.inner.teardown(now, now + Duration::from_secs(60));
+    // Both sides of the copy are gone, although the first was not confirmed.
+    assert_eq!(fake.device_of(copied), ["speakers"]);
+    assert_eq!(fake.calls("unlink Copied headphones"), 2);
+    for stream in moved {
+        assert_eq!(fake.device_of(stream), ["speakers"]);
+    }
+    // These go with the device.
+    assert_eq!(fake.calls("unlink Copied test.microphone_feed"), 0);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+}
+
+#[test]
+fn an_end_without_any_time_says_what_it_leaves_behind() {
+    let fake = Fake::new();
+    let (router, copied, moved) = with_headphones(&fake);
+    let now = Instant::now();
+    let errors = router.inner.teardown(now, now);
+    let errors: Vec<_> = errors.iter().map(ToString::to_string).collect();
+    for name in ["Copied", "Moved 1", "Moved 2"] {
+        let is_named = |e: &&String| e.contains(&format!("{name} and headphones stay connected"));
+        assert_eq!(errors.iter().filter(is_named).count(), 1, "{errors:?}");
+    }
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert_eq!(fake.device_of(copied).len(), 2);
+    assert_eq!(fake.device_of(moved[0]), ["headphones"]);
+    // The devices go in any case.
+    let left = fake.live.get().devices(Direction::Playback).count();
+    assert_eq!(left, 2, "speakers and headphones");
+}
+
+#[test]
+fn a_sink_goes_only_after_those_who_play_into_it() {
+    let fake = Fake::new();
+    let [ruled, manual, follower] =
+        ["Ruled", "Manual", "Follower"].map(|name| fake.add(name, NodeClass::PlaybackStream));
+    let system = DeviceRef::Channel("system".into());
+    let config = || RoutingConfig {
+        rules: vec![RoutingRule::playback("Ruled", music())],
+        default_sink: Some(system.clone()),
+        auto_capture: true,
+        desktop_device: true,
+        app_devices: vec!["Manual".into()],
+        ..RoutingConfig::default()
+    };
+    let router = start(&fake, config());
+    let game = DeviceRef::Channel("game".into());
+    router.move_stream(manual, Some(&game)).unwrap();
+    assert_eq!(router.reconcile(), []);
+    let is_in = |stream, device: &str| fake.device_of(stream).iter().any(|name| name == device);
+    let devices = [(ruled, "music"), (manual, "game"), (follower, "system")];
+    for (stream, channel) in devices {
+        assert!(is_in(stream, &format!("test.channel.{channel}")));
+    }
+
+    // The channels end one by one, and then with the mixer.
+    reconfigure(&router, |c| {
+        c.channels.retain(|channel| channel.id != "music")
+    });
+    eventually(|| fake.calls("remove test.channel.music") == 1);
+    assert_eq!(*fake.paused.lock(), [""; 0]);
+    reconfigure(&router, |c| c.enabled = false);
+    eventually(|| fake.live.get().devices(Direction::Playback).count() == 1);
+    assert_eq!(*fake.paused.lock(), [""; 0]);
+    for stream in [ruled, manual, follower] {
+        assert_eq!(fake.device_of(stream), ["speakers"]);
+    }
+
+    // And with the program.
+    router.set_config(config());
+    assert_eq!(router.reconcile(), []);
+    router.move_stream(manual, Some(&game)).unwrap();
+    assert!(is_in(ruled, "test.channel.music"));
+    drop(router);
+    assert_eq!(*fake.paused.lock(), [""; 0]);
+    assert_eq!(fake.live.get().devices(Direction::Playback).count(), 1);
 }
 
 #[test]

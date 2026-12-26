@@ -163,6 +163,9 @@ fn unsupported(feature: &str) -> CaptureError {
 #[derive(Debug, Clone)]
 pub struct Capture {
     tokens: TokenStore,
+    /// Kept, because it asks the desktop over one connection for as long as it lives.
+    #[cfg(target_os = "linux")]
+    platform: Arc<NativePlatform>,
     ffmpeg: Locator,
 }
 
@@ -179,8 +182,11 @@ impl std::fmt::Debug for Locator {
 impl Capture {
     /// Remembers the choices made in the system's picker in the state directory of `paths`.
     pub fn new(paths: &Paths) -> Self {
+        let tokens = TokenStore::new(paths);
         Self {
-            tokens: TokenStore::new(paths),
+            #[cfg(target_os = "linux")]
+            platform: Arc::new(NativePlatform::new(tokens.clone())),
+            tokens,
             ffmpeg: Locator(Arc::new(ffmpeg::locate)),
         }
     }
@@ -196,11 +202,11 @@ impl Capture {
         self
     }
 
-    fn platform(&self) -> NativePlatform {
+    fn platform(&self) -> &NativePlatform {
         #[cfg(target_os = "linux")]
-        return NativePlatform::new(self.tokens.clone());
+        return &self.platform;
         #[cfg(not(target_os = "linux"))]
-        NativePlatform
+        &NativePlatform
     }
 
     /// The displays, windows and cameras that can be opened now, and what stands in the way of

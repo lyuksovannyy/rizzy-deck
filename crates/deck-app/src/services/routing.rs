@@ -19,7 +19,6 @@ use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{AudioSettings, Factory, Lifecycle, STOP_LIMIT, sentence};
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector};
-use deck_core::paths::Paths;
 use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
@@ -451,7 +450,7 @@ impl Routing {
     pub(super) fn start(
         &self,
         open: &Factory<Arc<dyn RoutingBackend>>,
-        paths: &Paths,
+        options: RouterOptions,
         lifecycle: &Lifecycle,
     ) {
         self.slot.starting();
@@ -464,7 +463,7 @@ impl Routing {
             self.config(&demand)
         };
         let router = open().and_then(|backend| {
-            Router::start(backend, config, RouterOptions::for_app(paths))
+            Router::start(backend, config, options)
                 .map_err(|error| ServiceError::unavailable(ServiceId::Routing, error))
         });
         let router = match router {
@@ -494,6 +493,7 @@ impl Routing {
             .spawn(move || this.run(&events, &graph, &changes, &ended));
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Routing, STOP_LIMIT, move || {
+            let until = Instant::now() + STOP_LIMIT - STOP_MARGIN;
             drop(quit);
             if let Ok(worker) = worker
                 && worker.join().is_err()
@@ -501,7 +501,7 @@ impl Routing {
                 log::error!("the routing thread panicked");
             }
             if let Some(router) = this.slot.stop() {
-                close(router);
+                close(router, until);
             }
         });
     }
@@ -603,7 +603,7 @@ impl Routing {
         self.graph_changes.subscribe()
     }
 
-    /// The deck's devices that exist now.
+    /// The deck's devices that exist now. Never waits, so the main thread may ask for it.
     pub fn devices(&self) -> Vec<DeckDevice> {
         self.with_router(|router| router.devices().into_keys().collect())
             .unwrap_or_default()
@@ -614,7 +614,7 @@ impl Routing {
         self.events.subscribe()
     }
 
-    /// The device that stands for `device` now.
+    /// The device that stands for `device` now. Never waits, like [`Self::devices`].
     pub fn resolve(&self, device: &DeviceRef, direction: Direction) -> Option<Node> {
         self.with_router(|router| router.resolve(device, direction))
             .ok()
@@ -676,13 +676,17 @@ impl Routing {
     }
 }
 
-/// Removes the devices, once nobody uses the router any more.
-fn close(mut router: Arc<Router>) {
+/// How much earlier than it has to be the router is done.
+const STOP_MARGIN: Duration = Duration::from_millis(700);
+
+/// Removes the devices by this time, once nobody uses the router any more.
+fn close(mut router: Arc<Router>, end: Instant) {
     let until = Instant::now() + Duration::from_secs(2);
     loop {
         match Arc::try_unwrap(router) {
             Ok(router) => {
-                for error in router.shutdown() {
+                let left = end.saturating_duration_since(Instant::now());
+                for error in router.shutdown_within(left) {
                     log::error!("while removing the audio devices: {error}");
                 }
                 return;

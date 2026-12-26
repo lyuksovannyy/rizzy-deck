@@ -150,7 +150,7 @@ impl Inner {
         state.passing.at = opens_at.filter(|_| may_open && !is_open);
 
         let mut wanted: BTreeMap<u64, (NodeId, Option<f32>)> = BTreeMap::new();
-        for (device, existing) in &state.devices {
+        for (device, existing) in state.devices.iter() {
             let is_voiceless = match device {
                 DeckDevice::Microphone => true,
                 DeckDevice::RouteMicrophone(_) => !self.has_voice(device, &graph, config, state),

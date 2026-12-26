@@ -4,6 +4,7 @@ use crate::device::{AggregateSpec, Capabilities, DeviceSpec, VirtualDevice};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, GraphChange, NodeId, PortId};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Something happened to the audio graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +70,21 @@ pub trait RoutingBackend: Send + Sync {
 
     /// Removes a device this process created. Succeeds if it is already gone.
     fn remove_device(&self, device: &VirtualDevice) -> Result<()>;
+
+    /// Removes several devices this process created, in this order, and returns what became of each.
+    /// Where something has to be waited for, that is once for all of them.
+    fn remove_devices(&self, devices: &[VirtualDevice]) -> Vec<Result<()>> {
+        let results = devices.iter().map(|device| self.remove_device(device));
+        results.collect()
+    }
+
+    /// No call waits for the audio system beyond this time from now on, also one that is waiting
+    /// already: what is not confirmed by then is an error, although it may still come true. `None`
+    /// lets calls take their time again. For the end of the program; systems whose calls are short
+    /// anyway ignore it.
+    fn set_deadline(&self, at: Option<Instant>) {
+        let _ = at;
+    }
 
     /// Removes the devices a crashed run left behind and returns their names.
     fn reclaim_stale(&self) -> Result<Vec<String>>;
