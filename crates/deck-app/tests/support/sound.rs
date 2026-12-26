@@ -222,7 +222,7 @@ pub fn fill_mixer(services: &Services) -> Result<(), Box<dyn std::error::Error>>
     // The service adds its channels a moment after the start.
     let mixer = loop {
         let mixer = services.audio.mixer()?;
-        if mixer.config().channels.len() >= 8 {
+        if mixer.config().channels.len() >= 7 {
             break mixer;
         }
         if Instant::now() > until {

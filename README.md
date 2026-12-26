@@ -83,8 +83,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   paused, limited, or kept in memory only.
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
-  from hearing them. In the Mixer, "Soundboard (Me)" is what you hear, and "Soundboard (Microphone)" what calls
-  hear.
+  from hearing them. Its volumes for you and for others come before its channel in the Mixer, where the
+  soundboard has two faders like everything else.
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your

@@ -87,7 +87,9 @@ fn replace_commands(value: &mut Value) -> bool {
 }
 
 /// What the application calls something now that it has named itself, such as the channel
-/// "Soundboard (Microphone)", which was "(Stream)" before the microphone had a mix of its own. A name that the user gave is returned as it is.
+/// "Soundboard (Microphone)", which was "(Stream)" before the microphone had a mix of its own. A name that
+/// the user gave is returned as it is. The mixer has one channel for the soundboard by now; recordings,
+/// shortcuts and macros still say these.
 pub fn current_title(title: &str) -> &str {
     match title {
         "Soundpad" => "Soundboard",

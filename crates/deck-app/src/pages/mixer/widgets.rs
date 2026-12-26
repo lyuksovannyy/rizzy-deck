@@ -22,6 +22,7 @@ pub struct IconToggle {
     id: ElementId,
     icon: SharedString,
     label: SharedString,
+    name: Option<SharedString>,
     hint: Option<SharedString>,
     count: Option<usize>,
     on: Option<bool>,
@@ -47,6 +48,7 @@ impl IconToggle {
             id: id.into(),
             icon: icon.into(),
             label: label.into(),
+            name: None,
             hint: None,
             count: None,
             on: None,
@@ -57,6 +59,12 @@ impl IconToggle {
             disabled: false,
             on_click: None,
         }
+    }
+
+    /// Its name for assistive technology, where the label says how it stands. [`Self::on`] tells that.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// The key that does the same, for the tooltip.
@@ -123,16 +131,12 @@ impl IconToggle {
         self
     }
 
+    /// What it does, with the key that does the same.
     fn tooltip(&self) -> SharedString {
-        with_key(self.label.clone(), self.hint.clone())
-    }
-}
-
-/// What a control does, with the key that does the same.
-pub fn with_key(text: SharedString, key: Option<SharedString>) -> SharedString {
-    match key {
-        Some(key) => format!("{text}  ({key})").into(),
-        None => text,
+        match &self.hint {
+            Some(key) => format!("{}  ({key})", self.label).into(),
+            None => self.label.clone(),
+        }
     }
 }
 
@@ -166,7 +170,7 @@ impl RenderOnce for IconToggle {
         div()
             .id(self.id)
             .role(Role::Button)
-            .aria_label(self.label)
+            .aria_label(self.name.unwrap_or(self.label))
             .aria_disabled(self.disabled)
             .when_some(self.on, |this, on| this.aria_toggled(on.into()))
             .test_support()
@@ -549,20 +553,19 @@ mod tests {
         let tooltips = |cx: &mut TestAppContext| {
             cx.update(|cx| {
                 let button = IconToggle::new("move", "arrow-left", "Move").builtin_key(key, cx);
-                let switch = with_key("Move".into(), key.hint(cx).map(Into::into));
-                [button.tooltip(), switch].map(String::from)
+                String::from(button.tooltip())
             })
         };
-        assert_eq!(tooltips(cx), [named.clone(), named.clone()]);
+        assert_eq!(tooltips(cx), named);
 
         let shortcuts = app.services.shortcuts.clone();
         let owner = shortcuts.owner("test");
         owner.register("one", shortcut, "Something else").unwrap();
         settle(cx, "the shortcut", |_| shortcuts.is_in_force(shortcut));
-        assert_eq!(tooltips(cx), ["Move", "Move"]);
+        assert_eq!(tooltips(cx), "Move");
         owner.unregister("one");
         settle(cx, "the keys", |_| !shortcuts.is_in_force(shortcut));
-        assert_eq!(tooltips(cx), [named.clone(), named]);
+        assert_eq!(tooltips(cx), named);
     }
 
     /// Written there, a key would stay in the tooltip when a shortcut has it.
@@ -570,10 +573,15 @@ mod tests {
     fn a_strip_takes_the_keys_of_its_tooltips_from_the_list() {
         let source = include_str!("strip.rs");
         let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
-        for key in ["MUTE_MONITOR", "MUTE_STREAM", "LINK_FADERS", "SOLO_CHANNEL"] {
+        for key in [
+            "MUTE_MONITOR",
+            "MUTE_STREAM",
+            "TOGGLE_MICROPHONE",
+            "LINK_FADERS",
+            "SOLO_CHANNEL",
+        ] {
             assert!(source.matches(key).count() >= 2, "{key} works and is named");
         }
-        assert!(source.contains("TOGGLE_MICROPHONE.hint(cx)"));
         for own in [".key(", "  ("] {
             let line = (source.lines()).find(|line| line.trim_start().contains(own));
             assert_eq!(line, None, "a key is written there");

@@ -4,8 +4,8 @@
 use deck_audio::{
     AudioEngine, AudioError, Backend, CaptureSink, ChannelConfig, DeviceId, DeviceInfo, DeviceList,
     DeviceSelection, Direction, Endpoint, EngineConfig, MixId, MixerHandle, OfflineMixer,
-    OpenStream, PlaybackFeed, Processor, PushSpec, SoloScope, SourceConfig, StreamRequest,
-    StreamState, TapPoint,
+    OpenStream, PlaybackFeed, Processor, PushSpec, SPLIT_KEY, Side, SoloScope, SourceConfig,
+    StreamRequest, StreamState, TapPoint,
 };
 use deck_core::media::{AudioFormat, MediaClock};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -120,8 +120,10 @@ fn mixing_never_allocates_or_frees() {
         PushSpec::fed(AudioFormat::STEREO_48K),
     ] {
         let id = handle
-            .add_channel(ChannelConfig::new("", SourceConfig::push("x")))
+            .add_channel(ChannelConfig::new("", SourceConfig::push(SPLIT_KEY)))
             .unwrap();
+        let halve = Some(Box::new(Halve) as Box<dyn Processor>);
+        handle.set_side_processor(id, Side::Others, halve).unwrap();
         producers.push((id, handle.push_source(id, spec).unwrap()));
     }
     let taps = [

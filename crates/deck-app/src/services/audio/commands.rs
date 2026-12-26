@@ -14,13 +14,17 @@
 //! | `mixer.set_solo` | `channel`, `solo` | Listens to a channel alone, or switches without `solo` |
 //! | `mixer.set_effects` | `channel` or `mix`, `on` | The effects, or switches them without `on` |
 //!
+//! The soundboard is one channel with two sides. Its `<id>` is `soundboard`: the numbers of the two
+//! channels it had before still work, as do their names, and are each about its own side.
+//!
 //! The commands of the channels follow the mixer: [`Commands::sync`] is called when it changed.
 
 use super::{Audio, AudioServiceError, ChainTarget};
 use crate::services::notify::{Level, Notice, Notifier};
 use deck_audio::gain::{MAX_DB, MIN_DB};
-use deck_audio::{ChannelId, MixId, MixerConfig, MixerHandle};
+use deck_audio::{ChannelConfig, ChannelId, MixId, MixerConfig, MixerHandle, SPLIT_KEY, Side};
 use deck_core::command::{Command, CommandError, CommandId, CommandRegistry, Invocation, category};
+use deck_core::renamed;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -54,13 +58,15 @@ enum Name {
 enum Place {
     /// All of a channel, or its part in one mix.
     Channel(ChannelId, Option<MixId>),
+    /// One side of the soundboard, or its part in one mix: what was a channel before.
+    Side(ChannelId, Side, Option<MixId>),
     Mix(MixId),
 }
 
 impl Place {
     fn target(self) -> ChainTarget {
         match self {
-            Self::Channel(id, _) => ChainTarget::Channel(id),
+            Self::Channel(id, _) | Self::Side(id, ..) => ChainTarget::Channel(id),
             Self::Mix(mix) => ChainTarget::Mix(mix),
         }
     }
@@ -212,7 +218,7 @@ fn wanted(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
             .with_icon(icon)
             // A channel may be called like something else, such as the microphone.
             .with_subtitle(match place {
-                Place::Channel(..) => "Mixer channel",
+                Place::Channel(..) | Place::Side(..) => "Mixer channel",
                 Place::Mix(_) => "",
             })
             .with_keywords(words.iter().copied());
@@ -266,11 +272,11 @@ fn wanted(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
         common(&id, &format!("the {name} Mix"), Place::Mix(mix));
     }
     for channel in &config.channels {
-        let id = format!("mixer.channel.{}", channel.id);
+        let id = command_id(channel);
         common(&id, &channel.name, Place::Channel(channel.id, None));
     }
     for channel in &config.channels {
-        let id = format!("mixer.channel.{}", channel.id);
+        let id = command_id(channel);
         let name = &channel.name;
         for mix in MixId::ALL {
             let mix_name = mix_name(mix);
@@ -289,6 +295,60 @@ fn wanted(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
             Place::Channel(channel.id, None),
             Change::Solo(None),
         );
+    }
+    all.extend(former(config));
+    all
+}
+
+/// What the ids of the commands of a channel start with.
+fn command_id(channel: &ChannelConfig) -> String {
+    match channel.source.is_split() {
+        // Its number stands for one of its sides, see `former`.
+        true => format!("mixer.channel.{SPLIT_KEY}"),
+        false => format!("mixer.channel.{}", channel.id),
+    }
+}
+
+/// The commands of the two channels that are one now, for what still runs them. Each does what it did,
+/// to its own side.
+fn former(config: &MixerConfig) -> Vec<(Command, Place, Change)> {
+    let mut all = Vec::new();
+    for channel in &config.channels {
+        let Some(user) = channel.joined else {
+            continue;
+        };
+        for (id, side) in [(user, Side::User), (channel.id, Side::Others)] {
+            let name = match side {
+                Side::User => format!("{} for You", channel.name),
+                Side::Others => format!("{} for Others", channel.name),
+            };
+            let whole = Place::Side(channel.id, side, None);
+            let mut add = |action: String, title: &str, place, change| {
+                let id = format!("mixer.channel.{id}.{action}");
+                let command = Command::new(id, format!("{title} {name}"))
+                    .with_category(category::MIXER)
+                    .with_icon("volume-2")
+                    .with_subtitle("Mixer channel")
+                    .as_former();
+                all.push((command, place, change));
+            };
+            for (action, title, change) in [
+                ("toggle_mute", "Mute or Unmute", Change::Mute(None)),
+                ("mute", "Mute", Change::Mute(Some(true))),
+                ("unmute", "Unmute", Change::Mute(Some(false))),
+                ("volume_up", "Turn Up", Change::VolumeBy(STEP_DB)),
+                ("volume_down", "Turn Down", Change::VolumeBy(-STEP_DB)),
+                ("toggle_solo", "Solo", Change::Solo(None)),
+                ("toggle_effects", "Toggle Effects on", Change::Effects(None)),
+            ] {
+                add(action.to_owned(), title, whole, change);
+            }
+            for mix in side.mixes() {
+                let action = format!("toggle_mute.{}", mix_name(mix).to_lowercase());
+                let place = Place::Side(channel.id, side, Some(mix));
+                add(action, "Mute or Unmute", place, Change::Mute(None));
+            }
+        }
     }
     all
 }
@@ -309,12 +369,52 @@ fn place(args: &Args, config: &MixerConfig) -> Result<Place, String> {
         Name::Text(text) => name.to_lowercase() == text.to_lowercase(),
     };
     let channels = &config.channels;
-    let found = (channels.iter().find(|channel| is_id(channel.id)))
-        .or_else(|| channels.iter().find(|channel| is_name(&channel.name)));
-    match (found, wanted) {
-        (Some(channel), _) => Ok(Place::Channel(channel.id, args.mix)),
-        (None, Name::Id(id)) => Err(format!("there is no channel {id}")),
-        (None, Name::Text(text)) => Err(format!("there is no channel \"{text}\"")),
+    // A name that one side had means that side, also where the whole channel has it now.
+    let others = || channels.iter().filter(|channel| channel.joined.is_none());
+    let found = (others().find(|channel| is_id(channel.id)))
+        .or_else(|| others().find(|channel| is_name(&channel.name)));
+    if let Some(channel) = found {
+        return Ok(Place::Channel(channel.id, args.mix));
+    }
+    let current = channels.iter().find(|channel| is_name(&channel.name));
+    let current = current.map(|channel| Place::Channel(channel.id, args.mix));
+    let former = channels.iter().find_map(|channel| {
+        let user = channel.joined?;
+        let is_side = |side: &Side| {
+            let (id, title) = match side {
+                Side::User => (user, "Soundboard (Me)"),
+                Side::Others => (channel.id, "Soundboard (Microphone)"),
+            };
+            let is_title = || match wanted {
+                Name::Id(_) => false,
+                Name::Text(text) => {
+                    renamed::current_title(text).to_lowercase() == title.to_lowercase()
+                }
+            };
+            let given = channel.former_names.get(side);
+            is_id(id) || given.is_some_and(|name| is_name(name)) || is_title()
+        };
+        let side = Side::ALL.into_iter().find(is_side)?;
+        Some((channel.id, side))
+    });
+    match (former, args.mix) {
+        (Some((id, side)), mix) if mix.is_none_or(|mix| mix.side() == side) => {
+            Ok(Place::Side(id, side, mix))
+        }
+        // It is not in this mix, which can only be about the channel as it is now.
+        (_, _) if let Some(current) = current => Ok(current),
+        (Some((_, side)), Some(mix)) => Err(format!(
+            "what {} of this channel is not in the {} mix",
+            match side {
+                Side::User => "you hear",
+                Side::Others => "others hear",
+            },
+            mix_name(mix)
+        )),
+        _ => Err(match wanted {
+            Name::Id(id) => format!("there is no channel {id}"),
+            Name::Text(text) => format!("there is no channel \"{text}\""),
+        }),
     }
 }
 
@@ -337,7 +437,7 @@ fn apply(audio: &Audio, place: Place, change: Change) -> Result<Option<String>, 
     let config = mixer.config();
     let name = match place {
         Place::Mix(mix) => format!("{} mix", mix_name(mix)),
-        Place::Channel(id, _) => {
+        Place::Channel(id, _) | Place::Side(id, ..) => {
             let channel = config.channel(id);
             let channel = channel.ok_or(deck_audio::AudioError::UnknownChannel(id))?;
             channel.name.clone()
@@ -349,20 +449,30 @@ fn apply(audio: &Audio, place: Place, change: Change) -> Result<Option<String>, 
             let muted = muted.unwrap_or_else(|| !is_muted(&config, place));
             match place {
                 Place::Mix(mix) => mixer.set_mix_muted(mix, muted)?,
+                Place::Side(id, side, None) => Audio::mute_side(&mixer, id, side, muted)?,
                 Place::Channel(id, None) if !muted => Audio::unmute_channel(&mixer, id)?,
                 Place::Channel(id, None) => mixer.set_muted(id, true)?,
-                Place::Channel(id, Some(mix)) => mixer.set_send_muted(id, mix, muted)?,
+                Place::Channel(id, Some(mix)) | Place::Side(id, _, Some(mix)) => match muted {
+                    true => mixer.set_send_muted(id, mix, true)?,
+                    false => Audio::let_into(&mixer, id, mix)?,
+                },
             }
             let state = if muted { "muted" } else { "on" };
             Some(match place {
-                Place::Channel(_, Some(mix)) => {
+                Place::Channel(_, Some(mix)) | Place::Side(_, _, Some(mix)) => {
                     format!("{name} {state} in the {} mix", mix_name(mix))
+                }
+                Place::Side(_, Side::User, None) => format!("{name} {state} for you"),
+                Place::Side(_, Side::Others, None) => format!("{name} {state} for others"),
+                // It may be back for the user alone.
+                Place::Channel(id, None) if !muted && is_only_for_user(&mixer, id) => {
+                    format!("{name} on for you")
                 }
                 _ => format!("{name} {state}"),
             })
         }
         Change::Solo(solo) => {
-            let Place::Channel(id, _) = place else {
+            let (Place::Channel(id, _) | Place::Side(id, ..)) = place else {
                 return Ok(None);
             };
             let is_solo = config.channel(id).is_some_and(|channel| channel.solo);
@@ -393,11 +503,24 @@ fn is_muted(config: &MixerConfig, place: Place) -> bool {
     match place {
         Place::Mix(mix) => config.mix(mix).muted,
         Place::Channel(id, mix) => config.channel(id).is_some_and(|channel| match mix {
-            Some(mix) => channel.send(mix).muted,
+            Some(mix) => channel.muted || channel.send(mix).muted,
             // As the mixer shows it: one that is in no mix is muted as well.
             None => channel.muted || MixId::ALL.iter().all(|mix| channel.send(*mix).muted),
         }),
+        Place::Side(id, _, Some(mix)) => is_muted(config, Place::Channel(id, Some(mix))),
+        Place::Side(id, side, None) => config
+            .channel(id)
+            .is_some_and(|c| c.muted || side.mixes().all(|mix| c.send(mix).muted)),
     }
+}
+
+/// Whether nobody but the user hears a channel that has another sound for the others.
+fn is_only_for_user(mixer: &MixerHandle, id: ChannelId) -> bool {
+    let is_out = |channel: ChannelConfig| Side::Others.mixes().all(|mix| channel.send(mix).muted);
+    let channel = mixer
+        .channel(id)
+        .filter(|channel| channel.source.is_split());
+    channel.is_some_and(is_out)
 }
 
 /// Moves the fader, or both of a channel. Where they are linked, the mixer moves the second.
@@ -422,6 +545,19 @@ fn move_fader(
                 mixer.set_fader(id, mix, to(channel.send(mix).gain_db))?;
             }
             Ok(())
+        }
+        Place::Side(id, side, _) => {
+            let channel = config.channel(id);
+            let channel = channel.ok_or(deck_audio::AudioError::UnknownChannel(id))?;
+            let mix = match side {
+                Side::User => MixId::Monitor,
+                Side::Others => MixId::Stream,
+            };
+            // The faders were never linked across the two channels.
+            mixer.set_linked(id, false)?;
+            let result = mixer.set_fader(id, mix, to(channel.send(mix).gain_db));
+            mixer.set_linked(id, channel.linked)?;
+            result
         }
     }
 }
@@ -467,6 +603,82 @@ mod tests {
             titles["mixer.mix.monitor.volume_up"],
             "Turn the Monitor Mix Up"
         );
+    }
+
+    #[test]
+    fn names_from_before_mean_one_side_of_the_soundboard() {
+        let soundboard = |name: &str, former: &[(Side, &str)]| ChannelConfig {
+            id: ChannelId(3),
+            joined: Some(ChannelId(2)),
+            former_names: (former.iter())
+                .map(|(side, name)| (*side, (*name).to_owned()))
+                .collect(),
+            ..ChannelConfig::new(name, SourceConfig::push(SPLIT_KEY))
+        };
+        let find = |channel: &ChannelConfig, args: Value| {
+            let mut config = config();
+            config.channels = vec![channel.clone(), config.channels.remove(1)];
+            let args = Invocation::with_args("x", args).parse_args::<Args>();
+            place(&args.unwrap(), &config)
+        };
+        let side = |side, mix| Ok(Place::Side(ChannelId(3), side, mix));
+        let whole = |mix| Ok(Place::Channel(ChannelId(3), mix));
+        let (user, others) = (Side::User, Side::Others);
+
+        let own = soundboard("Soundboard", &[]);
+        assert_eq!(find(&own, json!({"channel": "soundboard"})), whole(None));
+        for name in [
+            json!(2),
+            json!("2"),
+            json!("Soundboard (Me)"),
+            json!("Soundpad (Monitor)"),
+        ] {
+            assert_eq!(
+                find(&own, json!({ "channel": name })),
+                side(user, None),
+                "{name}"
+            );
+            assert!(find(&own, json!({ "channel": name, "mix": "stream" })).is_err());
+        }
+        for name in [json!("Soundboard (Microphone)"), json!("Soundpad (Stream)")] {
+            assert_eq!(
+                find(&own, json!({ "channel": name })),
+                side(others, None),
+                "{name}"
+            );
+            assert!(find(&own, json!({ "channel": name, "mix": "monitor" })).is_err());
+        }
+        // Another channel is called "3", which is no number.
+        assert_eq!(
+            find(&own, json!({"channel": 3, "mix": "microphone"})),
+            side(others, Some(MixId::Microphone))
+        );
+
+        let named = soundboard("For calls", &[(user, "Horns"), (others, "For calls")]);
+        assert_eq!(find(&named, json!({"channel": "horns"})), side(user, None));
+        assert_eq!(
+            find(&named, json!({"channel": "For calls"})),
+            side(others, None)
+        );
+        assert_eq!(
+            find(&named, json!({"channel": "For calls", "mix": "monitor"})),
+            whole(Some(MixId::Monitor))
+        );
+        // The strip took the name of the user's side.
+        let horns = soundboard("Horns", &[(user, "Horns")]);
+        assert_eq!(find(&horns, json!({"channel": "Horns"})), side(user, None));
+        assert_eq!(
+            find(&horns, json!({"channel": "Horns", "mix": "stream"})),
+            whole(Some(MixId::Stream))
+        );
+
+        // A new one never was anything else.
+        let new = ChannelConfig {
+            joined: None,
+            ..own
+        };
+        assert_eq!(find(&new, json!({"channel": 3})), whole(None));
+        assert!(find(&new, json!({"channel": "Soundboard (Me)"})).is_err());
     }
 
     #[test]
