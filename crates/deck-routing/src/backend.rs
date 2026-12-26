@@ -112,6 +112,17 @@ pub trait RoutingBackend: Send + Sync {
     /// Mutes or unmutes a device or stream.
     fn set_mute(&self, node: NodeId, muted: bool) -> Result<()>;
 
+    /// Lets sound through a virtual microphone of this process although it is muted, with a level that
+    /// is 1.0 for 100 percent. It stays marked as muted, for the desktop and for applications. `None`
+    /// makes the mark count again. Without a mute, either way sounds the same at that level.
+    fn set_sounds_through_mute(&self, device: NodeId, level: Option<f32>) -> Result<()> {
+        let _ = (device, level);
+        Err(RoutingError::unsupported(
+            "sounds while the microphone is muted",
+            "mute your microphone in Rizzy Deck instead of the virtual one",
+        ))
+    }
+
     /// Sets the default device by [`Node::name`](crate::Node::name). `None` lets the system pick,
     /// if [`Graph::configured_defaults`] can be `None` on this system.
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()>;

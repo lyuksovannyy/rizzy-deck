@@ -30,6 +30,10 @@
 //! two are muted together: a real one that is muted mutes the deck's when it is inherited, and from
 //! then on the real one follows ([`Inner::carry_mute`]). It is then right at any time to go back to
 //! the real one, also after a crash.
+//!
+//! While a mute silences only the voice (see [`super::mute`]), the deck's follows the real one as well,
+//! which may have a mute button, and the desktop shows the truth. Otherwise that would silence the
+//! sounds, too.
 
 use super::failure::is_timeout;
 use super::resolve::own_node;
@@ -165,6 +169,10 @@ struct Mute {
     /// The graph shows it.
     is_shown: bool,
     set_at: Instant,
+    /// Whether the inherited one was muted at the last look.
+    theirs: bool,
+    /// When the router has muted that one.
+    forced: Option<Instant>,
 }
 
 impl Takeover {
@@ -674,16 +682,24 @@ impl Inner {
         let Some(theirs) = real.volume.map(|volume| volume.muted) else {
             return true;
         };
+        let mirrors = self.lets_sounds_through(config, state);
         let known = state.takeover.mute.as_mut();
         let known = known.filter(|mute| mute.ours == ours.serial && mute.real == real.name);
         let muted = match known {
             Some(mute) if mute.muted == now => {
                 mute.is_shown = true;
-                // The real one may be muted by itself, with a switch it has. That stays.
-                return true;
+                // A microphone that does not stay muted has not been unmuted by the user.
+                let is_answer = !theirs && mute.forced.is_some_and(|at| at.elapsed() < SHOWN);
+                if !mirrors || mute.theirs == theirs || is_answer {
+                    // The real one may be muted by itself, with a switch it has. That stays.
+                    mute.theirs = theirs;
+                    return true;
+                }
+                theirs
             }
             Some(mute) if !mute.is_shown && mute.set_at.elapsed() < SHOWN => return true,
-            Some(_) => now,
+            // Whoever is muted at the same time stays so.
+            Some(mute) => now || (mirrors && theirs && !mute.theirs),
             None => now || theirs,
         };
         if state.failed.get(MUTE).is_some_and(Failure::blocks) {
@@ -702,12 +718,15 @@ impl Inner {
             }
         }
         state.failed.remove(MUTE);
+        let forced = (muted && !theirs).then(Instant::now);
         state.takeover.mute = Some(Mute {
             ours: ours.serial,
             real: real.name.clone(),
             muted,
             is_shown: now == muted,
             set_at: Instant::now(),
+            theirs: muted,
+            forced,
         });
         true
     }

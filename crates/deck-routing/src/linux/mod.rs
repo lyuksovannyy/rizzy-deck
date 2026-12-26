@@ -34,7 +34,7 @@ mod dump;
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
 use crate::device::{Capabilities, DeviceSpec, VirtualDevice};
 use crate::error::{Result, RoutingError};
-use crate::graph::{Direction, Graph, Node, NodeId, PortId};
+use crate::graph::{Direction, Graph, Node, NodeId, PortId, level_to_linear};
 use crate::live::LiveGraph;
 use crate::ownership::{OwnerTag, stale_devices};
 use dump::{OWNER_KEY, Objects};
@@ -215,6 +215,8 @@ impl RoutingBackend for PipeWire {
             device_volume: volume,
             set_defaults: true,
             live_events: true,
+            // With the same tools as the devices themselves.
+            sounds_through_mute: true,
             max_device_level: MAX_LEVEL,
             max_stream_level: MAX_LEVEL,
             notes,
@@ -435,6 +437,36 @@ impl RoutingBackend for PipeWire {
         })
     }
 
+    /// What a null source gives to applications are its monitor ports. They have a volume and a mute of
+    /// their own, and those that everybody sees and changes are applied to them only because of
+    /// `monitor.channel-volumes`, which a running device takes as well.
+    fn set_sounds_through_mute(&self, node: NodeId, level: Option<f32>) -> Result<()> {
+        let node = self.node(node)?;
+        if node.owner.as_ref() != Some(&self.owner) {
+            let label = node.label();
+            return Err(RoutingError::Invalid(format!("{label} is not ours")));
+        }
+        let gain = level.map_or(1.0, level_to_linear);
+        let props = json!({
+            "monitorVolumes": [gain, gain],
+            "params": ["monitor.channel-volumes", level.is_none()],
+        });
+        let id = node.id.to_string();
+        command::run("pw-cli", &["set-param", &id, "Props", &props.to_string()])?;
+        // The tool does not say whether the device took it.
+        let deadline = std::time::Instant::now() + APPLY_TIMEOUT;
+        while follows_mute(&command::run("pw-dump", &[&id])?) != Some(level.is_none()) {
+            if std::time::Instant::now() > deadline {
+                let label = node.label();
+                return Err(RoutingError::NotApplied(format!(
+                    "{label} did not take it that sounds go through its mute"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<()> {
         let key = match direction {
             Direction::Playback => "default.configured.audio.sink",
@@ -470,6 +502,21 @@ impl Drop for PipeWire {
             let _ = monitor.join();
         }
     }
+}
+
+/// Whether the mute of a device counts for what applications record from it, by what `pw-dump` says
+/// about the device.
+fn follows_mute(dump: &[u8]) -> Option<bool> {
+    let objects: Value = serde_json::from_slice(dump).ok()?;
+    let mut objects = objects.as_array()?.iter();
+    objects.find_map(|object| {
+        let props = object["info"]["params"]["Props"].as_array()?;
+        let mut params = props.iter().filter_map(|props| props["params"].as_array());
+        params.find_map(|params| {
+            let at = params.iter().position(|p| p == "monitor.channel-volumes")?;
+            params.get(at + 1)?.as_bool()
+        })
+    })
 }
 
 /// The properties of a virtual device for `pw-cli create-node`. JSON is a subset of the format that
@@ -576,6 +623,21 @@ fn watch_once(shared: &Shared, connected: &mut bool) -> std::result::Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whether_a_mute_counts() {
+        let dump = |params: Value| {
+            let props = json!([{ "mute": true }, { "params": params }]);
+            json!([{ "id": 7, "info": { "params": { "Props": props } } }]).to_string()
+        };
+        let known = |follows: bool| {
+            let params = json!(["a", 1.5, "monitor.channel-volumes", follows, "b", false]);
+            follows_mute(dump(params).as_bytes())
+        };
+        assert_eq!((known(true), known(false)), (Some(true), Some(false)));
+        assert_eq!(follows_mute(dump(json!(["a", true])).as_bytes()), None);
+        assert_eq!(follows_mute(b"[]"), None);
+    }
 
     #[test]
     fn device_properties() {

@@ -24,6 +24,8 @@ struct Fake {
     recorded: Mutex<Vec<String>>,
     /// How often the router has left the deck's microphone with sound that comes back to it.
     echoes: Mutex<usize>,
+    /// The muted devices that let sound through, with their levels.
+    passing: Mutex<HashMap<NodeId, f32>>,
 }
 
 /// Marks a link that no session manager made.
@@ -59,6 +61,7 @@ impl Fake {
             refused_defaults: Mutex::default(),
             recorded: Mutex::default(),
             echoes: Mutex::default(),
+            passing: Mutex::default(),
         };
         fake.boot();
         Arc::new(fake)
@@ -361,7 +364,16 @@ impl RoutingBackend for Fake {
         });
         Ok(())
     }
+    fn set_sounds_through_mute(&self, node: NodeId, level: Option<f32>) -> Result<()> {
+        self.call(format!("sounds through mute {node} {level:?}"));
+        match level {
+            Some(level) => self.passing.lock().insert(node, level),
+            None => self.passing.lock().remove(&node),
+        };
+        Ok(())
+    }
     fn set_mute(&self, node: NodeId, muted: bool) -> Result<()> {
+        self.call(format!("mute {node} {muted}"));
         self.change(|g| {
             g.nodes
                 .get_mut(&node)
@@ -1263,6 +1275,8 @@ fn private_sinks_serve_the_channels_and_cables_the_rest() {
 }
 
 mod microphone;
+// Muting the user and not the sounds.
+mod mute;
 
 mod routes;
 

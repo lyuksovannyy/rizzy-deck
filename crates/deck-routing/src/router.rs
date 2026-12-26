@@ -2,10 +2,12 @@
 
 mod failure;
 mod microphone;
+mod mute;
 mod resolve;
 mod routes;
 
 pub use microphone::{DirectRecorder, MicrophoneState, RealMicrophone, SystemMicrophone};
+pub use mute::MicrophoneMute;
 
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend};
 use crate::config::{DeckDevice, RoutingConfig};
@@ -20,6 +22,7 @@ use deck_core::fs::Loaded;
 use deck_core::paths::Paths;
 use failure::{Failure, is_temporary, is_timeout};
 use microphone::Takeover;
+use mute::Passing;
 use parking_lot::Mutex;
 use resolve::{device_key, own_node, resolve, unresolved, with_setting};
 use routes::{Seen, Work, has_device, route_moves};
@@ -112,6 +115,8 @@ pub enum RouterEvent {
     RoutesChanged,
     /// [`Router::system_microphone`] is different now.
     SystemMicrophone(SystemMicrophone),
+    /// [`Router::microphone_mute`] is different now.
+    MicrophoneMute(MicrophoneMute),
 }
 
 /// Creates the deck's devices, applies the rules to streams as they appear, and puts everything
@@ -156,6 +161,10 @@ struct Inner {
     retry: AtomicBool,
     /// As it was reported last. A lock of its own, so that asking does not wait for the work.
     microphone: Mutex<SystemMicrophone>,
+    /// The same.
+    mute: Mutex<MicrophoneMute>,
+    /// Since when the voice is out of the microphone mix.
+    held: Mutex<Option<Instant>>,
 }
 
 #[derive(Default)]
@@ -182,6 +191,7 @@ struct State {
     defaults: SavedDefaults,
     routes: Work,
     takeover: Takeover,
+    passing: Passing,
     /// The input through which the deck's microphone would hear itself, and since when.
     echo: Option<(String, Instant)>,
 }
@@ -326,6 +336,8 @@ impl Router {
             stop: AtomicBool::new(false),
             retry: AtomicBool::new(false),
             microphone: Mutex::default(),
+            mute: Mutex::default(),
+            held: Mutex::default(),
         });
         let worker = {
             let inner = inner.clone();
@@ -423,6 +435,32 @@ impl Router {
     /// stands for. Returns at once.
     pub fn system_microphone(&self) -> SystemMicrophone {
         self.inner.microphone.lock().clone()
+    }
+
+    /// Whether the user is muted, and whether sounds still get through the deck's microphone. Returns at
+    /// once.
+    pub fn microphone_mute(&self) -> MicrophoneMute {
+        *self.inner.mute.lock()
+    }
+
+    /// Whoever plays into the deck's microphone says whether the voice is kept out of that. Only then
+    /// does a muted microphone let the other sounds through. Returns at once.
+    pub fn hold_voice(&self, is_held: bool) {
+        let mut held = self.inner.held.lock();
+        match is_held {
+            true if held.is_some() => return,
+            true => *held = Some(Instant::now()),
+            false => *held = None,
+        }
+        drop(held);
+        self.inner.wake();
+    }
+
+    /// Mutes or unmutes the user, or switches that with `None`, and returns whether the user is muted
+    /// now. This is the mute of the default microphone. Where that would silence the sounds as well,
+    /// although [`RoutingConfig::sounds_while_muted`] is on, it is the one of the real microphone.
+    pub fn mute_microphone(&self, muted: Option<bool>) -> Result<bool> {
+        self.inner.mute_user(muted)
     }
 
     /// The virtual devices that exist.
@@ -529,6 +567,7 @@ impl Inner {
                 state.routes = Work::default();
                 state.check_defaults = true;
                 state.takeover.lose();
+                state.passing = Passing::default();
                 state.echo = None;
             }
             if again {
@@ -546,8 +585,9 @@ impl Inner {
         }
         let takeover = state.takeover.wake_at();
         let echo = state.echo_at();
+        let passing = state.passing.wake_at();
         let failures = state.failures().filter_map(|f| f.retry_at());
-        failures.chain(takeover).chain(echo).min()
+        failures.chain(takeover).chain(echo).chain(passing).min()
     }
 
     fn reconcile(&self) -> Vec<RoutingError> {
@@ -592,6 +632,7 @@ impl Inner {
         // it goes on.
         let finished = self.sync_devices(&config, state)
             && self.sync_defaults(&config, state)
+            && self.sync_mute(&config, state)
             && self.sync_routes(&config, state, &mut errors);
         state.unfinished = !finished && !self.is_stopping();
         if finished {
