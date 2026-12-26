@@ -12,7 +12,7 @@ use crate::services::{Playback, PlaybackError, PreviewTask};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::icon;
 use deck_recorder::takes::{Layout, PREVIEW_STEP, Preview, StageSize, layout};
-use deck_recorder::{Manifest, RecorderError};
+use deck_recorder::{Manifest, RecorderError, TrackKind};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -94,6 +94,11 @@ pub struct MovingPreview {
     steps: u32,
 }
 
+fn has_video(manifest: &Manifest) -> bool {
+    let is_video = |kind| matches!(kind, TrackKind::StreamVideo | TrackKind::CameraVideo);
+    manifest.program.is_some() || manifest.tracks.iter().any(|track| is_video(track.kind))
+}
+
 fn cells(preview: Preview) -> Vec<Cell> {
     let cells = preview.tiles.into_iter().filter_map(|tile| {
         let first = tile.pictures.first()?;
@@ -162,7 +167,12 @@ impl MovingPreview {
                     Ok(cells) => State::Ready(cells),
                     Err(error) => {
                         log::debug!("no preview of {}: {error}", this.folder.display());
-                        State::Nothing(Why::of(&error))
+                        let why = match Why::of(&error) {
+                            // Nobody has to install it for this one.
+                            Why::NoFfmpeg if !has_video(&this.manifest) => Why::NoVideo,
+                            why => why,
+                        };
+                        State::Nothing(why)
                     }
                 };
                 cx.notify();
@@ -264,14 +274,15 @@ impl RecorderPage {
             }
             return;
         }
-        // The system or the user asked for things to stand still.
-        if cx.reduce_motion() {
-            previews._clock = None;
-        } else if previews._clock.is_none() {
+        if previews._clock.is_none() {
             previews._clock = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(PREVIEW_STEP).await;
                     let stepped = this.update(cx, |this, cx| {
+                        // The system or the user asked for things to stand still.
+                        if cx.reduce_motion() {
+                            return;
+                        }
                         for preview in this.recordings.previews.all.values() {
                             preview.update(cx, MovingPreview::step);
                         }

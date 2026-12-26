@@ -448,6 +448,10 @@ impl RecordingPlayer {
         let mut parts: Vec<AnyElement> = Vec::with_capacity(count + 1);
         for place in &places {
             parts.push(self.render_video(videos[place.input], place.rect, count, cx));
+            if is_arranging {
+                // Right above its video, so that one that lies on top of it covers both.
+                parts.push(self.render_outline(videos[place.input], place.rect, cx));
+            }
         }
         if is_arranging {
             parts.extend(self.render_selection(&videos, &places, cx));
@@ -581,7 +585,27 @@ impl RecordingPlayer {
             .into_any_element()
     }
 
-    /// The outlines of the videos, the handles of the selected one, and the lines it has snapped to.
+    fn render_outline(&self, tile: usize, rect: StageRect, cx: &Context<Self>) -> AnyElement {
+        let tokens = cx.tokens();
+        let selected = self.arranging.as_ref().and_then(|now| now.selected);
+        // Two lines side by side, one of which can be seen on any picture.
+        let (outer, inner) = match selected == Some(tile) {
+            true => (tokens.accent, tokens.on_accent),
+            false => (tokens.text_secondary, tokens.panel),
+        };
+        div()
+            .absolute()
+            .left(u(rect.x))
+            .top(u(rect.y))
+            .w(u(rect.width))
+            .h(u(rect.height))
+            .border_1()
+            .border_color(outer)
+            .child(div().size_full().border_1().border_color(inner))
+            .into_any_element()
+    }
+
+    /// The handles of the selected video, and the lines it has snapped to.
     fn render_selection(
         &self,
         videos: &[usize],
@@ -592,30 +616,7 @@ impl RecordingPlayer {
         let Some(arranging) = &self.arranging else {
             return Vec::new();
         };
-        let outline = |rect: StageRect| {
-            div()
-                .absolute()
-                .left(u(rect.x))
-                .top(u(rect.y))
-                .w(u(rect.width))
-                .h(u(rect.height))
-        };
-        let mut parts: Vec<AnyElement> = places
-            .iter()
-            .map(|place| {
-                let is_selected = arranging.selected == Some(videos[place.input]);
-                // Two lines side by side, one of which can be seen on any picture.
-                let (outer, inner) = match is_selected {
-                    true => (tokens.accent, tokens.on_accent),
-                    false => (tokens.text_secondary, tokens.panel),
-                };
-                outline(place.rect)
-                    .border_1()
-                    .border_color(outer)
-                    .child(div().size_full().border_1().border_color(inner))
-                    .into_any_element()
-            })
-            .collect();
+        let mut parts: Vec<AnyElement> = Vec::new();
         let guides = arranging.gesture.as_ref().map(|gesture| gesture.guides);
         let guides = guides.unwrap_or_default();
         if let Some(x) = guides.x {

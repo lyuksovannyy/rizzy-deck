@@ -249,6 +249,9 @@ impl RecorderPage {
             };
             if !is_same {
                 self.recordings.was_busy = is_busy;
+                if let Some(player) = self.recordings.player.take() {
+                    player.update(cx, |player, _| player.save());
+                }
                 self.recordings.player = session.map(|session| {
                     let services = self.services.clone();
                     let player = cx.new(|cx| RecordingPlayer::new(services, session.clone(), cx));

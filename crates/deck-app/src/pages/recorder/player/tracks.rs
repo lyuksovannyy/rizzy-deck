@@ -119,7 +119,7 @@ impl RecordingPlayer {
     fn render_row(
         &self,
         index: usize,
-        switch: AnyElement,
+        switch: Option<AnyElement>,
         (sign, name, is_on): (&'static str, &str, bool),
         middle: AnyElement,
         parts: &[Part],
@@ -153,7 +153,7 @@ impl RecordingPlayer {
             .flex()
             .items_center()
             .gap(u(8.0))
-            .child(switch)
+            .children(switch)
             .child(icon(sign, 14.0, color))
             .child(
                 div()
@@ -213,10 +213,13 @@ impl RecordingPlayer {
             }
         };
         let (kind, _) = track_kind(tile.kind);
+        // Where nothing can be played there is nothing to turn on.
+        let has_failed = self.has_failed();
+        let is_on = is_on || has_failed;
         let what = (kind, &*tile.label, is_on);
         self.render_row(
             index,
-            switch.into_any_element(),
+            (!has_failed).then(|| switch.into_any_element()),
             what,
             middle,
             &tile.parts,
@@ -232,15 +235,35 @@ impl RecordingPlayer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let sign = match track_kind(sound.kind).0 {
+            // The button beside it has the loudspeaker already.
+            "volume-2" => "audio-lines",
+            sign => sign,
+        };
+        if self.has_failed() {
+            let size = about(bytes(sound.bytes), cx).into_any_element();
+            let size = match sound.in_tile {
+                Some(_) => div().into_any_element(),
+                None => size,
+            };
+            return self.render_row(
+                index,
+                None,
+                (sign, &sound.label, true),
+                size,
+                own(sound),
+                cx,
+            );
+        }
         let track = self.view.track(&sound.id);
         let is_heard = self.view.is_shown(&sound.id, sound.is_on) && !track.is_muted;
         let name = sound.label.clone();
-        let (sign, title) = match is_heard {
+        let (state, title) = match is_heard {
             true => ("volume-2", format!("Mute {name}")),
             false => ("volume-x", format!("Unmute {name}")),
         };
         let (id, default) = (sound.id.clone(), sound.is_on);
-        let switch = icon_button(("switch", index), sign, title, cx).on_click(cx.listener(
+        let switch = icon_button(("switch", index), state, title, cx).on_click(cx.listener(
             move |this, _, _, cx| {
                 this.change(&id, cx, |track| hear(track, default, !is_heard));
             },
@@ -271,13 +294,15 @@ impl RecordingPlayer {
                     .children(size)
                     .into_any_element()
             };
-        let (kind, _) = track_kind(sound.kind);
-        let what = (kind, &*sound.label, is_heard);
-        let own: &[Part] = match sound.in_tile {
-            Some(_) => &[],
-            None => &sound.parts,
-        };
-        self.render_row(index, switch.into_any_element(), what, middle, own, cx)
+        let what = (sign, &*sound.label, is_heard);
+        self.render_row(
+            index,
+            Some(switch.into_any_element()),
+            what,
+            middle,
+            own(sound),
+            cx,
+        )
     }
 
     fn render_problem(
@@ -340,6 +365,14 @@ impl RecordingPlayer {
         .detach();
         self.volumes.insert(sound.id.clone(), slider.clone());
         slider
+    }
+}
+
+/// The files that are only for this sound.
+fn own(sound: &Sound) -> &[Part] {
+    match sound.in_tile {
+        Some(_) => &[],
+        None => &sound.parts,
     }
 }
 

@@ -1153,17 +1153,24 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
 
     test.click_label(cx, "Evening");
     test.click(cx, "open-recording");
-    test.click(cx, "reveal-recording");
-    test.act(cx, |window, cx| window.click(("file", 1usize), cx));
+    test.click(cx, "recording-menu");
+    test.click_last_label(cx, "Show in folder");
+    // The videos come first: the composed one and Ann's. The sound of the composed one has no file of its own.
+    settle(cx, "the videos and sounds", |cx| test.has(cx, "tracks"));
+    test.act(cx, |window, cx| window.click(("file", 3usize), cx));
     let opened = test.app.opened.list();
     assert!(opened[0].ends_with("evening/program.mkv"), "{opened:?}");
     assert!(opened[1].ends_with("evening/program.mkv"), "{opened:?}");
     assert!(opened[2].ends_with("evening/0.mka"), "{opened:?}");
 
-    test.click(cx, "delete-recording");
+    let delete = |cx: &mut TestAppContext| {
+        test.click(cx, "recording-menu");
+        test.click_last_label(cx, "Delete recording\u{2026}");
+    };
+    delete(cx);
     test.press(cx, &["escape"]);
     assert!(test.folder.path().join("recordings/evening").exists());
-    test.click(cx, "delete-recording");
+    delete(cx);
     test.click_label(cx, "Delete recording");
     settle(cx, "deleting", |cx| {
         titles(cx).is_some_and(|titles| titles == ["Old call"])
@@ -1173,7 +1180,12 @@ fn recordings_are_listed_opened_and_deleted(cx: &mut TestAppContext) {
     // What the other program recorded is only read.
     test.click_label(cx, "Old call");
     assert!(test.has(cx, "open-recording"));
-    assert!(!test.has(cx, "delete-recording"));
+    delete(cx);
+    test.act(cx, |window, _| {
+        let mut all = window.elements().into_iter();
+        let question = all.find(|element| element.label() == Some("Delete recording"));
+        assert!(question.is_none(), "nothing is asked");
+    });
 }
 
 #[gpui_kit::test]
@@ -2520,6 +2532,7 @@ fn a_split_recording_is_one_entry_with_all_its_files(_: &mut TestAppContext) {
         words.iter().any(|word| word.contains("Split, 2 files")),
         "{words:?}"
     );
+    settle(cx, "the videos and sounds", |cx| test.has(cx, "tracks"));
     test.act(cx, |window, cx| window.click(("file", 1usize), cx));
     test.click(cx, "open-recording");
     let opened = test.app.opened.list();

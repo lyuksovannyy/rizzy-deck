@@ -10,8 +10,8 @@ use deck_recorder::takes::fake::{Asked, FakeFile};
 use deck_recorder::takes::{LayoutMode, StageRect, VIEW_FILE};
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta,
-    TestAppContext, Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point,
+    ScrollDelta, TestAppContext, Window, point, px, size,
 };
 use rizzy_deck::pages::recorder::player::RecordingPlayer;
 use rizzy_deck::pages::recorder::{RecorderPage, View};
@@ -115,7 +115,7 @@ impl Test {
         self.act(cx, |window, cx| {
             let all = window.elements().into_iter();
             // What is on top comes last.
-            let found = all.filter(|element| element.label() == Some(label)).last();
+            let found = all.rev().find(|element| element.label() == Some(label));
             let at = found
                 .unwrap_or_else(|| panic!("no {label}"))
                 .bounds()
@@ -740,4 +740,36 @@ fn in_a_narrow_window_the_player_is_in_the_opened_row(cx: &mut TestAppContext) {
     assert!(stage.size.height > px(150.0), "{stage:?}");
     assert!(stage.left() >= list.left() && stage.right() <= list.right());
     assert!(test.has(cx, "tracks") && test.has(cx, "transport"));
+}
+
+#[gpui_kit::test]
+fn a_recording_of_a_phone_has_a_preview_too(cx: &mut TestAppContext) {
+    let made = Made {
+        videos: &[
+            ("Left", (3840, 2160)),
+            ("Right", (3440, 1440)),
+            ("Notes", (1920, 1080)),
+            ("Camera", (1920, 1080)),
+            ("Phone", (1080, 1920)),
+        ],
+        ..Made::default()
+    };
+    let test = Test::open(cx, &[("one", made)]);
+    settle(cx, "the preview", |cx| {
+        test.act(cx, |_, _| {});
+        matches!(test.preview(cx, "one"), Some(Ok(_)))
+    });
+}
+
+#[gpui_kit::test]
+fn a_volume_is_not_lost_with_the_next_recording(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split()), ("two", split())]);
+    test.wait(cx);
+    test.click(cx, "mute");
+    test.click_first_row(cx);
+    // At once, before the change would be saved by itself.
+    test.press(cx, &["down"]);
+    test.wait(cx);
+    assert_eq!(test.ask(cx, |player| player.session().folder_name()), "two");
+    assert!(test.has_label(cx, "Unmute"));
 }

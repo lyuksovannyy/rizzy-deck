@@ -539,6 +539,11 @@ impl RecordingPlayer {
         Some(&tile.label)
     }
 
+    /// Whether nothing of it can be played.
+    fn has_failed(&self) -> bool {
+        matches!(self.status, Status::Failed(_))
+    }
+
     fn player(&self) -> Option<&Player> {
         self.open.as_ref().map(|open| &open.player)
     }
@@ -784,7 +789,8 @@ impl RecordingPlayer {
         }
     }
 
-    fn save(&mut self) {
+    /// Saves what was changed. Before another recording is opened, which goes on with the same settings.
+    pub fn save(&mut self) {
         let (view, settings) = std::mem::take(&mut self.unsaved);
         // A folder that was deleted meanwhile must not come back.
         if let Some(store) = self.store.as_ref().filter(|store| store.folder().is_dir())
@@ -831,8 +837,7 @@ impl RecordingPlayer {
         let mut add = |id: &'static str, tone, matter: String, fix: String| {
             notes.push(slim_note(id, tone, matter, fix, None, cx));
         };
-        let has_failed = matches!(self.status, Status::Failed(_));
-        if let Some(take) = self.take.as_ref().filter(|_| !has_failed) {
+        if let Some(take) = self.take.as_ref().filter(|_| !self.has_failed()) {
             if !take.missing.is_empty() {
                 let (files, were) = match take.missing.len() {
                     1 => ("1 file".to_owned(), "was"),
@@ -886,7 +891,7 @@ impl Render for RecordingPlayer {
         let name = self.session.title(std::time::SystemTime::now());
         let notes = self.render_notes(cx);
         let bar = self.render_arrange_bar(cx);
-        let has_media = self.take.is_some() && !matches!(self.status, Status::Failed(_));
+        let has_media = self.take.is_some() && !self.has_failed();
         // One in the place of the other, so that the stage keeps its size and nothing jumps.
         let transport = (has_media && bar.is_none()).then(|| self.transport.clone());
         let is_full = self.full != FullScreen::Off;
@@ -956,6 +961,7 @@ impl Render for RecordingPlayer {
                 )
             })
             .child(screen)
+            .when(tracks.is_none(), |this| this.pb(u(PANEL_INSET)))
             .when_some(tracks, |this, tracks| this.child(line(cx)).child(tracks))
     }
 }
