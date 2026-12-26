@@ -1,6 +1,9 @@
 //! Drives the palette and the settings the way a user does: with keys and clicks on a window that
 //! is laid out but not shown.
 
+#[path = "support/menu.rs"]
+mod menu;
+
 use deck_core::color::Rgb;
 use deck_core::command::Command;
 use deck_core::flume::{Receiver, Sender, unbounded};
@@ -16,6 +19,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Render, TestAppContext, Window, px,
     size,
 };
+use menu::Menus;
 use rizzy_deck::pages::Page as _;
 use rizzy_deck::pages::settings::SettingsPage;
 use rizzy_deck::palette::{
@@ -1103,4 +1107,147 @@ fn the_palette_keeps_an_address_and_names_a_command(cx: &mut TestAppContext) {
     press(cx, window, &["escape"]);
     assert_eq!(palette_settings(&services).aliases.len(), 1);
     assert_eq!(palette_settings(&services).aliases[0].alias, "zq");
+}
+
+#[gpui_kit::test]
+fn a_right_click_resets_a_setting_and_removes_from_a_list(cx: &mut TestAppContext) {
+    let (services, _requests) = setup(cx);
+    let (_page, window) = open_settings(cx, "sample");
+    let menus = Menus(window);
+    let sample = || services.settings.get::<Sample>();
+    menus.check_none(cx, "setting-sample.rate");
+    services
+        .settings
+        .update::<Sample>(|sample| {
+            sample.rate = 44_100;
+            sample.tags = vec!["a".into(), "b".into()];
+        })
+        .unwrap();
+    act(cx, window, |_, _| {});
+    menus.check(cx, "setting-sample.rate", &["Reset to default"]);
+    menus.take(cx, "setting-sample.rate", "Reset to default");
+    assert_eq!(sample().rate, 48_000);
+    menus.check_none(cx, "setting-sample.rate");
+
+    // An entry has its own menu, and not that of the setting around it.
+    menus.check(cx, ("item", 0_usize), &["Remove"]);
+    menus.take(cx, ("item", 0_usize), "Remove");
+    assert_eq!(sample().tags, ["b"]);
+
+    menus.check(cx, "setting-sample.shortcut", &["Record shortcut"]);
+    services
+        .settings
+        .update::<Sample>(|sample| sample.shortcut = Some("Ctrl+F5".parse().unwrap()))
+        .unwrap();
+    act(cx, window, |_, _| {});
+    let of_shortcut = ["Change shortcut", "Remove shortcut", "Reset to default"];
+    menus.check(cx, "setting-sample.shortcut", &of_shortcut);
+    menus.take(cx, "setting-sample.shortcut", "Remove shortcut");
+    assert_eq!(sample().shortcut, None);
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_search_engine_and_a_link(cx: &mut TestAppContext) {
+    use deck_palette::settings::{PaletteSettings, QuickLink};
+    let (services, _requests) = setup(cx);
+    let link = |name: &str| QuickLink {
+        name: name.into(),
+        target: format!("https://{name}.example"),
+        keyword: String::new(),
+        icon: None,
+        browser: None,
+    };
+    let links = [link("first"), link("second")];
+    services
+        .settings
+        .update::<PaletteSettings>(|palette| palette.quick_links = links.to_vec())
+        .unwrap();
+    let (_page, window) = open_settings(cx, "palette");
+    // So high that nothing has to be scrolled.
+    cx.simulate_window_resize(window, size(px(1000.0), px(4000.0)));
+    let menus = Menus(window);
+    let palette = || services.settings.get::<PaletteSettings>();
+
+    let of_link = ["Edit", "Remove"];
+    menus.check(cx, "entry-second", &of_link);
+    menus.take(cx, "entry-second", "Edit");
+    act(cx, window, |window, _| {
+        assert!(window.try_find("entry-name").is_some());
+    });
+    press(cx, window, &["escape"]);
+    menus.take(cx, "entry-first", "Remove");
+    assert_eq!(palette().quick_links, links[1..]);
+
+    // An engine that comes with the program can only be switched off.
+    menus.check(cx, "entry-DuckDuckGo", &["Turn off"]);
+    menus.take(cx, "entry-DuckDuckGo", "Turn off");
+    assert_eq!(palette().disabled_engines.len(), 1);
+    menus.take(cx, "entry-DuckDuckGo", "Turn on");
+    assert!(palette().disabled_engines.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_the_actions_of_a_result_at_the_pointer(cx: &mut TestAppContext) {
+    setup(cx);
+    let log = use_numbers(cx, 6);
+    let (view, window) = open_palette(cx);
+    let dismissed = count_dismissals(cx, &view);
+    let menus = Menus(window);
+    let panel = |cx: &mut TestAppContext| {
+        let mut found = None;
+        act(cx, window, |window, _| {
+            let panel = window.try_find("palette-actions-panel");
+            found = panel.map(|panel| panel.bounds());
+        });
+        found
+    };
+    menus.right_click(cx, ("row", 2_usize));
+    assert_eq!(selected(cx, &view), "row-2");
+    let place = panel(cx).expect("the actions");
+    act(cx, window, |window, _| {
+        let (at, whole) = (
+            window.find(("row", 2_usize)).bounds().center(),
+            window.viewport_size(),
+        );
+        assert!((place.left() - at.x).abs() < px(2.0), "{place:?} {at:?}");
+        let is_below = (place.top() - at.y).abs() < px(2.0);
+        assert!(is_below || place.bottom() > whole.height - px(24.0));
+        for (index, title) in ["Open", "Copy", "Delete"].iter().enumerate() {
+            let action = window.find(("palette-action", index));
+            assert_eq!(action.label(), Some(*title));
+        }
+    });
+    // Escape closes them, and not the palette.
+    press(cx, window, &["escape"]);
+    assert!(panel(cx).is_none());
+    assert_eq!(*dismissed.borrow(), 0);
+
+    // Another one, and a click elsewhere.
+    menus.right_click(cx, ("row", 3_usize));
+    menus.right_click(cx, ("row", 0_usize));
+    assert_eq!(selected(cx, &view), "row-0");
+    assert!(panel(cx).is_some());
+    click(cx, window, "palette-search");
+    assert!(panel(cx).is_none());
+    assert!(log.borrow().activated.is_empty());
+
+    menus.right_click(cx, ("row", 1_usize));
+    act(cx, window, |window, cx| {
+        window.click(("palette-action", 1_usize), cx);
+    });
+    assert_eq!(log.borrow().activated, [("row-1".into(), "copy".into())]);
+    assert!(panel(cx).is_none());
+
+    // With the keyboard, where the button opens them.
+    for key in ["shift-f10", "menu"] {
+        press(cx, window, &[key]);
+        assert!(panel(cx).is_some(), "{key}");
+        press(cx, window, &["escape"]);
+        assert!(panel(cx).is_none(), "{key}");
+    }
+    press(cx, window, &["shift-f10", "down", "down", "enter"]);
+    assert_eq!(
+        log.borrow().activated.last(),
+        Some(&("row-1".into(), "delete".into()))
+    );
 }

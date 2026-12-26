@@ -1085,3 +1085,18 @@ fn a_damaged_file_is_deleted_only_when_the_user_says_so(cx: &mut TestAppContext)
     });
     assert_eq!(history(&engine).1, ["new"]);
 }
+
+#[gpui_kit::test]
+fn the_keyboard_opens_the_actions_of_the_selected_entry(cx: &mut TestAppContext) {
+    let (_folder, app, _engine) = start(cx);
+    copy(&app, &["a", "b"]);
+    let (view, window) = open(&app, cx);
+    press(cx, window, &["down"]);
+    for key in ["shift-f10", "menu"] {
+        press(cx, window, &[key]);
+        assert!(has_menu(cx, window), "{key}");
+        assert_eq!(shown(cx, &view).1, "a");
+        press(cx, window, &["escape"]);
+        assert!(!has_menu(cx, window) && popup(cx).is_some(), "{key}");
+    }
+}

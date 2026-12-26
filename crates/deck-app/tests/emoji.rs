@@ -642,3 +642,24 @@ fn the_footer_says_how_to_collect_and_to_go_back(cx: &mut TestAppContext) {
     });
     assert_eq!(chosen(&picker, cx), "😀👍");
 }
+
+#[gpui_kit::test]
+fn a_right_click_and_the_keyboard_open_the_variants(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), cx);
+    let (picker, window) = open(&app, cx);
+    let has_forms = |cx: &mut TestAppContext| {
+        act(window, cx, |window, _| {
+            window.try_find("emoji-form-panel").is_some()
+        })
+    };
+    type_in(window, cx, "thumbsup");
+    let first = chosen(&picker, cx);
+    for key in ["shift-f10", "menu"] {
+        press(window, cx, &[key]);
+        assert!(has_forms(cx), "{key}");
+        press(window, cx, &["escape"]);
+        assert!(!has_forms(cx) && popup(cx).is_some(), "{key}");
+    }
+    assert_eq!(chosen(&picker, cx), first);
+}
