@@ -113,9 +113,27 @@ pub fn ago(then: u64, now: u64) -> String {
 
 /// Terminals and code editors by the names that entries have for them.
 const CODING: [&str; 21] = [
-    "alacritty", "code", "codium", "emacs", "foot", "ghostty", "gnome terminal", "intellij",
-    "jetbrains", "kitty", "konsole", "neovide", "ptyxis", "sublime text", "terminal", "vim",
-    "vscode", "vscodium", "wezterm", "yakuake", "zed",
+    "alacritty",
+    "code",
+    "codium",
+    "emacs",
+    "foot",
+    "ghostty",
+    "gnome terminal",
+    "intellij",
+    "jetbrains",
+    "kitty",
+    "konsole",
+    "neovide",
+    "ptyxis",
+    "sublime text",
+    "terminal",
+    "vim",
+    "vscode",
+    "vscodium",
+    "wezterm",
+    "yakuake",
+    "zed",
 ];
 
 /// Whether a text reads better in a font whose letters are all as wide: code, commands, and what

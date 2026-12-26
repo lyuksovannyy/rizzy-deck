@@ -3,9 +3,7 @@
 use super::list::{Line, List};
 use super::look::{ago, bytes, content_line, icon_of, is_code, kinds, now, plural, title_of};
 use super::menu::{Act, Item, Level, Situation};
-use super::preview::{
-    CODE, FullImage, PADDING, Preview, Shown, decode, outline_of, wanted_width,
-};
+use super::preview::{CODE, FullImage, PADDING, Preview, Shown, decode, outline_of, wanted_width};
 use crate::services::{
     ClipboardSettings, Delivery, Form, Request, ServiceId, Services, deliver_entries,
     describe_pause, sentence,
@@ -18,18 +16,18 @@ use crate::ui::{
 };
 use crate::{bridge, keys, mod_key};
 use deck_clipboard::{
-    ClipboardError, Engine, Entry, EntryId, Event, Found, HISTORY, Kind, Snapshot, Status, Tab, TabId,
-    excerpt, highlight, highlight_note,
+    ClipboardError, Engine, Entry, EntryId, Event, Found, HISTORY, Kind, Snapshot, Status, Tab,
+    TabId, excerpt, highlight, highlight_note,
 };
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
 };
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -429,6 +427,17 @@ impl HistoryView {
     /// What is shown and selected.
     pub fn list(&self) -> &List {
         &self.list
+    }
+
+    /// How far the preview is scrolled.
+    pub fn preview_offset(&self) -> Pixels {
+        let preview = self.preview.as_ref();
+        preview.map_or(px(0.0), |preview| preview.scroll.offset().y)
+    }
+
+    /// How far the row of tabs is scrolled.
+    pub fn tabs_offset(&self) -> Pixels {
+        self.tabs_scroll.offset().x
     }
 
     /// Types `query` into the search field.
@@ -1183,8 +1192,7 @@ impl HistoryView {
         self.edit(Subject::Text(entry.id), text, window, cx);
         if let Some(editor) = &mut self.editor {
             editor.is_code = is_code;
-            editor.warning =
-                (entry.is_formatted()).then_some("Saving keeps only the plain text.");
+            editor.warning = (entry.is_formatted()).then_some("Saving keeps only the plain text.");
         }
     }
 
@@ -1489,10 +1497,7 @@ impl HistoryView {
                             .text_color(quiet)
                             .when_some(content, |this, (content, ranges)| {
                                 this.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(styled(content, ranges)),
+                                    div().min_w_0().truncate().child(styled(content, ranges)),
                                 )
                                 .child(
                                     div()
@@ -1553,12 +1558,12 @@ impl HistoryView {
                 let buttons = self.menu_buttons.clone();
                 move |bounds, _, _| buttons.set([buttons.get()[0], bounds])
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                match &this.menu {
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| match &this.menu {
                     Some(menu) if menu.level == Level::Kinds => this.close_menu(window, cx),
                     _ => this.open_menu(Level::Kinds, window, cx),
-                }
-            }));
+                }),
+            );
         div()
             .h(u(SEARCH_HEIGHT))
             .flex_none()
@@ -1672,17 +1677,11 @@ impl HistoryView {
             .pl(u(LIST_PADDING + ROW_INSET - 9.0))
             .pr(u(LIST_PADDING + ROW_INSET))
             .pb(u(4.0))
-            .child(
-                div()
-                    .relative()
-                    .min_w_0()
-                    .child(choice)
-                    .child(edge_fades(
-                        &self.tabs_scroll,
-                        Axis::Horizontal,
-                        tokens.window,
-                    )),
-            )
+            .child(div().relative().min_w_0().child(choice).child(edge_fades(
+                &self.tabs_scroll,
+                Axis::Horizontal,
+                tokens.window,
+            )))
             .when(self.mode == Mode::Popup, |this| {
                 this.child(Keycaps::parse("Tab"))
             })
@@ -1777,9 +1776,9 @@ impl HistoryView {
             };
             let text = match query {
                 "" => format!("There are no {what} in \u{201c}{name}\u{201d}."),
-                query => format!(
-                    "No {what} in \u{201c}{name}\u{201d} match \u{201c}{query}\u{201d}."
-                ),
+                query => {
+                    format!("No {what} in \u{201c}{name}\u{201d} match \u{201c}{query}\u{201d}.")
+                }
             };
             let all = self.list.kind().map(|_| {
                 Button::new("all-kinds")
@@ -1990,7 +1989,6 @@ impl HistoryView {
         let message = self.render_message(cx);
         let items = self.items(Level::Main, cx);
         let tokens = cx.tokens();
-        let key_button = |id, label, keycap, color| key_button(id, label, keycap, color, cx);
         let primary = items
             .first()
             .filter(|item| matches!(item.act, Act::Deliver(..)))
@@ -2016,18 +2014,25 @@ impl HistoryView {
         if let Some(editor) = &self.editor {
             return footer
                 .child(
-                    key_button("save-edit", "Save", editor.subject.save_keys(), tokens.text)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    key_button(
+                        "save-edit",
+                        "Save",
+                        editor.subject.save_keys(),
+                        tokens.text,
+                        cx,
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
                             this.save(window, cx);
-                        })),
+                        },
+                    )),
                 )
                 .child(line())
                 .child(
-                    key_button("cancel-edit", "Cancel", "Escape", tokens.text_secondary).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                    key_button("cancel-edit", "Cancel", "Escape", tokens.text_secondary, cx)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.close_editor(window, cx);
-                        }),
-                    ),
+                        })),
                 );
         }
         footer
@@ -2043,11 +2048,10 @@ impl HistoryView {
             }))
             .when_some(primary, |this, item| {
                 this.child(
-                    key_button("clipboard-primary", &item.title, "Enter", tokens.text).on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    key_button("clipboard-primary", &item.title, "Enter", tokens.text, cx)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.perform(item.act.clone(), window, cx);
-                        }),
-                    ),
+                        })),
                 )
                 .child(line())
             })
@@ -2057,6 +2061,7 @@ impl HistoryView {
                     "Actions",
                     self.mode.actions_keys(),
                     tokens.text_secondary,
+                    cx,
                 )
                 .on_prepaint({
                     let buttons = self.menu_buttons.clone();
@@ -2116,36 +2121,42 @@ impl HistoryView {
                     .bg(separator.opacity(if is_scrolled { separator.a } else { 0.0 })),
             )
             .child(
-                div().relative().child(div()
-                    .id("clipboard-menu-list")
-                    .track_scroll(&self.menu_scroll)
-                    .overflow_y_scroll()
-                    .max_h(u(ACTION_HEIGHT * 9.5))
-                    .px(u(LIST_PADDING))
-                    .pt(u(4.0))
-                    .pb(u(LIST_PADDING))
-                    .children(items.into_iter().enumerate().map(|(index, item)| {
-                        let act = item.act;
-                        let row = ListRow::new(("clipboard-action", index), item.title)
-                            .height(ACTION_HEIGHT)
-                            .selected(index == menu.selected)
-                            .destructive(item.is_destructive)
-                            .position(index, count)
-                            .when_some(item.shortcut, |row, keys| row.trailing(Keycaps::new(keys)))
-                            .when(item.is_chosen, |row| {
-                                row.trailing(icon("check", 16.0, tokens.accent_text))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.perform(act.clone(), window, cx);
-                            }));
-                        // One element, so that the list counts the actions alone.
+                div()
+                    .relative()
+                    .child(
                         div()
-                            .when(item.starts_group, |this| {
-                                let line = div().h(px(1.0)).mx(u(ROW_INSET)).my(u(4.0));
-                                this.child(line.bg(separator))
-                            })
-                            .child(row)
-                    })))
+                            .id("clipboard-menu-list")
+                            .track_scroll(&self.menu_scroll)
+                            .overflow_y_scroll()
+                            .max_h(u(ACTION_HEIGHT * 9.5))
+                            .px(u(LIST_PADDING))
+                            .pt(u(4.0))
+                            .pb(u(LIST_PADDING))
+                            .children(items.into_iter().enumerate().map(|(index, item)| {
+                                let act = item.act;
+                                let row = ListRow::new(("clipboard-action", index), item.title)
+                                    .height(ACTION_HEIGHT)
+                                    .selected(index == menu.selected)
+                                    .destructive(item.is_destructive)
+                                    .position(index, count)
+                                    .when_some(item.shortcut, |row, keys| {
+                                        row.trailing(Keycaps::new(keys))
+                                    })
+                                    .when(item.is_chosen, |row| {
+                                        row.trailing(icon("check", 16.0, tokens.accent_text))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.perform(act.clone(), window, cx);
+                                    }));
+                                // One element, so that the list counts the actions alone.
+                                div()
+                                    .when(item.starts_group, |this| {
+                                        let line = div().h(px(1.0)).mx(u(ROW_INSET)).my(u(4.0));
+                                        this.child(line.bg(separator))
+                                    })
+                                    .child(row)
+                            })),
+                    )
                     .child(edge_fades(&self.menu_scroll, Axis::Vertical, tokens.panel)),
             )
             .into_any_element()
@@ -2153,13 +2164,7 @@ impl HistoryView {
 }
 
 /// A button of the footer: what it does, and the keys that do the same.
-fn key_button(
-    id: &'static str,
-    label: &str,
-    keycap: &str,
-    color: Hsla,
-    cx: &App,
-) -> Stateful<Div> {
+fn key_button(id: &'static str, label: &str, keycap: &str, color: Hsla, cx: &App) -> Stateful<Div> {
     let tokens = cx.tokens();
     let (hovered, pressed) = (tokens.hovered, tokens.pressed);
     let label = SharedString::from(label.to_owned());
@@ -2349,7 +2354,7 @@ impl Render for HistoryView {
             .on_action(cx.listener(|this, _: &Save, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                let is_picking = this.mode == Mode::Popup && event.modifiers.secondary();
+                let is_picking = this.mode == Mode::Popup && event.modifiers.secondary(cx);
                 if std::mem::replace(&mut this.is_picking, is_picking) != is_picking {
                     cx.notify();
                 }

@@ -19,7 +19,7 @@ use deck_core::platform::Platform;
 use deck_hotkeys::BindingState;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -269,12 +269,16 @@ impl ClipboardPage {
             settings: None,
         });
         let problems = shortcut.into_iter().chain(apps);
-        problems.filter(|problem| !self.closed.contains(&problem.reason)).collect()
+        problems
+            .filter(|problem| !self.closed.contains(&problem.reason))
+            .collect()
     }
 
     fn render_problem(&self, problem: Problem, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.tokens();
-        let Problem { id, reason, fix, .. } = problem;
+        let Problem {
+            id, reason, fix, ..
+        } = problem;
         let to_settings = problem.settings.filter(|_| self.view != View::Settings);
         let closed = reason.clone();
         div()
@@ -331,11 +335,13 @@ impl ClipboardPage {
                             })
                             .when_some(to_settings, |this, label| {
                                 this.child(
-                                    Button::new("other-keys").outline().small().named(label).on_click(
-                                        cx.listener(|this, _, _, cx| {
+                                    Button::new("other-keys")
+                                        .outline()
+                                        .small()
+                                        .named(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
                                             this.open(View::Settings, cx);
-                                        }),
-                                    ),
+                                        })),
                                 )
                             }),
                     ),
@@ -500,9 +506,9 @@ fn ask_to_clear(pinned: bool, window: &mut Window, cx: &mut App) {
         false => text.to_owned(),
     };
     crate::ui::confirm(title, text, ok, window, cx, move |_, cx| {
-        let clear = cx.background_spawn(async move {
-            clipboard.clear((!pinned).then_some(HISTORY), pinned)
-        });
+        let clipboard = clipboard.clone();
+        let clear = cx
+            .background_spawn(async move { clipboard.clear((!pinned).then_some(HISTORY), pinned) });
         cx.spawn(async move |cx| {
             if let Err(error) = clear.await {
                 cx.update(|cx| {

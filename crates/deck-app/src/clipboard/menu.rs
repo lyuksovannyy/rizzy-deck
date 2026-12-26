@@ -416,7 +416,10 @@ mod tests {
         let mixed = situation(&entries).items(Level::Main);
         assert_eq!(titles(&mixed)[0], "Pin");
         let nothing = situation(&[]).items(Level::Main);
-        assert_eq!(titles(&nothing)[..2], ["Filter by Kind…", "Pause Recording…"]);
+        assert_eq!(
+            titles(&nothing)[..2],
+            ["Filter by Kind…", "Pause Recording…"]
+        );
         assert!(!nothing[0].starts_group);
     }
 

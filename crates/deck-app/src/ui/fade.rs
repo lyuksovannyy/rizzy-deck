@@ -17,7 +17,10 @@ pub fn edge_fades(scroll: &ScrollHandle, axis: Axis, color: Hsla) -> impl IntoEl
                 Axis::Vertical => (-scroll.offset().y, scroll.max_offset().y),
             };
             let mut fade = |at_end: bool| {
-                let Bounds { mut origin, mut size } = bounds;
+                let Bounds {
+                    mut origin,
+                    mut size,
+                } = bounds;
                 let angle = match axis {
                     Axis::Horizontal => {
                         size.width = length.min(size.width);

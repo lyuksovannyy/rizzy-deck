@@ -1,14 +1,14 @@
 //! Renders the popup and the page of the clipboard history to PNG files, without a window.
 //!
 //! ```sh
-//! cargo run -p rizzy-deck --example clipboard_screenshots -- docs/screenshots
+//! cargo run -p rizzy-deck --example clipboard_screenshots -- docs/screenshots [name...]
 //! ```
 //!
 //! The services run over the stand-ins of [`rizzy_deck::services::headless`]: the clipboard of the
 //! user is neither read nor changed.
 
 use deck_clipboard::content::{Content, HTML, PNG, URIS};
-use deck_clipboard::{Config, Engine, EntryId, HISTORY, Options};
+use deck_clipboard::{Config, Engine, EntryId, HISTORY, Kind, Options};
 use deck_core::accent::Accent;
 use deck_core::paths::Paths;
 use deck_core::settings::{Appearance, Theme};
@@ -16,8 +16,8 @@ use deck_hotkeys::{BackendAttempt, BackendKind, BackendStatus, BindingState};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, Window, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, Capslock, Entity, HeadlessAppContext, Modifiers,
+    ModifiersChangedEvent, Pixels, PlatformInput, Size, Window, px, size,
 };
 use image::{Rgba, RgbaImage};
 use rizzy_deck::assets::Assets;
@@ -62,7 +62,13 @@ fn main() -> Result<()> {
     cx.allow_parking();
     let (services, requests) = (headless.services.clone(), headless.requests.clone());
     cx.update(|cx| app::install(services, requests, cx));
-    let mut studio = Studio { cx, headless, out };
+    let only = args.map(|name| name.to_string_lossy().into_owned()).collect();
+    let mut studio = Studio {
+        cx,
+        headless,
+        out,
+        only,
+    };
     studio.wear(Theme::Dark, Accent::Green, 1.0)?;
 
     let press = |keys: Vec<&'static str>| {
@@ -94,8 +100,59 @@ fn main() -> Result<()> {
     studio.popup("clipboard-paste-as", POPUP, press(vec![mod_key!("l")]))?;
     studio.popup("clipboard-editor", POPUP, press(vec![mod_key!("e")]))?;
     studio.popup("clipboard-no-results", POPUP, search("zebra"))?;
+    let filtered = |view: &Entity<HistoryView>, window: &mut Window, cx: &mut App| {
+        view.update(cx, |view, cx| view.filter(Some(Kind::Link), cx));
+        window.input("ssh", cx);
+    };
+    studio.popup("clipboard-no-links", POPUP, filtered)?;
+    let picking = |_: &Entity<HistoryView>, window: &mut Window, cx: &mut App| {
+        let event = ModifiersChangedEvent {
+            modifiers: Modifiers::control(),
+            capslock: Capslock::default(),
+        };
+        window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+    };
+    studio.popup("clipboard-picking", POPUP, picking)?;
+    let kinds = vec![mod_key!("i"), mod_key!("i"), mod_key!("shift-f")];
+    studio.popup("clipboard-kinds", POPUP, press(kinds))?;
+    let to_the_end = vec![mod_key!("k"), "up"];
+    studio.popup("clipboard-actions-end", POPUP, press(to_the_end))?;
+    studio.popup("clipboard-empty-tab", POPUP, press(vec!["shift-tab"]))?;
+    studio.popup("clipboard-note", POPUP, press(vec![mod_key!("t")]))?;
 
     studio.page("clipboard-page", WINDOW, View::History, |_, _, _| {})?;
+    // Entries that would push the others out of the pictures above.
+    let mut extra = Vec::new();
+    let mut add = |app: &str, content: Content| -> Result<()> {
+        extra.push(engine.add(content, Some(app.to_owned()))?);
+        Ok(())
+    };
+    add("Konsole", Content::text(build_log()))?;
+    studio.popup("clipboard-hit", POPUP, search("linker"))?;
+    add("VSCode", Content::text(CODE))?;
+    studio.popup("clipboard-code", POPUP, |_, _, _| {})?;
+    add("Kate", Content::text("rgba(17, 17, 19, 0.5)"))?;
+    studio.popup("clipboard-transparent-color", POPUP, |_, _, _| {})?;
+    studio.popup("clipboard-color-forms", POPUP, press(vec![mod_key!("l")]))?;
+    add("Spectacle", Content::new().with(PNG, tall_picture()?))?;
+    studio.popup("clipboard-tall-image", POPUP, |_, _, _| {})?;
+    drop(engine.remove(&extra));
+    let mut tabs = Vec::new();
+    for name in [
+        "Addresses",
+        "A tab with a name that is much too long",
+        "Release notes",
+        "Regular expressions",
+        "Snippets for work",
+        "Kaomoji",
+    ] {
+        tabs.push(engine.add_tab(name)?);
+    }
+    let last_tab = press(vec!["shift-tab", "shift-tab"]);
+    studio.popup("clipboard-many-tabs", POPUP, last_tab)?;
+    for tab in tabs {
+        engine.remove_tab(tab)?;
+    }
     let mark = |_: &Entity<ClipboardPage>, window: &mut Window, cx: &mut App| {
         window.press("down", cx);
         window.press("shift-down", cx);
@@ -105,6 +162,10 @@ fn main() -> Result<()> {
     // All of it, without scrolling.
     let tall = size(px(1080.0), px(1680.0));
     studio.page("clipboard-settings", tall, View::Settings, |_, _, _| {})?;
+    let edit = |_: &Entity<ClipboardPage>, window: &mut Window, cx: &mut App| {
+        window.click("edit-apps", cx);
+    };
+    studio.page("clipboard-ignored-apps", tall, View::Settings, edit)?;
     studio.page("clipboard-narrow", SMALLEST, View::History, |_, _, _| {})?;
 
     studio.wear(Theme::Dark, Accent::Green, 2.0)?;
@@ -158,10 +219,53 @@ fn main() -> Result<()> {
         View::History,
         |_, _, _| {},
     )?;
-    engine.clear(None, true);
+    engine.clear(None, true)?;
     studio.popup("clipboard-paused-empty", POPUP, |_, _, _| {})?;
     engine.resume()?;
     studio.popup("clipboard-empty", POPUP, |_, _, _| {})
+}
+
+/// Something with a word far down that the search finds.
+fn build_log() -> String {
+    let crates = ["serde", "image", "flume", "wayland-client", "sha2", "x11rb", "toml"];
+    let mut log = String::new();
+    for round in 0..12 {
+        for name in crates {
+            log.push_str(&format!("   Compiling {name} v1.{round}.0\n"));
+        }
+    }
+    log + "error: linker `cc` not found\n  |\n  = note: No such file or directory (os error 2)\n"
+}
+
+const CODE: &str = "pub fn read(path: &Path) -> io::Result<Vec<Line>> {
+    let text = fs::read_to_string(path)?;
+    let mut lines = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        lines.push(Line { number, text: line.to_owned() });
+    }
+    Ok(lines)
+}";
+
+/// A screenshot of a long page.
+fn tall_picture() -> Result<Vec<u8>> {
+    let picture = RgbaImage::from_fn(600, 6000, |x, y| {
+        // Paragraphs of grey lines, each of a length of its own.
+        let (line, within) = (y / 22, y % 22);
+        let is_heading = line % 14 == 0;
+        let length = if is_heading { 260 } else { 360 + (line * 97) % 170 };
+        let is_text = within < if is_heading { 14 } else { 9 } && line % 14 != 1 && line % 14 != 13;
+        if is_text && (36..36 + length).contains(&x) && (x / 7 + line * 3) % 9 != 0 {
+            let shade = if is_heading { 40 } else { 120 };
+            return Rgba([shade, shade, shade + 8, 255]);
+        }
+        Rgba([250, 250, 252, 255])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
 }
 
 /// A history as it is after some days.
@@ -266,9 +370,15 @@ struct Studio {
     cx: HeadlessAppContext,
     headless: Headless,
     out: PathBuf,
+    /// The names of the pictures to make, or none for all.
+    only: Vec<String>,
 }
 
 impl Studio {
+    fn is_wanted(&self, name: &str) -> bool {
+        self.only.is_empty() || self.only.iter().any(|only| only == name)
+    }
+
     fn wear(&mut self, theme: Theme, accent: Accent, ui_scale: f64) -> Result<()> {
         self.headless.services.settings.set(&Appearance {
             theme,
@@ -295,6 +405,9 @@ impl Studio {
         size: Size<Pixels>,
         prepare: impl FnOnce(&Entity<HistoryView>, &mut Window, &mut App),
     ) -> Result<()> {
+        if !self.is_wanted(name) {
+            return Ok(());
+        }
         let mut view = None;
         let window = self.cx.open_window(size, |window, cx| {
             let history = cx.new(|cx| HistoryView::new(Mode::Popup, window, cx));
@@ -319,6 +432,9 @@ impl Studio {
         view: View,
         prepare: impl FnOnce(&Entity<ClipboardPage>, &mut Window, &mut App),
     ) -> Result<()> {
+        if !self.is_wanted(name) {
+            return Ok(());
+        }
         let entry = pages::find("clipboard").ok_or("no such page")?;
         let mut main = None;
         let window = self.cx.open_window(size, |window, cx| {

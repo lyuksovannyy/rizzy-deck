@@ -8,7 +8,7 @@ use crate::theme::{ActiveTokens as _, u};
 use crate::ui::{DISABLED, Named as _, ROW_INSET, SectionHeader, ShortcutField};
 use deck_clipboard::SourceApp;
 use deck_clipboard::ignore::{is_ignored, is_password_manager};
-use deck_core::settings::{Section, SettingDescriptor, SettingKind};
+use deck_core::settings::{Section, SettingDescriptor};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
@@ -225,7 +225,10 @@ const SUGGESTIONS: usize = 6;
 
 /// The ignored applications in a few words: "13 password managers, Signal".
 fn summary_of(ignored: &[String]) -> String {
-    let managers = ignored.iter().filter(|app| is_password_manager(app)).count();
+    let managers = ignored
+        .iter()
+        .filter(|app| is_password_manager(app))
+        .count();
     let managers = match managers {
         0 => None,
         1 => ignored.iter().find(|app| is_password_manager(app)).cloned(),

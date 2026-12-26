@@ -480,7 +480,8 @@ fn swatch(color: Color, cx: &App) -> impl IntoElement + use<> {
             let rows = (bounds.size.height / side).ceil() as usize;
             for row in 0..rows {
                 for column in (row % 2..columns).step_by(2) {
-                    let is_corner = [0, columns - 1].contains(&column) && [0, rows - 1].contains(&row);
+                    let is_corner =
+                        [0, columns - 1].contains(&column) && [0, rows - 1].contains(&row);
                     if is_corner {
                         // It would stand out of the round corner.
                         continue;
@@ -591,7 +592,10 @@ mod tests {
     fn a_color_is_written_in_every_way_once() {
         let written = |text: &str| {
             let lines = notations(parse_color(text).unwrap(), text);
-            lines.into_iter().map(|(_, value)| value).collect::<Vec<_>>()
+            lines
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             written("#008080"),
@@ -613,10 +617,19 @@ mod tests {
     fn a_tall_image_fills_the_width_and_others_fit() {
         let pane = size(px(400.0), px(300.0));
         let wide = fit(1600, 900, pane);
-        assert_eq!((wide.size, wide.is_tall), (size(px(400.0), px(225.0)), false));
+        assert_eq!(
+            (wide.size, wide.is_tall),
+            (size(px(400.0), px(225.0)), false)
+        );
         let tall = fit(600, 6000, pane);
-        assert_eq!((tall.size, tall.is_tall), (size(px(400.0), px(4000.0)), true));
+        assert_eq!(
+            (tall.size, tall.is_tall),
+            (size(px(400.0), px(4000.0)), true)
+        );
         let small = fit(16, 64, pane);
-        assert_eq!((small.size, small.is_tall), (size(px(16.0), px(64.0)), false));
+        assert_eq!(
+            (small.size, small.is_tall),
+            (size(px(16.0), px(64.0)), false)
+        );
     }
 }

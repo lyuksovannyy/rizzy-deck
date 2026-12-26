@@ -9,13 +9,13 @@ use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Capslock, Entity, Modifiers, ModifiersChangedEvent,
-    PlatformInput, TestAppContext, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, Capslock, Entity, Keystroke, Modifiers,
+    ModifiersChangedEvent, PlatformInput, TestAppContext, Window, px, size,
 };
 use rizzy_deck::clipboard::{HistoryView, Mode};
 use rizzy_deck::pages::clipboard::{ClipboardPage, View};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{ClipboardSettings, Delivery, Request};
+use rizzy_deck::services::{ClipboardSettings, Delivery, Request, ServiceError, ServiceId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,17 @@ fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) {
 
 fn typed(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
     act(cx, window, |window, cx| window.input(text, cx));
+}
+
+/// Presses the keys of these letters, which go to no field.
+fn typed_keys(cx: &mut TestAppContext, window: AnyWindowHandle, letters: &str) {
+    for letter in letters.chars() {
+        act(cx, window, |window, cx| {
+            let mut keystroke = Keystroke::parse(&letter.to_string()).unwrap();
+            keystroke.key_char = Some(letter.to_string());
+            window.dispatch_keystroke(keystroke, cx);
+        });
+    }
 }
 
 /// The texts that are shown, and the current one.
@@ -331,13 +342,21 @@ fn a_kind_can_be_shown_alone(cx: &mut TestAppContext) {
         })
     };
     for kind in Kind::ALL {
-        press(cx, window, &["ctrl-f"]);
+        press(cx, window, &["ctrl-i"]);
         assert_eq!(kinds(cx), [kind]);
     }
-    press(cx, window, &["ctrl-f"]);
+    press(cx, window, &["ctrl-shift-i"]);
+    assert_eq!(kinds(cx), [Kind::Files]);
+    press(cx, window, &["ctrl-i", "ctrl-i"]);
     assert_eq!(kinds(cx).len(), 5);
+    // From the list of actions, by its first letter.
+    press(cx, window, &["ctrl-k", "ctrl-shift-f"]);
+    typed_keys(cx, window, "l");
+    press(cx, window, &["enter"]);
+    assert_eq!(kinds(cx), [Kind::Link]);
+    act(cx, window, |window, cx| window.click("clipboard-kinds", cx));
     act(cx, window, |window, cx| {
-        window.within("clipboard-kinds").click(3usize, cx);
+        window.click(("clipboard-action", 3usize), cx);
     });
     assert_eq!(kinds(cx), [Kind::Image]);
     settle(cx, "reading the picture", |cx| {
@@ -472,7 +491,7 @@ fn pinned_entries_survive_an_export_and_an_import(cx: &mut TestAppContext) {
     act(cx, window, |window, cx| window.click("export-pins", cx));
     cx.simulate_new_path_selection(|_| Some(file.clone()));
     settle(cx, "exporting", |_| file.exists());
-    engine.clear(None, true);
+    engine.clear(None, true).unwrap();
     cx.run_until_parked();
     act(cx, window, |window, cx| window.click("import-pins", cx));
     cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
@@ -569,9 +588,223 @@ fn ten_thousand_entries_open_quickly(cx: &mut TestAppContext) {
         window.render_frame(cx);
     })
     .unwrap();
+    let typed = started.elapsed();
+    settle(cx, "searching", |cx| shown(cx, &view).0.len() < 10_000);
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
     println!(
-        "10,000 entries: first frame after {first:?}, a search after {:?}",
+        "10,000 entries: first frame after {first:?}; a letter keeps the window for {typed:?}, and \
+         what it finds is there after {:?}",
         started.elapsed()
     );
     assert!(first < Duration::from_secs(5), "{first:?}");
+}
+
+#[gpui_kit::test]
+fn the_keys_of_the_actions_work_while_they_are_shown(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    copy(&app, &["a", "b"]);
+    let (_, window) = open(&app, cx);
+    let menu_is_open = |cx: &mut TestAppContext| {
+        act(cx, window, |window, _| {
+            window.try_find("clipboard-menu").is_some()
+        })
+    };
+    press(cx, window, &["ctrl-k"]);
+    assert!(menu_is_open(cx));
+    press(cx, window, &["ctrl-p"]);
+    assert_eq!(history(&engine).0, ["b"]);
+    assert!(!menu_is_open(cx));
+    press(cx, window, &["ctrl-k", "delete"]);
+    assert!(history(&engine).0.is_empty());
+    press(cx, window, &["ctrl-z"]);
+    // In the ways to change the text these keys mean nothing.
+    press(cx, window, &["ctrl-k", "ctrl-l", "ctrl-p"]);
+    assert_eq!(history(&engine).0, ["b"]);
+    assert!(menu_is_open(cx));
+    // The letters find an action: "UPPERCASE", and not "URL-Encoded".
+    typed_keys(cx, window, "up");
+    press(cx, window, &["enter"]);
+    arrives(&app, "B");
+}
+
+#[gpui_kit::test]
+fn a_long_text_is_scrolled_with_the_keys_and_to_what_was_found(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    let mut long: String = (0..400)
+        .map(|line| format!("line {line} of many\n"))
+        .collect();
+    long.push_str("and the needle at the end");
+    copy(&app, &[&long, "short"]);
+    let (view, window) = open(&app, cx);
+    let offset = |cx: &mut TestAppContext| view.read_with(cx, |view, _| view.preview_offset());
+    press(cx, window, &["alt-pagedown"]);
+    assert_eq!(offset(cx), px(0.0));
+    press(cx, window, &["down"]);
+    assert_eq!(offset(cx), px(0.0));
+    press(cx, window, &["alt-pagedown"]);
+    let first = offset(cx);
+    assert!(first < px(-100.0), "{first:?}");
+    press(cx, window, &["ctrl-k", "alt-pagedown"]);
+    assert!(offset(cx) < first);
+    press(cx, window, &["alt-pageup", "alt-pageup", "alt-pageup"]);
+    assert_eq!(offset(cx), px(0.0));
+
+    typed(cx, window, "needle");
+    act(cx, window, |_, _| ());
+    assert!(offset(cx) < px(-6000.0), "{:?}", offset(cx));
+    press(cx, window, &["ctrl-a"]);
+    typed(cx, window, "many");
+    act(cx, window, |_, _| ());
+    assert_eq!(offset(cx), px(0.0));
+}
+
+#[gpui_kit::test]
+fn enter_takes_what_a_running_search_will_find(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    let (config, mut more) = (engine.config(), engine.config());
+    more.limits.entries = 10_000;
+    engine.configure(more).unwrap();
+    for index in 0..3500 {
+        engine
+            .add(Content::text(format!("entry {index}")), None)
+            .unwrap();
+    }
+    assert!(config.limits.entries < 3500);
+    let (_, window) = open(&app, cx);
+    // In one go, so that the search in the background has no time.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("entry 77", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    arrives(&app, "entry 77");
+}
+
+#[gpui_kit::test]
+fn an_undo_and_the_editor_have_their_keys_in_the_footer(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    copy(&app, &["a"]);
+    let rich = Content::text("rich").with(HTML, *b"<b>rich</b>");
+    app.clipboard.copy(rich);
+    let (_, window) = open(&app, cx);
+    press(cx, window, &["delete"]);
+    act(cx, window, |window, cx| window.click("undo-removal", cx));
+    assert_eq!(history(&engine).1, ["rich", "a"]);
+    press(cx, window, &["ctrl-e"]);
+    act(cx, window, |window, _| {
+        assert!(window.try_find("clipboard-actions").is_none());
+        assert!(window.try_find("cancel-edit").is_some());
+    });
+    typed(cx, window, "er");
+    act(cx, window, |window, cx| window.click("save-edit", cx));
+    let entry = engine.snapshot().tabs[0].entries[0].clone();
+    assert!(!entry.is_formatted());
+}
+
+#[gpui_kit::test]
+fn on_the_page_the_palette_keeps_its_keys(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    copy(&app, &["a"]);
+    let (page, window) = app.open_page::<ClipboardPage>(cx);
+    let view = page.read_with(cx, |page, _| page.history().clone());
+    act(cx, window, |window, cx| {
+        view.update(cx, |view, cx| view.focus(window, cx));
+    });
+    let has_menu = |cx: &mut TestAppContext| {
+        act(cx, window, |window, _| {
+            window.try_find("clipboard-menu").is_some()
+        })
+    };
+    press(cx, window, &["ctrl-k"]);
+    assert!(!has_menu(cx));
+    press(cx, window, &["ctrl-."]);
+    assert!(has_menu(cx));
+    press(cx, window, &["ctrl-."]);
+    assert!(!has_menu(cx));
+    // From the search field, too, where the Kit has a use for them.
+    press(cx, window, &["ctrl-f", "ctrl-."]);
+    assert!(has_menu(cx));
+}
+
+#[gpui_kit::test]
+fn a_color_is_pasted_in_another_notation(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    copy(&app, &["rgba(17, 17, 19, 0.5)"]);
+    let (_, window) = open(&app, cx);
+    press(cx, window, &["ctrl-l", "enter"]);
+    arrives(&app, "#11111380");
+}
+
+#[gpui_kit::test]
+fn a_filter_that_hides_the_result_can_be_taken_away(cx: &mut TestAppContext) {
+    let (_folder, app, _) = start(cx);
+    copy(&app, &["https://example.com", "zebra"]);
+    let (view, window) = open(&app, cx);
+    press(cx, window, &["ctrl-i", "ctrl-i"]);
+    typed(cx, window, "zebra");
+    assert!(shown(cx, &view).0.is_empty());
+    act(cx, window, |window, cx| window.click("all-kinds", cx));
+    assert_eq!(shown(cx, &view).0, ["zebra"]);
+}
+
+#[gpui_kit::test]
+fn ignored_apps_are_edited_on_the_page(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Headless::prepare(folder.path()).unwrap();
+    let mut backends = app.backends();
+    backends.windows = Some(Arc::new(|| {
+        Err(ServiceError::unavailable(
+            ServiceId::Windows,
+            "the desktop does not tell",
+        ))
+    }));
+    app.run(backends).unwrap();
+    app.install(cx);
+    let engine = app.services.clipboard.engine().unwrap();
+    engine
+        .add(Content::text("a"), Some("Signal".into()))
+        .unwrap();
+    let (page, window) = app.open_page::<ClipboardPage>(cx);
+    act(cx, window, |window, _| window.find("apps-notice"));
+    act(cx, window, |window, cx| window.click("close-notice", cx));
+    act(cx, window, |window, _| {
+        assert!(window.try_find("apps-notice").is_none());
+    });
+    page.update(cx, |page, cx| page.open(View::Settings, cx));
+    act(cx, window, |window, cx| window.click("edit-apps", cx));
+    act(cx, window, |window, cx| {
+        window.click(("suggested-app", 0usize), cx);
+    });
+    let ignored = app
+        .services
+        .settings
+        .get::<ClipboardSettings>()
+        .ignored_apps;
+    assert_eq!(ignored.last().map(String::as_str), Some("Signal"));
+    act(cx, window, |window, _| {
+        assert!(window.try_find(("suggested-app", 0usize)).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_chosen_tab_is_brought_into_view(cx: &mut TestAppContext) {
+    let (_folder, app, engine) = start(cx);
+    copy(&app, &["a"]);
+    for number in 0..14 {
+        engine
+            .add_tab(&format!("A tab with a long name {number}"))
+            .unwrap();
+    }
+    let (view, window) = open(&app, cx);
+    let offset = |cx: &mut TestAppContext| view.read_with(cx, |view, _| view.tabs_offset());
+    assert_eq!(offset(cx), px(0.0));
+    press(cx, window, &["shift-tab"]);
+    act(cx, window, |_, _| ());
+    assert!(offset(cx) < px(-500.0), "{:?}", offset(cx));
+    press(cx, window, &["tab"]);
+    act(cx, window, |_, _| ());
+    assert_eq!(offset(cx), px(0.0));
 }
