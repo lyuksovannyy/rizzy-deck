@@ -166,6 +166,7 @@ builtin_keys! {
     MINIMIZE: Everywhere, "Cmd+M", "Minimize";
     // The Kit binds it.
     OPEN_ITEM_MENU: Everywhere, "Shift+F10", "Open the menu of an item";
+    OPEN_ITEM_MENU_TOO: Everywhere, "Menu", "Open the menu of an item";
 
     RENAME_CHANNEL: Mixer, "F2", "Rename";
     MOVE_CHANNEL_LEFT: Mixer, "Alt+Left", "Move";

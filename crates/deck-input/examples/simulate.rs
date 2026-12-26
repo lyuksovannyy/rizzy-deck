@@ -14,7 +14,7 @@
 //! `{"text": {"method": "clipboard_paste"}}`. Pressing and typing wait `DECK_INPUT_WAIT` seconds
 //! first (2 by default), to focus the right window.
 
-use deck_input::{DisplaySelector, Position, SimulatorOptions, open_simulator};
+use deck_input::{DisplaySelector, Position, SimulatorOptions, open_simulator, own_input};
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(json) => serde_json::from_str(&json)?,
         Err(_) => SimulatorOptions::default(),
     };
-    let mut input = open_simulator(options)?;
+    let mut input = open_simulator(options, own_input())?;
     println!("backend: {}", input.backend());
     let wait = || -> Result<(), std::num::ParseFloatError> {
         let seconds = std::env::var("DECK_INPUT_WAIT").map_or(Ok(2.0), |s| s.parse())?;

@@ -6,8 +6,9 @@
 //! [`InputError::UnmappedKey`]. Text goes out as `KEYEVENTF_UNICODE`
 //! events, which carry the characters themselves, so the layout does not matter.
 //!
-//! Every event has the deck's mark, so that its own shortcuts and recordings skip it. See
-//! [`deck_core::injected`].
+//! Every event has the deck's mark, so that its own hooks and recordings skip it. A key that belongs to
+//! a shortcut registered with Windows is announced first, which takes that shortcut away for the moment
+//! of the press. See [`deck_core::injected`].
 //!
 //! Windows drops input for programs that run as administrator, unless this program does too, and it
 //! does not say so. Mouse buttons are the physical ones: with swapped buttons in the settings, the
@@ -16,7 +17,7 @@
 use super::{Backend, abs_value};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
-use deck_core::injected::{self, MARKER};
+use deck_core::injected::{MARKER, Out, OwnInput};
 use deck_core::keys::{Key, MouseButton};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,12 +36,14 @@ const BATCH: usize = 64;
 /// The `SendInput` [`Backend`].
 pub(super) struct SendInputBackend {
     wheel: (super::Remainder, super::Remainder),
+    own: OwnInput,
 }
 
 impl SendInputBackend {
-    pub fn new() -> Self {
+    pub fn new(own: OwnInput) -> Self {
         Self {
             wheel: Default::default(),
+            own,
         }
     }
 }
@@ -69,10 +72,25 @@ fn send(events: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
-/// Tells the deck's own shortcuts that the next press of this key is not the user's.
-fn announce(key: Key) {
+/// The clock of the messages that report a shortcut.
+pub(super) fn clock() -> u32 {
     // SAFETY: no arguments.
-    injected::press(key, unsafe { GetTickCount() });
+    unsafe { GetTickCount() }
+}
+
+/// A press and the release that goes with it, on their way. `SendInput` returns once Windows has put
+/// the key into its queue, where it has been compared with the registered shortcuts, as far as is
+/// known: not run on Windows yet.
+struct Press([INPUT; 2]);
+
+impl Out<InputError> for Press {
+    fn write(&mut self, down: bool) -> Result<()> {
+        send(&self.0[usize::from(!down)..][..1])
+    }
+
+    fn has_exact(&mut self) -> bool {
+        true
+    }
 }
 
 fn keyboard(vk: u16, scan: u16, flags: u32) -> INPUT {
@@ -163,11 +181,12 @@ impl Backend for SendInputBackend {
     }
 
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
-        let event = key_event(key, down)?;
+        let mut out = Press([key_event(key, true)?, key_event(key, false)?]);
         if down {
-            announce(key);
+            self.own.press(key, &mut out)
+        } else {
+            self.own.release(key, &mut out)
         }
-        send(&[event])
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
@@ -214,12 +233,26 @@ impl Backend for SendInputBackend {
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
-        for (character, key) in [('\n', Key::Enter), ('\t', Key::Tab)] {
-            if text.contains(character) {
-                announce(key);
+        // These two are keys, which a shortcut may have. Everything else is characters.
+        let keys = [('\n', Key::Enter), ('\t', Key::Tab)];
+        let keys = keys.map(|(sign, key)| (sign, key, self.own.could_run(key)));
+        let key_of = |sign| {
+            let mut keys = keys.iter();
+            keys.find_map(|&(other, key, runs)| (runs && other == sign).then_some(key))
+        };
+        for part in text.split_inclusive(|sign| key_of(sign).is_some()) {
+            let key = part.chars().next_back().and_then(key_of);
+            let plain = match key {
+                Some(_) => &part[..part.len() - 1],
+                None => part,
+            };
+            send(&text_events(plain))?;
+            if let Some(key) = key {
+                self.key(key, true)?;
+                self.key(key, false)?;
             }
         }
-        send(&text_events(text))
+        Ok(())
     }
 }
 

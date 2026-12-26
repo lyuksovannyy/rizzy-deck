@@ -6,6 +6,7 @@ use super::{Factory, Lifecycle, Request, STOP_LIMIT};
 use crate::shell::APP_ID;
 use deck_core::bus::Bus;
 use deck_core::flume::{self, Receiver, Selector, Sender};
+use deck_core::injected::OwnInput;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind, SettingsStore};
 use deck_input::{DisplaySelector, FocusedWindow, InputError, InputSimulator, WindowWatcher};
 use deck_macos::{Access, Permission};
@@ -130,6 +131,8 @@ pub struct Input {
     requests: Sender<Request>,
     /// Whether the user was asked for the permission in this run.
     asked: Arc<AtomicBool>,
+    /// Hears when keys are pressed.
+    own: OwnInput,
 }
 
 /// The permission without which a service does not run, if that is why.
@@ -146,6 +149,7 @@ impl Input {
         diagnostics: &Diagnostics,
         requests: Sender<Request>,
         states: &Bus<ServiceId>,
+        own: &OwnInput,
     ) -> Self {
         Self {
             simulator: Slot::new(ServiceId::Input, states.clone()),
@@ -159,6 +163,7 @@ impl Input {
             diagnostics: diagnostics.clone(),
             requests,
             asked: Arc::default(),
+            own: own.clone(),
         }
     }
 
@@ -192,6 +197,8 @@ impl Input {
                 let mut simulator = this.open_simulator(&open, sender);
                 // Whether it worked before, so that it may do so again without the user.
                 let mut is_lost = false;
+                // Kept while a key is held between two jobs.
+                let mut holding = None;
                 loop {
                     let mut selector = Selector::new()
                         .recv(&ended, |_| Next::End)
@@ -227,12 +234,16 @@ impl Input {
                         }
                         Next::Job(job) => {
                             if let Some(simulator) = &mut simulator {
+                                let sending = this.own.sending();
                                 job(&mut **simulator);
+                                let is_holding = !simulator.held_keys().is_empty();
+                                holding = is_holding.then_some(sending);
                             }
                             // The status has to say so, and why. Often it was only for a moment, such
                             // as while another user had the screen.
                             if simulator.as_ref().is_some_and(|it| it.is_broken()) {
                                 drop(simulator.take());
+                                holding = None;
                                 let (sender, receiver) = flume::unbounded::<Job>();
                                 jobs = receiver;
                                 simulator = this.open_simulator(&open, sender);
@@ -242,6 +253,7 @@ impl Input {
                         Next::Settings(section) if section == InputSettings::NAME => {
                             // Releases what is held, and removes the devices of the old one.
                             drop(simulator.take());
+                            holding = None;
                             let (sender, receiver) = flume::unbounded::<Job>();
                             jobs = receiver;
                             simulator = this.open_simulator(&open, sender);
@@ -255,6 +267,7 @@ impl Input {
                 {
                     log::error!("a simulated key may still be held: {error}");
                 }
+                drop(holding);
             });
         let this = self.clone();
         lifecycle.on_stop(ServiceId::Input, STOP_LIMIT, move || {

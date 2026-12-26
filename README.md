@@ -72,7 +72,11 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
   buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
-  and any command of the deck. They can be recorded, except on Wayland.
+  and any command of the deck. They can be recorded, except on Wayland. A right click on a macro in the list, or
+  Shift+F10, opens its actions. The keys a macro presses do not run
+  your shortcuts and are not recorded. The app in front gets them, also when they are one of your shortcuts,
+  except on GNOME and Hyprland, where the desktop keeps them. See
+  [Keys that are also a shortcut](#keys-that-are-also-a-shortcut).
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
 - **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
@@ -128,6 +132,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Mouse buttons as shortcuts | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: recording them | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Macros: pressing a key that is also a shortcut | Not run; tested with a pretended desktop | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
@@ -188,6 +193,46 @@ has to be tried first.
 
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
+
+### Keys that are also a shortcut
+
+A macro may press the keys that start it, or those of another shortcut. No keyboard is read for this. Where the
+system allows it, the shortcut is switched off for the moment of the press. Where it does not, the press that
+comes back is recognized and dropped. Nothing of this table was tried on a real desktop yet.
+
+| System | Does not run your shortcuts | Is not recorded | The app in front gets the key |
+|---|---|---|---|
+| KDE (Wayland) | Yes, see the limits below | Yes | Yes, with the limits below |
+| GNOME (Wayland) | Yes | Yes | No: GNOME keeps the key |
+| Hyprland | Yes, see the limits below | Yes | No: Hyprland keeps the key |
+| Sway and other wlroots desktops | Yes: they have no shortcuts of ours | Yes | Yes, unless the desktop uses the key itself |
+| X11 | Yes | Yes | Yes. If you hold the same key, the macro waits up to 250 ms for you to let go, and after that the key is lost |
+| Windows | Yes | Yes | Yes |
+| macOS | Yes | Yes | Yes |
+
+- If you press a shortcut yourself in the very moment it is switched off, the app in front gets the key and
+  nothing runs. This should be a few milliseconds per press on KDE and Windows, which was not measured, and on
+  X11 it is as long as the macro holds the key. A macro that repeats the key very fast may need a second press
+  to stop.
+- On KDE and Hyprland, a shortcut that you hold, such as push-to-talk or a "While held" macro, counts as let go
+  when a macro presses the same key. For Hyprland this is assumed.
+- On KDE, if a macro holds a key that you hold as well, the app sees the key go up as soon as you let go of yours.
+- On KDE, if the shortcut service does not answer or KWin takes no simulated keys, KDE keeps the key, as Hyprland
+  does.
+- Where the desktop keeps the key and does not say when it was pressed (Hyprland, and KDE in that case), a press
+  that comes back more than a second late runs the shortcut once more, but not again and again. If a macro
+  presses a key of your shortcut and nothing comes back, your own next press within a second is lost.
+- Where the desktop does not even tell which keys a shortcut has, any key of a macro may be one of them. This is
+  so on Hyprland if no `bind` for the shortcut is found. Your press is then lost if it comes less than 250 ms after
+  a key of a macro, or, for a minute after a slow answer, as long after it as that answer took.
+- On macOS, a shortcut whose key a macro has pressed is watched in another way until the app quits, and is
+  expected to pause while you are in a password field.
+- Shortcuts of the desktop and of other programs still react: a macro that presses Super+E opens the file manager.
+- To start a macro from another one, use the action "Run command".
+
+The editor of a macro says next to an action if its keys are one of your shortcuts, and whether the app in front
+gets them. It goes by the keys that the desktop reports, and says nothing where they are not known. That KWin takes
+no simulated keys shows only after a macro has tried.
 
 ## What it needs at run time
 

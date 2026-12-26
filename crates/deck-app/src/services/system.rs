@@ -95,6 +95,7 @@ impl Backends {
     pub fn system(services: &Services) -> Self {
         let paths = services.paths.clone();
         let settings = services.settings.clone();
+        let own = services.own_input.clone();
         let input = move || {
             let input: InputSettings = settings.get();
             let options = SimulatorOptions {
@@ -106,7 +107,7 @@ impl Backends {
                 },
                 ..SimulatorOptions::default()
             };
-            deck_input::open_simulator(options)
+            deck_input::open_simulator(options, own.clone())
                 .map_err(|error| input_error(ServiceId::Input, &error))
         };
         let windows =
@@ -122,9 +123,12 @@ impl Backends {
                 .map_err(|error| ServiceError::unavailable(ServiceId::Discord, error))
         };
         let state_dir = services.paths.state_dir.clone();
+        let own = services.own_input.clone();
         let shortcuts = move || {
             let is_separate = std::env::var_os(HOME_ENV).is_some();
             let config = hotkeys(is_separate, deck_hotkeys::only_the_desktop())?;
+            // The same as that of the simulator, or macros would run themselves.
+            let config = config.with_own_input(own.clone());
             let keys: Arc<dyn GlobalKeys> =
                 Arc::new(HotkeyManager::new(config.with_state_dir(&state_dir)));
             Ok(keys)

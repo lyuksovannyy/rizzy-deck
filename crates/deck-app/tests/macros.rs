@@ -11,7 +11,7 @@ use deck_input::{
 use deck_macros::{
     Action, ActionPath, Macro, MacroId, PathSegment, Phase, RepeatCount, TriggerMode,
 };
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, TestAppContext, Window, px, size,
 };
@@ -1280,4 +1280,284 @@ fn a_test_run_is_followed_through_a_long_macro(cx: &mut TestAppContext) {
         cx.run_until_parked();
         is_seen(&stage, cx, "press.40")
     });
+}
+
+/// The actions of the menu that is open.
+fn menu(stage: &Stage, cx: &mut TestAppContext) -> Vec<String> {
+    let mut labels = Vec::new();
+    stage.act(cx, |window, _| {
+        let items = window.find_all_by_role(gpui_kit::Role::MenuItem);
+        labels.extend(
+            items
+                .iter()
+                .map(|item| item.label().unwrap_or_default().to_owned()),
+        );
+    });
+    labels
+}
+
+fn right_click(stage: &Stage, cx: &mut TestAppContext, id: &'static str) {
+    stage.act(cx, |window, cx| window.right_click(id, cx));
+}
+
+fn choose(stage: &Stage, cx: &mut TestAppContext, label: &str) {
+    stage.act(cx, |window, cx| {
+        // A button of the editor may have the same words.
+        let items = window.find_all_by_role(gpui_kit::Role::MenuItem);
+        let item = items.iter().find(|item| item.label() == Some(label));
+        let at = item.expect("the action").bounds().center();
+        let menu = window.find("popup-menu").bounds().origin;
+        window.click_at("popup-menu", at - menu, cx);
+    });
+}
+
+fn three(cx: &mut TestAppContext) -> Stage {
+    let macros = ["alpha", "beta", "gamma"]
+        .iter()
+        .zip(["F13", "F14", "F15"])
+        .map(|(id, keys)| makro(id, keys, vec![wait(1)]))
+        .collect();
+    Stage::new(cx, macros)
+}
+
+const ACTIONS: [&str; 6] = [
+    "Test run",
+    "Turn off",
+    "Duplicate macro",
+    "Move up",
+    "Move down",
+    "Delete macro",
+];
+
+#[gpui_kit::test]
+fn a_right_click_opens_the_actions_of_a_macro_at_the_pointer(cx: &mut TestAppContext) {
+    let stage = three(cx);
+    stage.click(cx, "macro-alpha");
+    let before = library(&stage.app);
+    right_click(&stage, cx, "macro-beta");
+    assert_eq!(stage.draft(cx).name, "beta", "it is selected");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+    stage.act(cx, |window, _| {
+        let at = window.find("macro-beta").bounds().center();
+        let place = window.find("popup-menu").bounds();
+        assert!((place.left() - at.x).abs() < px(2.0), "{place:?} {at:?}");
+        assert!((place.top() - at.y).abs() < px(2.0), "{place:?} {at:?}");
+    });
+    // Escape closes it and changes nothing.
+    stage.press(cx, "escape");
+    assert_eq!(menu(&stage, cx), [""; 0]);
+    assert_eq!(stage.names(cx), ["alpha", "beta", "gamma"]);
+    // The list has the keyboard again.
+    stage.press(cx, "down");
+    assert_eq!(stage.draft(cx).name, "gamma");
+
+    // A right click on one that the menu does not cover opens its actions, and a click outside closes them.
+    right_click(&stage, cx, "macro-beta");
+    right_click(&stage, cx, "macro-alpha");
+    assert_eq!(stage.draft(cx).name, "alpha");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+    stage.click(cx, "macros-search");
+    assert_eq!(menu(&stage, cx), [""; 0]);
+    assert_eq!(library(&stage.app), before);
+
+    // The button of the editor has the same.
+    stage.click(cx, "macro-menu");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+}
+
+#[gpui_kit::test]
+fn the_actions_of_a_right_click_run_once(cx: &mut TestAppContext) {
+    let stage = three(cx);
+    right_click(&stage, cx, "macro-beta");
+    choose(&stage, cx, "Duplicate macro");
+    assert_eq!(stage.names(cx), ["alpha", "beta", "beta copy", "gamma"]);
+    assert_eq!(menu(&stage, cx), [""; 0]);
+
+    right_click(&stage, cx, "macro-gamma");
+    choose(&stage, cx, "Move up");
+    assert_eq!(stage.names(cx), ["alpha", "beta", "gamma", "beta copy"]);
+    right_click(&stage, cx, "macro-alpha");
+    choose(&stage, cx, "Move up");
+    assert_eq!(stage.names(cx)[0], "alpha", "it is the first");
+    stage.press(cx, "escape");
+
+    // With the keyboard, once it is open.
+    right_click(&stage, cx, "macro-alpha");
+    for key in ["down", "down", "enter"] {
+        stage.press(cx, key);
+    }
+    assert_eq!(menu(&stage, cx), [""; 0]);
+    assert!(!stage.draft(cx).enabled);
+    stage.saved(cx, "the switch", |macros| {
+        macros.iter().filter(|makro| !makro.enabled).count() == 1
+    });
+    right_click(&stage, cx, "macro-alpha");
+    assert_eq!(menu(&stage, cx)[1], "Turn on");
+    stage.press(cx, "escape");
+
+    right_click(&stage, cx, "macro-gamma");
+    choose(&stage, cx, "Delete macro");
+    assert_eq!(stage.names(cx), ["alpha", "beta", "beta copy"]);
+    assert_eq!(menu(&stage, cx), [""; 0]);
+    stage.click(cx, "undo-removal");
+    assert_eq!(stage.names(cx).len(), 4);
+
+    right_click(&stage, cx, "macro-beta");
+    choose(&stage, cx, "Test run");
+    let editor = stage.editor(cx);
+    assert!(editor.read_with(cx, |editor, _| editor.is_testing()));
+    right_click(&stage, cx, "macro-beta");
+    assert_eq!(menu(&stage, cx)[0], "Cancel");
+    choose(&stage, cx, "Cancel");
+    assert!(!editor.read_with(cx, |editor, _| editor.is_testing()));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_opens_the_actions_of_the_selected_macro(cx: &mut TestAppContext) {
+    let stage = three(cx);
+    stage.click(cx, "macro-beta");
+    for key in ["shift-f10", "menu"] {
+        stage.press(cx, key);
+        assert_eq!(menu(&stage, cx), ACTIONS, "{key}");
+        stage.act(cx, |window, _| {
+            let row = window.find("macro-beta").bounds();
+            let place = window.find("popup-menu").bounds();
+            assert!((place.top() - row.bottom()).abs() < px(3.0), "{place:?}");
+        });
+        stage.press(cx, "escape");
+        assert_eq!(menu(&stage, cx), [""; 0], "{key}");
+    }
+    // The search hides it, so there is nothing to open. Tab goes from the field to the list.
+    stage.click(cx, "macros-search");
+    stage.input(cx, "gamma");
+    let list = stage.page.clone();
+    stage.act(cx, |window, cx| {
+        let list = rizzy_deck::pages::Page::initial_focus(list.read(cx)).unwrap();
+        list.focus(window, cx);
+    });
+    stage.press(cx, "shift-f10");
+    assert_eq!(menu(&stage, cx), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn a_right_click_beside_the_macros_does_nothing(cx: &mut TestAppContext) {
+    let stage = three(cx);
+    stage.click(cx, "macro-alpha");
+    right_click(&stage, cx, "macros-end");
+    assert_eq!(menu(&stage, cx), [""; 0]);
+    assert_eq!(stage.draft(cx).name, "alpha");
+    assert_eq!(stage.names(cx), ["alpha", "beta", "gamma"]);
+}
+
+#[gpui_kit::test]
+fn a_right_click_on_a_macro_that_is_partly_seen_opens_its_actions(cx: &mut TestAppContext) {
+    let macros = (0..60)
+        .map(|index| makro(&format!("m{index:02}"), "F13", vec![wait(1)]))
+        .map(|mut makro| {
+            makro.trigger.shortcut = None;
+            makro
+        })
+        .collect();
+    let stage = Stage::new(cx, macros);
+    // The row that the lower edge of the list cuts, clicked just above the edge.
+    let mut cut = None;
+    stage.act(cx, |window, cx| {
+        let edge = window.find("macros-list").bounds().bottom();
+        for index in 0..60 {
+            let id = gpui_kit::SharedString::from(format!("macro-m{index:02}"));
+            let Some(row) = window.try_find(id) else {
+                continue;
+            };
+            let row = row.bounds();
+            if row.top() < edge - px(2.0) && row.bottom() > edge + px(1.0) {
+                cut = Some((index, row));
+                let at = gpui_kit::point(row.center().x, edge - px(2.0));
+                let list = window.find("macros-list").bounds().origin;
+                let options = gpui_kit::test::ClickOptions::new()
+                    .with_offset(at - list)
+                    .with_button(gpui_kit::MouseButton::Right);
+                window.click_with_options("macros-list", options, cx);
+            }
+        }
+    });
+    let (index, row) = cut.expect("a row at the edge");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+    assert_eq!(stage.draft(cx).name, format!("m{index:02}"));
+    stage.act(cx, |window, _| {
+        let id = gpui_kit::SharedString::from(format!("macro-m{index:02}"));
+        assert_eq!(window.find(id).bounds(), row, "it did not move");
+        let menu = window.find("popup-menu").bounds();
+        assert!(menu.bottom() <= window.viewport_size().height, "{menu:?}");
+    });
+}
+
+#[gpui_kit::test]
+fn a_right_click_while_a_name_is_typed_keeps_it(cx: &mut TestAppContext) {
+    let stage = three(cx);
+    stage.click(cx, "macro-alpha");
+    stage.click(cx, "macro-name");
+    stage.press(cx, "secondary-a");
+    stage.input(cx, "First");
+    right_click(&stage, cx, "macro-alpha");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+    stage.press(cx, "escape");
+    stage.click(cx, "macro-name");
+    stage.input(cx, "!");
+    right_click(&stage, cx, "macro-beta");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+    stage.press(cx, "escape");
+    let names = stage.names(cx);
+    assert!(
+        names[0].contains("First") && names[0].contains('!'),
+        "{names:?}"
+    );
+    assert_eq!(names[1..], ["beta", "gamma"]);
+    stage.saved(cx, "the name", |macros| {
+        macros.iter().any(|makro| makro.name == names[0])
+    });
+}
+
+#[gpui_kit::test]
+fn a_right_click_does_not_end_a_recording(cx: &mut TestAppContext) {
+    let stage = three(cx);
+    stage.click(cx, "macro-alpha");
+    stage.click(cx, "record-actions");
+    for id in ["macro-beta", "macro-alpha"] {
+        right_click(&stage, cx, id);
+        assert_eq!(menu(&stage, cx), [""; 0], "{id}");
+        assert_eq!(stage.draft(cx).name, "alpha");
+        assert!(stage.shows(cx, "recording"));
+    }
+    for down in [true, false] {
+        stage.app.keys.raw(Trigger::Key(Key::H), down);
+    }
+    stage.app.keys.raw(Trigger::Key(Key::Escape), true);
+    settle(cx, "the end of the recording", |cx| {
+        stage.shows(cx, "use-recording")
+    });
+    // What was recorded is not in the macro yet.
+    right_click(&stage, cx, "macro-beta");
+    assert_eq!(menu(&stage, cx), [""; 0]);
+    stage.click(cx, "use-recording");
+    let press = stage.draft(cx).press;
+    assert!(
+        (press.iter()).any(|action| matches!(action, Action::KeyTap { key: Key::H, .. })),
+        "{press:?}"
+    );
+    right_click(&stage, cx, "macro-beta");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+}
+
+#[gpui_kit::test]
+fn a_right_click_in_a_narrow_window_stays_in_the_list(cx: &mut TestAppContext) {
+    let stage = three(cx);
+    cx.simulate_window_resize(stage.window, size(px(560.0), px(520.0)));
+    right_click(&stage, cx, "macro-beta");
+    assert_eq!(menu(&stage, cx), ACTIONS);
+    assert!(stage.shows(cx, "macro-beta") && !stage.shows(cx, "macro-name"));
+    // The countdown is in the editor.
+    choose(&stage, cx, "Test run");
+    assert!(stage.shows(cx, "macro-name"));
+    let editor = stage.editor(cx);
+    assert!(editor.read_with(cx, |editor, _| editor.is_testing()));
 }

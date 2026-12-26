@@ -91,7 +91,8 @@ pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
 pub use routing::{PlayingApp, Routing, RoutingServiceError};
 pub use shortcuts::{
     BindError, BindingFailure, BindingHealth, BindingId, BindingInfo, Capture, CaptureError,
-    CaptureUpdate, GlobalKeys, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner, Shortcuts,
+    CaptureUpdate, GlobalKeys, KeyUse, OnConflict, OwnedShortcut, ShortcutEvent, ShortcutOwner,
+    Shortcuts,
 };
 pub use soundboard::Soundboard;
 pub use state::{ServiceError, ServiceId};
@@ -102,6 +103,7 @@ use crate::emoji::EmojiStart;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
+use deck_core::injected::OwnInput;
 use deck_core::paths::Paths;
 use deck_core::settings::{Section, SettingsStore};
 use deck_palette::PaletteDeps;
@@ -205,6 +207,9 @@ pub struct Services {
     pub extensions: Extensions,
     /// The search engine of the palette.
     pub finder: Finder,
+    /// The keys that the deck itself presses. Whoever presses keys goes through it, and whoever
+    /// watches them asks it.
+    pub own_input: OwnInput,
     /// The same sections as [`Self::settings`], never changed.
     defaults: SettingsStore,
     requests: Sender<Request>,
@@ -248,12 +253,14 @@ impl Services {
         renamed::bring_up_to_date(&settings);
         keybindings::adopt_soundboard_shortcuts(&settings);
 
+        let own_input = deck_input::own_input();
         let shortcuts = Shortcuts::new(
             &settings,
             &commands,
             requests.clone(),
             &diagnostics,
             &states,
+            &own_input,
         );
         let routing = Routing::new(&settings, &diagnostics, &states);
         let audio = Audio::new(&paths, &settings, &diagnostics, &routing, &states);
@@ -272,7 +279,13 @@ impl Services {
             soundboard: Soundboard::new(&settings, &diagnostics, &states),
             camera: VirtualCamera::new(&settings, &diagnostics, &recorder, &media, &states),
             media,
-            input: Input::new(&settings, &diagnostics, requests.clone(), &states),
+            input: Input::new(
+                &settings,
+                &diagnostics,
+                requests.clone(),
+                &states,
+                &own_input,
+            ),
             clipboard: Clipboard::new(&settings, &diagnostics, &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
@@ -285,6 +298,7 @@ impl Services {
             recorder,
             extensions,
             finder,
+            own_input,
             paths,
             settings,
             commands,

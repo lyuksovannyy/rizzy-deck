@@ -38,7 +38,7 @@ default = ["tsx", "pipewire"]
 tsx = ["deck-ext/tsx"]
 pipewire = ["deck-capture/pipewire"]
 # Helpers for tests that open windows; see `services::headless`. Never in a build for users.
-test-support = ["gpui-kit/test-support"]
+test-support = ["gpui-kit/test-support", "deck-hotkeys/testing"]
 
 [dependencies]
 deck-ai = { path = "../deck-ai" }
