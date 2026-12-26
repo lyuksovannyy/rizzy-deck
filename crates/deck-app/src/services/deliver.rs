@@ -14,6 +14,12 @@
 //! protocol, which [`Paster`](super::Paster) is about. Without that protocol (GNOME) the text is
 //! copied while our window still has the focus, and the old content cannot be put back.
 //!
+//! On the other desktops and systems the old content goes through GPUI, which cannot write everything
+//! that it reads: X11 gets only text back, and files are lost on Windows and macOS. So only text comes
+//! back, without the formatting it may have had, which GPUI does not read. For anything else, what was
+//! picked stays on the clipboard, and the user is told. The clipboard history keeps every format and
+//! will do this for the picker, too, when the two modules are one.
+//!
 //! Without permission to press keys the text is copied, and the user is told once.
 
 use super::{Input, InputServiceError, Notice, Services, notify::Level};
@@ -23,8 +29,9 @@ use deck_core::settings::SettingKind;
 use deck_core::shortcut::Shortcut;
 use deck_core::{keys::Key, keys::Modifiers};
 use deck_input::{FocusedWindow, InputError};
-use gpui_kit::{App, AppContext as _, AsyncApp, ClipboardItem, Global};
+use gpui_kit::{App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem, Global};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// What happens to an entry that the user picks.
@@ -33,7 +40,7 @@ use std::time::Duration;
 pub enum Delivery {
     /// It goes to the clipboard.
     Copy,
-    /// It goes into the application the user was in. The clipboard stays as it was.
+    /// It goes into the application the user was in. The clipboard gets its old text back.
     Paste,
     /// Both.
     #[default]
@@ -75,8 +82,9 @@ const SETTLE: Duration = Duration::from_millis(60);
 /// nobody says when it has.
 const READ: Duration = Duration::from_millis(400);
 
-/// Whether the user was told that pasting does not work here.
-struct Told;
+/// What the user was told already, by the titles of the notices.
+#[derive(Default)]
+struct Told(HashSet<&'static str>);
 
 impl Global for Told {}
 
@@ -132,7 +140,12 @@ pub fn deliver(text: impl Into<String>, delivery: Delivery, cx: &mut App) {
                    on it.";
         tell_once("Pasted through the clipboard", why.into(), cx);
     }
-    let old = restores.then(|| cx.read_from_clipboard()).flatten();
+    let old = restores.then(|| Old::of(cx.read_from_clipboard()));
+    if old == Some(Old::Lost) {
+        let why = "Only text can be put back on the clipboard here. It had something else, so what \
+                   you picked stays on it.";
+        tell_once(NOT_RESTORED, why.into(), cx);
+    }
     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     cx.spawn(async move |cx| {
         wait_for_focus(&input, cx).await;
@@ -142,18 +155,41 @@ pub fn deliver(text: impl Into<String>, delivery: Delivery, cx: &mut App) {
         if let Err(error) = pressed.await {
             return cx.update(|cx| not_pasted(text, &input, &error, cx));
         }
-        if let Some(old) = old {
+        if let Some(Old::Text(old)) = old {
             cx.background_executor().timer(READ).await;
             cx.update(|cx| {
                 // Something that was copied meanwhile is newer.
                 let now = cx.read_from_clipboard().and_then(|item| item.text());
                 if now.as_ref() == Some(&text) {
-                    cx.write_to_clipboard(old);
+                    cx.write_to_clipboard(ClipboardItem::new_string(old));
                 }
             });
         }
     })
     .detach();
+}
+
+const NOT_RESTORED: &str = "The clipboard was not put back";
+
+/// What was on the clipboard before a paste.
+#[derive(Debug, PartialEq, Eq)]
+enum Old {
+    /// Text, and nothing that GPUI knows of besides.
+    Text(String),
+    /// Something that cannot be written as it was, such as an image or files, or that could not be
+    /// read.
+    Lost,
+}
+
+impl Old {
+    fn of(item: Option<ClipboardItem>) -> Self {
+        let Some(item) = item else { return Self::Lost };
+        let is_text = |entry: &ClipboardEntry| matches!(entry, ClipboardEntry::String(_));
+        match item.text() {
+            Some(text) if item.entries().iter().all(is_text) => Self::Text(text),
+            _ => Self::Lost,
+        }
+    }
 }
 
 fn copy(text: String, input: &Input, cx: &mut App) {
@@ -178,9 +214,8 @@ fn not_pasted(text: String, input: &Input, error: &InputError, cx: &mut App) {
     services.notify.show(notice.with_tag("deliver"));
 }
 
-fn tell_once(title: &str, why: String, cx: &mut App) {
-    if !cx.has_global::<Told>() {
-        cx.set_global(Told);
+fn tell_once(title: &'static str, why: String, cx: &mut App) {
+    if cx.default_global::<Told>().0.insert(title) {
         let notice = Notice::new(Level::Info, title, why).with_tag("deliver");
         Services::global(cx).notify.show(notice);
     }
@@ -271,7 +306,7 @@ mod tests {
     use crate::services::headless::{Headless, settle};
     use crate::services::{Backends, Paster, ServiceError, ServiceId};
     use deck_input::SimulatedEvent;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{ClipboardString, ExternalPaths, Image, ImageFormat, TestAppContext};
     use std::sync::{Arc, Mutex};
 
     // GPUI has a `test` of its own.
@@ -349,6 +384,58 @@ mod tests {
         assert_eq!(clipboard(cx).as_deref(), Some("b"));
         wait(cx, "pasting", |_| pressed(&app).len() == 4);
         wait(cx, "restoring", |cx| clipboard(cx).as_deref() == Some("a"));
+        assert!(!was_told(cx, NOT_RESTORED));
+    }
+
+    fn was_told(cx: &mut TestAppContext, title: &str) -> bool {
+        cx.update(|cx| cx.default_global::<Told>().0.contains(title))
+    }
+
+    #[gpui_kit::test]
+    fn what_cannot_be_put_back_is_not_replaced_by_nothing(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.install(cx);
+        let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+        let files = ExternalPaths(vec!["/nowhere/a.txt".into()].into());
+        let mixed = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("a.txt".into())),
+                ClipboardEntry::ExternalPaths(files.clone()),
+            ],
+        };
+        let only_files = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(files)],
+        };
+        for (place, old) in [ClipboardItem::new_image(&image), only_files, mixed]
+            .into_iter()
+            .enumerate()
+        {
+            cx.write_to_clipboard(old);
+            app.typed.take();
+            cx.update(|cx| deliver("x", Delivery::Paste, cx));
+            wait(cx, "pasting", |_| pressed(&app).len() == 4);
+            cx.executor().advance_clock(READ * 2);
+            cx.run_until_parked();
+            assert_eq!(clipboard(cx).as_deref(), Some("x"), "case {place}");
+            assert!(was_told(cx, NOT_RESTORED));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_empty_clipboard_is_not_called_restored(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.install(cx);
+        cx.update(|cx| deliver("x", Delivery::Paste, cx));
+        wait(cx, "pasting", |_| pressed(&app).len() == 4);
+        assert_eq!(clipboard(cx).as_deref(), Some("x"));
+        assert!(was_told(cx, NOT_RESTORED));
+        // Copying on purpose needs no words.
+        cx.update(|cx| cx.default_global::<Told>().0.clear());
+        cx.update(|cx| deliver("y", Delivery::CopyAndPaste, cx));
+        wait(cx, "pasting", |_| pressed(&app).len() == 8);
+        assert!(!was_told(cx, NOT_RESTORED));
     }
 
     #[gpui_kit::test]
@@ -407,10 +494,11 @@ mod tests {
                 Err(ServiceError::Unavailable { .. })
             )
         });
-        assert!(!cx.update(|cx| cx.has_global::<Told>()));
+        let title = "Copied, because pasting does not work";
+        assert!(!was_told(cx, title));
         cx.update(|cx| deliver("c", Delivery::Paste, cx));
         assert_eq!(clipboard(cx).as_deref(), Some("c"));
-        assert!(cx.update(|cx| cx.has_global::<Told>()));
+        assert!(was_told(cx, title));
         assert!(pressed(&app).is_empty());
     }
 }

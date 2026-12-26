@@ -120,7 +120,8 @@ impl Section for EmojiSettings {
         let mut list = vec![
             new("delivery", "When I pick an entry", Delivery::setting())
                 .with_description(
-                    "Paste puts it into the app you were in and leaves the clipboard as it was.",
+                    "Paste puts it into the app you were in and brings back the text that was on the \
+                     clipboard.",
                 )
                 .with_keywords(["clipboard", "insert", "type"]),
             new(
@@ -135,7 +136,7 @@ impl Section for EmojiSettings {
                     ("dark", "\u{1f44b}\u{1f3ff} Dark"),
                 ]),
             )
-            .with_description("One that you choose for a single emoji goes first."),
+            .with_description("A tone you pick for one emoji overrides this."),
             new(
                 "recents",
                 "Recently used",

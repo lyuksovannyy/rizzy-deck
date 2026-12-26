@@ -8,7 +8,9 @@ use crate::services::{
     BindingFailure, BindingHealth, BindingId, EmojiSettings, ServiceId, Services,
 };
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ICON_GAP, Named as _, ROW_INSET, SectionHeader, ShortcutField, confirm, icon};
+use crate::ui::{
+    ICON_GAP, Keycaps, Named as _, ROW_INSET, SectionHeader, ShortcutField, confirm, icon,
+};
 use deck_core::command::CommandId;
 use deck_core::settings::Section as _;
 use deck_hotkeys::BindingState;
@@ -335,6 +337,23 @@ impl Render for Options {
                 cx,
             ),
         ];
+        let keys = [
+            ("Enter", "Deliver the selected entry and close the picker"),
+            (
+                "Shift+Enter",
+                "Add it and pick another; Enter then delivers all of them",
+            ),
+            ("Alt+Enter", "Choose a skin tone or another variant"),
+            ("Mod+C", "Copy, whatever the setting above says"),
+            (
+                "Tab",
+                "Go to the grid, the categories and back to the search",
+            ),
+        ];
+        let keys = keys.map(|(keys, does)| {
+            let caps = Keycaps::parse(keys);
+            row(keys, does.into(), "".into(), None, false, caps, cx)
+        });
         let forget = services.emoji.clone();
         let reset = services.emoji.clone();
         let memory = vec![
@@ -395,7 +414,8 @@ impl Render for Options {
                     .children(self.render_problem(cx))
                     .child(group("Shortcuts", shortcuts, cx))
                     .child(group("Picker", picker, cx))
-                    .child(group("Categories of characters", categories, cx))
+                    .child(group("Keys in the picker", keys.into(), cx))
+                    .child(group("Character categories to show", categories, cx))
                     .child(group("Memory", memory, cx)),
             )
             .vertical_scrollbar(&self.scroll)

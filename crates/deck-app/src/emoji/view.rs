@@ -1,7 +1,7 @@
 //! The user interface of the picker.
 
 use super::forms::{Form, Forms};
-use super::glyphs::{self, Coverage, Drawn};
+use super::glyphs::{self, Coverage, Drawn, Gaps};
 use super::layout::{Item, Layout, Line, Of, Section, Shape, Step};
 use super::{EmojiStart, category_icon};
 use crate::bridge;
@@ -23,7 +23,6 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,17 +82,32 @@ const FOOTER_HEIGHT: f32 = 40.0;
 /// The side of a cell, and the size of the emoji in it.
 const CELL: f32 = 44.0;
 const GLYPH: f32 = 28.0;
+/// The most room a character takes in its cell.
+const WIDEST: f32 = 30.0;
 /// Kaomoji are text.
 const WIDE_GLYPH: f32 = 14.0;
 const LIST_PADDING: f32 = 8.0;
+/// The height of the title of a section, with the space above it.
+const TITLE: f32 = SectionHeader::HEIGHT + LIST_PADDING;
+/// The space between the edge of a cell and an emoji in it, where the title above it begins, too.
+const CELL_INSET: f32 = 6.0;
 const RAIL: f32 = 48.0;
 const RAIL_BUTTON: f32 = 32.0;
+const RAIL_GAP: f32 = 2.0;
+/// The space above and below the line between emojis and characters.
+const RAIL_LINE: f32 = 6.0;
 /// How many lines Page Up and Page Down move.
 const PAGE: usize = 6;
 /// How long the button is held for the skin tones.
 const HOLD: Duration = Duration::from_millis(400);
-/// The most collected entries that are shown before the search field; the newest are.
-const SHOWN_COLLECTED: usize = 8;
+/// The widest a collected entry is shown before the search field, and the room that is left for
+/// typing.
+const COLLECTED: f32 = 96.0;
+const LEAST_INPUT: f32 = 160.0;
+/// A picker with less room than this says less in the search field.
+const NARROW: f32 = 480.0;
+/// The least room for the shortcodes and code points in the footer.
+const LEAST_DETAILS: f32 = 60.0;
 /// How often to look for the text to style, and how long to wait before each time.
 const TEXT_LOOKS: usize = 6;
 const TEXT_LOOK: Duration = Duration::from_millis(50);
@@ -179,7 +193,7 @@ pub struct EmojiPicker {
     query: String,
     settings: EmojiSettings,
     usage: Usage,
-    missing: Arc<HashSet<usize>>,
+    gaps: Arc<Gaps>,
     layout: Layout,
     rail: Vec<Stop>,
     /// The heights of the lines at the interface scale they were made for, and where each begins.
@@ -197,7 +211,9 @@ pub struct EmojiPicker {
     /// Whether the user selected something since the last entry was collected, so that it goes along
     /// with the collected ones.
     fresh: bool,
-    hovered: Option<usize>,
+    /// Where the pointer was last. Only when it moves does what is under it get selected, not when
+    /// the list moves.
+    pointer: Option<Point<Pixels>>,
     scroll: VirtualListScrollHandle,
     settled: Rc<Cell<Settled>>,
     /// The first item of the category that was jumped to, whose title stays at the top while nothing
@@ -205,9 +221,15 @@ pub struct EmojiPicker {
     pinned: Option<usize>,
     /// Whether it still has to get there.
     pin_now: bool,
+    /// Whether the list still has to scroll to the selected entry.
+    reveal: bool,
     /// Where the selected cell was drawn last.
     cell: Rc<Cell<Bounds<Pixels>>>,
     rail_scroll: ScrollHandle,
+    /// Whether the rail still has to scroll to the current category.
+    reveal_stop: bool,
+    /// Whether there is little room, so that the search field says less.
+    narrow: bool,
     /// The category the rail shows as the current one.
     current: Option<&'static str>,
     rail_focus: FocusHandle,
@@ -231,10 +253,7 @@ impl EmojiPicker {
     /// A picker with everything in it. The first one of a run also looks for what the fonts lack.
     pub fn new(place: Place, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let services = Services::global(cx).clone();
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search emojis and symbols, or type a text to style\u{2026}")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder(false)));
         cx.subscribe_in(&input, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.moving = false;
@@ -253,7 +272,7 @@ impl EmojiPicker {
         )
         .detach();
         cx.observe_global::<Coverage>(|this, cx| {
-            this.missing = Coverage::missing(cx);
+            this.gaps = Coverage::gaps(cx);
             this.rebuild(cx);
             this.warn(cx);
         })
@@ -273,7 +292,7 @@ impl EmojiPicker {
             query: String::new(),
             settings: services.emoji.settings(),
             usage: services.emoji.usage(),
-            missing: Coverage::missing(cx),
+            gaps: Coverage::gaps(cx),
             layout: Layout::default(),
             rail: Vec::new(),
             sizes: Rc::default(),
@@ -284,13 +303,16 @@ impl EmojiPicker {
             aim: None,
             moving: false,
             fresh: true,
-            hovered: None,
+            pointer: None,
             scroll: VirtualListScrollHandle::new(),
             settled: Rc::new(Cell::new(Settled::Pending)),
             pinned: None,
             pin_now: false,
+            reveal: false,
             cell: Rc::default(),
             rail_scroll: ScrollHandle::new(),
+            reveal_stop: false,
+            narrow: false,
             current: None,
             rail_focus: cx.focus_handle(),
             grid_focus: cx.focus_handle(),
@@ -436,7 +458,12 @@ impl EmojiPicker {
 
     /// Searches for what is in the field.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value().trim().to_owned();
+        let typed = self.input.read(cx).value();
+        let query = match typed.trim() {
+            // One of the wide or narrow spaces may be looked for, but not the one of the keyboard.
+            "" => typed.trim_matches(' ').to_owned(),
+            query => query.to_owned(),
+        };
         if query != self.query {
             self.query = query;
             // Nothing of the old list is to be found again.
@@ -452,6 +479,9 @@ impl EmojiPicker {
         self.notice = None;
         self.pinned = None;
         self.pin_now = false;
+        if !self.query.is_empty() {
+            self.current = None;
+        }
         self.rebuild(cx);
     }
 
@@ -474,7 +504,6 @@ impl EmojiPicker {
         } else {
             self.results()
         };
-        self.hovered = None;
         self.forms = None;
         self.arrange(columns);
         let last = self.layout.items.len().saturating_sub(1);
@@ -529,7 +558,7 @@ impl EmojiPicker {
             let known = texts.iter().filter_map(|text| {
                 let index = Usage::entry_of(catalog, text)?;
                 let is_shown = self.settings.shown.has(catalog.category_of(index).id);
-                (is_shown && !self.missing.contains(&index))
+                (is_shown && !self.gaps.has(index))
                     .then(|| self.item(index, Some((*text).to_owned())))
             });
             known.collect()
@@ -541,9 +570,10 @@ impl EmojiPicker {
             let Some(category) = catalog.category(stop.id) else {
                 continue;
             };
-            let entries = category.entries.clone().filter(|index| {
-                catalog.entries()[*index].base.is_none() && !self.missing.contains(index)
-            });
+            let entries = category
+                .entries
+                .clone()
+                .filter(|index| catalog.entries()[*index].base.is_none() && !self.gaps.has(*index));
             let items = entries.map(|index| self.item(index, None)).collect();
             let shape = match category.kind {
                 Kind::Kaomoji => Shape::Wide,
@@ -561,7 +591,8 @@ impl EmojiPicker {
         let symbols_first = found.symbols_first();
         let is_shown = |found: &&Found| {
             let category = catalog.category_of(found.hit.index);
-            self.settings.shown.has(category.id)
+            // Its emoji is among the emojis.
+            self.settings.shown.has(category.id) && !self.gaps.doubled.contains(&found.hit.index)
         };
         let items = |list: &[Found], kaomoji: bool| -> Vec<Item> {
             let list = list.iter().filter(is_shown);
@@ -605,7 +636,7 @@ impl EmojiPicker {
         let label = match entry.label {
             Some(label) => Some(label.into()),
             // Only in the results: it was looked for, so it should be found.
-            None if self.missing.contains(&index) => {
+            None if self.gaps.missing.contains(&index) => {
                 let first = text.chars().next().unwrap_or_default();
                 Some(format!("{:X}", u32::from(first)).into())
             }
@@ -623,20 +654,8 @@ impl EmojiPicker {
         self.pinned = None;
         self.pin_now = false;
         self.fresh = true;
-        self.hovered = None;
         self.notice = None;
-        if !self.layout.items.is_empty() {
-            let line = self.layout.line_of(self.selected);
-            // The title of the first line of a section comes along.
-            let above = line.saturating_sub(1);
-            let is_first = matches!(self.layout.lines.get(above), Some(Line::Header(_)));
-            let line = if is_first && self.top_of(above) < self.offset() {
-                above
-            } else {
-                line
-            };
-            self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
-        }
+        self.reveal = true;
         self.settled.set(Settled::Pending);
         cx.notify();
     }
@@ -650,24 +669,72 @@ impl EmojiPicker {
         self.tops.get(line).copied().unwrap_or_default()
     }
 
-    /// The first item on the screen, if the selected one was scrolled off it.
-    fn first_visible(&self) -> Option<usize> {
+    /// The height of the list with the space below it.
+    fn length(&self, window: &Window) -> Pixels {
+        let last = self.sizes.last().map(|size| size.height);
+        self.tops.last().copied().unwrap_or_default()
+            + last.unwrap_or_default()
+            + to_px(u(LIST_PADDING), window)
+    }
+
+    /// Takes the selection along when the list was scrolled away from it: Enter must not deliver
+    /// what cannot be seen. It stays in its column.
+    fn stay_in_view(&mut self) {
         let height = self.scroll.base_handle().bounds().size.height;
-        if self.tops.is_empty() || height <= px(0.0) {
-            return None;
+        let is_scrolled = match self.settled.get() {
+            Settled::Pending => false,
+            Settled::At(offset) => offset != self.scroll.base_handle().offset(),
+        };
+        if !is_scrolled || height <= px(0.0) || self.layout.items.is_empty() {
+            return;
         }
         let (top, bottom) = (self.offset(), self.offset() + height);
         let line = self.layout.line_of(self.selected);
-        if self.top_of(line) < bottom && self.top_of(line) + self.sizes[line].height > top {
-            return None;
+        let size = self.sizes[line].height;
+        // Half of a line is enough to see what it is.
+        if self.top_of(line) + size / 2.0 >= top && self.top_of(line) + size / 2.0 <= bottom {
+            return;
         }
-        let first = self.tops.partition_point(|line| *line < top);
-        self.layout.lines[first.min(self.layout.lines.len())..]
-            .iter()
-            .find_map(|line| match line {
-                Line::Items { items, .. } => Some(items.start),
-                Line::Header(_) => None,
-            })
+        let is_whole = |line: &usize| {
+            matches!(self.layout.lines[*line], Line::Items { .. })
+                && self.top_of(*line) >= top
+                && self.top_of(*line) + self.sizes[*line].height <= bottom
+        };
+        let mut lines = 0..self.layout.lines.len();
+        let next = if self.top_of(line) < top {
+            lines.find(is_whole)
+        } else {
+            lines.rfind(is_whole)
+        };
+        let Some(next) = next else { return };
+        if let (Line::Items { items: from, .. }, Line::Items { items: to, .. }) =
+            (&self.layout.lines[line], &self.layout.lines[next])
+        {
+            let place = self.selected - from.start;
+            self.selected = to.start + place.min(to.len() - 1);
+            self.aim = None;
+            self.pinned = None;
+            // It was not chosen.
+            self.fresh = false;
+        }
+    }
+
+    /// Selects what the pointer moved onto. The list stays where it is.
+    fn point_at(&mut self, item: usize, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let before = self.pointer.replace(event.position);
+        // The first event may only say where the pointer has been all the time.
+        if before.is_none_or(|before| before == event.position)
+            || self.selected == item
+            || self.forms.is_some()
+            || self.hold.is_some()
+        {
+            return;
+        }
+        self.selected = item;
+        self.aim = None;
+        self.pinned = None;
+        self.notice = None;
+        cx.notify();
     }
 
     fn go(&mut self, step: Step, times: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -686,10 +753,6 @@ impl EmojiPicker {
             };
         }
         self.moving = true;
-        if let Some(first) = self.first_visible() {
-            self.aim = None;
-            return self.select(first, cx);
-        }
         let mut item = self.selected;
         let mut aim = self.aim;
         for _ in 0..times {
@@ -725,7 +788,7 @@ impl EmojiPicker {
         self.aim = None;
         self.moving = true;
         self.fresh = false;
-        self.hovered = None;
+        self.reveal = false;
         self.pinned = Some(first);
         self.pin_now = true;
         self.settled.set(Settled::Pending);
@@ -813,12 +876,12 @@ impl EmojiPicker {
     /// Shift+Enter: keeps the selected entry for later. The query is selected, so that typing begins
     /// the next one, while the arrow keys go on from here.
     fn collect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let item = match &self.forms {
-            Some(forms) => {
-                let form = forms.current().clone();
+        let form = self.forms.as_ref().map(|forms| forms.current().cloned());
+        let item = match form {
+            Some(form) => form.map(|form| {
                 self.remember_form(&form, cx);
-                Some(self.item(form.entry, Some(form.text.to_string())))
-            }
+                self.item(form.entry, Some(form.text.to_string()))
+            }),
             None => self.selected_item().cloned(),
         };
         self.close_forms(window, cx);
@@ -854,7 +917,11 @@ impl EmojiPicker {
             self.forms_scroll.scroll_to_item(forms.selected.0);
             self.forms_focus.focus(window, cx);
         } else {
-            self.notice = Some("There is no other form of this one.".into());
+            let what = match Catalog::get().entries()[index].kind {
+                Kind::Emoji => "This emoji has no variants.",
+                Kind::Symbol | Kind::Kaomoji => "This character has no variants.",
+            };
+            self.notice = Some(what.into());
         }
         cx.notify();
     }
@@ -888,7 +955,8 @@ impl EmojiPicker {
     }
 
     fn pick_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.forms.as_ref().map(|forms| forms.current().clone()) else {
+        let form = self.forms.as_ref().and_then(Forms::current).cloned();
+        let Some(form) = form else {
             return;
         };
         self.remember_form(&form, cx);
@@ -958,8 +1026,9 @@ impl EmojiPicker {
 
     fn line_height(&self, line: &Line) -> f32 {
         match line {
-            Line::Header(0) => SectionHeader::HEIGHT,
-            Line::Header(_) => SectionHeader::HEIGHT + LIST_PADDING,
+            // The one that stays above the list is enough.
+            Line::Header(0) => 0.0,
+            Line::Header(_) => TITLE,
             Line::Items { section, .. } => match self.layout.sections[*section].shape {
                 Shape::Cells => CELL,
                 Shape::Wide | Shape::Rows => ListRow::HEIGHT,
@@ -976,7 +1045,7 @@ impl EmojiPicker {
         let heights = self.layout.lines.iter();
         let heights = heights.map(|line| u(self.line_height(line)).to_pixels(rem));
         self.sizes = Rc::new(heights.map(|height| size(px(0.0), height)).collect());
-        let mut top = u(LIST_PADDING).to_pixels(rem);
+        let mut top = px(0.0);
         self.tops.clear();
         for size in self.sizes.iter() {
             self.tops.push(top);
@@ -997,33 +1066,59 @@ impl EmojiPicker {
             if self.pinned.is_some() && is_settled {
                 self.pin_now = true;
             } else if self.offset() != px(0.0) {
-                let line = self.layout.line_of(self.selected);
-                self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+                self.reveal = true;
             }
         }
     }
 
-    /// Brings the category that was jumped to to the top, as far as the list goes. The list's own way
-    /// moves only as much as is needed to see it.
-    fn pin(&mut self) {
-        let Some(item) = self.pinned.filter(|_| std::mem::take(&mut self.pin_now)) else {
+    /// Scrolls to where the list was asked to be: a category that was jumped to at the top, as far as
+    /// the list goes, or the selected entry on the screen. Done here and not by the list, so that the
+    /// title above it is right in the same frame.
+    fn settle(&mut self, window: &Window) {
+        let handle = self.scroll.base_handle();
+        let height = handle.bounds().size.height;
+        let most = (self.length(window) - height).max(px(0.0));
+        let top = if std::mem::take(&mut self.pin_now)
+            && let Some(item) = self.pinned
+        {
+            // Its title is the one above the list.
+            self.top_of(self.layout.line_of(item))
+        } else if self.reveal && height > px(0.0) {
+            let line = self.layout.line_of(self.selected);
+            let (top, bottom) = (
+                self.top_of(line),
+                self.top_of(line) + self.sizes[line].height,
+            );
+            let now = self.offset();
+            if top < now {
+                top
+            } else if bottom > now + height {
+                bottom - height
+            } else {
+                now
+            }
+        } else {
             return;
         };
-        // The title is the line above.
-        let line = self.layout.line_of(item).saturating_sub(1);
-        let padding = self.tops.first().copied().unwrap_or_default();
-        let end = self.top_of(self.tops.len().saturating_sub(1))
-            + self
-                .sizes
-                .last()
-                .map(|size| size.height)
-                .unwrap_or_default()
-            + padding;
-        let handle = self.scroll.base_handle();
-        let most = (end - handle.bounds().size.height).max(px(0.0));
-        let top = (self.top_of(line) - padding).min(most);
-        handle.set_offset(point(px(0.0), -top));
+        self.reveal = false;
+        handle.set_offset(point(px(0.0), -top.min(most)));
         self.settled.set(Settled::Pending);
+    }
+
+    /// The section at the top of the list, and the next one with how far its title has pushed the
+    /// first one away, if it does.
+    fn titles(&self) -> Option<(usize, Option<(usize, Pixels)>)> {
+        let offset = self.offset();
+        // A line that begins half a pixel further down is there.
+        let line = self.tops.partition_point(|top| *top <= offset + px(0.5));
+        let line = line.saturating_sub(1);
+        match self.layout.lines.get(line)? {
+            Line::Header(section) if *section > 0 => {
+                let pushed = (offset - self.top_of(line)).max(px(0.0));
+                Some((section - 1, Some((*section, pushed))))
+            }
+            Line::Header(section) | Line::Items { section, .. } => Some((*section, None)),
+        }
     }
 
     /// Finds the category that is on the screen, and shows it in the rail.
@@ -1035,6 +1130,7 @@ impl EmojiPicker {
         let line = if is_settled {
             self.layout.line_of(self.selected)
         } else {
+            // Half a title further, where the next category takes over.
             let top = self.offset() + self.sized_for;
             self.tops
                 .partition_point(|line| *line <= top)
@@ -1047,22 +1143,75 @@ impl EmojiPicker {
         };
         if current != self.current {
             self.current = current;
-            let place = self.rail.iter().position(|stop| Some(stop.id) == current);
-            if let Some(place) = place {
-                self.rail_scroll.scroll_to_item(place);
-            }
+            self.reveal_stop = true;
         }
     }
 
-    fn render_cell(&self, item: usize, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Scrolls the rail so far that the categories before and behind the current one can be seen,
+    /// too.
+    fn settle_rail(&mut self, window: &Window) {
+        let height = self.rail_scroll.bounds().size.height;
+        if !self.reveal_stop || height <= px(0.0) {
+            return;
+        }
+        self.reveal_stop = false;
+        let place = self
+            .rail
+            .iter()
+            .position(|stop| Some(stop.id) == self.current);
+        let Some(place) = place else { return };
+        let padding = to_px(u(LIST_PADDING), window);
+        let count = self.rail.len();
+        // A neighbor is whole with the padding behind it.
+        let from = match place {
+            0 => px(0.0),
+            _ => self.stop_at(place - 1, window) - padding,
+        };
+        let button = to_px(u(RAIL_BUTTON), window);
+        let to = self.stop_at((place + 1).min(count - 1), window) + button + padding;
+        let now = -self.rail_scroll.offset().y;
+        let next = if to > now + height { to - height } else { now };
+        let next = next.min(from).max(px(0.0));
+        self.rail_scroll.set_offset(point(px(0.0), -next));
+    }
+
+    /// Where the button of a category is in the rail.
+    fn stop_at(&self, place: usize, window: &Window) -> Pixels {
+        let first_symbol = self.rail.iter().position(|stop| stop.kind != Kind::Emoji);
+        let line = first_symbol.filter(|first| *first > 0 && place >= *first);
+        let line = line.map_or(px(0.0), |_| to_px(u(2.0 * RAIL_LINE), window) + px(1.0));
+        to_px(u(LIST_PADDING), window)
+            + to_px(u(RAIL_BUTTON + RAIL_GAP), window) * place as f32
+            + line
+    }
+
+    fn render_cell(
+        &self,
+        item: usize,
+        wide: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = cx.tokens();
         let Item { text, label, of } = &self.layout.items[item];
-        let (kind, name) = match of {
+        let (kind, name, text) = match of {
             Of::Entry(index) => {
                 let entry = &Catalog::get().entries()[*index];
-                (entry.kind, entry.name)
+                match entry.kind {
+                    Kind::Symbol => (entry.kind, entry.name, glyphs::drawn_text(*index)),
+                    kind => (kind, entry.name, text.clone()),
+                }
             }
-            Of::Styled(style) => (Kind::Symbol, style.title),
+            Of::Styled(style) => (Kind::Symbol, style.title, text.clone()),
+        };
+        let glyph = to_px(u(GLYPH), window);
+        let glyph = match (kind, wide) {
+            (_, true) => to_px(u(WIDE_GLYPH), window),
+            (Kind::Symbol, _) => {
+                let most = to_px(u(WIDEST), window);
+                glyphs::fitting(&text, kind, glyph, most, window.text_system())
+            }
+            _ => glyph,
         };
         let selected = item == self.selected && !self.layout.items.is_empty();
         let (rest, hovered, pressed) = if selected {
@@ -1081,10 +1230,10 @@ impl EmojiPicker {
             .aria_label(name)
             .aria_selected(selected)
             .test_support()
-            .map(|this| match wide {
-                false => this.size(u(CELL)).flex_none(),
-                true => this.h_full().flex_1().min_w_0().px(u(8.0)),
-            })
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .when(wide, |this| this.px(u(8.0)))
             .flex()
             .items_center()
             .justify_center()
@@ -1121,13 +1270,8 @@ impl EmojiPicker {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click(item, event, window, cx);
             }))
-            .on_hover(cx.listener(move |this, is_over: &bool, _, cx| {
-                if *is_over {
-                    this.hovered = Some(item);
-                } else if this.hovered == Some(item) {
-                    this.hovered = None;
-                }
-                cx.notify();
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                this.point_at(item, event, cx);
             }))
             .child(match label {
                 Some(label) => div()
@@ -1142,12 +1286,12 @@ impl EmojiPicker {
                     .text_color(tokens.text_secondary)
                     .child(label.clone()),
                 None => div()
-                    .text_size(u(if wide { WIDE_GLYPH } else { GLYPH }))
+                    .text_size(glyph)
                     .line_height(u(if wide { 20.0 } else { CELL }))
                     .when(wide, |this| this.max_w_full().truncate())
                     .when(!wide, |this| this.whitespace_nowrap())
                     .when_some(glyphs::font_of(kind), |this, font| this.font(font))
-                    .child(text.clone()),
+                    .child(text),
             })
             .into_any_element()
     }
@@ -1177,7 +1321,11 @@ impl EmojiPicker {
                 this.click(item, event, window, cx);
             }));
         div()
+            .id(("emoji-styled", item))
             .size_full()
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                this.point_at(item, event, cx);
+            }))
             .when_some(
                 glyphs::font_of(Kind::Emoji).filter(|_| is_pictures),
                 |this, font| this.font(font),
@@ -1186,7 +1334,24 @@ impl EmojiPicker {
             .into_any_element()
     }
 
-    fn render_line(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// The title of a section, above what begins at the same place in the list.
+    fn render_title(&self, section: usize) -> Div {
+        let Section { title, shape, .. } = &self.layout.sections[section];
+        let inset = match shape {
+            Shape::Cells => LIST_PADDING + CELL_INSET - ROW_INSET,
+            Shape::Wide | Shape::Rows => LIST_PADDING,
+        };
+        div()
+            .h(u(TITLE))
+            .w_full()
+            .px(u(inset))
+            .flex()
+            .flex_col()
+            .justify_end()
+            .child(SectionHeader::new(title.clone()))
+    }
+
+    fn render_line(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let line = &self.layout.lines[index];
         let frame = div()
             .h(u(self.line_height(line)))
@@ -1194,13 +1359,8 @@ impl EmojiPicker {
             .px(u(LIST_PADDING))
             .flex();
         match line {
-            Line::Header(section) => {
-                let title = self.layout.sections[*section].title.clone();
-                frame
-                    .flex_col()
-                    .justify_end()
-                    .child(SectionHeader::new(title))
-            }
+            Line::Header(0) => frame,
+            Line::Header(section) => self.render_title(*section),
             Line::Items { section, items } => {
                 let per_line = self.layout.per_line(*section);
                 let gaps = per_line - items.len();
@@ -1209,19 +1369,99 @@ impl EmojiPicker {
                     Shape::Rows => {
                         frame.children(items.clone().map(|item| self.render_styled(item, cx)))
                     }
-                    Shape::Cells => {
-                        frame.children(items.clone().map(|item| self.render_cell(item, false, cx)))
+                    // They share the width, so that both edges are where those of a row are.
+                    Shape::Cells | Shape::Wide => {
+                        let wide = *shape == Shape::Wide;
+                        let cells = items.clone();
+                        frame
+                            .children(cells.map(|item| self.render_cell(item, wide, window, cx)))
+                            .children((0..gaps).map(|_| div().flex_1()))
                     }
-                    Shape::Wide => frame
-                        .children(items.clone().map(|item| self.render_cell(item, true, cx)))
-                        .children((0..gaps).map(|_| div().flex_1())),
                 }
             }
         }
         .into_any_element()
     }
 
-    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// What was collected, the newest at the end, as far as there is room for it, and how many come
+    /// before that.
+    fn render_collected(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        const PADDING: f32 = 8.0;
+        const GAP: f32 = 2.0;
+        let tokens = cx.tokens();
+        let entries = Catalog::get().entries();
+        let text_system = window.text_system();
+        let shown = |item: &Item| {
+            let kind = item.entry().map(|index| entries[index].kind);
+            let kind = kind.filter(|_| item.label.is_none());
+            let text = item.label.clone().unwrap_or_else(|| item.text.clone());
+            (kind, text)
+        };
+        // The icon and the gaps around it, and the input.
+        let taken = 2.0 * (LIST_PADDING + ROW_INSET) + 16.0 + 2.0 * ICON_GAP + LEAST_INPUT;
+        let width = self.total_width(window);
+        let most = (width - to_px(u(taken), window)).min(width * 0.5);
+        let more = to_px(u(32.0), window);
+        let mut room = most - to_px(u(2.0 * PADDING), window);
+        let mut count = 0;
+        for item in self.collected.iter().rev() {
+            let (kind, text) = shown(item);
+            let size = to_px(u(text::TITLE), window);
+            let width = glyphs::width_of(&text, kind, size, text_system);
+            room -= width.min(to_px(u(COLLECTED), window)) + to_px(u(GAP), window);
+            let is_last = count + 1 == self.collected.len();
+            if count > 0 && room < if is_last { px(0.0) } else { more } {
+                break;
+            }
+            count += 1;
+        }
+        let hidden = self.collected.len() - count;
+        let items = self.collected[hidden..].iter().map(|item| {
+            let (kind, text) = shown(item);
+            div()
+                .flex_none()
+                .max_w(u(COLLECTED))
+                .truncate()
+                .when_some(kind.and_then(glyphs::font_of), |this, font| this.font(font))
+                .child(text)
+        });
+        div()
+            .id("emoji-collected")
+            .role(Role::Label)
+            .aria_label(format!("{} collected", self.collected.len()))
+            .test_support()
+            .flex_none()
+            .max_w(most.max(to_px(u(COLLECTED), window)))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(u(GAP))
+            .px(u(PADDING))
+            .h(u(32.0))
+            .rounded(px(radius::CONTROL))
+            .bg(tokens.raised)
+            .text_size(u(text::TITLE))
+            .when(hidden > 0, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_size(u(text::SMALL))
+                        .text_color(tokens.text_secondary)
+                        .child(format!("+{hidden}")),
+                )
+            })
+            .children(items)
+    }
+
+    /// The width of the picker as it was drawn last.
+    fn total_width(&self, window: &Window) -> Pixels {
+        match self.width.get() {
+            width if width > px(0.0) => width + to_px(u(RAIL), window) + px(1.0),
+            _ => window.viewport_size().width,
+        }
+    }
+
+    fn render_search(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let is_empty = self.input.read(cx).value().is_empty();
         let mut context = KeyContext::default();
@@ -1237,18 +1477,6 @@ impl EmojiPicker {
         if self.input.read(cx).selected_range() == (end..end) {
             context.add("end");
         }
-        let hidden = self.collected.len().saturating_sub(SHOWN_COLLECTED);
-        let collected = self.collected[hidden..].iter().map(|item| {
-            let is_emoji = item
-                .entry()
-                .is_some_and(|index| Catalog::get().entries()[index].kind == Kind::Emoji);
-            let font = glyphs::font_of(Kind::Emoji).filter(|_| is_emoji);
-            div()
-                .max_w(u(96.0))
-                .truncate()
-                .when_some(font, |this, font| this.font(font))
-                .child(item.label.clone().unwrap_or_else(|| item.text.clone()))
-        });
         div()
             .key_context(context)
             .h(u(SEARCH_HEIGHT))
@@ -1259,41 +1487,22 @@ impl EmojiPicker {
             .px(u(LIST_PADDING + ROW_INSET))
             .child(icon("search", 16.0, tokens.text_tertiary))
             .when(!self.collected.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("emoji-collected")
-                        .role(Role::Label)
-                        .aria_label(format!("{} collected", self.collected.len()))
-                        .test_support()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(u(2.0))
-                        .px(u(8.0))
-                        .h(u(32.0))
-                        .rounded(px(radius::CONTROL))
-                        .bg(tokens.raised)
-                        .text_size(u(text::TITLE))
-                        .when(hidden > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_size(u(text::SMALL))
-                                    .text_color(tokens.text_secondary)
-                                    .child(format!("+{hidden}")),
-                            )
-                        })
-                        .children(collected),
-                )
+                this.child(self.render_collected(window, cx))
             })
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.input)
-                        .id("emoji-search")
-                        .aria_label("Search emojis and symbols")
-                        .appearance(false)
-                        .px_0()
-                        .text_size(u(text::TITLE)),
-                ),
+                div()
+                    .id("emoji-input")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        Input::new(&self.input)
+                            .id("emoji-search")
+                            .aria_label("Search emojis and symbols")
+                            .appearance(false)
+                            .px_0()
+                            .text_size(u(text::TITLE)),
+                    ),
             )
     }
 
@@ -1328,7 +1537,13 @@ impl EmojiPicker {
                 .items_center()
                 // Emojis, and then characters.
                 .when(Some(index) == first_symbol && index > 0, |this| {
-                    this.child(div().w(u(20.0)).h(px(1.0)).my(u(6.0)).bg(tokens.separator))
+                    this.child(
+                        div()
+                            .w(u(20.0))
+                            .h(px(1.0))
+                            .my(u(RAIL_LINE))
+                            .bg(tokens.separator),
+                    )
                 })
                 .child(
                     div()
@@ -1347,7 +1562,18 @@ impl EmojiPicker {
                         .bg(rest)
                         .hover(|style| style.bg(hovered))
                         .active(|style| style.bg(pressed))
-                        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                        .tooltip(move |window, cx| {
+                            let title = title.clone();
+                            Tooltip::element(move |_, cx| {
+                                hint(
+                                    title.clone(),
+                                    "Tab",
+                                    "goes to the grid and the categories",
+                                    cx,
+                                )
+                            })
+                            .build(window, cx)
+                        })
                         .child(icon(category_icon(id), 16.0, color))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.jump(id, window, cx);
@@ -1367,7 +1593,7 @@ impl EmojiPicker {
             .flex()
             .flex_col()
             .items_center()
-            .gap(u(2.0))
+            .gap(u(RAIL_GAP))
             .py(u(LIST_PADDING))
             .overflow_y_scroll()
             .children(stops)
@@ -1378,15 +1604,35 @@ impl EmojiPicker {
             return EmptyState::new(
                 "search-x",
                 "No results",
-                format!("Nothing matches \u{201c}{}\u{201d}.", self.query),
+                format!(
+                    "Nothing matches \u{201c}{}\u{201d}. Try another word, or type letters to style \
+                     them.",
+                    self.query
+                ),
             )
             .into_any_element();
         }
         self.measure_lines(window);
-        self.pin();
+        self.settle(window);
+        self.stay_in_view();
         self.follow();
+        let titles = self.titles().map(|(section, next)| {
+            let pushed = next.map_or(px(0.0), |(_, pushed)| pushed);
+            let below = to_px(u(TITLE), window) - pushed;
+            let title = |section, top| self.render_title(section).absolute().left_0().top(top);
+            let next = next.filter(|_| pushed > px(0.0));
+            div()
+                .id("emoji-section")
+                .test_support()
+                .relative()
+                .h(u(TITLE))
+                .flex_none()
+                .overflow_hidden()
+                .child(title(section, -pushed))
+                .children(next.map(|(next, _)| title(next, below)))
+        });
         let (settled, handle) = (self.settled.clone(), self.scroll.base_handle().clone());
-        div()
+        let list = div()
             .id("emoji-grid")
             .role(Role::ListBox)
             .aria_label("Emojis and symbols")
@@ -1394,19 +1640,20 @@ impl EmojiPicker {
             .track_focus(&self.grid_focus)
             .test_support()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .child(
                 v_virtual_list(
                     cx.entity(),
                     "emoji-list",
                     self.sizes.clone(),
-                    |this, range, _, cx| {
+                    |this, range, window, cx| {
                         range
-                            .map(|index| this.render_line(index, cx))
+                            .map(|index| this.render_line(index, window, cx))
                             .collect::<Vec<_>>()
                     },
                 )
-                .py(u(LIST_PADDING))
+                .pb(u(LIST_PADDING))
                 .track_scroll(&self.scroll),
             )
             .vertical_scrollbar(self.scroll.base_handle())
@@ -1415,19 +1662,22 @@ impl EmojiPicker {
                 if settled.get() == Settled::Pending {
                     settled.set(Settled::At(handle.offset()));
                 }
-            })
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(titles)
+            .child(list)
             .into_any_element()
     }
 
-    /// The name of what is selected or under the pointer, and what else is known about it.
+    /// The name of what is selected, and what else is known about it.
     fn about(&self) -> Option<(SharedString, SharedString)> {
         if let Some(forms) = &self.forms {
-            return Some((forms.current().name.clone(), SharedString::default()));
+            return Some((forms.current()?.name.clone(), SharedString::default()));
         }
-        let item = self
-            .layout
-            .items
-            .get(self.hovered.unwrap_or(self.selected))?;
+        let item = self.selected_item()?;
         let entry = match item.of {
             Of::Styled(style) => return Some((style.title.into(), SharedString::default())),
             Of::Entry(index) => &Catalog::get().entries()[index],
@@ -1452,14 +1702,87 @@ impl EmojiPicker {
         Some((name.into(), more.join("   ").into()))
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The buttons of the footer from the left to the right, the one for Enter last.
+    fn footer_buttons(&self) -> Vec<FooterButton> {
+        let mut buttons = Vec::new();
+        let button = |id, label: &str, keys| FooterButton {
+            id,
+            label: label.to_owned().into(),
+            keys,
+        };
+        let has_forms = self
+            .selected_item()
+            .and_then(Item::entry)
+            .is_some_and(|index| Catalog::get().has_forms(index));
+        if self.forms.is_some() {
+            buttons.push(button(BACK, "Back", "Escape"));
+        } else if has_forms {
+            buttons.push(button(VARIANTS, "Variants", "Alt+Enter"));
+        }
+        if self.layout.items.is_empty() {
+            return buttons;
+        }
+        buttons.push(button(ADD, "Add", "Shift+Enter"));
+        let primary = match self.place {
+            Place::Page => Delivery::Copy,
+            Place::Popup => self.settings.delivery,
+        };
+        let count =
+            self.collected.len() + usize::from(self.is_selected_chosen() || self.forms.is_some());
+        let label = match self.collected.is_empty() {
+            true => primary.title().to_owned(),
+            false => format!("{} {count}", primary.title()),
+        };
+        buttons.push(button(PICK, &label, "Enter"));
+        buttons
+    }
+
+    /// Leaves out of the footer what there is no room for beside the name: first how to collect, and
+    /// then what "Alt+Enter" is called. Returns how much room the name and the details have.
+    fn fit_footer(&self, buttons: &mut Vec<FooterButton>, name: Pixels, window: &Window) -> Pixels {
+        let settings = match self.place {
+            Place::Popup => 28.0 + 1.0 + 2.0 * FOOTER_GAP,
+            Place::Page => 0.0,
+        };
+        let taken = LIST_PADDING + ROW_INSET + 8.0 + settings;
+        let all = self.total_width(window) - to_px(u(taken), window);
+        let room = |buttons: &[FooterButton]| {
+            let widths = buttons.iter().map(|button| button.width(window));
+            all - widths.fold(px(0.0), |sum, width| sum + width)
+        };
+        if room(buttons) < name {
+            buttons.retain(|button| button.id != ADD);
+        }
+        if room(buttons) < name
+            && let Some(button) = buttons.iter_mut().find(|button| button.id == VARIANTS)
+        {
+            button.label = SharedString::default();
+        }
+        room(buttons)
+    }
+
+    fn render_footer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let (hovered, pressed) = (tokens.hovered, tokens.pressed);
-        let button = |id: &'static str, label: SharedString, keys: &str, color| {
+        let (name, more) = self.about().unwrap_or_default();
+        let size = to_px(u(text::BODY), window);
+        let name_width = glyphs::width_of(&name, None, size, window.text_system());
+        let mut buttons = self.footer_buttons();
+        let room = self.fit_footer(&mut buttons, name_width, window);
+        let has_details = room - name_width - to_px(u(ICON_GAP), window)
+            >= to_px(u(LEAST_DETAILS), window)
+            && !more.is_empty();
+        let buttons = buttons.into_iter().map(|button| {
+            let FooterButton { id, label, keys } = button;
+            let is_primary = id == PICK;
+            let spoken = match label.is_empty() {
+                true => "Variants".into(),
+                false => label.clone(),
+            };
             div()
                 .id(id)
                 .role(Role::Button)
-                .aria_label(label.clone())
+                .aria_label(spoken)
                 .test_support()
                 .h(u(28.0))
                 .flex_none()
@@ -1470,30 +1793,34 @@ impl EmojiPicker {
                 .rounded(px(radius::CONTROL))
                 .hover(|style| style.bg(hovered))
                 .active(|style| style.bg(pressed))
-                .text_color(color)
-                .child(label)
+                .text_color(if is_primary {
+                    tokens.text
+                } else {
+                    tokens.text_secondary
+                })
+                .when(!label.is_empty(), |this| this.child(label))
                 .child(Keycaps::parse(keys))
-        };
-        let has_forms = self
-            .selected_item()
-            .and_then(Item::entry)
-            .is_some_and(|index| Catalog::get().has_forms(index));
-        let primary = match self.place {
-            Place::Page => Delivery::Copy,
-            Place::Popup => self.settings.delivery,
-        };
-        let count = self.collected.len() + usize::from(self.is_selected_chosen());
-        let primary = match self.collected.is_empty() {
-            true => primary.title().to_owned(),
-            false => format!("{} {count}", primary.title()),
-        };
-        let (name, more) = self.about().unwrap_or_default();
+                .when_some(tip(id), |this, (what, keys, does)| {
+                    this.tooltip(move |window, cx| {
+                        Tooltip::element(move |_, cx| hint(what.into(), keys, does, cx))
+                            .build(window, cx)
+                    })
+                })
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| match id {
+                        BACK => this.close_forms(window, cx),
+                        VARIANTS => this.show_forms(window, cx),
+                        ADD => this.collect(window, cx),
+                        _ => this.pick(window, cx),
+                    }),
+                )
+        });
         div()
             .h(u(FOOTER_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
-            .gap(u(4.0))
+            .gap(u(FOOTER_GAP))
             .pl(u(LIST_PADDING + ROW_INSET))
             .pr(u(8.0))
             .child(
@@ -1516,39 +1843,28 @@ impl EmojiPicker {
                                 .child(notice.clone()),
                         ),
                         None => this
-                            .child(div().flex_shrink_1().min_w_0().truncate().child(name))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(tokens.text_tertiary)
-                                    .child(more),
-                            ),
+                                    .map(|this| match has_details {
+                                        // Measured, so nothing of it is cut off.
+                                        true => this.flex_none(),
+                                        false => this.min_w_0().truncate(),
+                                    })
+                                    .child(name),
+                            )
+                            .when(has_details, |this| {
+                                this.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(tokens.text_tertiary)
+                                        .child(more),
+                                )
+                            }),
                     }),
             )
-            .when(has_forms, |this| {
-                this.child(
-                    button(
-                        "emoji-forms",
-                        "Variants".into(),
-                        "Alt+Enter",
-                        tokens.text_secondary,
-                    )
-                    .on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| {
-                            this.show_forms(window, cx);
-                        },
-                    )),
-                )
-            })
-            .when(!self.layout.items.is_empty(), |this| {
-                this.child(
-                    button("emoji-pick", primary.into(), "Enter", tokens.text).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.pick(window, cx)),
-                    ),
-                )
-            })
+            .children(buttons)
             .when(self.place == Place::Popup, |this| {
                 this.child(div().w(px(1.0)).h(u(16.0)).bg(tokens.separator))
                     .child(
@@ -1584,6 +1900,9 @@ impl EmojiPicker {
                 .flex_none()
                 .flex()
                 .children(row.iter().enumerate().map(|(place, form)| {
+                    let Some(form) = form else {
+                        return div().size(u(CELL)).flex_none().into_any_element();
+                    };
                     let selected = forms.selected == (line, place);
                     let (rest, hovered) = match selected {
                         true => (tokens.selected, tokens.selected_hover),
@@ -1605,6 +1924,17 @@ impl EmojiPicker {
                         .border_color(if selected { tokens.accent } else { rest })
                         .bg(rest)
                         .hover(|style| style.bg(hovered))
+                        // Enter is for what the pointer is on, as in the grid.
+                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            let before = this.pointer.replace(event.position);
+                            if let Some(forms) = &mut this.forms
+                                && before.is_some_and(|before| before != event.position)
+                                && forms.selected != (line, place)
+                            {
+                                forms.selected = (line, place);
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if let Some(forms) = &mut this.forms {
                                 forms.selected = (line, place);
@@ -1623,6 +1953,7 @@ impl EmojiPicker {
                                 .when_some(font.clone(), |this, font| this.font(font))
                                 .child(form.text.clone()),
                         )
+                        .into_any_element()
                 }))
         });
         let panel = div()
@@ -1667,8 +1998,71 @@ const RECENT: &str = "recent";
 const FREQUENT: &str = "frequent";
 /// The section of the query in other letters.
 const STYLES: &str = "styles";
-/// The styles that are made of emojis.
-const PICTURES: [&str; 2] = ["regional", "keycap"];
+/// The styles for which the emoji fonts have to be asked first. The letters of regional indicators
+/// are in no other font, but digits are, and those stay text there.
+const PICTURES: [&str; 1] = ["keycap"];
+
+const BACK: &str = "emoji-back";
+const VARIANTS: &str = "emoji-forms";
+const ADD: &str = "emoji-add";
+const PICK: &str = "emoji-pick";
+const FOOTER_GAP: f32 = 4.0;
+
+/// A button of the footer. Without a label only the keys are there.
+struct FooterButton {
+    id: &'static str,
+    label: SharedString,
+    keys: &'static str,
+}
+
+impl FooterButton {
+    /// How wide it is, with the gap beside it.
+    fn width(&self, window: &Window) -> Pixels {
+        let label = match self.label.is_empty() {
+            true => px(0.0),
+            false => {
+                let size = to_px(u(text::BODY), window);
+                glyphs::width_of(&self.label, None, size, window.text_system())
+                    + to_px(u(8.0), window)
+            }
+        };
+        label + Keycaps::parse(self.keys).width(window) + to_px(u(16.0 + FOOTER_GAP), window)
+    }
+}
+
+/// What the tooltip of a button says: a title, and keys with what they do.
+fn tip(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match id {
+        ADD => Some((
+            "Keep it and pick another",
+            "Backspace",
+            "removes the last one",
+        )),
+        PICK => Some(("Deliver and close", "Mod+C", "always copies")),
+        VARIANTS => Some(("Skin tones and other variants", "Alt+Enter", "opens them")),
+        _ => None,
+    }
+}
+
+/// A tooltip with a title, and below it keys with what they do.
+fn hint(title: SharedString, keys: &str, does: &'static str, cx: &App) -> Div {
+    div().flex().flex_col().gap(u(4.0)).child(title).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(u(8.0))
+            .text_color(cx.tokens().text_secondary)
+            .child(Keycaps::parse(keys))
+            .child(does),
+    )
+}
+
+fn placeholder(narrow: bool) -> &'static str {
+    match narrow {
+        true => "Search emojis\u{2026}",
+        false => "Search emojis, or type text to style\u{2026}",
+    }
+}
 
 impl Focusable for EmojiPicker {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -1679,8 +2073,16 @@ impl Focusable for EmojiPicker {
 impl Render for EmojiPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fit(window);
+        let narrow = self.total_width(window) < to_px(u(NARROW), window);
+        if self.narrow != narrow {
+            self.narrow = narrow;
+            self.input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder(narrow), window, cx);
+            });
+        }
         let separator = cx.tokens().separator;
         let grid = self.render_grid(window, cx);
+        self.settle_rail(window);
         let (width, picker) = (self.width.clone(), cx.weak_entity());
         div()
             .id("emoji-picker")
@@ -1715,7 +2117,7 @@ impl Render for EmojiPicker {
             .on_action(cx.listener(|this, _: &Collect, window, cx| this.collect(window, cx)))
             .on_action(cx.listener(|this, _: &Uncollect, window, cx| this.uncollect(window, cx)))
             .on_action(cx.listener(|this, _: &CopyPick, window, cx| {
-                if let Some(form) = this.forms.as_ref().map(|it| it.current().clone()) {
+                if let Some(form) = this.forms.as_ref().and_then(Forms::current).cloned() {
                     this.remember_form(&form, cx);
                 }
                 this.finish(Delivery::Copy, window, cx);
@@ -1739,7 +2141,7 @@ impl Render for EmojiPicker {
             .flex_col()
             .text_size(u(text::BODY))
             .text_color(cx.tokens().text)
-            .child(self.render_search(cx))
+            .child(self.render_search(window, cx))
             .child(div().h(px(1.0)).flex_none().bg(separator))
             .child(
                 div()
@@ -1766,7 +2168,7 @@ impl Render for EmojiPicker {
                     ),
             )
             .child(div().h(px(1.0)).flex_none().bg(separator))
-            .child(self.render_footer(cx))
+            .child(self.render_footer(window, cx))
             .children(self.render_forms(window, cx))
     }
 }

@@ -70,13 +70,15 @@ fn main() -> Outcome {
         std::thread::sleep(Duration::from_millis(2));
         cx.run_until_parked();
     }
-    let missing = cx.update(|cx| Coverage::missing(cx));
+    let gaps = cx.update(|cx| Coverage::gaps(cx));
+    let missing = &gaps.missing;
     let entries = Catalog::get().entries();
     println!(
-        "looked at the fonts for {} entries in {:?}, {} are missing",
+        "looked at the fonts for {} entries in {:?}, {} are missing, {} only there as emojis",
         entries.len(),
         began.elapsed(),
-        missing.len()
+        missing.len(),
+        gaps.doubled.len()
     );
     let mut names: Vec<_> = missing.iter().map(|index| &entries[*index]).collect();
     names.sort_by_key(|entry| entry.text());
@@ -110,6 +112,18 @@ fn main() -> Outcome {
     category(&mut cx, &out, "emoji-symbols", POPUP, "arrows", 0.0)?;
     category(&mut cx, &out, "emoji-kaomoji", POPUP, "kaomoji", 0.0)?;
     category(&mut cx, &out, "emoji-spaces", POPUP, "punctuation", 0.0)?;
+    category(&mut cx, &out, "emoji-greek", POPUP, "greek", 0.0)?;
+    category(&mut cx, &out, "emoji-enclosed", POPUP, "enclosed", 0.0)?;
+    category(&mut cx, &out, "emoji-technical", POPUP, "symbols", 1000.0)?;
+    // Just before the title of the next category takes the place of the one above the list.
+    category(
+        &mut cx,
+        &out,
+        "emoji-title-pushed",
+        POPUP,
+        "currency",
+        280.0,
+    )?;
     popup(&mut cx, &out, "emoji-search", POPUP, "heart", &["right"])?;
     popup(
         &mut cx,
@@ -141,7 +155,17 @@ fn main() -> Outcome {
     popup(&mut cx, &out, "emoji-style-123", POPUP, "123", &[])?;
     let several = &["shift-enter", "right", "shift-enter", "right"];
     popup(&mut cx, &out, "emoji-several", POPUP, "party", several)?;
+    let text = "hello 2026";
+    popup(&mut cx, &out, "emoji-style-digits", POPUP, text, &[])?;
+    let nothing = "~~~~??";
+    popup(&mut cx, &out, "emoji-nothing", POPUP, nothing, &[])?;
+    let eight = &["shift-enter", "down"].repeat(8);
+    popup(&mut cx, &out, "emoji-many", POPUP, "hello world", eight)?;
     popup(&mut cx, &out, "emoji-narrow", NARROW, "", &[])?;
+    let eight = &["shift-enter", "right"].repeat(8);
+    popup(&mut cx, &out, "emoji-narrow-many", NARROW, "party", eight)?;
+    let surfing = "woman surfing";
+    popup(&mut cx, &out, "emoji-narrow-variants", NARROW, surfing, &[])?;
     page(&mut cx, &out, "emoji-page", false)?;
     page(&mut cx, &out, "emoji-settings", true)?;
     look(&mut cx, Theme::Dark, Accent::Purple)?;
