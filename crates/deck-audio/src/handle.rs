@@ -185,6 +185,8 @@ struct ChannelRuntime {
     processor_latency: Arc<AtomicU32>,
     /// Changes whenever the source does, so that a device stream opened for an old one is refused.
     generation: u64,
+    /// See [`MixerHandle::hold_from_microphone`].
+    held: bool,
 }
 
 #[derive(Default)]
@@ -461,6 +463,27 @@ impl MixerHandle {
         self.set(id, ChannelParam::SendMuted(mix, muted), |channel| {
             channel.set_send_muted(mix, muted);
         })
+    }
+
+    /// Keeps these channels out of the [`Microphone`](MixId::Microphone) mix, and lets the others in
+    /// again, as far as their sends allow it. That is how the user is muted while sounds go on. It is
+    /// no setting of the channels: [`Self::config`] does not show it, and a new channel is not held.
+    pub fn hold_from_microphone(&self, held: &[ChannelId]) -> Result<(), AudioError> {
+        let mut control = self.shared.control.lock();
+        let channels = control.config.channels.iter();
+        let ids: Vec<ChannelId> = channels.map(|channel| channel.id).collect();
+        for id in ids {
+            let is_held = held.contains(&id);
+            let known = control.channels.get(&id).map(|channel| channel.held);
+            if known.is_none_or(|known| known == is_held) {
+                continue;
+            }
+            control.send(Command::Channel(id, ChannelParam::Held(is_held)))?;
+            if let Some(channel) = control.channels.get_mut(&id) {
+                channel.held = is_held;
+            }
+        }
+        Ok(())
     }
 
     /// Whether the user hears the channel; the audience is not affected. The same as unmuting its
@@ -909,6 +932,7 @@ impl Control {
             meter: Arc::default(),
             processor_latency: Arc::default(),
             generation: self.next_id(),
+            held: false,
         };
         let sample_rate = shared.format.sample_rate;
         let channel = Channel::new(ChannelInit {

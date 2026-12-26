@@ -32,6 +32,8 @@ pub(crate) enum ChannelParam {
     Solo(bool),
     Fader(MixId, f32),
     SendMuted(MixId, bool),
+    /// Kept out of the microphone mix, whatever its send says.
+    Held(bool),
 }
 
 pub(crate) enum Command {
@@ -150,6 +152,8 @@ pub(crate) struct Channel {
     /// One, or zero while muted.
     gate: Ramp,
     solo: bool,
+    /// Kept out of the microphone mix for as long as the user is muted.
+    held: bool,
     processor: Option<ProcessorSlot>,
     sends: [MixSend; MixId::COUNT],
     /// Removed by the user and fading out.
@@ -173,6 +177,7 @@ impl Channel {
             input_gain: ramp(init.input_gain),
             gate: ramp(if init.muted { 0.0 } else { 1.0 }),
             solo: init.solo,
+            held: false,
             processor: None,
             // The faders fade in from silence, so a channel never starts with a click.
             sends: init.sends.map(|(fader, muted)| MixSend {
@@ -488,6 +493,7 @@ impl Graph {
                     ChannelParam::InputGain(gain) => channel.input_gain.set(gain),
                     ChannelParam::Muted(muted) => channel.gate.set(if muted { 0.0 } else { 1.0 }),
                     ChannelParam::Solo(solo) => channel.solo = solo,
+                    ChannelParam::Held(held) => channel.held = held,
                     ChannelParam::Fader(mix, gain) => channel.sends[mix.index()].fader = gain,
                     ChannelParam::SendMuted(mix, muted) => {
                         channel.sends[mix.index()].muted = muted;
@@ -539,7 +545,7 @@ impl Graph {
         }
     }
 
-    /// Works out every send from its fader, its mute and the solo buttons.
+    /// Works out every send from its fader, its mute, the solo buttons and the mute of the user.
     fn update_gains(&mut self) {
         let any_solo = self.channels.iter().any(|channel| channel.solo);
         for channel in &mut self.channels {
@@ -548,8 +554,9 @@ impl Graph {
             }
             for mix in MixId::ALL {
                 let shut_out = any_solo && !channel.solo && self.solo_scope.includes(mix);
+                let held = channel.held && mix == MixId::Microphone;
                 let send = &mut channel.sends[mix.index()];
-                let open = !send.muted && !shut_out;
+                let open = !send.muted && !shut_out && !held;
                 send.ramp.set(if open { send.fader } else { 0.0 });
             }
         }

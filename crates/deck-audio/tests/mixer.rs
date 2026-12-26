@@ -153,6 +153,38 @@ fn a_caller_is_in_the_stream_and_not_in_the_microphone() {
     assert!(rig.handle.channel(voice).unwrap().to_microphone);
 }
 
+/// The user is muted, and sounds go on.
+#[test]
+fn a_held_voice_leaves_the_microphone_and_nothing_else() {
+    let mut rig = Rig::new();
+    let voice = rig.constant(0.1, 0.1);
+    let sounds = rig.constant(0.2, 0.2);
+    let microphone = MixId::Microphone;
+    for id in [voice, sounds] {
+        rig.handle.set_send_muted(id, microphone, false).unwrap();
+    }
+    let hears = |rig: &mut Rig, level: f32| {
+        rig.expect([0.3; 2], [0.3; 2]);
+        let heard = rig.level(microphone)[0];
+        assert!((heard - level).abs() < 1e-4, "{heard} instead of {level}");
+    };
+    hears(&mut rig, 0.3);
+    let before = rig.handle.config();
+    for _ in 0..2 {
+        rig.handle.hold_from_microphone(&[voice]).unwrap();
+        hears(&mut rig, 0.2);
+    }
+    assert_eq!(rig.handle.config(), before, "no setting");
+    // Neither its send nor another configuration lets it in.
+    rig.handle.set_send_muted(voice, microphone, true).unwrap();
+    rig.handle.set_send_muted(voice, microphone, false).unwrap();
+    hears(&mut rig, 0.2);
+    rig.handle.apply_config(before).unwrap();
+    hears(&mut rig, 0.2);
+    rig.handle.hold_from_microphone(&[]).unwrap();
+    hears(&mut rig, 0.3);
+}
+
 #[test]
 fn linked_faders_move_together() {
     let rig = Rig::new();
