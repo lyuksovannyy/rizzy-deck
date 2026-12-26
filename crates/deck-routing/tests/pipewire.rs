@@ -1796,7 +1796,7 @@ fn private_stubborn_players_do_not_hold_up_the_end() {
     let sound = dir.path().join("sound");
     write_sine(&sound, 440.0, 0.5, 120.0);
     let backend = open(NAMESPACE);
-    let _hardware = speakers(backend.as_ref());
+    let hardware = speakers(backend.as_ref());
     let names = ["One", "Two", "Three", "Four"];
     let players = names.map(|name| Player::new(name, &sound, dir.path()));
     let config = RoutingConfig {
@@ -1840,6 +1840,8 @@ fn private_stubborn_players_do_not_hold_up_the_end() {
             assert_eq!(pauses.collect::<Vec<_>>(), [0; 4]);
         }
     }
+    drop(players);
+    backend.remove_device(&hardware).unwrap();
 }
 
 /// Plays into a channel and the copies until it is killed.
