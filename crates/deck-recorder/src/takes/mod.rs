@@ -62,6 +62,7 @@
 //!
 //! [`fake`] has files and a sound output that a test makes up, and moves by hand.
 
+mod decode;
 mod edit;
 mod export;
 pub mod fake;
@@ -77,6 +78,7 @@ mod strip;
 mod take;
 mod view;
 
+pub use decode::FfmpegMedia;
 pub use edit::{
     Edit, Look, MAX_DB, NEW_TEXT, SILENT_DB, SoundEdit, TextLayer, TrackEdit, canvas, gain, scene,
     tile_source,
@@ -84,8 +86,8 @@ pub use edit::{
 pub use export::{SaveEnd, SaveJob, SaveProgress, SaveTo, Saved, save};
 pub use look::apply_look;
 pub use media::{
-    FfmpegMedia, KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk,
-    SoundInput, SoundStream, Stopper,
+    KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
+    SoundStream, Stopper,
 };
 pub use mosaic::{
     Arrangement, GAP, Layout, LayoutMode, Placed, StageRect, StageSize, layout, ranks,

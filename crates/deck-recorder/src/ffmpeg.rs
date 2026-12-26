@@ -158,6 +158,17 @@ impl Ffmpeg {
         command
     }
 
+    /// Runs it to the end, also if that is a bad one: for what it says about a file.
+    pub(crate) fn ask<S: AsRef<OsStr>>(
+        &self,
+        what: &str,
+        args: impl IntoIterator<Item = S>,
+        limit: Duration,
+    ) -> Result<Finished, RecorderError> {
+        run(self.command().args(args), &[], limit)
+            .map_err(RecorderError::io(format!("{what}: ffmpeg")))
+    }
+
     /// Runs it to the end.
     pub(crate) fn run<S: AsRef<OsStr>>(
         &self,

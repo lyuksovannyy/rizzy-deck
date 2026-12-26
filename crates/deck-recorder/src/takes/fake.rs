@@ -16,6 +16,7 @@
 //!     at: Duration::from_secs(2),
 //!     rate: FrameRate::FPS_30,
 //!     size: CanvasSize::new(320, 180),
+//!     use_hardware: false,
 //! })?;
 //! // The file has 60 pictures a second, and each says which one it is.
 //! assert_eq!(pictures.next()?.as_ref().and_then(picture_number), Some(120));
@@ -35,7 +36,7 @@ use super::media::{
     KeyAsk, Media, PictureAsk, PictureInfo, PictureStream, Probe, SoundAsk, SoundInput,
     SoundStream, Stopper,
 };
-use super::sound::{SOUND_RATE, SoundMaker, SoundOut};
+use super::sound::{SOUND_RATE, SoundMaker, SoundOut, frame_at};
 use super::take::{Part, Sound, Take, TakeKind, Tile};
 use crate::error::RecorderError;
 use crate::manifest::TrackKind;
@@ -259,7 +260,7 @@ impl Media for FakeMedia {
         let delay = files.iter().map(|file| file.delay).max();
         Ok(Box::new(FakeSounds {
             session: Session::new(self, delay.unwrap_or_default()),
-            next: frames(ask.at),
+            next: frame_at(ask.at),
             files,
         }))
     }
@@ -326,16 +327,19 @@ struct FakePictures {
 impl PictureStream for FakePictures {
     fn next(&mut self) -> Result<Option<VideoFrame>, RecorderError> {
         let at = match self.times {
-            Times::From(at, rate) => at + rate.time_of(self.next),
+            Times::From(at, rate) => rate.time_of(rate.nearest(at) + self.next),
             Times::Every(every) => {
                 every.saturating_mul(u32::try_from(self.next).unwrap_or(u32::MAX))
             }
         };
-        if !self.session.wait() || at >= self.file.end {
+        // Behind the end there is still the last one.
+        let is_last = self.next == 0 && matches!(self.times, Times::From(..));
+        if !self.session.wait() || (at >= self.file.end && !is_last) {
             return Ok(None);
         }
         self.next += 1;
-        let number = at.checked_sub(self.file.start);
+        let last = self.file.end.saturating_sub(self.fps.interval());
+        let number = at.min(last).checked_sub(self.file.start);
         let number = number.map(|time| self.fps.index_at(time) as u16);
         Ok(Some(numbered(number, self.size, at)?))
     }
@@ -359,7 +363,7 @@ impl SoundStream for FakeSounds {
         }
         for moment in out.chunks_mut((2 * self.files.len()).max(1)) {
             for (file, stereo) in self.files.iter().zip(moment.chunks_mut(2)) {
-                let is_on = (frames(file.start)..frames(file.end)).contains(&self.next);
+                let is_on = (frame_at(file.start)..frame_at(file.end)).contains(&self.next);
                 let sample = if is_on { sample_at(self.next) } else { 0.0 };
                 for (side, value) in stereo.iter_mut().zip([sample, -sample]) {
                     *side = value;
@@ -373,10 +377,6 @@ impl SoundStream for FakeSounds {
     fn stopper(&self) -> Stopper {
         self.session.stopper()
     }
-}
-
-fn frames(time: Duration) -> u64 {
-    (time.as_nanos() * u128::from(SOUND_RATE) / 1_000_000_000) as u64
 }
 
 /// The left sample of every [`FakeFile`] with sound at this frame, counted from the start of the take at
@@ -469,7 +469,7 @@ impl FakeSound {
     pub fn advance(&self, time: Duration) -> Duration {
         let mut output = self.0.lock();
         let left = output.pushed.len() / 2 - output.heard;
-        let frames = left.min(frames(time) as usize);
+        let frames = left.min(frame_at(time) as usize);
         output.heard += frames;
         Duration::from_secs(frames as u64) / SOUND_RATE
     }
@@ -596,6 +596,7 @@ mod tests {
             at,
             rate: FrameRate::FPS_60,
             size: CanvasSize::new(64, 36),
+            use_hardware: false,
         }
     }
 

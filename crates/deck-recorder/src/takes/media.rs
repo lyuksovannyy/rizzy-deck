@@ -1,11 +1,9 @@
-//! Reading the files of a recording: the one place that knows how ffmpeg is asked.
+//! Reading the files of a recording: what a player asks, whoever answers it.
+//! [`FfmpegMedia`](super::FfmpegMedia) does it with ffmpeg.
 //!
 //! All times are times of the take, which are the timestamps in its files.
-//!
-//! To be written (package 2): [`FfmpegMedia`]. The signatures are final.
 
 use crate::error::RecorderError;
-use crate::ffmpeg::Ffmpeg;
 use crate::pacing::FrameRate;
 use crate::scene::CanvasSize;
 use deck_core::media::VideoFrame;
@@ -43,12 +41,15 @@ pub struct PictureAsk {
     pub file: PathBuf,
     /// [`Part::file_start`](super::Part::file_start).
     pub file_start: Duration,
-    /// The time of the first picture that is wanted.
+    /// The time of the first picture that is wanted: a multiple of the time between two pictures.
     pub at: Duration,
     /// How many there are per second, whatever the file has.
     pub rate: FrameRate,
     /// The size to scale the whole picture to, whatever its shape. The caller keeps the shape.
     pub size: CanvasSize,
+    /// Decode on the graphics card, if there is one that can. The first picture takes longer then (0.2 s in
+    /// a test), and all others need half as much of the processor.
+    pub use_hardware: bool,
 }
 
 /// Which small pictures to read, for dragging and for previews.
@@ -108,7 +109,9 @@ impl fmt::Debug for Stopper {
 
 /// Pictures, one after the other. When it is dropped, the file is closed.
 pub trait PictureStream: Send {
-    /// The next one; blocks until it is there. `None` at the end of the file.
+    /// The next one; blocks until it is there. `None` at the end of the file. The first one is always there:
+    /// it is the last picture of the file for a time behind its end. One whose memory is that of the picture
+    /// before is the same picture.
     ///
     /// [`VideoFrame::pts`] is its time in the take: for [`Media::pictures`] the `n`th is at
     /// `at + n / rate`, and for [`Media::key_pictures`] at `n * every`. At a time before the file begins
@@ -147,44 +150,4 @@ pub trait Media: Send + Sync {
 
     /// Opens sounds at any time.
     fn sounds(&self, ask: &SoundAsk) -> Result<Box<dyn SoundStream>, RecorderError>;
-}
-
-/// Reads files with ffmpeg, one process per stream.
-///
-/// To be written by package 2.
-#[derive(Debug, Clone)]
-pub struct FfmpegMedia {
-    ffmpeg: Ffmpeg,
-}
-
-impl FfmpegMedia {
-    /// With this program.
-    pub fn new(ffmpeg: Ffmpeg) -> Self {
-        Self { ffmpeg }
-    }
-
-    /// The program.
-    pub fn ffmpeg(&self) -> &Ffmpeg {
-        &self.ffmpeg
-    }
-}
-
-const PLAYING: RecorderError = RecorderError::NotYet("playing a recording");
-
-impl Media for FfmpegMedia {
-    fn probe(&self, _: &Path) -> Result<Probe, RecorderError> {
-        Err(PLAYING)
-    }
-
-    fn pictures(&self, _: &PictureAsk) -> Result<Box<dyn PictureStream>, RecorderError> {
-        Err(PLAYING)
-    }
-
-    fn key_pictures(&self, _: &KeyAsk) -> Result<Box<dyn PictureStream>, RecorderError> {
-        Err(PLAYING)
-    }
-
-    fn sounds(&self, _: &SoundAsk) -> Result<Box<dyn SoundStream>, RecorderError> {
-        Err(PLAYING)
-    }
 }
