@@ -226,18 +226,20 @@ fn several_are_collected_and_delivered_together(cx: &mut TestAppContext) {
     assert_eq!(chosen(&picker, cx), "🎉");
     act(window, cx, |window, cx| {
         assert!(window.try_find("emoji-collected").is_some());
-        window.press(mod_key!("a"), cx);
+        // The arrow keys go on from there, and typing begins the next query.
+        window.press("right", cx);
     });
+    assert_ne!(chosen(&picker, cx), "🎉");
     type_in(window, cx, "rocket");
+    assert_eq!(chosen(&picker, cx), "🎉🚀");
     press(window, cx, &["shift-enter", "shift-enter"]);
-    act(window, cx, |window, cx| window.press(mod_key!("a"), cx));
     press(window, cx, &["backspace", "backspace"]);
     assert!(popup(cx).is_some());
     press(window, cx, &["enter"]);
     settle(cx, "closing", |cx| popup(cx).is_none());
-    // The second Backspace had nothing to delete in the field, and took one rocket away. The entry
-    // selected last goes along.
-    assert_eq!(clipboard(cx).as_deref(), Some("🎉🚀😀"));
+    // The second Backspace had nothing to delete in the field, and took one rocket away. The first of
+    // all, which is selected now, was not asked for.
+    assert_eq!(clipboard(cx).as_deref(), Some("🎉🚀"));
 }
 
 #[gpui_kit::test]

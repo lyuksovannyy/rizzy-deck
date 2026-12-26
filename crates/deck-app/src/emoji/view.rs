@@ -194,7 +194,8 @@ pub struct EmojiPicker {
     aim: Option<f32>,
     /// Whether the user moves the selection rather than the cursor.
     moving: bool,
-    /// Whether something was selected since the last entry was collected.
+    /// Whether the user selected something since the last entry was collected, so that it goes along
+    /// with the collected ones.
     fresh: bool,
     hovered: Option<usize>,
     scroll: VirtualListScrollHandle,
@@ -444,7 +445,8 @@ impl EmojiPicker {
                 ..Layout::default()
             };
             self.selected = 0;
-            self.fresh = true;
+            // An emptied field selects the first of all, which nobody asked for.
+            self.fresh = !self.query.is_empty();
             self.scroll.base_handle().set_offset(Point::default());
         }
         self.notice = None;
@@ -722,7 +724,7 @@ impl EmojiPicker {
         self.selected = first;
         self.aim = None;
         self.moving = true;
-        self.fresh = true;
+        self.fresh = false;
         self.hovered = None;
         self.pinned = Some(first);
         self.pin_now = true;
@@ -767,7 +769,9 @@ impl EmojiPicker {
             return self.pick_form(window, cx);
         }
         if self.rail_focus.is_focused(window) {
-            return self.grid_focus.focus(window, cx);
+            self.fresh = true;
+            self.grid_focus.focus(window, cx);
+            return cx.notify();
         }
         self.finish(self.settings.delivery, window, cx);
     }
@@ -806,7 +810,8 @@ impl EmojiPicker {
         }
     }
 
-    /// Shift+Enter: keeps the selected entry for later.
+    /// Shift+Enter: keeps the selected entry for later. The query is selected, so that typing begins
+    /// the next one, while the arrow keys go on from here.
     fn collect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let item = match &self.forms {
             Some(forms) => {
@@ -820,14 +825,16 @@ impl EmojiPicker {
         if let Some(item) = item {
             self.collected.push(item);
             self.fresh = false;
+            self.moving = true;
             self.notice = None;
+            self.input
+                .update(cx, |input, cx| input.select_all(window, cx));
             cx.notify();
         }
     }
 
     fn uncollect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.collected.pop();
-        self.fresh = true;
         if self.grid_focus.is_focused(window) {
             self.focus(window, cx);
         }
