@@ -1,8 +1,8 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a clipboard history, a soundboard, an audio mixer with effects, and a scene recorder with a virtual
-camera.
+radial menus, a clipboard history, an emoji picker, a soundboard, an audio mixer with effects and routes, and a
+scene recorder with a virtual camera.
 
 It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
 it on those systems yet.** [Status](#status) has the details.
@@ -29,7 +29,8 @@ it on those systems yet.** [Status](#status) has the details.
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
-  delay and voice changers.
+  delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
+  voice with its effects and the soundboard without choosing anything.
 - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
   microphone of another application, or to a virtual microphone with a name of your choice.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
@@ -66,11 +67,12 @@ it on those systems yet.** [Status](#status) has the details.
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
-| Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
+| Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
 | Recording what the computer plays; needs the mixer to be on | Works on PipeWire | Not run | Not run, macOS 14.6 or later |
 | Capturing displays and windows | Works on KDE (Wayland); X11 only under Xwayland | Not run | Not run, needs Screen Recording |
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
 | Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
@@ -159,8 +161,8 @@ too.
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |
 
 macOS asks for these permissions: Screen Recording to capture displays and windows, System Audio Recording for
-the sound of applications, Camera, Microphone, Accessibility for macros and radial menus, and Input Monitoring
-for mouse buttons as shortcuts.
+the sound of applications, Camera, Microphone, Accessibility for macros, radial menus and pasting, and Input
+Monitoring for mouse buttons as shortcuts.
 
 ## Build
 
@@ -249,7 +251,7 @@ rizzy-deck --help
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Settings | `~/.config/rizzy-deck` | `%APPDATA%\rizzy-deck` | `~/Library/Application Support/rizzy-deck` |
-| Macros, radial menus, sounds, scenes, recent emojis | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
+| Macros, radial menus, sounds, scenes, clipboard history, recent emojis | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
 | Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
 
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
