@@ -1051,6 +1051,24 @@ impl Audio {
         devices
     }
 
+    /// Where a sound output beside the mixer plays, such as that for recordings: where the user hears the
+    /// mixer, and without that the default output or another real one. `devices` are those of that output.
+    pub(super) fn output_beside(&self, devices: &deck_audio::DeviceList) -> DeviceSelection {
+        let monitor = self.mixer().map(|mixer| mixer.config().monitor.device);
+        if let Ok(DeviceSelection::Id(id)) = monitor
+            && devices.find(deck_audio::Direction::Output, &id).is_some()
+        {
+            return DeviceSelection::Id(id);
+        }
+        let mut config: RoutingConfig = self.0.settings.get();
+        config.desktop_device = true;
+        let avoided = avoided_names(&config, self.own_names(&config));
+        let copies = format!("{}.app.", deck_routing::DEFAULT_NAMESPACE);
+        layout::real_output(devices, None, |device| {
+            is_named(device, &avoided) || device.id.name().starts_with(&copies)
+        })
+    }
+
     /// `is_furnished` is false for a new mixer that never ran. It is not written down, or the next
     /// start would take it for one from which the user has removed the microphone.
     fn write(&self, config: &MixerConfig, is_furnished: bool) {
@@ -1080,6 +1098,13 @@ impl Audio {
         }
         self.0.diagnostics.clear(ServiceId::Audio, "save");
     }
+}
+
+/// The names of the devices into which nothing of the deck may play: its `own`, and existing ones that channels
+/// record. Those are the user's, but the monitor mix would play into itself there.
+fn avoided_names(config: &RoutingConfig, own: Vec<String>) -> Vec<String> {
+    let recorded = config.channels.iter().filter_map(|c| c.device.clone());
+    own.into_iter().chain(recorded).collect()
 }
 
 /// Whether a device has one of these names, inside or on the outside.
@@ -1397,10 +1422,7 @@ impl Keeper {
         config.desktop_device = true;
         let own = self.service.own_names(&config);
         lock(&inner.own).clone_from(&own);
-        // Existing devices that channels record are the user's, but the monitor mix would play into
-        // itself there.
-        let recorded = config.channels.iter().filter_map(|c| c.device.clone());
-        let avoided: Vec<String> = own.into_iter().chain(recorded).collect();
+        let avoided = avoided_names(&config, own);
         let ours = |device: &deck_audio::DeviceInfo| is_named(device, &avoided);
 
         let result = {

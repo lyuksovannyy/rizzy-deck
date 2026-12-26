@@ -87,7 +87,8 @@ pub use media::{
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
 pub use playback::{
-    MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem, SilentOutput,
+    EngineOutput, Loaded, MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem,
+    PreviewTask, SilentOutput,
 };
 pub use radial::Radial;
 pub use recorder::{Recorder, ffmpeg_command, is_matched, split_source};
@@ -273,6 +274,7 @@ impl Services {
             &paths,
         );
         let media = Media::new(&settings, &diagnostics, &audio, &states);
+        let playback = Playback::new(&paths, &recorder);
         let services = Self {
             notify: Notifier::new(requests.clone()),
             soundboard: Soundboard::new(&settings, &diagnostics, &states),
@@ -289,7 +291,7 @@ impl Services {
             audio,
             routes,
             recorder,
-            playback: Playback::default(),
+            playback,
             extensions,
             finder,
             paths,
