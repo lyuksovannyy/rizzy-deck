@@ -5,14 +5,16 @@ use super::look::{length, pad_paint, picture, stop_mark};
 use super::{Playing, SoundboardPage};
 use crate::builtin_keys;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, Keycaps, SteadyTooltip as _, confirm, icon};
+use crate::ui::{
+    DISABLED, EntryMenu as _, EntryMenus as _, Keycaps, SteadyTooltip as _, confirm, icon,
+};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use deck_soundboard::{BoardId, PlayMode, Sound, SoundId, Soundboard, SoundboardError};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -415,8 +417,8 @@ impl SoundboardPage {
         let group = SharedString::from(format!("pad-{id}"));
         let is_hold = sound.mode == PlayMode::Hold;
         let (pressed, clicked, stopped, edited) = (id.clone(), id.clone(), id.clone(), id.clone());
-        let page = cx.weak_entity();
         let menu_of = id.clone();
+        let is_cursor = self.cursor() == Some(index);
         let hovered = tokens.hovered;
         let dragged = DraggedPad {
             id: id.clone(),
@@ -654,10 +656,15 @@ impl SoundboardPage {
                     }))
                 }
             })
-            .context_menu(move |menu, window, cx| match page.upgrade() {
-                Some(page) => sound_menu(menu, &page, &menu_of, window, cx),
-                None => menu,
-            });
+            .entry_menu_of(
+                cx.weak_entity(),
+                is_cursor.then_some(&self.current_pad),
+                move |this, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.select(&id, window, cx);
+                },
+                move |page, menu, window, cx| sound_menu(menu, page, &menu_of, window, cx),
+            );
         pad.into_any_element()
     }
 
@@ -765,6 +772,7 @@ impl SoundboardPage {
             .aria_label("Sounds")
             .test_support()
             .track_focus(&self.focus)
+            .entry_menus(&self.current_pad)
             .size_full()
             .on_key_down(cx.listener(Self::on_grid_key))
             .on_drag_move(

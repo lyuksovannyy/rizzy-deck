@@ -5,7 +5,7 @@ use super::grid::DraggedPad;
 use super::look::{pad_paint, picture};
 use crate::builtin_keys;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{confirm, icon, step};
+use crate::ui::{EntryMenu as _, EntryMenus as _, confirm, icon, step};
 use deck_core::color::Rgb;
 use deck_soundboard::{Board, BoardId, SoundIcon};
 use gpui_kit::base::TestSupportExt as _;
@@ -358,6 +358,16 @@ impl SoundboardPage {
                     this.show_board(&open, window, cx);
                 }
             }))
+            .entry_menu_of(
+                cx.weak_entity(),
+                (index == self.current).then_some(&self.current_tab),
+                move |this, window, cx| {
+                    this.tabs_focus.focus(window, cx);
+                    this.show_board(&id, window, cx);
+                },
+                // It is the open one by now.
+                |page, menu, window, cx| board_menu(menu, page, window, cx),
+            )
             .into_any_element()
     }
 
@@ -422,6 +432,7 @@ impl SoundboardPage {
                             .aria_label("Boards")
                             .test_support()
                             .track_focus(&self.tabs_focus)
+                            .entry_menus(&self.current_tab)
                             .min_w_0()
                             .overflow_x_scroll()
                             .track_scroll(&self.tabs_scroll)

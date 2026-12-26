@@ -133,6 +133,9 @@ pub struct SoundboardPage {
     pad_width: f32,
     focus: FocusHandle,
     tabs_focus: FocusHandle,
+    /// Where the pad and the tab are that the keyboard is at, for their menus.
+    current_pad: FocusHandle,
+    current_tab: FocusHandle,
     tabs_scroll: ScrollHandle,
     scroll: UniformListScrollHandle,
     /// Follows the library.
@@ -295,6 +298,8 @@ impl Page for SoundboardPage {
             pad_width: 0.0,
             focus,
             tabs_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            current_pad: cx.focus_handle(),
+            current_tab: cx.focus_handle(),
             tabs_scroll: ScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
             library: None,
