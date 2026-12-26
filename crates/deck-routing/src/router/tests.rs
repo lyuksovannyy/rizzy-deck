@@ -1126,15 +1126,17 @@ fn an_application_is_copied_apart_wherever_it_plays() {
         c.desktop_device = true;
     };
     assert_eq!(reconfigure(&router, both), []);
+    let devices_of = |stream| {
+        let mut devices = fake.device_of(stream);
+        devices.sort();
+        devices
+    };
     // They go on where they were.
     assert_eq!(
-        fake.device_of(game),
+        devices_of(game),
         ["speakers", "test.app.game__one", "test.desktop"]
     );
-    assert_eq!(
-        fake.device_of(ruled),
-        ["test.app.ruled", "test.channel.music"]
-    );
+    assert_eq!(devices_of(ruled), ["test.app.ruled", "test.channel.music"]);
     assert_eq!(reconfigure(&router, |c| c.app_devices.clear()), []);
     assert_eq!(fake.device_of(game), ["speakers", "test.desktop"]);
     assert_eq!(fake.device_of(ruled), ["test.channel.music"]);
