@@ -7,8 +7,11 @@
 #
 #   winget install Rustlang.Rustup LLVM.LLVM JRSoftware.InnoSetup
 #
-# -SkipInstaller only builds and checks the files.
-param([switch]$SkipInstaller)
+# -SkipInstaller only builds and checks the files. -Debug makes a debug build. scripts\setup.ps1 installs
+# all of this and then runs this script.
+#
+# Without [Parameter()] or [CmdletBinding()], which would bring a -Debug of their own.
+param([switch]$SkipInstaller, [switch]$Debug)
 $ErrorActionPreference = "Stop"
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -32,13 +35,16 @@ function Invoke-Cargo {
 }
 Push-Location $root
 try {
-    Invoke-Cargo build --release -p rizzy-deck
-    Invoke-Cargo build --release -p deck-vcam --features camera-source --example rizzy_deck_camera_source
+    $options = @("build", "--locked")
+    if (-not $Debug) { $options += "--release" }
+    Invoke-Cargo @options -p rizzy-deck
+    Invoke-Cargo @options -p deck-vcam --features camera-source --example rizzy_deck_camera_source
 } finally {
     Pop-Location
 }
 
-$release = Join-Path $env:CARGO_TARGET_DIR "release"
+$folder = if ($Debug) { "debug" } else { "release" }
+$release = Join-Path $env:CARGO_TARGET_DIR $folder
 $program = Join-Path $release "rizzy-deck.exe"
 $camera = Join-Path $release "examples\rizzy_deck_camera_source.dll"
 foreach ($file in $program, $camera) {
