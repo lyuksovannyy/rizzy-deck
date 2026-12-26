@@ -185,18 +185,21 @@ A release build compiles several hundred crates and takes several minutes. The p
 ### Build on Linux
 
 You need a C compiler, `pkg-config`, libclang, and the development files of PipeWire, ALSA, xkbcommon with its
-X11 part, and xcb.
+X11 part, xcb, and fontconfig.
 
 ```sh
 # Arch
-sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb
+sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbcommon-x11 libxcb fontconfig
 ```
 
 ```sh
-# Debian, Ubuntu (package names not tried)
+# Debian, Ubuntu 24.04 and later
 sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libasound2-dev \
-  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
+  libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
 ```
+
+The headers of PipeWire have to be 0.3.65 or later. Ubuntu 22.04 has older ones:
+`scripts/linux-build-deps.sh PREFIX` installs the packages and builds newer headers.
 
 ```sh
 cargo run --release -p rizzy-deck
@@ -245,6 +248,31 @@ trying things, but has no notifications and no login item under its name.
 
 `cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript. On Windows
 and macOS that removes the need for libclang. On Linux, PipeWire still needs it.
+
+## Downloads and CI
+
+The workflow **Build** makes the files below. Start it on GitHub under Actions, Build, Run workflow, where you
+choose the systems, or with `gh workflow run build.yml`. The run lists its files with their sizes and SHA-256,
+and keeps them for download at the bottom of its page, each in a zip of GitHub's. A pushed tag such as
+`v0.1.0` starts it too and puts the files into a draft release; that part was not tried yet.
+
+The names start with `rizzy-deck-<version>-<commit>`:
+
+| File | What it is |
+|---|---|
+| `-linux-x86_64.tar.gz` | The program with `install.sh` and a README of what it needs. For glibc 2.35 or later: Ubuntu 22.04, Debian 12, Fedora 36 |
+| `-linux-x86_64.AppImage` | The same program in one file. Make it executable and start it; without FUSE, add `--appimage-extract-and-run`. PipeWire, ALSA, xcb and the graphics driver come from your system |
+| `-macos-arm64.zip`, `-macos-x86_64.zip` | `Rizzy Deck.app` for Apple silicon and for Intel, macOS 14.2 or later |
+| `-windows-x64-setup.exe` | The installer, which also registers the virtual camera on Windows 11 |
+| `-windows-x64.zip` | The program and the camera component without an installer |
+
+ffmpeg is in none of them: it is large, has a license of its own, and the program finds the one you install.
+
+**Nothing is signed.** Linux does not mind. Windows says "Windows protected your PC": choose More info, Run
+anyway; with Smart App Control on, it refuses. macOS refuses the first start: move the app into
+Applications, try to open it, then choose Open Anyway in System Settings under Privacy & Security. It also asks
+for every permission again after each new build. `scripts/build-appimage.sh` and `scripts/build-tarball.sh` make
+the Linux files on your own computer.
 
 ## Use
 
@@ -306,9 +334,9 @@ cargo clippy -p <crate> --all-targets -- -D warnings
 On Linux, `scripts/check-macos.sh` type-checks the code for macOS, and `cargo check --target
 x86_64-pc-windows-gnu` that for Windows.
 
-There is no continuous integration. `.github/workflows` has a workflow for Windows and one for macOS, which
-build and test there, but pushing starts neither: run them by hand on the Actions page. Neither has been run
-yet.
+Pushing a branch starts no workflow. `.github/workflows` has one for Windows and one for macOS, which build and
+test there; run them by hand on the Actions page. Neither has been run yet. The third,
+[Build](#downloads-and-ci), makes the files for users.
 
 Tests that need a device, a display or the network are marked `#[ignore]`. **Some of them create a virtual
 keyboard and mouse and use them**, which types and clicks in whatever has the focus. Read the reason in the
