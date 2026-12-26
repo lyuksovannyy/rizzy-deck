@@ -1547,6 +1547,8 @@ impl EmojiPicker {
     fn render_rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let has_keyboard = self.rail_focus.is_focused(window);
+        // Tab does nothing in the results; see `turn_category`.
+        let has_query = !self.query.is_empty();
         let first_symbol = self.rail.iter().position(|stop| stop.kind != Kind::Emoji);
         let stops = self.rail.iter().enumerate().map(|(index, stop)| {
             let is_current = self.current == Some(stop.id);
@@ -1602,6 +1604,9 @@ impl EmojiPicker {
                         .active(|style| style.bg(pressed))
                         .steady_tooltip(move |window, cx| {
                             let title = title.clone();
+                            if has_query {
+                                return Tooltip::new(title).build(window, cx);
+                            }
                             Tooltip::element(move |_, cx| {
                                 hint(
                                     title.clone(),

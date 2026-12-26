@@ -854,6 +854,30 @@ fn unused_keys_leave_a_tooltip_of_the_emoji_picker(cx: &mut TestAppContext) {
     a_tooltip_stays(&mut stage, "emoji-category-people");
 }
 
+/// Tab does nothing in the results, so the tooltips of the categories do not name it there.
+#[gpui_kit::test]
+fn a_category_names_tab_only_without_a_query(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    let picker = stage.open_emojis();
+    for (query, is_named) in [("", true), ("heart", false), ("", true)] {
+        stage.act(|window, cx| {
+            picker.update(cx, |picker, cx| picker.set_query(query, window, cx));
+        });
+        move_away(&mut stage);
+        wait(&mut stage, Duration::from_millis(400));
+        assert!(!stage.shows("tooltip-keys"));
+        rest(&mut stage);
+        stage.act(|window, cx| window.hover("emoji-category-people", cx));
+        let without = painted(&mut stage).len();
+        wait(&mut stage, Duration::from_millis(700));
+        assert!(
+            painted(&mut stage).len() > without,
+            "{query:?}: it has a tooltip"
+        );
+        assert_eq!(stage.shows("tooltip-keys"), is_named, "{query:?}");
+    }
+}
+
 #[gpui_kit::test]
 fn the_parts_of_the_emoji_picker_give_way(cx: &mut TestAppContext) {
     let (mut stage, _page) = Stage::new::<AiPage>(cx);
