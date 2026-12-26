@@ -10,8 +10,8 @@
 //! clock of the screen. All of them the same is smooth. A file can have every frame and all of them new,
 //! and still judder: a screen with 75 fps in a file with 60 has steps of 13 and 27 ms.
 //!
-//! A development build measures the same as an application that is built that way, which is slow unless
-//! the profile of the workspace optimizes this crate and `deck-core`.
+//! A development build measures the same as an application that is built that way. That is fast enough,
+//! because the `dev` profile of the workspace optimizes this crate and the others on the way of a picture.
 //!
 //! ```sh
 //! cargo run --release -p deck-recorder --example frame_rate

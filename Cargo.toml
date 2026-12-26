@@ -21,6 +21,25 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 1
 
+# The real-time paths: without this a development build records 7 frames in a second, not 60.
+[profile.dev.package.deck-recorder]
+opt-level = 3
+
+[profile.dev.package.deck-capture]
+opt-level = 3
+
+[profile.dev.package.deck-vcam]
+opt-level = 3
+
+[profile.dev.package.deck-core]
+opt-level = 3
+
+[profile.dev.package.deck-dsp]
+opt-level = 3
+
+[profile.dev.package.deck-audio]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
