@@ -30,8 +30,8 @@ pub enum Role {
     Bookkeeping,
     /// A note to clipboard managers or compositors about this one offer.
     Hint,
-    /// A note that a clipboard manager put there what was on a clipboard before, by itself. Nobody
-    /// copied anything.
+    /// A note that a program put this there by itself: a clipboard manager what was on a clipboard
+    /// before, or this application a text that it is about to paste. Nobody copied anything.
     Reoffer,
     /// The content is a secret, which a history keeps only as [`Passwords`](crate::Passwords) says. An
     /// offer has this only while its content is to stay one; see [`Backend::set`](crate::backend::Backend::set).
@@ -58,6 +58,9 @@ impl Role {
             // Klipper copied one of the two selections to the other, because the user wants them
             // the same. It skips these itself (`SystemClipboard::checkClipData`).
             "application/x-kde-syncselection" => Self::Reoffer,
+            // `deck-input` pastes the text of a macro through the clipboard, over a connection of its
+            // own, and puts the old content back at once.
+            "application/x-rizzy-deck-passing" => Self::Reoffer,
             // Klipper is to keep this image although it keeps no images
             // (`HistoryModel::checkClipData`). It has done so by the time something is put back.
             "x-kde-force-image-copy" => Self::Hint,
@@ -87,6 +90,7 @@ mod tests {
             ("application/x-kde-onlyReplaceEmpty", Role::Reoffer),
             ("application/x-kde-syncselection", Role::Reoffer),
             ("x-kde-passwordManagerHint", Role::Secret),
+            ("application/x-rizzy-deck-passing", Role::Reoffer),
             ("application/x-rizzy-deck-clipboard-7-1", Role::Hint),
         ] {
             assert_eq!(Role::of(name), role, "{name}");

@@ -939,6 +939,11 @@ fn what_a_clipboard_manager_offers_again_is_no_copy() {
             setup.fake.copy(Content::text(text).with(note, *b"1"));
         }
     }
+    // The text of a macro, which is marked as a secret for other clipboard managers.
+    let passing = Content::text("typed by a macro")
+        .with(content::KDE_SECRET, *b"secret")
+        .with("application/x-rizzy-deck-passing", *b"");
+    setup.fake.copy(passing);
     assert_eq!(setup.list(), before);
     assert_eq!(setup.fake.asked().len(), asked, "it is not even read");
     assert_eq!(setup.engine.status().skipped, None);

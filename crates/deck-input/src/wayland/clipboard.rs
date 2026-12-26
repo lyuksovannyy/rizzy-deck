@@ -39,6 +39,10 @@ const TEXT_TYPES: [&str; 5] = [
 /// The mark of a secret, and its content.
 const SECRET: (&str, &str) = ("x-kde-passwordManagerHint", "secret");
 
+/// Tells our own clipboard history (`deck_clipboard::role`) that this is no password that somebody
+/// copied, but a text that is gone again in a moment.
+const PASSING: &str = "application/x-rizzy-deck-passing";
+
 /// More than this is not kept from the old clipboard; the types that fit are.
 const MAX_SAVED: usize = 64 * 1024 * 1024;
 
@@ -432,6 +436,7 @@ pub(crate) fn paste(
     let old = clipboard.save()?;
     let mut content = text_content(text);
     content.push((SECRET.0.into(), SECRET.1.into()));
+    content.push((PASSING.into(), Vec::new()));
     clipboard.set(content);
     clipboard.dispatch(Some(Instant::now() + MANAGER_PAUSE), |_| false)?;
 
