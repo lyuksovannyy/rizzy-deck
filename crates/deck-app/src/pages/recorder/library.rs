@@ -277,6 +277,7 @@ pub(crate) mod tests {
             user_id: None,
             file: file.into(),
             start_offset_ms: 0,
+            file_start_ms: 0,
             duration_ms: 1,
             bytes,
             marks: Vec::new(),

@@ -505,6 +505,7 @@ mod tests {
                     windows_of: vec!["Firefox".into()],
                     ..SplitRules::default()
                 },
+                off: vec!["display:a".into()],
             },
         };
         setup.save(&path).unwrap();

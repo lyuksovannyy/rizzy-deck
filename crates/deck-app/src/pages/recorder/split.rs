@@ -1903,6 +1903,7 @@ mod tests {
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
     use deck_core::media::SourceInfo;
+    use deck_recorder::SourceSpec;
 
     fn listed(id: &str, kind: SourceKind, name: &str, detail: &str) -> MediaSource {
         MediaSource {
@@ -1923,19 +1924,25 @@ mod tests {
             listed("discord:7:voice", SourceKind::DiscordUserAudio, "Ann", ""),
             listed("mixer:app:Firefox", SourceKind::AppAudio, "Firefox", ""),
         ];
-        let picker = SourceSpec::Display {
-            id: "portal:display:1".into(),
-        };
-        let chosen = [
+        let picker = |id: &str| SourceSpec::Display { id: id.into() };
+        let off = IsoSource::video("Other screen", picker("portal:display:2"));
+        let chosen = vec![
             split_source(&window("Then")).unwrap(),
-            IsoSource::video("Screen", picker),
+            IsoSource::video("Screen", picker("portal:display:1")),
+            off.clone(),
             IsoSource::audio("Old", "mixer:channel:9", SourceKind::Microphone),
         ];
         let rules = SplitRules {
             apps: true,
             ..SplitRules::default()
         };
-        let picks = picks(&sources, &chosen, &rules);
+        let split = SplitSetup {
+            sources: chosen,
+            off: off.id().cloned().into_iter().collect(),
+            rules,
+            ..SplitSetup::default()
+        };
+        let picks = picks(&sources, &split);
         let names: Vec<_> = (picks.iter())
             .map(|pick| (pick.source.name.as_str(), pick.is_chosen, pick.is_matched))
             .collect();
@@ -1944,30 +1951,28 @@ mod tests {
             ("Then", true, false),
             ("Firefox", false, true),
             ("Screen", true, false),
+            // Not ticked any more, and still there to be ticked again.
+            ("Other screen", false, false),
             ("Old", true, false),
         ];
         assert_eq!(names, expected);
         let missing: Vec<_> = picks.iter().map(|pick| pick.is_missing).collect();
-        assert_eq!(missing, [false, false, false, true]);
+        assert_eq!(missing, [false, false, false, false, true]);
         assert_eq!(applications(&picks), ["Kate"]);
     }
 
     #[test]
     fn the_plan_says_how_many_files_there_will_be() {
-        let screen = SourceSpec::Display { id: "a".into() };
-        let sources = [
-            IsoSource::video("Screen", screen),
-            IsoSource::audio("Mic", "mixer:channel:1", SourceKind::Microphone),
-            IsoSource::audio("Music", "mixer:channel:2", SourceKind::AppAudio),
-        ];
-        let none = SplitRules::default();
-        assert_eq!(plan(&sources, &none).0, "Records 1 video and 2 sounds");
-        assert_eq!(plan(&sources[..1], &none).0, "Records 1 video");
-        assert_eq!(plan(&[], &none), ("Nothing is ticked yet".into(), true));
-        let rules = SplitRules {
-            screens: true,
-            ..none
-        };
-        assert!(!plan(&[], &rules).1);
+        assert_eq!(plan(1, 2, false).0, "Records 1 video and 2 sounds");
+        assert_eq!(plan(1, 0, false).0, "Records 1 video");
+        assert_eq!(
+            plan(4, 1, true).0,
+            "Records 4 videos and 1 sound, and new ones by rule"
+        );
+        assert_eq!(
+            plan(0, 0, false),
+            ("Nothing is ticked yet".to_owned(), true)
+        );
+        assert!(!plan(0, 0, true).1);
     }
 }
