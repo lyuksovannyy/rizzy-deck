@@ -272,6 +272,8 @@ struct Inner {
     screens_denied: AtomicBool,
     /// The highest frame rate somebody records with.
     recorded_rate: AtomicU32,
+    /// Whether the desktop keeps the asked rate, see [`asked_rate`].
+    keeps_rate: AtomicBool,
     videos: Hub<VideoSource, VideoFrame>,
     sounds: Hub<SourceId, AudioChunk>,
     discord: Discord,
@@ -303,6 +305,9 @@ impl Media {
             own_camera: Mutex::default(),
             screens_denied: AtomicBool::new(false),
             recorded_rate: AtomicU32::new(0),
+            keeps_rate: AtomicBool::new(keeps_rate(
+                &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            )),
             videos: Hub::new(VIDEO_QUEUE, true),
             sounds: Hub::new(AUDIO_QUEUE, false),
             discord: Discord::new(settings, diagnostics, states),
@@ -530,6 +535,13 @@ impl Media {
         SourceId::new(format!("{}:{stamp:x}", picker_name(target)))
     }
 
+    /// Takes the desktop to be this one, whatever the program runs on: a value of
+    /// `XDG_CURRENT_DESKTOP`.
+    pub(super) fn set_desktop(&self, desktop: &str) {
+        let keeps_rate = keeps_rate(desktop);
+        self.0.keeps_rate.store(keeps_rate, Ordering::Release);
+    }
+
     /// Whether this id asks the user with a dialog when it is opened for the first time.
     pub fn is_picker(id: &SourceId) -> bool {
         picker(id).is_some()
@@ -660,9 +672,9 @@ impl Media {
                     return Err(MediaError::OwnCamera);
                 }
                 let settings: CaptureSettings = this.0.settings.get();
-                let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+                let keeps_rate = this.0.keeps_rate.load(Ordering::Acquire);
                 let options = CaptureOptions {
-                    frame_rate: asked_rate(spec, this.capture_rate(), keeps_rate(&desktop)),
+                    frame_rate: asked_rate(spec, this.capture_rate(), keeps_rate),
                     cursor: settings.cursor,
                     ..CaptureOptions::default()
                 };

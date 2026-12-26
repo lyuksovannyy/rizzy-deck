@@ -1044,14 +1044,14 @@ fn screens_give_as_many_pictures_as_are_recorded() {
         .recv_timeout(Duration::from_secs(20))
         .unwrap();
     assert_eq!(app.screens.rates(), [60.0]);
-    // The desktop is asked for some to spare.
+    // A desktop that is not known to keep the asked rate is asked for some to spare.
     let picker = Media::new_picker_id(PickTarget::Display);
     let picked = media.open_video(&picker).unwrap();
     picked
         .items()
         .recv_timeout(Duration::from_secs(20))
         .unwrap();
-    assert_eq!(app.screens.rates(), [60.0, 75.0]);
+    assert_eq!(app.screens.rates(), [60.0, 120.0]);
 
     let mut setup = recorder.setup();
     setup.mode = RecorderMode::Split;
@@ -1061,7 +1061,7 @@ fn screens_give_as_many_pictures_as_are_recorded() {
     soon("the higher rate", || {
         let mut rates = app.screens.rates();
         rates.sort_by(f64::total_cmp);
-        rates == [60.0, 75.0, 120.0, 200.0]
+        rates == [60.0, 120.0, 120.0, 240.0]
     });
     for stream in [&screen, &picked] {
         while stream.items().try_recv().is_ok() {}

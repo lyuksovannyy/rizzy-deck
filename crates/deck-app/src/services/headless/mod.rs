@@ -160,6 +160,8 @@ impl Headless {
                 opener: Arc::new(opener),
                 ..palette(settings, commands, paths)
             });
+        // The same answers on every desktop that runs the tests.
+        services.media.set_desktop("");
         Ok(Self {
             services,
             requests,

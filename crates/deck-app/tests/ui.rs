@@ -592,6 +592,8 @@ fn open_setting(cx: &mut TestAppContext, id: &str) -> AnyWindowHandle {
 }
 
 fn setup_with_shell(cx: &mut TestAppContext) -> Services {
+    // The main window has threads of the services look for media, which wake its tasks.
+    cx.executor().allow_parking();
     let (services, requests) =
         Services::new(Paths::with_root("/nowhere"), SettingsStore::in_memory());
     services.register_section::<Sample>();
