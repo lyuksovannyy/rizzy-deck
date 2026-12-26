@@ -9,7 +9,7 @@ use super::look::Words as _;
 use super::picker::{Choice, Picker, PickerEvent, picker_button};
 use super::record::{RecordEvent, RecordPanel};
 use super::{Redo, TestRun, Undo};
-use crate::builtin_keys::{self, Where};
+use crate::builtin_keys::{self, BuiltinKey, Where};
 use crate::services::{BindingHealth, BindingId, Services, Shortcuts, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
@@ -27,7 +27,7 @@ use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -57,14 +57,29 @@ pub enum EditorEvent {
         /// Whether the user may still be typing.
         typing: bool,
     },
-    /// The user wants a copy.
-    Duplicate,
-    /// The user wants it gone.
-    Delete,
+    /// The user chose something from the menu of the macro.
+    Chosen(MacroAct),
     /// The user wants to see the list again.
     Back,
     /// The user wants every macro to stop.
     StopAll,
+}
+
+/// Something to do with a macro as a whole, from its menu or with a key in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroAct {
+    /// Starts a test run, or stops it.
+    TestRun,
+    /// Turns it on or off.
+    Toggle,
+    /// Makes a copy.
+    Duplicate,
+    /// Moves it up in the list.
+    MoveUp,
+    /// Moves it down in the list.
+    MoveDown,
+    /// Deletes it.
+    Delete,
 }
 
 /// A test run.
@@ -144,6 +159,8 @@ pub struct MacroEditor {
     pub(super) is_alone: bool,
     /// Whether any macro runs.
     pub(super) is_any_active: bool,
+    /// Whether the macro can move up and down in the list.
+    pub(super) can_move: (bool, bool),
     actions_focus: FocusHandle,
     scroll: ScrollHandle,
     /// The action to bring into view with the next frame.
@@ -243,6 +260,7 @@ impl MacroEditor {
             shows_trigger: is_new,
             is_alone: false,
             is_any_active: false,
+            can_move: (false, false),
             actions_focus,
             scroll: ScrollHandle::new(),
             reveal: None,
@@ -906,6 +924,87 @@ impl MacroEditor {
 
     // Drawing.
 
+    /// What can be done with the macro as a whole: for the button at the top, and for a right click
+    /// on the macro in the list, where `in_list` adds the keys that do the same there.
+    pub(super) fn macro_menu(
+        &self,
+        menu: PopupMenu,
+        can_move: (bool, bool),
+        in_list: bool,
+        this: &WeakEntity<Self>,
+    ) -> PopupMenu {
+        let item = |label, name, keys: &BuiltinKey, act: MacroAct, can: bool| {
+            let editor = this.clone();
+            let keys = if in_list { keys.keys } else { "" };
+            let is_danger = act == MacroAct::Delete;
+            look::menu_item(label, name, keys, is_danger, can).on_click(move |_, _, cx| {
+                // Fails when the editor is gone.
+                let _ = editor.update(cx, |_, cx| cx.emit(EditorEvent::Chosen(act)));
+            })
+        };
+        let (test, play) = self.test_words();
+        let (switch, eye) = if self.draft.enabled {
+            ("Turn off", "eye-off")
+        } else {
+            ("Turn on", "eye")
+        };
+        let (up, down) = can_move;
+        use MacroAct::{Delete, Duplicate, MoveDown, MoveUp, TestRun, Toggle};
+        use builtin_keys as keys;
+        menu.item(item(
+            test,
+            play,
+            &keys::TEST_MACRO,
+            TestRun,
+            self.can_test(),
+        ))
+        .item(item(switch, eye, &keys::TOGGLE_MACRO, Toggle, true))
+        .separator()
+        .item(item(
+            "Duplicate macro",
+            "copy",
+            &keys::DUPLICATE_MACRO,
+            Duplicate,
+            true,
+        ))
+        .item(item(
+            "Move up",
+            "arrow-up",
+            &keys::MOVE_MACRO_UP,
+            MoveUp,
+            up,
+        ))
+        .item(item(
+            "Move down",
+            "arrow-down",
+            &keys::MOVE_MACRO_DOWN,
+            MoveDown,
+            down,
+        ))
+        .separator()
+        .item(item(
+            "Delete macro",
+            "trash-2",
+            &keys::DELETE_MACRO,
+            Delete,
+            true,
+        ))
+    }
+
+    /// What a click on the button for test runs does now, and its icon.
+    fn test_words(&self) -> (&'static str, &'static str) {
+        match &self.test {
+            Test::Countdown { .. } => ("Cancel", "x"),
+            Test::Running { .. } => ("Stop", "square"),
+            Test::None | Test::Ended { .. } => ("Test run", "play"),
+        }
+    }
+
+    /// Whether there is something to run, or to stop.
+    fn can_test(&self) -> bool {
+        self.is_testing() || !self.draft.press.is_empty()
+    }
+
     /// The buttons and the switch of the macro.
     fn render_controls(&self, cx: &mut Context<Self>) -> Div {
         let tokens = cx.tokens().clone();
@@ -915,18 +1014,12 @@ impl MacroEditor {
             .small()
             .icon(icon("ellipsis", 16.0, tokens.text_secondary))
             .accessibility_label("More")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let item = |label: &'static str, name: &'static str, event: EditorEvent| {
-                    let editor = editor.clone();
-                    let is_danger = event == EditorEvent::Delete;
-                    look::menu_item(label, name, "", is_danger).on_click(move |_, _, cx| {
-                        // Fails when the page is gone.
-                        let _ = editor.update(cx, |_, cx| cx.emit(event.clone()));
-                    })
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let Some(this) = editor.upgrade() else {
+                    return menu;
                 };
-                menu.item(item("Duplicate macro", "copy", EditorEvent::Duplicate))
-                    .separator()
-                    .item(item("Delete macro", "trash-2", EditorEvent::Delete))
+                let this = this.read(cx);
+                this.macro_menu(menu, this.can_move, false, &editor)
             });
         let step = |id: &'static str,
                     name: &'static str,
@@ -942,12 +1035,8 @@ impl MacroEditor {
                 .accessibility_label(label)
                 .disabled(!can)
         };
-        let (test_label, test_icon) = match &self.test {
-            Test::Countdown { .. } => ("Cancel", "x"),
-            Test::Running { .. } => ("Stop", "square"),
-            Test::None | Test::Ended { .. } => ("Test run", "play"),
-        };
-        let can_test = self.is_testing() || !self.draft.press.is_empty();
+        let (test_label, test_icon) = self.test_words();
+        let can_test = self.can_test();
         let strength = if can_test { 1.0 } else { DISABLED };
         div()
             .flex_none()
@@ -1643,7 +1732,7 @@ impl MacroEditor {
                             keys: &'static str,
                             change: Change| {
                     let (editor, path) = (editor.clone(), path.clone());
-                    look::menu_item(label, name, keys, label == "Delete").on_click(
+                    look::menu_item(label, name, keys, label == "Delete", true).on_click(
                         move |_, window, cx| {
                             // Fails when the editor is gone.
                             let _ = editor.update(cx, |this, cx| change(this, &path, window, cx));

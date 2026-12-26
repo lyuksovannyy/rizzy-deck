@@ -2,10 +2,11 @@
 
 use crate::services::Services;
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{Keycaps, icon, percent};
+use crate::ui::{DISABLED, Keycaps, icon, percent};
 use deck_macros::{Action, ActionKind, IssueKind, MicRules, MicTarget};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{App, Hsla, ParentElement as _, SharedString, Styled as _, div};
 
 /// Buttons with words in the size of the text around them; the Kit's own labels are larger.
@@ -23,12 +24,13 @@ impl Words for Button {
 }
 
 /// An entry of a menu that shows the keys that do the same in the list. `keys` is empty if there
-/// are none.
+/// are none, and `can` says whether it can be chosen.
 pub fn menu_item(
     label: &'static str,
     icon_name: &'static str,
     keys: &'static str,
     is_danger: bool,
+    can: bool,
 ) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         let tokens = cx.tokens();
@@ -45,11 +47,13 @@ pub fn menu_item(
             .gap(u(8.0))
             .text_size(u(text::BODY))
             .text_color(text_color)
+            .when(!can, |this| this.opacity(DISABLED))
             .child(icon(icon_name, 14.0, color).flex_none())
             .child(div().flex_1().whitespace_nowrap().pr(u(16.0)).child(label))
             .children(caps)
     })
     .accessibility_label(label)
+    .disabled(!can)
 }
 
 /// The name of an action in the menu: the one of the catalog, written like a sentence.

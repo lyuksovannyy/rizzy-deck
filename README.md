@@ -67,7 +67,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
   buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
-  and any command of the deck. They can be recorded, except on Wayland. The keys a macro presses do not run
+  and any command of the deck. They can be recorded, except on Wayland. A right click on a macro in the list, or
+  Shift+F10, opens its actions. The keys a macro presses do not run
   your shortcuts and are not recorded. The app in front gets them, also when they are one of your shortcuts,
   except on GNOME and Hyprland, where the desktop keeps them. See
   [Keys that are also a shortcut](#keys-that-are-also-a-shortcut).
