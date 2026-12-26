@@ -21,7 +21,7 @@ it on those systems yet.** [Status](#status) has the details.
   and any command of the deck. They can be recorded.
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
-- **Clipboard history**: Meta+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
+- **Clipboard history**: Super+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
   formatting, links, images, lists of files and colors. Search it, pin entries, keep them in tabs, edit, merge,
   and paste them as plain text or changed on the way. What a password manager marks as secret is never kept,
   and recording can be paused, limited, or kept in memory only.
@@ -87,7 +87,7 @@ it on those systems yet.** [Status](#status) has the details.
    middle of the screen on other Wayland desktops.
 4. On Wayland it needs a compositor with `ext-data-control-v1` or `wlr-data-control-unstable-v1`, such as KDE
    Plasma, Sway or Hyprland; only the first one, on KDE, was tried. GNOME has neither, and the page says so. On
-   KDE another clipboard manager usually has Meta+V: the Clipboard page says how to free it.
+   KDE another clipboard manager usually has Super+V, which KDE calls Meta+V: the Clipboard page says how to free it.
 5. While the mixer runs, Rizzy Deck Microphone is the default input of the system and the mixer records the
    microphone that was the default before. The line above the channels in the Mixer shows it and switches it
    off. An application that was set to another microphone by name keeps that one, unless you ask for it to be
