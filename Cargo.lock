@@ -1907,6 +1907,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "deck-clipboard"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "deck-core",
+ "env_logger",
+ "flume",
+ "image",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "parking_lot",
+ "percent-encoding",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.24",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
 name = "deck-core"
 version = "0.1.0"
 dependencies = [
@@ -1937,6 +1965,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "deck-emoji"
+version = "0.1.0"
+dependencies = [
+ "deck-core",
+ "serde",
+ "tempfile",
+ "unicode-normalization",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -2138,7 +2177,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "deck-soundpad"
+name = "deck-soundboard"
 version = "0.1.0"
 dependencies = [
  "audioadapter-buffers",
@@ -8591,8 +8630,10 @@ dependencies = [
  "deck-ai",
  "deck-audio",
  "deck-capture",
+ "deck-clipboard",
  "deck-core",
  "deck-dsp",
+ "deck-emoji",
  "deck-ext",
  "deck-hotkeys",
  "deck-input",
@@ -8603,7 +8644,7 @@ dependencies = [
  "deck-radial",
  "deck-recorder",
  "deck-routing",
- "deck-soundpad",
+ "deck-soundboard",
  "deck-sunbird",
  "deck-vcam",
  "gpui-kit",
@@ -8630,7 +8671,11 @@ dependencies = [
  "tray-icon",
  "ureq",
  "uuid",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.61.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
