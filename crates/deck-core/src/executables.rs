@@ -39,10 +39,24 @@ fn own_with(program: PathBuf, image: Option<PathBuf>, contents: Option<&Path>) -
     image.filter(|_| is_inside).unwrap_or(program)
 }
 
+/// The value of `Exec` in a desktop entry that starts the program at this path.
+///
+/// GLib, which the shortcut portal also uses, looks for the first word as it is written, with percent
+/// signs still doubled, and refuses the entry because there is no such file. So for such a path the
+/// first word is another program that starts this one. `env` would take a path with `=` for a variable.
+pub fn command_for_desktop_entry(program: &str) -> String {
+    let starter = if program.contains('%') {
+        "nice -n 0 "
+    } else {
+        ""
+    };
+    format!("{starter}{}", quote_for_desktop_entry(program))
+}
+
 /// Quotes an argument for `Exec` in a desktop entry: the specification escapes quotes, backticks,
 /// dollars and backslashes with a backslash, which the string type then escapes once more, and
 /// doubles percent signs.
-pub fn quote_for_desktop_entry(argument: &str) -> String {
+fn quote_for_desktop_entry(argument: &str) -> String {
     let mut quoted = String::from("\"");
     for c in argument.chars() {
         match c {
@@ -247,6 +261,16 @@ mod tests {
             ("/a\nExec=evil", r#""/a\nExec=evil""#),
         ] {
             assert_eq!(quote_for_desktop_entry(path), quoted);
+        }
+    }
+
+    #[test]
+    fn a_percent_sign_is_not_in_the_first_word_of_a_desktop_entry() {
+        for (path, command) in [
+            ("/opt/my deck/x", r#""/opt/my deck/x""#),
+            ("/a=100%/x", r#"nice -n 0 "/a=100%%/x""#),
+        ] {
+            assert_eq!(command_for_desktop_entry(path), command);
         }
     }
 

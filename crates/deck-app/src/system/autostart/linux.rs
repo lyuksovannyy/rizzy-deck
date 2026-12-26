@@ -1,7 +1,7 @@
 //! XDG autostart.
 
 use super::{remove, write_if_changed};
-use deck_core::executables::quote_for_desktop_entry;
+use deck_core::executables::command_for_desktop_entry;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -37,7 +37,7 @@ fn desktop_entry(executable: &Path) -> io::Result<String> {
          Exec={}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n",
-        quote_for_desktop_entry(path)
+        command_for_desktop_entry(path)
     ))
 }
 
@@ -49,7 +49,7 @@ mod tests {
     fn the_program_is_quoted() {
         let entry = desktop_entry(Path::new(r#"/opt/100% "deck"/rizzy-deck"#)).unwrap();
         assert!(
-            entry.contains("\nExec=\"/opt/100%% \\\\\"deck\\\\\"/rizzy-deck\"\n"),
+            entry.contains("\nExec=nice -n 0 \"/opt/100%% \\\\\"deck\\\\\"/rizzy-deck\"\n"),
             "{entry}"
         );
     }

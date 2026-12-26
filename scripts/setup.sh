@@ -233,11 +233,13 @@ detect() {
     UNKNOWN="this script does not know the packages of $SYSTEM"
     return
   fi
-  # PipeWire 0.3.65 and ffmpeg 5.1 came after these.
+  # These have an ffmpeg before 5.1 and a PipeWire that is far too old. The PipeWire of Debian 12 is only too
+  # old for a build: check_libraries stops there.
   case "$(os_value UBUNTU_CODENAME) $(os_value VERSION_CODENAME)" in
     *focal* | *jammy* | *buster* | *bullseye*)
       FAMILY=""
-      UNKNOWN="$SYSTEM is too old: its PipeWire is older than 0.3.65. Ubuntu 24.04 and Debian 12 work"
+      UNKNOWN="$SYSTEM is too old: so are its PipeWire and ffmpeg. Ubuntu 24.04 and Debian 13 work;
+Debian 12 only runs a ready program (--binary), or needs newer PipeWire headers for a build"
       ;;
   esac
   # Before 16, several packages of Leap and SLES have other names or are not there.

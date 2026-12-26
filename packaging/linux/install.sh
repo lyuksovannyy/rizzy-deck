@@ -90,11 +90,14 @@ fi
 # With the whole path, since a desktop does not always have ~/.local/bin in its PATH.
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-# Quoted as deck_core::executables::quote_for_desktop_entry does it.
+# As deck_core::executables::command_for_desktop_entry does it: GLib refuses an entry with a percent sign
+# in its first word, so then another program comes first.
 QUOTED="$(printf '%s' "$PREFIX/bin/rizzy-deck" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
+COMMAND="\"$QUOTED\""
+[[ "$PREFIX" != *%* ]] || COMMAND="nice -n 0 $COMMAND"
 while IFS= read -r line; do
   case "$line" in
-    Exec=rizzy-deck*) line="Exec=\"$QUOTED\"${line#Exec=rizzy-deck}" ;;
+    Exec=rizzy-deck*) line="Exec=$COMMAND${line#Exec=rizzy-deck}" ;;
   esac
   printf '%s\n' "$line"
 done <"$HERE/rizzy-deck.desktop" >"$WORK/entry"

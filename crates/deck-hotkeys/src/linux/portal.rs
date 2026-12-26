@@ -1060,7 +1060,7 @@ fn entry_text(name: &str, entry: &crate::DesktopEntry) -> String {
     let mut text = format!(
         "[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\n",
         line(name),
-        deck_core::executables::quote_for_desktop_entry(&entry.program.to_string_lossy()),
+        deck_core::executables::command_for_desktop_entry(&entry.program.to_string_lossy()),
         line(&entry.icon),
     );
     if entry.hidden {

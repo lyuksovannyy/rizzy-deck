@@ -120,6 +120,8 @@ fn a_path_with_spaces_is_one_word_for_the_desktop() {
     assert_eq!(exec("/my builds/rizzy-deck"), r#""/my builds/rizzy-deck""#);
     // The string type of the entry takes one of the two backslashes away.
     assert_eq!(exec(r#"/a"b/$c"#), r#""/a\\"b/\\$c""#);
+    // GLib would refuse an entry that has a percent sign in its first word.
+    assert_eq!(exec("/100%/deck"), r#"nice -n 0 "/100%%/deck""#);
 }
 
 #[test]

@@ -423,6 +423,7 @@ unknown "MicroOS" ID=opensuse-microos 'ID_LIKE="suse opensuse opensuse-tumblewee
 unknown "Leap 15.6, too old" ID=opensuse-leap 'ID_LIKE="suse opensuse"' VERSION_ID=15.6
 unknown "SLES 15, too old" ID=sles 'ID_LIKE="suse"' VERSION_ID=15.7
 unknown "Ubuntu 22.04, too old" ID=ubuntu ID_LIKE=debian UBUNTU_CODENAME=jammy
+expect "Ubuntu 24.04 and Debian 13 work" "Debian 12 only runs a ready program"
 unknown "Silverblue with ostree" ID=fedora VARIANT_ID=silverblue
 
 CASE="a missing os-release file"
@@ -683,9 +684,9 @@ env -i PATH="$BIN" HOME="$ODD" "$BASH_PATH" "$ROOT/packaging/linux/install.sh" "
 env -i PATH="$BIN" HOME="$WORK/entries" "$BASH_PATH" "$ROOT/scripts/make-desktop-entry.sh" \
   --binary "$ODD/deck.AppImage" >"$OUT" 2>&1 || problem "make-desktop-entry.sh failed"
 CHECKS=$((CHECKS + 4))
-grep -qxF "Exec=\"$ESCAPED/.local/bin/rizzy-deck\" quit" "$ODD/.local/share/applications/rizzy-deck.desktop" ||
+grep -qxF "Exec=nice -n 0 \"$ESCAPED/.local/bin/rizzy-deck\" quit" "$ODD/.local/share/applications/rizzy-deck.desktop" ||
   problem "the entry of install.sh"
-grep -qxF "Exec=\"$ESCAPED/deck.AppImage\" quit" "$WORK/entries/.local/share/applications/rizzy-deck.desktop" ||
+grep -qxF "Exec=nice -n 0 \"$ESCAPED/deck.AppImage\" quit" "$WORK/entries/.local/share/applications/rizzy-deck.desktop" ||
   problem "the entry of make-desktop-entry.sh"
 
 CASE="installing from the unpacked archive"
