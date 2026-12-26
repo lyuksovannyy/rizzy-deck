@@ -3,6 +3,7 @@
 use super::model::*;
 use super::view::Back;
 use super::{about, icons};
+use crate::builtin_keys;
 use crate::commands::TOGGLE_PALETTE;
 use crate::pages::settings::{EntryForm, EntryFormEvent};
 use crate::services::{Chosen, Finder, Prompt, ROW_PREFIX, Request, Services, spawn};
@@ -378,13 +379,17 @@ fn row(section: &Group, item: &Item) -> Row {
     if let Some(second) = actions.get_mut(1)
         && second.shortcut.is_none()
     {
-        *second = second.clone().with_shortcut("Mod+Enter");
+        *second = second
+            .clone()
+            .with_shortcut(builtin_keys::SECOND_ACTION.keys);
     }
     if *section == Group::Recent {
         actions.push(Action::new(FORGET, "Remove from Recent"));
     }
     if item.id.starts_with(COMMAND) || item.id.starts_with(SETTING) {
-        actions.push(Action::new(DETAILS, "Show Details").with_shortcut("Mod+D"));
+        actions.push(
+            Action::new(DETAILS, "Show Details").with_shortcut(builtin_keys::SHOW_DETAILS.keys),
+        );
     }
     // The address that was typed, not a search, which would keep what was searched for.
     if item.id == ADDRESS {

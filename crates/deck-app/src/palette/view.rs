@@ -6,7 +6,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SEARCH_HEIGHT, SectionHeader, icon,
 };
-use crate::{bridge, builtin_keys, keys, mod_key};
+use crate::{bridge, builtin_keys, keys};
 use deck_core::flume;
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
@@ -79,7 +79,7 @@ pub(super) fn bind_keys(cx: &mut App) {
             KeyBinding::new("pagedown", PageDown, context),
             KeyBinding::new("pageup", PageUp, context),
             KeyBinding::new("enter", Confirm, context),
-            KeyBinding::new(mod_key!("k"), ToggleActions, context),
+            builtin_keys::PALETTE_ACTIONS.bind(ToggleActions, context, cx),
             KeyBinding::new("escape", Back, context),
         ]);
     }
@@ -777,7 +777,7 @@ impl PaletteView {
                     key_button(
                         "palette-actions",
                         "Actions".into(),
-                        "Mod+K",
+                        builtin_keys::PALETTE_ACTIONS.keys,
                         tokens.text_secondary,
                     )
                     .on_prepaint({
