@@ -191,9 +191,9 @@ comes back is recognized and dropped. Nothing of this table was tried on a real 
 
 | System | Does not run your shortcuts | Is not recorded | The app in front gets the key |
 |---|---|---|---|
-| KDE (Wayland) | Yes | Yes | Yes, with the limits below |
+| KDE (Wayland) | Yes, see the limits below | Yes | Yes, with the limits below |
 | GNOME (Wayland) | Yes | Yes | No: GNOME keeps the key |
-| Hyprland | Yes, but a press that comes back more than a second late can run it once | Yes | No: Hyprland keeps the key |
+| Hyprland | Yes, see the limits below | Yes | No: Hyprland keeps the key |
 | Sway and other wlroots desktops | Yes: they have no shortcuts of ours | Yes | Yes, unless the desktop uses the key itself |
 | X11 | Yes | Yes | Yes. If you hold the same key, the macro waits up to 250 ms for you to let go, and after that the key is lost |
 | Windows | Yes | Yes | Yes |
@@ -203,15 +203,25 @@ comes back is recognized and dropped. Nothing of this table was tried on a real 
   nothing runs. This should be a few milliseconds per press on KDE and Windows, which was not measured, and on
   X11 it is as long as the macro holds the key. A macro that repeats the key very fast may need a second press
   to stop.
-- On KDE, a "While held" macro ends when it presses the key you hold it with. If a macro holds a key that you
-  hold as well, the app sees the key go up as soon as you let go of yours. If KDE's shortcut service does
-  not answer or KWin takes no simulated keys, KDE keeps the key, and your shortcuts still do not run.
+- On KDE and Hyprland, a shortcut that you hold, such as push-to-talk or a "While held" macro, counts as let go
+  when a macro presses the same key. For Hyprland this is assumed.
+- On KDE, if a macro holds a key that you hold as well, the app sees the key go up as soon as you let go of yours.
+- On KDE, if the shortcut service does not answer or KWin takes no simulated keys, KDE keeps the key, as Hyprland
+  does.
+- Where the desktop keeps the key and does not say when it was pressed (Hyprland, and KDE in that case), a press
+  that comes back more than a second late runs the shortcut once more, but not again and again. If a macro
+  presses a key of your shortcut and nothing comes back, your own next press within a second is lost.
+- Where the desktop does not even tell which keys a shortcut has, any key of a macro may be one of them. This is
+  so on Hyprland if no `bind` for the shortcut is found. Your press is then lost if it comes less than 250 ms after
+  a key of a macro, or, for a minute after a slow answer, as long after it as that answer took.
 - On macOS, a shortcut whose key a macro has pressed is watched in another way until the app quits, and is
   expected to pause while you are in a password field.
 - Shortcuts of the desktop and of other programs still react: a macro that presses Super+E opens the file manager.
 - To start a macro from another one, use the action "Run command".
 
-The editor of a macro says which of these applies to an action.
+The editor of a macro says next to an action if its keys are one of your shortcuts, and whether the app in front
+gets them. It goes by the keys that the desktop reports, and says nothing where they are not known. That KWin takes
+no simulated keys shows only after a macro has tried.
 
 ## What it needs at run time
 
