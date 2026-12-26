@@ -100,20 +100,30 @@ jobs:
     needs: plan
     # The AppImage is made from this one's program.
     if: needs.plan.outputs.linux == 'true' || needs.plan.outputs.appimage == 'true'
-    # The oldest there is: the program needs the glibc of this system (2.35) or a newer one. GitHub removes
-    # it on 2027-04-17, with days in March and April on which it fails (actions/runner-images#14254).
-    # ubuntu-24.04 works here too, and then glibc 2.39 is the oldest.
-    runs-on: ubuntu-22.04
+    # The program needs the glibc of the system it is built on (2.35 here) or a newer one. That is why it is
+    # built in a container: GitHub's own machine with Ubuntu 22.04 ends on 2027-04-17
+    # (actions/runner-images#14254).
+    runs-on: ubuntu-24.04
+    container: &ubuntu-22_04 ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
     timeout-minutes: 120
     env:
       NAME: ${{ needs.plan.outputs.name }}-linux-x86_64
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
+      # The container has next to nothing. zstd is for the cache.
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates curl git zstd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: System packages, and the headers of a newer PipeWire
         run: scripts/linux-build-deps.sh "$RUNNER_TEMP/pipewire"
+      - name: Rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
       - name: Toolchain of rust-toolchain.toml
         run: rustup toolchain install --no-self-update
       # The key has Cargo.lock, the system, the job and the version of Rust.
@@ -146,7 +156,8 @@ jobs:
     needs: [plan, linux]
     if: needs.plan.outputs.appimage == 'true'
     # Libraries of this system are packed, so it has to be as old as the one of the build.
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    container: *ubuntu-22_04
     timeout-minutes: 20
     env:
       BUILT: ${{ needs.plan.outputs.name }}-linux-x86_64
@@ -155,10 +166,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Libraries of the program
+      - name: Libraries of the program, and what the script uses
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
+          apt-get update
+          apt-get install --yes --no-install-recommends binutils ca-certificates curl file \
             libpipewire-0.3-0 libasound2 libxkbcommon0 libxkbcommon-x11-0 libxcb1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
