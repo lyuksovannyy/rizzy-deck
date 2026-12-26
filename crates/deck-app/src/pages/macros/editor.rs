@@ -13,8 +13,9 @@ use crate::builtin_keys::{self, BuiltinKey, Where};
 use crate::services::{BindingHealth, BindingId, Services, Shortcuts, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    ActionTooltip as _, DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField,
-    ShortcutFieldEvent, SteadyTooltip as _, Switch, icon,
+    ActionTooltip as _, DISABLED, EntryMenu as _, EntryMenus as _, Keycaps, ROW_INSET,
+    SectionHeader, Segmented, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, Switch, does,
+    icon,
 };
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::BindingState;
@@ -161,6 +162,8 @@ pub struct MacroEditor {
     /// Whether the macro can move up and down in the list.
     pub(super) can_move: (bool, bool),
     actions_focus: FocusHandle,
+    /// Where the selected action is, for its menu.
+    current_action: FocusHandle,
     scroll: ScrollHandle,
     /// The action to bring into view with the next frame.
     reveal: Option<ActionPath>,
@@ -261,6 +264,7 @@ impl MacroEditor {
             is_any_active: false,
             can_move: (false, false),
             actions_focus,
+            current_action: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             reveal: None,
             reveal_recording: false,
@@ -539,6 +543,20 @@ impl MacroEditor {
         cx.notify();
     }
 
+    /// Whether the form that is open is that of this action. After a right click on another one it is
+    /// not that of the selected action.
+    fn is_form_of(&self, path: Option<&ActionPath>) -> bool {
+        self.form.as_ref().is_some_and(|(of, _)| Some(of) == path)
+    }
+
+    /// Selects the action below the pointer, whose menu opens then. A form that is open stays: without
+    /// it, what is below it would move.
+    fn right_click(&mut self, path: &ActionPath, window: &mut Window, cx: &mut Context<Self>) {
+        self.actions_focus.focus(window, cx);
+        self.selected = Some(path.clone());
+        cx.notify();
+    }
+
     /// Makes a change that moves actions. The change returns what to select then.
     fn rearrange(
         &mut self,
@@ -547,7 +565,7 @@ impl MacroEditor {
         change: impl FnOnce(&mut Macro) -> Option<ActionPath>,
     ) {
         self.commit_form(window, cx);
-        let was_open = self.form.is_some();
+        let was_open = self.is_form_of(self.selected.as_ref());
         let mut selected = None;
         self.change("", cx, |makro| {
             let mut changed = makro.clone();
@@ -668,7 +686,7 @@ impl MacroEditor {
         };
         match key {
             "enter" if !held.modified() => {
-                let open = self.form.is_none();
+                let open = !self.is_form_of(Some(&path));
                 self.select(Some(path), open, window, cx);
             }
             "escape" if !held.modified() && self.form.is_some() => {
@@ -1596,7 +1614,7 @@ impl MacroEditor {
                         this.opacity(0.0)
                             .group_hover(group, |style| style.opacity(1.0))
                     })
-                    .child(self.render_menu(path, enabled, cx)),
+                    .child(self.render_menu(path, cx)),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.is_keyboard() {
@@ -1609,7 +1627,19 @@ impl MacroEditor {
             .on_drag(Dragged(path.clone()), move |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.new(|_| DragLabel(summary.clone()))
-            });
+            })
+            .entry_menu_of(
+                cx.weak_entity(),
+                is_selected.then_some(&self.current_action),
+                {
+                    let path = path.clone();
+                    move |this, window, cx| this.right_click(&path, window, cx)
+                },
+                {
+                    let path = path.clone();
+                    move |this, menu, _, cx| action_menu(this, menu, &path, cx)
+                },
+            );
         let is_open = form.is_some();
         let body = div()
             .flex_1()
@@ -1709,13 +1739,7 @@ impl MacroEditor {
             }))
     }
 
-    fn render_menu(
-        &self,
-        path: &ActionPath,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        type Change = fn(&mut MacroEditor, &ActionPath, &mut Window, &mut Context<MacroEditor>);
+    fn render_menu(&self, path: &ActionPath, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens().clone();
         let editor = cx.weak_entity();
         let path = path.clone();
@@ -1725,51 +1749,11 @@ impl MacroEditor {
             .tab_stop(false)
             .icon(icon("ellipsis", 14.0, tokens.text_secondary))
             .accessibility_label("Change this action")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let item = |label: &'static str,
-                            name: &'static str,
-                            keys: &'static str,
-                            change: Change| {
-                    let (editor, path) = (editor.clone(), path.clone());
-                    look::menu_item(label, name, keys, label == "Delete", true).on_click(
-                        move |_, window, cx| {
-                            // Fails when the editor is gone.
-                            let _ = editor.update(cx, |this, cx| change(this, &path, window, cx));
-                        },
-                    )
-                };
-                let toggle = if enabled {
-                    item("Turn off", "eye-off", "Space", Self::toggle_enabled)
-                } else {
-                    item("Turn on", "eye", "Space", Self::toggle_enabled)
-                };
-                let up: Change = |this, path, window, cx| {
-                    this.rearrange(window, cx, |makro| edit::step(makro, path, false));
-                };
-                let down: Change = |this, path, window, cx| {
-                    this.rearrange(window, cx, |makro| edit::step(makro, path, true));
-                };
-                menu.item(item(
-                    "Duplicate",
-                    "copy",
-                    builtin_keys::DUPLICATE_ACTION.keys,
-                    Self::duplicate,
-                ))
-                .item(toggle)
-                .item(item(
-                    "Move up",
-                    "arrow-up",
-                    builtin_keys::MOVE_ACTION_UP.keys,
-                    up,
-                ))
-                .item(item(
-                    "Move down",
-                    "arrow-down",
-                    builtin_keys::MOVE_ACTION_DOWN.keys,
-                    down,
-                ))
-                .separator()
-                .item(item("Delete", "trash-2", "Delete", Self::remove))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                match editor.upgrade() {
+                    Some(editor) => action_menu(&editor, menu, &path, cx),
+                    None => menu,
+                }
             })
     }
 
@@ -1991,6 +1975,7 @@ impl Render for MacroEditor {
             .aria_label("Actions")
             .test_support()
             .track_focus(&focus)
+            .entry_menus(&self.current_action)
             .flex_none()
             .flex()
             .flex_col()
@@ -2042,6 +2027,65 @@ impl Render for MacroEditor {
                     .vertical_scrollbar(&self.scroll),
             )
     }
+}
+
+/// What can be done with an action, for its button and for a right click on it.
+fn action_menu(
+    editor: &Entity<MacroEditor>,
+    menu: PopupMenu,
+    path: &ActionPath,
+    cx: &App,
+) -> PopupMenu {
+    type Change = fn(&mut MacroEditor, &ActionPath, &mut Window, &mut Context<MacroEditor>);
+    let lines = edit::lines(&editor.read(cx).draft, path.phase);
+    let enabled = lines.into_iter().find_map(|line| match line {
+        Line::Action {
+            path: of, enabled, ..
+        } if of == *path => Some(enabled),
+        _ => None,
+    });
+    let Some(enabled) = enabled else {
+        return menu;
+    };
+    let item = |label: &'static str, name: &'static str, keys: &'static str, change: Change| {
+        let path = path.clone();
+        let item = look::menu_item(label, name, keys, label == "Delete", true);
+        does(editor, item, move |this, window, cx| {
+            change(this, &path, window, cx);
+        })
+    };
+    let toggle = if enabled {
+        item("Turn off", "eye-off", "Space", MacroEditor::toggle_enabled)
+    } else {
+        item("Turn on", "eye", "Space", MacroEditor::toggle_enabled)
+    };
+    let up: Change = |this, path, window, cx| {
+        this.rearrange(window, cx, |makro| edit::step(makro, path, false));
+    };
+    let down: Change = |this, path, window, cx| {
+        this.rearrange(window, cx, |makro| edit::step(makro, path, true));
+    };
+    menu.item(item(
+        "Duplicate",
+        "copy",
+        builtin_keys::DUPLICATE_ACTION.keys,
+        MacroEditor::duplicate,
+    ))
+    .item(toggle)
+    .item(item(
+        "Move up",
+        "arrow-up",
+        builtin_keys::MOVE_ACTION_UP.keys,
+        up,
+    ))
+    .item(item(
+        "Move down",
+        "arrow-down",
+        builtin_keys::MOVE_ACTION_DOWN.keys,
+        down,
+    ))
+    .separator()
+    .item(item("Delete", "trash-2", "Delete", MacroEditor::remove))
 }
 
 /// How a macro is run, in a word or two.
