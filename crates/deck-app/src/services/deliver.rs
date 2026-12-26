@@ -1,10 +1,22 @@
 //! Handing a text, or anything else that can be copied, to the application the user was in.
 //!
-//! The clipboard history and the emoji picker both end with this. **The emoji picker has a module of
-//! the same name and with the same interface, written at the same time; the two are to become one when
-//! both are merged.** The interface is [`Delivery`] and [`deliver`], nothing more.
+//! The clipboard history and the emoji picker both end with this. It is put on the clipboard, the
+//! previous window gets the focus back, and the paste shortcut is pressed there: Ctrl+V, in a terminal
+//! Ctrl+Shift+V, and on macOS Cmd+V. After [`Delivery::Paste`] the clipboard gets its old content back.
+//!
+//! There are two ways to the clipboard:
+//!
+//! - **Its own thread**, wherever an application may use the clipboard from the background: Windows,
+//!   macOS, X11, and Wayland with data control. That is the back end of the clipboard history, which
+//!   brings every format back and knows when the text was read.
+//! - **The toolkit**, where that does not work, as on GNOME. There only the focused window may copy, so
+//!   the text is copied before our window closes. Only a plain text can be brought back, and on Wayland
+//!   nothing at all; the user is told once.
+//!
+//! Without permission to press keys the content is copied, and the user is told once.
 
-use super::{Clipboard, Input, Level, Notice, Notifier, Services, Shortcuts};
+use super::state::lock;
+use super::{Clipboard, Input, InputServiceError, Level, Notice, Notifier, Services, Shortcuts};
 use crate::shell::APP_ID;
 use deck_clipboard::backend::Backend;
 use deck_clipboard::content::Content;
@@ -13,10 +25,11 @@ use deck_core::keys::{Key, Modifiers};
 use deck_core::platform::Platform;
 use deck_core::settings::SettingKind;
 use deck_core::shortcut::Shortcut;
-use gpui_kit::{App, Global};
+use deck_input::FocusedWindow;
+use gpui_kit::{App, ClipboardEntry, ClipboardItem, Global};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long to wait for the user to let go of the shortcut that asked for this. Its modifiers would
@@ -36,10 +49,13 @@ const MANAGER_PAUSE: Duration = Duration::from_millis(60);
 const PASTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long after that the old content comes back. Some applications ask for more than one format.
 const AFTER_PASTE: Duration = Duration::from_millis(150);
+/// How long an application gets to read the clipboard before the old content comes back, where nobody
+/// says when it has.
+const READ: Duration = Duration::from_millis(400);
 
 /// What happens to something that the user picks from a list, such as an entry of the clipboard
 /// history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     /// It is on the clipboard, and the user pastes it.
@@ -47,6 +63,7 @@ pub enum Delivery {
     /// It is pasted into the application the user was in, and the clipboard has what it had before.
     Paste,
     /// It is pasted, and stays on the clipboard.
+    #[default]
     CopyAndPaste,
 }
 
@@ -55,7 +72,7 @@ impl Delivery {
     pub const ALL: [Self; 3] = [Self::Copy, Self::Paste, Self::CopyAndPaste];
 
     /// What it is called.
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Copy => "Copy",
             Self::Paste => "Paste",
@@ -89,40 +106,50 @@ type Parcel = (
 
 /// The way to the thread that delivers. There is one, because a delivery that starts before the last
 /// one has brought the old content back would take that one's content for the old one.
-struct Post(Sender<Parcel>);
+struct Post {
+    parcels: Sender<Parcel>,
+    courier: Arc<Courier>,
+}
 
 impl Global for Post {}
 
 impl Post {
     fn open(courier: Courier) -> std::io::Result<Self> {
         let (parcels, waiting) = flume::unbounded::<Parcel>();
+        let courier = Arc::new(courier);
+        let carrier = courier.clone();
         // Ends when the application drops the post.
         std::thread::Builder::new()
             .name("deliver".to_owned())
             .spawn(move || {
                 for (make, delivery) in waiting {
                     match make() {
-                        Ok(content) => courier.deliver(&content, delivery),
-                        Err(error) => courier.notify.error("Nothing was copied", error),
+                        Ok(content) => carrier.deliver(&content, delivery),
+                        Err(error) => carrier.notify.error("Nothing was copied", error),
                     }
                 }
             })?;
-        Ok(Self(parcels))
+        Ok(Self { parcels, courier })
     }
 
     fn send(&self, make: impl FnOnce() -> Result<Content, String> + Send + 'static, how: Delivery) {
-        if self.0.send((Box::new(make), how)).is_err() {
+        if self.parcels.send((Box::new(make), how)).is_err() {
             log::error!("the thread that delivers is gone");
         }
     }
 }
 
 /// Delivers `content` to the application that has the focus once our own windows have given it back,
-/// so close them first. Returns at once. Deliveries come one after the other.
+/// so close them right after. Not before: on some desktops only the focused window may copy. Returns
+/// at once. Deliveries come one after the other.
 ///
 /// Where pasting is impossible, the content is copied, and the user is told so once.
 pub fn deliver(content: impl Into<Content>, delivery: Delivery, cx: &mut App) {
     let content = content.into();
+    // An empty text has a format, but nothing in it.
+    if content.formats().iter().all(|format| format.data.is_empty()) {
+        return;
+    }
     deliver_made(move || Ok(content), delivery, cx);
 }
 
@@ -139,15 +166,110 @@ pub(super) fn deliver_made(
             clipboard: services.clipboard.clone(),
             shortcuts: services.shortcuts.clone(),
             notify: services.notify.clone(),
-            told: AtomicBool::new(false),
+            told: Mutex::default(),
         };
         match Post::open(courier) {
             Ok(post) => cx.set_global(post),
             Err(error) => return services.notify.error("Nothing was copied", error),
         }
     }
-    cx.global::<Post>().send(make, delivery);
+    let post = cx.global::<Post>();
+    if post.courier.clipboard.backend().is_ok() {
+        return post.send(make, delivery);
+    }
+    // Rare, and it has to be done before the window is gone.
+    let courier = post.courier.clone();
+    match make() {
+        Ok(content) => match content.plain_text() {
+            Some(text) => with_toolkit(text, delivery, courier, cx),
+            None => courier.notify.error("Nothing was copied", ONLY_TEXT),
+        },
+        Err(error) => courier.notify.error("Nothing was copied", error),
+    }
 }
+
+/// Delivers a text where only the focused window may use the clipboard.
+fn with_toolkit(text: String, delivery: Delivery, courier: Arc<Courier>, cx: &mut App) {
+    let pastes = delivery != Delivery::Copy;
+    let cannot = courier.input.status().err().filter(|_| pastes);
+    let restores = delivery == Delivery::Paste && cannot.is_none();
+    // Without the focus it cannot be written once more there.
+    let is_wayland = cfg!(target_os = "linux") && cx.compositor_name() == "Wayland";
+    let old = restores.then(|| match is_wayland {
+        true => Old::Lost,
+        false => Old::of(cx.read_from_clipboard()),
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    if let Some(error) = cannot {
+        return courier.tell_copied(&error.to_string());
+    }
+    if !pastes {
+        return;
+    }
+    if old == Some(Old::Lost) {
+        courier.tell_lost(match is_wayland {
+            true => {
+                "This desktop does not let an app bring it back, so what you pasted stays there."
+            }
+            false => {
+                "Only text can be brought back here. It had something else, so what you pasted \
+                 stays there."
+            }
+        });
+    }
+    cx.spawn(async move |cx| {
+        let pressed = cx.background_executor().spawn(async move {
+            let pressed = courier.wait_for_window().and_then(|()| {
+                std::thread::sleep(MANAGER_PAUSE);
+                courier.press().map_err(|error| error.to_string())
+            });
+            if let Err(why) = &pressed {
+                courier.tell_copied(why);
+            }
+            pressed.is_ok()
+        });
+        if !pressed.await {
+            return;
+        }
+        if let Some(Old::Text(old)) = old {
+            cx.background_executor().timer(READ).await;
+            cx.update(|cx| {
+                // Something that was copied meanwhile is newer.
+                let now = cx.read_from_clipboard().and_then(|item| item.text());
+                if now.as_ref() == Some(&text) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(old));
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// What the toolkit found on the clipboard before a paste.
+#[derive(Debug, PartialEq, Eq)]
+enum Old {
+    /// Text, and nothing that GPUI knows of besides.
+    Text(String),
+    /// Something that GPUI cannot write as it was, such as an image or files, or that could not be
+    /// read.
+    Lost,
+}
+
+impl Old {
+    fn of(item: Option<ClipboardItem>) -> Self {
+        let Some(item) = item else { return Self::Lost };
+        let is_text = |entry: &ClipboardEntry| matches!(entry, ClipboardEntry::String(_));
+        match item.text() {
+            Some(text) if item.entries().iter().all(is_text) => Self::Text(text),
+            _ => Self::Lost,
+        }
+    }
+}
+
+const ONLY_TEXT: &str =
+    "this desktop lets the application copy only text while it is in the background";
+const COPIED: &str = "Copied, not pasted";
+const LOST: &str = "The clipboard was not brought back";
 
 /// What the thread that delivers works with.
 struct Courier {
@@ -155,8 +277,8 @@ struct Courier {
     clipboard: Clipboard,
     shortcuts: Shortcuts,
     notify: Notifier,
-    /// Whether the user was told that pasting does not work here. Once in a run is enough.
-    told: AtomicBool,
+    /// What the user was told about how it goes here, by the title. Once in a run is enough.
+    told: Mutex<HashSet<&'static str>>,
 }
 
 impl Courier {
@@ -179,25 +301,34 @@ impl Courier {
             return set.map(|_| ()).map_err(|error| error.to_string());
         }
         // Without access to the clipboard from the background there is still the way for texts.
-        let text = content.plain_text().ok_or(
-            "this desktop lets the application copy only text while it is in the background",
-        )?;
+        let text = content.plain_text().ok_or(ONLY_TEXT)?;
         self.input.copy(&text).map_err(|error| error.to_string())
     }
 
     /// Copies because pasting does not work, and says so the first time.
     fn copy_instead(&self, content: &Content, why: &str) -> Result<(), String> {
         self.copy(content)?;
-        if !self.told.swap(true, Ordering::Relaxed) {
-            let body = format!(
-                "It is on the clipboard: press {} where you want it. {}",
-                paste_keys(false),
-                super::sentence(why)
-            );
-            let notice = Notice::new(Level::Warning, "Copied, not pasted", body);
-            self.notify.show(notice.with_tag("deliver"));
-        }
+        self.tell_copied(why);
         Ok(())
+    }
+
+    fn tell_copied(&self, why: &str) {
+        let body = format!(
+            "It is on the clipboard: press {} where you want it. {}",
+            paste_keys(false),
+            super::sentence(why)
+        );
+        self.tell_once(COPIED, Notice::new(Level::Warning, COPIED, body));
+    }
+
+    fn tell_lost(&self, why: &str) {
+        self.tell_once(LOST, Notice::new(Level::Info, LOST, why));
+    }
+
+    fn tell_once(&self, title: &'static str, notice: Notice) {
+        if lock(&self.told).insert(title) {
+            self.notify.show(notice.with_tag(title));
+        }
     }
 
     /// The clipboard to paste through, or why that does not work.
@@ -205,11 +336,16 @@ impl Courier {
         self.input.status().map_err(|error| error.to_string())?;
         let backend = self.clipboard.backend();
         let backend = backend.map_err(|error| error.to_string())?;
+        self.wait_for_window().map(|()| backend)
+    }
+
+    /// Waits until keys may be pressed, and go to another application.
+    fn wait_for_window(&self) -> Result<(), String> {
         if !self.shortcuts.wait_until_released(LET_GO) {
             log::debug!("the keys of a shortcut are still down");
         }
         if self.wait_for_focus() {
-            Ok(backend)
+            Ok(())
         } else {
             Err("no other window has the keyboard".to_owned())
         }
@@ -240,6 +376,13 @@ impl Courier {
         !is_ours
     }
 
+    /// Presses the paste shortcut of the focused window, and waits until that is done.
+    fn press(&self) -> Result<(), InputServiceError> {
+        let window = self.input.focused_window().ok().flatten();
+        let keys = paste_keys(window.as_ref().is_some_and(is_terminal));
+        self.input.simulate(move |input| input.shortcut(keys))
+    }
+
     fn paste(
         &self,
         content: &Content,
@@ -260,20 +403,15 @@ impl Courier {
             .map_err(|error| error.to_string())?;
         std::thread::sleep(MANAGER_PAUSE);
 
-        let is_terminal = matches!(
-            self.input.focused_window(),
-            Ok(Some(window)) if TERMINALS.iter().any(|name| window.is_app(name))
-        );
-        let keys = paste_keys(is_terminal);
         let since = Instant::now();
-        if let Err(error) = self.input.simulate(move |input| input.shortcut(keys)) {
+        if let Err(error) = self.press() {
             // It has to be there for the user to paste, and not as something that passes.
             return self.copy_instead(content, &error.to_string());
         }
         if is_lost {
-            let body = "What was on it cannot be copied whole, so what you pasted stays there.";
-            let notice = Notice::new(Level::Info, "The clipboard was not brought back", body);
-            self.notify.show(notice.with_tag("deliver-lost"));
+            self.tell_lost(
+                "What was on it cannot be copied whole, so what you pasted stays there.",
+            );
         }
         let Some(old) = old else {
             return Ok(());
@@ -293,7 +431,7 @@ impl Courier {
 }
 
 /// Terminals, where Ctrl+V is something else.
-const TERMINALS: [&str; 27] = [
+const TERMINALS: [&str; 29] = [
     "alacritty",
     "blackbox",
     "com.system76.CosmicTerm",
@@ -313,15 +451,22 @@ const TERMINALS: [&str; 27] = [
     "konsole",
     "lxterminal",
     "mate-terminal",
+    "org.gnome.terminal",
     "ptyxis",
     "qterminal",
     "rio",
     "terminator",
     "tilix",
+    "wezterm",
     "wezterm-gui",
     "xfce4-terminal",
     "yakuake",
 ];
+
+/// By its name or the last part of its id.
+fn is_terminal(window: &FocusedWindow) -> bool {
+    TERMINALS.iter().any(|name| window.is_app(name))
+}
 
 /// What pastes: Ctrl+V, Ctrl+Shift+V in terminals on Linux, Cmd+V on macOS. The terminals of Windows
 /// take Ctrl+V.
@@ -337,9 +482,14 @@ fn paste_keys(in_terminal: bool) -> Shortcut {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::headless::Headless;
+    use crate::services::headless::{Headless, settle};
+    use crate::services::{Backends, ServiceError, ServiceId};
     use deck_clipboard::content::{HTML, KDE_SECRET};
     use deck_input::SimulatedEvent;
+    use gpui_kit::{ClipboardString, ExternalPaths, Image, ImageFormat, TestAppContext};
+
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
 
     fn courier(app: &Headless) -> Courier {
         Courier {
@@ -347,7 +497,7 @@ mod tests {
             clipboard: app.services.clipboard.clone(),
             shortcuts: app.services.shortcuts.clone(),
             notify: app.services.notify.clone(),
-            told: AtomicBool::new(false),
+            told: Mutex::default(),
         }
     }
 
@@ -588,11 +738,183 @@ mod tests {
 
     #[test]
     fn terminals_paste_with_shift() {
-        let keys = paste_keys(true);
-        assert_eq!(
-            keys.modifiers.contains(Modifiers::SHIFT),
-            Platform::current() == Platform::Linux
-        );
-        assert!(!paste_keys(false).modifiers.contains(Modifiers::SHIFT));
+        let of = |app: &str| {
+            let window = FocusedWindow {
+                app_id: app.into(),
+                ..FocusedWindow::default()
+            };
+            paste_keys(is_terminal(&window))
+        };
+        let is_linux = Platform::current() == Platform::Linux;
+        for terminal in [
+            "org.kde.konsole",
+            "Alacritty",
+            "com.mitchellh.ghostty",
+            "com.gexperts.Tilix",
+            "org.gnome.Console",
+            "org.gnome.Terminal",
+            "org.wezfurlong.wezterm",
+        ] {
+            let keys = of(terminal);
+            assert_eq!(
+                keys.modifiers.contains(Modifiers::SHIFT),
+                is_linux,
+                "{terminal}"
+            );
+        }
+        for keys in [of("org.mozilla.firefox"), paste_keys(false)] {
+            assert!(!keys.modifiers.contains(Modifiers::SHIFT));
+        }
+    }
+
+    #[test]
+    fn the_setting_has_every_value() {
+        let SettingKind::Choice { options } = Delivery::setting() else {
+            panic!("it is a choice");
+        };
+        let stored = Delivery::ALL.map(|it| serde_json::to_value(it).unwrap());
+        for ((value, label), (delivery, stored)) in
+            options.iter().zip(Delivery::ALL.iter().zip(&stored))
+        {
+            assert_eq!(value.as_str(), stored.as_str());
+            assert_eq!(label, delivery.name());
+        }
+        assert_eq!(options.len(), stored.len());
+    }
+
+    /// The application where only the focused window may use the clipboard, which is that of GPUI for
+    /// tests.
+    fn with_toolkit_alone(cx: &mut TestAppContext) -> (tempfile::TempDir, Headless) {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        let backends = Backends {
+            clipboard_history: None,
+            ..app.backends()
+        };
+        app.run(backends).unwrap();
+        app.install(cx);
+        (folder, app)
+    }
+
+    fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn was_told(cx: &mut TestAppContext, title: &str) -> bool {
+        cx.update(|cx| lock(&cx.global::<Post>().courier.told).contains(title))
+    }
+
+    /// Lets time pass for the waits of the delivery.
+    fn wait(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        settle(cx, what, |cx| {
+            cx.executor().advance_clock(LOOK);
+            cx.run_until_parked();
+            done(cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn copies_or_pastes_with_the_toolkit(cx: &mut TestAppContext) {
+        let (_folder, app) = with_toolkit_alone(cx);
+        cx.update(|cx| super::deliver("\u{1f600}", Delivery::Copy, cx));
+        assert_eq!(clipboard(cx).as_deref(), Some("\u{1f600}"));
+        assert!(app.typed.events().is_empty());
+
+        cx.update(|cx| super::deliver("a", Delivery::CopyAndPaste, cx));
+        wait(cx, "pasting", |_| app.typed.events().len() == 4);
+        assert_eq!(clipboard(cx).as_deref(), Some("a"));
+        app.typed.take();
+
+        cx.update(|cx| super::deliver("b", Delivery::Paste, cx));
+        assert_eq!(clipboard(cx).as_deref(), Some("b"));
+        wait(cx, "pasting", |_| app.typed.events().len() == 4);
+        wait(cx, "restoring", |cx| clipboard(cx).as_deref() == Some("a"));
+        assert!(!was_told(cx, LOST));
+    }
+
+    #[gpui_kit::test]
+    fn what_the_toolkit_cannot_bring_back_is_not_replaced_by_nothing(cx: &mut TestAppContext) {
+        let (_folder, app) = with_toolkit_alone(cx);
+        let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+        let files = ExternalPaths(vec!["/nowhere/a.txt".into()].into());
+        let mixed = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("a.txt".into())),
+                ClipboardEntry::ExternalPaths(files.clone()),
+            ],
+        };
+        let only_files = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(files)],
+        };
+        for (place, old) in [ClipboardItem::new_image(&image), only_files, mixed]
+            .into_iter()
+            .enumerate()
+        {
+            cx.write_to_clipboard(old);
+            app.typed.take();
+            cx.update(|cx| super::deliver("x", Delivery::Paste, cx));
+            wait(cx, "pasting", |_| app.typed.events().len() == 4);
+            cx.executor().advance_clock(READ * 2);
+            cx.run_until_parked();
+            assert_eq!(clipboard(cx).as_deref(), Some("x"), "case {place}");
+            assert!(was_told(cx, LOST));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_empty_clipboard_is_not_called_brought_back(cx: &mut TestAppContext) {
+        let (_folder, app) = with_toolkit_alone(cx);
+        cx.update(|cx| super::deliver("x", Delivery::Paste, cx));
+        wait(cx, "pasting", |_| app.typed.events().len() == 4);
+        assert_eq!(clipboard(cx).as_deref(), Some("x"));
+        assert!(was_told(cx, LOST));
+        // Copying on purpose needs no words.
+        cx.update(|cx| lock(&cx.global::<Post>().courier.told).clear());
+        cx.update(|cx| super::deliver("y", Delivery::CopyAndPaste, cx));
+        wait(cx, "pasting", |_| app.typed.events().len() == 8);
+        assert!(!was_told(cx, LOST));
+    }
+
+    #[gpui_kit::test]
+    fn the_toolkit_copies_where_no_key_can_be_pressed(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Headless::prepare(folder.path()).unwrap();
+        let refuse = || Err(ServiceError::unavailable(ServiceId::Input, "no permission"));
+        let backends = Backends {
+            input: Some(Arc::new(refuse)),
+            clipboard_history: None,
+            ..app.backends()
+        };
+        app.run(backends).unwrap();
+        app.install(cx);
+        settle(cx, "refusing", |_| {
+            matches!(
+                app.services.input.status(),
+                Err(ServiceError::Unavailable { .. })
+            )
+        });
+        cx.update(|cx| super::deliver("c", Delivery::Paste, cx));
+        assert_eq!(clipboard(cx).as_deref(), Some("c"));
+        assert!(was_told(cx, COPIED));
+        assert!(app.typed.events().is_empty());
+    }
+
+    /// The clipboard of the toolkit is left alone where the application has a way of its own.
+    #[gpui_kit::test]
+    fn delivers_without_a_window(cx: &mut TestAppContext) {
+        let (_folder, app) = start();
+        app.install(cx);
+        app.clipboard.copy(Content::text("mine"));
+        let application = application(&app);
+        cx.update(|cx| super::deliver("", Delivery::Copy, cx));
+        cx.update(|cx| super::deliver("x", Delivery::Paste, cx));
+        assert_eq!(application.join().unwrap(), Content::text("x"));
+        settle(cx, "bringing it back", |_| app.clipboard.puts().len() == 2);
+        assert_eq!(app.clipboard.paste(), Content::text("mine"));
+        assert_eq!(clipboard(cx), None);
     }
 }

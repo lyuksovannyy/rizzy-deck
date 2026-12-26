@@ -10,7 +10,7 @@
 //! Closing a window gives the focus back to the previous one on every system, so nothing has to be
 //! remembered for that.
 
-use super::{APP_ID, Shell, Slot};
+use super::{APP_ID, Shell, Slot, clipboard_window, emoji_window};
 use crate::palette::{After, PaletteEvent, PaletteView, SubView};
 use crate::services::Services;
 use crate::system::{foreground, native_window};
@@ -64,6 +64,9 @@ impl Popup {
     }
 }
 
+/// All of them. Only one is open at a time, as two would take the focus from each other.
+const POPUPS: [Popup; 3] = [PALETTE, clipboard_window::POPUP, emoji_window::POPUP];
+
 const PALETTE: Popup = Popup {
     name: "the palette",
     title: "Rizzy Deck palette",
@@ -79,6 +82,9 @@ pub(super) fn show(cx: &mut App) {
 
 /// Opens a popup, or brings it to the front if it is open.
 pub(super) fn show_popup(popup: Popup, cx: &mut App) {
+    for other in POPUPS.into_iter().filter(|other| other.name != popup.name) {
+        hide_popup(other, cx);
+    }
     foreground::claim();
     match popup.slot(cx) {
         Slot::Closed => {}
@@ -235,8 +241,8 @@ fn another_window_has_focus(cx: &App) -> bool {
     }
 }
 
-fn close(window: WindowHandle<Root>, cx: &mut App) {
-    // The palette hides itself while its window is being updated.
+pub(super) fn close(window: WindowHandle<Root>, cx: &mut App) {
+    // A popup hides itself while its window is being updated.
     cx.defer(move |cx| {
         // Fails when the system closed the window first.
         let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -245,13 +251,13 @@ fn close(window: WindowHandle<Root>, cx: &mut App) {
 
 /// The kinds of window to try, best first.
 #[cfg(not(target_os = "linux"))]
-fn window_kinds(_: &App) -> Vec<WindowKind> {
+pub(super) fn window_kinds(_: &App) -> Vec<WindowKind> {
     vec![WindowKind::PopUp]
 }
 
 /// The kinds of window to try, best first.
 #[cfg(target_os = "linux")]
-fn window_kinds(cx: &App) -> Vec<WindowKind> {
+pub(super) fn window_kinds(cx: &App) -> Vec<WindowKind> {
     use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 
     if cx.compositor_name() != "Wayland" {

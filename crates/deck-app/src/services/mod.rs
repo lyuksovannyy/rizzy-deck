@@ -7,7 +7,8 @@
 //! [`Services::start`] starts the back ends in the background, in this order, and
 //! [`Services::shutdown`] stops them in the reverse order:
 //!
-//! 1. [`Routing`]: the virtual devices, which the mixer plays into,
+//! 1. [`Emoji`], which needs nothing, then [`Routing`]: the virtual devices, which the mixer plays
+//!    into,
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
 //!    [`VirtualCamera`],
@@ -26,6 +27,7 @@ mod clipboard;
 mod deliver;
 mod diagnostics;
 mod discord_channels;
+mod emoji;
 mod experimental;
 mod extensions;
 mod finder;
@@ -66,6 +68,7 @@ pub(crate) use deck_core::text::sentence;
 pub use deliver::{Delivery, deliver};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use discord_channels::DiscordChannels;
+pub use emoji::{Emoji, EmojiSettings, StyleRows};
 pub use experimental::ExperimentalSettings;
 pub use extensions::Extensions;
 pub(crate) use extensions::{Chosen, ROW_PREFIX};
@@ -95,6 +98,7 @@ pub use state::{ServiceError, ServiceId};
 pub use system::Backends;
 
 use crate::cli::RemoteCommand;
+use crate::emoji::EmojiStart;
 use deck_core::bus::Bus;
 use deck_core::command::{Command, CommandError, CommandRegistry, Invocation, category};
 use deck_core::flume::{self, Receiver, Sender};
@@ -128,6 +132,8 @@ pub enum Request {
     ToggleClipboard,
     /// Deliver the entry of the clipboard history at this place, counted from 1.
     PasteEntry(usize),
+    /// Open the emoji picker, or close it if it is open and nothing special was asked for.
+    ToggleEmoji(EmojiStart),
     /// Open the main window or bring it to the front.
     ShowWindow,
     /// Close every window and keep running.
@@ -193,6 +199,8 @@ pub struct Services {
     pub radial: Radial,
     /// Language models.
     pub ai: Ai,
+    /// The emojis that were picked.
+    pub emoji: Emoji,
     /// Extensions.
     pub extensions: Extensions,
     /// The search engine of the palette.
@@ -268,6 +276,7 @@ impl Services {
             clipboard: Clipboard::new(&settings, &diagnostics, &states),
             macros: Macros::new(&diagnostics, &states),
             radial: Radial::new(&settings, &diagnostics, requests.clone(), &states),
+            emoji: Emoji::new(&settings, &diagnostics, &states),
             ai: Ai::new(&paths, &settings, &diagnostics, requests.clone(), &states),
             shortcuts,
             routing,
@@ -363,6 +372,9 @@ impl Services {
         // Their devices are those of the mixer.
         let carrier = audio.clone();
         let has_routing = routing.is_some();
+        self.step(ServiceId::Emoji, |all| {
+            all.emoji.start(&all.paths, &all.lifecycle);
+        });
         if let Some(open) = routing {
             self.step(ServiceId::Routing, move |all| {
                 all.routing.start(&open, &all.paths, &all.lifecycle);
@@ -601,6 +613,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<ClipboardSettings>();
         store.register::<deck_radial::RadialSettings>();
         store.register::<deck_ai::AiSettings>();
+        store.register::<EmojiSettings>();
     }
     // The palette adds its own to the real store, with the choices of this system.
     deck_palette::settings::register(defaults, &deck_palette::engines::builtin(), &[]);

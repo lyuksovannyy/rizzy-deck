@@ -1,0 +1,240 @@
+! Written by hand: a text of the catalog, and what else people type for it, separated by semicolons.
+! These count like the usual shortcode. The order of the words does not matter, and of two entries
+! with the same alias the upper one comes first. What cannot be seen is written as its code point.
+→	->;-->;right arrow;arrow;right
+←	<-;<--;left arrow;arrow;left
+↑	up arrow;arrow;up
+↓	down arrow;arrow;down
+↔	<->;left right arrow;both ways
+↕	up down arrow
+⇒	=>;==>;implies;double arrow;therefore arrow
+⇐	<==;implied by
+⇔	<=>;<==>;iff;if and only if
+↵	enter;return;enter arrow;newline
+↩	return arrow;undo
+≠	!=;=/=;/=;<>;neq;not equal;not equals;unequal
+≥	>=;geq;at least;greater or equal
+≤	<=;leq;at most;less or equal
+≈	~=;~~;approx;approximately;about;roughly;almost equal
+≡	===;equivalent;identical
+±	+-;+/-;plus minus;plus or minus
+∓	-+;minus plus
+×	times;multiply;multiplied by;multiplication
+÷	divide;divided by;division
+−	minus;subtract
+∞	infinity;infinite;endless;unlimited
+√	sqrt;square root;root
+∑	sum;sigma sum
+∏	product
+∫	integral
+∂	partial
+∆	delta;change
+∈	element of;in set;member of
+∉	not element of;not in set
+∅	empty set;null set
+∀	for all
+∃	exists
+¬	not
+∧	logical and
+∨	logical or
+∴	therefore
+∵	because
+⊂	subset
+∪	union
+∩	intersection
+½	1/2;half;one half
+⅓	1/3;third;one third
+⅔	2/3;two thirds
+¼	1/4;quarter;one quarter;fourth
+¾	3/4;three quarters
+⅕	1/5;fifth
+⅛	1/8;eighth
+⅜	3/8
+⅝	5/8
+⅞	7/8
+°	degrees;degree;deg
+℃	celsius;centigrade
+℉	fahrenheit
+‰	per mille;promille;per thousand
+™	tm;(tm);trademark
+™️	tm;(tm);trademark
+®	(r);registered
+®️	(r);registered
+©	(c);copyright
+©️	(c);copyright
+№	no;number sign;numero
+§	section;paragraph sign
+¶	pilcrow;paragraph
+†	dagger
+‡	double dagger
+…	...;ellipsis;dots;dot dot dot
+–	--;en dash;endash;dash
+—	---;em dash;emdash;dash;long dash
+‑	non breaking hyphen;nonbreaking hyphen
+•	bullet;bullet point;dot;point;list
+·	middle dot;interpunct;dot
+‣	triangle bullet
+●	circle;dot;black circle;filled circle;big dot
+○	circle;white circle;empty circle;hollow circle
+■	square;black square;filled square
+□	square;white square;empty square;box
+▲	triangle;up triangle;triangle up
+△	triangle;empty triangle;white triangle
+▼	triangle;down triangle;triangle down
+▶	right triangle;triangle right;play
+◀	left triangle;triangle left
+◆	diamond;black diamond
+◇	diamond;white diamond;empty diamond
+▪	small square
+★	star;black star;filled star
+☆	star;white star;empty star
+♥	heart;heart suit;hearts
+♡	heart;white heart;empty heart
+✓	check;tick;checkmark;check mark;yes;correct;done
+✔	check;tick;checkmark;heavy check
+✗	x;cross;wrong;no;ballot x;x mark
+✘	x;cross;wrong;heavy x
+☐	checkbox;empty checkbox;unchecked;todo
+☑	checked;checked box;checkbox
+☒	crossed box;checkbox
+“	left quote;open quote;opening quote;smart quote;quotes
+”	right quote;close quote;closing quote;smart quote;quotes
+‘	left single quote;single quote
+’	apostrophe;right single quote;single quote
+«	<<;guillemet;left guillemet;angle quote
+»	>>;guillemet;right guillemet;angle quote
+„	low quote;german quote
+¿	inverted question mark;upside down question mark;spanish question mark
+¡	inverted exclamation mark;upside down exclamation mark;spanish exclamation mark
+‽	interrobang;?!;!?
+€	euro;euros;eur
+£	pound;pounds;gbp;sterling
+¥	yen;yuan;jpy;cny
+¢	cent;cents
+₿	bitcoin;btc
+₹	rupee;rupees;inr
+₽	ruble;rubles;rouble;rub
+₴	hryvnia;uah
+₩	won;krw
+₺	lira
+₫	dong;vnd
+¤	currency
+U+00A0	nbsp;non breaking space;nonbreaking space;hard space
+U+200B	zero width space;zwsp;invisible;empty character
+⌘	cmd;command;command key
+⌥	option key;alt key;opt
+⇧	shift;shift key
+⌃	ctrl;control key
+⌫	backspace;delete left
+⌦	delete key;del
+⎋	esc;escape
+⏎	enter;return key
+⇥	tab;tab key
+⏻	power;power button
+⚙	gear;settings;cog
+☰	hamburger;hamburger menu;menu
+⚠	warning;caution
+☠	skull and crossbones;poison
+☭	hammer and sickle
+☮	peace
+☯	yin yang
+♪	note;music note;eighth note
+♫	notes;music notes;music
+♯	sharp
+♭	flat
+♮	natural
+α	alpha
+β	beta
+π	pi
+Ω	ohm;omega
+µ	micro;mu
+λ	lambda
+Å	angstrom;ångström
+ß	ss;eszett;sharp s
+ø	o slash;slashed o
+Ø	diameter;o slash;slashed o
+å	a ring
+ñ	enye;n tilde
+ç	c cedilla
+æ	ae
+œ	oe
+²	^2;squared;superscript 2
+³	^3;cubed;superscript 3
+¹	^1;superscript 1
+⁰	^0;superscript 0
+ⁿ	^n;superscript n
+█	block;full block
+░	light shade
+▒	medium shade
+▓	dark shade
+👋	hi;hello;hey;bye;goodbye;o/;\o;hiya;greetings
+🎉	congrats;congratulations;congratz;gratz;grats;party;celebrate;celebration;yay;hooray;woohoo
+👍	(y);yes;good job;gj;agreed;approve;thumb up
+👎	(n);thumb down;disagree;disapprove
+❌	wrong;incorrect;nope;no;x;cross
+✅	correct;done;yes;check;checked;completed
+🤌	chef kiss;chefs kiss;italian hand;italian
+😚	chef kiss;chefs kiss
+🙏	thanks;thank you;thx;ty;please;pls;pray
+😂	lol;lmao;haha;tears of joy
+🤣	rofl;lmao
+😭	crying;sobbing
+🥺	pls;please;puppy eyes;begging
+🤷	shrug;idk;dunno;dont know
+🤦	facepalm;smh
+🤔	hmm;thinking;hm
+🫡	salute;yes sir;o7
+🫶	heart hands
+💯	100;hundred;perfect
+🔥	lit;hot
+💀	dead;im dead
+👀	looking;look;eyes
+🚀	ship it;launch;to the moon
+🥳	party;birthday;congrats
+🎂	birthday;happy birthday;bday
+🍺	beer;cheers
+🍻	beers;cheers
+🥂	cheers;toast;champagne
+☕	coffee;cafe;tea
+🍕	pizza
+💔	broken heart;heartbreak;heartbroken
+❤️	love;i love you;ily;<3
+💕	two hearts;hearts
+😘	mwah;xoxo
+🤝	deal;agreement
+💪	strong;gym;flex;muscle
+👏	clap;applause;bravo;well done
+🙌	praise;hooray;hallelujah
+🤞	good luck;fingers crossed;luck
+🍀	good luck;lucky;luck
+😴	sleepy;zzz;asleep
+💤	zzz;sleep
+😡	angry;mad;furious
+🤯	mind blown;mindblown;wow
+😮	wow;omg;surprised
+😱	omg;scream;shocked
+😎	cool;sunglasses
+🤡	clown
+🐐	goat
+🐛	bug
+💩	poop;shit;crap;poo
+🎄	christmas;xmas;christmas tree
+🎅	santa;xmas
+⚡	lightning;zap;electricity
+⏰	alarm;time;clock
+📌	pin;pinned
+📎	attachment;paperclip
+🔗	link;url
+🗑️	trash;delete;bin;garbage
+✏️	edit;pencil
+🔍	search;find;magnifying glass
+💡	idea;tip
+⚠️	warning;caution;alert
+⛔	stop;forbidden
+🛑	stop
+❓	question;?;??
+❗	important;!;!!
+💰	money;rich
+💸	expensive;spend
+🆗	ok
+👌	ok;okay;perfect;nice

@@ -4,6 +4,7 @@
 //! that (the page last shown, the size of the window) is kept here.
 
 mod clipboard_window;
+mod emoji_window;
 mod main_window;
 #[cfg(any(target_os = "macos", test))]
 mod menu;
@@ -14,6 +15,7 @@ pub use main_window::{MainWindow, page_width};
 
 use crate::bridge;
 use crate::cli::RemoteCommand;
+use crate::emoji::EmojiStart;
 use crate::pages::{self, settings};
 use crate::services::{Request, Services, deliver_place};
 use crate::system::tray::{Status, Tray};
@@ -47,12 +49,15 @@ struct Shell {
     main: Slot,
     palette: Slot,
     clipboard: Slot,
+    emoji: Slot,
     /// The page the main window shows, or shows next.
     page: &'static str,
     /// Whether the main window that is opening was asked to show that page, and not just to open.
     direct: bool,
     /// Whether the user has seen the welcome in this run.
     greeted: bool,
+    /// Where the emoji picker that is opening begins.
+    start: Option<EmojiStart>,
     /// A panel of an extension for the palette that is opening.
     panel: Option<deck_ext::Target>,
     /// Where the main window was.
@@ -72,9 +77,11 @@ pub fn install(requests: Receiver<Request>, cx: &mut App) {
         main: Slot::Closed,
         palette: Slot::Closed,
         clipboard: Slot::Closed,
+        emoji: Slot::Closed,
         page: pages::all()[0].id,
         direct: false,
         greeted: false,
+        start: None,
         panel: None,
         bounds: None,
         tray: None,
@@ -116,7 +123,7 @@ pub fn open_without_tray(cx: &mut App) {
         cx.background_executor().timer(TRAY_PATIENCE).await;
         cx.update(|cx| {
             let shell = cx.global::<Shell>();
-            let windows = [&shell.main, &shell.palette, &shell.clipboard];
+            let windows = [&shell.main, &shell.palette, &shell.clipboard, &shell.emoji];
             let hidden = windows.iter().all(|slot| matches!(slot, Slot::Closed));
             if hidden && tray_status(cx) != Status::Shown {
                 log::warn!("there is no tray icon, so the window opens");
@@ -140,10 +147,17 @@ fn handle(request: Request, cx: &mut App) {
             _ => clipboard_window::hide(cx),
         },
         Request::PasteEntry(place) => deliver_place(place, cx),
+        Request::ToggleEmoji(start) => match cx.global::<Shell>().emoji {
+            Slot::Closed => emoji_window::show(start, cx),
+            // Another category, or a text to style: the picker is wanted for that.
+            _ if start != EmojiStart::default() => emoji_window::show(start, cx),
+            _ => emoji_window::hide(cx),
+        },
         Request::ShowWindow => main_window::show(cx),
         Request::HideAll => {
             palette_window::hide(cx);
             clipboard_window::hide(cx);
+            emoji_window::hide(cx);
             main_window::hide(cx);
         }
         Request::OpenPage(page) => open_page(&page, cx),
@@ -246,6 +260,7 @@ fn end(cx: &mut App, how: fn(&mut App)) {
     // Shell or composition surface (gpui-fast-linux 0.1.24), so they go first.
     palette_window::hide(cx);
     clipboard_window::hide(cx);
+    emoji_window::hide(cx);
     main_window::hide(cx);
     // Fails when it does not run, and then no menu is open.
     let _ = Services::global(cx).radial.cancel();

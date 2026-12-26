@@ -5,7 +5,7 @@ use crate::cli::{Cli, HELP, RemoteCommand};
 use crate::ipc::{self, IpcError};
 use crate::services::{Backends, Request, Services};
 use crate::system::{autostart, console, signals};
-use crate::{bridge, clipboard, commands, logging, pages, palette, shell, startup, theme};
+use crate::{bridge, clipboard, commands, emoji, logging, pages, palette, shell, startup, theme};
 use deck_core::flume;
 use deck_core::paths::{HOME_ENV, Paths};
 use deck_core::settings::{General, SettingsStore};
@@ -235,6 +235,7 @@ pub fn install(services: Services, requests: flume::Receiver<Request>, cx: &mut 
     theme::install(cx);
     palette::install(cx);
     clipboard::install(cx);
+    emoji::install(cx);
     pages::install(cx);
     shell::install(requests, cx);
 }

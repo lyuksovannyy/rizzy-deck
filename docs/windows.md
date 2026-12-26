@@ -99,4 +99,7 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 11. The clipboard history: a text from a browser, a screenshot and files from the Explorer are each kept once and go
     back with their formats; a password copied from a password manager is not kept. Windows has Win+V for its own
     history, so the page either says that the keys are taken, or they open ours alone.
-12. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.
+12. The emoji picker: Win+. opens ours and not the panel of Windows, or the page Emojis says that the keys are
+    taken. A picked emoji arrives in the app that was in front, and what was on the clipboard is as before.
+    Windows has no flags, so those show as letters.
+13. A macro that runs a script (`.cmd`), a document and a shortcut, without a console window.

@@ -47,6 +47,7 @@ pub struct ListRow {
     title: SharedString,
     label: Option<SharedString>,
     highlights: Vec<Range<usize>>,
+    fonts: Vec<(Range<usize>, Font)>,
     subtitle: SharedString,
     trailing: Option<AnyElement>,
     selected: bool,
@@ -80,6 +81,7 @@ impl ListRow {
             title: title.into(),
             label: None,
             highlights: Vec::new(),
+            fonts: Vec::new(),
             subtitle: SharedString::default(),
             trailing: None,
             selected: false,
@@ -128,6 +130,13 @@ impl ListRow {
     /// The byte ranges of the title that match what was typed.
     pub fn highlights(mut self, ranges: Vec<Range<usize>>) -> Self {
         self.highlights = ranges;
+        self
+    }
+
+    /// Other fonts for parts of the title, by their byte ranges in ascending order, such as one for
+    /// emojis. There are no highlights then.
+    pub fn title_fonts(mut self, fonts: Vec<(Range<usize>, Font)>) -> Self {
+        self.fonts = fonts;
         self
     }
 
@@ -208,7 +217,7 @@ const MIN_SUBTITLE: f32 = 48.0;
 const LINE_HEIGHT: f32 = 20.0;
 
 impl RenderOnce for ListRow {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.tokens();
         let (selected, disabled, compact) = (self.selected, self.disabled, self.compact);
         let ring = tokens.accent;
@@ -238,8 +247,27 @@ impl RenderOnce for ListRow {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let title = StyledText::new(self.title.clone())
-            .with_highlights(self.highlights.into_iter().map(|range| (range, highlight)));
+        let title = StyledText::new(self.title.clone());
+        let title = if self.fonts.is_empty() {
+            title.with_highlights(self.highlights.into_iter().map(|range| (range, highlight)))
+        } else {
+            let mut style = window.text_style();
+            style.color = title_color;
+            let mut runs = Vec::new();
+            let mut at = 0;
+            for (range, font) in self.fonts {
+                if range.start > at {
+                    runs.push(style.to_run(range.start - at));
+                }
+                at = range.end;
+                let run = style.to_run(range.len());
+                runs.push(TextRun { font, ..run });
+            }
+            if at < self.title.len() {
+                runs.push(style.to_run(self.title.len() - at));
+            }
+            title.with_runs(runs)
+        };
 
         div()
             .id(self.id)

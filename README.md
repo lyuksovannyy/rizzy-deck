@@ -13,6 +13,9 @@ it on those systems yet.** [Status](#status) has the details.
 
 - **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
   bases, units, dates), finds settings, searches the web and asks a language model.
+- **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
+  category. The search knows the names, keywords and shortcodes of Unicode, GitHub, Slack and Discord, and
+  writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
 - **Global shortcuts** for every command, sound, voice and macro, including mouse buttons.
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
   and any command of the deck. They can be recorded.
@@ -50,6 +53,8 @@ it on those systems yet.** [Status](#status) has the details.
 | Feature | Linux | Windows | macOS |
 |---|---|---|---|
 | Palette, calculator, application search | Works | Not run | Not run |
+| Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
+| Emoji picker: pasting into the app you were in | Partly: tested with a pretended keyboard and clipboard; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
 | Mouse buttons as shortcuts | Works, needs the `input` group | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
@@ -88,6 +93,9 @@ it on those systems yet.** [Status](#status) has the details.
    too. A noise filter as the mixer's microphone has to record your real microphone by name: one that records
    the default input would record Rizzy Deck, so the default is given back then and the Mixer says why. A mixer
    without a microphone in its microphone mix asks before it takes over.
+6. KDE gives Super+. to its own emoji selector. Free it in System Settings under Keyboard, Shortcuts, "Emoji
+   Selector", or choose other keys for the picker on the page Emojis. Super+. also opens the panel of Windows;
+   macOS gets Control+Command+. because Command+. cancels there.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -110,7 +118,8 @@ rest keeps working.
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
 | Recording | `ffmpeg` 5.1 or later in the `PATH` |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
-| Simulated keys and mouse | write access to `/dev/uinput` |
+| Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
+| Simulated keys and mouse, pasting an emoji | write access to `/dev/uinput` |
 | Mouse buttons as shortcuts, recording macros, keeping the mouse from games in radial menus | the group `input` |
 
 Access to `/dev/uinput` for whoever sits at the computer:
@@ -240,7 +249,7 @@ rizzy-deck --help
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Settings | `~/.config/rizzy-deck` | `%APPDATA%\rizzy-deck` | `~/Library/Application Support/rizzy-deck` |
-| Macros, radial menus, sounds, scenes | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
+| Macros, radial menus, sounds, scenes, recent emojis | `~/.local/share/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\data` | `~/Library/Application Support/rizzy-deck/data` |
 | Log | `~/.local/state/rizzy-deck` | `%LOCALAPPDATA%\rizzy-deck\state` | `~/Library/Application Support/rizzy-deck/state` |
 
 `RIZZY_DECK_HOME` puts all of them below another folder, as a separate instance. With
@@ -255,6 +264,13 @@ approve. Install one from its folder on the Extensions page.
 
 [extensions/examples/color-tools-tsx](extensions/examples/color-tools-tsx) is a complete example, and
 [extensions/types/deck-ui.d.ts](extensions/types/deck-ui.d.ts) has the types of the components.
+
+## Data of others
+
+The emoji picker has names, keywords and shortcodes from [Unicode](https://www.unicode.org) and its CLDR, and
+from [gemoji](https://github.com/github/gemoji), [emojibase](https://emojibase.dev),
+[emoji-data](https://github.com/iamcal/emoji-data) and [emojilib](https://github.com/muan/emojilib). Their
+licenses are in [crates/deck-emoji/data](crates/deck-emoji/data), and the packages install them with the program.
 
 ## Development
 

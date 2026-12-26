@@ -48,6 +48,7 @@ pub(crate) fn place(service: ServiceId) -> Option<Place> {
         ServiceId::Clipboard => Place::Page("clipboard"),
         ServiceId::Radial => Place::Page("radial_menus"),
         ServiceId::Ai => Place::Page("ai"),
+        ServiceId::Emoji => Place::Page("emoji"),
         ServiceId::Extensions => Place::Page("extensions"),
     })
 }
@@ -624,6 +625,7 @@ mod tests {
             ServiceId::Recorder,
             ServiceId::VirtualCamera,
             ServiceId::Macros,
+            ServiceId::Emoji,
             ServiceId::Radial,
             ServiceId::Ai,
             ServiceId::Extensions,

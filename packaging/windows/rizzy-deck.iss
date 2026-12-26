@@ -42,6 +42,11 @@ Source: "{#Camera}"; DestDir: "{app}"; DestName: "rizzy_deck_camera_source.dll";
   MinVersion: 10.0.22000; \
   Check: {#CameraCheck}; \
   Flags: ignoreversion regserver noregerror restartreplace uninsrestartdelete
+; The names and aliases in the emoji picker are under these, which ask to come along.
+Source: "..\..\crates\deck-emoji\data\LICENSE-UNICODE.txt"; DestDir: "{app}\licenses"; \
+  DestName: "emoji-unicode.txt"; Flags: ignoreversion
+Source: "..\..\crates\deck-emoji\data\LICENSE-ALIASES.txt"; DestDir: "{app}\licenses"; \
+  DestName: "emoji-aliases.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Rizzy Deck"; Filename: "{app}\rizzy-deck.exe"

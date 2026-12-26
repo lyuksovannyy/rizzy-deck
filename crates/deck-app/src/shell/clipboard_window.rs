@@ -9,7 +9,7 @@ use gpui_kit::*;
 /// The size, in design pixels.
 const SIZE: (f32, f32) = (860.0, 540.0);
 
-const POPUP: Popup = Popup {
+pub(super) const POPUP: Popup = Popup {
     name: "the clipboard history",
     title: "Rizzy Deck clipboard history",
     size: SIZE,
@@ -19,8 +19,6 @@ const POPUP: Popup = Popup {
 
 /// Opens the history unless it is open.
 pub(super) fn show(cx: &mut App) {
-    // Two popups would take the focus from each other.
-    palette_window::hide(cx);
     palette_window::show_popup(POPUP, cx);
 }
 

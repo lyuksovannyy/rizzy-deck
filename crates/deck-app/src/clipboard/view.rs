@@ -1083,7 +1083,8 @@ impl HistoryView {
         let Some(picked) = self.picked.take() else {
             return;
         };
-        // Behind the closing of the window, which is deferred, too.
+        // In front of the closing of the window, which is deferred, too: some desktops let only the
+        // focused window copy.
         cx.defer(move |cx| {
             deliver_entries(&picked.entries, picked.form, picked.delivery, cx);
         });

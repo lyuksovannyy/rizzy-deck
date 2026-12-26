@@ -17,6 +17,9 @@ BINARY="$DEST/bin/rizzy-deck"
 ENTRY="$DEST/share/applications/rizzy-deck.desktop"
 ICON="$DEST/share/icons/hicolor/scalable/apps/rizzy-deck.svg"
 
+# The names and aliases in the emoji picker are under these, which ask to come along.
+NOTICES="$DEST/share/licenses/rizzy-deck"
+
 refresh() {
   # Not needed to work, but a running desktop may see the change sooner.
   if [[ -z "${DESTDIR:-}" ]] && command -v update-desktop-database >/dev/null; then
@@ -26,6 +29,8 @@ refresh() {
 
 if [[ "${1:-}" == "--uninstall" ]]; then
   rm -f "$BINARY" "$ENTRY" "$ICON"
+  rm -f "$NOTICES/emoji-unicode.txt" "$NOTICES/emoji-aliases.txt"
+  rmdir "$NOTICES" 2>/dev/null || true
   refresh
   echo "Removed rizzy-deck from $DEST. Settings and content are still there."
   exit 0
@@ -42,6 +47,8 @@ fi
 install -Dm755 "$BUILT" "$BINARY.new"
 mv -f "$BINARY.new" "$BINARY"
 install -Dm644 "$ROOT/packaging/rizzy-deck.svg" "$ICON"
+install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
+install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
 # With the whole path, since a desktop does not always have ~/.local/bin in its PATH.
 install -d "$(dirname "$ENTRY")"
 sed "s|^Exec=rizzy-deck|Exec=\"$PREFIX/bin/rizzy-deck\"|" "$HERE/rizzy-deck.desktop" >"$ENTRY"
@@ -52,3 +59,4 @@ echo "Installed:"
 echo "  $BINARY"
 echo "  $ENTRY"
 echo "  $ICON"
+echo "  $NOTICES"

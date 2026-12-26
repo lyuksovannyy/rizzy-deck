@@ -47,6 +47,7 @@ deck-capture = { path = "../deck-capture", default-features = false }
 deck-clipboard = { path = "../deck-clipboard" }
 deck-core = { path = "../deck-core" }
 deck-dsp = { path = "../deck-dsp" }
+deck-emoji = { path = "../deck-emoji" }
 deck-ext = { path = "../deck-ext" }
 deck-hotkeys = { path = "../deck-hotkeys" }
 deck-input = { path = "../deck-input" }
