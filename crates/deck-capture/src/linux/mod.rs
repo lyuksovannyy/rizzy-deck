@@ -63,7 +63,8 @@ impl LinuxPlatform {
         key: &str,
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
-        portal::open_screen(target, key, self.tokens.clone(), options)
+        let address = self.portal.address.clone();
+        portal::open_screen(address, target, key, self.tokens.clone(), options)
     }
 
     /// The entries that open the portal's picker.
@@ -85,6 +86,20 @@ impl LinuxPlatform {
                 CaptureSource::new(spec, id, name).detail("Chosen in the system's dialog")
             })
             .collect())
+    }
+
+    /// Whether it is sure that no portal has a picker for this. One that does not answer may have.
+    #[cfg(feature = "pipewire")]
+    fn has_no_picker(&self, target: PickTarget) -> bool {
+        match self.portal.screen_targets() {
+            Ok(targets) => target != PickTarget::Any && !targets.contains(&target),
+            Err(error) => matches!(error, CaptureError::PortalMissing { .. }),
+        }
+    }
+
+    #[cfg(not(feature = "pipewire"))]
+    fn has_no_picker(&self, _: PickTarget) -> bool {
+        true
     }
 
     #[cfg(not(feature = "pipewire"))]
@@ -185,7 +200,9 @@ impl Platform for LinuxPlatform {
             SourceSpec::Window { id, app, title } => x11::open_window(id, app, title, options),
             SourceSpec::Camera { id } => v4l2::open(id, options),
             #[cfg(feature = "pipewire")]
-            SourceSpec::PortalCamera { name } => portal::open_camera(name.clone(), options),
+            SourceSpec::PortalCamera { name } => {
+                portal::open_camera(self.portal.address.clone(), name.clone(), options)
+            }
             #[cfg(not(feature = "pipewire"))]
             SourceSpec::PortalCamera { .. } => Err(built_without_pipewire()),
             SourceSpec::Image { .. }
@@ -211,6 +228,15 @@ impl Platform for LinuxPlatform {
             }
             _ => Err(unsupported("capturing a portal source with ffmpeg")),
         }
+    }
+
+    fn without_question(&self, target: PickTarget) -> Option<SourceSpec> {
+        if self.wayland || target == PickTarget::Window || !self.has_no_picker(target) {
+            return None;
+        }
+        let name = x11::primary_display()
+            .inspect_err(|error| log::debug!("no X11 display instead of the picker: {error}"));
+        Some(SourceSpec::Display { id: name.ok()? })
     }
 }
 

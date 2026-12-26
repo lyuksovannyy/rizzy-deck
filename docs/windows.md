@@ -115,7 +115,9 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
    is off or the deck quits. Each route's meter, and what it says without a cable. The delay between the
    original and the copy, which should be some tens of milliseconds.
 8. The camera in the Camera app, a browser and Discord; in the picker of a 32-bit program, too.
-9. Capturing displays, windows and a camera, with two displays of the same model.
+9. Capturing displays, windows and a camera, with two displays of the same model. Windows does not ask for each
+   source, so "Not shared" in the recorder means that Settings > Privacy & security does not allow it: turn off
+   the camera for desktop apps there, see that text, turn it on again and press "Try again".
 10. The palette: icons of programs, starting a program, a file and a web page, and all of them in front.
 11. The clipboard history: a text from a browser, a screenshot and files from the Explorer are each kept once and go
     back with their formats; a password copied from a password manager is a row of dots that Show reveals, is pasted

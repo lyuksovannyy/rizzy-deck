@@ -143,9 +143,11 @@ pub enum SourceError {
     /// It does not exist now: an unplugged camera, a closed window, a user who left.
     #[error("{0} is not available")]
     NotFound(String),
-    /// The user or the system refused, for example in the dialog of the Wayland screen-cast portal,
+    /// The user or the system refused, for example in the dialog of the Wayland screen-cast portal, now or
+    /// before,
     /// or took the permission back, for example by stopping to share the screen.
-    /// It is not tried again by itself, as that would show the dialog again and again.
+    /// It is not tried again by itself, as that would show the dialog again and again. A provider gives this
+    /// error without a dialog for what the user refused before, also when a source is opened from the start.
     #[error("{0}")]
     Denied(String),
     /// Nothing here can open this kind of source. It is not tried again by itself.

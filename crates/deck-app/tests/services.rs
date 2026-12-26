@@ -1265,6 +1265,7 @@ fn screens_give_as_many_pictures_as_are_recorded() {
     assert_eq!(app.screens.rates(), [60.0]);
     // A desktop that is not known to keep the asked rate is asked for some to spare.
     let picker = Media::new_picker_id(PickTarget::Display);
+    media.ask(&deck_recorder::SourceSpec::Display { id: picker.clone() });
     let picked = media.open_video(&picker).unwrap();
     picked
         .items()

@@ -141,5 +141,7 @@ impl RecorderPage {
 impl Drop for RecorderPage {
     fn drop(&mut self) {
         self.let_go();
+        // A window that closes does not call `shown`, and nobody would know what the next question is about.
+        self.media().take_back_all();
     }
 }

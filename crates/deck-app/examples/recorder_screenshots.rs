@@ -31,8 +31,8 @@ use gpui_kit::{
 };
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
-use rizzy_deck::services::headless::{FakeSound, Headless};
-use rizzy_deck::services::{Backends, Diagnostic, Media, ServiceId, Services};
+use rizzy_deck::services::headless::{Answer, FakeSound, Headless};
+use rizzy_deck::services::{Backends, Diagnostic, Media, ServiceId, Services, Sharing};
 use rizzy_deck::shell::MainWindow;
 use rizzy_deck::{app, pages};
 use std::error::Error;
@@ -219,6 +219,42 @@ fn main() -> Result<()> {
     shots.take("recorder-choose-one", WINDOW, |page, cx| {
         page.select(Some(window), cx);
     })?;
+    app.screens.answer(Answer::Cancel);
+    for item in &recorder.scenes().scenes[0].items {
+        if let source @ SourceSpec::Window { .. } = &item.source {
+            app.services.media.ask(source);
+            wait("the refusal", || {
+                matches!(app.services.media.sharing(source), Sharing::NotShared(_))
+            });
+        }
+    }
+    let window = recorder.scenes().scenes[0].items[1].id.clone();
+    shots.take("recorder-not-shared-one", WINDOW, |page, cx| {
+        page.select(Some(window), cx);
+    })?;
+    let both = recorder.scenes();
+    let mut alone = both.clone();
+    alone.scenes[0].items.remove(0);
+    recorder.set_scenes(alone)?;
+    shots.take("recorder-not-shared", WINDOW, |_, _| {})?;
+    recorder.set_scenes(both)?;
+    let setup = recorder.setup();
+    let mut apart = setup.clone();
+    for name in ["Second screen", "Chat on the laptop beside the desk"] {
+        let id = Media::new_picker_id(deck_capture::PickTarget::Display);
+        let source = SourceSpec::Display { id };
+        app.services.media.ask(&source);
+        wait("the refusal", || {
+            matches!(app.services.media.sharing(&source), Sharing::NotShared(_))
+        });
+        apart.sources.push(IsoSource::video(name, source));
+    }
+    recorder.set_setup(apart);
+    shots.take("recorder-files-not-shared", WINDOW, |page, cx| {
+        page.open_tab(Tab::Output, cx);
+    })?;
+    recorder.set_setup(setup);
+    app.screens.answer(Answer::Choose);
     let ffmpeg = settings.ffmpeg_path.clone();
     settings.ffmpeg_path = folder.path().join("ffmpeg").display().to_string();
     app.services.settings.set(&settings)?;
@@ -604,11 +640,19 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
     for source in &nothing.split.sources {
         // As if the user had answered the dialog.
         if let Some(id) = source.id() {
-            drop(shots.app.services.media.open_video(id)?);
+            shots.app.services.media.open_chosen(id)?;
         }
     }
     recorder.set_setup(nothing);
     shots.take("recorder-split-asks-chosen", WINDOW, |_, _| {})?;
+    // The desktop has forgotten the choices, and the user closes the question of one.
+    shots.app.screens.spoil_choices();
+    shots.app.screens.answer(Answer::Cancel);
+    let asks = shots.app.screens.asks();
+    shots.take("recorder-split-not-shared", WINDOW, |_, _| {})?;
+    wait("the question", || shots.app.screens.asks() > asks);
+    shots.take("recorder-split-not-shared", WINDOW, |_, _| {})?;
+    shots.app.screens.answer(Answer::Choose);
     recorder.set_setup(ticked);
     shots.app.screens.list(desktop(), Vec::new());
     shots.app.services.media.refresh();
@@ -878,7 +922,7 @@ impl Shots<'_> {
             cx.update_window(window, |_, window, cx| window.click("recorder-mode", cx))?;
             settle(cx, window)?;
         }
-        if name == "recorder-files" {
+        if name.starts_with("recorder-files") {
             cx.update_window(window, |_, window, cx| {
                 window.click("choose-files", cx);
                 window.render_frame(cx);
