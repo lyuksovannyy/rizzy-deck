@@ -25,6 +25,7 @@ fn only_changes_of_the_app_are_registered_anew() {
         trigger: trigger.into(),
         description: String::new(),
         granted: true,
+        asked: None,
     };
     let known = BTreeMap::from([
         ("same".into(), known("CTRL+F1")),
@@ -79,6 +80,7 @@ fn renamed_bindings_keep_the_id_that_the_desktop_knows() {
         trigger: "CTRL+F1".into(),
         description: String::new(),
         granted: true,
+        asked: None,
     };
     known.list.insert(old.into(), registered.clone());
     assert_eq!(id(&known, new), old);
@@ -107,6 +109,10 @@ fn desktop_entries_stay_on_their_lines() {
 }
 
 const APP: &str = "dev.rizzy.deck.test";
+const ON_KDE: KeyEffect = KeyEffect {
+    reaches_app: true,
+    ends_hold: true,
+};
 const REQUEST: &str = "/org/freedesktop/portal/desktop/request/1/test";
 
 /// A desktop that treats shortcuts as KDE does.
@@ -138,6 +144,8 @@ struct Desktop {
     loses_keys: bool,
     /// Words the keys in the user's language.
     is_foreign: bool,
+    /// How long the service takes to tell the keys of a shortcut.
+    slow_answers: Duration,
 }
 
 impl Desktop {
@@ -205,6 +213,8 @@ impl Kde {
 
     #[zbus(name = "shortcutKeys")]
     fn shortcut_keys(&self, id: Vec<String>) -> Vec<(Vec<i32>,)> {
+        let delay = self.0.lock().slow_answers;
+        std::thread::sleep(delay);
         let desktop = self.0.lock();
         assert_eq!((id.len(), id[0].as_str()), (4, APP));
         let keys = desktop.list.get(&id[1]).filter(|_| !desktop.is_strange);
@@ -887,8 +897,8 @@ fn a_shortcut_is_away_while_the_deck_presses_its_key() {
     // Nobody's key is not worth a call.
     app.tap(Key::A);
     assert_eq!(bus.calls(), ["A down", "A up"]);
-    let effect = app.hub.own_input().effect();
-    assert_eq!(effect, Some(KeyEffect::EndsHold));
+    let effect = app.hub.own_input().effect(None);
+    assert_eq!(effect, Some(ON_KDE));
 
     // The user chose other keys, and several.
     bus.edit("c", "F15, Meta+K");
@@ -1023,7 +1033,11 @@ fn another_desktop_says_when_the_key_was_pressed() {
     let app = bus.app();
     app.bind("a", "F13");
     app.expect("a", BindingState::Active, Some("F13"));
-    assert_eq!(app.hub.own_input().effect(), Some(KeyEffect::Kept));
+    let kept = KeyEffect {
+        reaches_app: false,
+        ends_hold: false,
+    };
+    assert_eq!(app.hub.own_input().effect(None), Some(kept));
     let pressed = u64::from(app.clock.load(Ordering::SeqCst));
     app.tap(Key::F13);
     assert_eq!(bus.calls(), ["F13 down", "F13 up"]);
@@ -1035,4 +1049,151 @@ fn another_desktop_says_when_the_key_was_pressed() {
     // The user pressed it right after the deck.
     bus.press_at("a", true, pressed + 20);
     app.hears("a", HotkeyState::Pressed);
+}
+
+/// The app follows the user to other keys, and then the user goes back to KDE's default, which is what
+/// the app asked for at first.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn the_default_of_the_desktop_is_not_always_what_the_app_wants() {
+    let bus = Bus::start();
+    let app = bus.app();
+    let own = app.hub.own_input();
+    app.bind("a", "F9");
+    app.expect("a", BindingState::Active, Some("F9"));
+    bus.edit("a", "F10");
+    app.expect("a", BindingState::Active, Some("F10"));
+    app.bind("a", "F10");
+    app.expect("a", BindingState::Active, Some("F10"));
+    assert_eq!(bus.asked(), ["a"], "the entry is still the first one");
+    bus.edit("a", "F9");
+    app.expect("a", BindingState::Active, Some("F9"));
+    assert!(own.could_run(Key::F9) && !own.could_run(Key::F10));
+    app.tap(Key::F9);
+    let through = ["off a", "F9 down", "on a with its keys and 2", "F9 up"];
+    assert_eq!(bus.calls(), through);
+
+    // The same with a word that nobody can read.
+    app.bind("b", "F13");
+    app.expect("b", BindingState::Active, Some("F13"));
+    bus.edit("b", "F11");
+    app.expect("b", BindingState::Active, Some("F11"));
+    app.bind("b", "F11");
+    app.expect("b", BindingState::Active, Some("F11"));
+    bus.desktop.lock().is_foreign = true;
+    bus.edit("b", "F13");
+    wait_until("the change", || own.could_run(Key::F13));
+    bus.calls();
+    app.tap(Key::F13);
+    assert_eq!(bus.calls()[..2], ["off b", "F13 down"]);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_modifier_alone_is_read_as_both_of_its_keys() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind("a", "F9");
+    app.expect("a", BindingState::Active, Some("F9"));
+    bus.edit("a", "Meta");
+    let own = app.hub.own_input();
+    wait_until("the change", || own.could_run(Key::MetaRight));
+    app.tap(Key::MetaLeft);
+    let through = [
+        "off a",
+        "MetaLeft down",
+        "MetaLeft up",
+        "on a with its keys and 2",
+    ];
+    assert_eq!(bus.calls(), through);
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_key_that_the_desktop_takes_for_the_same_is_lifted_too() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind("a", "Ctrl+Numpad1");
+    app.expect("a", BindingState::Active, Some("Ctrl+Numpad1"));
+    for key in [Key::Digit1, Key::Numpad1, Key::End] {
+        app.tap(key);
+        assert_eq!(bus.calls()[0], "off a", "{key}");
+    }
+    app.tap(Key::Digit2);
+    assert_eq!(bus.calls(), ["2 down", "2 up"]);
+}
+
+/// As it may be right after the login.
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn a_service_that_is_slow_is_asked_again() {
+    let bus = Bus::start();
+    bus.desktop.lock().slow_answers = Duration::from_millis(700);
+    let app = bus.app();
+    app.bind("a", "F13");
+    app.expect("a", BindingState::Active, Some("F13"));
+    // Slower than a key would wait for, but nothing waits here.
+    app.tap(Key::F13);
+    assert_eq!(bus.calls()[0], "off a");
+
+    bus.desktop.lock().slow_answers = Duration::from_millis(2500);
+    app.bind("b", "F14");
+    app.expect("b", BindingState::Active, Some("F14"));
+    // What it told before is still known.
+    let uses = |keys: &str| app.hub.uses_of(keys.parse().unwrap());
+    bus.desktop.lock().slow_answers = Duration::ZERO;
+    wait_until("the answer", || {
+        uses("F14").iter().any(|it| it.effect == ON_KDE)
+    });
+    assert!(uses("F13")[0].is_exact && uses("F13")[0].effect == ON_KDE);
+    bus.calls();
+    app.tap(Key::F14);
+    assert_eq!(bus.calls()[0], "off b");
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn windows_do_not_wait_for_the_service() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind("a", "F13");
+    app.expect("a", BindingState::Active, Some("F13"));
+    bus.desktop.lock().delay = Duration::from_millis(200);
+    std::thread::scope(|scope| {
+        scope.spawn(|| app.tap(Key::F13));
+        std::thread::sleep(Duration::from_millis(60));
+        let start = Instant::now();
+        assert_eq!(app.hub.own_input().effect(None), Some(ON_KDE));
+        assert_eq!(app.hub.uses_of(keys("F13")).len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(60));
+    });
+}
+
+#[test]
+#[ignore = "starts a dbus-daemon"]
+fn says_which_binding_has_a_key_and_what_becomes_of_it() {
+    let bus = Bus::start();
+    let app = bus.app();
+    app.bind("a", "Ctrl+F9");
+    app.expect("a", BindingState::Active, Some("Ctrl+F9"));
+    bus.edit("a", "Ctrl+F9, F11");
+    let own = app.hub.own_input();
+    wait_until("the change", || own.could_run(Key::F11));
+    let uses = |text: &str| {
+        let uses = app.hub.uses_of(keys(text)).into_iter();
+        uses.map(|it| (it.id, it.is_exact)).collect::<Vec<_>>()
+    };
+    assert_eq!(uses("F11"), [("a".to_owned(), true)]);
+    assert_eq!(uses("Ctrl+F9"), [("a".to_owned(), true)]);
+    assert_eq!(uses("F9"), [("a".to_owned(), false)]);
+    assert_eq!(uses("F12"), []);
+    // The portal knows it and the service does not.
+    bus.desktop.lock().is_strange = true;
+    bus.edit("a", "F12");
+    wait_until("the change", || !uses("F12").is_empty());
+    let kept = KeyEffect {
+        reaches_app: false,
+        ends_hold: true,
+    };
+    assert_eq!(app.hub.uses_of(keys("F12"))[0].effect, kept);
 }

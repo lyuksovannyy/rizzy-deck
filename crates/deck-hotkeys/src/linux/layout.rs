@@ -11,9 +11,27 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use xkeysym::Keysym;
 
-/// The keysyms of the keys that differ between layouts. Empty for a US keyboard.
+/// What the numpad does without Num Lock.
+const NUMPAD: [(Key, Key); 10] = [
+    (Key::Insert, Key::Numpad0),
+    (Key::End, Key::Numpad1),
+    (Key::Down, Key::Numpad2),
+    (Key::PageDown, Key::Numpad3),
+    (Key::Left, Key::Numpad4),
+    (Key::Right, Key::Numpad6),
+    (Key::Home, Key::Numpad7),
+    (Key::Up, Key::Numpad8),
+    (Key::PageUp, Key::Numpad9),
+    (Key::Delete, Key::NumpadDecimal),
+];
+
 #[derive(Debug, Clone, Default)]
-pub(super) struct Layout(BTreeMap<Key, u32>);
+pub(super) struct Layout {
+    /// The keysyms of the keys that differ between layouts. Empty for a US keyboard.
+    differing: BTreeMap<Key, u32>,
+    /// Those of all keys that have one.
+    all: BTreeMap<Key, u32>,
+}
 
 impl Layout {
     /// Reads the first layout the user has set up, which the desktops use for shortcuts.
@@ -41,28 +59,78 @@ impl Layout {
 
     /// From evdev codes and keysyms.
     fn new(keys: impl IntoIterator<Item = (u16, u32)>) -> Self {
-        let differs = |(code, keysym): (u16, u32)| {
+        let has_one = |(code, keysym): (u16, u32)| {
             let key = Key::from_evdev(code)?;
+            (keysym != xkeysym::NO_SYMBOL.raw()).then_some((key, keysym))
+        };
+        let all: BTreeMap<Key, u32> = keys.into_iter().filter_map(has_one).collect();
+        let differs = |(&key, &keysym): (&Key, &u32)| {
             // Letters of other scripts are left out: the desktops match those keys by their US
             // name, as they do for every program's own shortcuts.
             let is_known = if types_a_sign(key) {
                 is_latin(keysym)
             } else {
                 // Most Linux layouts make other keys of these: F13 is XF86Tools.
-                is_extra_function_key(key)
-                    && keysym != xkeysym::NO_SYMBOL.raw()
-                    && Keysym::new(keysym).name().is_some()
+                is_extra_function_key(key) && Keysym::new(keysym).name().is_some()
             };
             (is_known && keysym != key.to_keysym()).then_some((key, keysym))
         };
-        Self(keys.into_iter().filter_map(differs).collect())
+        Self {
+            differing: all.iter().filter_map(differs).collect(),
+            all,
+        }
+    }
+
+    /// Every shortcut that a desktop cannot tell from this one, itself first. Desktops go by what a key
+    /// types: on most layouts F20 and the microphone key are both XF86AudioMicMute. For KDE, the numpad
+    /// types the same as the other keys, with Num Lock and without. It does no harm that not every
+    /// desktop takes all of these for one: this is about keys that the deck presses.
+    pub fn alike(&self, shortcut: Shortcut, with_numpad: bool) -> Vec<Shortcut> {
+        let Some(own) = shortcut.key().filter(|key| key.as_modifier().is_none()) else {
+            return vec![shortcut];
+        };
+        let types = |key: Key| {
+            let keysym = self.keysym_of(key);
+            // As far as the numpad types characters, its keysyms are in the order of ASCII.
+            let sign = match key.to_keysym() {
+                keysym @ (0xffaa..=0xffb9 | 0xffbd) => keysym - 0xff80,
+                _ => keysym,
+            };
+            let without_lock = NUMPAD.iter().find(|(_, numpad)| *numpad == key);
+            let without_lock = without_lock.map_or(keysym, |(other, _)| self.keysym_of(*other));
+            match with_numpad {
+                true => [keysym, sign, without_lock],
+                false => [keysym; 3],
+            }
+        };
+        let ours = types(own);
+        let is_alike = |key: &Key| {
+            *key != own
+                && (types(*key).iter())
+                    .any(|it| *it != xkeysym::NO_SYMBOL.raw() && ours.contains(it))
+        };
+        let others = Key::all().filter(is_alike);
+        std::iter::once(own)
+            .chain(others)
+            .map(|key| Shortcut::new(shortcut.modifiers, key))
+            .collect()
+    }
+
+    /// Whether the layout makes another key of this function key, which the desktops have a word for in
+    /// the user's language.
+    pub fn is_renamed(&self, key: Key) -> bool {
+        is_extra_function_key(key) && self.differing.contains_key(&key)
+    }
+
+    fn keysym_of(&self, key: Key) -> u32 {
+        (self.all.get(&key).copied()).unwrap_or_else(|| key.to_keysym())
     }
 
     /// A shortcut as the portal wants it. `None` for mouse buttons.
     pub fn to_portal(&self, shortcut: Shortcut) -> Option<String> {
         let us = shortcut.to_portal_accelerator()?;
         let name = (shortcut.key())
-            .and_then(|key| self.0.get(&key))
+            .and_then(|key| self.differing.get(&key))
             .and_then(|&keysym| name_of(keysym));
         let Some(name) = name else {
             return Some(us);
@@ -88,21 +156,22 @@ impl Layout {
         text.parse().ok()
     }
 
-    /// The key with this name in the keymap, such as "eacute" or "XF86Tools". In any case, as
+    /// The keys with this name in the keymap, such as "eacute" or "XF86Tools". In any case, as
     /// Hyprland takes them.
-    pub fn key_named(&self, name: &str) -> Option<Key> {
+    pub fn keys_named(&self, name: &str) -> Vec<Key> {
         let named = |key: &Key| {
-            let keysym = self.0.get(key).copied().unwrap_or_else(|| key.to_keysym());
+            let differing = self.differing.get(key).copied();
+            let keysym = differing.unwrap_or_else(|| key.to_keysym());
             name_of(keysym).is_some_and(|known| known.eq_ignore_ascii_case(name))
         };
-        Key::all().find(named)
+        Key::all().filter(named).collect()
     }
 
     fn key_typing(&self, keysym: u32) -> Option<Key> {
-        let differing = self.0.iter().find(|(_, typed)| **typed == keysym);
+        let differing = self.differing.iter().find(|(_, typed)| **typed == keysym);
         differing.map(|(key, _)| *key).or_else(|| {
             Key::all().find(|key| {
-                types_a_sign(*key) && key.to_keysym() == keysym && !self.0.contains_key(key)
+                types_a_sign(*key) && key.to_keysym() == keysym && !self.differing.contains_key(key)
             })
         })
     }
@@ -144,7 +213,7 @@ mod tests {
     #[test]
     fn a_us_keyboard_needs_no_changes() {
         let us = Layout::new([(16, u32::from(b'q')), (30, u32::from(b'a'))]);
-        assert!(us.0.is_empty());
+        assert!(us.differing.is_empty());
         assert_eq!(us.to_portal(keys("Ctrl+Q")).as_deref(), Some("CTRL+q"));
         assert_eq!(us.to_portal(keys("Mouse4")), None);
         for text in ["Ctrl+Alt+Shift+F9", "Meta+K", "Ctrl++", "PgUp", "Meta+,"] {
@@ -177,10 +246,37 @@ mod tests {
         assert_eq!(portal("Ctrl+F13"), "CTRL+XF86Tools");
         assert_eq!(portal("F14"), "F14");
         assert_eq!(portal("F24"), "F24");
-        assert_eq!(layout.key_named("xf86tools"), Some(Key::F13));
-        assert_eq!(layout.key_named("F24"), Some(Key::F24));
-        assert_eq!(layout.key_named("Prior"), Some(Key::PageUp));
-        assert_eq!(layout.key_named("nothing"), None);
+        assert_eq!(layout.keys_named("xf86tools"), [Key::F13]);
+        assert_eq!(layout.keys_named("F24"), [Key::F24]);
+        assert_eq!(layout.keys_named("Prior"), [Key::PageUp]);
+        assert_eq!(layout.keys_named("nothing"), []);
+        assert!(layout.is_renamed(Key::F13) && !layout.is_renamed(Key::F14));
+    }
+
+    #[test]
+    fn keys_that_type_the_same_are_one_for_the_desktop() {
+        // F20 is XF86AudioMicMute, as in most layouts.
+        let layout = Layout::new([(190, 0x1008_ffb2), (2, u32::from(b'1')), (79, 0xff9c)]);
+        let alike = |text, with_numpad| {
+            let all = layout.alike(keys(text), with_numpad).into_iter();
+            all.map(|it| it.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(alike("F20", false), ["F20", "MicMute"]);
+        assert_eq!(alike("Ctrl+MicMute", true), ["Ctrl+MicMute", "Ctrl+F20"]);
+        assert_eq!(alike("F13", true), ["F13"]);
+        assert_eq!(alike("Mouse4", true), ["Mouse4"]);
+        assert_eq!(alike("Ctrl+1", false), ["Ctrl+1"]);
+        assert_eq!(alike("Ctrl+1", true), ["Ctrl+1", "Ctrl+Numpad1"]);
+        // With Num Lock and without.
+        assert_eq!(
+            alike("Ctrl+Numpad1", true),
+            ["Ctrl+Numpad1", "Ctrl+1", "Ctrl+End"]
+        );
+        assert_eq!(alike("Meta+-", true), ["Meta+Minus", "Meta+NumpadSubtract"]);
+        assert_eq!(
+            layout.keys_named("XF86AudioMicMute"),
+            [Key::F20, Key::MicMute]
+        );
     }
 
     #[test]

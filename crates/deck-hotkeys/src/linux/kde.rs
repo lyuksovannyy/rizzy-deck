@@ -7,18 +7,19 @@
 //! and start.
 //!
 //! Which shortcut has which keys is asked for as well. The desktop words keys in the user's language:
-//! F13 is "Tools" on most layouts. But the service also tells the keys that were asked for, and if
-//! those are the ones in force, no word has to be understood.
+//! F13 is "Tools" on most layouts. But the service also tells its default, the keys that were asked
+//! for first. If those are the ones in force, no word has to be understood.
 //!
 //! What this rests on was read in the source of kglobalacceld and KWin 6.8. It was run against a
 //! stand-in for the service only.
 
 use crate::router::Binding;
-use deck_core::injected::{InForce, Keys, Lift, Lifted};
-use deck_core::keys::Key;
+use deck_core::injected::{KeyEffect, Keys, Lift, Lifted};
+use deck_core::keys::{Key, Modifiers};
 use deck_core::shortcut::Shortcut;
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use zbus::blocking::Connection;
@@ -32,6 +33,8 @@ const DBUS: &str = "org.freedesktop.DBus";
 
 /// How long the service may take for an answer, while a key waits for it.
 const PATIENCE: Duration = Duration::from_millis(250);
+/// The same while nothing waits. KWin may be busy, as it is after the login.
+const LONG_PATIENCE: Duration = Duration::from_secs(2);
 /// `KGlobalAccelD::SetPresent`: the shortcut works from now on. Without `NoAutoloading` the service
 /// keeps the keys it has, so nothing that the user has chosen can change.
 const SET_PRESENT: u32 = 2;
@@ -54,20 +57,47 @@ struct Table {
     /// Its own, so that a lift does not wait for the portal.
     connection: Option<Connection>,
     entries: Vec<Entry>,
-    /// Whether the service is there.
-    is_kde: bool,
     /// Counts the sessions that ended.
     session: u64,
+}
+
+/// What windows ask for. Never locked while the service is asked, so that they do not wait for it.
+#[derive(Default)]
+struct Seen {
+    /// Whether the service is there.
+    is_kde: bool,
+    /// The shortcuts that can be lifted.
+    tokens: BTreeSet<u64>,
 }
 
 /// The shortcuts of the session that is open, and the service that can lift them.
 pub(super) struct Kde {
     /// The bus, if not the user's.
     address: Option<String>,
-    /// Held while the service is asked, so that a shortcut never comes back after its session.
+    /// Held while a key waits for the service, so that a shortcut never comes back after its session.
     table: Mutex<Table>,
+    seen: Mutex<Seen>,
     /// Has everything bound again, which also switches the shortcuts on.
     rebind: Box<dyn Fn() + Send + Sync>,
+}
+
+/// A binding whose keys are asked for.
+pub(super) struct Asked<'a> {
+    pub binding: &'a Binding,
+    /// The desktop's wording of its keys.
+    pub text: &'a str,
+    /// Whether the service was first asked for the keys that the app wants now. It never forgets the
+    /// first ones, which are its default.
+    pub is_default_ours: bool,
+}
+
+/// What the service answered.
+#[derive(Default)]
+pub(super) struct Answers {
+    /// The keys by token. Whatever is missing, the service does not know or did not tell.
+    pub keys: BTreeMap<u64, Keys>,
+    /// It is there, but did not tell everything.
+    pub ask_again: bool,
 }
 
 impl Kde {
@@ -75,74 +105,81 @@ impl Kde {
         Self {
             address,
             table: Mutex::default(),
+            seen: Mutex::default(),
             rebind: Box::new(rebind),
         }
     }
 
-    /// Whether shortcuts can be lifted here.
-    pub fn is_here(&self) -> bool {
-        self.table.lock().is_kde
+    /// What becomes of a key of this shortcut, or of one that is not registered yet. `None` where
+    /// this is not KDE. Waits for nobody.
+    pub fn effect(&self, token: Option<u64>) -> Option<KeyEffect> {
+        let seen = self.seen.lock();
+        seen.is_kde.then(|| KeyEffect {
+            reaches_app: token.is_none_or(|token| seen.tokens.contains(&token)),
+            ends_hold: true,
+        })
     }
 
-    /// Asks for the keys of these bindings, each with the desktop's wording of them. Says what is in
-    /// force, or `None` where this is not KDE.
+    /// Asks for the keys of all bindings that there are. What was known before about those that get no
+    /// answer stays.
     pub fn fill(
         &self,
         app_id: &str,
-        bindings: &[(&Binding, &str)],
+        bindings: &[Asked<'_>],
         parse: impl Fn(&str) -> Option<Shortcut>,
-    ) -> Option<Vec<InForce>> {
-        let mut table = self.table.lock();
-        let found = table.connect(self.address.as_deref()).and_then(|()| {
-            let (mut entries, mut in_force) = (Vec::new(), Vec::new());
-            for (binding, text) in bindings {
-                let names = [app_id, &binding.id, "", ""];
-                let id = names.map(str::to_owned);
-                let raw: RawKeys = table.call("shortcutKeys", &(id.to_vec(),))?;
-                let is_known = !is_empty(&raw);
-                if !is_known && text.is_empty() {
-                    continue;
+    ) -> Answers {
+        let mut answers = Answers::default();
+        let mut entries = Vec::new();
+        let connection = open(self.address.as_deref(), LONG_PATIENCE);
+        let is_here = connection
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(is_running);
+        let mut result = is_here.clone().map(drop);
+        if let (Ok(true), Ok(connection)) = (&is_here, &connection) {
+            for asked in bindings {
+                match ask(connection, app_id, asked, &parse) {
+                    Ok(None) => {}
+                    Ok(Some((entry, keys))) => {
+                        answers.keys.insert(entry.token, keys);
+                        entries.push(entry);
+                    }
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
                 }
-                let asked: RawKeys = table.call("defaultShortcutKeys", &(id.to_vec(),))?;
-                let keys = if is_known && is_same(&raw, &asked) {
-                    Keys::Known(vec![binding.shortcut])
-                } else {
-                    let count = if is_known {
-                        raw.len()
-                    } else {
-                        combinations(text)
-                    };
-                    read(text, count, &parse)
-                };
-                if keys == Keys::Unknown {
-                    log::info!(
-                        "the keys of {:?} are not known, {text:?}: every key of a macro may be its",
-                        binding.id
-                    );
-                }
-                let token = binding.token;
-                in_force.push(InForce { token, keys });
-                // The portal knows it and the service does not: it cannot be lifted.
-                if is_known {
-                    entries.push(Entry { token, id, raw });
-                }
-            }
-            Ok((entries, in_force))
-        });
-        match found {
-            Ok((entries, in_force)) => {
-                table.is_kde = true;
-                table.entries = entries;
-                Some(in_force)
-            }
-            Err(error) => {
-                log::debug!("shortcuts cannot be lifted: {error}");
-                table.connection = None;
-                table.entries.clear();
-                table.is_kde = false;
-                None
             }
         }
+        if let Ok(connection) = connection {
+            let _ = connection.close();
+        }
+        if let Err(error) = result {
+            log::warn!("KDE did not tell the keys of all shortcuts: {error}");
+            answers.ask_again = true;
+        }
+        let mut table = self.table.lock();
+        if answers.ask_again {
+            // They can be lifted all the same.
+            for old in std::mem::take(&mut table.entries) {
+                let is_bound = (bindings.iter()).any(|it| it.binding.token == old.token);
+                if is_bound && !entries.iter().any(|new| new.token == old.token) {
+                    entries.push(old);
+                }
+            }
+        } else if let Ok(true) = is_here
+            // Now, and not when the first key waits for it.
+            && let Err(error) = table.connect(self.address.as_deref())
+        {
+            log::debug!("no connection for lifting shortcuts yet: {error}");
+        }
+        let mut seen = self.seen.lock();
+        if let Ok(is_here) = is_here {
+            seen.is_kde = is_here;
+        }
+        seen.tokens = entries.iter().map(|entry| entry.token).collect();
+        table.entries = entries;
+        answers
     }
 
     /// Forgets the shortcuts, whose session is about to end. What is lifted stays away: nobody would
@@ -151,6 +188,7 @@ impl Kde {
         let mut table = self.table.lock();
         table.entries.clear();
         table.session += 1;
+        self.seen.lock().tokens.clear();
     }
 
     pub fn lift(self: &Arc<Self>, key: Key, tokens: &[u64]) -> Lift {
@@ -221,26 +259,13 @@ impl Kde {
 impl Table {
     /// Makes sure that the service answers. It must not be started where it is not running.
     fn connect(&mut self, address: Option<&str>) -> zbus::Result<()> {
-        if self.connection.is_none() {
-            let builder = match address {
-                Some(address) => Builder::address(address)?,
-                None => Builder::session()?,
-            };
-            self.connection = Some(builder.method_timeout(PATIENCE).build()?);
-        }
-        let Some(connection) = &self.connection else {
-            return Err(gone());
+        let connection = match self.connection.take() {
+            Some(connection) => connection,
+            None => open(address, PATIENCE)?,
         };
-        let path = "/org/freedesktop/DBus";
-        let owner = connection.call_method(Some(DBUS), path, Some(DBUS), "NameHasOwner", &SERVICE);
-        match owner.and_then(|reply| reply.body().deserialize::<bool>()) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(gone()),
-            Err(error) => {
-                self.connection = None;
-                Err(error)
-            }
-        }
+        let is_running = is_running(&connection)?;
+        self.connection = Some(connection);
+        is_running.then_some(()).ok_or_else(gone)
     }
 
     fn call<R: DeserializeOwned + Type>(
@@ -248,10 +273,59 @@ impl Table {
         method: &str,
         body: &(impl Serialize + DynamicType),
     ) -> zbus::Result<R> {
-        let connection = self.connection.as_ref().ok_or_else(gone)?;
-        let reply = connection.call_method(Some(SERVICE), PATH, Some(INTERFACE), method, body)?;
-        reply.body().deserialize()
+        call(self.connection.as_ref().ok_or_else(gone)?, method, body)
     }
+}
+
+fn open(address: Option<&str>, patience: Duration) -> zbus::Result<Connection> {
+    let builder = match address {
+        Some(address) => Builder::address(address)?,
+        None => Builder::session()?,
+    };
+    builder.method_timeout(patience).build()
+}
+
+fn is_running(connection: &Connection) -> zbus::Result<bool> {
+    let path = "/org/freedesktop/DBus";
+    let owner = connection.call_method(Some(DBUS), path, Some(DBUS), "NameHasOwner", &SERVICE)?;
+    owner.body().deserialize()
+}
+
+fn call<R: DeserializeOwned + Type>(
+    connection: &Connection,
+    method: &str,
+    body: &(impl Serialize + DynamicType),
+) -> zbus::Result<R> {
+    let reply = connection.call_method(Some(SERVICE), PATH, Some(INTERFACE), method, body)?;
+    reply.body().deserialize()
+}
+
+/// Asks for the keys of one binding. `None` if the service has none for it: then it cannot be lifted.
+fn ask(
+    connection: &Connection,
+    app_id: &str,
+    asked: &Asked<'_>,
+    parse: impl Fn(&str) -> Option<Shortcut>,
+) -> zbus::Result<Option<(Entry, Keys)>> {
+    let Asked {
+        binding,
+        text,
+        is_default_ours,
+    } = asked;
+    let id = [app_id, &binding.id, "", ""].map(str::to_owned);
+    let raw: RawKeys = call(connection, "shortcutKeys", &(id.to_vec(),))?;
+    if is_empty(&raw) {
+        return Ok(None);
+    }
+    let mut keys = read(text, raw.len(), parse);
+    if keys == Keys::Unknown && *is_default_ours {
+        let default: RawKeys = call(connection, "defaultShortcutKeys", &(id.to_vec(),))?;
+        if is_same(&raw, &default) {
+            keys = Keys::Known(vec![binding.shortcut]);
+        }
+    }
+    let token = binding.token;
+    Ok(Some((Entry { token, id, raw }, keys)))
 }
 
 fn gone() -> zbus::Error {
@@ -274,10 +348,28 @@ pub(super) fn combinations(text: &str) -> usize {
 
 /// Reads the desktop's wording of `count` key combinations.
 pub(super) fn read(text: &str, count: usize, parse: impl Fn(&str) -> Option<Shortcut>) -> Keys {
-    let keys: Option<Vec<Shortcut>> = text.split(", ").map(parse).collect();
+    let one = |text: &str| match modifier_alone(text) {
+        Some(keys) => Some(keys.map(|key| Shortcut::new(Modifiers::NONE, key)).to_vec()),
+        None => parse(text).map(|shortcut| vec![shortcut]),
+    };
+    let keys: Option<Vec<Vec<Shortcut>>> = text.split(", ").map(one).collect();
     match keys {
-        Some(keys) if keys.len() == count => Keys::Known(keys),
+        Some(keys) if keys.len() == count => Keys::Known(keys.concat()),
         _ => Keys::Unknown,
+    }
+}
+
+/// The two keys of a modifier that is a shortcut by itself. The app cannot ask for one, but the user
+/// can assign it in KDE's settings.
+fn modifier_alone(text: &str) -> Option<[Key; 2]> {
+    let name = text.trim();
+    // With the plus that would come before another key, or without.
+    match name.strip_suffix('+').unwrap_or(name) {
+        "Meta" => Some([Key::MetaLeft, Key::MetaRight]),
+        "Ctrl" => Some([Key::ControlLeft, Key::ControlRight]),
+        "Alt" => Some([Key::AltLeft, Key::AltRight]),
+        "Shift" => Some([Key::ShiftLeft, Key::ShiftRight]),
+        _ => None,
     }
 }
 
@@ -325,6 +417,12 @@ mod tests {
         assert_eq!(read("F9, Werkzeuge", 2), Keys::Unknown);
         assert_eq!(read("F9", 2), Keys::Unknown);
         assert_eq!(read("", 1), Keys::Unknown);
+        let meta = keys(&["MetaLeft", "MetaRight"]);
+        assert!(read("Meta", 1) == meta && read("Meta+", 1) == meta);
+        assert_eq!(
+            read("Ctrl++, Alt", 2),
+            keys(&["Ctrl++", "AltLeft", "AltRight"])
+        );
     }
 
     #[test]

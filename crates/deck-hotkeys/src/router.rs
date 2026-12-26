@@ -315,6 +315,21 @@ impl Router {
         self.entries.values().map(status_of).collect()
     }
 
+    /// Every binding by its id, with its token and the keys that run it. No keys while none do, or if
+    /// the desktop's wording of them cannot be read.
+    pub fn tokens(&self) -> Vec<(String, u64, Option<Shortcut>)> {
+        let of = |(id, entry): (&String, &Entry)| {
+            let state = entry.serving().and_then(|kind| entry.states.get(&kind));
+            let keys = match state {
+                Some(BackendState::Active(None)) => Some(entry.binding.shortcut),
+                Some(BackendState::Active(Some(effective))) => effective.shortcut,
+                _ => None,
+            };
+            (id.clone(), entry.binding.token, keys)
+        };
+        self.entries.iter().map(of).collect()
+    }
+
     pub fn is_settled(&self) -> bool {
         let starting = |entry: &Entry| {
             entry.serving().is_none()

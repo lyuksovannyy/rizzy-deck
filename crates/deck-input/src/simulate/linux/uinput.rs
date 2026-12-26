@@ -426,10 +426,6 @@ impl Devices {
         if !down {
             return own.release(key, &mut Press(self, key));
         }
-        if !own.could_run(key) {
-            // Before the key is noted, as it takes a while.
-            self.create(&[Target::Keyboard])?;
-        }
         own.press(key, &mut Press(self, key))
     }
 
@@ -481,11 +477,18 @@ impl Out<InputError> for Press<'_> {
         let is_ready = self.0.exact.is_ready();
         if is_ready {
             self.0.catch_up();
-        } else if let Err(error) = self.0.create(&[Target::Keyboard]) {
-            // Writing the key says the same again.
-            log::debug!("no keyboard yet: {error}");
         }
         is_ready
+    }
+
+    fn prepare(&mut self) {
+        // A new device takes a while, and so do the events of the others.
+        if let Err(error) = self.0.create(&[Target::Keyboard]) {
+            // Writing the key says the same again.
+            log::debug!("no keyboard yet: {error}");
+        } else if (self.0.last_event).is_some_and(|(_, last)| last != Target::Keyboard) {
+            self.0.catch_up();
+        }
     }
 
     fn write_exact(&mut self, down: bool) -> Result<()> {
@@ -603,6 +606,8 @@ mod tests {
         checks: usize,
         /// Whether the desktop takes keys directly.
         exact: bool,
+        /// The desktop does not give our shortcuts back.
+        keeps: bool,
         own: OwnInput,
     }
 
@@ -696,11 +701,14 @@ mod tests {
 
     impl Gate for Fake {
         fn lift(&self, key: Key, _: &[u64]) -> Lift {
+            if self.0.lock().keeps {
+                return Lift::Kept;
+            }
             self.did(Did::Lift(key));
             Lift::Lifted(Box::new(Away(self.clone())))
         }
-        fn effect(&self) -> KeyEffect {
-            KeyEffect::Passes
+        fn effect(&self, _: Option<u64>) -> KeyEffect {
+            KeyEffect::PASSES
         }
     }
 
@@ -956,6 +964,28 @@ mod tests {
         let emit = Did::Emit(Target::Keyboard);
         assert_eq!(fake.log()[before..], [emit, emit]);
         assert!(own.is_echo(1, None), "but it is noted");
+    }
+
+    /// The keyboard takes a while to come up. What the user presses meanwhile is not the deck's key.
+    #[test]
+    fn a_keyboard_that_has_to_be_made_is_there_before_the_key_is_noted() {
+        let fake = Fake::default();
+        {
+            let mut state = fake.0.lock();
+            (state.exact, state.keeps) = (true, true);
+        }
+        let own = fake.0.lock().own.clone();
+        let gate: Arc<dyn Gate> = Arc::new(fake.clone());
+        own.set_gate(Arc::downgrade(&gate));
+        let keys = Bound::Known(vec!["F13".parse().unwrap()]);
+        own.set_in_force(Source::X11, vec![InForce { token: 1, keys }]);
+        let mut input = fake.open();
+        let before = own.now();
+        input.key_tap(Key::F13).unwrap();
+        assert_eq!(fake.created(), [Target::Keyboard]);
+        assert!(own.now() - before >= SETTLE.as_millis() as u32);
+        assert!(!own.is_echo(1, Some(before + 100)));
+        assert!(own.is_echo(1, Some(own.now())));
     }
 
     #[test]

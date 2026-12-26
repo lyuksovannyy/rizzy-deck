@@ -188,8 +188,8 @@ impl Gate for X11Gate {
         }
     }
 
-    fn effect(&self) -> KeyEffect {
-        KeyEffect::Passes
+    fn effect(&self, _: Option<u64>) -> KeyEffect {
+        KeyEffect::PASSES
     }
 }
 
@@ -467,8 +467,12 @@ struct Waiting {
 struct HeldBefore(HashMap<u8, Option<u32>>);
 
 impl HeldBefore {
-    /// `time` is the server's, in milliseconds.
-    fn released(&mut self, code: u8, time: u32) {
+    /// `time` is the server's, in milliseconds. `by_deck` is for a release of the deck: does the user
+    /// hold the key as well? Then it goes on repeating.
+    fn released(&mut self, code: u8, time: u32, by_deck: Option<bool>) {
+        if by_deck == Some(true) {
+            return;
+        }
         if let Some(release) = self.0.get_mut(&code) {
             release.get_or_insert(time);
         }
@@ -960,14 +964,19 @@ impl Client {
                 }
             }
             Event::XinputRawKeyRelease(event) => {
-                if session.is_ours(&self.own, event, false)? {
-                    return Ok(());
+                let is_ours = session.is_ours(&self.own, event, false)?;
+                if !is_ours {
+                    self.raw_key(event.detail, false, now);
                 }
-                self.raw_key(event.detail, false, now);
+                // The deck may have been the one that held it.
                 if session.held_before.is_waiting()
                     && let Ok(code) = u8::try_from(event.detail)
                 {
-                    session.held_before.released(code, event.time);
+                    let by_deck = match is_ours {
+                        true => Some(session.server.codes_down()?.contains(&code)),
+                        false => None,
+                    };
+                    (session.held_before).released(code, event.time, by_deck);
                     // The raw events may no longer be needed.
                     self.watch(session)?;
                 }

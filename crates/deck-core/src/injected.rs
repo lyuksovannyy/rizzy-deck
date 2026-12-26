@@ -45,6 +45,9 @@ pub const DEVICE_NAME_PREFIX: &str = "rizzy-deck virtual";
 
 /// How long a key is remembered, in milliseconds.
 const KEEP: u32 = 10_000;
+/// How long one is remembered whose activation has not come, and how long a desktop counts as slow
+/// after it was. A desktop that always takes longer than this would run a macro again and again.
+const SLOWEST: u32 = 60_000;
 /// More notes than anything presses in that time.
 const MOST_NOTES: usize = 8192;
 /// How long an activation may take when its key is not known, in milliseconds. Any key could be its
@@ -115,13 +118,19 @@ pub struct InForce {
 
 /// What becomes of a key that the deck presses while it belongs to a shortcut of the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyEffect {
-    /// The app in front gets it.
-    Passes,
-    /// The app in front gets it, but a shortcut that the user holds with the same key counts as let go.
-    EndsHold,
-    /// The desktop keeps it.
-    Kept,
+pub struct KeyEffect {
+    /// The app in front gets it. Otherwise the desktop keeps it.
+    pub reaches_app: bool,
+    /// A shortcut that the user holds with the same key counts as let go.
+    pub ends_hold: bool,
+}
+
+impl KeyEffect {
+    /// The app in front gets it, and that is all.
+    pub const PASSES: Self = Self {
+        reaches_app: true,
+        ends_hold: false,
+    };
 }
 
 /// Writes one key, for [`OwnInput::press`] and [`OwnInput::release`].
@@ -134,6 +143,10 @@ pub trait Out<E> {
     fn has_exact(&mut self) -> bool {
         false
     }
+
+    /// Gets ready for [`Self::write`] with a key that goes down. What takes long belongs here: from the
+    /// moment after this, a press of the user cannot be told from this key everywhere.
+    fn prepare(&mut self) {}
 
     /// Writes and returns once the system has handled the key.
     fn write_exact(&mut self, down: bool) -> Result<(), E> {
@@ -149,8 +162,9 @@ pub trait Gate: Send + Sync {
     /// Takes these shortcuts away, all of which `key` would run. Returns once the system has done it.
     fn lift(&self, key: Key, tokens: &[u64]) -> Lift;
 
-    /// What becomes of the keys that go through it.
-    fn effect(&self) -> KeyEffect;
+    /// What becomes of the keys of this shortcut. `None` is for one that is not registered yet. It is
+    /// asked by windows, so it must not wait for the system.
+    fn effect(&self, token: Option<u64>) -> KeyEffect;
 }
 
 /// What a [`Gate`] did.
@@ -206,6 +220,8 @@ struct State {
     held: Vec<Held>,
     /// Whether the portal reports times of use, once it has reported something.
     portal_times: Option<bool>,
+    /// The last time a shortcut was to be lifted, there was no [`Out::write_exact`].
+    lacks_exact: bool,
     /// How many [`Sending`] there are.
     sending: usize,
     /// When the last of them ended.
@@ -217,10 +233,37 @@ struct Binding {
     source: Source,
     token: u64,
     keys: Keys,
-    /// How long an echo may take, if one came later than expected.
-    window: Option<u32>,
+    /// How long echoes have taken that came later than expected.
+    slow: Option<Slow>,
     /// The echo of a press that has not been released.
     echo_down: bool,
+}
+
+/// A desktop that reports late. It is told by an activation that comes when nothing is expected any
+/// more. That one counts, as it may be the user after all. The next one that takes about as long does
+/// not, or a macro would run itself for ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slow {
+    /// When that was.
+    at: u32,
+    /// The shortest and the longest that it took.
+    ages: (u32, u32),
+}
+
+impl Slow {
+    /// After an activation of a key that is this old.
+    fn after(earlier: Option<Self>, age: u32, now: u32) -> Self {
+        let (first, last) = earlier.map_or((age, age), |slow| slow.ages);
+        Self {
+            at: now,
+            ages: (first.min(age), last.max(age)),
+        }
+    }
+
+    fn covers(self, age: u32) -> bool {
+        let (first, last) = self.ages;
+        (first.saturating_sub(250)..=last + last / 8 + 250).contains(&age)
+    }
 }
 
 impl Binding {
@@ -235,13 +278,39 @@ impl Binding {
         }
     }
 
-    /// How old a key may be whose activation has just come.
+    /// Whether the desktop may still run it for this key.
+    fn waits_for(&self, note: &Sent) -> bool {
+        let is_its_key = self.could_run(note.key, note.held)
+            // The user may have assigned a modifier alone, which runs when it is let go.
+            || self.keys == Keys::Unknown && note.let_go.is_some();
+        !note.lifted && note.is_awaited && is_its_key
+    }
+
+    /// Whether the deck pressed all of it. If not, and the user held nothing, no echo ever comes.
+    fn is_complete(&self, note: &Sent) -> bool {
+        match &self.keys {
+            Keys::Unknown => true,
+            Keys::Known(shortcuts) => shortcuts.iter().any(|shortcut| {
+                shortcut.key() == Some(note.key)
+                    && (note.key.as_modifier().is_some() || shortcut.modifiers == note.held)
+            }),
+        }
+    }
+
+    /// Whether one press may run both. Only some desktops do that, and only for the same keys.
+    fn shares_keys(&self, other: &Self) -> bool {
+        match (&self.keys, &other.keys) {
+            (Keys::Known(ours), Keys::Known(theirs)) => ours.iter().any(|it| theirs.contains(it)),
+            _ => true,
+        }
+    }
+
+    /// How old a key may be whose activation has just come, usually.
     fn window(&self) -> u32 {
-        let usual = match self.keys {
+        match self.keys {
             Keys::Known(_) => self.source.window(),
             Keys::Unknown => UNKNOWN_WINDOW,
-        };
-        self.window.unwrap_or(usual)
+        }
     }
 }
 
@@ -257,8 +326,10 @@ struct Sent {
     lifted: bool,
     /// Whether it could run a shortcut when it was pressed.
     is_awaited: bool,
-    /// Its activation has come.
-    is_used: bool,
+    /// When it was let go, for a modifier that was pressed alone.
+    let_go: Option<u32>,
+    /// The shortcuts whose activation has come.
+    used_by: Vec<u64>,
 }
 
 struct Held {
@@ -355,9 +426,12 @@ impl OwnInput {
             gate.refresh();
         }
         let tokens = self.state().runs(key);
-        if !tokens.is_empty()
-            && let Some(gate) = gate
-            && out.has_exact()
+        let gate = gate.filter(|_| !tokens.is_empty()).filter(|_| {
+            let has_exact = out.has_exact();
+            self.state().lacks_exact = !has_exact;
+            has_exact
+        });
+        if let Some(gate) = gate
             && let Lift::Lifted(mut lifted) = gate.lift(key, &tokens)
         {
             // From here on every way out drops `lifted`, or hands it to the held key.
@@ -368,6 +442,7 @@ impl OwnInput {
             self.hold(key, true, Some(lifted));
             return Ok(());
         }
+        out.prepare();
         let note = self.note(key, false, !tokens.is_empty());
         out.write(true)?;
         note.done();
@@ -377,8 +452,12 @@ impl OwnInput {
 
     /// Lets go of a key, in the way it was pressed.
     pub fn release<E>(&self, key: Key, out: &mut dyn Out<E>) -> Result<(), E> {
+        let now = self.now();
         let (exact, lifted) = {
             let mut state = self.state();
+            if key.as_modifier().is_some() {
+                state.let_go_alone(key, now);
+            }
             let held = state.held.iter_mut().find(|held| held.key == key);
             held.map_or((false, None), |held| (held.exact, held.lifted.take()))
         };
@@ -412,7 +491,8 @@ impl OwnInput {
             to: None,
             lifted,
             is_awaited,
-            is_used: false,
+            let_go: None,
+            used_by: Vec::new(),
         };
         let note = sent.id;
         state.notes.push_back(sent);
@@ -447,7 +527,7 @@ impl OwnInput {
                 source,
                 token,
                 keys,
-                window: old.and_then(|old| old.window),
+                slow: old.and_then(|old| old.slow),
                 echo_down: old.is_some_and(|old| old.echo_down),
             }
         }));
@@ -459,10 +539,20 @@ impl OwnInput {
         *lock(&self.0.gate) = Some(gate);
     }
 
-    /// What becomes of a key of a shortcut when the deck presses it. `None` while no shortcuts are
-    /// registered with the system at all.
-    pub fn effect(&self) -> Option<KeyEffect> {
-        self.gate().map(|gate| gate.effect())
+    /// What becomes of a key of this shortcut when the deck presses it, as far as that is known before
+    /// it was tried. See [`Gate::effect`]. `None` while no shortcuts are registered with the system at
+    /// all.
+    pub fn effect(&self, token: Option<u64>) -> Option<KeyEffect> {
+        let mut effect = self.gate()?.effect(token);
+        effect.reaches_app &= !self.state().lacks_exact;
+        Some(effect)
+    }
+
+    /// The keys of a shortcut, as last told to [`Self::set_in_force`]. `None` if it was not among them.
+    pub fn keys_of(&self, token: u64) -> Option<Keys> {
+        let state = self.state();
+        let binding = state.bindings.iter().find(|it| it.token == token)?;
+        Some(binding.keys.clone())
     }
 
     /// Whether a press of this shortcut, which the system has just reported, is one of ours.
@@ -524,9 +614,14 @@ impl Sent {
         reported.wrapping_sub(start) <= span
     }
 
-    /// How long ago it was pressed.
+    /// How long ago it was pressed. A modifier alone runs nothing before it is let go.
     fn age(&self, now: u32) -> u32 {
-        self.to.map_or(0, |to| since(to, now))
+        self.let_go.or(self.to).map_or(0, |to| since(to, now))
+    }
+
+    fn is_old(&self, now: u32) -> bool {
+        let is_waited_for = self.is_awaited && !self.lifted;
+        self.age(now) > if is_waited_for { SLOWEST } else { KEEP }
     }
 }
 
@@ -544,10 +639,21 @@ impl State {
     }
 
     fn forget_old(&mut self, now: u32) {
-        while (self.notes.front()).is_some_and(|note| note.age(now) > KEEP)
-            || self.notes.len() >= MOST_NOTES
-        {
+        self.notes.retain(|note| !note.is_old(now));
+        while self.notes.len() >= MOST_NOTES {
             self.notes.pop_front();
+        }
+    }
+
+    /// Notes that a modifier is let go with no other key pressed since. Desktops can run a shortcut
+    /// then.
+    fn let_go_alone(&mut self, key: Key, now: u32) {
+        let may_run = (self.bindings.iter()).any(|binding| binding.keys == Keys::Unknown);
+        let last = self.next_note;
+        let note = self.notes.back_mut();
+        if let Some(note) = note.filter(|note| note.key == key && note.id == last) {
+            note.let_go = Some(now);
+            note.is_awaited |= may_run;
         }
     }
 
@@ -587,33 +693,46 @@ impl State {
 
     /// Uses up the oldest key that is still waited for.
     fn is_echo_by_count(&mut self, index: usize, now: u32) -> bool {
-        let binding = &mut self.bindings[index];
-        let window = binding.window();
-        let mut waiting = self.notes.iter_mut().filter(|note| {
-            !note.lifted
-                && !note.is_used
-                && note.is_awaited
-                && binding.could_run(note.key, note.held)
-        });
-        let mut late: Option<&mut Sent> = None;
-        for note in &mut waiting {
-            if note.age(now) <= window {
-                note.is_used = true;
-                return true;
+        let Self {
+            bindings, notes, ..
+        } = self;
+        let binding = &bindings[index];
+        let has_not_run = |by: &u64| {
+            let other = bindings.iter().find(|it| it.token == *by);
+            *by != binding.token && other.is_some_and(|other| other.shares_keys(binding))
+        };
+        let usual = binding.window();
+        let slow = binding.slow.filter(|slow| since(slow.at, now) <= SLOWEST);
+        // The newest of those that nothing was heard of in time: what a macro presses in every run.
+        let mut late = None;
+        let mut found = None;
+        for (place, note) in notes.iter().enumerate() {
+            if !binding.waits_for(note) || !note.used_by.iter().all(has_not_run) {
+                continue;
             }
-            late.get_or_insert(note);
+            let age = note.age(now);
+            // What the deck pressed only a part of proves nothing: the user may have let go of the rest.
+            let is_complete = binding.is_complete(note);
+            if age <= usual || is_complete && slow.is_some_and(|slow| slow.covers(age)) {
+                found = Some((place, age <= usual));
+                break;
+            }
+            if is_complete {
+                late = Some((place, age));
+            }
         }
-        if let Some(note) = late {
-            // Perhaps the user after all, so it counts. But if this desktop is that slow, the next
-            // echo must not count too, or a macro would run itself for ever.
-            note.is_used = true;
-            binding.window = Some(match binding.keys {
-                Keys::Known(_) => KEEP,
-                // Any key at all would hide a press of the user for that long.
-                Keys::Unknown => 1000,
-            });
-        }
-        false
+        let (place, slow, is_echo) = match (found, late) {
+            // Echoes come in order. With an older key still open, this may be the late one of that.
+            (Some((place, is_in_time)), late) => {
+                let is_fast = is_in_time && late.is_none();
+                (place, slow.filter(|_| !is_fast), true)
+            }
+            (None, Some((place, age))) => (place, Some(Slow::after(slow, age, now)), false),
+            (None, None) => return false,
+        };
+        notes[place].used_by.push(binding.token);
+        bindings[index].slow = slow;
+        is_echo
     }
 }
 
@@ -634,7 +753,7 @@ fn is_usable(reported: Option<u32>, now: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::Key::{A, ControlLeft, F13, F14};
+    use crate::keys::Key::{A, ControlLeft, F13, F14, MetaLeft};
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
     /// A clock that a test moves, a gate and a keyboard in one. It writes down what is done.
@@ -739,8 +858,8 @@ mod tests {
             self.say(format!("lift{tokens:?}"));
             Lift::Lifted(Box::new(Away(self.clone())))
         }
-        fn effect(&self) -> KeyEffect {
-            KeyEffect::Passes
+        fn effect(&self, _: Option<u64>) -> KeyEffect {
+            KeyEffect::PASSES
         }
     }
 
@@ -824,7 +943,7 @@ mod tests {
         drop(_gate);
         desk.tap(F13);
         assert!(desk.echoes(1));
-        assert_eq!(desk.own.effect(), None);
+        assert_eq!(desk.own.effect(None), None);
     }
 
     #[test]
@@ -890,9 +1009,185 @@ mod tests {
         }
         // An echo that never came is forgotten.
         desk.tap(F13);
-        desk.wait(KEEP + 1);
+        desk.wait(SLOWEST + 1);
         assert!(!desk.echoes(1));
         assert!(desk.own.state().notes.is_empty());
+    }
+
+    /// A macro on a key that presses the same key, on a desktop that reports every key this late: how
+    /// often it runs after one press of the user.
+    fn runs_with_lag(keys: &str, pressed: &[Key], lag: impl Fn(u32) -> u32) -> u32 {
+        let desk = Desk::new();
+        desk.bind(Source::Portal, &[(1, keys)]);
+        for run in 1..50 {
+            for key in pressed {
+                desk.tap(*key);
+                desk.wait(5);
+            }
+            desk.wait(lag(run));
+            if desk.echoes(1) {
+                return run;
+            }
+        }
+        panic!("it runs for ever");
+    }
+
+    #[test]
+    fn no_desktop_is_so_slow_that_a_macro_runs_itself_for_ever() {
+        for (keys, usual) in [("F13", 900), ("?", 200)] {
+            assert_eq!(runs_with_lag(keys, &[F13], |_| usual), 1, "{keys}");
+            for lag in [1200, 5000, 11_000, 45_000] {
+                assert_eq!(runs_with_lag(keys, &[F13], |_| lag), 2, "{keys} {lag}");
+                let more = [A, F13, F14];
+                assert_eq!(runs_with_lag(keys, &more, |_| lag), 2, "{keys} {lag}");
+            }
+            // One that takes a different time each time is found out as well.
+            let runs = runs_with_lag(keys, &[F13], |run| 1100 + run * 7919 % 9000);
+            assert!(runs < 12, "{keys}: {runs}");
+        }
+    }
+
+    #[test]
+    fn a_burst_of_late_echoes_ends() {
+        let desk = Desk::new();
+        desk.bind(Source::Portal, &[(1, "F13")]);
+        // Five presses, 300 ms apart, whose echoes take 1200 ms. Every one that counts runs it again.
+        let (mut presses, mut runs): (VecDeque<u32>, u32) = ((0..5).map(|n| n * 300).collect(), 1);
+        let mut echoes = VecDeque::new();
+        for now in (0..60_000).step_by(100) {
+            while echoes.front().is_some_and(|at| *at <= now) {
+                echoes.pop_front();
+                if !desk.echoes(1) && presses.is_empty() {
+                    runs += 1;
+                    presses.extend((0..5).map(|n| now + n * 300));
+                }
+            }
+            while presses.front().is_some_and(|at| *at <= now) {
+                presses.pop_front();
+                desk.tap(F13);
+                echoes.push_back(now + 1200);
+            }
+            desk.wait(100);
+        }
+        assert!(runs <= 3 && echoes.is_empty(), "{runs}");
+    }
+
+    #[test]
+    fn a_key_whose_modifiers_the_user_has_let_go_hides_no_later_press() {
+        let desk = Desk::new();
+        // The macro taps 1 when the user has already let go of Meta: no echo ever comes.
+        desk.bind(Source::Portal, &[(1, "Meta+1")]);
+        for press in 0..6 {
+            assert!(!desk.echoes(1), "press {press}");
+            desk.tap(Key::Digit1);
+            desk.wait(3000);
+        }
+        // While Meta is still held, it does come.
+        desk.tap(Key::Digit1);
+        assert!(desk.echoes(1));
+    }
+
+    #[test]
+    fn a_desktop_that_was_slow_once_is_not_slow_for_ever() {
+        let desk = Desk::new();
+        desk.bind(Source::Portal, &[(1, "F13")]);
+        let slow = || desk.own.state().bindings[0].slow.is_some();
+        desk.tap(F13);
+        desk.wait(4000);
+        assert!(!desk.echoes(1) && slow());
+        // The next echo is in time.
+        desk.tap(F13);
+        assert!(desk.echoes(1) && !slow());
+        // Or none comes for a long time.
+        desk.tap(F13);
+        desk.wait(4000);
+        assert!(!desk.echoes(1) && slow());
+        desk.wait(SLOWEST - 3000);
+        desk.tap(F13);
+        desk.wait(4000);
+        assert!(!desk.echoes(1));
+    }
+
+    #[test]
+    fn one_press_is_the_echo_of_every_shortcut_on_that_key() {
+        let desk = Desk::new();
+        desk.bind(Source::Portal, &[(1, "F13"), (2, "F13 F14"), (3, "?")]);
+        for lag in [5, 200] {
+            desk.tap(F13);
+            desk.wait(lag);
+            assert!(desk.echoes(1) && desk.echoes(2) && desk.echoes(3));
+            assert!(!desk.echoes(1) && !desk.echoes(2), "each only once");
+        }
+    }
+
+    #[test]
+    fn a_modifier_alone_runs_its_shortcut_when_it_is_let_go() {
+        let desk = Desk::new();
+        for keys in ["MetaLeft MetaRight", "?"] {
+            desk.bind(Source::Portal, &[(1, keys)]);
+            desk.press(MetaLeft);
+            desk.wait(3000);
+            desk.release(MetaLeft);
+            desk.wait(100);
+            assert!(desk.echoes(1), "{keys}");
+            assert!(!desk.echoes(1), "{keys}");
+        }
+        // With another key, it does not.
+        desk.press(MetaLeft);
+        desk.press(A);
+        desk.release(A);
+        desk.release(MetaLeft);
+        assert!(desk.echoes(1), "this may be A");
+        assert!(!desk.echoes(1));
+    }
+
+    #[test]
+    fn what_becomes_of_a_key_is_known_once_it_was_tried() {
+        let desk = Desk::new();
+        let _gate = gate(&desk);
+        desk.bind(Source::Portal, &[(1, "F13"), (2, "?")]);
+        let reaches_app = || desk.own.effect(Some(1)).unwrap().reaches_app;
+        assert!(reaches_app());
+        let mut inexact = Desk {
+            exact: false,
+            ..desk.clone()
+        };
+        desk.own.press(F13, &mut inexact).unwrap();
+        desk.own.release(F13, &mut inexact).unwrap();
+        assert!(!reaches_app());
+        desk.tap(F13);
+        assert!(reaches_app());
+        let f13 = Keys::Known(vec!["F13".parse().unwrap()]);
+        assert_eq!(desk.own.keys_of(1), Some(f13));
+        assert_eq!(desk.own.keys_of(2), Some(Keys::Unknown));
+        assert_eq!(desk.own.keys_of(3), None);
+    }
+
+    #[test]
+    fn what_takes_long_is_done_before_the_key_is_noted() {
+        struct Slow<'a>(&'a Desk);
+        impl Out<()> for Slow<'_> {
+            fn write(&mut self, _: bool) -> Result<(), ()> {
+                Ok(())
+            }
+            fn has_exact(&mut self) -> bool {
+                true
+            }
+            fn prepare(&mut self) {
+                self.0.wait(2000);
+            }
+        }
+        let desk = Desk {
+            lifts: false,
+            ..Desk::new()
+        };
+        let _gate = gate(&desk);
+        desk.bind(Source::X11, &[(1, "F13")]);
+        let before = desk.now();
+        desk.own.press(F13, &mut Slow(&desk)).unwrap();
+        // The user pressed it while the deck was still getting ready.
+        assert!(!desk.own.is_echo(1, Some(before + 1000)));
+        assert!(desk.own.is_echo(1, Some(before + 2000)));
     }
 
     #[test]
@@ -905,9 +1200,9 @@ mod tests {
         desk.tap(A);
         desk.wait(300);
         assert!(!desk.echoes(1));
-        // Slower than that, but a press of the user is not lost for ten seconds.
+        // It is about as slow the next time, but a later press of the user is not lost.
         desk.tap(A);
-        desk.wait(900);
+        desk.wait(500);
         assert!(desk.echoes(1));
         desk.tap(A);
         desk.wait(1500);

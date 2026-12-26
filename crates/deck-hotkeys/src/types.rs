@@ -1,7 +1,7 @@
 //! What goes into and comes out of the manager.
 
 use crate::HotkeyError;
-use deck_core::injected::OwnInput;
+use deck_core::injected::{KeyEffect, OwnInput};
 use deck_core::keys::Modifiers;
 use deck_core::paths::Paths;
 use deck_core::shortcut::{Shortcut, Trigger};
@@ -97,6 +97,18 @@ pub struct HotkeyEvent {
     pub state: HotkeyState,
     /// When. [`MediaClock::at`](deck_core::media::MediaClock::at) converts it to a media time.
     pub at: Instant,
+}
+
+/// A binding that belongs to keys which the deck is to press. See
+/// [`uses_of`](crate::HotkeyManager::uses_of).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyUse {
+    /// The binding.
+    pub id: String,
+    /// What becomes of the keys.
+    pub effect: KeyEffect,
+    /// Whether they are all of its keys. Otherwise it has other modifiers.
+    pub is_exact: bool,
 }
 
 /// Any key or mouse button, for a macro recorder.

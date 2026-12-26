@@ -119,22 +119,24 @@ fn keys_of(binds: &[Bind], name: &str, layout: &Layout) -> Keys {
     let ours = binds
         .iter()
         .filter(|bind| bind.dispatcher == "global" && bind.arg.trim() == name);
-    let keys: Option<Vec<Shortcut>> = ours.map(|bind| shortcut_of(bind, layout)).collect();
+    let keys: Option<Vec<Vec<Shortcut>>> = ours.map(|bind| shortcuts_of(bind, layout)).collect();
     match keys {
-        Some(keys) if !keys.is_empty() => Keys::Known(keys),
+        Some(keys) if !keys.is_empty() => Keys::Known(keys.concat()),
         _ => Keys::Unknown,
     }
 }
 
-fn shortcut_of(bind: &Bind, layout: &Layout) -> Option<Shortcut> {
-    let key = match u16::try_from(bind.keycode) {
-        Ok(code @ 9..) => Key::from_evdev(code - 8)?,
-        _ => layout.key_named(&bind.key)?,
+/// The keys of a bind: every key that has the name. `None` if none is known.
+fn shortcuts_of(bind: &Bind, layout: &Layout) -> Option<Vec<Shortcut>> {
+    let keys = match u16::try_from(bind.keycode) {
+        Ok(code @ 9..) => vec![Key::from_evdev(code - 8)?],
+        _ => layout.keys_named(&bind.key),
     };
     // The bits of X11.
     let has = |bit| bind.modmask & bit != 0;
     let modifiers = Modifiers::new(has(4), has(1), has(8), has(64));
-    Some(Shortcut::new(modifiers, key))
+    let keys = keys.into_iter().map(|key| Shortcut::new(modifiers, key));
+    Some(keys.collect()).filter(|keys: &Vec<_>| !keys.is_empty())
 }
 
 #[cfg(test)]

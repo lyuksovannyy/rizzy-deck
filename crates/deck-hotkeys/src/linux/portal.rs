@@ -26,7 +26,7 @@
 //! by its time, or by counting where the time is of no use; see [`deck_core::injected`].
 
 use super::hyprland::Hyprland;
-use super::kde::{self, Kde};
+use super::kde::{self, Asked, Kde};
 use super::layout::Layout;
 use crate::hub::{Backend, Hub};
 use crate::router::{BackendState, Binding, Effective};
@@ -112,12 +112,12 @@ impl Gate for PortalGate {
         self.kde.lift(key, tokens)
     }
 
-    fn effect(&self) -> KeyEffect {
-        if self.kde.is_here() {
-            KeyEffect::EndsHold
-        } else {
-            KeyEffect::Kept
-        }
+    fn effect(&self, token: Option<u64>) -> KeyEffect {
+        self.kde.effect(token).unwrap_or(KeyEffect {
+            reaches_app: false,
+            // As far as is known: not run on Hyprland yet. GNOME takes all keyboards for one.
+            ends_hold: self.hyprland.is_some(),
+        })
     }
 }
 
@@ -170,6 +170,8 @@ impl Portal {
             hyprland,
             texts: Keys::new(),
             untold: BTreeSet::new(),
+            ask_again: None,
+            unanswered: 0,
         };
         let thread = std::thread::Builder::new()
             .name("hotkeys-portal".to_owned())
@@ -251,6 +253,10 @@ struct Registered {
     description: String,
     /// Whether it ever had keys. If it has none now, the user took them away.
     granted: bool,
+    /// The keys that were asked for when the desktop's entry was made, which KDE keeps as its default.
+    /// Not known for entries of earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -549,15 +555,25 @@ struct Worker {
     texts: Keys,
     /// The ids that work although the desktop names no keys for them.
     untold: BTreeSet<String>,
+    /// When to ask for the keys again, as the desktop did not tell all of them.
+    ask_again: Option<Instant>,
+    /// How often in a row it did not.
+    unanswered: u32,
 }
 
 impl Worker {
     fn run(mut self) {
         self.probe();
         loop {
-            let message = match self.due {
-                Some(due) => match self.inbox.recv_deadline(due) {
+            let next = self.due.into_iter().chain(self.ask_again).min();
+            let message = match next {
+                Some(next) => match self.inbox.recv_deadline(next) {
                     Ok(message) => message,
+                    Err(flume::RecvTimeoutError::Timeout) if self.due != Some(next) => {
+                        let bindings = self.wanted.clone();
+                        self.follow_keys(&bindings);
+                        continue;
+                    }
                     Err(flume::RecvTimeoutError::Timeout) => {
                         self.due = None;
                         match self.bind_all() {
@@ -655,6 +671,7 @@ impl Worker {
     }
 
     fn disconnect(&mut self) {
+        self.ask_again = None;
         self.kde.clear();
         self.own.set_in_force(Source::Portal, Vec::new());
         self.session = None;
@@ -667,6 +684,7 @@ impl Worker {
 
     fn end_session(&mut self) {
         // Before the end, which switches our shortcuts off for good.
+        self.ask_again = None;
         self.kde.clear();
         if let Some(session) = self.session.take() {
             if let Some(client) = &self.client {
@@ -884,6 +902,20 @@ impl Worker {
         } else {
             self.list(&session)?
         };
+        // For these, the desktop had no entry before.
+        let is_new = |it: &&Wanted| !current.contains_key(&it.id) || outdated.contains(&it.id);
+        let new = wanted.iter().filter(is_new).cloned().collect::<Vec<_>>();
+        self.known.change(|known| {
+            for it in new {
+                let entry = known.entry(it.id).or_insert_with(|| Registered {
+                    trigger: it.trigger.clone(),
+                    description: it.description,
+                    granted: false,
+                    asked: None,
+                });
+                entry.asked = Some(it.trigger);
+            }
+        });
         self.note(&bindings, &wanted, &keys);
         Ok(())
     }
@@ -896,25 +928,60 @@ impl Worker {
             return;
         }
         let text = |binding: &Binding| self.texts.get(&binding.id).map_or("", String::as_str);
-        let known: Vec<_> = bindings.iter().map(|it| (it, text(it))).collect();
+        let asked: Vec<Asked<'_>> = (bindings.iter())
+            .map(|binding| Asked {
+                binding,
+                text: text(binding),
+                is_default_ours: self.is_default_ours(binding),
+            })
+            .collect();
         let parse = |text: &str| self.layout.parse(text);
-        let in_force = self.kde.fill(&self.config.app_id, &known, parse);
-        let in_force = in_force.unwrap_or_else(|| {
-            let known = known.iter().filter_map(|(binding, text)| {
-                let keys = if !text.is_empty() {
-                    // How many keys the wording has is not known here.
-                    kde::read(text, kde::combinations(text), parse)
-                } else if self.untold.contains(&binding.id) {
+        let mut answers = self.kde.fill(&self.config.app_id, &asked, parse);
+        let mut in_force = Vec::new();
+        for Asked { binding, text, .. } in asked {
+            let keys = match answers.keys.remove(&binding.token) {
+                Some(keys) => keys,
+                // How many keys the wording has is not known here.
+                None if !text.is_empty() => kde::read(text, kde::combinations(text), parse),
+                None if self.untold.contains(&binding.id) => InForceKeys::Unknown,
+                None => continue,
+            };
+            let keys = match keys {
+                InForceKeys::Known(keys) => {
+                    let alike = keys.iter().flat_map(|keys| self.layout.alike(*keys, true));
+                    InForceKeys::Known(alike.collect())
+                }
+                InForceKeys::Unknown => {
+                    log::info!(
+                        "the keys of {:?} are not known, {text:?}: every key of a macro may be its",
+                        binding.id
+                    );
                     InForceKeys::Unknown
-                } else {
-                    return None;
-                };
-                let token = binding.token;
-                Some(InForce { token, keys })
-            });
-            known.collect()
-        });
+                }
+            };
+            let token = binding.token;
+            in_force.push(InForce { token, keys });
+        }
+        if answers.ask_again {
+            let delay = FIRST_RETRY * 2u32.pow(self.unanswered.min(DOUBLINGS));
+            self.ask_again = Some(Instant::now() + delay);
+            self.unanswered = self.unanswered.saturating_add(1);
+        } else {
+            self.ask_again = None;
+            self.unanswered = 0;
+        }
         self.own.set_in_force(Source::Portal, in_force);
+    }
+
+    /// Whether the desktop's default for a binding is what the app wants now.
+    fn is_default_ours(&self, binding: &Binding) -> bool {
+        let known = self.known.list.get(&binding.id);
+        match known.and_then(|known| known.asked.as_ref()) {
+            Some(asked) => self.layout.to_portal(binding.shortcut).as_ref() == Some(asked),
+            // Entries of earlier versions do not say. The default only matters where the desktop has a
+            // word of its own for the key, so it is taken for ours if these keys have one.
+            None => (binding.shortcut.key()).is_some_and(|key| self.layout.is_renamed(key)),
+        }
     }
 
     /// Reports what became of the bindings and remembers it.
@@ -934,12 +1001,14 @@ impl Worker {
                 let before = known.get(&it.id);
                 let granted =
                     working.contains(&it.id) || before.is_some_and(|before| before.granted);
+                let asked = before.and_then(|before| before.asked.clone());
                 known.insert(
                     it.id.clone(),
                     Registered {
                         trigger: it.trigger.clone(),
                         description: it.description.clone(),
                         granted,
+                        asked,
                     },
                 );
             }

@@ -2,10 +2,12 @@
 
 use crate::matcher::{CaptureFilter, CaptureStep};
 use crate::router::{BackendState, Binding, Router};
-use crate::types::{BackendStatus, BindingStatus, CaptureProgress, HotkeyEvent, HotkeyState};
+use crate::types::{
+    BackendStatus, BindingStatus, CaptureProgress, HotkeyEvent, HotkeyState, KeyUse,
+};
 use crate::{BackendKind, CaptureOptions, HotkeyError, RawEvent};
 use deck_core::bus::Bus;
-use deck_core::injected::OwnInput;
+use deck_core::injected::{Keys, OwnInput};
 use deck_core::keys::Modifiers;
 use deck_core::shortcut::{Shortcut, Trigger};
 use flume::{Receiver, Sender};
@@ -160,6 +162,28 @@ impl Hub {
             backends.collect(),
             observer(&inner).err(),
         )
+    }
+
+    /// See [`HotkeyManager::uses_of`](crate::HotkeyManager::uses_of).
+    pub fn uses_of(&self, shortcut: Shortcut) -> Vec<KeyUse> {
+        let bindings = self.inner.lock().router.tokens();
+        let use_of = |(id, token, keys): (String, u64, Option<Shortcut>)| {
+            let known = match self.own.keys_of(token) {
+                Some(Keys::Known(known)) => known,
+                Some(Keys::Unknown) => return None,
+                // Watched rather than registered.
+                None => vec![keys?],
+            };
+            if !known.iter().any(|it| it.trigger == shortcut.trigger) {
+                return None;
+            }
+            Some(KeyUse {
+                id,
+                effect: self.own.effect(Some(token))?,
+                is_exact: known.contains(&shortcut),
+            })
+        };
+        bindings.into_iter().filter_map(use_of).collect()
     }
 
     #[cfg(test)]

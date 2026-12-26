@@ -178,8 +178,8 @@ impl Gate for HotkeyGate {
         }
     }
 
-    fn effect(&self) -> KeyEffect {
-        KeyEffect::Passes
+    fn effect(&self, _: Option<u64>) -> KeyEffect {
+        KeyEffect::PASSES
     }
 }
 

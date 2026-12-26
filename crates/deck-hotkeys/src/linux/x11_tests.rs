@@ -174,7 +174,7 @@ fn a_key_held_before_the_grab_hides_only_its_repeats() {
     let mut held = HeldBefore(HashMap::from([(9, None)]));
     assert!(held.hides(9, 100) && held.is_waiting());
     assert!(!held.hides(10, 100));
-    held.released(9, 250);
+    held.released(9, 250, None);
     assert!(!held.is_waiting());
     // Read late, but it happened before the release.
     assert!(held.hides(9, 249));
@@ -184,6 +184,16 @@ fn a_key_held_before_the_grab_hides_only_its_repeats() {
 
     let mut held = HeldBefore(HashMap::from([(9, Some(5))]));
     assert!(held.hides(9, u32::MAX - 5), "the clock wrapped around");
+}
+
+#[test]
+fn a_key_that_the_deck_held_before_the_grab_does_not_hide_the_next_press() {
+    let mut held = HeldBefore(HashMap::from([(9, None)]));
+    // The user holds it as well, so it goes on repeating.
+    held.released(9, 250, Some(true));
+    assert!(held.is_waiting() && held.hides(9, 260));
+    held.released(9, 300, Some(false));
+    assert!(!held.is_waiting() && !held.hides(9, 301));
 }
 
 #[test]

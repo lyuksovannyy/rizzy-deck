@@ -5,7 +5,7 @@
 //! gets. It touches nothing outside of the test.
 
 use crate::hub::{Backend, Hub};
-use crate::router::{BackendState, Binding};
+use crate::router::{BackendState, Binding, Effective};
 use crate::types::BackendStatus;
 use crate::{BackendKind, HotkeyConfig, HotkeyError, HotkeyManager};
 use deck_core::injected::{Gate, InForce, KeyEffect, Keys, Lift, Lifted, Out, OwnInput, Source};
@@ -29,7 +29,8 @@ pub enum Profile {
     /// Lifts nothing and reports times. A key that is held by one keyboard is not pressed again by
     /// another.
     Gnome,
-    /// Lifts nothing, does not tell the keys of a shortcut, and reports whole seconds.
+    /// Lifts nothing, reports whole seconds, and runs every shortcut that a key has. Which keys they
+    /// have is not known unless [`FakeDesktop::assign`] says it.
     Hyprland,
     /// Lifts a shortcut for as long as the deck holds the key, but not while the user does.
     X11,
@@ -65,7 +66,7 @@ enum Who {
 
 struct Shown {
     token: u64,
-    shortcut: Shortcut,
+    keys: Vec<Shortcut>,
     is_away: bool,
 }
 
@@ -74,17 +75,23 @@ struct State {
     /// What each keyboard holds.
     down: Vec<(Who, Key)>,
     /// The shortcuts that are held, by their keys.
-    running: BTreeMap<Key, u64>,
+    running: BTreeMap<Key, Vec<u64>>,
     /// What the app in front has got, and what it takes for held.
     received: Vec<(Key, bool)>,
     app_down: Vec<Key>,
     has_foreign_words: bool,
     lag: Duration,
+    /// The keys that the user gave to a shortcut in the settings of the desktop, by those that were
+    /// asked for.
+    assigned: BTreeMap<Shortcut, Vec<Shortcut>>,
+    /// What the desktop does not allow.
+    refused: Vec<Shortcut>,
+    has_no_exact_way: bool,
 }
 
 /// Something for the thread that talks to the hub, as a backend must not do it itself.
 enum Report {
-    Active(u64),
+    State(u64, BackendState),
     Input {
         token: u64,
         down: bool,
@@ -119,6 +126,9 @@ impl FakeDesktop {
                 app_down: Vec::new(),
                 has_foreign_words: false,
                 lag: Duration::ZERO,
+                assigned: BTreeMap::new(),
+                refused: Vec::new(),
+                has_no_exact_way: false,
             }),
             reports,
             inbox,
@@ -129,6 +139,22 @@ impl FakeDesktop {
     /// Words the keys of the shortcuts in a way that nobody can read.
     pub fn speak_foreign(&self) {
         self.0.state.lock().has_foreign_words = true;
+    }
+
+    /// Gives the shortcut that is asked for as `asked` these keys instead, as the user can in the
+    /// settings of the desktop. For the shortcuts that are registered from then on.
+    pub fn assign(&self, asked: Shortcut, keys: &[Shortcut]) {
+        (self.0.state.lock().assigned).insert(asked, keys.to_vec());
+    }
+
+    /// Does not take this shortcut.
+    pub fn refuse(&self, asked: Shortcut) {
+        self.0.state.lock().refused.push(asked);
+    }
+
+    /// Leaves the deck no way to know when a key was handled.
+    pub fn lose_exact_way(&self) {
+        self.0.state.lock().has_no_exact_way = true;
     }
 
     /// Makes every report this late.
@@ -196,16 +222,23 @@ impl FakeDesktop {
                 return;
             }
             // Not a repeat but another keyboard: the shortcut ends first.
-            if let Some(token) = state.running.remove(&key) {
+            for token in state.running.remove(&key).unwrap_or_default() {
                 self.report(&state, token, false, time);
             }
             let held: Modifiers = state.down.iter().map(|(_, key)| *key).collect();
-            let runs = state.shortcuts.iter().find(|it| {
-                !it.is_away && it.shortcut.key() == Some(key) && it.shortcut.modifiers == held
-            });
-            if let Some(token) = runs.map(|it| it.token) {
-                state.running.insert(key, token);
-                self.report(&state, token, true, time);
+            let pressed = Shortcut::new(held, key);
+            let runs = (state.shortcuts.iter())
+                .filter(|it| !it.is_away && it.keys.contains(&pressed))
+                .map(|it| it.token);
+            let runs: Vec<u64> = match self.0.profile {
+                Profile::Hyprland => runs.collect(),
+                _ => runs.take(1).collect(),
+            };
+            if !runs.is_empty() {
+                for token in &runs {
+                    self.report(&state, *token, true, time);
+                }
+                state.running.insert(key, runs);
             } else {
                 state.received.push((key, true));
                 state.app_down.push(key);
@@ -218,7 +251,7 @@ impl FakeDesktop {
             if before > 1 && self.0.profile.merges() {
                 return;
             }
-            if let Some(token) = state.running.remove(&key) {
+            for token in state.running.remove(&key).unwrap_or_default() {
                 self.report(&state, token, false, time);
             }
             if state.app_down.contains(&key) {
@@ -261,7 +294,7 @@ impl Out<Infallible> for Written<'_> {
     }
 
     fn has_exact(&mut self) -> bool {
-        true
+        !self.0.0.state.lock().has_no_exact_way
     }
 }
 
@@ -284,11 +317,10 @@ impl Gate for FakeDesktop {
         Lift::Lifted(Box::new(Away(self.clone(), tokens.to_vec())))
     }
 
-    fn effect(&self) -> KeyEffect {
-        match self.0.profile {
-            Profile::Kde => KeyEffect::EndsHold,
-            Profile::X11 => KeyEffect::Passes,
-            Profile::KdeWithoutLift | Profile::Gnome | Profile::Hyprland => KeyEffect::Kept,
+    fn effect(&self, _: Option<u64>) -> KeyEffect {
+        KeyEffect {
+            reaches_app: matches!(self.0.profile, Profile::Kde | Profile::X11),
+            ends_hold: !self.0.profile.merges(),
         }
     }
 }
@@ -332,9 +364,7 @@ impl FakeBackend {
                     .wait();
                 match next {
                     None => return,
-                    Some(Report::Active(token)) => {
-                        hub.report(kind, token, BackendState::Active(None));
-                    }
+                    Some(Report::State(token, state)) => hub.report(kind, token, state),
                     Some(Report::Input {
                         token,
                         down,
@@ -368,27 +398,45 @@ impl Backend for FakeBackend {
     fn apply(&mut self, bindings: Vec<Binding>, _prune: bool) -> Result<(), String> {
         let desk = &self.desktop.0;
         let mut state = desk.state.lock();
-        let is_unknown = state.has_foreign_words || desk.profile == Profile::Hyprland;
-        let in_force = bindings.iter().map(|binding| InForce {
-            token: binding.token,
-            keys: match is_unknown {
-                true => Keys::Unknown,
-                false => Keys::Known(vec![binding.shortcut]),
-            },
-        });
-        desk.own
-            .set_in_force(desk.profile.source(), in_force.collect());
-        state.shortcuts = bindings
-            .iter()
-            .map(|binding| Shown {
-                token: binding.token,
-                shortcut: binding.shortcut,
-                is_away: false,
-            })
-            .collect();
+        let (mut in_force, mut shown) = (Vec::new(), Vec::new());
         for binding in bindings {
-            let _ = desk.reports.send(Report::Active(binding.token));
+            let Binding {
+                token, shortcut, ..
+            } = binding;
+            if state.refused.contains(&shortcut) {
+                let why = BackendState::Failed("The test does not allow it.".to_owned());
+                let _ = desk.reports.send(Report::State(token, why));
+                continue;
+            }
+            let assigned = state.assigned.get(&shortcut).cloned();
+            let is_told = desk.profile != Profile::Hyprland || assigned.is_some();
+            let keys = assigned.clone().unwrap_or_else(|| vec![shortcut]);
+            in_force.push(InForce {
+                token,
+                keys: match is_told && !state.has_foreign_words {
+                    true => Keys::Known(keys.clone()),
+                    false => Keys::Unknown,
+                },
+            });
+            // Several keys are no shortcut that could be shown.
+            let text = |keys: Vec<Shortcut>| Effective {
+                text: keys
+                    .iter()
+                    .map(Shortcut::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                shortcut: keys.first().copied().filter(|_| keys.len() == 1),
+            };
+            let active = BackendState::Active(assigned.map(text));
+            let _ = desk.reports.send(Report::State(token, active));
+            shown.push(Shown {
+                token,
+                keys,
+                is_away: false,
+            });
         }
+        desk.own.set_in_force(desk.profile.source(), in_force);
+        state.shortcuts = shown;
         Ok(())
     }
 
