@@ -13,8 +13,12 @@
 //! | `Rich Text Format` | `text/rtf` |
 //! | `PNG`, or else `CF_DIBV5` or `CF_DIB` | `image/png` |
 //! | `CF_HDROP` | `text/uri-list` |
+//!
+//! The formats of single programs, such as those of Office, are kept as they are when the clipboard
+//! is read to be put back, under the prefix [`RAW`]. What is no block of memory cannot be: a
+//! metafile, or a picture that the program draws itself. Then the clipboard is not whole.
 
-use super::{Backend, Current, Offer, Received, Selection, Sink, USUAL_PASTE, Unread};
+use super::{Backend, Current, Offer, PutId, Received, Selection, Sink, USUAL_PASTE, Unread};
 use crate::content::{Content, HTML, PNG, RTF, TEXT, URIS, uris_of};
 use crate::error::{ClipboardError, Result};
 use crate::ignore::SourceApp;
@@ -22,13 +26,14 @@ use flume::{Receiver, Sender};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
-    GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -59,6 +64,51 @@ const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
 const CAN_INCLUDE: &str = "CanIncludeInClipboardHistory";
 const CAN_UPLOAD: &str = "CanUploadToCloudClipboard";
 const VIEWER_IGNORE: &str = "Clipboard Viewer Ignore";
+
+/// In front of the name or the number of a format that has no MIME type here.
+const RAW: &str = "x-windows-format/";
+
+/// The first number of a format with a name.
+const FIRST_NAMED: u32 = 0xC000;
+
+/// Formats of Windows itself that are blocks of memory: SYLK, DIF, TIFF, pen data, RIFF and WAVE.
+const BLOCKS: [u32; 6] = [4, 5, 6, 10, 11, 12];
+
+/// Formats that Windows makes of others: the texts of old programs with their language, and bitmaps
+/// with their colors.
+const MADE: [u32; 5] = [1, 2, 7, 9, 16];
+
+/// What OLE uses to find the program again, which is no use without that program's own data.
+const OLE: [&str; 2] = ["DataObject", "Ole Private Data"];
+
+/// The name of a format that a program registered.
+fn name_of(format: u32) -> Option<String> {
+    let mut name = [0_u16; 256];
+    // SAFETY: the buffer is as long as the call is told.
+    let length = unsafe { GetClipboardFormatNameW(format, name.as_mut_ptr(), name.len() as i32) };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    Some(String::from_utf16_lossy(&name[..length]))
+}
+
+/// What a format without a MIME type is called here, and whether it is a block of memory.
+fn raw_name(format: u32) -> (String, bool) {
+    if format >= FIRST_NAMED
+        && let Some(name) = name_of(format)
+    {
+        return (format!("{RAW}{name}"), true);
+    }
+    (format!("{RAW}#{format}"), BLOCKS.contains(&format))
+}
+
+/// The format of a [`raw_name`].
+fn raw_format(name: &str) -> Option<u32> {
+    let name = name.strip_prefix(RAW)?;
+    let format = match name.strip_prefix('#') {
+        Some(number) => number.parse().ok()?,
+        None => register(name),
+    };
+    (format != 0).then_some(format)
+}
 
 /// The numbers of the formats that have a name.
 struct Formats {
@@ -92,6 +142,17 @@ impl Formats {
             can_upload: register(CAN_UPLOAD),
             viewer_ignore: register(VIEWER_IGNORE),
         }
+    }
+
+    /// Whether it says something about the content and is none.
+    fn is_mark(&self, format: u32) -> bool {
+        let marks = [
+            self.exclude,
+            self.can_include,
+            self.can_upload,
+            self.viewer_ignore,
+        ];
+        marks.contains(&format)
     }
 
     /// The MIME type for a format, if it is one that is read.
@@ -145,7 +206,11 @@ impl Open {
             if handle.is_null() {
                 return Err(Unread::Failed);
             }
+            // Zero for something that is no block of memory.
             let size = GlobalSize(handle);
+            if size == 0 {
+                return Err(Unread::Failed);
+            }
             if size > limit {
                 return Err(Unread::TooLarge);
             }
@@ -401,7 +466,7 @@ fn owner() -> Option<SourceApp> {
 
 enum Order {
     Watch(Arc<dyn Sink>),
-    Set(Content, bool, Sender<Result<()>>),
+    Set(Content, bool, Sender<Result<PutId>>),
     Current(Sender<Result<Current>>),
     Stop,
 }
@@ -411,8 +476,6 @@ pub(super) struct Windows {
     orders: Sender<Order>,
     /// The window of the thread.
     window: AtomicIsize,
-    /// The number of the clipboard's state after this process filled it.
-    ours: Arc<AtomicU32>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -420,13 +483,11 @@ impl Windows {
     /// Makes the window and starts listening.
     pub fn open() -> Result<Self> {
         let (orders, ordered) = flume::unbounded();
-        let ours = Arc::new(AtomicU32::new(0));
         let (ready, made) = flume::bounded(1);
         let thread = {
-            let ours = ours.clone();
             std::thread::Builder::new()
                 .name("deck-clipboard".to_owned())
-                .spawn(move || match Listener::new(ordered, ours) {
+                .spawn(move || match Listener::new(ordered) {
                     Ok(listener) => {
                         let _ = ready.send(Ok(listener.window as isize));
                         listener.run();
@@ -441,7 +502,6 @@ impl Windows {
         Ok(Self {
             orders,
             window: AtomicIsize::new(window),
-            ours,
             thread: Mutex::new(Some(thread)),
         })
     }
@@ -472,11 +532,15 @@ impl Backend for Windows {
         "clipboard format listener"
     }
 
+    fn names_owner(&self) -> bool {
+        true
+    }
+
     fn watch(&self, sink: Arc<dyn Sink>) -> Result<()> {
         self.order(Order::Watch(sink))
     }
 
-    fn set(&self, content: &Content, passing: bool) -> Result<()> {
+    fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
         self.ask(|answer| Order::Set(content.clone(), passing, answer))
     }
 
@@ -484,10 +548,9 @@ impl Backend for Windows {
         self.ask(Order::Current)
     }
 
-    fn is_ours(&self) -> bool {
-        // SAFETY: the call takes nothing.
-        let now = unsafe { GetClipboardSequenceNumber() };
-        now != 0 && now == self.ours.load(Ordering::Relaxed)
+    fn has(&self, put: PutId) -> bool {
+        let now = Listener::sequence();
+        now != 0 && u64::from(now) == put.0
     }
 
     fn wait_until_read(&self, since: Instant, timeout: Duration) -> bool {
@@ -498,10 +561,8 @@ impl Backend for Windows {
     fn stop(&self) {
         let _ = self.order(Order::Stop);
         let thread = self.thread.lock().take();
-        if let Some(thread) = thread
-            && thread.join().is_err()
-        {
-            log::error!("the thread of the clipboard panicked");
+        if let Some(thread) = thread {
+            super::join(thread);
         }
     }
 }
@@ -517,14 +578,15 @@ struct Listener {
     window: HWND,
     formats: Formats,
     ordered: Receiver<Order>,
-    ours: Arc<AtomicU32>,
+    /// The number of the clipboard's state after this process filled it.
+    ours: u32,
     sink: Option<Arc<dyn Sink>>,
     /// The state of the clipboard that was reported last.
     seen: u32,
 }
 
 impl Listener {
-    fn new(ordered: Receiver<Order>, ours: Arc<AtomicU32>) -> Result<Self> {
+    fn new(ordered: Receiver<Order>) -> Result<Self> {
         // A class that every process has: the messages that matter are posted, so they come out of
         // `GetMessageW` and need no procedure of the window.
         let class = wide("STATIC");
@@ -553,7 +615,7 @@ impl Listener {
             window,
             formats: Formats::register(),
             ordered,
-            ours,
+            ours: 0,
             sink: None,
             // SAFETY: the call takes nothing.
             seen: unsafe { GetClipboardSequenceNumber() },
@@ -608,7 +670,7 @@ impl Listener {
 
     fn changed(&mut self) {
         let now = Self::sequence();
-        let is_ours = now == self.ours.load(Ordering::Relaxed);
+        let is_ours = now == self.ours;
         let is_new = std::mem::replace(&mut self.seen, now) != now;
         let Some(sink) = self.sink.clone() else {
             return;
@@ -622,6 +684,7 @@ impl Listener {
     }
 
     fn read(&self, sink: &dyn Sink, now: u32) -> Result<()> {
+        let focus = sink.focus();
         let offer = {
             let open = Open::new(self.window)?;
             let mut types: Vec<String> = Vec::new();
@@ -634,7 +697,7 @@ impl Listener {
                 selection: Selection::Clipboard,
                 types,
                 sensitive: open.is_sensitive(&self.formats),
-                app: owner(),
+                source: owner().map_or(focus, Into::into),
             }
         };
         // Closed meanwhile, so that no other program has to wait.
@@ -661,20 +724,39 @@ impl Listener {
 
     fn current(&self) -> Result<Current> {
         let open = Open::new(self.window)?;
-        let mut content = Content::new();
+        let mut current = Current {
+            sensitive: open.is_sensitive(&self.formats),
+            ..Current::default()
+        };
         for format in open.formats() {
-            if let Some(mime) = self.formats.mime(format)
-                && content.get(mime).is_none()
-                && let Ok(data) = open.read_mime(&self.formats, mime, super::MAX_SAVED)
-            {
-                content.set(mime, data);
+            if self.formats.is_mark(format) || MADE.contains(&format) {
+                continue;
+            }
+            let left = super::MAX_SAVED - current.content.size().min(super::MAX_SAVED);
+            let (name, data) = match self.formats.mime(format) {
+                Some(mime) if current.content.get(mime).is_some() => continue,
+                Some(mime) => (mime.to_owned(), open.read_mime(&self.formats, mime, left)),
+                None => {
+                    let (name, is_block) = raw_name(format);
+                    if OLE.iter().any(|ole| name.strip_prefix(RAW) == Some(ole)) {
+                        continue;
+                    }
+                    let data = match is_block {
+                        true => open.read(format, left),
+                        false => Err(Unread::Failed),
+                    };
+                    (name, data)
+                }
+            };
+            match data {
+                Ok(data) => current.content.set(name, data),
+                Err(_) => current.unread.push(name),
             }
         }
-        let sensitive = open.is_sensitive(&self.formats);
-        Ok(Current { content, sensitive })
+        Ok(current)
     }
 
-    fn set(&self, content: &Content, passing: bool) -> Result<()> {
+    fn set(&mut self, content: &Content, passing: bool) -> Result<PutId> {
         {
             let open = Open::new(self.window)?;
             // SAFETY: the clipboard is open.
@@ -716,12 +798,17 @@ impl Listener {
                             open.write(u32::from(CF_DIB), &dib)?;
                         }
                     }
-                    _ => {}
+                    mime => {
+                        if let Some(raw) = raw_format(mime) {
+                            open.write(raw, &format.data)?;
+                        }
+                    }
                 }
             }
         }
-        self.ours.store(Self::sequence(), Ordering::Relaxed);
-        Ok(())
+        let put = Self::sequence();
+        self.ours = put;
+        Ok(PutId(put.into()))
     }
 }
 

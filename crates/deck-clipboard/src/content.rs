@@ -325,6 +325,39 @@ pub fn uris_of<P: AsRef<Path>>(files: &[P]) -> String {
     list
 }
 
+/// Formats that are about the transfer and not content.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_transfer(name: &str) -> bool {
+    matches!(
+        name,
+        "TARGETS" | "MULTIPLE" | "TIMESTAMP" | "SAVE_TARGETS" | "DELETE" | "INSERT_SELECTION"
+    )
+}
+
+/// Whether nothing is lost without the format `missing`, because `content` has the same thing in
+/// another one.
+pub(crate) fn is_spare(missing: &str, content: &Content) -> bool {
+    let missing = missing.to_ascii_lowercase();
+    let is_text = |name: &str| {
+        name.starts_with("text/plain")
+            || name == "compound_text"
+            || (TEXT_NAMES.iter()).any(|known| known.eq_ignore_ascii_case(name))
+    };
+    let is_rtf = |name: &str| RTF_NAMES.contains(&name);
+    // Applications convert an image into every format they know when somebody asks.
+    let is_image = |name: &str| {
+        let others = ["application/x-qt-image", "pixmap", "bitmap"];
+        (name.starts_with("image/") && name != "image/svg+xml") || others.contains(&name)
+    };
+    let has = |is_it: &dyn Fn(&str) -> bool| {
+        let mut formats = content.formats.iter();
+        formats.any(|format| is_it(&format.mime.to_ascii_lowercase()))
+    };
+    [&is_text as &dyn Fn(&str) -> bool, &is_rtf, &is_image]
+        .into_iter()
+        .any(|is_it| is_it(&missing) && has(is_it))
+}
+
 /// What to read of an offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Want {
@@ -578,6 +611,29 @@ mod tests {
         assert_eq!(text_of_html("<img src=x>"), "");
         assert_eq!(text_of_html("1 < "), "1");
         assert_eq!(chosen(&["text/html"], &Keep::default()), [HTML]);
+    }
+
+    #[test]
+    fn a_format_is_spare_if_another_one_says_the_same() {
+        let text = Content::text("hi").with("image/bmp", *b"x");
+        for name in [
+            "STRING",
+            "text/plain;charset=utf-16",
+            "image/png",
+            "application/x-qt-image",
+        ] {
+            assert!(is_spare(name, &text), "{name}");
+        }
+        for name in [
+            "text/html",
+            "application/rtf",
+            "application/x-office",
+            "image/svg+xml",
+        ] {
+            assert!(!is_spare(name, &text), "{name}");
+        }
+        assert!(!is_spare("image/png", &Content::text("hi")));
+        assert!(!is_spare("image/png", &Content::new()));
     }
 
     #[test]

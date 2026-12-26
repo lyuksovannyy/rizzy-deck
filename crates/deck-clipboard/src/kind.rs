@@ -87,22 +87,25 @@ fn is_link(text: &str) -> bool {
 }
 
 /// Reads a color as people copy them from design tools and style sheets: `#12ab9f`, `#fff`,
-/// `#12ab9f80`, `rgb(18, 171, 159)`, `hsl(175 80% 37%)`, `oklch(0.7 0.1 180)`. How transparent it is
-/// is left out.
-pub fn parse_color(text: &str) -> Option<Rgb> {
+/// `#12ab9f80`, `rgb(18, 171, 159)`, `hsl(175 80% 37%)`, `oklch(0.7 0.1 180)`, and all of them with an
+/// opacity.
+pub fn parse_color(text: &str) -> Option<Color> {
     let text = text.trim();
     if text.len() > 64 {
         return None;
     }
     if let Some(hex) = text.strip_prefix('#') {
-        let opaque = match hex.len() {
-            4 => hex.get(..3)?,
-            8 => hex.get(..6)?,
-            _ => hex,
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let (opaque, alpha) = match hex.len() {
+            4 => (&hex[..3], hex[3..].repeat(2)),
+            8 => (&hex[..6], hex[6..].to_owned()),
+            _ => (hex, "ff".to_owned()),
         };
-        // The last digits must be digits too.
-        let is_hex = hex.bytes().all(|byte| byte.is_ascii_hexdigit());
-        return is_hex.then(|| format!("#{opaque}").parse().ok()).flatten();
+        let rgb = format!("#{opaque}").parse().ok()?;
+        let alpha = f32::from(u8::from_str_radix(&alpha, 16).ok()?) / 255.0;
+        return Some(Color { rgb, alpha });
     }
     let (name, arguments) = text.strip_suffix(')')?.split_once('(')?;
     let name = name.trim().to_ascii_lowercase();
@@ -110,8 +113,10 @@ pub fn parse_color(text: &str) -> Option<Rgb> {
         .split([',', '/', ' '])
         .filter(|value| !value.is_empty())
         .collect();
-    let ([a, b, c] | [a, b, c, _]) = values[..] else {
-        return None;
+    let (a, b, c, alpha) = match values[..] {
+        [a, b, c] => (a, b, c, None),
+        [a, b, c, alpha] => (a, b, c, Some(alpha)),
+        _ => return None,
     };
     let number = |value: &str, whole: f64| match value.strip_suffix('%') {
         Some(percent) => percent.parse::<f64>().ok().map(|n| n / 100.0 * whole),
@@ -124,7 +129,11 @@ pub fn parse_color(text: &str) -> Option<Rgb> {
             .parse::<f64>()
             .ok()
     };
-    let color = match name.as_str() {
+    let alpha = match alpha {
+        Some(alpha) => number(alpha, 1.0).filter(|alpha| (0.0..=1.0).contains(alpha))? as f32,
+        None => 1.0,
+    };
+    let rgb = match name.as_str() {
         "rgb" | "rgba" => {
             let channel = |value| {
                 let value = number(value, 255.0)?;
@@ -147,7 +156,112 @@ pub fn parse_color(text: &str) -> Option<Rgb> {
         }
         _ => return None,
     };
-    Some(color)
+    Some(Color { rgb, alpha })
+}
+
+/// A color that may be transparent.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Color {
+    /// The color.
+    pub rgb: Rgb,
+    /// How opaque it is, from 0 to 1.
+    pub alpha: f32,
+}
+
+/// As the index has it: "#12ab9f", or "#12ab9f 0.5".
+impl From<Color> for String {
+    fn from(Color { rgb, alpha }: Color) -> Self {
+        if alpha >= 1.0 {
+            rgb.to_string()
+        } else {
+            format!("{rgb} {alpha}")
+        }
+    }
+}
+
+impl TryFrom<String> for Color {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        // The text is not in the error, which may end up in a log.
+        const WRONG: &str = "not a color";
+        let (rgb, alpha) = text.split_once(' ').unwrap_or((&text, "1"));
+        let rgb = rgb.parse().map_err(|_| WRONG)?;
+        let alpha = alpha.parse().map_err(|_| WRONG)?;
+        Ok(Self { rgb, alpha })
+    }
+}
+
+/// A way to write a color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Notation {
+    /// `#12ab9f`
+    Hex,
+    /// `rgb(18, 171, 159)`
+    Rgb,
+    /// `hsl(175, 81%, 37%)`
+    Hsl,
+}
+
+impl Notation {
+    /// Every one.
+    pub const ALL: [Self; 3] = [Self::Hex, Self::Rgb, Self::Hsl];
+
+    /// What it is called.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Rgb => "RGB",
+            Self::Hsl => "HSL",
+        }
+    }
+}
+
+impl Color {
+    /// Writes it in this way, with its opacity if it is transparent.
+    pub fn write(self, notation: Notation) -> String {
+        let Self { rgb, alpha } = self;
+        let is_opaque = alpha >= 1.0;
+        // Without "0.5000001".
+        let share = format!("{alpha:.3}");
+        let share = share.trim_end_matches('0').trim_end_matches('.');
+        let function = |name: &str, parts: String| match is_opaque {
+            true => format!("{name}({parts})"),
+            false => format!("{name}a({parts}, {share})"),
+        };
+        match notation {
+            Notation::Hex if is_opaque => rgb.to_string(),
+            Notation::Hex => format!("{rgb}{:02x}", (alpha * 255.0).round() as u8),
+            Notation::Rgb => function("rgb", format!("{}, {}, {}", rgb.r, rgb.g, rgb.b)),
+            Notation::Hsl => {
+                let (hue, saturation, lightness) = to_hsl(rgb);
+                function(
+                    "hsl",
+                    format!("{hue:.0}, {saturation:.0}%, {lightness:.0}%"),
+                )
+            }
+        }
+    }
+}
+
+/// Degrees and two percentages.
+fn to_hsl(color: Rgb) -> (f64, f64, f64) {
+    let [r, g, b] = [color.r, color.g, color.b].map(|part| f64::from(part) / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let (lightness, range) = ((max + min) / 2.0, max - min);
+    if range == 0.0 {
+        return (0.0, 0.0, lightness * 100.0);
+    }
+    let sector = if max == r {
+        ((g - b) / range).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / range + 2.0
+    } else {
+        (r - g) / range + 4.0
+    };
+    let saturation = range / (1.0 - (2.0 * lightness - 1.0).abs());
+    (sector * 60.0, saturation * 100.0, lightness * 100.0)
 }
 
 /// A percentage from 0 to 1.
@@ -190,8 +304,45 @@ mod tests {
             ("oklch(1 0 0)", 0xffffff),
             ("oklch(0% 0 0)", 0x000000),
         ] {
-            assert_eq!(parse_color(text), Some(Rgb::from_u32(color)), "{text}");
+            let rgb = parse_color(text).map(|color| color.rgb);
+            assert_eq!(rgb, Some(Rgb::from_u32(color)), "{text}");
         }
+    }
+
+    #[test]
+    fn transparent_colors_stay_transparent() {
+        let color = parse_color("rgba(17, 17, 19, 0.5)").unwrap();
+        assert_eq!(color.alpha, 0.5);
+        let written = Notation::ALL.map(|notation| color.write(notation));
+        assert_eq!(
+            written,
+            [
+                "#11111380",
+                "rgba(17, 17, 19, 0.5)",
+                "hsla(240, 6%, 7%, 0.5)"
+            ]
+        );
+        for text in [
+            "#12ab9f80",
+            "#0f08",
+            "hsl(0 100% 50% / 25%)",
+            "oklch(1 0 0 / 0)",
+        ] {
+            let color = parse_color(text).unwrap();
+            assert!(color.alpha < 0.6, "{text}");
+            let saved = serde_json::to_string(&color).unwrap();
+            assert_eq!(serde_json::from_str::<Color>(&saved).unwrap(), color);
+        }
+        // As the index had it before colors could be transparent.
+        let old: Color = serde_json::from_str("\"#008080\"").unwrap();
+        let written = Notation::ALL.map(|notation| old.write(notation));
+        assert_eq!(
+            written,
+            ["#008080", "rgb(0, 128, 128)", "hsl(180, 100%, 25%)"]
+        );
+        assert_eq!(to_hsl(Rgb::WHITE), (0.0, 0.0, 100.0));
+        assert_eq!(to_hsl(Rgb::new(255, 0, 255)).0, 300.0);
+        assert_eq!(parse_color("rgba(1, 2, 3, 7)"), None);
     }
 
     #[test]

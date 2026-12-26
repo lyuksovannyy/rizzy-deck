@@ -9,7 +9,7 @@ use deck_core::fs::write_atomic;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -90,13 +90,19 @@ impl Blobs {
             inner.dir.clone()
         };
         // The lock is not held while the disk is busy: the UI reads through it.
-        if let Some(dir) = &dir {
-            write_atomic(dir.join(&hash), data)?;
-        }
+        let written = match &dir {
+            Some(dir) => write_atomic(dir.join(&hash), data),
+            None => Ok(()),
+        };
         let mut inner = self.inner.lock();
         // The place may have changed meanwhile; then the data is kept in memory until the next
-        // change of the place writes it.
+        // change of the place writes it. Nobody else knows of the file that was just written.
         let in_memory = dir.is_none() || inner.dir != dir;
+        if let Some(dir) = dir.filter(|_| in_memory) {
+            delete(&dir.join(&hash));
+        } else {
+            written?;
+        }
         let blob = Arc::new(Blob {
             hash: hash.clone(),
             size: data.len() as u64,
@@ -158,34 +164,31 @@ impl Blobs {
         });
     }
 
-    /// Deletes these, whoever still holds them.
-    pub fn delete(&self, hashes: &[String]) {
+    /// Forgets everything but these, whoever still holds it, and deletes every other file: what was
+    /// left behind by a crash or belongs to a damaged index, too.
+    pub fn keep_only(&self, live: &HashSet<String>) {
         let mut inner = self.inner.lock();
-        for hash in hashes {
-            if let Some(blob) = inner.known.remove(hash) {
+        inner.known.retain(|hash, blob| {
+            let is_live = live.contains(hash);
+            if !is_live {
                 blob.data.lock().take();
             }
-            if let Some(dir) = &inner.dir {
-                delete(&dir.join(hash));
-            }
+            is_live
+        });
+        if let Some(dir) = &inner.dir {
+            delete_all_but(dir, |name| live.contains(name));
         }
     }
 
     /// Deletes every file that belongs to no known blob, left behind by a crash.
     pub fn delete_strays(&self) {
         let inner = self.inner.lock();
-        let Some(files) = inner.dir.as_ref().and_then(|dir| dir.read_dir().ok()) else {
-            return;
-        };
-        for file in files.flatten() {
-            let known = (file.file_name().to_str()).is_some_and(|n| inner.known.contains_key(n));
-            if !known {
-                delete(&file.path());
-            }
+        if let Some(dir) = &inner.dir {
+            delete_all_but(dir, |name| inner.known.contains_key(name));
         }
     }
 
-    /// Brings everything into memory and deletes the files.
+    /// Brings everything into memory and deletes the files, also the ones that belong to nothing.
     pub fn to_memory(&self) {
         let mut inner = self.inner.lock();
         let Some(dir) = inner.dir.take() else {
@@ -199,8 +202,8 @@ impl Blobs {
                 }
                 Err(error) => log::warn!("content of the clipboard history is gone: {error}"),
             }
-            delete(&file);
         }
+        delete_all_but(&dir, |_| false);
     }
 
     /// Writes everything to files in `dir`. After an error everything is in memory as before.
@@ -219,6 +222,15 @@ impl Blobs {
         }
         inner.dir = Some(dir.to_owned());
         Ok(())
+    }
+}
+
+/// Deletes the files in a directory whose names are not wanted.
+fn delete_all_but(dir: &Path, is_wanted: impl Fn(&str) -> bool) {
+    for file in dir.read_dir().into_iter().flatten().flatten() {
+        if !file.file_name().to_str().is_some_and(&is_wanted) {
+            delete(&file.path());
+        }
     }
 }
 
@@ -289,6 +301,23 @@ mod tests {
     }
 
     #[test]
+    fn nothing_stays_on_disk_when_the_place_changes_during_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..40 {
+            let blobs = Blobs::new(Some(dir.path().into()));
+            let content = data(&format!("{round}").repeat(1_000_000));
+            std::thread::scope(|scope| {
+                let put = scope.spawn(|| blobs.put(&content).unwrap());
+                std::thread::sleep(std::time::Duration::from_micros(200 * round));
+                blobs.to_memory();
+                let blob = put.join().unwrap();
+                assert_eq!(blobs.read(&blob).unwrap(), content);
+            });
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0, "round {round}");
+        }
+    }
+
+    #[test]
     fn strays_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("stray"), "x").unwrap();
@@ -297,5 +326,11 @@ mod tests {
         blobs.delete_strays();
         assert!(!dir.path().join("stray").exists());
         assert!(blobs.file(&kept).unwrap().exists());
+
+        std::fs::write(dir.path().join("stray"), "x").unwrap();
+        let gone = blobs.put(&data("gone")).unwrap();
+        blobs.keep_only(&HashSet::from([kept.hash().to_owned()]));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        assert!(blobs.read(&gone).is_err());
     }
 }

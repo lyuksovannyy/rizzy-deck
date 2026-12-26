@@ -4,7 +4,7 @@
 //! starts. It refuses to run without `RIZZY_DECK_CLIPBOARD_TEST=1`, which that script sets.
 //!
 //! It starts itself as other applications: `hold <what>` copies and stays the owner, `paste` prints
-//! what it gets.
+//! what it gets. `lost` waits until the compositor or the X server is gone and says so.
 
 use deck_clipboard::backend::{self, Backend};
 use deck_clipboard::content::{Content, HTML, PNG, TEXT, URIS, uris_of};
@@ -25,6 +25,7 @@ fn main() -> Outcome {
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["hold", what] => return hold(what),
         ["paste"] => return paste(),
+        ["lost"] => return lost(),
         _ => {}
     }
     let dir = std::env::temp_dir().join(format!("rizzy-deck-session-{}", std::process::id()));
@@ -60,6 +61,7 @@ fn content(what: &str) -> Content {
         "rich" => Content::text("bold").with(HTML, *b"<b>bold</b>"),
         "long" => Content::text(long()),
         "image" => Content::new().with(PNG, image()),
+        "huge" => Content::new().with(PNG, vec![7; 70_000_000]),
         "files" => Content::new().with(URIS, uris_of(&["/tmp/a b"]).into_bytes()),
         _ => Content::text("hunter2"),
     }
@@ -67,10 +69,10 @@ fn content(what: &str) -> Content {
 
 fn hold(what: &str) -> Outcome {
     let backend = backend::open()?;
-    backend.set(&content(what), what == "secret")?;
+    let put = backend.set(&content(what), what == "secret")?;
     println!("ready");
     let until = Instant::now() + Duration::from_secs(20);
-    while backend.is_ours() && Instant::now() < until {
+    while backend.has(put) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
@@ -81,6 +83,22 @@ fn paste() -> Outcome {
     for format in current.content.formats() {
         println!("{} {}", format.data.len(), format.mime);
     }
+    Ok(())
+}
+
+fn lost() -> Outcome {
+    let dir = tempfile::tempdir()?;
+    let (engine, _) = Engine::open(Options::new(dir.path(), Config::default()))?;
+    let events = engine.subscribe();
+    engine.attach(backend::open()?.into())?;
+    println!("watching");
+    while !matches!(
+        events.recv_timeout(Duration::from_secs(20))?,
+        Event::Lost(_)
+    ) {}
+    println!("lost; again: {}", backend::open().is_ok());
+    engine.stop();
+    println!("stopped");
     Ok(())
 }
 
@@ -156,8 +174,8 @@ fn check(engine: &Engine, ours: &dyn Backend) -> Outcome {
     let entries = engine.snapshot().tabs[0].entries.clone();
     for (entry, (what, _)) in entries.iter().rev().zip(kinds) {
         let content = engine.content_of(entry)?;
-        ours.set(&content, false)?;
-        expect(&format!("{what}: put back"), ours.is_ours())?;
+        let put = ours.set(&content, false)?;
+        expect(&format!("{what}: put back"), ours.has(put))?;
         let since = Instant::now();
         let pasted = pasted()?;
         let complete = (content.formats().iter())
@@ -172,15 +190,26 @@ fn check(engine: &Engine, ours: &dyn Backend) -> Outcome {
     holders.push(copy("rich")?);
     news(1000);
     let old = ours.current()?;
-    expect("restore: saved", old.content.get(TEXT).is_some())?;
-    ours.set(&Content::text("passing"), true)?;
-    ours.set(&old.content, old.sensitive)?;
+    let is_whole = old.is_whole() && old.content.get(TEXT).is_some();
+    expect("restore: saved", is_whole)?;
+    let passing = ours.set(&Content::text("passing"), true)?;
+    let back = ours.set(&old.content, old.sensitive)?;
+    expect(
+        "restore: the puts are told apart",
+        !ours.has(passing) && ours.has(back),
+    )?;
     let restored = pasted()?;
     let is_back = restored.contains("4 text/plain") && restored.contains("11 text/html");
     expect("restore: the old formats are back", is_back)?;
     holders.push(copy("text")?);
     news(1000);
-    expect("another copy: no longer ours", !ours.is_ours())?;
+    expect("another copy: no longer ours", !ours.has(back))?;
+    // Too much to keep a copy of, so it cannot be put back.
+    holders.push(copy("huge")?);
+    news(1000);
+    let huge = ours.current()?;
+    let is_told = !huge.is_whole() && huge.content.get(PNG).is_none();
+    expect("a huge image: known not to be whole", is_told)?;
     for mut holder in holders {
         let _ = holder.kill();
         holder.wait()?;

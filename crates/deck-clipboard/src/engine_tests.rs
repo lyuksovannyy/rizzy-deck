@@ -1,6 +1,8 @@
 use super::*;
 use crate::backend::fake::Fake;
 use crate::content::PNG;
+use crate::history::HISTORY;
+use crate::ignore::SourceApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::TempDir;
 
@@ -9,7 +11,7 @@ struct Setup {
     fake: Fake,
     engine: Engine,
     time: Arc<AtomicU64>,
-    focused: Arc<Mutex<Option<SourceApp>>>,
+    focused: Arc<Mutex<Focus>>,
 }
 
 impl Setup {
@@ -19,7 +21,7 @@ impl Setup {
 
     fn at(dir: TempDir, config: Config) -> Self {
         let time = Arc::new(AtomicU64::new(1_000_000));
-        let focused = Arc::new(Mutex::new(None));
+        let focused = Arc::new(Mutex::new(Focus::default()));
         let options = Options {
             clock: {
                 let time = time.clone();
@@ -170,7 +172,7 @@ fn ignored_applications_are_not_read() {
         name: name.into(),
         ids: vec![id.into()],
     };
-    *setup.focused.lock() = Some(app("KeePassXC", "org.keepassxc.KeePassXC"));
+    *setup.focused.lock() = app("KeePassXC", "org.keepassxc.KeePassXC").into();
     setup.copy("hunter2");
     assert_eq!(setup.fake.asked(), [""; 0]);
 
@@ -178,7 +180,7 @@ fn ignored_applications_are_not_read() {
     let owner = Some(app("Editor", "editor"));
     let text = Content::text("a line");
     setup.fake.copy_as(text, false, owner, Selection::Clipboard);
-    *setup.focused.lock() = Some(app("Firefox", "firefox"));
+    *setup.focused.lock() = app("Firefox", "firefox").into();
     setup.copy("a page");
     let list = setup.list();
     assert_eq!(setup.texts(), ["a page", "a line"]);
@@ -332,10 +334,10 @@ fn clearing_deletes_the_files_even_while_a_view_shows_them() {
     let pinned = setup.list()[0].id;
     setup.engine.set_pinned(&[pinned], true);
     let shown = setup.engine.snapshot();
-    setup.engine.clear(None, false);
+    setup.engine.clear(None, false).unwrap();
     assert_eq!(setup.files().len(), 2, "the pinned image and its thumbnail");
     assert!(setup.engine.content(pinned).is_ok());
-    setup.engine.clear(None, true);
+    setup.engine.clear(None, true).unwrap();
     assert_eq!(setup.files(), [""; 0]);
     assert!(
         !std::fs::read_to_string(setup.index())
@@ -588,4 +590,151 @@ fn a_clipboard_that_goes_away_is_reported() {
     setup.fake.lose();
     assert!(events.drain().any(|event| matches!(event, Event::Lost(_))));
     assert_eq!(setup.engine.status().backend, None);
+}
+
+fn app(name: &str) -> SourceApp {
+    SourceApp {
+        name: name.into(),
+        ids: vec![name.to_lowercase()],
+    }
+}
+
+#[test]
+fn an_entry_is_from_where_it_was_copied_and_not_from_where_it_was_read() {
+    let setup = Setup::new(Config::default());
+    // The user goes on to another window before the application hands the text over.
+    let go_to = |name: &str| {
+        let (focused, focus) = (setup.focused.clone(), Focus::from(app(name)));
+        move || *focused.lock() = focus
+    };
+    go_to("KeePassXC")();
+    setup.fake.read_late(go_to("Firefox"));
+    setup.copy("hunter2");
+    assert_eq!(setup.texts(), [""; 0]);
+    setup.fake.read_late(go_to("KeePassXC"));
+    setup.copy("a page");
+    assert_eq!(setup.list()[0].app.as_deref(), Some("Firefox"));
+
+    // It minimized itself when it had copied.
+    *setup.focused.lock() = Focus {
+        app: Some(app("Firefox")),
+        before: vec![app("KeePassXC")],
+    };
+    setup.copy("hunter2");
+    assert_eq!(setup.texts(), ["a page"]);
+    assert_eq!(setup.fake.asked().len(), 1);
+}
+
+#[test]
+fn a_plain_copy_does_not_take_the_formatting_away() {
+    let setup = Setup::new(Config::default());
+    let rich = Content::text("hello").with(HTML, *b"<b>hello</b>");
+    setup.fake.copy(rich.clone());
+    let id = setup.list()[0].id;
+    for pinned in [true, false] {
+        setup.engine.set_pinned(&[id], pinned);
+        setup.copy("hello");
+        setup.engine.flush();
+        assert_eq!(setup.engine.content(id).unwrap(), rich);
+    }
+    // A format that the new copy has is the one of the new copy.
+    let newer = Content::text("hello").with(HTML, *b"<i>hello</i>");
+    setup.fake.copy(newer.clone());
+    assert_eq!(setup.engine.content(id).unwrap(), newer);
+}
+
+/// Whether the text is in any file of the history.
+fn is_on_disk(dir: &Path, text: &str) -> bool {
+    dir.read_dir().unwrap().flatten().any(|file| {
+        let path = file.path();
+        if path.is_dir() {
+            return is_on_disk(&path, text);
+        }
+        let data = std::fs::read(path).unwrap();
+        data.windows(text.len()).any(|part| part == text.as_bytes())
+    })
+}
+
+/// A folder with a secret in an index that is damaged and in a file that belongs to it.
+fn damaged() -> TempDir {
+    let setup = Setup::new(Config::default());
+    setup.copy("hunter2");
+    setup.copy(&"a long text with hunter2 in it\n".repeat(1000));
+    let index = setup.index();
+    let Setup { dir, engine, .. } = setup;
+    drop(engine);
+    let good = std::fs::read_to_string(&index).unwrap();
+    std::fs::write(&index, &good[..good.len() - 20]).unwrap();
+    // A crash while it was saved left this.
+    let temporary = dir.path().join("clipboard/.rizzy-deck-abc.tmp");
+    std::fs::write(temporary, "hunter2").unwrap();
+    dir
+}
+
+#[test]
+fn clearing_and_the_memory_mode_leave_nothing_of_a_damaged_history() {
+    let options = |dir: &TempDir, in_memory| {
+        let config = Config {
+            in_memory,
+            ..Config::default()
+        };
+        Options::new(dir.path().join("clipboard"), config)
+    };
+    let dir = damaged();
+    let (engine, aside) = Engine::open(options(&dir, false)).unwrap();
+    assert!(aside.is_some() && engine.has_damaged_index());
+    assert!(is_on_disk(dir.path(), "hunter2"));
+    engine.clear(Some(HISTORY), false).unwrap();
+    assert!(!engine.has_damaged_index());
+    assert!(!is_on_disk(dir.path(), "hunter2"));
+
+    let dir = damaged();
+    let (engine, _) = Engine::open(options(&dir, false)).unwrap();
+    engine.configure(options(&dir, true).config).unwrap();
+    assert!(!is_on_disk(dir.path(), "hunter2"));
+
+    let dir = damaged();
+    let (_engine, aside) = Engine::open(options(&dir, true)).unwrap();
+    assert_eq!(aside, None, "it is gone");
+    assert!(!is_on_disk(dir.path(), "hunter2"));
+}
+
+#[test]
+fn what_is_wrong_with_an_index_is_said_without_its_texts() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index.json");
+    for broken in [
+        r#"{"version": 1, "history": {"next": 1, "tabs": "hunter2"}}"#,
+        r#"{"version": "hunter2"}"#,
+        "hunter2",
+    ] {
+        std::fs::write(&index, broken).unwrap();
+        let options = Options::new(dir.path(), Config::default());
+        let (_, aside) = Engine::open(options).unwrap();
+        let reason = aside.unwrap().reason;
+        assert!(reason.contains("line 1"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+    }
+}
+
+#[test]
+fn what_was_cleared_does_not_come_back_with_an_undo() {
+    let setup = Setup::new(Config::default());
+    setup.copy("a");
+    setup.copy("b");
+    let removed = setup.engine.remove(&[setup.list()[0].id]);
+    setup.engine.clear(None, true).unwrap();
+    setup.engine.restore(removed);
+    assert_eq!(setup.texts(), [""; 0]);
+}
+
+#[test]
+fn a_backend_can_be_replaced_after_it_was_lost() {
+    let setup = Setup::new(Config::default());
+    setup.fake.lose();
+    setup.copy("unseen");
+    let other = Fake::new();
+    setup.engine.attach(Arc::new(other.clone())).unwrap();
+    other.copy(Content::text("seen"));
+    assert_eq!(setup.texts(), ["seen"]);
 }

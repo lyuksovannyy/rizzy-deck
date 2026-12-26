@@ -4,13 +4,16 @@
 //! four times a second, as every clipboard manager there does. That costs next to nothing: the count
 //! comes without the content.
 //!
+//! The formats of single programs are kept as they are when the pasteboard is read to be put back,
+//! under the prefix [`RAW`]. Several items that are no files cannot be put back.
+//!
 //! From macOS 15.4 on, the system may ask the user before a program reads what another one copied.
 //! If the user refused for good, [`MacOs::open`] says where to allow it.
 
-use super::{Backend, Current, Offer, Received, Selection, Sink, USUAL_PASTE, Unread};
+use super::{Backend, Current, Offer, PutId, Received, Selection, Sink, USUAL_PASTE, Unread};
 use crate::content::{Content, HTML, PNG, RTF, TEXT, URIS, decode_text, uris_of};
 use crate::error::{ClipboardError, Result};
-use crate::ignore::SourceApp;
+use crate::ignore::{Focus, SourceApp};
 use deck_core::platform::PlatformError;
 use flume::{Receiver, Sender};
 use objc2::rc::{Retained, autoreleasepool};
@@ -51,6 +54,60 @@ const TYPES: [(&str, &str); 6] = [
     ("public.jpeg", "image/jpeg"),
     ("public.tiff", "image/tiff"),
 ];
+
+/// In front of a type that has no MIME type here.
+const RAW: &str = "x-pasteboard-type/";
+
+/// Whether this is a type identifier, which is the only thing that an item takes. The others are old
+/// names that macOS adds for the same data, and the ones that it makes up for them ("dyn.").
+fn is_identifier(name: &str) -> bool {
+    let is_allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    name.contains('.') && name.chars().all(is_allowed) && !name.starts_with("dyn.")
+}
+
+fn read_raw(pasteboard: &NSPasteboard, native: &str, limit: usize) -> Result<Vec<u8>, Unread> {
+    let data = pasteboard.dataForType(&NSString::from_str(native));
+    let data = data.ok_or(Unread::Failed)?.to_vec();
+    match data.len() > limit {
+        true => Err(Unread::TooLarge),
+        false => Ok(data),
+    }
+}
+
+/// Everything that is on the pasteboard, to put it back later.
+fn read_all(pasteboard: &NSPasteboard) -> Current {
+    let types = types_of(pasteboard);
+    let mut current = Current {
+        sensitive: is_sensitive(&types),
+        ..Current::default()
+    };
+    let has_files = types.iter().any(|name| name == FILE_URL);
+    for native in &types {
+        if SENSITIVE.contains(&native.as_str()) {
+            continue;
+        }
+        let left = super::MAX_SAVED - current.content.size().min(super::MAX_SAVED);
+        let (name, data) = match mime_of(native) {
+            Some(mime) if current.content.get(mime).is_some() => continue,
+            Some(mime) => (mime.to_owned(), read(pasteboard, mime, left)),
+            // What the Finder adds to its files is about how they look there.
+            None if has_files || !is_identifier(native) => continue,
+            None => (format!("{RAW}{native}"), read_raw(pasteboard, native, left)),
+        };
+        match data {
+            Ok(data) => current.content.set(name, data),
+            Err(_) => current.unread.push(name),
+        }
+    }
+    let items = pasteboard.pasteboardItems().map_or(0, |items| items.len());
+    if !has_files && items > 1 {
+        current.unread.push("the items after the first".to_owned());
+    }
+    if current.content.is_empty() && !types.is_empty() {
+        current.unread.push(types[0].clone());
+    }
+    current
+}
 
 fn mime_of(name: &str) -> Option<&'static str> {
     if name == FILE_URL {
@@ -170,7 +227,7 @@ impl Backend for MacOs {
         Ok(())
     }
 
-    fn set(&self, content: &Content, passing: bool) -> Result<()> {
+    fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
         let is_set = with_pasteboard(|pasteboard| {
             let count = pasteboard.clearContents();
             // The watcher may look before the content is there.
@@ -187,8 +244,9 @@ impl Backend for MacOs {
                 items.push(NSPasteboardItem::new());
             }
             for format in content.formats() {
-                let native = TYPES.iter().find(|(_, mime)| *mime == format.mime);
-                if let Some((native, _)) = native {
+                let known = TYPES.iter().find(|(_, mime)| *mime == format.mime);
+                let known = known.map(|(native, _)| *native);
+                if let Some(native) = known.or_else(|| format.mime.strip_prefix(RAW)) {
                     let data = NSData::with_bytes(&format.data);
                     items[0].setData_forType(&data, &NSString::from_str(native));
                 }
@@ -200,42 +258,32 @@ impl Backend for MacOs {
                 }
             }
             if content.is_empty() {
-                return true;
+                return Some(count);
             }
             let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
                 .into_iter()
                 .map(ProtocolObject::from_retained)
                 .collect();
             let is_set = pasteboard.writeObjects(&NSArray::from_retained_slice(&items));
-            self.ours.store(pasteboard.changeCount(), Ordering::Relaxed);
-            is_set
+            let count = pasteboard.changeCount();
+            self.ours.store(count, Ordering::Relaxed);
+            is_set.then_some(count)
         });
-        if !is_set {
-            return Err(ClipboardError::Service(
+        match is_set {
+            Some(count) => Ok(PutId(count.cast_unsigned() as u64)),
+            None => Err(ClipboardError::Service(
                 "macOS refused to fill the pasteboard".to_owned(),
-            ));
+            )),
         }
-        Ok(())
     }
 
     fn current(&self) -> Result<Current> {
-        Ok(with_pasteboard(|pasteboard| {
-            let types = types_of(pasteboard);
-            let mut content = Content::new();
-            for mime in mimes(&types) {
-                if let Ok(data) = read(pasteboard, &mime, super::MAX_SAVED) {
-                    content.set(mime, data);
-                }
-            }
-            Current {
-                content,
-                sensitive: is_sensitive(&types),
-            }
-        }))
+        Ok(with_pasteboard(read_all))
     }
 
-    fn is_ours(&self) -> bool {
-        with_pasteboard(|pasteboard| pasteboard.changeCount()) == self.ours.load(Ordering::Relaxed)
+    fn has(&self, put: PutId) -> bool {
+        let count = with_pasteboard(|pasteboard| pasteboard.changeCount());
+        count.cast_unsigned() as u64 == put.0
     }
 
     fn wait_until_read(&self, since: Instant, timeout: Duration) -> bool {
@@ -246,10 +294,8 @@ impl Backend for MacOs {
     fn stop(&self) {
         let _ = self.stop.try_send(());
         let thread = self.thread.lock().take();
-        if let Some(thread) = thread
-            && thread.join().is_err()
-        {
-            log::error!("the thread of the clipboard panicked");
+        if let Some(thread) = thread {
+            super::join(thread);
         }
     }
 }
@@ -283,6 +329,7 @@ impl Watcher {
     }
 
     fn read(&self, count: isize) {
+        let focus = self.sink.focus();
         let (types, source) = with_pasteboard(|pasteboard| {
             let types = types_of(pasteboard);
             let source = pasteboard.dataForType(&NSString::from_str(SOURCE));
@@ -292,11 +339,14 @@ impl Watcher {
             selection: Selection::Clipboard,
             types: mimes(&types),
             sensitive: is_sensitive(&types),
-            app: source.filter(|id| !id.is_empty()).map(|id| SourceApp {
+            source: match source.filter(|id| !id.is_empty()) {
                 // "com.apple.Safari" is "Safari" to people.
-                name: id.rsplit('.').next().unwrap_or(&id).to_owned(),
-                ids: vec![id],
-            }),
+                Some(id) => Focus::from(SourceApp {
+                    name: id.rsplit('.').next().unwrap_or(&id).to_owned(),
+                    ids: vec![id],
+                }),
+                None => focus,
+            },
         };
         let wants = self.sink.offered(&offer);
         if wants.is_empty() {
@@ -330,5 +380,8 @@ mod tests {
         assert_eq!(mimes(&types), [TEXT, RTF]);
         assert!(!is_sensitive(&types));
         assert!(is_sensitive(&[SENSITIVE[0].to_owned()]));
+        assert!(is_identifier("com.example.other"));
+        assert!(!is_identifier("NSStringPboardType"));
+        assert!(!is_identifier("Apple HTML pasteboard type"));
     }
 }

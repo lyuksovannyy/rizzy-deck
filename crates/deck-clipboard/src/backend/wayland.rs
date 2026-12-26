@@ -12,9 +12,10 @@
 //! once and cannot watch, or bring an event loop of their own.
 
 use super::pipes::{self, Waker, Woken};
-use super::{Backend, Current, MAX_SAVED, Offer, Received, Selection, Sink, Unread};
-use crate::content::{Content, KDE_SECRET};
+use super::{Backend, Current, MAX_SAVED, Offer, PutId, Received, Selection, Sink, Unread};
+use crate::content::{Content, KDE_SECRET, is_transfer};
 use crate::error::{ClipboardError, Result};
+use crate::ignore::Focus;
 use deck_core::platform::PlatformError;
 use flume::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
@@ -40,6 +41,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long it may take for one type when somebody waits for it.
 const QUICK_READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// The same for all types together.
+const CURRENT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The primary selection changes with every letter while text is being selected. It is read when it
 /// has been the same for this long.
@@ -59,14 +62,26 @@ struct Shared {
     read: Condvar,
 }
 
-#[derive(Default)]
 struct Clipboard {
     /// What is on each clipboard now.
     offers: [Option<Announced>; 2],
     /// What was put on the clipboard here, while it is there.
     ours: Option<(ObjectId, Served)>,
+    /// Which one that is.
+    put: PutId,
     /// When an application last read it.
     read_at: Option<Instant>,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self {
+            offers: [None, None],
+            ours: None,
+            put: PutId(0),
+            read_at: None,
+        }
+    }
 }
 
 /// Something that was copied, with its types.
@@ -74,6 +89,8 @@ struct Clipboard {
 struct Announced {
     offer: Arc<Handle>,
     types: Arc<Vec<String>>,
+    /// Where the user was at that moment.
+    source: Focus,
 }
 
 /// An offer, which is destroyed when nobody needs it any more.
@@ -149,6 +166,8 @@ struct State {
     announced: HashMap<ObjectId, (Handle, Vec<String>)>,
     /// Reads what applications copied.
     reader: Sender<(Selection, Option<Announced>)>,
+    /// Is told about them, from the first [`Order::Watch`] on.
+    sink: Option<Arc<dyn Sink>>,
     /// The compositor took the device away.
     finished: bool,
 }
@@ -172,6 +191,11 @@ impl State {
         let announced = announced.map(|(offer, types)| Announced {
             offer: Arc::new(offer),
             types: Arc::new(types),
+            source: self
+                .sink
+                .as_ref()
+                .map(|sink| sink.focus())
+                .unwrap_or_default(),
         });
         self.shared.clipboard.lock().offers[selection.index()] = announced.clone();
         let is_ours = |announced: &Announced| {
@@ -343,7 +367,7 @@ fn bind(globals: &GlobalList, qh: &QueueHandle<State>) -> Result<(Device, &'stat
 
 /// What the callers want from the thread at the compositor.
 enum Order {
-    Set(Served, Sender<()>),
+    Set(Served, Sender<PutId>),
     Watch(Arc<dyn Sink>),
     Stop,
 }
@@ -371,6 +395,7 @@ impl Wayland {
             shared: shared.clone(),
             announced: HashMap::new(),
             reader,
+            sink: None,
             finished: false,
         };
         // The current clipboard is announced right away. It was copied before, so it is not news.
@@ -425,7 +450,7 @@ impl Backend for Wayland {
         self.has_primary
     }
 
-    fn set(&self, content: &Content, passing: bool) -> Result<()> {
+    fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
         let mut content = content.offered();
         if passing {
             content.set(KDE_SECRET, *b"secret");
@@ -449,27 +474,34 @@ impl Backend for Wayland {
             let mut content = Content::clone(&content);
             content.remove(&own_type());
             let sensitive = content.get(KDE_SECRET).is_some();
-            return Ok(Current { content, sensitive });
+            return Ok(Current {
+                content,
+                sensitive,
+                unread: Vec::new(),
+            });
         }
         let Some(offer) = offer else {
             return Ok(Current::default());
         };
-        let mut content = Content::new();
-        for mime in offer.types.iter() {
-            let left = MAX_SAVED - content.size();
-            let until = Instant::now() + QUICK_READ_TIMEOUT;
-            if let Ok(data) = offer.read(&self.connection, mime, left, until) {
-                content.set(mime.clone(), data);
+        let mut current = Current {
+            sensitive: offer.is_sensitive(),
+            ..Current::default()
+        };
+        let end = Instant::now() + CURRENT_TIMEOUT;
+        for mime in offer.types.iter().filter(|mime| !is_transfer(mime)) {
+            let left = MAX_SAVED - current.content.size();
+            let until = end.min(Instant::now() + QUICK_READ_TIMEOUT);
+            match offer.read(&self.connection, mime, left, until) {
+                Ok(data) => current.content.set(mime.clone(), data),
+                Err(_) => current.unread.push(mime.clone()),
             }
         }
-        Ok(Current {
-            content,
-            sensitive: offer.is_sensitive(),
-        })
+        Ok(current)
     }
 
-    fn is_ours(&self) -> bool {
-        self.shared.clipboard.lock().ours.is_some()
+    fn has(&self, put: PutId) -> bool {
+        let clipboard = self.shared.clipboard.lock();
+        clipboard.ours.is_some() && clipboard.put == put
     }
 
     fn wait_until_read(&self, since: Instant, timeout: Duration) -> bool {
@@ -485,10 +517,8 @@ impl Backend for Wayland {
     fn stop(&self) {
         let _ = self.order(Order::Stop);
         let thread = self.thread.lock().take();
-        if let Some(thread) = thread
-            && thread.join().is_err()
-        {
-            log::error!("the thread of the clipboard panicked");
+        if let Some(thread) = thread {
+            super::join(thread);
         }
     }
 }
@@ -513,17 +543,16 @@ struct Compositor {
 
 impl Compositor {
     fn run(mut self) {
-        let mut sink: Option<Arc<dyn Sink>> = None;
-        let ended = self.serve(&mut sink);
+        let ended = self.serve();
         // Nothing here is on the clipboard any more once the connection is gone.
         self.state.shared.clipboard.lock().ours = None;
-        if let (Err(error), Some(sink)) = (ended, sink) {
+        if let (Err(error), Some(sink)) = (ended, self.state.sink.take()) {
             sink.lost(error);
         }
     }
 
     /// Handles events and orders until it is told to stop or the connection breaks.
-    fn serve(&mut self, sink: &mut Option<Arc<dyn Sink>>) -> Result<()> {
+    fn serve(&mut self) -> Result<()> {
         loop {
             self.queue
                 .dispatch_pending(&mut self.state)
@@ -532,13 +561,13 @@ impl Compositor {
             while let Ok(order) = self.ordered.try_recv() {
                 match order {
                     Order::Set(content, done) => {
-                        self.set(content);
+                        let put = self.set(content);
                         // An error of the compositor shows here.
                         self.queue.roundtrip(&mut self.state).map_err(error)?;
-                        let _ = done.send(());
+                        let _ = done.send(put);
                     }
                     Order::Watch(new) => {
-                        *sink = Some(new.clone());
+                        self.state.sink = Some(new.clone());
                         let reader = Reader {
                             connection: self.connection.clone(),
                             shared: self.state.shared.clone(),
@@ -574,7 +603,7 @@ impl Compositor {
         }
     }
 
-    fn set(&mut self, content: Served) {
+    fn set(&mut self, content: Served) -> PutId {
         let qh = self.queue.handle();
         let types = content.formats().iter().map(|format| format.mime.clone());
         // The source that was there is cancelled after this one is on the clipboard.
@@ -601,6 +630,8 @@ impl Compositor {
         let mut clipboard = self.state.shared.clipboard.lock();
         clipboard.ours = id.map(|id| (id, content));
         clipboard.read_at = None;
+        clipboard.put.0 += 1;
+        clipboard.put
     }
 }
 
@@ -650,7 +681,7 @@ impl Reader {
             selection,
             types: announced.types.to_vec(),
             sensitive: announced.is_sensitive(),
-            app: None,
+            source: announced.source.clone(),
         };
         let wants = self.sink.offered(&offer);
         if wants.is_empty() {

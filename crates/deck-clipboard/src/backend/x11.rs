@@ -8,9 +8,10 @@
 //! slow application. The other owns the clipboard and must answer meanwhile.
 
 use super::pipes::{self, Waker, Woken};
-use super::{Backend, Current, MAX_SAVED, Offer, Received, Selection, Sink, Unread};
-use crate::content::{Content, KDE_SECRET};
+use super::{Backend, Current, MAX_SAVED, Offer, PutId, Received, Selection, Sink, Unread};
+use crate::content::{Content, KDE_SECRET, is_transfer};
 use crate::error::{ClipboardError, Result};
+use crate::ignore::Focus;
 use deck_core::platform::PlatformError;
 use flume::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
@@ -47,6 +48,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long it may take for one target when somebody waits for it.
 const QUICK_READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// The same for all targets together.
+const CURRENT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long the primary selection has to stay the same before it is read; it changes while text is
 /// being selected.
@@ -65,7 +68,15 @@ struct Client {
     window: Window,
     atoms: Atoms,
     /// Events that came while something else was waited for.
-    pending: VecDeque<Event>,
+    pending: VecDeque<Noticed>,
+    /// Knows where the user is when something is copied.
+    sink: Option<Arc<dyn Sink>>,
+}
+
+/// An event, and where the user was when it came, if it says that something was copied.
+struct Noticed {
+    event: Event,
+    source: Focus,
 }
 
 impl Client {
@@ -100,6 +111,7 @@ impl Client {
             window,
             atoms,
             pending: VecDeque::new(),
+            sink: None,
         })
     }
 
@@ -111,11 +123,20 @@ impl Client {
     }
 
     /// The next event that is there already.
-    fn poll(&mut self) -> Result<Option<Event>> {
-        match self.pending.pop_front() {
-            Some(event) => Ok(Some(event)),
-            None => self.connection.poll_for_event().map_err(error),
+    fn poll(&mut self) -> Result<Option<Noticed>> {
+        if let Some(noticed) = self.pending.pop_front() {
+            return Ok(Some(noticed));
         }
+        let event = self.connection.poll_for_event().map_err(error)?;
+        Ok(event.map(|event| self.notice(event)))
+    }
+
+    fn notice(&self, event: Event) -> Noticed {
+        let source = match (&event, &self.sink) {
+            (Event::XfixesSelectionNotify(_), Some(sink)) => sink.focus(),
+            _ => Focus::default(),
+        };
+        Noticed { event, source }
     }
 
     /// Waits for the event that `find` takes, and keeps the others for later.
@@ -129,7 +150,8 @@ impl Client {
                 if let Some(found) = find(&event) {
                     return Ok(Some(found));
                 }
-                self.pending.push_back(event);
+                let noticed = self.notice(event);
+                self.pending.push_back(noticed);
             }
             let [ready] = pipes::wait([self.connection.stream()], Some(until))
                 .map_err(|error| ClipboardError::os("waiting for the X server", error))?;
@@ -169,7 +191,7 @@ impl Client {
         // Deleting the property is what asks for the first piece, so the events from before it are
         // about the property that said INCR.
         self.pending
-            .retain(|event| !matches!(event, Event::PropertyNotify(_)));
+            .retain(|noticed| !matches!(noticed.event, Event::PropertyNotify(_)));
         let (kind, data) = self.take_property()?;
         if kind != self.atoms.INCR {
             return Ok(match data.len() > limit {
@@ -237,18 +259,16 @@ impl Client {
         Ok(targets)
     }
 
+    /// The window that has a selection.
+    fn owner(&self, selection: Atom) -> Result<Window> {
+        let owner = self.connection.get_selection_owner(selection);
+        Ok(owner.map_err(error)?.reply().map_err(error)?.owner)
+    }
+
     /// Whether the owner marked the content as a secret.
     fn is_sensitive(targets: &[(Atom, String)]) -> bool {
         targets.iter().any(|(_, name)| name == KDE_SECRET)
     }
-}
-
-/// Targets that are about the transfer and not content.
-fn is_content(name: &str) -> bool {
-    !matches!(
-        name,
-        "TARGETS" | "MULTIPLE" | "TIMESTAMP" | "SAVE_TARGETS" | "DELETE" | "INSERT_SELECTION"
-    )
 }
 
 /// What the callers share with the thread that owns the clipboard.
@@ -261,6 +281,8 @@ struct Shared {
 #[derive(Default)]
 struct Clipboard {
     ours: Option<Arc<Content>>,
+    /// Counts what was put there.
+    puts: u64,
     read_at: Option<Instant>,
 }
 
@@ -275,16 +297,14 @@ impl Worker {
     fn stop(self) {
         let _ = self.stop.send(());
         self.waker.wake();
-        if self.thread.join().is_err() {
-            log::error!("a thread of the clipboard panicked");
-        }
+        super::join(self.thread);
     }
 }
 
 /// The clipboard of an X11 session.
 pub(super) struct X11 {
     shared: Arc<Shared>,
-    puts: Sender<(Arc<Content>, Sender<Result<()>>)>,
+    puts: Sender<(Arc<Content>, Sender<Result<PutId>>)>,
     owner: Mutex<Option<Worker>>,
     watcher: Mutex<Option<Worker>>,
     owner_window: Window,
@@ -355,7 +375,8 @@ impl Backend for X11 {
     }
 
     fn watch(&self, sink: Arc<dyn Sink>) -> Result<()> {
-        let client = Client::open()?;
+        let mut client = Client::open()?;
+        client.sink = Some(sink.clone());
         let connection = &client.connection;
         connection
             .xfixes_query_version(5, 0)
@@ -393,7 +414,7 @@ impl Backend for X11 {
         Ok(())
     }
 
-    fn set(&self, content: &Content, passing: bool) -> Result<()> {
+    fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
         let mut content = content.offered();
         if passing {
             content.set(KDE_SECRET, *b"secret");
@@ -414,27 +435,44 @@ impl Backend for X11 {
         if let Some(content) = self.shared.clipboard.lock().ours.clone() {
             let sensitive = content.get(KDE_SECRET).is_some();
             let content = Content::clone(&content);
-            return Ok(Current { content, sensitive });
+            return Ok(Current {
+                content,
+                sensitive,
+                unread: Vec::new(),
+            });
         }
         let mut client = Client::open()?;
         let clipboard = client.atoms.CLIPBOARD;
+        if client.owner(clipboard)? == NONE {
+            return Ok(Current::default());
+        }
+        let end = Instant::now() + CURRENT_TIMEOUT;
         let targets = client.targets(clipboard, Instant::now() + QUICK_READ_TIMEOUT)?;
-        let sensitive = Client::is_sensitive(&targets);
-        let mut content = Content::new();
+        let mut current = Current {
+            sensitive: Client::is_sensitive(&targets),
+            ..Current::default()
+        };
+        if targets.is_empty() {
+            // There is something, and its owner does not say what.
+            current.unread.push("TARGETS".to_owned());
+        }
         for (atom, name) in targets {
-            let left = MAX_SAVED - content.size();
-            let until = Instant::now() + QUICK_READ_TIMEOUT;
-            if is_content(&name)
-                && let Ok(data) = client.convert(clipboard, atom, left, until)?
-            {
-                content.set(name, data);
+            if is_transfer(&name) {
+                continue;
+            }
+            let left = MAX_SAVED - current.content.size();
+            let until = end.min(Instant::now() + QUICK_READ_TIMEOUT);
+            match client.convert(clipboard, atom, left, until)? {
+                Ok(data) => current.content.set(name, data),
+                Err(_) => current.unread.push(name),
             }
         }
-        Ok(Current { content, sensitive })
+        Ok(current)
     }
 
-    fn is_ours(&self) -> bool {
-        self.shared.clipboard.lock().ours.is_some()
+    fn has(&self, put: PutId) -> bool {
+        let clipboard = self.shared.clipboard.lock();
+        clipboard.ours.is_some() && clipboard.puts == put.0
     }
 
     fn wait_until_read(&self, since: Instant, timeout: Duration) -> bool {
@@ -475,27 +513,27 @@ struct Watcher {
 
 impl Watcher {
     fn run(mut self) -> Result<()> {
-        let mut primary: Option<Instant> = None;
+        let mut primary: Option<(Instant, Focus)> = None;
         loop {
-            while let Some(event) = self.client.poll()? {
+            while let Some(Noticed { event, source }) = self.client.poll()? {
                 let Event::XfixesSelectionNotify(event) = event else {
                     continue;
                 };
                 let is_foreign = event.owner != NONE && event.owner != self.ours;
                 if event.selection == self.client.atoms.CLIPBOARD {
                     if is_foreign {
-                        self.read(Selection::Clipboard)?;
+                        self.read(Selection::Clipboard, source)?;
                     }
                 } else {
-                    primary = is_foreign.then(|| Instant::now() + PRIMARY_REST);
+                    primary = is_foreign.then(|| (Instant::now() + PRIMARY_REST, source));
                 }
             }
-            if primary.is_some_and(|at| at <= Instant::now()) {
-                primary = None;
-                self.read(Selection::Primary)?;
+            if let Some((_, source)) = primary.take_if(|(at, _)| *at <= Instant::now()) {
+                self.read(Selection::Primary, source)?;
                 continue;
             }
-            pipes::wait([self.client.connection.stream(), &self.woken], primary)
+            let until = primary.as_ref().map(|(at, _)| *at);
+            pipes::wait([self.client.connection.stream(), &self.woken], until)
                 .map_err(|error| ClipboardError::os("waiting for the X server", error))?;
             self.woken.clear();
             if self.stopped.try_recv().is_ok() || self.stopped.is_disconnected() {
@@ -504,21 +542,17 @@ impl Watcher {
         }
     }
 
-    fn read(&mut self, selection: Selection) -> Result<()> {
+    fn read(&mut self, selection: Selection, source: Focus) -> Result<()> {
         let until = Instant::now() + READ_TIMEOUT;
         let atom = self.client.selection(selection);
-        let owner = |client: &Client| -> Result<Window> {
-            let owner = client.connection.get_selection_owner(atom);
-            Ok(owner.map_err(error)?.reply().map_err(error)?.owner)
-        };
-        let before = owner(&self.client)?;
+        let before = self.client.owner(atom)?;
         let targets = self.client.targets(atom, until)?;
-        let content = targets.iter().filter(|(_, name)| is_content(name));
+        let content = targets.iter().filter(|(_, name)| !is_transfer(name));
         let offer = Offer {
             selection,
             types: content.map(|(_, name)| name.clone()).collect(),
             sensitive: Client::is_sensitive(&targets),
-            app: None,
+            source,
         };
         let mut received = Vec::new();
         for want in self.sink.offered(&offer) {
@@ -533,7 +567,7 @@ impl Watcher {
             });
         }
         // The next event is about what another application copied meanwhile.
-        if !received.is_empty() && owner(&self.client)? == before {
+        if !received.is_empty() && self.client.owner(atom)? == before {
             self.sink.received(&offer, received);
         }
         Ok(())
@@ -555,7 +589,7 @@ struct Giving {
 struct Owner {
     client: Client,
     shared: Arc<Shared>,
-    to_put: Receiver<(Arc<Content>, Sender<Result<()>>)>,
+    to_put: Receiver<(Arc<Content>, Sender<Result<PutId>>)>,
     stopped: Receiver<()>,
     woken: Woken,
     giving: Vec<Giving>,
@@ -574,7 +608,7 @@ impl Owner {
 
     fn serve(&mut self) -> Result<()> {
         loop {
-            while let Some(event) = self.client.poll()? {
+            while let Some(Noticed { event, .. }) = self.client.poll()? {
                 match event {
                     Event::SelectionRequest(request) => self.answer(&request)?,
                     Event::SelectionClear(event)
@@ -627,7 +661,7 @@ impl Owner {
         Ok(time.unwrap_or(CURRENT_TIME))
     }
 
-    fn put(&mut self, content: Arc<Content>) -> Result<()> {
+    fn put(&mut self, content: Arc<Content>) -> Result<PutId> {
         let now = self.now()?;
         let clipboard = self.client.atoms.CLIPBOARD;
         let connection = &self.client.connection;
@@ -648,7 +682,8 @@ impl Owner {
         let mut shared = self.shared.clipboard.lock();
         shared.ours = is_owner.then_some(content);
         shared.read_at = None;
-        Ok(())
+        shared.puts += 1;
+        Ok(PutId(shared.puts))
     }
 
     /// Hands out what an application asks for.

@@ -85,9 +85,8 @@ impl Prepared<'_> {
         if self.words.iter().all(|word| contains(&entry.text, word)) {
             offer(EXACT);
         }
-        let start = start_of(&entry.text, LOOSE);
-        if let Some(found) = self.matcher.matches(start) {
-            offer(found.score);
+        if let Some((score, _)) = loose(&self.matcher, &entry.text) {
+            offer(score);
         }
         if !entry.note.is_empty()
             && let Some(found) = self.matcher.matches(&entry.note)
@@ -110,6 +109,26 @@ impl Prepared<'_> {
         };
         self.words.iter().all(is_somewhere).then_some(1)
     }
+}
+
+/// Finds the letters of a query in a text one after another, with their places, but only where every
+/// run of them starts a word: "gpush" finds "git push", and "ana" does not find "final version".
+fn loose(matcher: &FuzzyMatcher, text: &str) -> Option<(i32, Vec<Range<usize>>)> {
+    let start = start_of(text, LOOSE);
+    let found = matcher.matches(start)?;
+    let ranges = found.ranges(start);
+    let starts_word = |range: &Range<usize>| {
+        let before = start[..range.start].chars().next_back();
+        let first = start[range.start..].chars().next();
+        before.is_none_or(|before| {
+            !before.is_alphanumeric()
+                || (before.is_lowercase() && first.is_some_and(char::is_uppercase))
+        })
+    };
+    ranges
+        .iter()
+        .all(starts_word)
+        .then_some((found.score, ranges))
 }
 
 /// The first bytes of a text, up to the last whole character.
@@ -165,32 +184,99 @@ fn find(text: &str, word: &str) -> Option<Range<usize>> {
     }
 }
 
-/// The parts of a shown text to highlight for a query: its words where they are as typed, or else
-/// the letters that match.
-pub fn highlight(query: &str, shown: &str) -> Vec<Range<usize>> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
-    let exact: Vec<_> = words.iter().filter_map(|word| find(shown, word)).collect();
-    if exact.len() < words.len() {
-        let start = start_of(shown, LOOSE);
-        return FuzzyMatcher::new(query)
-            .matches(start)
-            .map(|found| found.ranges(start))
-            .unwrap_or(exact);
-    }
-    let mut ranges = exact;
+fn words_of(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Joins ranges that touch or overlap, as those of "foo oo" do.
+fn joined(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_by_key(|range| range.start);
-    // Words may overlap: "foo oo".
-    let mut merged: Vec<Range<usize>> = Vec::new();
+    let mut joined: Vec<Range<usize>> = Vec::new();
     for range in ranges {
-        match merged.last_mut() {
+        match joined.last_mut() {
             Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
+            _ => joined.push(range),
         }
     }
-    merged
+    joined
+}
+
+/// The parts of a text to highlight for a query: its words where they are as typed, or else the
+/// letters that match.
+pub fn highlight(query: &str, shown: &str) -> Vec<Range<usize>> {
+    let words = words_of(query);
+    let exact: Vec<_> = words.iter().filter_map(|word| find(shown, word)).collect();
+    if exact.len() < words.len()
+        && let Some((_, ranges)) = loose(&FuzzyMatcher::new(query), shown)
+    {
+        return ranges;
+    }
+    joined(exact)
+}
+
+/// [`highlight`] for a note, whose letters match wherever they are.
+pub fn highlight_note(query: &str, note: &str) -> Vec<Range<usize>> {
+    let ranges = highlight(query, note);
+    if !ranges.is_empty() || query.trim().is_empty() {
+        return ranges;
+    }
+    let found = FuzzyMatcher::new(query).matches(note);
+    found.map(|found| found.ranges(note)).unwrap_or_default()
+}
+
+/// Every place in a text that a query found, the first `most` of each word.
+pub fn occurrences(query: &str, text: &str, most: usize) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    for word in words_of(query) {
+        let mut from = 0;
+        for _ in 0..most {
+            let Some(found) = find(&text[from..], &word) else {
+                break;
+            };
+            ranges.push(from + found.start..from + found.end);
+            from += found.end;
+        }
+    }
+    match ranges.is_empty() {
+        true => highlight(query, text),
+        false => joined(ranges),
+    }
+}
+
+/// How many characters of a line [`excerpt`] shows before what was found.
+const CONTEXT: usize = 16;
+/// How many characters it shows in all.
+const EXCERPT: usize = 160;
+
+/// The line of a text in which a query was found as typed, with some words around it, and the parts
+/// to highlight. `None` if it is not in the text as typed.
+pub fn excerpt(query: &str, text: &str) -> Option<(String, Vec<Range<usize>>)> {
+    let words = words_of(query);
+    let first = words.iter().filter_map(|word| find(text, word));
+    let first = first.min_by_key(|range| range.start)?;
+    let line_start = text[..first.start].rfind('\n').map_or(0, |at| at + 1);
+    let before: Vec<(usize, char)> = text[line_start..first.start].char_indices().collect();
+    let cut = before.len().saturating_sub(CONTEXT);
+    // From the start of a word, if one is near.
+    let word = (cut..before.len()).find(|at| *at == 0 || before[*at - 1].1.is_whitespace());
+    let cut = word.unwrap_or(cut);
+    let start = line_start + before.get(cut).map_or(0, |(at, _)| *at);
+    let line = text[start..].lines().next().unwrap_or_default();
+    let mut shown = if cut > 0 { "\u{2026}" } else { "" }.to_owned();
+    let mut count = 0;
+    for word in line.split_whitespace() {
+        if count > 0 {
+            shown.push(' ');
+        }
+        shown.extend(word.chars().take(EXCERPT - count));
+        count += word.chars().count() + 1;
+        if count >= EXCERPT {
+            shown.push('\u{2026}');
+            break;
+        }
+    }
+    let ranges = words.iter().filter_map(|word| find(&shown, word)).collect();
+    Some((shown, joined(ranges)))
 }
 
 #[cfg(test)]
@@ -266,6 +352,58 @@ mod tests {
     fn letters_far_apart_in_a_long_text_do_not_match() {
         // "s…w…e…d…i…t" is in the long one, in this order.
         assert_eq!(found("swedit", None).1, [] as [u64; 0]);
+    }
+
+    #[test]
+    fn letters_inside_of_words_do_not_match() {
+        let texts = [
+            "Quarterly report, final version",
+            "git rebase --interactive main",
+            "fn main() { let needed = 1; }",
+            "abcdefghijklmnopqrstuvwxyz",
+        ];
+        let entries = texts.iter().zip(1..);
+        let tab = Tab {
+            entries: entries
+                .map(|(text, id)| entry(id, text, "", None))
+                .collect(),
+            pinned: Vec::new(),
+            ..tab()
+        };
+        let count = |query: &str| {
+            let query = query.to_owned();
+            Search { query, kind: None }.run(&tab).entries.len()
+        };
+        assert_eq!(count("ana"), 0);
+        assert_eq!(count("needle"), 0);
+        assert_eq!(count("grebase"), 1);
+        assert_eq!(count("qfv"), 1);
+        assert_eq!(highlight("ana", texts[0]), []);
+        assert_eq!(highlight_note("qry", "Quarterly").len(), 3);
+    }
+
+    #[test]
+    fn a_hit_far_into_a_text_is_shown_with_its_line() {
+        let text = format!(
+            "first line\n{}\n  the    Needle is here\nlast",
+            "straw\n".repeat(400)
+        );
+        let (shown, ranges) = excerpt("needle", &text).unwrap();
+        assert_eq!(shown, "the Needle is here");
+        assert_eq!(&shown[ranges[0].clone()], "Needle");
+        let long = format!(
+            "{} ünd the needle {}",
+            "word ".repeat(50),
+            "word ".repeat(50)
+        );
+        let (shown, ranges) = excerpt("needle", &long).unwrap();
+        assert!(shown.starts_with('…') && shown.ends_with('…'), "{shown}");
+        assert!(shown.chars().count() < 170);
+        assert_eq!(&shown[ranges[0].clone()], "needle");
+        assert_eq!(excerpt("hay", &text), None);
+        assert_eq!(excerpt("", &text), None);
+        assert_eq!(occurrences("straw", &text, 100).len(), 100);
+        assert_eq!(occurrences("ünd word", &long, 3).len(), 4);
     }
 
     #[test]

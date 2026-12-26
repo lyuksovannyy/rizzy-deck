@@ -1,7 +1,7 @@
 //! A clipboard for tests, of this crate and of the ones that use it. It is a clipboard like any
 //! other, except that nobody else has access to it.
 
-use super::{Backend, Current, Offer, Received, Selection, Sink, Unread};
+use super::{Backend, Current, Offer, PutId, Received, Selection, Sink, Unread};
 use crate::content::Content;
 use crate::error::{ClipboardError, Result};
 use crate::ignore::SourceApp;
@@ -34,12 +34,15 @@ struct Shared {
 struct State {
     sink: Option<Arc<dyn Sink>>,
     current: Current,
-    ours: bool,
+    /// The last of the puts, while it is there.
+    ours: Option<PutId>,
     puts: Vec<Put>,
     /// What applications asked for, over all offers.
     asked: Vec<String>,
     read_at: Option<Instant>,
     refuses: bool,
+    /// What happens between the news of a copy and the reading of it.
+    slow: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Fake {
@@ -63,19 +66,15 @@ impl Fake {
         selection: Selection,
     ) {
         let types = content.formats().iter().map(|format| format.mime.clone());
-        let offer = Offer {
-            selection,
-            types: types.collect(),
-            sensitive,
-            app,
-        };
+        let types = types.collect();
         let sink = {
             let mut state = self.shared.state.lock();
             if selection == Selection::Clipboard {
-                state.ours = false;
+                state.ours = None;
                 state.current = Current {
                     content: content.clone(),
                     sensitive,
+                    unread: Vec::new(),
                 };
             }
             state.sink.clone()
@@ -83,6 +82,19 @@ impl Fake {
         let Some(sink) = sink else {
             return;
         };
+        let offer = Offer {
+            selection,
+            types,
+            sensitive,
+            source: app.map_or_else(|| sink.focus(), Into::into),
+        };
+        self.shared
+            .state
+            .lock()
+            .slow
+            .take()
+            .into_iter()
+            .for_each(|wait| wait());
         let wants = sink.offered(&offer);
         if wants.is_empty() {
             return;
@@ -125,6 +137,17 @@ impl Fake {
         self.shared.state.lock().refuses = refuses;
     }
 
+    /// The next copy is read late, and `meanwhile` happens before.
+    pub fn read_late(&self, meanwhile: impl FnOnce() + Send + 'static) {
+        self.shared.state.lock().slow = Some(Box::new(meanwhile));
+    }
+
+    /// The application has these formats, too, and does not hand them over.
+    pub fn hold_back(&self, formats: &[&str]) {
+        let formats = formats.iter().map(|name| (*name).to_owned());
+        self.shared.state.lock().current.unread = formats.collect();
+    }
+
     /// The clipboard goes away, as when the compositor quits.
     pub fn lose(&self) {
         let sink = self.shared.state.lock().sink.take();
@@ -148,7 +171,7 @@ impl Backend for Fake {
         true
     }
 
-    fn set(&self, content: &Content, passing: bool) -> Result<()> {
+    fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
         let mut state = self.shared.state.lock();
         if state.refuses {
             return Err(ClipboardError::Service("the test refuses".to_owned()));
@@ -158,20 +181,22 @@ impl Backend for Fake {
             content: content.clone(),
             passing,
         });
-        state.ours = true;
+        let put = PutId(state.puts.len() as u64);
+        state.ours = Some(put);
         state.current = Current {
             content,
             sensitive: passing,
+            unread: Vec::new(),
         };
-        Ok(())
+        Ok(put)
     }
 
     fn current(&self) -> Result<Current> {
         Ok(self.shared.state.lock().current.clone())
     }
 
-    fn is_ours(&self) -> bool {
-        self.shared.state.lock().ours
+    fn has(&self, put: PutId) -> bool {
+        self.shared.state.lock().ours == Some(put)
     }
 
     fn wait_until_read(&self, since: Instant, timeout: Duration) -> bool {

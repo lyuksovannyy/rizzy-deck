@@ -245,3 +245,69 @@ fn an_entry_does_not_show_its_text_in_a_log() {
     let shown = format!("{:?}", entry("hunter2", 0));
     assert!(!shown.contains("hunter2"), "{shown}");
 }
+
+#[test]
+fn many_entries_go_back_among_the_ones_that_came_meanwhile() {
+    let (mut history, ids) = history(&["a", "b", "c", "d"]);
+    let work = history.add_tab("Work").unwrap();
+    history.put_in(&ids, work, true).unwrap();
+    history.set_pinned(&ids[..3], true);
+    let removed = history.remove(&[ids[0], ids[2], ids[3]]);
+    history.move_pin(ids[1], 1);
+    history.add(entry("new", 9));
+    history.restore(removed);
+    assert_eq!(pinned(&history), ["a", "b", "c"]);
+    assert_eq!(unpinned(&history), ["new", "d"]);
+
+    let of_tab: Vec<_> = history.tab(work).unwrap().entries[..2]
+        .iter()
+        .map(|entry| entry.id)
+        .collect();
+    let removed = history.remove(&of_tab);
+    history.remove_tab(work).unwrap();
+    history.restore(removed);
+    assert_eq!(history.tabs()[0].len(), 5, "nothing is doubled");
+}
+
+/// With a look at every entry for each entry this takes minutes.
+#[test]
+fn a_long_history_is_changed_as_a_whole() {
+    let mut history = History::default();
+    let entries: Vec<_> = (0..50_000)
+        .map(|at| entry(&format!("entry {at}"), at))
+        .collect();
+    assert_eq!(history.add_pinned(entries.clone()), 50_000);
+    assert_eq!(history.add_pinned(entries), 0);
+    let ids: Vec<_> = history.tabs()[0].all().map(|entry| entry.id).collect();
+    let before = history.clone();
+    let started = std::time::Instant::now();
+    let removed = history.remove(&ids);
+    assert!(history.tabs()[0].is_empty());
+    history.restore(removed);
+    assert_eq!(history, before);
+    history.set_pinned(&ids, false);
+    assert_eq!(history.tabs()[0].entries[0].text, "entry 49999");
+    history.set_pinned(&ids, true);
+    assert_eq!(history, before);
+    let work = history.add_tab("Work").unwrap();
+    history.put_in(&ids, work, false).unwrap();
+    assert_eq!(history.tab(work).unwrap().len(), 50_000);
+    assert_eq!(history.entries(&ids).len(), 50_000);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn imported_entries_join_the_ones_that_are_there() {
+    let (mut history, ids) = history(&["a", "b"]);
+    let mut noted = entry("b", 0);
+    noted.note = "from the file".into();
+    assert_eq!(
+        history.add_pinned(vec![noted, entry("c", 0), entry("c", 0)]),
+        2
+    );
+    assert_eq!(pinned(&history), ["b", "c"]);
+    assert_eq!(unpinned(&history), ["a"]);
+    let b = history.entry(ids[1]).unwrap();
+    assert_eq!((b.note.as_str(), b.copied), ("from the file", 1));
+}

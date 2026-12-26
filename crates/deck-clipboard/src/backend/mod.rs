@@ -6,7 +6,7 @@
 
 use crate::content::{Content, Want};
 use crate::error::{ClipboardError, Result, Skipped};
-use crate::ignore::SourceApp;
+use crate::ignore::Focus;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,8 +57,9 @@ pub struct Offer {
     pub types: Vec<String>,
     /// The application marked it as a secret, or as not meant for a history.
     pub sensitive: bool,
-    /// The application, if the system says so.
-    pub app: Option<SourceApp>,
+    /// The application that did it, as far as the system says so, or else [`Sink::focus`] at the
+    /// moment when it happened: reading may take a while, and the user goes on meanwhile.
+    pub source: Focus,
 }
 
 /// What became of one [`Want`].
@@ -81,6 +82,9 @@ pub enum Unread {
 
 /// Is told what happens on the clipboard, on a thread of the backend.
 pub trait Sink: Send + Sync {
+    /// Where the user is now. Cheap; it is called while the news of a copy arrives.
+    fn focus(&self) -> Focus;
+
     /// Something was copied. Returns what to read of it; nothing leaves it alone.
     ///
     /// What this process put there itself is not reported.
@@ -100,7 +104,22 @@ pub struct Current {
     pub content: Content,
     /// The application marked it as a secret.
     pub sensitive: bool,
+    /// The formats that are there and could not be read, by their names: they are too long, the
+    /// application did not hand them over in time, or nobody can copy them.
+    pub unread: Vec<String>,
 }
+
+impl Current {
+    /// Whether [`Backend::set`] would bring back all of it. A format that could not be read does not
+    /// matter if the same thing is there in another one.
+    pub fn is_whole(&self) -> bool {
+        (self.unread.iter()).all(|name| crate::content::is_spare(name, &self.content))
+    }
+}
+
+/// Names what one [`Backend::set`] put on the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PutId(pub(crate) u64);
 
 /// The clipboard of an operating system.
 pub trait Backend: Send + Sync {
@@ -110,6 +129,11 @@ pub trait Backend: Send + Sync {
     /// Tells `sink` about every change from now on. Called once.
     fn watch(&self, sink: Arc<dyn Sink>) -> Result<()>;
 
+    /// Whether [`Offer::source`] is the application that owns the clipboard, whatever has the focus.
+    fn names_owner(&self) -> bool {
+        false
+    }
+
     /// Whether there is a [`Selection::Primary`].
     fn has_primary(&self) -> bool {
         false
@@ -118,13 +142,13 @@ pub trait Backend: Send + Sync {
     /// Puts content on the clipboard. It stays until something else is copied or the backend is
     /// stopped. Content that is `passing`, because it is about to be replaced again, is marked so
     /// that clipboard managers do not keep it.
-    fn set(&self, content: &Content, passing: bool) -> Result<()>;
+    fn set(&self, content: &Content, passing: bool) -> Result<PutId>;
 
     /// Reads what is on the clipboard.
     fn current(&self) -> Result<Current>;
 
-    /// Whether what [`Backend::set`] put there last is still there.
-    fn is_ours(&self) -> bool;
+    /// Whether what this [`Backend::set`] put there is still there.
+    fn has(&self, put: PutId) -> bool;
 
     /// Waits until an application has read what was put there, `since` this moment, but not longer
     /// than `timeout`. Whether one has. Where the system does not tell, this waits for as long as
@@ -133,6 +157,17 @@ pub trait Backend: Send + Sync {
 
     /// Stops watching, and stops handing out what was [`set`](Backend::set).
     fn stop(&self);
+}
+
+/// Waits for a thread of a backend to end.
+fn join(thread: std::thread::JoinHandle<()>) {
+    // The thread that says that the clipboard is lost may be the one that drops the backend.
+    if thread.thread().id() == std::thread::current().id() {
+        return;
+    }
+    if thread.join().is_err() {
+        log::error!("a thread of the clipboard panicked");
+    }
 }
 
 /// How long applications usually take to paste, on the systems that do not tell when they did.

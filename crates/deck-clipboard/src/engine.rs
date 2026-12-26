@@ -6,17 +6,16 @@ use crate::blobs::{Blobs, hash_of};
 use crate::content::{self, Content, HTML, Keep, TEXT, URIS, Want, choose, decode_text, uris_of};
 use crate::error::{ClipboardError, Result, Skipped};
 use crate::history::{
-    Entry, EntryId, HISTORY, History, INLINE_TEXT, Limits, Picture, Removed, StoredFormat, Tab,
-    TabId,
+    Entry, EntryId, History, INLINE_TEXT, Limits, Picture, Removed, StoredFormat, Tab, TabId,
 };
-use crate::ignore::{PASSWORD_MANAGERS, SourceApp, is_ignored};
+use crate::ignore::{Focus, is_ignored, password_managers};
 use crate::kind::{Kind, parse_color};
 use crate::search::start_of;
 use crate::store::Store;
 use deck_core::bus::Bus;
 use deck_core::fs::SetAside;
 use flume::{Receiver, RecvTimeoutError, Sender};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -54,7 +53,7 @@ impl Default for Config {
             keep: Keep::default(),
             limits: Limits::default(),
             primary: false,
-            ignored: PASSWORD_MANAGERS.map(str::to_owned).into(),
+            ignored: password_managers(),
             in_memory: false,
         }
     }
@@ -74,8 +73,8 @@ pub struct Options {
     /// What is kept.
     pub config: Config,
     /// Tells which application the user is in, for copies whose owner the system does not name.
-    /// Called on a thread of the backend.
-    pub focused: Box<dyn Fn() -> Option<SourceApp> + Send + Sync>,
+    /// Called on a thread of the backend for every copy, so it must not take long.
+    pub focused: Box<dyn Fn() -> Focus + Send + Sync>,
     /// The time in seconds since 1970.
     pub clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -86,7 +85,7 @@ impl Options {
         Self {
             dir: dir.into(),
             config,
-            focused: Box::new(|| None),
+            focused: Box::new(Focus::default),
             clock: Box::new(|| {
                 let time = SystemTime::now().duration_since(UNIX_EPOCH);
                 time.map_or(0, |time| time.as_secs())
@@ -159,6 +158,10 @@ struct State {
     /// The revision that is on disk.
     saved: u64,
     save_failed: bool,
+    /// What everything takes, in bytes.
+    size: u64,
+    /// Counts how often something was [cleared](Engine::clear).
+    era: u64,
 }
 
 enum Wake {
@@ -171,11 +174,14 @@ struct Shared {
     /// Held while the files change as a whole, so that a save and a change of
     /// [`Config::in_memory`] do not mix.
     files: Mutex<()>,
+    /// Held for reading while an entry is made of content and added, because its files belong to
+    /// nothing until then. Whoever deletes the files that belong to nothing holds it for writing.
+    adding: RwLock<()>,
     store: Store,
     blobs: Blobs,
     bus: Bus<Event>,
     backend: Mutex<Option<Arc<dyn Backend>>>,
-    focused: Box<dyn Fn() -> Option<SourceApp> + Send + Sync>,
+    focused: Box<dyn Fn() -> Focus + Send + Sync>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     wake: Sender<Wake>,
 }
@@ -204,7 +210,7 @@ impl Engine {
         let store = Store::new(dir);
         store.create()?;
         let blobs = Blobs::new(Some(store.blobs()));
-        let (history, aside) = store.load()?;
+        let (history, mut aside) = store.load()?;
         let mut history = history.unwrap_or_default();
         history.repair();
         let mut lost = 0_usize;
@@ -231,6 +237,8 @@ impl Engine {
         let (wake, woken) = flume::unbounded();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
+                size: history.size(),
+                era: 0,
                 history,
                 config: Config {
                     in_memory: false,
@@ -243,6 +251,7 @@ impl Engine {
                 save_failed: false,
             }),
             files: Mutex::default(),
+            adding: RwLock::default(),
             store,
             blobs,
             bus: Bus::new(),
@@ -256,6 +265,10 @@ impl Engine {
             saver: Mutex::default(),
             shared: shared.clone(),
         };
+        if config.in_memory {
+            // Then nothing is kept on the disk, not even a damaged file.
+            aside = None;
+        }
         // Moves everything into memory if that is wanted now.
         engine.configure(config)?;
         let thread = std::thread::Builder::new()
@@ -325,7 +338,7 @@ impl Engine {
             backend: backend.as_ref().map(|backend| backend.name()),
             has_primary: backend.is_some_and(|backend| backend.has_primary()),
             skipped: state.skipped,
-            size: state.history.size(),
+            size: state.size,
         }
     }
 
@@ -336,17 +349,20 @@ impl Engine {
 
     /// Changes what is kept, and drops what does not fit any more.
     ///
-    /// Turning [`Config::in_memory`] on deletes the files; the history stays in memory until the
+    /// Turning [`Config::in_memory`] on deletes the files, also what is left of a damaged index; the
+    /// history stays in memory until the
     /// engine stops. After an error everything but that setting has changed.
     pub fn configure(&self, config: Config) -> Result<()> {
         let shared = &self.shared;
         let moved = {
+            let _adding = shared.adding.write();
             let _files = shared.files.lock();
             let was = shared.state.lock().config.in_memory;
             let moved = match (was, config.in_memory) {
                 (false, true) => {
                     shared.blobs.to_memory();
-                    shared.store.delete_index()
+                    let deleted = shared.store.delete_set_aside();
+                    shared.store.delete_index().and(deleted)
                 }
                 (true, false) => shared.blobs.to_disk(&shared.store.blobs()),
                 _ => Ok(()),
@@ -430,6 +446,13 @@ impl Engine {
         self.shared.blobs.file(image.blob.as_ref()?)
     }
 
+    /// The data of an image as it was copied.
+    pub fn image(&self, entry: &Entry) -> Result<Option<Arc<[u8]>>> {
+        let image = (entry.formats.iter()).find(|format| format.mime.starts_with("image/"));
+        let blob = image.and_then(|format| format.blob.as_ref());
+        blob.map(|blob| self.shared.blobs.read(blob)).transpose()
+    }
+
     fn entry(&self, id: EntryId) -> Result<Arc<Entry>> {
         let state = self.shared.state.lock();
         let entry = state.history.entry(id).cloned();
@@ -447,6 +470,7 @@ impl Engine {
 
     /// Adds content by hand, whatever is paused or turned off.
     pub fn add(&self, content: Content, app: Option<String>) -> Result<EntryId> {
+        let _adding = self.shared.adding.read();
         let entry = self.shared.entry_of(content, app)?;
         let entry = entry.ok_or(ClipboardError::Empty)?;
         Ok(self.shared.add(entry))
@@ -504,35 +528,57 @@ impl Engine {
             removed = history.remove(ids);
             !removed.is_empty()
         });
+        removed.era = self.shared.state.lock().era;
         removed
     }
 
-    /// Puts removed entries back.
+    /// Puts removed entries back, unless something was [cleared](Engine::clear) since: that is for
+    /// good.
     pub fn restore(&self, removed: Removed) {
+        let era = self.shared.state.lock().era;
+        if removed.era != era {
+            return;
+        }
         self.shared.change(|history, _| {
             history.restore(removed);
             true
         });
     }
 
+    /// Whether a damaged index of an earlier run is still there, for repairing it by hand. It holds
+    /// the texts of its entries.
+    pub fn has_damaged_index(&self) -> bool {
+        self.shared.store.has_set_aside()
+    }
+
     /// Removes everything of a tab, or of all of them, and keeps the pinned entries unless they are
-    /// to go too. This cannot be undone: the files are deleted before this returns.
-    pub fn clear(&self, tab: Option<TabId>, pinned: bool) {
-        let mut gone = Vec::new();
-        self.shared.change(|history, _| {
-            let removed = history.clear(tab, pinned);
-            gone = removed.blobs();
-            let kept: HashSet<String> = (history.tabs().iter().flat_map(Tab::all))
+    /// to go too. This cannot be undone: before this returns, every file is deleted that no entry
+    /// needs, and with them a [damaged index](Engine::has_damaged_index).
+    pub fn clear(&self, tab: Option<TabId>, pinned: bool) -> Result<()> {
+        let shared = &self.shared;
+        let _adding = shared.adding.write();
+        let mut live = HashSet::new();
+        shared.change(|history, _| {
+            drop(history.clear(tab, pinned));
+            live = (history.tabs().iter().flat_map(Tab::all))
                 .flat_map(|entry| entry.blobs().map(|blob| blob.hash().to_owned()))
                 .collect();
-            gone.retain(|hash| !kept.contains(hash));
             true
         });
-        self.shared.state.lock().skipped = None;
-        self.shared.save();
-        // A view may still hold the entries, which must not keep the files.
-        self.shared.blobs.delete(&gone);
-        self.shared.bus.publish(Event::Status);
+        {
+            let mut state = shared.state.lock();
+            state.skipped = None;
+            state.era += 1;
+        }
+        shared.save();
+        let deleted = {
+            let _files = shared.files.lock();
+            // A view may still hold the entries, which must not keep the files.
+            shared.blobs.keep_only(&live);
+            shared.store.delete_set_aside()
+        };
+        shared.bus.publish(Event::Status);
+        deleted
     }
 
     /// Replaces the text of an entry. Its formatted versions go, because they have the old text.
@@ -542,6 +588,7 @@ impl Engine {
                 "only the text of an entry can be edited",
             ));
         }
+        let _adding = self.shared.adding.read();
         let new = self.shared.entry_of(Content::text(text), None)?;
         let new = new.ok_or(ClipboardError::NoText("the text cannot be empty"))?;
         let mut found = Ok(());
@@ -584,7 +631,7 @@ impl Engine {
     /// Several entries as one content, in this order: their texts with `separator` between them, or
     /// one list of files if all are files.
     pub fn merged(&self, ids: &[EntryId], separator: &str) -> Result<Content> {
-        let entries: Vec<_> = ids.iter().filter_map(|id| self.entry(*id).ok()).collect();
+        let entries = self.shared.state.lock().history.entries(ids);
         let texts = entries.iter().filter(|entry| entry.has_text());
         let texts = texts.map(|entry| self.text_of(entry));
         let texts = texts.collect::<Result<Vec<_>>>()?;
@@ -644,11 +691,12 @@ impl Engine {
     /// Writes entries into one file that [`Engine::import`] reads, with everything they have.
     /// Returns how many.
     pub fn export(&self, file: &Path, ids: &[EntryId]) -> Result<usize> {
-        let mut entries = Vec::new();
-        for id in ids {
-            let entry = self.entry(*id)?;
-            entries.push((entry.clone(), self.content_of(&entry)?));
-        }
+        let entries = self.shared.state.lock().history.entries(ids);
+        let entries = entries.into_iter().map(|entry| {
+            let content = self.content_of(&entry)?;
+            Ok((entry, content))
+        });
+        let entries = entries.collect::<Result<Vec<_>>>()?;
         archive::write(file, &entries)?;
         Ok(entries.len())
     }
@@ -656,8 +704,10 @@ impl Engine {
     /// Adds the entries of a file to the pinned ones of the default history, without those that are
     /// there already. Returns how many it added.
     pub fn import(&self, file: &Path) -> Result<usize> {
+        let items = archive::read(file)?;
+        let _adding = self.shared.adding.read();
         let mut new = Vec::new();
-        for item in archive::read(file)? {
+        for item in items {
             if let Some(mut entry) = self.shared.entry_of(item.content, item.app)? {
                 entry.note = item.note;
                 entry.copied = item.copied.min((self.shared.clock)());
@@ -666,16 +716,7 @@ impl Engine {
         }
         let mut added = 0;
         self.shared.change(|history, _| {
-            for entry in new {
-                let known = history
-                    .tab(HISTORY)
-                    .and_then(|tab| tab.pinned.iter().find(|old| old.digest == entry.digest));
-                if known.is_none() {
-                    let id = history.add(entry);
-                    history.set_pinned(&[id], true);
-                    added += 1;
-                }
-            }
+            added = history.add_pinned(new);
             added > 0
         });
         Ok(added)
@@ -702,7 +743,10 @@ impl Shared {
                 history, config, ..
             } = &mut *state;
             let changed = change(history, config);
-            state.revision += u64::from(changed);
+            if changed {
+                state.revision += 1;
+                state.size = state.history.size();
+            }
             changed
         };
         if changed {
@@ -729,6 +773,7 @@ impl Shared {
         self.bus.publish(Event::Status);
         // The saver waits for the end of it.
         let _ = self.wake.send(Wake::Changed);
+        let _files = self.files.lock();
         self.store.save_pause(paused)
     }
 
@@ -969,8 +1014,8 @@ impl Recorder {
             }
             (state.config.keep.clone(), state.config.ignored.clone())
         };
-        let app = app_of(shared, offer);
-        if app.is_some_and(|app| is_ignored(&ignored, &app)) {
+        let Focus { app, before } = &offer.source;
+        if (app.iter().chain(before)).any(|app| is_ignored(&ignored, app)) {
             return Err(Skipped::IgnoredApp);
         }
         let wants = choose(&offer.types, &keep);
@@ -981,11 +1026,12 @@ impl Recorder {
     }
 }
 
-fn app_of(shared: &Shared, offer: &Offer) -> Option<SourceApp> {
-    offer.app.clone().or_else(|| (shared.focused)())
-}
-
 impl Sink for Recorder {
+    fn focus(&self) -> Focus {
+        let shared = self.shared.upgrade();
+        shared.map(|shared| (shared.focused)()).unwrap_or_default()
+    }
+
     fn offered(&self, offer: &Offer) -> Vec<Want> {
         let Some(shared) = self.shared.upgrade() else {
             return Vec::new();
@@ -1032,7 +1078,8 @@ impl Sink for Recorder {
         if !is_kept {
             return shared.skip(Skipped::Kind);
         }
-        let app = app_of(&shared, offer).map(|app| app.name);
+        let app = offer.source.app.as_ref().map(|app| app.name.clone());
+        let _adding = shared.adding.read();
         match shared.entry_of(content, app.filter(|name| !name.is_empty())) {
             Ok(Some(entry)) => {
                 shared.add(entry);
