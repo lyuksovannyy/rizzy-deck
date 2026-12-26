@@ -506,6 +506,22 @@ impl ProvidersView {
         self.with_secrets(cx, move |secrets, id| secrets.set(id, &key));
     }
 
+    /// Shows the field for another key in place of the one that is saved.
+    fn replace_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            form.replacing = true;
+            form.key.update(cx, |key, cx| key.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Opens the form of a provider, for what is shown there, unless it is open.
+    fn show_form(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.as_ref().is_none_or(|form| form.id != id) {
+            self.open(id, window, cx);
+        }
+    }
+
     fn ask_to_remove_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
         let title = format!("Remove the key of {name}?");
@@ -1356,21 +1372,14 @@ impl ProvidersView {
             div()
                 .flex()
                 .gap(u(8.0))
-                .child(labeled("replace-key", "Replace key").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        if let Some(form) = &mut this.form {
-                            form.replacing = true;
-                            form.key.update(cx, |key, cx| key.focus(window, cx));
-                        }
-                        cx.notify();
-                    },
-                )))
                 .child(
-                    labeled("remove-key", "Remove key\u{2026}").on_click(cx.listener({
-                        let name = provider.title();
-                        move |this, _, window, cx| this.ask_to_remove_key(&name, window, cx)
-                    })),
+                    labeled("replace-key", REPLACE_KEY)
+                        .on_click(cx.listener(|this, _, window, cx| this.replace_key(window, cx))),
                 )
+                .child(labeled("remove-key", REMOVE_KEY).on_click(cx.listener({
+                    let name = provider.title();
+                    move |this, _, window, cx| this.ask_to_remove_key(&name, window, cx)
+                })))
         } else {
             let empty = form.key.read(cx).value().trim().is_empty();
             self.wide()
@@ -1518,6 +1527,8 @@ impl ProvidersView {
 
 const OFFERED: &str = "Show in provider lists";
 const TEST: &str = "Test connection";
+const REPLACE_KEY: &str = "Replace key";
+const REMOVE_KEY: &str = "Remove key\u{2026}";
 const REMOVE: &str = "Remove provider\u{2026}";
 
 /// Whether the user added it, and can remove it.
@@ -1560,11 +1571,36 @@ fn provider_menu(menu: PopupMenu, view: &Entity<ProvidersView>, id: &str, cx: &A
     let test = PopupMenuItem::new(TEST).disabled(is_testing || !can_test(&provider));
     let menu = menu.item(does(view, test, move |this, window, cx| {
         // The answer is shown in the form.
-        if this.form.as_ref().is_none_or(|form| form.id != of) {
-            this.open(&of, window, cx);
-        }
+        this.show_form(&of, window, cx);
         this.test(cx);
     }));
+    let takes_key = matches!(
+        provider.config.backend,
+        BackendConfig::Anthropic(_) | BackendConfig::OpenAi(_)
+    );
+    let is_replacing = (this.form.as_ref()).is_some_and(|form| form.id == id && form.replacing);
+    let menu = match takes_key && provider.has_key && !is_replacing {
+        true => {
+            let (replaced, removed, name) = (id.to_owned(), id.to_owned(), provider.title());
+            let replace = PopupMenuItem::new(REPLACE_KEY);
+            let remove = PopupMenuItem::new(REMOVE_KEY).danger();
+            menu.separator()
+                .item(does(view, replace, move |this, window, cx| {
+                    this.show_form(&replaced, window, cx);
+                    let view = cx.entity();
+                    // The menu that is closing would take the keyboard from the field.
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |this, cx| this.replace_key(window, cx));
+                    });
+                }))
+                .item(does(view, remove, move |this, window, cx| {
+                    // What went wrong is shown there.
+                    this.show_form(&removed, window, cx);
+                    this.ask_to_remove_key(&name, window, cx);
+                }))
+        }
+        false => menu,
+    };
     if !is_custom(&provider) {
         return menu;
     }

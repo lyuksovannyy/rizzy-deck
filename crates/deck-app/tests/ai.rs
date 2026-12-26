@@ -1416,6 +1416,47 @@ fn a_right_click_opens_what_can_be_done_with_a_provider(cx: &mut TestAppContext)
     fixture.click(cx, "ok");
     settle(cx, "removing", |_| settings().provider("near").is_none());
 
+    // A saved key.
+    let services = &fixture.app.services;
+    let has_key = |cx: &TestAppContext| {
+        fixture
+            .hub
+            .read_with(cx, |hub, _| hub.provider("openai").unwrap().has_key)
+    };
+    menus.check(cx, "provider-openai", &preset);
+    fixture.click(cx, "provider-openai");
+    fixture.act(cx, |window, cx| {
+        window.click("field-key", cx);
+        window.input("sk-first", cx);
+        window.press("enter", cx);
+    });
+    settle(cx, "saving the key", |cx| has_key(cx));
+    fixture.click(cx, "provider-openai");
+    assert!(!fixture.shows(cx, "replace-key"), "the form is closed");
+    let with_key = [preset[0], preset[1], "Replace key", "Remove key\u{2026}"];
+    menus.check(cx, "provider-openai", &with_key);
+    menus.take(cx, "provider-openai", with_key[2]);
+    // The field has the keyboard, and while it is there the form has no buttons for the old key.
+    menus.check(cx, "provider-openai", &preset);
+    fixture.click(cx, "provider-openai");
+    menus.take(cx, "provider-openai", with_key[2]);
+    fixture.act(cx, |window, cx| {
+        assert_eq!(window.find("field-key").focused(), Some(true));
+        window.input("sk-second", cx);
+        window.press("enter", cx);
+    });
+    settle(cx, "replacing the key", |_| {
+        let key = services.ai.registry().unwrap().secrets().find("openai", "");
+        key.unwrap()
+            .is_some_and(|key| key.0.expose() == "sk-second")
+    });
+    settle(cx, "the buttons", |cx| fixture.shows(cx, "replace-key"));
+    fixture.click(cx, "provider-openai");
+    menus.take(cx, "provider-openai", with_key[3]);
+    assert!(has_key(cx), "it asks first");
+    fixture.click(cx, "ok");
+    settle(cx, "removing the key", |cx| !has_key(cx));
+
     // The answer is in the form, which opens for it.
     fixture.click(cx, "provider-claude");
     menus.check_keys(cx, &preset);
