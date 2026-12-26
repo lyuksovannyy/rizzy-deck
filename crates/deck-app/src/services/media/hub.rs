@@ -249,6 +249,12 @@ impl<K: Eq + Hash, T: Clone + Send> Pump<K, T> {
                     }
                     if std::mem::take(&mut state.renew) {
                         drop((state, feeds));
+                        // It may have ended just now, and `woken` came first. One that the user
+                        // has stopped must not be opened again.
+                        if opened.items.is_disconnected() && opened.items.is_empty() {
+                            self.end((opened.error)());
+                            break;
+                        }
                         // Closed first, because a device may not open twice. Everybody keeps the last
                         // picture until then.
                         drop(opened);
@@ -429,6 +435,39 @@ mod tests {
         settle(&hub);
         assert_eq!(device.opened.load(Ordering::SeqCst), 2);
         assert_eq!(device.open.load(Ordering::SeqCst), 0);
+    }
+
+    /// Both are there when the pump looks, and it may take either first.
+    #[test]
+    fn a_source_that_has_ended_is_not_opened_anew() {
+        for _ in 0..50 {
+            let hub = Hub::new(4, true);
+            let device = Device::default();
+            let (send, items) = flume::bounded(0);
+            let stream = hub.subscribe("cam", device.open(items)).unwrap();
+            {
+                // The pump stands still at this lock while both happen.
+                let feeds = lock(&hub.feeds);
+                let feed = feeds.get("cam").unwrap().clone();
+                feed.wake.send(()).unwrap();
+                let until = Instant::now() + PATIENCE;
+                while !feed.wake.is_empty() {
+                    assert!(Instant::now() < until, "the pump does not look");
+                    std::thread::yield_now();
+                }
+                lock(&feed.state).renew = true;
+                feed.wake.send(()).unwrap();
+                drop(send);
+            }
+            assert_eq!(
+                stream.items().recv_timeout(PATIENCE),
+                Err(flume::RecvTimeoutError::Disconnected)
+            );
+            let (_, why, _) = stream.into_parts();
+            assert_eq!(why(), Some(MediaError::Failed("unplugged".into())));
+            settle(&hub);
+            assert_eq!(device.opened.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
