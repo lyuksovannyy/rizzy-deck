@@ -65,7 +65,7 @@ impl ClipboardSettingsView {
         let controls = ClipboardSettings::descriptors().into_iter().map(|setting| {
             let control = cx.new(|cx| SettingControl::new(setting.clone(), window, cx));
             control.update(cx, |control, cx| {
-                control.set_placeholder("Name of an app, such as Signal", window, cx);
+                control.set_placeholder("Name of an app", window, cx);
             });
             // An error stands in the row.
             cx.observe(&control, |_, _, cx| cx.notify()).detach();
@@ -151,9 +151,9 @@ impl ClipboardSettingsView {
                     Button::new(("suggested-app", place))
                         .outline()
                         .small()
+                        .named(app.clone())
                         .accessibility_label(format!("Ignore {app}"))
                         .tooltip(format!("Ignore {app}"))
-                        .child(app.clone())
                         .on_click(move |_, _, cx| {
                             let services = Services::global(cx);
                             let added = (services.settings).update::<ClipboardSettings>(|it| {

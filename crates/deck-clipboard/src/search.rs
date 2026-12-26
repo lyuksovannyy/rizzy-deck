@@ -112,23 +112,28 @@ impl Prepared<'_> {
 }
 
 /// Finds the letters of a query in a text one after another, with their places, but only where every
-/// run of them starts a word: "gpush" finds "git push", and "ana" does not find "final version".
+/// run of them starts a word, and with no word in between: "gpush" finds "git push", "ana" does not
+/// find "final version", and "ssh" does not find "serde/trait.Serialize.html".
 fn loose(matcher: &FuzzyMatcher, text: &str) -> Option<(i32, Vec<Range<usize>>)> {
     let start = start_of(text, LOOSE);
     let found = matcher.matches(start)?;
     let ranges = found.ranges(start);
-    let starts_word = |range: &Range<usize>| {
-        let before = start[..range.start].chars().next_back();
-        let first = start[range.start..].chars().next();
+    let starts_word = |at: usize| {
+        let before = start[..at].chars().next_back();
+        let Some(first) = start[at..].chars().next().filter(|c| c.is_alphanumeric()) else {
+            return false;
+        };
         before.is_none_or(|before| {
-            !before.is_alphanumeric()
-                || (before.is_lowercase() && first.is_some_and(char::is_uppercase))
+            !before.is_alphanumeric() || (before.is_lowercase() && first.is_uppercase())
         })
     };
-    ranges
-        .iter()
-        .all(starts_word)
-        .then_some((found.score, ranges))
+    let skips_word = |pair: &[Range<usize>]| {
+        let between = pair[0].end..pair[1].start;
+        (start[between.clone()].char_indices()).any(|(at, _)| starts_word(between.start + at))
+    };
+    let is_meant =
+        ranges.iter().all(|range| starts_word(range.start)) && !ranges.windows(2).any(skips_word);
+    is_meant.then_some((found.score, ranges))
 }
 
 /// The first bytes of a text, up to the last whole character.
@@ -377,7 +382,8 @@ mod tests {
         assert_eq!(count("ana"), 0);
         assert_eq!(count("needle"), 0);
         assert_eq!(count("grebase"), 1);
-        assert_eq!(count("qfv"), 1);
+        assert_eq!(count("qrf"), 1);
+        assert_eq!(count("qfv"), 0, "\"report\" is in between");
         assert_eq!(highlight("ana", texts[0]), []);
         assert_eq!(highlight_note("qry", "Quarterly").len(), 3);
     }
@@ -418,5 +424,14 @@ mod tests {
         assert_eq!(shown("all lles"), ["alles"]);
         assert_eq!(shown(""), [""; 0]);
         assert_eq!(shown("xyz"), [""; 0]);
+    }
+
+    #[test]
+    fn letters_are_not_picked_from_all_over_a_text() {
+        let link = "https://docs.rs/serde/latest/serde/trait.Serialize.html";
+        assert!(highlight("ssh", link).is_empty());
+        assert_eq!(highlight("gpo", "git push origin").len(), 3);
+        assert!(highlight("gorigin", "git push origin").is_empty());
+        assert_eq!(highlight("readfi", "readFile").len(), 1);
     }
 }

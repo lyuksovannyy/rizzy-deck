@@ -95,6 +95,9 @@ const TABS_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 40.0;
 const LIST_WIDTH: f32 = 380.0;
 const ROW_HEIGHT: f32 = 48.0;
+/// How many letters of a title are surely shown in the narrow list. A hit after them is shown in the
+/// second line.
+const TITLE_START: usize = 30;
 /// The icon, the picture or the color at the start of a row.
 const TILE: f32 = 28.0;
 /// The most of a tab's name that is shown.
@@ -336,9 +339,7 @@ impl EventEmitter<HistoryEvent> for HistoryView {}
 impl HistoryView {
     /// The history as it is now.
     pub fn new(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search the clipboard history\u{2026}")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search entries\u{2026}"));
         cx.subscribe_in(&input, window, |this, input, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value();
@@ -1406,10 +1407,11 @@ impl HistoryView {
             false => highlight_note(query, &title),
         };
         // What was found is further on in the text, or it is the application.
-        let is_elsewhere = ranges.is_empty() && !query.trim().is_empty();
+        let is_hidden = |range: &Range<usize>| title[..range.start].chars().count() > TITLE_START;
+        let is_elsewhere = ranges.first().is_none_or(is_hidden) && !query.trim().is_empty();
         let hit = is_elsewhere.then(|| excerpt(query, &entry.text)).flatten();
         let app = entry.app.clone().unwrap_or_default();
-        let app_ranges = match is_elsewhere && hit.is_none() {
+        let app_ranges = match is_elsewhere && ranges.is_empty() && hit.is_none() {
             true => highlight_note(query, &app),
             false => Vec::new(),
         };
@@ -2012,7 +2014,7 @@ impl HistoryView {
             .items_center()
             .gap(u(4.0))
             .pl(u(LIST_PADDING + ROW_INSET))
-            .pr(u(8.0))
+            .pr(u(LIST_PADDING + ROW_INSET - 8.0))
             .child(message);
         let line = || div().w(px(1.0)).h(u(16.0)).bg(tokens.separator);
         if let Some(editor) = &self.editor {
