@@ -868,7 +868,7 @@ fn search_finds_settings_of_every_section(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn search_finds_how_sound_is_recorded(cx: &mut TestAppContext) {
+fn search_finds_the_settings_of_sound(cx: &mut TestAppContext) {
     setup(cx);
     let page = pages::find("settings").unwrap();
     let (_view, window) = open(cx, |window, cx| MainWindow::new(page, window, cx));
@@ -879,6 +879,7 @@ fn search_finds_how_sound_is_recorded(cx: &mut TestAppContext) {
         ("sample rate", "recorder.audio_rate"),
         ("bit depth in videos", "recorder.audio_bits"),
         ("bit depth of sound files", "recorder.audio_file_bits"),
+        ("sounds and routes stay on", "routing.sounds_while_muted"),
     ] {
         press(cx, window, &[mod_key!("f"), mod_key!("a")]);
         type_text(cx, window, text);
