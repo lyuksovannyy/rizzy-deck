@@ -1,8 +1,9 @@
 //! Radial menus: the editor, and the overlay that shows an open one.
 //!
 //! The ring in the middle of the page is the editor: a click selects a slot, an item can be
-//! dragged to another slot or onto another page, and the panel next to it edits what is selected.
-//! Every change is saved at once, and an open menu is not affected by it.
+//! dragged to another slot or onto another page, and the panel to the right of it edits what is
+//! selected. The column to the left has the list of menus, or the settings of the one that was
+//! picked there. Every change is saved at once, and an open menu is not affected by it.
 //!
 //! The module has the state of the page and its edits. `view` draws it, [`ring`] the ring, and
 //! [`overlay`] is the window that opens over other applications.
@@ -37,23 +38,49 @@ use std::time::Duration;
 /// How long typing must pause before a text is saved. Enter and leaving the field do it at once.
 const TYPING_PAUSE: Duration = Duration::from_millis(400);
 /// How many icons are in a row of the list.
-const COLUMNS: usize = 7;
+const COLUMNS: usize = 6;
 /// How many rows of a list the page keys pass.
 const ROWS: usize = 8;
 
-/// What the panel next to the ring shows.
+/// What the panel for the selected slot shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
-    /// The selected item.
+    /// Nothing is selected, and there is no panel.
+    Closed,
+    /// The selected slot: its item, or that it has none.
     Item,
-    /// The selected menu.
-    Menu,
     /// What happens when nothing is picked, while the middle of the ring is selected.
     Center,
     /// The list of actions, for the selected slot or the middle.
     Actions,
     /// The list of icons, for the selected item.
     Icons,
+}
+
+/// What has a color of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Colored {
+    /// The highlight of the selected menu.
+    Menu,
+    /// The selected item.
+    Item,
+}
+
+/// Where the page is, for the next window after this one is closed.
+#[derive(Default, PartialEq)]
+struct LastPlace {
+    menu: Option<MenuId>,
+    is_open: bool,
+}
+
+impl Global for LastPlace {}
+
+/// What is where on the page. The ring and what is beside it move when this changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    is_open: bool,
+    panel: Panel,
+    is_sheet: bool,
 }
 
 /// A text field of the page.
@@ -81,8 +108,9 @@ struct Fields {
     search: Entity<InputState>,
     /// How large the menu is, compared with the default.
     size: Entity<SliderState>,
-    /// For a color that is not among the swatches.
-    color: Entity<ColorPickerState>,
+    /// For colors that are not among the swatches.
+    menu_color: Entity<ColorPickerState>,
+    item_color: Entity<ColorPickerState>,
 }
 
 /// An item that was removed a moment ago, and where it was.
@@ -100,6 +128,8 @@ pub struct RadialPage {
     /// Of the library.
     changes: Option<Task<()>>,
     menu: Option<MenuId>,
+    /// The column shows the settings of the menu, and not the list.
+    is_open: bool,
     page: Option<PageId>,
     slot: Option<usize>,
     /// The middle of the ring is selected, and no slot.
@@ -136,7 +166,23 @@ pub struct RadialPage {
     /// Of the ring, for the arrow keys.
     focus: FocusHandle,
     /// Of the swatches.
-    color_focus: FocusHandle,
+    menu_color_focus: FocusHandle,
+    item_color_focus: FocusHandle,
+    /// Of the selected menu in the list. The arrow keys take it along.
+    menu_focus: FocusHandle,
+    /// Of the settings of the menu, as long as none of them has it.
+    settings_focus: FocusHandle,
+    /// The keyboard goes to the list of menus as soon as it is drawn.
+    wants_list: bool,
+    /// The selected menu is scrolled to as soon as the list is laid out below the ring.
+    wants_row: Rc<Cell<bool>>,
+    /// How the page was at the first click. The second of a double click is not for something that
+    /// has come there since.
+    clicked: Shape,
+    menus_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    stage_scroll: ScrollHandle,
+    panel_scroll: ScrollHandle,
 }
 
 impl Page for RadialPage {
@@ -178,7 +224,8 @@ impl Page for RadialPage {
                     .step(0.05)
                     .default_value(1.0)
             }),
-            color: cx.new(|cx| ColorPickerState::new(window, cx)),
+            menu_color: cx.new(|cx| ColorPickerState::new(window, cx)),
+            item_color: cx.new(|cx| ColorPickerState::new(window, cx)),
         };
         for field in FIELDS {
             let input = fields.input(field).clone();
@@ -213,30 +260,45 @@ impl Page for RadialPage {
             cx.notify();
         })
         .detach();
-        cx.subscribe(&fields.color, |this, _, event, cx| {
-            if let ColorPickerEvent::Change(Some(color)) = event {
-                let picked = Some(crate::theme::to_rgb(*color));
-                // The picker also reports the color it was given.
-                if this.color() != picked {
-                    this.set_color(picked, cx);
+        for of in [Colored::Menu, Colored::Item] {
+            cx.subscribe(fields.color(of), move |this, _, event, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    let picked = Some(crate::theme::to_rgb(*color));
+                    // The picker also reports the color it was given.
+                    if this.color(of) != picked {
+                        this.set_color(of, picked, cx);
+                    }
                 }
+            })
+            .detach();
+        }
+        cx.on_release(|this, cx| this.flush_quietly(cx)).detach();
+        cx.observe_self(|this, cx| {
+            let now = LastPlace {
+                menu: this.menu.clone(),
+                is_open: this.is_open,
+            };
+            if cx.try_global::<LastPlace>() != Some(&now) {
+                cx.set_global(now);
             }
         })
         .detach();
-        cx.on_release(|this, cx| this.flush_quietly(cx)).detach();
+        let last = cx.default_global::<LastPlace>();
+        let (menu, is_open) = (last.menu.clone(), last.is_open);
 
         let mut this = Self {
             library: Arc::default(),
             problem: None,
             changes: None,
-            menu: None,
+            menu,
+            is_open,
             page: None,
             slot: None,
             is_center: false,
             hovered: None,
             pressed: Rc::default(),
             ring_bounds: Rc::default(),
-            panel: Panel::Menu,
+            panel: Panel::Closed,
             is_sheet: false,
             is_renaming: false,
             removed: None,
@@ -251,7 +313,21 @@ impl Page for RadialPage {
             choice: 0,
             list: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
-            color_focus: cx.focus_handle(),
+            menu_color_focus: cx.focus_handle(),
+            item_color_focus: cx.focus_handle(),
+            menu_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
+            wants_list: false,
+            wants_row: Rc::default(),
+            clicked: Shape {
+                is_open: false,
+                panel: Panel::Closed,
+                is_sheet: false,
+            },
+            menus_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            stage_scroll: ScrollHandle::new(),
+            panel_scroll: ScrollHandle::new(),
         };
         this.connect(cx);
         this
@@ -265,6 +341,13 @@ impl Fields {
             Field::PageName => &self.page_name,
             Field::Label => &self.label,
             Field::Arguments => &self.arguments,
+        }
+    }
+
+    fn color(&self, of: Colored) -> &Entity<ColorPickerState> {
+        match of {
+            Colored::Menu => &self.menu_color,
+            Colored::Item => &self.item_color,
         }
     }
 }
@@ -351,11 +434,24 @@ impl RadialPage {
         self.page()?.slots.get(self.slot?)
     }
 
-    /// The color of what the panel shows, if it has one of its own.
-    fn color(&self) -> Option<Rgb> {
-        match self.panel {
-            Panel::Item => self.item()?.color,
-            _ => self.menu()?.appearance.color,
+    /// The color that this has instead of the one of the app.
+    fn color(&self, of: Colored) -> Option<Rgb> {
+        match of {
+            Colored::Menu => self.menu()?.appearance.color,
+            Colored::Item => self.item()?.color,
+        }
+    }
+
+    /// Whether the settings of the selected menu are open, in place of the list.
+    pub fn is_menu_open(&self) -> bool {
+        self.is_open
+    }
+
+    fn shape(&self) -> Shape {
+        Shape {
+            is_open: self.is_open,
+            panel: self.panel,
+            is_sheet: self.is_sheet,
         }
     }
 
@@ -393,11 +489,12 @@ impl RadialPage {
         self.library = Services::global(cx).radial.library();
         if self.menu().is_none() {
             self.menu = self.library.menus.first().map(|menu| menu.id.clone());
+            self.is_open = false;
             self.slot = None;
         }
         if self.page().is_none() {
             self.page = self.menu().map(|menu| {
-                let start = menu.start_index(None);
+                let start = menu.start_index();
                 menu.pages[start].id.clone()
             });
             self.slot = None;
@@ -406,20 +503,21 @@ impl RadialPage {
         self.slot = self.slot.filter(|slot| *slot < slots);
         self.is_center &= self.slot.is_none();
         let has_place = match self.panel {
-            Panel::Menu => true,
+            Panel::Closed => true,
             Panel::Center => self.is_center,
             Panel::Actions => self.is_center || self.slot.is_some(),
-            Panel::Item | Panel::Icons => self.item().is_some(),
+            Panel::Item => self.slot.is_some(),
+            Panel::Icons => self.item().is_some(),
         };
         if !has_place {
-            self.panel = Panel::Menu;
+            self.panel = Panel::Closed;
             self.is_sheet = false;
         }
         self.is_stale = true;
         cx.notify();
     }
 
-    /// Selects a menu, at the page it opens with.
+    /// Selects a menu, at the page it opens with. The list or the settings stay.
     pub fn select_menu(&mut self, id: &MenuId, cx: &mut Context<Self>) {
         self.flush(cx);
         self.menu = Some(id.clone());
@@ -427,20 +525,112 @@ impl RadialPage {
         self.deselect(cx);
     }
 
-    /// Shows a page of the menu.
-    pub fn select_page(&mut self, id: &PageId, cx: &mut Context<Self>) {
-        self.flush(cx);
-        self.page = Some(id.clone());
-        self.deselect(cx);
+    /// Shows the settings of a menu in place of the list.
+    pub fn open_menu(&mut self, id: &MenuId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.as_ref() != Some(id) {
+            self.select_menu(id, cx);
+        }
+        self.is_open = true;
+        self.settings_scroll.set_offset(Point::default());
+        self.settings_focus.focus(window, cx);
+        self.reveal_settings(window, cx);
+        cx.notify();
     }
 
-    /// Selects neither a slot nor the middle, so that the panel shows the menu.
+    /// Opens a menu that was just made, at its name.
+    fn open_new(&mut self, id: &MenuId, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu(id, window, cx);
+        self.load(window, cx);
+        self.fields.menu_name.update(cx, |name, cx| {
+            name.focus(window, cx);
+            name.select_all(window, cx);
+        });
+    }
+
+    /// Goes back to the list, at the menu that was open.
+    pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush(cx);
+        self.is_open = false;
+        self.focus_list(window, cx);
+    }
+
+    fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.menu_index() {
+            self.menus_scroll.scroll_to_item(index);
+        }
+        self.wants_row.set(view::is_stacked(window));
+        self.menu_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Where the selected menu is in the list.
+    fn menu_index(&self) -> Option<usize> {
+        let id = self.menu.as_ref()?;
+        self.library.menus.iter().position(|menu| menu.id == *id)
+    }
+
+    /// Ends the typing into a field and keeps the text. `false` if there is none.
+    fn leave_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let field = FIELDS.into_iter().find(|field| {
+            let input = self.fields.input(*field);
+            input.focus_handle(cx).is_focused(window)
+        });
+        let is_recording =
+            (self.shortcut.as_ref()).is_some_and(|(_, shortcut)| shortcut.read(cx).is_recording());
+        // Leaving a field tells the page about it later.
+        self.flush(cx);
+        match field {
+            Some(Field::PageName | Field::Label | Field::Arguments) => self.focus.focus(window, cx),
+            Some(Field::MenuName) => self.settings_focus.focus(window, cx),
+            None if is_recording => self.settings_focus.focus(window, cx),
+            None => return false,
+        }
+        true
+    }
+
+    /// Goes back from the settings of the menu, unless a field is being edited.
+    fn leave_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leave_field(window, cx) {
+            self.close_menu(window, cx);
+        }
+    }
+
+    /// Goes one step back, from wherever the page is.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_field(window, cx) {
+            return;
+        }
+        if self.panel != Panel::Closed {
+            self.back(window, cx);
+        } else if self.is_open {
+            self.close_menu(window, cx);
+        }
+    }
+
+    /// Shows a page of the menu. The same slot stays selected, as in an open menu, so that the
+    /// pages do not move away from the pointer.
+    pub fn select_page(&mut self, id: &PageId, cx: &mut Context<Self>) {
+        self.flush(cx);
+        if self.page.as_ref() != Some(id) {
+            self.page = Some(id.clone());
+            self.is_renaming = false;
+        }
+        if self.slot.is_some() {
+            self.panel = Panel::Item;
+        } else if self.is_center {
+            self.panel = Panel::Center;
+        }
+        self.is_sheet = false;
+        self.refresh(cx);
+    }
+
+    /// Selects neither a slot nor the middle, so that there is no panel.
     pub fn deselect(&mut self, cx: &mut Context<Self>) {
         self.flush(cx);
         self.slot = None;
         self.is_center = false;
         self.is_renaming = false;
-        self.panel = Panel::Menu;
+        self.panel = Panel::Closed;
         self.is_sheet = false;
         self.refresh(cx);
     }
@@ -469,7 +659,8 @@ impl RadialPage {
     pub fn show(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.flush(cx);
         self.panel = panel;
-        self.is_sheet = panel != Panel::Menu;
+        self.is_sheet = panel != Panel::Closed;
+        self.panel_scroll.set_offset(Point::default());
         if matches!(panel, Panel::Actions | Panel::Icons) {
             let placeholder = match panel {
                 Panel::Icons => "Search icons\u{2026}",
@@ -651,10 +842,13 @@ impl RadialPage {
         (self.fields.arguments).update(cx, |input, cx| {
             input.set_placeholder(form.unwrap_or_else(|| "None".into()), window, cx);
         });
-        if let Some(color) = self.color().map(crate::theme::color)
-            && self.fields.color.read(cx).value() != Some(color)
-        {
-            (self.fields.color).update(cx, |picker, cx| picker.set_value(color, window, cx));
+        for of in [Colored::Menu, Colored::Item] {
+            let picker = self.fields.color(of);
+            if let Some(color) = self.color(of).map(crate::theme::color)
+                && picker.read(cx).value() != Some(color)
+            {
+                picker.update(cx, |picker, cx| picker.set_value(color, window, cx));
+            }
         }
         let Some(menu) = self.menu() else {
             return;
@@ -758,13 +952,13 @@ impl RadialPage {
         }
     }
 
-    fn add_menu(&mut self, menu: RadialMenu, cx: &mut Context<Self>) {
+    fn add_menu(&mut self, menu: RadialMenu, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.edit(|library| library.add_menu(menu), cx) {
-            self.select_menu(&id, cx);
+            self.open_new(&id, window, cx);
         }
     }
 
-    fn add_empty_menu(&mut self, cx: &mut Context<Self>) {
+    fn add_empty_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let taken = |name: &String| self.library.menus.iter().any(|menu| menu.name == *name);
         let name = (1..)
             .map(|number| match number {
@@ -773,10 +967,10 @@ impl RadialPage {
             })
             .find(|name| !taken(name))
             .unwrap_or_default();
-        self.add_menu(RadialMenu::new(name), cx);
+        self.add_menu(RadialMenu::new(name), window, cx);
     }
 
-    fn duplicate_menu(&mut self, cx: &mut Context<Self>) {
+    fn duplicate_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.menu.clone() else {
             return;
         };
@@ -789,13 +983,29 @@ impl RadialPage {
             cx,
         );
         if let Some(copy) = copy {
-            self.select_menu(&copy, cx);
+            self.open_new(&copy, window, cx);
         }
     }
 
-    /// Deletes a menu with everything on it.
+    /// Deletes a menu with everything on it. The list shows what took its place.
     pub fn delete_menu(&mut self, id: &MenuId, cx: &mut Context<Self>) {
-        self.edit(|library| library.remove_menu(id), cx);
+        let index = self.menu_index().filter(|_| self.menu.as_ref() == Some(id));
+        if self.edit(|library| library.remove_menu(id), cx).is_none() {
+            return;
+        }
+        let Some(index) = index else {
+            return;
+        };
+        self.is_open = false;
+        let menus = &self.library.menus;
+        if let Some(next) = menus
+            .get(index)
+            .or(menus.last())
+            .map(|menu| menu.id.clone())
+        {
+            self.select_menu(&next, cx);
+            self.wants_list = true;
+        }
     }
 
     /// The slider was moved. The keyboard moves it as well, and does not say when it is done.
@@ -994,7 +1204,7 @@ impl RadialPage {
                 let current = current.and_then(|icon| self.icons.iter().position(|it| it == icon));
                 self.choice = current.unwrap_or(0);
             }
-            Panel::Item | Panel::Menu | Panel::Center => return,
+            Panel::Item | Panel::Closed | Panel::Center => return,
         }
         let row = match self.panel {
             Panel::Icons => self.choice / COLUMNS,
@@ -1026,7 +1236,7 @@ impl RadialPage {
                     self.focus.focus(window, cx);
                 }
             }
-            Panel::Item | Panel::Menu | Panel::Center => {}
+            Panel::Item | Panel::Closed | Panel::Center => {}
         }
     }
 
@@ -1070,11 +1280,10 @@ impl RadialPage {
         self.is_stale = true;
     }
 
-    fn set_color(&mut self, color: Option<Rgb>, cx: &mut Context<Self>) {
-        if self.panel == Panel::Item {
-            self.edit_item(|item| item.color = color, cx);
-        } else {
-            self.edit_menu(|menu| menu.appearance.color = color, cx);
+    fn set_color(&mut self, of: Colored, color: Option<Rgb>, cx: &mut Context<Self>) {
+        match of {
+            Colored::Menu => self.edit_menu(|menu| menu.appearance.color = color, cx),
+            Colored::Item => self.edit_item(|item| item.color = color, cx),
         }
     }
 }

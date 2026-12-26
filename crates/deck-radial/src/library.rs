@@ -764,7 +764,7 @@ mod tests {
             pages.iter().map(|page| page.id.clone()).collect()
         };
         assert_eq!(ids(&library), [second.clone(), first.clone()]);
-        assert_eq!(library.menu(&menu).unwrap().start_index(None), 1);
+        assert_eq!(library.menu(&menu).unwrap().start_index(), 1);
         library.set_initial_page(&menu, &second).unwrap();
         let copy = library.duplicate_page(&menu, &second).unwrap();
         assert_eq!(ids(&library), [second.clone(), copy.clone(), first.clone()]);
@@ -883,6 +883,41 @@ mod tests {
             assert!(RadialStore::open(&paths).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    /// Menus could once open with the page they were closed with.
+    #[test]
+    fn a_file_with_a_start_page_still_loads() {
+        let (_directory, paths, store) = store();
+        let page = |id: &str| format!(r#"{{"id":"{id}","name":"{id}","slots":[null]}}"#);
+        let text = format!(
+            r#"{{"version":1,"menus":[{{"id":"m","name":"n","shortcut":"Ctrl+F5",
+                "activation":"tap","pages":[{},{}],"initial_page":"b",
+                "start_page":"last_used","paging":"clamp"}}]}}"#,
+            page("a"),
+            page("b")
+        );
+        std::fs::write(store.path(), text).unwrap();
+        let store = RadialStore::open(&paths).unwrap();
+        let library = store.snapshot();
+        let menu = &library.menus[0];
+        assert_eq!((menu.start_index(), menu.pages.len()), (1, 2));
+        assert_eq!(menu.shortcut, "Ctrl+F5".parse().ok());
+        assert_eq!(menu.paging, crate::Paging::Clamp);
+        let edit = store.edit(|library| {
+            library.menus[0].name = "new".into();
+            Ok(())
+        });
+        edit.unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(
+            text.contains("\"new\"") && !text.contains("start_page"),
+            "{text}"
+        );
+        assert_eq!(
+            RadialStore::open(&paths).unwrap().snapshot(),
+            store.snapshot()
+        );
     }
 
     #[test]

@@ -2,10 +2,9 @@
 
 use crate::capture::{CaptureLevel, CaptureReport, PointerCapture, PointerEvent, TimedEvent};
 use crate::geometry::Point;
-use crate::model::{MenuId, PageId, RadialMenu};
+use crate::model::{MenuId, RadialMenu};
 use crate::session::{Effect, RadialSession, SessionEvent, SessionOptions};
 use deck_core::flume::Receiver;
-use std::collections::HashMap;
 use std::time::Instant;
 
 /// Runs one menu at a time and owns the pointer capture.
@@ -53,9 +52,6 @@ pub struct RadialController {
     options: SessionOptions,
     session: Option<RadialSession>,
     report: Option<CaptureReport>,
-    /// The page each menu was closed with, for [`StartPage::LastUsed`](crate::StartPage). Kept
-    /// until the app ends.
-    pages: HashMap<MenuId, PageId>,
 }
 
 impl RadialController {
@@ -67,7 +63,6 @@ impl RadialController {
             options,
             session: None,
             report: None,
-            pages: HashMap::new(),
         }
     }
 
@@ -117,7 +112,7 @@ impl RadialController {
             return self.handle(SessionEvent::ShortcutPressed, at);
         }
         let mut effects = self.close();
-        let page = menu.start_index(self.pages.get(&menu.id));
+        let page = menu.start_index();
         let mut session = RadialSession::new(menu.clone(), page, self.options);
         let opened = session.handle(SessionEvent::Opened { origin }, at);
         self.session = Some(session);
@@ -203,12 +198,12 @@ impl RadialController {
 
     /// Frees the pointer if the session is over.
     fn finish(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
-        if let Some(session) = self.session.take_if(|session| session.is_over()) {
+        if (self.session)
+            .take_if(|session| session.is_over())
+            .is_some()
+        {
             self.capture.end();
             self.report = None;
-            if let Some(page) = session.page_id() {
-                (self.pages).insert(session.menu_id().clone(), page.clone());
-            }
         }
         effects
     }
@@ -226,7 +221,7 @@ mod tests {
     use super::*;
     use crate::capture::fake::{FakeCapture, FakePointer};
     use crate::capture::{CaptureError, LostReason};
-    use crate::model::{Activation, RadialItem, RadialPage, StartPage};
+    use crate::model::{Activation, RadialItem, RadialPage};
     use crate::session::CloseReason;
     use deck_core::prelude::{Invocation, MouseButton};
     use std::time::Duration;
@@ -353,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_remembers_its_page() {
+    fn a_menu_always_opens_with_its_initial_page() {
         let (mut radial, _hand) = controller();
         let mut menu = menu(Activation::Hold);
         let open = |radial: &mut RadialController, menu: &RadialMenu| {
@@ -365,9 +360,9 @@ mod tests {
         };
         assert_eq!(open(&mut radial, &menu), 0);
         assert_eq!(open(&mut radial, &menu), 0);
-        menu.start_page = StartPage::LastUsed;
+        menu.initial_page = menu.pages[1].id.clone();
         assert_eq!(open(&mut radial, &menu), 1);
-        assert_eq!(open(&mut radial, &menu), 0);
+        assert_eq!(open(&mut radial, &menu), 1);
     }
 
     #[test]

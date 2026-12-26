@@ -4,6 +4,7 @@ use deck_core::command::{Command, Invocation};
 use deck_core::flume::Receiver;
 use deck_core::keys::Key;
 use deck_core::serde_json::json;
+use deck_core::settings::Appearance as Look;
 use deck_core::shortcut::{Shortcut, Trigger};
 use deck_radial::capture::{CaptureError, LostReason, PointerEvent};
 use deck_radial::{
@@ -12,7 +13,7 @@ use deck_radial::{
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::slider::{SliderEvent, SliderValue};
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{ClickOptions, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::pages::radial::{Panel, RadialPage as Editor};
@@ -401,7 +402,16 @@ struct Hand<'a> {
 }
 
 impl<'a> Hand<'a> {
+    /// Without motion: a test sees where everything ends up.
     fn new(app: &'a Headless, cx: &'a mut TestAppContext) -> Self {
+        let update = app.services.settings.update::<Look>(|look| {
+            look.reduce_motion = true;
+        });
+        update.unwrap();
+        Self::moving(app, cx)
+    }
+
+    fn moving(app: &'a Headless, cx: &'a mut TestAppContext) -> Self {
         app.install(cx);
         let (page, window) = app.open_page::<Editor>(cx);
         let mut hand = Self {
@@ -428,14 +438,46 @@ impl<'a> Hand<'a> {
         result
     }
 
+    fn resize(&mut self, width: f32, height: f32) {
+        let size = gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height));
+        self.cx.simulate_window_resize(self.window, size);
+        self.act(|_, _| {});
+    }
+
+    /// Clicks twice at the same place of the window, wherever the first click moves the target.
+    fn double_click_in_place(&mut self, id: impl Into<gpui_kit::ElementId>) {
+        self.act(|window, cx| {
+            let at = window.find(id).bounds().center();
+            let offset = at - window.find("radial").bounds().origin;
+            let options = ClickOptions::new().with_offset(offset).with_count(2);
+            window.click_with_options("radial", options, cx);
+        });
+    }
+
+    /// Whether all of it is inside of what scrolls it.
+    fn is_inside(&mut self, id: impl Into<gpui_kit::ElementId>, of: &'static str) -> bool {
+        self.act(|window, _| {
+            let (inner, outer) = (window.find(id).bounds(), window.find(of).bounds());
+            inner.top() >= outer.top() && inner.bottom() <= outer.bottom()
+        })
+    }
+
+    /// The whole page, where everything is below the ring.
+    fn scroll_page(&mut self, by: f32) {
+        let by = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(by));
+        self.act(|window, cx| window.scroll("stage", gpui_kit::ScrollDelta::Pixels(by), cx));
+    }
+
     fn click(&mut self, id: &'static str) {
         self.act(|window, cx| window.click(id, cx));
     }
 
-    /// To the end of the panel, which is longer than the window.
+    /// To the end of the settings of the menu, which are longer than the window.
     fn scroll_down(&mut self) {
         let far = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(-2000.0));
-        self.act(|window, cx| window.scroll("panel", gpui_kit::ScrollDelta::Pixels(far), cx));
+        self.act(|window, cx| {
+            window.scroll("menu-settings", gpui_kit::ScrollDelta::Pixels(far), cx)
+        });
     }
 
     fn click_nth(&mut self, id: &'static str, index: usize) {
@@ -485,6 +527,34 @@ impl<'a> Hand<'a> {
             window.input(text, cx);
             window.press("enter", cx);
         });
+    }
+
+    fn has(&mut self, id: impl Into<gpui_kit::ElementId>) -> bool {
+        self.act(|window, _| window.try_find(id).is_some())
+    }
+
+    fn is_focused(&mut self, id: impl Into<gpui_kit::ElementId>) -> bool {
+        self.act(|window, _| window.find(id).focused() == Some(true))
+    }
+
+    /// The button at the side of the mouse.
+    fn mouse_back(&mut self, over: impl Into<gpui_kit::ElementId>) {
+        let button = gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back);
+        let options = ClickOptions::new().with_button(button);
+        self.act(|window, cx| window.click_with_options(over, options, cx));
+    }
+
+    /// The list is shown, with this menu selected, in sight and with the keyboard.
+    fn is_listed(&mut self, index: usize) -> bool {
+        let is_open = self.see(|editor| editor.is_menu_open());
+        let row = self.act(|window, _| {
+            let list = window.find("menus").bounds();
+            let row = window.find(("menu", index));
+            let (top, bottom) = (row.bounds().top(), row.bounds().bottom());
+            let is_in_sight = top >= list.top() && bottom <= list.bottom();
+            (row.selected(), row.focused(), is_in_sight)
+        });
+        !is_open && row == (Some(true), Some(true), true)
     }
 
     fn see<T>(&mut self, look: impl FnOnce(&Editor) -> T) -> T {
@@ -545,14 +615,22 @@ fn the_first_menu_is_ready_to_be_changed(cx: &mut TestAppContext) {
         assert!(item.icon.is_some(), "{}", item.label);
     }
 
-    // Another one, which starts empty.
+    // Another one, which starts empty, and asks for its name.
+    assert!(hand.see(|editor| editor.is_menu_open()));
+    hand.click("menu-back");
     hand.click("add-menu");
+    assert!(hand.see(|editor| editor.is_menu_open()));
     assert_eq!(hand.menu().name, "New menu");
-    hand.write("Name", "Sounds");
+    hand.act(|window, cx| {
+        window.input("Sounds", cx);
+        window.press("enter", cx);
+    });
     assert_eq!(hand.menu().name, "Sounds");
     hand.scroll_down();
     hand.click("copy-menu");
     assert_eq!(hand.menu().name, "Sounds copy");
+    hand.click("menu-back");
+    assert!(hand.is_listed(2));
     hand.click_nth("menu", 0);
     assert_eq!(hand.menu().id, menu.id);
 
@@ -561,13 +639,458 @@ fn the_first_menu_is_ready_to_be_changed(cx: &mut TestAppContext) {
     hand.click("delete-menu");
     assert!(hand.act(|window, cx| window.has_active_dialog(cx)));
     assert_eq!(app.services.radial.library().menus.len(), 3);
-    let page = hand.page.clone();
-    hand.act(|window, cx| {
-        window.close_dialog(cx);
-        page.update(cx, |page, cx| page.delete_menu(&menu.id, cx));
+    hand.click("ok");
+    settle(hand.cx, "deleting", |_| {
+        app.services.radial.library().menus.len() == 2
     });
-    assert_eq!(app.services.radial.library().menus.len(), 2);
     assert_eq!(hand.menu().name, "Sounds");
+    // The list has what took its place.
+    assert!(hand.is_listed(0));
+}
+
+/// Three menus: "Main" and two empty ones.
+fn add_menus(app: &Headless) -> Vec<MenuId> {
+    let first = add_menu(app, Activation::Hold);
+    let store = app.services.radial.store().unwrap();
+    let mut ids = vec![first];
+    for name in ["Second", "Third"] {
+        let added = store.edit(|library| library.add_menu(RadialMenu::new(name)));
+        ids.push(added.unwrap());
+    }
+    ids
+}
+
+#[gpui_kit::test]
+fn a_menu_opens_in_place_of_the_list_and_back(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let ids = add_menus(&app);
+    let mut hand = Hand::new(&app, cx);
+    let shown = |hand: &mut Hand| hand.see(|editor| editor.menu().unwrap().id.clone());
+    assert!(hand.has("menus") && !hand.has("menu-settings"));
+    assert_eq!(shown(&mut hand), ids[0]);
+
+    let column = hand.act(|window, _| window.find("menus").bounds());
+    hand.click_nth("menu", 1);
+    assert_eq!(shown(&mut hand), ids[1]);
+    assert!(!hand.has("menus") && hand.has("Name"));
+    let settings = hand.act(|window, _| window.find("menu-settings").bounds());
+    assert_eq!(
+        (settings.left(), settings.size.width),
+        (column.left(), column.size.width)
+    );
+    // The first page is the only one to begin with, so there is nothing to choose.
+    assert!(!hand.has("start") && !hand.has("paging"));
+
+    hand.click("menu-back");
+    assert!(hand.is_listed(1));
+    assert_eq!(shown(&mut hand), ids[1]);
+
+    // Through the list, with the ring following, and in again.
+    hand.press("down");
+    assert!(hand.is_listed(2));
+    assert_eq!(shown(&mut hand), ids[2]);
+    hand.press("down");
+    assert!(hand.is_listed(0));
+    hand.press("up");
+    hand.press("up");
+    assert!(hand.is_listed(1));
+    hand.press("enter");
+    assert!(hand.see(|editor| editor.is_menu_open()));
+    // Tab goes on with the first control.
+    hand.press("tab");
+    assert!(hand.is_focused("menu-back"));
+    hand.press("escape");
+    assert!(hand.is_listed(1));
+
+    // Escape and the side button leave a field first.
+    for by_mouse in [false, true] {
+        hand.click_nth("menu", 1);
+        let name = if by_mouse { "Third one" } else { "Second one" };
+        hand.act(|window, cx| {
+            window.click("Name", cx);
+            window.press("ctrl-a", cx);
+            window.input(name, cx);
+        });
+        for is_open in [true, false] {
+            if by_mouse {
+                hand.mouse_back("menu-settings");
+            } else {
+                hand.press("escape");
+            }
+            assert_eq!(hand.see(|editor| editor.is_menu_open()), is_open);
+            assert_eq!(hand.menu().name, name);
+        }
+        assert!(hand.is_listed(1));
+    }
+    // From the ring as well.
+    hand.click_nth("menu", 1);
+    hand.mouse_back("ring");
+    assert!(hand.is_listed(1));
+}
+
+#[gpui_kit::test]
+fn the_list_scrolls_to_the_menu_that_was_open(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let store = app.services.radial.store().unwrap();
+    for number in 0..40 {
+        let menu = RadialMenu::new(format!("Menu {number}"));
+        store.edit(|library| library.add_menu(menu)).unwrap();
+    }
+    let mut hand = Hand::new(&app, cx);
+    hand.click("add-menu");
+    hand.press("escape");
+    hand.press("escape");
+    assert!(hand.is_listed(40));
+    hand.press("home");
+    assert!(hand.is_listed(0));
+    hand.press("up");
+    assert!(hand.is_listed(40));
+}
+
+#[gpui_kit::test]
+fn the_panel_is_only_there_for_a_slot(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menus(&app);
+    let mut hand = Hand::new(&app, cx);
+    let middle = |hand: &mut Hand| {
+        hand.act(|window, _| {
+            let (ring, stage) = (window.find("ring").bounds(), window.find("stage").bounds());
+            let off = ring.center().x - stage.center().x;
+            assert!(off.abs() <= gpui_kit::px(1.0), "{off:?}");
+            (ring.size, stage.size.width)
+        })
+    };
+    hand.click_nth("menu", 0);
+    assert!(!hand.has("panel"));
+    let (ring, wide) = middle(&mut hand);
+
+    hand.click_nth("slot", 0);
+    assert!(hand.has("panel") && hand.has("Label"));
+    // The settings of the menu stay beside it, with a color of their own.
+    assert!(hand.has("Name") && hand.has("highlight") && hand.has("color"));
+    let (same, narrower) = middle(&mut hand);
+    assert_eq!(same, ring);
+    assert!(narrower < wide);
+    hand.press("escape");
+    assert!(!hand.has("panel"));
+    assert_eq!(middle(&mut hand), (ring, wide));
+    assert!(hand.see(|editor| editor.is_menu_open()));
+
+    // The arrow keys can be on an empty slot, and a page can change, and nothing jumps.
+    hand.click_nth("slot", 0);
+    hand.click_nth("page", 1);
+    assert_eq!(hand.selected(), (Some(0), Some("three".to_owned())));
+    assert_eq!(middle(&mut hand).1, narrower);
+    hand.click_nth("page", 0);
+    hand.click_nth("slot", 0);
+    hand.press("right");
+    assert_eq!(hand.selected(), (Some(1), None));
+    assert_eq!(middle(&mut hand).1, narrower);
+    assert!(hand.has("action"));
+    hand.click("back");
+    assert!(!hand.has("panel"));
+
+    // Escape goes back from the settings of the menu when the keyboard is there.
+    hand.click_nth("slot", 0);
+    hand.click("Name");
+    hand.press("escape");
+    hand.press("escape");
+    assert!(hand.is_listed(0) && hand.has("panel"));
+    hand.press("down");
+    assert!(hand.is_listed(1) && !hand.has("panel"));
+}
+
+#[gpui_kit::test]
+fn each_color_goes_where_it_was_picked(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    hand.click_nth("menu", 0);
+    hand.click_nth("slot", 0);
+    hand.act(|window, cx| window.within("panel").click("Blue", cx));
+    let color = hand.see(|editor| editor.item().unwrap().color);
+    assert!(color.is_some());
+    assert_eq!(hand.menu().appearance.color, None);
+    hand.scroll_down();
+    hand.act(|window, cx| window.within("menu-settings").click("Red", cx));
+    let highlight = hand.menu().appearance.color;
+    assert!(highlight.is_some() && highlight != color);
+    assert_eq!(hand.see(|editor| editor.item().unwrap().color), color);
+}
+
+/// In the smallest window the panel takes the place of the column, and the ring stays. At a larger
+/// interface scale everything is below the ring.
+#[gpui_kit::test]
+fn small_windows_reach_everything(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let ids = add_menus(&app);
+    let mut hand = Hand::new(&app, cx);
+    let left = |hand: &mut Hand| hand.act(|window, _| window.find("ring").bounds().left());
+
+    hand.resize(820.0, 520.0);
+    let before = left(&mut hand);
+    hand.click_nth("menu", 0);
+    hand.click_nth("slot", 0);
+    assert!(hand.has("Label") && !hand.has("menu-settings"));
+    assert_eq!(left(&mut hand), before);
+    hand.press("escape");
+    assert!(hand.has("menu-settings") && !hand.has("panel"));
+    hand.mouse_back("ring");
+    assert!(hand.is_listed(0));
+
+    // Narrower than the window can be made, as a large scale does.
+    hand.resize(640.0, 520.0);
+    assert!(hand.has("menu-picker") && hand.has("menus"));
+    hand.press("down");
+    hand.press("enter");
+    assert_eq!(hand.see(|editor| editor.menu().unwrap().id.clone()), ids[1]);
+    assert!(hand.has("menu-settings"));
+    hand.press("escape");
+    assert!(hand.has("menus") && hand.is_focused(("menu", 1usize)));
+    hand.press("up");
+    hand.scroll_page(2000.0);
+    hand.click_nth("slot", 0);
+    assert!(hand.has("Label") && !hand.has("ring"));
+    hand.click("back");
+    assert!(hand.has("ring") && hand.has("menus"));
+    // A new one is scrolled to its name.
+    hand.scroll_page(-2000.0);
+    hand.click("add-menu");
+    assert!(hand.is_focused("Name"));
+    assert!(hand.is_inside("Name", "stage") && hand.is_inside("menu-back", "stage"));
+}
+
+/// The list is longer than the window, and the ring is above it.
+#[gpui_kit::test]
+fn below_the_ring_the_page_scrolls_to_what_was_opened(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let store = app.services.radial.store().unwrap();
+    for number in 0..25 {
+        let menu = RadialMenu::new(format!("Menu {number}"));
+        store.edit(|library| library.add_menu(menu)).unwrap();
+    }
+    let mut hand = Hand::new(&app, cx);
+    hand.resize(640.0, 600.0);
+    let in_sight = |hand: &mut Hand, index: usize| {
+        hand.is_focused(("menu", index)) && hand.is_inside(("menu", index), "stage")
+    };
+    for index in [3, 24] {
+        hand.scroll_page(if index == 24 { -3000.0 } else { -200.0 });
+        hand.click_nth("menu", index);
+        assert!(hand.see(|editor| editor.is_menu_open()));
+        assert!(hand.is_inside("menu-back", "stage"), "{index}");
+        hand.press("escape");
+        assert!(in_sight(&mut hand, index), "{index}");
+    }
+    hand.press("home");
+    assert!(in_sight(&mut hand, 0));
+    for index in 1..=15 {
+        hand.press("down");
+        assert!(in_sight(&mut hand, index), "{index}");
+    }
+    hand.press("end");
+    assert!(in_sight(&mut hand, 24));
+    // Whoever scrolls away is left there.
+    hand.scroll_page(3000.0);
+    assert!(hand.is_inside("ring", "stage") && !hand.is_inside(("menu", 24usize), "stage"));
+}
+
+/// The panel makes the ring move, and the second click must not hit what comes there.
+#[gpui_kit::test]
+fn a_double_click_is_like_one(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menus(&app);
+    let mut hand = Hand::new(&app, cx);
+    for (width, height) in [(1080.0, 720.0), (900.0, 600.0), (640.0, 600.0)] {
+        hand.resize(width, height);
+        for slot in 0..8 {
+            hand.double_click_in_place(("slot", slot));
+            assert_eq!(hand.see(|editor| editor.slot()), Some(slot), "{width}");
+            let labels = hand.labels();
+            let panel = match labels[slot] {
+                Some(_) => Panel::Item,
+                None => Panel::Actions,
+            };
+            assert_eq!(hand.see(|editor| editor.panel()), panel, "{slot} {width}");
+            // The way back is one step as well.
+            hand.act(|_, _| {});
+            while hand.see(|editor| editor.panel()) != Panel::Closed {
+                hand.click("back");
+            }
+            assert_eq!(hand.labels(), labels);
+        }
+    }
+    hand.resize(900.0, 600.0);
+    hand.click_nth("menu", 0);
+    hand.click_nth("slot", 0);
+    hand.double_click_in_place("back");
+    assert!(hand.see(|editor| editor.is_menu_open()) && !hand.has("panel"));
+    hand.double_click_in_place("menu-back");
+    // Below the row there is the field with the shortcut then, which would start to record.
+    for index in 0..3 {
+        hand.double_click_in_place(("menu", index));
+        assert!(hand.see(|editor| editor.is_menu_open()));
+        assert!(hand.is_focused("menu-settings"), "{index}");
+        hand.press("escape");
+        assert!(hand.is_listed(index));
+    }
+    // The pages stay where they are.
+    hand.resize(1080.0, 720.0);
+    hand.click_nth("menu", 0);
+    hand.click_nth("slot", 1);
+    hand.double_click_in_place(("page", 1usize));
+    assert!(hand.is_focused("Name of the page"));
+}
+
+#[gpui_kit::test]
+fn the_ring_moves_over_for_the_panel(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::moving(&app, cx);
+    hand.resize(1080.0, 720.0);
+    let left =
+        |hand: &mut Hand| hand.act(|window, _| f32::from(window.find("ring").bounds().left()));
+    let start = left(&mut hand);
+    hand.click_nth("slot", 0);
+    let mut places = vec![start];
+    for frame in 0..40 {
+        hand.cx.executor().advance_clock(Duration::from_millis(16));
+        places.push(left(&mut hand));
+        if frame == 0 {
+            // A slot is hit where it is right now.
+            hand.click_nth("slot", 4);
+            assert_eq!(hand.see(|editor| editor.slot()), Some(4));
+        }
+    }
+    let end = places[places.len() - 1];
+    assert!((start - end - 128.5).abs() < 1.0, "{places:?}");
+    assert!(places.windows(2).all(|two| two[1] <= two[0]), "{places:?}");
+    assert!(
+        places.windows(2).all(|two| two[0] - two[1] < 60.0),
+        "{places:?}"
+    );
+    assert!((places[20] - end).abs() < 1.0, "{places:?}");
+
+    // And back, from the middle of the way.
+    hand.press("escape");
+    for _ in 0..40 {
+        hand.cx.executor().advance_clock(Duration::from_millis(16));
+        left(&mut hand);
+    }
+    assert!((left(&mut hand) - start).abs() < 1.0);
+}
+
+/// Tab scrolls to every control that it leads to, in the column, the panel and the whole page.
+#[gpui_kit::test]
+fn tab_never_leaves_the_window(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    hand.click_nth("menu", 0);
+    let mut walk = |width: f32, height: f32, outer: &'static str, ids: &[&'static str]| {
+        hand.resize(width, height);
+        let mut seen = Vec::new();
+        for _ in 0..60 {
+            hand.press("tab");
+            for id in ids {
+                if hand.has(*id) && hand.is_focused(*id) {
+                    assert!(hand.is_inside(*id, outer), "{id} at {width}x{height}");
+                    seen.push(*id);
+                }
+            }
+        }
+        for id in ids {
+            assert!(seen.contains(id), "{id} at {width}x{height}: {seen:?}");
+        }
+    };
+    let settings = ["record", "place", "highlight", "copy-menu", "delete-menu"];
+    walk(900.0, 600.0, "settings-list", &settings);
+    walk(900.0, 400.0, "settings-list", &settings);
+    walk(640.0, 400.0, "stage", &settings);
+    hand.resize(1080.0, 720.0);
+    hand.click_nth("slot", 0);
+    hand.resize(1080.0, 400.0);
+    let mut seen = Vec::new();
+    for _ in 0..60 {
+        hand.press("tab");
+        for id in ["color", "enabled", "remove-item"] {
+            if hand.is_focused(id) {
+                assert!(hand.is_inside(id, "panel"), "{id}");
+                seen.push(id);
+            }
+        }
+    }
+    assert!(seen.len() >= 3, "{seen:?}");
+}
+
+#[gpui_kit::test]
+fn a_long_shortcut_stays_in_the_column(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let id = add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    hand.click_nth("menu", 0);
+    let field = |hand: &mut Hand| {
+        hand.act(|window, _| {
+            let (field, name) = (window.find("record").bounds(), window.find("Name").bounds());
+            assert!(field.right() <= name.right(), "{field:?} {name:?}");
+            f32::from(field.size.height)
+        })
+    };
+    assert_eq!(field(&mut hand), 32.0);
+    let long = "Ctrl+Alt+Shift+Super+F12".parse::<Shortcut>().unwrap();
+    let store = app.services.radial.store().unwrap();
+    store
+        .edit(|library| library.set_shortcut(&id, Some(long)))
+        .unwrap();
+    settle(hand.cx, "the shortcut", |_| {
+        app.services.radial.library().menus[0].shortcut == Some(long)
+    });
+    hand.act(|_, _| {});
+    // All of the keys can be read, in two lines.
+    assert_eq!(field(&mut hand), 56.0);
+}
+
+#[gpui_kit::test]
+fn the_page_is_as_it_was_left(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let ids = add_menus(&app);
+    let mut hand = Hand::new(&app, cx);
+    let state = |hand: &mut Hand| {
+        hand.see(|editor| (editor.menu().unwrap().id.clone(), editor.is_menu_open()))
+    };
+    hand.click_nth("menu", 1);
+    // Another page of the window.
+    hand.click("page-macros");
+    assert!(!hand.has("menu-settings"));
+    hand.click("page-radial_menus");
+    assert!(hand.has("menu-settings"));
+    assert_eq!(state(&mut hand), (ids[1].clone(), true));
+
+    // Another window.
+    for is_open in [true, false] {
+        if !is_open {
+            hand.click("menu-back");
+        }
+        let closed = hand.window;
+        app.services.request(Request::HideAll);
+        settle(hand.cx, "closing", |cx| !cx.windows().contains(&closed));
+        let (page, window) = app.open_page::<Editor>(hand.cx);
+        assert_ne!(window, closed);
+        (hand.page, hand.window) = (page, window);
+        assert_eq!(state(&mut hand), (ids[1].clone(), is_open));
+        assert_eq!(hand.has("menu-settings"), is_open);
+    }
 }
 
 #[gpui_kit::test]
@@ -633,7 +1156,7 @@ fn a_slot_gets_an_action_a_label_and_an_icon(cx: &mut TestAppContext) {
     assert_eq!(copies.count(), 2);
     hand.click("remove-item");
     assert_eq!(hand.labels().iter().flatten().count(), 4);
-    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Closed);
 }
 
 #[gpui_kit::test]
@@ -790,7 +1313,7 @@ fn everything_on_the_ring_works_with_the_keyboard(cx: &mut TestAppContext) {
     hand.click_nth("slot", 0);
     hand.press("escape");
     assert_eq!(hand.selected(), (None, None));
-    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Closed);
 }
 
 #[gpui_kit::test]
@@ -815,10 +1338,10 @@ fn the_icons_are_a_grid_for_the_arrow_keys(cx: &mut TestAppContext) {
     assert_eq!(third.as_ref(), Some(&all[2]));
     // It opens on the icon that the item has.
     let below = pick(&mut hand, &["down", "left"]);
-    assert_eq!(below.as_ref(), Some(&all[8]));
+    assert_eq!(below.as_ref(), Some(&all[7]));
     // The search field has a use for these keys as well.
-    let ninth = pick(&mut hand, &["pagedown", "pageup", "left", "right"]);
-    assert_eq!(ninth.as_ref(), Some(&all[8]));
+    let eighth = pick(&mut hand, &["pagedown", "pageup", "left", "right"]);
+    assert_eq!(eighth.as_ref(), Some(&all[7]));
     assert_eq!(pick(&mut hand, &["end", "home"]), None);
 }
 
@@ -843,7 +1366,7 @@ fn the_middle_can_have_an_action(cx: &mut TestAppContext) {
     assert_eq!(choose(&mut hand, "test.two"), two);
     assert_eq!(choose(&mut hand, "cancel"), None);
     hand.press("escape");
-    assert_eq!(hand.see(|editor| editor.panel()), Panel::Menu);
+    assert_eq!(hand.see(|editor| editor.panel()), Panel::Closed);
 }
 
 #[gpui_kit::test]

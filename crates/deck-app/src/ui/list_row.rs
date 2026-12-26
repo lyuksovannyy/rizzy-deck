@@ -1,4 +1,4 @@
-use super::{DISABLED, ICON_GAP, ROW_INSET, icon};
+use super::{DISABLED, ICON_GAP, ROW_INSET, RevealOnTab as _, icon};
 use crate::theme::{ActiveTokens as _, Tokens, radius, text, u};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -55,6 +55,8 @@ pub struct ListRow {
     disabled: bool,
     compact: bool,
     tab_stop: bool,
+    has_outline: bool,
+    focus: Option<FocusHandle>,
     height: f32,
     role: Role,
     position: Option<(usize, usize)>,
@@ -89,6 +91,8 @@ impl ListRow {
             disabled: false,
             compact: false,
             tab_stop: false,
+            has_outline: false,
+            focus: None,
             height: Self::HEIGHT,
             role: Role::ListBoxOption,
             position: None,
@@ -180,6 +184,17 @@ impl ListRow {
     /// Lets Tab reach the row, and Enter and Space click it.
     pub fn tab_stop(mut self) -> Self {
         self.tab_stop = true;
+        self.has_outline = true;
+        self
+    }
+
+    /// For a list where the arrow keys move the selection, and the keyboard with it: the selected
+    /// row has this handle and is a [`Self::tab_stop`]. The others are given `None`, and line up
+    /// with it.
+    pub fn track_focus(mut self, focus: Option<&FocusHandle>) -> Self {
+        self.focus = focus.map(|focus| focus.clone().tab_index(0).tab_stop(true));
+        self.tab_stop = focus.is_some();
+        self.has_outline = true;
         self
     }
 
@@ -295,10 +310,14 @@ impl RenderOnce for ListRow {
                 this.hover(|style| style.bg(hovered))
                     .active(|style| style.bg(pressed))
             })
+            .when_some(self.focus.filter(|_| !disabled), |this, focus| {
+                this.track_focus(&focus)
+            })
+            .when(self.has_outline, |this| {
+                this.border_1().border_color(ring.opacity(0.0))
+            })
             .when(self.tab_stop, |this| {
-                this.border_1()
-                    .border_color(ring.opacity(0.0))
-                    .when(!disabled, |this| this.tab_index(0))
+                this.when(!disabled, |this| this.tab_index(0))
                     .focus_visible(|style| style.border_color(ring))
             })
             .when_some(self.icon, |this, name| {
@@ -374,5 +393,6 @@ impl RenderOnce for ListRow {
             .when_some(self.on_click.filter(|_| !disabled), |this, handler| {
                 this.on_click(handler)
             })
+            .reveal_on_tab()
     }
 }

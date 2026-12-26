@@ -29,7 +29,7 @@ use deck_radial::capture::{NoCapture, PointerCapture, TimedEvent};
 use deck_radial::{
     Activation, CaptureLevel, CaptureMode, CaptureOptions, CaptureReport, CloseReason, Effect,
     Located, MenuId, OpenAt, PageId, Point, PointerLocator, RadialController, RadialLibrary,
-    RadialMenu, RadialSettings, RadialStore, Screen, SessionEvent, StartPage,
+    RadialMenu, RadialSettings, RadialStore, Screen, SessionEvent,
 };
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -294,7 +294,7 @@ impl Radial {
     }
 
     /// Opens a menu as if its shortcut had been tapped: it stays open until something is picked.
-    /// Without `page`, it opens with the page it always does.
+    /// Without `page`, it opens with its initial page.
     pub fn open(&self, menu: &MenuId, page: Option<PageId>) -> Result<(), ServiceError> {
         self.order(Order::Open {
             menu: Some(menu.to_string()),
@@ -526,7 +526,6 @@ impl Worker {
                 // Nobody holds a key.
                 menu.activation = Activation::Tap;
                 if let Some(page) = page {
-                    menu.start_page = StartPage::Initial;
                     menu.initial_page = page;
                 }
                 self.open(&menu, now);

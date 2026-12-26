@@ -418,7 +418,7 @@ mod tests {
         let menu = starter(&commands);
         assert_eq!(menu.pages.len(), 2);
         assert_eq!(menu.pages[0].slots.len(), 2);
-        assert_eq!(menu.start_index(None), 0);
+        assert_eq!(menu.start_index(), 0);
         for (_, item) in menu.pages.iter().flat_map(|page| page.slots.items()) {
             assert!(commands.get(item.action.command.as_str()).is_some());
             let Some(Icon::Lucide(icon)) = &item.icon else {

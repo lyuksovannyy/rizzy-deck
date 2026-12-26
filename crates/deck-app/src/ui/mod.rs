@@ -37,6 +37,7 @@ pub use undo_bar::{Removed, UndoBar};
 
 use crate::assets::icon_path;
 use crate::theme::{text, u};
+use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
 use gpui_kit::{Hsla, ParentElement as _, SharedString, Styled as _, div};
@@ -72,6 +73,18 @@ impl Named for Button {
             .child(div().text_size(u(text::BODY)).child(label))
     }
 }
+
+/// Scrolls to a control that is not one of the Kit's when Tab gives it the keyboard.
+pub trait RevealOnTab: A11yDisabledExt {
+    /// At the end of everything else that is said about the control. What scrolls needs a scrollbar
+    /// of the Kit for this.
+    fn reveal_on_tab(self) -> Self::Output {
+        // The Kit scrolls to every control that says whether it is disabled.
+        self.a11y_disabled(false)
+    }
+}
+
+impl<E: A11yDisabledExt> RevealOnTab for E {}
 
 /// A number as a person writes it: without the noise of floating point, and without zeros at the
 /// end.

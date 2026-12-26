@@ -2,6 +2,7 @@ use crate::keys;
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 const SIDE: f32 = 20.0;
@@ -12,6 +13,7 @@ const GAP: f32 = 4.0;
 #[derive(IntoElement)]
 pub struct Keycaps {
     parts: Vec<SharedString>,
+    wraps: bool,
 }
 
 impl Keycaps {
@@ -23,6 +25,7 @@ impl Keycaps {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            wraps: false,
         }
     }
 
@@ -31,7 +34,10 @@ impl Keycaps {
     pub fn parse(shortcut: &str) -> Self {
         match keys::parse(shortcut) {
             Some(shortcut) => Self::new(shortcut),
-            None => Self { parts: Vec::new() },
+            None => Self {
+                parts: Vec::new(),
+                wraps: false,
+            },
         }
     }
 
@@ -55,6 +61,12 @@ impl Keycaps {
         let gaps = self.parts.len().saturating_sub(1) as f32;
         widths.fold(to_px(u(GAP), window) * gaps, |sum, width| sum + width)
     }
+
+    /// Goes on in another line where there is no room for all of them, in the middle of it.
+    pub fn wrap(mut self) -> Self {
+        self.wraps = true;
+        self
+    }
 }
 
 impl RenderOnce for Keycaps {
@@ -62,12 +74,19 @@ impl RenderOnce for Keycaps {
         let tokens = cx.tokens();
         div()
             .flex()
-            .flex_none()
+            .map(|this| {
+                if self.wraps {
+                    this.min_w_0().flex_wrap().justify_center()
+                } else {
+                    this.flex_none()
+                }
+            })
             .items_center()
             .gap(u(GAP))
             .children(self.parts.into_iter().map(|part| {
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
                     .h(u(SIDE))

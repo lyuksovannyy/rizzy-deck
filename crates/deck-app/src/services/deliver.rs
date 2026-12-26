@@ -147,7 +147,11 @@ impl Post {
 pub fn deliver(content: impl Into<Content>, delivery: Delivery, cx: &mut App) {
     let content = content.into();
     // An empty text has a format, but nothing in it.
-    if content.formats().iter().all(|format| format.data.is_empty()) {
+    if content
+        .formats()
+        .iter()
+        .all(|format| format.data.is_empty())
+    {
         return;
     }
     deliver_made(move || Ok(content), delivery, cx);
