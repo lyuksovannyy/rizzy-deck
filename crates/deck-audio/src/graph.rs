@@ -29,6 +29,8 @@ pub(crate) const COMMANDS: usize = 2_048;
 pub(crate) enum ChannelParam {
     InputGain(f32),
     Muted(bool),
+    /// The same for one side of a split channel.
+    SideMuted(Side, bool),
     Solo(bool),
     Fader(MixId, f32),
     SendMuted(MixId, bool),
@@ -139,6 +141,8 @@ pub(crate) struct ChannelInit {
     pub source: Box<RtSource>,
     pub input_gain: f32,
     pub muted: bool,
+    /// One for each [`Side`].
+    pub sides_muted: [bool; 2],
     pub solo: bool,
     /// Kept out of the microphone mix from the first block on.
     pub held: bool,
@@ -162,6 +166,10 @@ struct Lane {
     latency: Option<Duration>,
     /// Whether the processor makes some audio.
     is_active: bool,
+    /// Whether this side is muted. Only a split channel asks.
+    is_muted: bool,
+    /// Whether anything of the source gets as far as the faders.
+    audible: bool,
 }
 
 impl Lane {
@@ -179,6 +187,7 @@ pub(crate) struct Channel {
     id: ChannelId,
     source: Box<RtSource>,
     input_gain: Ramp,
+    muted: bool,
     solo: bool,
     /// Kept out of the microphone mix for as long as the user is muted.
     held: bool,
@@ -189,8 +198,6 @@ pub(crate) struct Channel {
     sends: [MixSend; MixId::COUNT],
     /// Removed by the user and fading out.
     leaving: bool,
-    /// Whether anything of the source gets as far as the faders.
-    audible: bool,
     /// Whether the source had audio for the block, or a processor makes some.
     is_active: bool,
 }
@@ -202,17 +209,27 @@ impl Channel {
             id: init.id,
             source: init.source,
             input_gain: ramp(init.input_gain),
+            muted: init.muted,
             solo: init.solo,
             held: init.held,
             is_split: init.is_split,
-            lanes: init.meters.map(|meter| Lane {
-                processor: None,
-                gate: ramp(if init.muted { 0.0 } else { 1.0 }),
-                meter,
-                block: vec![0.0; init.block_samples],
-                latency: None,
-                is_active: false,
-            }),
+            lanes: {
+                let mut sides_muted = init.sides_muted.into_iter();
+                init.meters.map(|meter| {
+                    let is_muted = sides_muted.next().unwrap_or_default();
+                    let is_shut = init.muted || init.is_split && is_muted;
+                    Lane {
+                        processor: None,
+                        gate: ramp(if is_shut { 0.0 } else { 1.0 }),
+                        meter,
+                        block: vec![0.0; init.block_samples],
+                        latency: None,
+                        is_active: false,
+                        is_muted,
+                        audible: false,
+                    }
+                })
+            },
             // The faders fade in from silence, so a channel never starts with a click.
             sends: init.sends.map(|(fader, muted)| MixSend {
                 fader,
@@ -220,14 +237,16 @@ impl Channel {
                 ramp: ramp(0.0),
             }),
             leaving: false,
-            audible: false,
             is_active: false,
         }
     }
 
     fn render(&mut self, channels: usize, sample_rate: u32, now: Duration) {
         // Asked before the gains move, because the block in which one reaches zero is still heard.
-        self.audible = !self.leaving && !self.input_gain.is_silent() && !self.is_shut();
+        let is_open = !self.leaving && !self.input_gain.is_silent();
+        for lane in &mut self.lanes {
+            lane.audible = is_open && !lane.gate.is_silent();
+        }
         let [first, second] = &mut self.lanes;
         let is_fed = self.source.read(&mut first.block, channels, now);
         self.input_gain.apply(&mut first.block, channels);
@@ -240,14 +259,18 @@ impl Channel {
         self.is_active = is_fed || first.is_active || (self.is_split && second.is_active);
     }
 
-    /// Whether nothing passes the mute any more. It is the same for both lanes.
+    /// Whether nothing passes the mutes any more.
     fn is_shut(&self) -> bool {
-        self.lanes[0].gate.is_silent()
+        let [first, second] = &self.lanes;
+        first.gate.is_silent() && (!self.is_split || second.gate.is_silent())
     }
 
-    fn set_gate(&mut self, gain: f32) {
+    /// Opens and shuts the lanes as the mutes say.
+    fn update_gates(&mut self) {
+        let is_shut = self.muted || self.leaving;
         for lane in &mut self.lanes {
-            lane.gate.set(gain);
+            let is_shut = is_shut || self.is_split && lane.is_muted;
+            lane.gate.set(if is_shut { 0.0 } else { 1.0 });
         }
     }
 
@@ -395,7 +418,7 @@ impl Graph {
                     for (sum, sample) in mix.block.iter_mut().zip(&self.scratch) {
                         *sum += sample;
                     }
-                    if channel.audible {
+                    if lane.audible {
                         mix.latency = mix.latency.max(latency);
                     }
                 }
@@ -538,17 +561,27 @@ impl Graph {
                 let channel = self.channel(id)?;
                 channel.leaving = true;
                 channel.solo = false;
-                channel.set_gate(0.0);
+                channel.update_gates();
                 None
             }
             Command::Channel(id, param) => {
                 let channel = self.channel(id)?;
                 match param {
                     ChannelParam::InputGain(gain) => channel.input_gain.set(gain),
-                    ChannelParam::Muted(muted) => channel.set_gate(if muted { 0.0 } else { 1.0 }),
+                    ChannelParam::Muted(muted) => {
+                        channel.muted = muted;
+                        channel.update_gates();
+                    }
+                    ChannelParam::SideMuted(side, muted) => {
+                        channel.lanes[side as usize].is_muted = muted;
+                        channel.update_gates();
+                    }
                     ChannelParam::Solo(solo) => channel.solo = solo,
                     ChannelParam::Held(held) => channel.held = held,
-                    ChannelParam::Split(is_split) => channel.is_split = is_split,
+                    ChannelParam::Split(is_split) => {
+                        channel.is_split = is_split;
+                        channel.update_gates();
+                    }
                     ChannelParam::Fader(mix, gain) => channel.sends[mix.index()].fader = gain,
                     ChannelParam::SendMuted(mix, muted) => {
                         channel.sends[mix.index()].muted = muted;

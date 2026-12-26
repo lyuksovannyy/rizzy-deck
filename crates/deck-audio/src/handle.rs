@@ -465,11 +465,51 @@ impl MixerHandle {
         Ok(())
     }
 
-    /// Takes the channel out of one mix and leaves the others alone.
+    /// Takes the channel out of one mix and leaves the others alone. A [side](Self::set_side_muted)
+    /// that comes back into a mix this way is not muted any more, and stays out of its other mixes.
     pub fn set_send_muted(&self, id: ChannelId, mix: MixId, muted: bool) -> Result<(), AudioError> {
-        self.set(id, ChannelParam::SendMuted(mix, muted), |channel| {
+        let mut control = self.shared.control.lock();
+        control.set(id, ChannelParam::SendMuted(mix, muted), |channel| {
             channel.set_send_muted(mix, muted);
-        })
+        })?;
+        let sides = &mut control.config_mut(id)?.muted_sides;
+        if !muted {
+            if sides.remove(&mix.side()).is_some() {
+                control.send(Command::Channel(
+                    id,
+                    ChannelParam::SideMuted(mix.side(), false),
+                ))?;
+            }
+        } else if let Some(back) = sides.get_mut(&mix.side()) {
+            back.retain(|other| *other != mix);
+        }
+        Ok(())
+    }
+
+    /// Mutes one side of a [split](SourceConfig::is_split) channel as [`Self::set_muted`] mutes all of
+    /// it: in its mixes and in the taps before the faders. It comes back into the mixes that it was in.
+    /// In any other channel it does nothing.
+    pub fn set_side_muted(&self, id: ChannelId, side: Side, muted: bool) -> Result<(), AudioError> {
+        let mut control = self.shared.control.lock();
+        let channel = control.config_mut(id)?;
+        if !channel.source.is_split() || channel.muted_sides.contains_key(&side) == muted {
+            return Ok(());
+        }
+        let changed: Vec<MixId> = if muted {
+            let is_in = |mix: &MixId| !channel.send(*mix).muted;
+            let changed: Vec<MixId> = side.mixes().filter(is_in).collect();
+            channel.muted_sides.insert(side, changed.clone());
+            changed
+        } else {
+            channel.muted_sides.remove(&side).unwrap_or_default()
+        };
+        control.send(Command::Channel(id, ChannelParam::SideMuted(side, muted)))?;
+        for mix in changed {
+            control.set(id, ChannelParam::SendMuted(mix, muted), |channel| {
+                channel.set_send_muted(mix, muted);
+            })?;
+        }
+        Ok(())
     }
 
     /// Mutes the user while sounds go on: keeps `voices` out of the [`Microphone`](MixId::Microphone)
@@ -969,6 +1009,7 @@ impl Control {
             source: Box::new(initial_source(&config.source, sample_rate)),
             input_gain: db_to_gain(config.input_gain_db),
             muted: config.muted,
+            sides_muted: Side::ALL.map(|side| config.muted_sides.contains_key(&side)),
             solo: config.solo,
             held: runtime.held,
             is_split: config.source.is_split(),
@@ -1006,6 +1047,10 @@ impl Control {
             ChannelParam::Solo(new.solo),
         ] {
             self.send(Command::Channel(id, param))?;
+        }
+        for side in Side::ALL {
+            let muted = new.muted_sides.contains_key(&side);
+            self.send(Command::Channel(id, ChannelParam::SideMuted(side, muted)))?;
         }
         for mix in MixId::ALL {
             let send = new.send(mix);

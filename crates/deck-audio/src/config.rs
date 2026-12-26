@@ -7,7 +7,7 @@ use deck_core::color::Rgb;
 use deck_core::fs;
 use deck_core::paths::Paths;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -85,7 +85,8 @@ impl MixId {
 }
 
 /// The two versions of the sound in a [split](SourceConfig::is_split) channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     /// What the user hears: all that the monitor mix gets.
     User,
@@ -96,6 +97,20 @@ pub enum Side {
 impl Side {
     /// Both of them.
     pub const ALL: [Self; 2] = [Self::User, Self::Others];
+
+    /// The mixes that get it.
+    pub fn mixes(self) -> impl Iterator<Item = MixId> {
+        MixId::ALL.into_iter().filter(move |mix| mix.side() == self)
+    }
+
+    /// The other one.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::User => Self::Others,
+            Self::Others => Self::User,
+        }
+    }
 }
 
 /// Where a channel's audio comes from.
@@ -217,6 +232,15 @@ pub struct ChannelConfig {
     /// before still name it, and no other channel gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joined: Option<ChannelId>,
+    /// The names that the user gave to the two channels from which this one was made. What still uses
+    /// one of them means that side, also if the channel has the same name now.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub former_names: BTreeMap<Side, String>,
+    /// The sides of a [split](SourceConfig::is_split) channel that are muted as [`Self::muted`] mutes
+    /// all of it, pre-fader taps included, with the mixes that such a side comes back into. Until then
+    /// it is muted in each of its mixes.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub muted_sides: BTreeMap<Side, Vec<MixId>>,
 }
 
 impl ChannelConfig {
@@ -463,6 +487,16 @@ impl MixerConfig {
 }
 
 pub(crate) fn sanitize_channel(channel: &mut ChannelConfig) {
+    if !channel.source.is_split() {
+        channel.muted_sides.clear();
+    }
+    for (side, back) in std::mem::take(&mut channel.muted_sides) {
+        for mix in side.mixes() {
+            channel.set_send_muted(mix, true);
+        }
+        let back = side.mixes().filter(|mix| back.contains(mix)).collect();
+        channel.muted_sides.insert(side, back);
+    }
     sanitize_db(&mut channel.input_gain_db);
     sanitize_db(&mut channel.monitor.gain_db);
     sanitize_db(&mut channel.stream.gain_db);
@@ -650,6 +684,31 @@ mod tests {
         });
         assert_eq!(config.sanitized().channels[0].joined, None);
         assert!(!SourceConfig::push("soundboard.stream").is_split());
+    }
+
+    #[test]
+    fn a_muted_side_is_in_none_of_its_mixes() {
+        let muted_sides = BTreeMap::from([(
+            Side::Others,
+            vec![MixId::Microphone, MixId::Monitor, MixId::Microphone],
+        )]);
+        let mut channel = ChannelConfig {
+            to_microphone: true,
+            muted_sides,
+            former_names: BTreeMap::from([(Side::User, "Horns".into())]),
+            ..ChannelConfig::new("Pads", SourceConfig::push(SPLIT_KEY))
+        };
+        sanitize_channel(&mut channel);
+        assert!(channel.stream.muted && !channel.to_microphone && !channel.monitor.muted);
+        assert_eq!(channel.muted_sides[&Side::Others], [MixId::Microphone]);
+        let json = serde_json::to_string(&channel).unwrap();
+        assert!(json.contains(r#""muted_sides":{"others":["microphone"]}"#));
+        let read: ChannelConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, channel);
+
+        channel.source = SourceConfig::push("other");
+        sanitize_channel(&mut channel);
+        assert!(channel.muted_sides.is_empty());
     }
 
     #[test]

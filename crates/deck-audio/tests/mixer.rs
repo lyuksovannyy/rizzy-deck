@@ -828,6 +828,69 @@ fn a_split_channel_has_one_sound_for_the_user_and_one_for_others() {
     assert!(rig.handle.meters().others.is_empty());
 }
 
+/// A side is muted like a whole channel: its taps are silent, and it comes back as it was.
+#[test]
+fn a_side_of_a_split_channel_is_muted_like_a_whole_one() {
+    use deck_audio::{SPLIT_KEY, Side};
+    let channel = ChannelConfig {
+        to_microphone: false,
+        ..ChannelConfig::new("", SourceConfig::push(SPLIT_KEY))
+    };
+    let mut rig = Rig::new();
+    let id = rig.handle.add_channel(channel).unwrap();
+    // What the taps before the faders have, and the three mixes.
+    let hears = |rig: &mut Rig, taps: [f32; 2], mixes: [f32; 3]| {
+        let points = [TapPoint::ChannelForUser(id), TapPoint::ChannelPreFader(id)];
+        let points = points.map(|point| rig.handle.tap(point).unwrap());
+        rig.run(20);
+        let last = points.map(|tap| tap.receiver().try_iter().last().unwrap().samples()[0]);
+        assert_eq!(last, taps);
+        assert_eq!(MixId::ALL.map(|mix| rig.level(mix)[0]), mixes);
+    };
+    let play = |rig: &Rig| {
+        for (side, level) in [(Side::User, 0.25), (Side::Others, 0.5)] {
+            let processor: Box<dyn Processor> = Box::new(Plays(level));
+            (rig.handle.set_side_processor(id, side, Some(processor))).unwrap();
+        }
+    };
+    play(&rig);
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.5, 0.0]);
+    let handle = rig.handle.clone();
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    hears(&mut rig, [0.25, 0.0], [0.25, 0.0, 0.0]);
+    // Also in another mixer.
+    let config = handle.config();
+    let muted = std::mem::replace(&mut rig, Rig::new());
+    drop(muted);
+    rig.handle.apply_config(config.clone()).unwrap();
+    assert_eq!(rig.handle.config().channels, config.channels);
+    let handle = rig.handle.clone();
+    play(&rig);
+    hears(&mut rig, [0.25, 0.0], [0.25, 0.0, 0.0]);
+    handle.set_side_muted(id, Side::User, true).unwrap();
+    hears(&mut rig, [0.0; 2], [0.0; 3]);
+    // Muted as a whole meanwhile, it comes back as it was.
+    handle.set_muted(id, true).unwrap();
+    handle.set_muted(id, false).unwrap();
+    hears(&mut rig, [0.0; 2], [0.0; 3]);
+    handle.set_side_muted(id, Side::User, false).unwrap();
+    hears(&mut rig, [0.25, 0.0], [0.25, 0.0, 0.0]);
+    handle.set_side_muted(id, Side::Others, false).unwrap();
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.5, 0.0]);
+
+    // Let into one mix, it is not muted, and is in no other mix because of that.
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    handle.set_send_muted(id, MixId::Microphone, false).unwrap();
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.0, 0.5]);
+    assert!(handle.channel(id).unwrap().muted_sides.is_empty());
+    // Taken out of a mix meanwhile, it stays out.
+    handle.set_side_muted(id, Side::Others, true).unwrap();
+    (handle.set_send_muted(id, MixId::Microphone, true)).unwrap();
+    handle.set_side_muted(id, Side::Others, false).unwrap();
+    hears(&mut rig, [0.25, 0.5], [0.25, 0.0, 0.0]);
+}
+
 /// What is pushed into a split channel is for everybody.
 #[test]
 fn a_split_channel_takes_pushed_sound_for_both_sides() {
