@@ -70,7 +70,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
-  buttons.
+  buttons. One on F13 can also work while a game holds Ctrl, Shift or Alt; see
+  [A shortcut while Ctrl, Shift or Alt is held](#a-shortcut-while-ctrl-shift-or-alt-is-held).
 - **Macros**: keys, text, mouse, delays, loops, conditions on the focused window, programs, microphone rules
   and any command of the deck. They can be recorded, except on Wayland. A right click on a macro in the list, or
   Shift+F10, opens its actions. The keys a macro presses do not run
@@ -129,6 +130,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
 | Emoji picker: pasting into the app you were in | Partly: the paste itself works on KDE (Wayland), run once into Kate with an emoji and a styled text; picking in the window with Enter is tested with a pretended keyboard only; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
+| Shortcuts that also work with Ctrl, Shift or Alt held | Not run; tested with a pretended desktop and a stand-in for KDE's shortcut service | Not run | Not run |
 | Mouse buttons as shortcuts | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: recording them | No on Wayland; partly in an X11 session, only tried under Xwayland [7] | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
@@ -193,6 +195,34 @@ has to be tried first.
 
 The **Diagnostics** page of the app shows what works on the computer it runs on, what is missing, and the
 command that adds it.
+
+### A shortcut while Ctrl, Shift or Alt is held
+
+A desktop runs a shortcut on F13 only if nothing else is held, so it does nothing while a game has you hold Ctrl.
+"Also with Ctrl, Shift or Alt held" lets it work with every mix of the three. It is below the shortcut of a
+macro, a sound and a radial menu; on the Shortcuts page, the arrow beside the shortcut of a command opens it. The
+game goes on to get Ctrl, Shift and Alt as before. Only F13 is kept from it. Nothing of this was tried on a real
+desktop yet.
+
+- It is offered for F1 to F24, media and launch keys, alone or with modifiers of their own. Mouse buttons work
+  with more held anyway. The Super key stays with the desktop, and so do Alt+F4 and, on Linux, Ctrl+Alt with F1 to
+  F12.
+- It is on from the start for a newly recorded lone F13 to F24, except on GNOME and Hyprland. It is off for every
+  shortcut that you already have.
+- A shortcut with exactly these keys goes first: with F13 for one macro and Ctrl+F13 for another, each runs its
+  own.
+
+| System | How it works |
+|---|---|
+| KDE (Wayland) | All combinations are keys of the one entry in KDE's shortcut settings, which lists them. Nothing is asked. One that you remove there stays away until you switch the option off and on |
+| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 8 for F13. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold |
+| Hyprland | Only its own configuration can do it. The switch is replaced by a line to copy |
+| Sway and other wlroots desktops | Not offered: they have no shortcuts of ours |
+| X11, Windows, macOS | Each combination is registered. On X11 the app in front gets no other key while you hold a shortcut, as without the option |
+
+If another program has one of the combinations, the others work, and the shortcut says which one does not.
+
+What a macro presses combines with what you hold: if it presses M while you hold Ctrl, the app gets Ctrl+M.
 
 ### Keys that are also a shortcut
 
