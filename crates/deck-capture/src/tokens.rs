@@ -1,8 +1,10 @@
 //! Remembers what the user chose in the portal's picker, so that it opens only the first time.
 //!
-//! A restore token works once: every successful start gives a new one, which replaces it.
+//! A restore token works once: every successful start gives a new one, which replaces it. Beside the
+//! tokens is what the user does not want to share, so that a restart does not ask for it again.
 
 use crate::error::CaptureError;
+use crate::source::NotShared;
 use deck_core::fs::{load_json, save_json};
 use deck_core::paths::Paths;
 use parking_lot::Mutex;
@@ -17,6 +19,8 @@ const FILE: &str = "capture-tokens.json";
 struct Tokens {
     #[serde(default)]
     tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    not_shared: BTreeMap<String, NotShared>,
 }
 
 /// The tokens on disk. Clones share the lock, and the file is read anew every time.
@@ -39,13 +43,38 @@ impl TokenStore {
 
     /// Stores a token, or forgets the key with `None`.
     pub(crate) fn set(&self, key: &str, token: Option<&str>) -> Result<(), CaptureError> {
-        let path = self.path.lock();
-        let mut tokens = read(&path);
-        let changed = match token {
+        self.change(|tokens| match token {
             Some(token) => tokens.tokens.insert(key.into(), token.into()).as_deref() != Some(token),
             None => tokens.tokens.remove(key).is_some(),
-        };
-        if !changed {
+        })
+    }
+
+    /// The keys that have a token.
+    pub(crate) fn keys(&self) -> Vec<String> {
+        read(&self.path.lock()).tokens.into_keys().collect()
+    }
+
+    pub(crate) fn not_shared(&self) -> BTreeMap<String, NotShared> {
+        read(&self.path.lock()).not_shared
+    }
+
+    /// Stores why a source is not shared, or forgets it with `None`.
+    pub(crate) fn set_not_shared(
+        &self,
+        key: &str,
+        why: Option<NotShared>,
+    ) -> Result<(), CaptureError> {
+        self.change(|tokens| match why {
+            Some(why) => tokens.not_shared.insert(key.into(), why) != Some(why),
+            None => tokens.not_shared.remove(key).is_some(),
+        })
+    }
+
+    /// Saves the change if there was one, which `change` says.
+    fn change(&self, change: impl FnOnce(&mut Tokens) -> bool) -> Result<(), CaptureError> {
+        let path = self.path.lock();
+        let mut tokens = read(&path);
+        if !change(&mut tokens) {
             return Ok(());
         }
         save_json(&*path, &tokens)
@@ -86,5 +115,35 @@ mod tests {
         assert_eq!(store.get("b"), None);
         store.set("b", Some("4")).unwrap();
         assert_eq!(store.get("b").as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn what_is_not_shared_is_kept_beside_the_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_root(dir.path());
+        let file = paths.state_dir.join(FILE);
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        // As older versions have written it.
+        std::fs::write(&file, r#"{ "tokens": { "a": "1", "b": "2" } }"#).unwrap();
+        let store = TokenStore::new(&paths);
+        assert_eq!(store.keys(), ["a", "b"]);
+        assert!(store.not_shared().is_empty());
+        store.set_not_shared("a", Some(NotShared::Skipped)).unwrap();
+        store
+            .set_not_shared("c", Some(NotShared::Declined))
+            .unwrap();
+        store.set("b", None).unwrap();
+        let again = TokenStore::new(&paths);
+        assert_eq!(again.get("a").as_deref(), Some("1"));
+        assert_eq!(
+            again.not_shared().into_iter().collect::<Vec<_>>(),
+            [
+                ("a".into(), NotShared::Skipped),
+                ("c".into(), NotShared::Declined)
+            ]
+        );
+        again.set_not_shared("a", None).unwrap();
+        again.set_not_shared("c", None).unwrap();
+        assert!(store.not_shared().is_empty());
     }
 }

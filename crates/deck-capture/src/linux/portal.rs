@@ -124,7 +124,7 @@ fn close(connection: Connection) {
 #[derive(Debug, Default)]
 pub(super) struct Questions {
     /// Instead of the bus of the session.
-    address: Option<String>,
+    pub(super) address: Option<String>,
     connection: Mutex<Option<Connection>>,
 }
 
@@ -201,10 +201,6 @@ fn no_camera_support() -> CaptureError {
 }
 
 impl Portal {
-    fn connect() -> Result<Self, CaptureError> {
-        Self::connect_to(None)
-    }
-
     fn connect_to(address: Option<&str>) -> Result<Self, CaptureError> {
         let connection = connect(address, Duration::from_secs(10))?;
         let rule = MatchRule::builder()
@@ -423,7 +419,17 @@ fn text(results: &Results, name: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
+/// What the user or the desktop has answered with a code other than 0.
+fn refused(code: u32) -> CaptureError {
+    match code {
+        1 => CaptureError::Cancelled,
+        _ => CaptureError::Dismissed,
+    }
+}
+
+/// Opens the picker of the portal on the bus at `address`, or on that of the session.
 pub(super) fn open_screen(
+    address: Option<String>,
     target: PickTarget,
     key: &str,
     tokens: TokenStore,
@@ -431,7 +437,7 @@ pub(super) fn open_screen(
 ) -> Result<CaptureStream, CaptureError> {
     let (key, own_options) = (key.to_owned(), options.clone());
     spawn(Backend::Portal, options, move |sink, stop| {
-        let portal = Portal::connect()?;
+        let portal = Portal::connect_to(address.as_deref())?;
         let (session, screen) = ask_for_screen(
             &portal,
             target,
@@ -514,10 +520,11 @@ fn ask_for_screen(
         ("session_handle_token", handle_token()),
     ]);
     let (code, results) = portal.request(SCREEN_CAST, "CreateSession", &(create,), stop)?;
-    let session = (code == 0)
-        .then_some(&results)
-        .and_then(|results| text(results, "session_handle"))
-        .ok_or_else(|| broken(format!("no session (code {code})")))?;
+    if code != 0 {
+        log::info!("{key}: the portal made no session (code {code})");
+        return Err(refused(code));
+    }
+    let session = text(&results, "session_handle").ok_or_else(|| broken("no session"))?;
     let session_path = OwnedObjectPath::try_from(session.as_str()).map_err(broken)?;
     sink.stage(Stage::SessionCreated);
 
@@ -529,39 +536,44 @@ fn ask_for_screen(
     if let Some(mode) = plan.cursor {
         select.insert("cursor_mode", mode.into());
     }
+    let mut has_token = false;
     if plan.persist {
         select.insert("persist_mode", PERSIST_UNTIL_REVOKED.into());
         if let Some(token) = tokens.get(key) {
             select.insert("restore_token", token.into());
+            has_token = true;
         }
     }
     let body = (&session_path, select);
     let (code, _) = portal.request(SCREEN_CAST, "SelectSources", &body, stop)?;
     if code != 0 {
-        return Err(broken(format!("the sources were refused (code {code})")));
+        log::info!("{key}: the portal refused the options (code {code})");
+        return Err(refused(code));
     }
     sink.stage(Stage::SourcesSelected);
 
     let start = Options::from([("handle_token", handle_token())]);
     sink.stage(Stage::Picker);
     let body = (&session_path, "", start);
-    let (code, results) = portal.request(SCREEN_CAST, "Start", &body, stop)?;
-    match code {
-        0 => {}
-        1 => return Err(CaptureError::Cancelled),
-        _ => {
-            return Err(CaptureError::backend(
-                "portal: Start failed",
-                format!("the desktop ended the request (code {code})"),
-            ));
-        }
+    let answer = portal.request(SCREEN_CAST, "Start", &body, stop);
+    // The old token is used up in any case, also when nobody answered or the wait was given up. A key
+    // that kept it would seem to open without a question, and ask every time.
+    let token = match &answer {
+        Ok((0, results)) if plan.persist => text(results, "restore_token"),
+        _ => None,
+    };
+    if let Err(error) = tokens.set(key, token.as_deref()) {
+        log::warn!("{error}");
     }
-    if plan.persist {
-        // The old token is used up in any case.
-        let token = text(&results, "restore_token");
-        if let Err(error) = tokens.set(key, token.as_deref()) {
-            log::warn!("{error}");
-        }
+    let (code, results) = answer.inspect_err(|error| {
+        log::info!("{key}: no answer to Start (token sent: {has_token}): {error}");
+    })?;
+    log::info!(
+        "{key}: Start gave code {code} (token sent: {has_token}, token given: {})",
+        token.is_some()
+    );
+    if code != 0 {
+        return Err(refused(code));
     }
     let (node, kind) =
         first_stream(&results).ok_or_else(|| broken("no stream in the answer to Start"))?;
@@ -583,12 +595,13 @@ fn ask_for_screen(
 }
 
 pub(super) fn open_camera(
+    address: Option<String>,
     name: Option<String>,
     options: &CaptureOptions,
 ) -> Result<CaptureStream, CaptureError> {
     let own_options = options.clone();
     spawn(Backend::Portal, options, move |sink, stop| {
-        let portal = Portal::connect()?;
+        let portal = Portal::connect_to(address.as_deref())?;
         let is_present = portal.property(CAMERA, "IsCameraPresent")?;
         if !is_present.ok_or_else(no_camera_support)? {
             // Asking for access would only be refused, without a dialog.

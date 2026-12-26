@@ -92,12 +92,13 @@ mod win;
 pub use error::CaptureError;
 pub use source::{
     BackendChoice, CameraEncoding, CameraFormat, CaptureOptions, CaptureSource, FrameRate,
-    PickTarget, Size, SourceListing, SourceSpec, choose_camera_format,
+    NotShared, PickTarget, Size, SourceListing, SourceSpec, choose_camera_format,
 };
 pub use stream::{Backend, CaptureStream, Stage, StreamEnder, StreamInfo};
 
 use deck_core::paths::Paths;
 use ffmpeg::FfmpegInput;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokens::TokenStore;
@@ -276,5 +277,21 @@ impl Capture {
     /// source" button, and when a source is deleted.
     pub fn forget(&self, key: &str) -> Result<(), CaptureError> {
         self.tokens.set(key, None)
+    }
+
+    /// The keys of all choices that are remembered.
+    pub fn remembered(&self) -> Vec<String> {
+        self.tokens.keys()
+    }
+
+    /// What [`Self::set_not_shared`] has stored, also before the last start of the program.
+    pub fn not_shared(&self) -> BTreeMap<String, NotShared> {
+        self.tokens.not_shared()
+    }
+
+    /// Stores beside the choices why the source with this key is not shared, or that nothing is known
+    /// against it any more. Only stores it: whoever opens sources has to look.
+    pub fn set_not_shared(&self, key: &str, why: Option<NotShared>) -> Result<(), CaptureError> {
+        self.tokens.set_not_shared(key, why)
     }
 }

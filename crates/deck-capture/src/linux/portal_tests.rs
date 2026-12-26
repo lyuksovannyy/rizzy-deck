@@ -19,9 +19,104 @@ impl Camera {
     }
 }
 
-struct ScreenCast;
+/// What the pretended desktop does with the calls of a session.
+#[derive(Default)]
+struct Answers {
+    /// The codes of `CreateSession`, `SelectSources` and `Start`. Nobody answers one that is `None`.
+    codes: Mutex<[Option<u32>; 3]>,
+    /// The token that comes with a `Start` of code 0.
+    token: Mutex<Option<&'static str>>,
+    /// The tokens that came with `SelectSources`.
+    sent: Mutex<Vec<Option<String>>>,
+    starts: AtomicU32,
+    /// The requests that were taken back.
+    closed: AtomicU32,
+}
+
+struct Request(Arc<Answers>);
+#[zbus::interface(name = "org.freedesktop.portal.Request")]
+impl Request {
+    fn close(&self) {
+        self.0.closed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct ScreenCast(Arc<Answers>);
+
+impl ScreenCast {
+    /// The request object, which answers right after the method has returned.
+    async fn answer(
+        &self,
+        connection: &zbus::Connection,
+        options: &Results,
+        step: usize,
+        results: Options<'static>,
+    ) -> OwnedObjectPath {
+        let token = text(options, "handle_token").unwrap();
+        let path = OwnedObjectPath::try_from(format!("{OBJECT}/request/1/{token}")).unwrap();
+        let server = connection.object_server();
+        server.at(&path, Request(self.0.clone())).await.unwrap();
+        if let Some(code) = self.0.codes.lock()[step] {
+            let (connection, path) = (Connection::from(connection.clone()), path.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let nobody = None::<&str>;
+                let answer =
+                    connection.emit_signal(nobody, &path, REQUEST, "Response", &(code, results));
+                answer.unwrap();
+            });
+        }
+        path
+    }
+}
+
 #[zbus::interface(name = "org.freedesktop.portal.ScreenCast")]
 impl ScreenCast {
+    #[zbus(property, name = "version")]
+    fn version(&self) -> u32 {
+        5
+    }
+
+    #[zbus(property)]
+    fn available_cursor_modes(&self) -> u32 {
+        CURSOR_HIDDEN | CURSOR_EMBEDDED
+    }
+
+    async fn create_session(
+        &self,
+        options: Results,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> OwnedObjectPath {
+        let session = format!("{OBJECT}/session/1/test");
+        let results = Options::from([("session_handle", session.into())]);
+        self.answer(connection, &options, 0, results).await
+    }
+
+    async fn select_sources(
+        &self,
+        _session: OwnedObjectPath,
+        options: Results,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> OwnedObjectPath {
+        self.0.sent.lock().push(text(&options, "restore_token"));
+        self.answer(connection, &options, 1, Options::new()).await
+    }
+
+    async fn start(
+        &self,
+        _session: OwnedObjectPath,
+        _parent: String,
+        options: Results,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> OwnedObjectPath {
+        self.0.starts.fetch_add(1, Ordering::SeqCst);
+        let token = *self.0.token.lock();
+        let results = token.map(|token| ("restore_token", token.into()));
+        self.answer(connection, &options, 2, results.into_iter().collect())
+            .await
+    }
+
     #[zbus(property)]
     fn available_source_types(&self) -> u32 {
         TYPE_MONITOR | TYPE_WINDOW
@@ -71,10 +166,14 @@ impl Bus {
     }
 
     fn with_portal(folder: &Path) -> Self {
+        Self::with_answers(folder, Arc::default())
+    }
+
+    fn with_answers(folder: &Path, answers: Arc<Answers>) -> Self {
         let mut bus = Self::start(folder);
         let desktop = Builder::address(bus.address.as_str())
             .and_then(|b| b.serve_at(OBJECT, Camera))
-            .and_then(|b| b.serve_at(OBJECT, ScreenCast))
+            .and_then(|b| b.serve_at(OBJECT, ScreenCast(answers)))
             .and_then(|b| b.name(BUS_NAME))
             .and_then(Builder::build);
         bus.desktop = Some(desktop.unwrap());
@@ -197,6 +296,98 @@ fn a_session_hears_the_portal_until_its_connection_ends() {
     let end = signals.recv_timeout(Duration::from_secs(5));
     assert_eq!(end.unwrap_err(), flume::RecvTimeoutError::Disconnected);
     eventually(|| bus.connected() == 1);
+}
+
+/// A capture whose portal is that of the test, and what is remembered.
+fn capture_on(bus: &Bus, folder: &Path) -> (crate::Capture, TokenStore) {
+    let paths = Paths::with_root(folder);
+    let capture = crate::Capture::new(&paths);
+    let platform = LinuxPlatform {
+        portal: bus.questions(),
+        wayland: true,
+        ..LinuxPlatform::new(capture.tokens.clone())
+    };
+    let tokens = capture.tokens.clone();
+    let platform = Arc::new(platform);
+    (
+        crate::Capture {
+            platform,
+            ..capture
+        },
+        tokens,
+    )
+}
+
+#[test]
+fn a_token_is_used_up_by_every_start_and_an_answer_is_no_fault() {
+    let folder = tempfile::tempdir().unwrap();
+    let answers = Arc::<Answers>::default();
+    let bus = Bus::with_answers(folder.path(), answers.clone());
+    let (capture, tokens) = capture_on(&bus, folder.path());
+    let key = "portal:display:1";
+    let spec = SourceSpec::Picker {
+        target: PickTarget::Display,
+        key: key.into(),
+    };
+    let open = |codes: [Option<u32>; 3], timeout: Duration| {
+        *answers.codes.lock() = codes;
+        tokens.set(key, Some("old")).unwrap();
+        let options = CaptureOptions {
+            timeout,
+            ..CaptureOptions::default()
+        };
+        let error = capture.open(&spec, &options).unwrap_err();
+        assert!(!error.is_unavailable() || error.refusal().is_none());
+        (error, tokens.get(key))
+    };
+    let long = Duration::from_secs(20);
+    let starts = || answers.starts.load(Ordering::SeqCst);
+    let ok = Some(0);
+
+    // Without a question the token is as good as before.
+    let old = Some("old".to_owned());
+    let cancelled = CaptureError::Cancelled;
+    assert_eq!(
+        open([Some(1), ok, ok], long),
+        (cancelled.clone(), old.clone())
+    );
+    assert_eq!(
+        open([Some(2), ok, ok], long),
+        (CaptureError::Dismissed, old.clone())
+    );
+    assert_eq!(
+        open([ok, Some(1), ok], long),
+        (cancelled.clone(), old.clone())
+    );
+    assert_eq!(
+        open([ok, Some(2), ok], long),
+        (CaptureError::Dismissed, old.clone())
+    );
+    assert_eq!(starts(), 0);
+
+    assert_eq!(open([ok, ok, Some(1)], long), (cancelled, None));
+    assert_eq!(
+        open([ok, ok, Some(2)], long),
+        (CaptureError::Dismissed, None)
+    );
+    assert_eq!(starts(), 2);
+    assert!(answers.sent.lock().iter().all(|sent| *sent == old));
+
+    // Nobody answers: the question is taken off the screen, and the token is used up as well.
+    let (error, token) = open([ok, ok, None], Duration::from_secs(2));
+    assert_eq!(
+        error.refusal(),
+        Some(crate::NotShared::Unanswered),
+        "{error}"
+    );
+    assert_eq!((token, starts()), (None, 3));
+    eventually(|| answers.closed.load(Ordering::SeqCst) == 1);
+
+    // Chosen, and then it fails for another reason: the new token counts.
+    *answers.token.lock() = Some("new");
+    let (error, token) = open([ok, ok, ok], long);
+    assert_eq!(error.refusal(), None, "{error}");
+    assert_eq!(token.as_deref(), Some("new"));
 }
 
 #[test]

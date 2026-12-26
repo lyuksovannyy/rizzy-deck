@@ -63,7 +63,8 @@ impl LinuxPlatform {
         key: &str,
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
-        portal::open_screen(target, key, self.tokens.clone(), options)
+        let address = self.portal.address.clone();
+        portal::open_screen(address, target, key, self.tokens.clone(), options)
     }
 
     /// The entries that open the portal's picker.
@@ -185,7 +186,9 @@ impl Platform for LinuxPlatform {
             SourceSpec::Window { id, app, title } => x11::open_window(id, app, title, options),
             SourceSpec::Camera { id } => v4l2::open(id, options),
             #[cfg(feature = "pipewire")]
-            SourceSpec::PortalCamera { name } => portal::open_camera(name.clone(), options),
+            SourceSpec::PortalCamera { name } => {
+                portal::open_camera(self.portal.address.clone(), name.clone(), options)
+            }
             #[cfg(not(feature = "pipewire"))]
             SourceSpec::PortalCamera { .. } => Err(built_without_pipewire()),
             SourceSpec::Image { .. }

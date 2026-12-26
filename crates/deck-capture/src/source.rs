@@ -251,6 +251,38 @@ impl SourceSpec {
     }
 }
 
+/// Why the user is not asked again for a source until they ask for it themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotShared {
+    /// The user closed the question of the desktop without choosing.
+    Declined,
+    /// The desktop ended its question before anything was chosen.
+    Dismissed,
+    /// The user did not answer in time.
+    Unanswered,
+    /// The user, or the desktop for them, stopped a source that was shared.
+    Stopped,
+    /// It was not asked for, because the user had just refused another source that nobody had asked
+    /// for.
+    Skipped,
+    /// The system does not let this program have it. The system remembers that itself.
+    NoPermission,
+}
+
+impl fmt::Display for NotShared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Declined => "it is not shared: the question of the desktop was closed",
+            Self::Dismissed => "it is not shared: the desktop closed its question",
+            Self::Unanswered => "it is not shared: the question of the desktop was not answered",
+            Self::Stopped => "it is not shared: sharing was stopped",
+            Self::Skipped => "it is not shared: the question for another source was closed",
+            Self::NoPermission => "it is not shared: the system does not allow it",
+        })
+    }
+}
+
 /// An entry of a source listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureSource {

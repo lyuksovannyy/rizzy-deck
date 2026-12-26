@@ -1,5 +1,6 @@
 //! What can go wrong, in terms the user interface can act on.
 
+use crate::source::NotShared;
 use crate::stream::Stage;
 use deck_core::media::MediaError;
 use deck_core::platform::PlatformError;
@@ -26,6 +27,10 @@ pub enum CaptureError {
     /// The user closed the system's source picker.
     #[error("the source picker was closed without choosing a source")]
     Cancelled,
+    /// The desktop ended its question before the user chose something. Nobody can tell whether the user
+    /// closed it in another way or the desktop did, so it counts as a no.
+    #[error("the desktop closed its question before a source was chosen")]
+    Dismissed,
     /// The desktop portal, or the interface needed from it, is not there.
     #[error("the desktop portal cannot capture: {reason}")]
     PortalMissing {
@@ -103,6 +108,21 @@ impl CaptureError {
         Self::Backend {
             context: context.into(),
             message: error.to_string(),
+        }
+    }
+
+    /// The answer of the user or of the system in this error. `None` for a fault, which may pass by itself.
+    pub fn refusal(&self) -> Option<NotShared> {
+        match self {
+            Self::Cancelled => Some(NotShared::Declined),
+            Self::Dismissed => Some(NotShared::Dismissed),
+            Self::Timeout {
+                stage: Stage::Picker,
+                ..
+            } => Some(NotShared::Unanswered),
+            Self::Stopped => Some(NotShared::Stopped),
+            Self::PermissionDenied { .. } => Some(NotShared::NoPermission),
+            _ => None,
         }
     }
 
