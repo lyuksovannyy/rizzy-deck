@@ -7,11 +7,11 @@ use super::parts::{above, quiet};
 use super::picker::{Picker, PickerEvent};
 use super::session::{Session, SessionEvent};
 use super::thread::{ThreadEvent, ThreadView};
-use crate::mod_key;
+use crate::builtin_keys;
 use crate::palette::{Outcome, SubView};
 use crate::services::{Prompt, Request, Services};
 use crate::theme::{ActiveTokens as _, design_width, text, u};
-use crate::ui::{DISABLED, Keycaps, icon};
+use crate::ui::{ActionTooltip as _, DISABLED, Keycaps, icon};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -48,11 +48,11 @@ const KEYS_FROM: f32 = 640.0;
 pub(super) fn install(cx: &mut App) {
     let here = Some(CONTEXT);
     cx.bind_keys([
-        KeyBinding::new(mod_key!("shift-c"), Copy, here),
-        KeyBinding::new(mod_key!("enter"), Continue, here),
+        builtin_keys::COPY_ANSWER.bind(Copy, here, cx),
+        builtin_keys::CONTINUE_IN_AI.bind(Continue, here, cx),
         KeyBinding::new("enter", Continue, here),
-        KeyBinding::new(mod_key!("r"), Retry, here),
-        KeyBinding::new(mod_key!("shift-r"), RetryWith, here),
+        builtin_keys::ASK_AGAIN.bind(Retry, here, cx),
+        builtin_keys::ASK_ANOTHER.bind(RetryWith, here, cx),
         KeyBinding::new("up", LineUp, here),
         KeyBinding::new("down", LineDown, here),
         KeyBinding::new("pageup", PageUp, here),
@@ -309,10 +309,11 @@ impl Render for AnswerView {
                                     .dropdown_caret(true)
                                     .when(works, |this| this.text_color(tokens.text_secondary))
                                     .disabled(!works)
-                                    .tooltip_with_action(
+                                    .tooltip_with_keys(
                                         "Ask another provider",
                                         &RetryWith,
-                                        Some(CONTEXT),
+                                        CONTEXT,
+                                        cx,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_picker(window, cx);
@@ -330,7 +331,7 @@ impl Render for AnswerView {
                         quiet("answer-retry", "Ask again")
                             .disabled(!works)
                             .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
-                            .children(key("Mod+R", works))
+                            .children(key(builtin_keys::ASK_AGAIN.keys, works))
                     })
                     .child(
                         quiet(
@@ -346,7 +347,7 @@ impl Render for AnswerView {
                         })
                         .disabled(!has_answer)
                         .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
-                        .children(key("Mod+Shift+C", has_answer)),
+                        .children(key(builtin_keys::COPY_ANSWER.keys, has_answer)),
                     )
                     .child(
                         quiet("answer-continue", "Continue in AI")

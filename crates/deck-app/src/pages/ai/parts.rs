@@ -3,7 +3,7 @@
 use super::picker::Picker;
 use crate::assets::icon_path;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::Keycaps;
+use crate::ui::{ActionTooltip as _, Keycaps};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Icon, Sizable as _};
@@ -99,7 +99,7 @@ impl RenderOnce for CopyButton {
         )
         .map(|this| match self.action {
             Some((action, context)) => {
-                this.tooltip_with_action(self.label, action.as_ref(), Some(context))
+                this.tooltip_with_keys(self.label, action.as_ref(), context, cx)
             }
             None => this.tooltip(self.label),
         })
