@@ -1,5 +1,5 @@
-# The only place where the application is linked for macOS and its tests run there. Everything else is
-# checked with scripts/check-macos.sh on Linux.
+# The only place where the tests run on macOS. build.yml links the application there, too, for the files that
+# users download. Everything else is checked with scripts/check-macos.sh on Linux.
 #
 # It runs only when somebody starts it, under Actions > macOS > Run workflow.
 name: macOS

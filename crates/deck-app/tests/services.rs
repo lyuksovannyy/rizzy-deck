@@ -561,11 +561,34 @@ fn make_old(folder: &std::path::Path) {
     }
 }
 
+/// Gives the soundboard two channels in the file of the mixer, as it had then: one for the user and
+/// one for the others. Returns the id of the first.
+fn split_soundboard(folder: &std::path::Path) -> ChannelId {
+    let file = MixerConfig::file(&Paths::with_root(folder));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut mixer: deck_core::serde_json::Value = deck_core::serde_json::from_str(&text).unwrap();
+    let id = mixer["next_channel_id"].as_u64().unwrap();
+    mixer["next_channel_id"] = (id + 1).into();
+    let channels = mixer["channels"].as_array_mut().unwrap();
+    let is_it = |channel: &deck_core::serde_json::Value| channel["source"]["key"] == "soundboard";
+    let at = channels.iter().position(is_it).unwrap();
+    let mut user = channels[at].clone();
+    user["id"] = id.into();
+    user["name"] = "Soundboard (Me)".into();
+    user["source"]["key"] = "soundboard.monitor".into();
+    user["to_microphone"] = false.into();
+    channels[at]["name"] = "Soundboard (Microphone)".into();
+    channels[at]["source"]["key"] = "soundboard.stream".into();
+    channels.insert(at, user);
+    std::fs::write(&file, mixer.to_string()).unwrap();
+    ChannelId(id)
+}
+
 #[test]
 fn everything_from_before_the_soundboard_had_its_name_still_works() {
     let folder = tempfile::tempdir().unwrap();
     let stop = "soundboard.stop_all";
-    let (sound, channels) = {
+    let (sound, mut channels) = {
         let app = Headless::start(folder.path()).unwrap();
         let all = &app.services;
         let file = folder.path().join("long.wav");
@@ -574,7 +597,7 @@ fn everything_from_before_the_soundboard_had_its_name_still_works() {
         let board = pad.library(|library| library.current_board().id.clone());
         let sound = pad.import_files(&board, [file]).remove(0).unwrap();
         let mixer = all.audio.mixer().unwrap();
-        let stream = mixer.channel_for_key("soundboard.stream").unwrap();
+        let stream = mixer.channel_for_key("soundboard").unwrap();
         mixer
             .set_fader(stream, deck_audio::MixId::Stream, -9.0)
             .unwrap();
@@ -604,7 +627,10 @@ fn everything_from_before_the_soundboard_had_its_name_still_works() {
         all.save_settings();
         (sound, channels)
     };
+    let user = split_soundboard(folder.path());
     make_old(folder.path());
+    let mut joined = channels.iter_mut();
+    joined.find(|c| c.source.is_split()).unwrap().joined = Some(user);
     let data = Paths::with_root(folder.path()).data_dir;
     assert!(data.join("soundpad/library.json").is_file());
     assert!(!data.join("soundboard").exists());
@@ -1239,6 +1265,7 @@ fn screens_give_as_many_pictures_as_are_recorded() {
     assert_eq!(app.screens.rates(), [60.0]);
     // A desktop that is not known to keep the asked rate is asked for some to spare.
     let picker = Media::new_picker_id(PickTarget::Display);
+    media.ask(&deck_recorder::SourceSpec::Display { id: picker.clone() });
     let picked = media.open_video(&picker).unwrap();
     picked
         .items()

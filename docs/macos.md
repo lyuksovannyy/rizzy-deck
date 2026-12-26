@@ -1,7 +1,8 @@
 # macOS
 
-**Nothing here was run on a Mac yet.** The code passes the compiler for macOS, tests included, and was read
-against Apple's headers. Linking, starting and every feature below are still to be tried.
+**Nobody has used this on a Mac yet.** `.github/workflows/build.yml` links, bundles and signs it ad hoc on
+GitHub's Macs, for Apple silicon and Intel, and starts it with `--version`. The code was read against Apple's
+headers. The window and every feature below are still to be tried.
 
 The oldest supported version is **macOS 14.2**: the audio library (cpal) links to functions that are new
 there, so macOS refuses to start the program on older ones. The sound of applications needs 14.6, which is
@@ -16,8 +17,9 @@ Applications, and offers ffmpeg, BlackHole, OBS Studio and the pages for the per
 | What | How |
 |---|---|
 | Type check, on Linux or Windows | `scripts/check-macos.sh`, or `scripts/check-macos.sh clippy -p <crate>` |
-| The application, on a Mac | `scripts/bundle-macos.sh`. The shaders are compiled at start (`runtime_shaders`), so the command line tools should do without Xcode: to be tried |
-| Linking and tests | The workflow `macOS` on GitHub. It never runs by itself: start it under Actions, macOS, Run workflow |
+| The application, on a Mac | `scripts/bundle-macos.sh`. The shaders are compiled at start (`runtime_shaders`), so the command line tools should do without Xcode: to be tried, as GitHub's Macs have Xcode |
+| The application, on GitHub | The workflow `Build`, under Actions, Build, Run workflow; also for pushed version tags. See [README.md](../README.md#downloads-and-ci) |
+| Tests | The workflow `macOS` on GitHub. It never runs by itself: start it under Actions, macOS, Run workflow |
 
 The type check uses stand-ins for the C compiler that make empty files, in a target directory of its own.
 Never link from a directory that was used that way: `cargo clean --target aarch64-apple-darwin` first.
@@ -54,6 +56,12 @@ application whose move to a mixer channel was refused before.
 | System Audio Recording Only | Applications on mixer channels, system sound | at once |
 | Accessibility | Macros and everything that presses keys; titles of windows | at once |
 | Input Monitoring | Shortcuts with mouse buttons, media keys or a lone modifier; recording macros | after a restart |
+
+macOS has no question for each screen or window. "Not shared" in the recorder means one of two things here: a
+permission from the table is missing, with the button for its settings or "Try again" beside it, or you chose
+"Stop Sharing" in the menu bar. The second stays so until you press "Ask again", which opens the source without
+a question; a window counts as another one after a restart. To try on a Mac: stop sharing a display from the
+menu bar, see that nothing opens it again, also after a restart, and that "Ask again" does.
 
 ## Features
 

@@ -22,24 +22,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A program's path as the command line of a desktop entry: quoted where the path needs it, since
-/// the desktop splits an unquoted one at its spaces.
-fn exec_of(path: &str) -> String {
-    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@".contains(c);
-    if path.chars().all(is_plain) {
-        return path.to_owned();
-    }
-    let mut quoted = String::from("\"");
-    for c in path.chars() {
-        if matches!(c, '"' | '`' | '$' | '\\') {
-            quoted.push('\\');
-        }
-        quoted.push(c);
-    }
-    quoted.push('"');
-    quoted
-}
-
 /// How the desktop knows the application where it wants a name in reverse domain notation.
 const DESKTOP_ID: &str = "app.rizzydeck.RizzyDeck";
 
@@ -226,9 +208,9 @@ fn hotkeys(is_separate: bool, only_the_desktop: bool) -> Result<HotkeyConfig, Se
             BackendKind::MacEventTap,
         ]));
     }
-    Ok(match std::env::current_exe() {
+    Ok(match deck_core::executables::own() {
         Ok(path) => config.with_desktop_entry(DesktopEntry {
-            exec: exec_of(&path.display().to_string()),
+            program: path,
             icon: APP_ID.to_owned(),
             // The user starts the application by its own entry, if one is installed.
             hidden: true,
@@ -245,16 +227,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_path_with_spaces_is_one_word_for_the_desktop() {
-        assert_eq!(exec_of("/usr/bin/rizzy-deck"), "/usr/bin/rizzy-deck");
-        assert_eq!(
-            exec_of("/my builds/rizzy-deck"),
-            "\"/my builds/rizzy-deck\""
-        );
-        assert_eq!(exec_of("/a\"b/$c"), "\"/a\\\"b/\\$c\"");
-    }
-
-    #[test]
     fn capture_uses_the_ffmpeg_of_the_settings() {
         let missing = RecorderSettings {
             ffmpeg_path: "/nowhere/ffmpeg".into(),
@@ -264,6 +236,13 @@ mod tests {
             panic!("it was found");
         };
         assert!(hint.contains("/nowhere/ffmpeg"), "{hint}");
+    }
+
+    #[test]
+    fn the_desktop_is_told_where_this_program_is() {
+        let entry = hotkeys(false, false).unwrap().desktop_entry.unwrap();
+        assert_eq!(entry.program, deck_core::executables::own().unwrap());
+        assert!(entry.hidden);
     }
 
     #[test]

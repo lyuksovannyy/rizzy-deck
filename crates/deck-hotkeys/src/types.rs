@@ -243,8 +243,8 @@ impl HotkeyStatus {
 /// Writes the desktop entry that Linux desktops need to know the app by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEntry {
-    /// The command line (`Exec`).
-    pub exec: String,
+    /// The program that `Exec` names. The desktop rejects an entry whose program is missing.
+    pub program: PathBuf,
     /// The icon's name or path.
     pub icon: String,
     /// Keeps it out of the application menus.
@@ -264,7 +264,8 @@ pub struct HotkeyConfig {
     /// The app's name, for messages and a generated desktop entry.
     pub app_name: String,
     /// Creates `<app_id>.desktop` in the user's applications directory when no such entry is
-    /// installed. An existing entry is never changed.
+    /// installed, and brings one up to date that was created this way: the program may have moved.
+    /// Any other entry is never changed.
     pub desktop_entry: Option<DesktopEntry>,
     /// Where to remember what was registered with the desktop. `None` remembers nothing, and the
     /// desktop then may ask the user again after a restart if they changed the keys there.

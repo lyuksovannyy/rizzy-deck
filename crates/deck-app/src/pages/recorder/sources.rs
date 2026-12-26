@@ -14,10 +14,10 @@ use deck_capture::PickTarget;
 use deck_recorder::{IsoMedia, ItemId, SceneItem, SourceSpec};
 use deck_sunbird::protocol::{SourceType, parse_source_id};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 
 /// An item that is dragged to another place.
@@ -148,6 +148,12 @@ impl RecorderPage {
             ("l", false, Some((_, id))) => {
                 self.edit_item(&id, |item| item.locked = !item.locked, cx);
             }
+            (_, _, Some((_, id))) if builtin_keys::SHARE_AGAIN.pressed(keys) => {
+                let item = self.selected_item();
+                if item.is_some_and(|item| item.visible && self.is_unchosen(item)) {
+                    self.choose(&id, cx);
+                }
+            }
             ("h", false, Some((_, id))) => {
                 self.edit_item(&id, |item| item.visible = !item.visible, cx);
             }
@@ -188,13 +194,13 @@ impl RecorderPage {
         let accent = tokens.accent;
         let name = SharedString::from(item_name(item));
         let id = item.id.clone();
-        let is_unchosen = item.visible && self.is_unchosen(item);
+        let offer = self.offer_of(item).filter(|_| item.visible);
         let error = self
             .statuses
             .get(&item.id)
-            .filter(|_| item.visible && !is_unchosen)
+            .filter(|_| item.visible && offer.is_none())
             .and_then(|status| status.error.as_ref())
-            .filter(|error| !Media::is_not_chosen(error));
+            .filter(|error| !Media::is_unshared(error));
         let (visible, locked) = (item.visible, item.locked);
         // The keys do the same, so these are no stops for Tab.
         let toggle = |button: &'static str,
@@ -215,11 +221,29 @@ impl RecorderPage {
                 }))
         };
         let warning = error.map(ToString::to_string);
+        let ask = offer.as_ref().filter(|offer| offer.is_not_shared());
+        let ask = ask.map(|offer| {
+            let id = id.clone();
+            Button::new("ask-again")
+                .outline()
+                .xsmall()
+                // The key does the same.
+                .tab_stop(false)
+                .title(offer.short)
+                .accessibility_label(offer.label.clone())
+                .tooltip(ask_tip(&offer.reason, &offer.button, cx))
+                .disabled(offer.is_waiting)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.choose(&id, cx);
+                }))
+        });
         let trailing = div()
             .flex_none()
             .flex()
             .items_center()
             .gap(u(2.0))
+            .children(ask)
             .children(warning.map(|warning| {
                 div()
                     .id("item-warning")
@@ -252,9 +276,15 @@ impl RecorderPage {
         row.is_selected = self.selected.as_ref() == Some(&item.id);
         row.has_ring = has_ring;
         row.is_quiet = !visible;
-        if is_unchosen {
-            row.about = "Not chosen".into();
+        if let Some(offer) = &offer {
+            // Beside the button there is no room for it.
+            match offer.is_not_shared() {
+                true => row.detail = offer.state.into(),
+                false => row.about = offer.state.into(),
+            }
         }
+        let ask = offer.filter(|offer| !offer.is_waiting);
+        let ask = ask.map(|offer| offer.button);
         let dragged = DraggedItem(id.clone(), name);
         let page = cx.weak_entity();
         let on_click = id.clone();
@@ -276,7 +306,7 @@ impl RecorderPage {
             this.select(Some(on_click.clone()), cx);
         }))
         .context_menu(move |menu, _, _| {
-            item_menu(menu, &page, &id, index, count, (locked, visible))
+            item_menu(menu, &page, &id, (index, count), (locked, visible), &ask)
         })
         .into_any_element()
     }
@@ -379,7 +409,7 @@ impl RecorderPage {
         let names = self.item_names();
         let mut item = SceneItem::new(source, rect.x, rect.y, rect.width, rect.height);
         item.name = free_name(name, names.iter().map(String::as_str));
-        self.ask_for(&item.source);
+        self.ask_for(&item.source, cx);
         let has_shape = matches!(
             item.source,
             SourceSpec::Color { .. } | SourceSpec::TestPattern { .. } | SourceSpec::Display { .. }
@@ -441,7 +471,7 @@ impl RecorderPage {
             _ => return,
         };
         // Before the preview opens it.
-        self.ask_for(&new);
+        self.ask_for(&new, cx);
         let spec = new.clone();
         self.edit_item(&id, |item| item.source = spec, cx);
         let mut items = self.scenes.scenes.iter().flat_map(|scene| &scene.items);
@@ -470,14 +500,34 @@ pub fn is_voice(id: &str) -> bool {
         .is_some_and(|(_, kind)| matches!(kind, SourceType::Voice | SourceType::Microphone))
 }
 
+/// Why something is not shared, and what the button does, with its key.
+pub fn ask_tip(reason: &str, button: &str, cx: &App) -> String {
+    match builtin_keys::SHARE_AGAIN.hint(cx) {
+        Some(key) => format!("{reason} {button} ({key})"),
+        None => format!("{reason} {button}"),
+    }
+}
+
 fn item_menu(
     menu: PopupMenu,
     page: &WeakEntity<RecorderPage>,
     id: &ItemId,
-    index: usize,
-    count: usize,
+    (index, count): (usize, usize),
     (locked, visible): (bool, bool),
+    ask: &Option<SharedString>,
 ) -> PopupMenu {
+    let menu = match ask {
+        Some(title) => {
+            let (page, id) = (page.clone(), id.clone());
+            let ask = keyed_item(title.clone(), builtin_keys::SHARE_AGAIN.keys);
+            menu.item(ask.on_click(move |_, _, cx| {
+                // Fails when the window is closing.
+                let _ = page.update(cx, |page, cx| page.choose(&id, cx));
+            }))
+            .separator()
+        }
+        None => menu,
+    };
     let item =
         |title: &'static str,
          key: &'static str,

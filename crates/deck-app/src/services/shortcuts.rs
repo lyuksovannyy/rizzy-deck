@@ -501,7 +501,7 @@ impl Shortcuts {
     /// The bindings that are wanted, in the order in which they get their keys.
     fn wanted(&self) -> Vec<(BindingId, String, Shortcut)> {
         let bindings = Bindings::load(&self.0.settings);
-        let mut commands = self.0.commands.list();
+        let mut commands = self.0.commands.list_with_former();
         commands.retain(|command| !command.needs_args);
         commands.sort_by(|a, b| a.id.cmp(&b.id));
         let commands = commands.into_iter().filter_map(|command| {
@@ -674,10 +674,11 @@ impl Shortcuts {
     /// Every command with its shortcut, and whether the user chose that. In the order of the ids.
     ///
     /// Without those that [need arguments](Command::needs_args): keys have none to give. One that
-    /// was given a shortcut all the same is there, so that it can be taken away.
+    /// was given a shortcut all the same is there, so that it can be taken away. So is a
+    /// [former](Command::is_former) one.
     pub fn commands(&self) -> Vec<(Command, Option<Shortcut>, bool)> {
         let bindings = Bindings::load(&self.0.settings);
-        let mut commands = self.0.commands.list();
+        let mut commands = self.0.commands.list_with_former();
         commands.sort_by(|a, b| a.id.cmp(&b.id));
         commands
             .into_iter()
@@ -686,7 +687,9 @@ impl Shortcuts {
                 let chosen = bindings.is_chosen(&command);
                 (command, shortcut, chosen)
             })
-            .filter(|(command, shortcut, _)| !command.needs_args || shortcut.is_some())
+            .filter(|(command, shortcut, _)| {
+                !(command.needs_args || command.is_former) || shortcut.is_some()
+            })
             .collect()
     }
 

@@ -2,19 +2,20 @@
 //! encoder, the folder, and the virtual camera.
 
 use super::RecorderPage;
+use super::sharing::Offer;
 use super::sources::is_voice;
 use super::studio::is_stacked;
-use super::text::{bytes, item_name, kind_icon, pick, preference, preference_name, source_icon};
+use super::text::{bytes, item_name, kind_icon, preference, preference_name, source_icon};
 use super::widgets::{
-    Titled as _, Tone, check_box, choice, commands, control_size, copy_button, field, hint,
-    icon_button, line, note, section_line,
+    ROW_WITH_DETAIL, Titled as _, Tone, check_box, choice, commands, control_size, copy_button,
+    field, hint, icon_button, line, note, section_line,
 };
 use crate::services::{
-    CameraScene, Media, MediaError, MediaSource, Request, ServiceId, Services, person, sources_of,
+    CameraScene, Media, MediaSource, Request, ServiceId, Services, Use, person, sources_of,
 };
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, SectionHeader, icon};
-use deck_capture::{CaptureError, PickTarget};
+use deck_capture::PickTarget;
 use deck_core::media::SourceKind;
 use deck_palette::open::Opener;
 use deck_recorder::{
@@ -280,6 +281,9 @@ impl RecorderPage {
     }
 
     fn switch_camera(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.ask_for_unanswered(Use::Camera, cx);
+        }
         let camera = self.services.camera.clone();
         self.output.is_switching = true;
         let done = cx.background_spawn(async move {
@@ -411,7 +415,14 @@ impl RecorderPage {
         if settings.record_sources || settings.replay_sources {
             let everyone = everyone_title(self.setup.call).filter(|_| self.has_calls());
             let chosen = everyone.into_iter();
-            let chosen: Vec<String> = chosen.chain(self.files_apart().map(iso_title)).collect();
+            let files = self.files_apart().map(|source| {
+                let title = iso_title(source);
+                match self.offer_of_file(source) {
+                    Some(offer) => format!("{title} ({})", offer.state.to_lowercase()),
+                    None => title,
+                }
+            });
+            let chosen: Vec<String> = chosen.chain(files).collect();
             let (text, color) = if chosen.is_empty() {
                 ("None chosen yet".to_owned(), cx.tokens().text_secondary)
             } else {
@@ -567,7 +578,8 @@ impl RecorderPage {
             sign,
             title.into(),
             is_on,
-            false,
+            "",
+            None,
             cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -630,7 +642,7 @@ impl RecorderPage {
         let media = self.media().clone();
         let wanted = id.clone();
         // Opened once, so that the dialog comes now and not when the recording starts.
-        let opened = cx.background_spawn(async move { media.open_video(&wanted).map(drop) });
+        let opened = cx.background_spawn(async move { media.open_chosen(&wanted) });
         cx.spawn(async move |this, cx| {
             let opened = opened.await;
             // Fails when the page is gone.
@@ -656,7 +668,8 @@ impl RecorderPage {
                         let source = IsoSource::video(free_name(name, &listed), source);
                         this.edit_setup(|setup| setup.sources.push(source), cx);
                     }
-                    Err(MediaError::Capture(CaptureError::Cancelled)) => {}
+                    // The user did not want to, or has left the page.
+                    Err(error) if error.is_unshared() => {}
                     Err(error) => {
                         let notify = &this.services.notify;
                         notify.error("The desktop gave no picture", error);
@@ -761,6 +774,14 @@ impl RecorderPage {
         found
     }
 
+    /// What to say about a file whose source is not chosen or not shared.
+    fn offer_of_file(&self, source: &IsoSource) -> Option<Offer> {
+        match &source.media {
+            IsoMedia::Video { source: spec, .. } => self.offer(spec, &iso_title(source)),
+            IsoMedia::Audio { .. } => None,
+        }
+    }
+
     /// The whole row is the check box.
     fn render_candidate(&self, candidate: Candidate, cx: &mut Context<Self>) -> AnyElement {
         let Candidate {
@@ -777,7 +798,32 @@ impl RecorderPage {
         };
         // It has a file with or without being chosen.
         let is_covered = !is_on && source.owner.is_some() && self.setup.call.covers(&source);
-        check_row(id, name, title, is_on || is_covered, is_missing, cx)
+        // Only what is ticked: nobody misses the others.
+        let offer = self.offer_of_file(&source).filter(|_| is_on);
+        let about = match &offer {
+            Some(offer) => offer.state,
+            None if is_missing => "Not here now",
+            None => "",
+        };
+        let ask = offer.map(|offer| {
+            let media = source.media.clone();
+            let button = Button::new("ask-again")
+                .outline()
+                .xsmall()
+                .title(offer.short)
+                .accessibility_label(offer.label)
+                .tooltip(offer.reason)
+                .disabled(offer.is_waiting)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // The row has a tick of its own.
+                    cx.stop_propagation();
+                    if let IsoMedia::Video { source, .. } = &media {
+                        this.ask_for(source, cx);
+                    }
+                }));
+            button.into_any_element()
+        });
+        check_row(id, name, title, is_on || is_covered, about, ask, cx)
             .when(is_covered, |this| {
                 this.aria_disabled(true).opacity(crate::ui::DISABLED)
             })
@@ -850,7 +896,12 @@ impl RecorderPage {
                 bytes(state.bytes)
             )
         } else {
-            "Keeps the last moments ready, so that you can save them after they happened.".into()
+            let what =
+                "Keeps the last moments ready, so that you can save them after they happened.";
+            match self.asks_first(Use::Replay) {
+                "" => what.to_owned(),
+                asks => format!("{what} {asks}"),
+            }
         };
         let mut rows = vec![
             SectionHeader::new("Instant replay").into_any_element(),
@@ -860,6 +911,9 @@ impl RecorderPage {
                     .checked(state.active)
                     .accessibility_label("Keep a replay ready")
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        if *on {
+                            this.ask_for_unanswered(Use::Replay, cx);
+                        }
                         if let Ok(recorder) = &this.recorder {
                             // A failure is told by the service.
                             if *on {
@@ -1133,8 +1187,6 @@ impl RecorderPage {
                     let notify = &page.services.notify;
                     notify.error("The scene of the camera was not changed", error);
                 }
-                // It may have something that was never chosen.
-                page.ask_if_used(cx);
                 page.poll(cx);
                 cx.notify();
             },
@@ -1163,19 +1215,25 @@ impl RecorderPage {
     /// else says so where that scene is not on the canvas.
     fn render_camera_gap(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let scene = self.camera_scene()?;
-        let mut items = scene.items.iter();
-        let item = items.find(|item| item.visible && self.is_unchosen(item))?;
+        let items = scene.items.iter();
+        let (item, offer) = items
+            .filter(|item| item.visible)
+            .find_map(|item| Some((item, self.offer_of(item)?)))?;
         let id = item.id.clone();
-        let text = format!("\u{201c}{}\u{201d} shows nothing yet.", item_name(item));
-        let (what, title) = pick(&item.source);
-        let fix = format!("Your desktop asks which {what} the camera may show.");
+        let name = item_name(item);
+        let text = match offer.is_not_shared() {
+            true => format!("\u{201c}{name}\u{201d} is not shared."),
+            false => format!("\u{201c}{name}\u{201d} shows nothing yet."),
+        };
         let action = Button::new("choose-for-camera")
             .outline()
             .small()
-            .title(title)
+            .title(offer.button)
+            .accessibility_label(offer.label)
+            .disabled(offer.is_waiting)
             .on_click(cx.listener(move |this, _, _, cx| this.choose(&id, cx)));
         let action = div().flex().child(action).into_any_element();
-        let fix = Some(fix.into());
+        let fix = Some(offer.reason.into());
         Some(note("camera-gap", Tone::Info, text, fix, Some(action), cx))
     }
 
@@ -1440,24 +1498,32 @@ pub fn free_name(name: &str, sources: &[IsoSource]) -> String {
     names.find(is_free).unwrap_or_default()
 }
 
-/// A row that is a check box as a whole.
+/// A row that is a check box as a whole. `about` stands below the title, `action` before the box.
 fn check_row(
     id: String,
     sign: &'static str,
     title: String,
     is_on: bool,
-    is_missing: bool,
+    about: &'static str,
+    action: Option<AnyElement>,
     cx: &App,
 ) -> impl StatefulInteractiveElement + Styled + IntoElement + use<> {
     let tokens = cx.tokens();
     div()
         .id(SharedString::from(id))
         .role(Role::CheckBox)
-        .aria_label(format!("Record {title} into its own file"))
+        .aria_label(match about {
+            "" => format!("Record {title} into its own file"),
+            about => format!("Record {title} into its own file, {}", about.to_lowercase()),
+        })
         .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
         .test_support()
         .tab_index(0)
-        .h(u(32.0))
+        .h(u(if about.is_empty() {
+            32.0
+        } else {
+            ROW_WITH_DETAIL
+        }))
         .w_full()
         .flex()
         .items_center()
@@ -1470,11 +1536,23 @@ fn check_row(
         .hover(|style| style.bg(tokens.hovered))
         .active(|style| style.bg(tokens.pressed))
         .child(icon(sign, 16.0, tokens.text_secondary))
-        .child(div().flex_1().min_w_0().truncate().child(if is_missing {
-            format!("{title} (not here now)")
-        } else {
-            title
-        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().line_height(u(20.0)).child(title))
+                .when(!about.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .truncate()
+                            .text_size(u(text::SMALL))
+                            .line_height(u(16.0))
+                            .text_color(tokens.text_tertiary)
+                            .child(about),
+                    )
+                }),
+        )
+        .children(action)
         .child(check_box(is_on, cx))
 }
 

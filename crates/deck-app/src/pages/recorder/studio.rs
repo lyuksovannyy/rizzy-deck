@@ -9,7 +9,7 @@ use super::widgets::{
 };
 use super::{RecorderPage, SetMark, Tab, TogglePause, ToggleRecording, View};
 use crate::builtin_keys;
-use crate::services::{Media, ServiceId, ffmpeg_command};
+use crate::services::{Media, ServiceId, Use, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_height, design_width, radius, text, u};
 use crate::ui::{
@@ -120,6 +120,15 @@ impl RecorderPage {
         }
     }
 
+    /// What the button that records does, and the question that comes first.
+    fn start_tip(&self) -> String {
+        let start = self.with_shortcut("Start recording", "recorder.toggle");
+        match self.asks_first(Use::Recording) {
+            "" => start,
+            asks => format!("{start}. {asks}"),
+        }
+    }
+
     /// The buttons at the right end of the header.
     pub(super) fn render_controls(
         &self,
@@ -219,12 +228,9 @@ impl RecorderPage {
                 .disabled(problem.is_some())
                 .map(|this| match problem {
                     Some(problem) => this.tooltip(problem),
-                    None => this.tooltip_with_keys(
-                        self.with_shortcut("Start recording", "recorder.toggle"),
-                        &ToggleRecording,
-                        "Recorder",
-                        cx,
-                    ),
+                    None => {
+                        this.tooltip_with_keys(self.start_tip(), &ToggleRecording, "Recorder", cx)
+                    }
                 })
                 .into_any_element()
         } else {
@@ -688,7 +694,7 @@ impl RecorderPage {
             let failed = items.find_map(|item| {
                 let error = self.statuses.get(&item.id)?.error.clone()?;
                 let is_told = !item.visible || self.is_unchosen(item);
-                (!is_told && !Media::is_not_chosen(&error)).then(|| (item.clone(), error))
+                (!is_told && !Media::is_unshared(&error)).then(|| (item.clone(), error))
             });
             if let Some((item, error)) = failed {
                 let fix = match error {
@@ -1294,7 +1300,9 @@ const fn advice(why: Shortfall, is_split: bool) -> &'static str {
 }
 
 /// An item of a menu with the key that does the same in the list it belongs to.
-pub fn keyed_item(title: &'static str, key: &'static str) -> PopupMenuItem {
+pub fn keyed_item(title: impl Into<SharedString>, key: &'static str) -> PopupMenuItem {
+    let title = title.into();
+    let label = title.clone();
     PopupMenuItem::element(move |_, _| {
         div()
             .w_full()
@@ -1302,10 +1310,10 @@ pub fn keyed_item(title: &'static str, key: &'static str) -> PopupMenuItem {
             .items_center()
             .justify_between()
             .gap(u(24.0))
-            .child(title)
+            .child(title.clone())
             .child(Keycaps::parse(key))
     })
-    .accessibility_label(title)
+    .accessibility_label(label)
 }
 
 fn scene_menu(

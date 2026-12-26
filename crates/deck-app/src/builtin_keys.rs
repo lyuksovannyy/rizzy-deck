@@ -240,6 +240,8 @@ builtin_keys! {
     MOVE_SCENE_RIGHT: Recorder, "Alt+Right", "Move";
     MOVE_SOURCE_UP: Recorder, "Alt+Up", "Move";
     MOVE_SOURCE_DOWN: Recorder, "Alt+Down", "Move";
+    // For what is not shared, in the list of sources and in the cards of split mode.
+    SHARE_AGAIN: Recorder, "A", "Ask to share again";
 
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";

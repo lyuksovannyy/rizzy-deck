@@ -92,7 +92,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             "--desktop-entry" => {
                 config.desktop_entry = Some(DesktopEntry {
-                    exec: std::env::current_exe()?.display().to_string(),
+                    program: std::env::current_exe()?,
                     icon: "input-keyboard".to_owned(),
                     hidden: true,
                 });

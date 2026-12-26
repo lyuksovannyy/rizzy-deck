@@ -86,6 +86,16 @@ radii, a 13 px base font, quiet separators, and one accent color. The default ac
 another (or a custom color) in Settings, and it applies live. Take every color from the theme and the accent,
 never a literal in a view.
 
+Rules for every view:
+
+- **An entry with actions of its own has a context menu.** Every row, card, tile or strip that can be deleted,
+  edited, renamed, duplicated, moved or anything else opens those actions on a right click, at the pointer.
+  The menu takes its items from the same source as the entry's button and its keys, so they cannot differ; it
+  selects the entry it was opened on, works from the keyboard once open (and opens with Shift+F10 or the Menu
+  key), and closes on Escape, on a click outside and after an action. A new list is not finished without it.
+- Keys inside a window are listed in `crates/deck-app/src/builtin_keys.rs`, so that they give way to the user's
+  shortcuts, and tooltips go through `steady_tooltip` in `crates/deck-app/src/ui/tooltip.rs`.
+
 ## Working in this repo
 
 - **Never touch the user's input on this machine.** Do not run code that creates a uinput or other virtual
@@ -109,8 +119,7 @@ never a literal in a view.
   `scripts/check-macos.sh clippy -p <crate>`. The script type-checks for macOS without Apple's SDK, with
   stand-ins for the C compiler and a target directory of its own; run it for the whole workspace
   (`scripts/check-macos.sh`) before a merge.
-- The workflows in `.github/workflows` run only when started by hand (`workflow_dispatch`): whether to use CI
-  is not decided, so do not add other triggers.
+- `.github/workflows/build.yml` builds the files for users (Linux archive and AppImage, macOS, Windows). It runs when started by hand and for pushed version tags `v*`, for which it also makes a draft release. `macos.yml` and `windows.yml`, which run the tests, start only by hand (`workflow_dispatch`). Do not add triggers for ordinary pushes or pull requests.
 - macOS 14.2 is the oldest version. `docs/macos.md` has the packaging, the permissions, and what is still
   to be tried on a Mac. Keep it up to date when a feature changes there.
 - **Nothing of one machine goes into the repository**: no home folder, user or host name, mount point or

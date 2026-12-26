@@ -19,7 +19,7 @@ mod setting_row;
 mod shortcut_field;
 mod swatches;
 mod switch;
-mod tooltip;
+pub(crate) mod tooltip;
 mod unavailable;
 mod undo_bar;
 
