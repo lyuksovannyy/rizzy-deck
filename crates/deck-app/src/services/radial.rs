@@ -224,8 +224,8 @@ impl Radial {
             Ok(thread) => thread,
             Err(error) => return fail(ServiceError::unavailable(ServiceId::Radial, error)),
         };
-        // Not on the thread with the mouse: reading every key means opening every device again,
-        // which took Linux 0.4 seconds.
+        // Not on the thread with the mouse: the system may take a moment to start watching the
+        // keyboard.
         let (listen, menus) = flume::unbounded::<u64>();
         let (heard, keyboards) = flume::unbounded();
         let keys = shortcuts.clone();
