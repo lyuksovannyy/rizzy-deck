@@ -3,9 +3,10 @@
 #[path = "support/sound.rs"]
 mod sound;
 
-use deck_audio::{ChannelConfig, MixId, MixerConfig, SoloScope, SourceConfig, TapPoint};
+use deck_audio::{ChannelConfig, MixId, MixerConfig, SPLIT_KEY, SoloScope, SourceConfig, TapPoint};
 use deck_core::command::{CommandId, Invocation};
 use deck_core::settings::SettingsStore;
+use deck_dsp::{EffectConfig, GainParams};
 use deck_soundboard::{
     PlayMode, Sound, SoundIcon, SoundId, Soundboard, SoundboardSettings, Target, Targets,
 };
@@ -20,7 +21,7 @@ use rizzy_deck::mod_key;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{FakeSound, Headless, settle};
-use rizzy_deck::services::{Audio, Backends, OnConflict, Request};
+use rizzy_deck::services::{Audio, Backends, ChainTarget, OnConflict, Request};
 use sound::FakeAudio;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1149,7 +1150,8 @@ fn a_quiet_sound_is_normalized(cx: &mut TestAppContext) {
     });
 }
 
-/// The mixer of somebody who had both channels of the soundboard everywhere but in the microphone.
+/// The mixer of somebody who had both channels of the soundboard everywhere but in the microphone, as
+/// it was written before the soundboard had one channel.
 const SAVED: &str = r#"{
     "version": 2,
     "next_channel_id": 9,
@@ -1175,15 +1177,15 @@ const VIRTUAL: &str = "rizzy_deck.microphone";
 fn a_saved_mixer_without_sounds_in_calls_is_explained_and_repaired(cx: &mut TestAppContext) {
     let mut test = Test::with_mixer(cx, &FakeSound::default(), Some(SAVED));
     test.wait_for_status(NOT_SENT);
-    let calls = test.channel("soundboard.stream");
-    assert_eq!(calls.name, "Soundboard (Microphone)");
+    let calls = test.channel(SPLIT_KEY);
+    assert_eq!(calls.name, "Soundboard");
     assert!(!calls.to_microphone, "nothing is repaired in secret");
     // What the line in the mixer goes by.
     let sends = |test: &Test| Audio::sends_sounds(&test.app.services.audio.config().unwrap());
     assert!(!sends(&test));
     test.repair();
     test.wait_for_status(FINE);
-    let now = test.channel("soundboard.stream");
+    let now = test.channel(SPLIT_KEY);
     let expected = ChannelConfig {
         to_microphone: true,
         ..calls
@@ -1197,26 +1199,19 @@ fn a_saved_mixer_without_sounds_in_calls_is_explained_and_repaired(cx: &mut Test
     let id = now.id;
     mixer.set_send_muted(id, MixId::Microphone, true).unwrap();
     mixer.set_muted(id, true).unwrap();
-    test.wait_for_status(NOT_SENT);
-    test.repair();
-    test.wait_for_status(FINE);
-    // Into the mix that the button is about, and into no other.
-    let now = test.channel("soundboard.stream");
-    assert!(now.to_microphone && !now.muted && now.monitor.muted && now.stream.muted);
-
-    mixer.set_send_muted(id, MixId::Microphone, true).unwrap();
-    let own = test.channel("soundboard.monitor").id;
-    mixer.set_muted(own, true).unwrap();
     test.wait_for_status(
         "Nobody hears sounds: Sounds are not sent to the virtual microphone, so calls do not hear \
          them. The soundboard is muted for you in the mixer.",
     );
     test.repair();
     test.wait_for_status("Only others hear sounds: The soundboard is muted for you in the mixer.");
+    // Into the mix that the button is about, and into no other.
+    let now = test.channel(SPLIT_KEY);
+    assert!(now.to_microphone && !now.muted && now.monitor.muted && now.stream.muted);
     test.repair();
     test.wait_for_status(FINE);
-    let now = test.channel("soundboard.monitor");
-    assert!(!now.monitor.muted && !now.muted && now.stream.muted && !now.to_microphone);
+    let now = test.channel(SPLIT_KEY);
+    assert!(now.to_microphone && !now.monitor.muted && now.stream.muted);
 }
 
 /// Linked faders move together, but a repair is about one of them.
@@ -1225,23 +1220,23 @@ fn a_repair_does_not_make_the_other_side_loud(cx: &mut TestAppContext) {
     let mut test = Test::with_mixer(cx, &FakeSound::default(), None);
     test.wait_for_status(FINE);
     let mixer = test.app.services.audio.mixer().unwrap();
-    for (key, mix, other, status) in [
-        ("soundboard.stream", MixId::Stream, MixId::Monitor, NOT_SENT),
+    for (mix, other, status) in [
+        (MixId::Stream, MixId::Monitor, NOT_SENT),
         (
-            "soundboard.monitor",
             MixId::Monitor,
             MixId::Stream,
             "Only others hear sounds: The soundboard is muted for you in the mixer.",
         ),
     ] {
-        let id = test.channel(key).id;
+        let id = test.channel(SPLIT_KEY).id;
+        mixer.set_linked(id, false).unwrap();
         mixer.set_fader(id, other, -20.0).unwrap();
         mixer.set_fader(id, mix, deck_audio::gain::MIN_DB).unwrap();
         mixer.set_linked(id, true).unwrap();
         test.wait_for_status(status);
         test.repair();
         test.wait_for_status(FINE);
-        let now = test.channel(key);
+        let now = test.channel(SPLIT_KEY);
         assert_eq!(
             (now.send(mix).gain_db, now.send(other).gain_db),
             (0.0, -20.0)
@@ -1270,30 +1265,8 @@ fn every_reason_for_silence_is_told_and_repaired(cx: &mut TestAppContext) {
     test.repair();
     test.wait_for_status(FINE);
 
-    // A user who hears the side of the others needs no other.
-    let calls = test.channel("soundboard.stream").id;
-    test.set("soundboard.monitor_volume", 0.0);
-    mixer.set_send_muted(calls, MixId::Monitor, false).unwrap();
-    test.wait_for_status(FINE);
-    mixer.set_send_muted(calls, MixId::Monitor, true).unwrap();
-    test.set("soundboard.monitor_volume", 1.0);
-    test.wait_for_status(FINE);
-
-    // Neither does a call that hears the side of the user.
-    let own = test.channel("soundboard.monitor").id;
-    mixer
-        .set_send_muted(calls, MixId::Microphone, true)
-        .unwrap();
-    test.wait_for_status(NOT_SENT);
-    mixer.set_send_muted(own, MixId::Microphone, false).unwrap();
-    test.wait_for_status(FINE);
-    mixer.set_send_muted(own, MixId::Microphone, true).unwrap();
-    test.wait_for_status(NOT_SENT);
-    mixer
-        .set_send_muted(calls, MixId::Microphone, false)
-        .unwrap();
-    test.wait_for_status(FINE);
-
+    // The channel in the mixer comes after them, and has a say of its own.
+    let own = test.channel(SPLIT_KEY).id;
     // The mixer, one side after the other in the same list.
     mixer.set_send_muted(own, MixId::Monitor, true).unwrap();
     test.wait_for_status("Only others hear sounds: The soundboard is muted for you in the mixer.");
@@ -1507,53 +1480,123 @@ fn the_command_brings_the_soundboard_back_into_calls(cx: &mut TestAppContext) {
     let mut test = Test::with_mixer(cx, &FakeSound::default(), None);
     test.wait_for_status(FINE);
     let mixer = test.app.services.audio.mixer().unwrap();
-    let before = test.channel("soundboard.stream");
+    let before = test.channel(SPLIT_KEY);
     for command in ["unmute", "toggle_mute"] {
         for mix in MixId::ALL {
             mixer.set_send_muted(before.id, mix, true).unwrap();
         }
-        test.wait_for_status(NOT_SENT);
+        test.wait_for_status(
+            "Nobody hears sounds: Sounds are not sent to the virtual microphone, so calls do not \
+             hear them. The soundboard is muted for you in the mixer.",
+        );
         let command = Invocation::new(format!("mixer.channel.{}.{command}", before.id));
         test.app.services.commands.invoke(&command).unwrap();
         test.wait_for_status(FINE);
-        assert_eq!(test.channel("soundboard.stream"), before);
+        assert_eq!(test.channel(SPLIT_KEY), before);
     }
 }
+
+/// What the version before wrote for somebody whose headphones got the sounds for calls as well: the
+/// channel for calls was in the monitor mix, so turning down the one for the user changed nothing.
+const HEARD_TWICE: &str = r#"{
+    "version": 2,
+    "channels": [
+        { "id": 1, "name": "Microphone", "color": null, "icon": "mic",
+          "source": { "type": "device", "device": "default" },
+          "input_gain_db": 0.0002, "muted": false, "solo": false, "linked": false,
+          "monitor": { "gain_db": 0.0, "muted": true },
+          "stream": { "gain_db": 0.0, "muted": false }, "to_microphone": true },
+        { "id": 2, "name": "Soundboard (Me)", "color": null, "icon": "music",
+          "source": { "type": "push", "key": "soundboard.monitor" },
+          "input_gain_db": 0.0, "muted": false, "solo": false, "linked": false,
+          "monitor": { "gain_db": 0.0, "muted": false },
+          "stream": { "gain_db": 0.0, "muted": false }, "to_microphone": false },
+        { "id": 3, "name": "Soundboard (Microphone)", "color": null, "icon": "music",
+          "source": { "type": "push", "key": "soundboard.stream" },
+          "input_gain_db": 0.0, "muted": false, "solo": false, "linked": false,
+          "monitor": { "gain_db": 0.0, "muted": false },
+          "stream": { "gain_db": 0.0, "muted": false }, "to_microphone": true }
+    ],
+    "next_channel_id": 9,
+    "monitor": { "device": "default", "gain_db": 0.0, "muted": false },
+    "stream": { "device": { "id": "pulseaudio:rizzy_deck.stream" }, "gain_db": 0.0, "muted": false },
+    "microphone": { "device": { "id": "pulseaudio:rizzy_deck.microphone_feed" },
+                    "gain_db": 0.0, "muted": false },
+    "solo_scope": "monitor"
+}"#;
 
 /// The whole way of a pad through the mixer, for each choice of who hears it.
 #[gpui_kit::test]
 fn a_pad_is_heard_by_whom_it_is_for(cx: &mut TestAppContext) {
-    let mut test = Test::with_mixer(cx, &FakeSound::default(), None);
-    test.wait_for_status(FINE);
-    let mixer = test.app.services.audio.mixer().unwrap();
-    // The inputs play tones here.
-    for channel in mixer.config().channels {
-        if !channel.source.eq(&SourceConfig::push("soundboard.monitor"))
-            && !channel.source.eq(&SourceConfig::push("soundboard.stream"))
-        {
-            mixer.set_muted(channel.id, true).unwrap();
+    use MixId::{Microphone, Monitor, Stream};
+    for saved in [None, Some(HEARD_TWICE)] {
+        let mut test = Test::with_mixer(cx, &FakeSound::default(), saved);
+        test.wait_for_status(FINE);
+        let mixer = test.app.services.audio.mixer().unwrap();
+        // The inputs play tones here.
+        test.wait("the channels", |_| mixer.config().channels.len() >= 7);
+        for channel in mixer.config().channels {
+            if !channel.source.is_split() {
+                mixer.set_muted(channel.id, true).unwrap();
+            }
         }
+        let file = write(&test.files(), "Long.wav", 30.0);
+        let board = (test.pad).library(|library| library.current_board().id.clone());
+        let pad = test.pad.import_files(&board, [file]).remove(0).unwrap();
+        // For the user, on the stream and in calls.
+        let hear = |test: &mut Test, targets: Targets| {
+            (test.pad)
+                .edit_library(|library| library.update_sound(&pad, |sound| sound.targets = targets))
+                .unwrap();
+            test.pad.trigger(&pad).unwrap();
+            let heard = [Monitor, Stream, Microphone].map(|mix| test.is_heard(mix));
+            test.pad.stop_all();
+            test.wait("silence", |pad| pad.player().voices().is_empty());
+            std::thread::sleep(Duration::from_millis(100));
+            heard
+        };
+        assert_eq!(hear(&mut test, Targets::Both), [true; 3]);
+        assert_eq!(hear(&mut test, Targets::Monitor), [true, false, false]);
+        assert_eq!(hear(&mut test, Targets::Microphone), [false, true, true]);
+
+        // The volumes on the page are the whole truth.
+        test.set("soundboard.monitor_volume", 0.0);
+        assert_eq!(hear(&mut test, Targets::Both), [false, true, true]);
+        assert_eq!(hear(&mut test, Targets::Monitor), [false; 3]);
+        test.set("soundboard.monitor_volume", 1.0);
+        test.set("soundboard.microphone_volume", 0.0);
+        assert_eq!(hear(&mut test, Targets::Both), [true, false, false]);
+        assert_eq!(hear(&mut test, Targets::Microphone), [false; 3]);
+        test.set("soundboard.microphone_volume", 1.0);
+
+        // Each control of the one channel is about its own mix.
+        let id = test.channel(SPLIT_KEY).id;
+        for (mix, expected) in [
+            (Monitor, [false, true, true]),
+            (Stream, [true, false, true]),
+            (Microphone, [true, true, false]),
+        ] {
+            mixer.set_send_muted(id, mix, true).unwrap();
+            assert_eq!(hear(&mut test, Targets::Both), expected, "{mix:?}");
+            mixer.set_send_muted(id, mix, false).unwrap();
+        }
+        let silent = deck_audio::gain::MIN_DB;
+        mixer.set_fader(id, Monitor, silent).unwrap();
+        assert_eq!(hear(&mut test, Targets::Both), [false, true, true]);
+        mixer.set_fader(id, Monitor, 0.0).unwrap();
+        // Calls hear it as loud as the stream.
+        mixer.set_fader(id, Stream, silent).unwrap();
+        assert_eq!(hear(&mut test, Targets::Both), [true, false, false]);
+        mixer.set_fader(id, Stream, 0.0).unwrap();
+
+        // Its effects are for both sides, also when they change.
+        let audio = test.app.services.audio.clone();
+        let quiet = EffectConfig::from(GainParams { gain_db: -60.0 });
+        let target = ChainTarget::Channel(id);
+        let added = audio.with_chain(target, |chain| chain.add(quiet)).unwrap();
+        added.unwrap();
+        assert_eq!(hear(&mut test, Targets::Both), [false; 3]);
+        (audio.with_chain(target, |chain| chain.set_enabled(false))).unwrap();
+        assert_eq!(hear(&mut test, Targets::Both), [true; 3]);
     }
-    let file = write(&test.files(), "Long.wav", 30.0);
-    let board = (test.pad).library(|library| library.current_board().id.clone());
-    let pad = test.pad.import_files(&board, [file]).remove(0).unwrap();
-    let hear = |test: &mut Test, targets: Targets| {
-        (test.pad)
-            .edit_library(|library| library.update_sound(&pad, |sound| sound.targets = targets))
-            .unwrap();
-        test.pad.trigger(&pad).unwrap();
-        let heard = [MixId::Monitor, MixId::Microphone].map(|mix| test.is_heard(mix));
-        test.pad.stop_all();
-        test.wait("silence", |pad| pad.player().voices().is_empty());
-        std::thread::sleep(Duration::from_millis(100));
-        heard
-    };
-    assert_eq!(hear(&mut test, Targets::Both), [true, true]);
-    assert_eq!(hear(&mut test, Targets::Monitor), [true, false]);
-    assert_eq!(hear(&mut test, Targets::Microphone), [false, true]);
-    let calls = test.channel("soundboard.stream").id;
-    mixer
-        .set_send_muted(calls, MixId::Microphone, true)
-        .unwrap();
-    assert_eq!(hear(&mut test, Targets::Both), [true, false]);
 }

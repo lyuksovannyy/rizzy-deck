@@ -11,7 +11,7 @@ use deck_routing::{DeviceRef, RoutingConfig};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
-    Point, TestAppContext, Window, point, px,
+    Point, TestAppContext, Window, point, px, size,
 };
 use rizzy_deck::pages::mixer::effects::EffectsView;
 use rizzy_deck::pages::mixer::voice::VoiceChanger;
@@ -68,8 +68,8 @@ fn show((app, sound): (Headless, FakeSound), cx: &mut TestAppContext) -> Mixer {
     let services = app.services.clone();
     settle(cx, "the channels", |cx| {
         let channels = services.audio.config().map(|config| config.channels.len());
-        channels.is_ok_and(|count| count >= 8)
-            && page.read_with(cx, |page, cx| page.channels().read(cx).strips().len() >= 8)
+        channels.is_ok_and(|count| count >= 7)
+            && page.read_with(cx, |page, cx| page.channels().read(cx).strips().len() >= 7)
     });
     Mixer {
         app,
@@ -1335,7 +1335,7 @@ fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let window = mixer.window;
-    assert_eq!(sent(&mixer), ["Microphone", "Soundboard (Microphone)"]);
+    assert_eq!(sent(&mixer), ["Microphone", "Soundboard"]);
     let audio = mixer.services().audio.clone();
     let output = |mix| audio.config().unwrap().mix(mix).device.clone();
     let on = |name: &str| {
@@ -1371,55 +1371,183 @@ fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
     assert!(config.microphone.muted && !config.stream.muted);
 }
 
-/// Whoever ends a mute of the soundboard wants its sounds back where they belong.
+/// The one strip of the soundboard, tall and flat: each control is about its own mix.
 #[gpui_kit::test]
-fn the_soundboard_finds_back_into_the_microphone(cx: &mut TestAppContext) {
-    const CALLS: &str = "Soundboard (Microphone)";
-    const OWN: &str = "Soundboard (Me)";
+fn the_soundboard_has_one_strip(cx: &mut TestAppContext) {
+    const NAME: &str = "Soundboard";
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
-    let window = mixer.window;
-    let sends = |name| {
-        let channel = mixer.channel(name);
+    let own = |name: &String| name.starts_with(NAME);
+    assert_eq!(mixer.names().iter().filter(|name| own(name)).count(), 1);
+    let sends = || {
+        let channel = mixer.channel(NAME);
         MixId::ALL.map(|mix| !channel.muted && !channel.send(mix).muted)
     };
-    assert_eq!(sends(CALLS), [false, true, true]);
-    assert_eq!(sends(OWN), [true, false, false]);
-
-    // The switch says what it is for and how it stands.
-    let says = |cx: &mut TestAppContext, on: bool| {
-        let id = mixer.id(CALLS);
+    let id = mixer.id(NAME);
+    let window = mixer.window;
+    for (width, is_tall) in [(1080.0, true), (406.0, false)] {
+        cx.simulate_window_resize(window, size(px(width), px(720.0)));
         act(cx, window, |window, _| {
             let strip = window.within(("strip", id.0));
-            let found = strip.find("to-microphone");
-            assert_eq!(found.label(), Some("Soundboard (Microphone), Microphone"));
-            assert_eq!(found.checked(), Some(on));
+            let size = strip.find("monitor-fader").bounds().size;
+            assert_eq!(size.height > size.width, is_tall);
         });
-        assert_eq!(mixer.channel(CALLS).to_microphone, on);
-    };
-    says(cx, true);
-    mixer.click(cx, CALLS, "to-microphone");
-    says(cx, false);
-    mixer.click(cx, CALLS, "stream-fader");
-    press(cx, window, &["v"]);
-    says(cx, true);
+        let click = |cx: &mut TestAppContext, control: &'static str| {
+            act(cx, window, |window, cx| {
+                window.within(("strip", id.0)).click(control, cx);
+            });
+            settle_quietly(cx, Duration::from_millis(100));
+        };
+        assert_eq!(sends(), [true; 3]);
+        // The icon says what it is for and how it stands.
+        let says = |cx: &mut TestAppContext, on: bool| {
+            act(cx, window, |window, _| {
+                let strip = window.within(("strip", id.0));
+                let found = strip.find("to-microphone");
+                assert_eq!(found.label(), Some("Soundboard, heard in calls"));
+                assert_eq!(found.checked(), Some(on));
+                let bounds = found.bounds();
+                assert_eq!(bounds.size.width, bounds.size.height, "an icon, no words");
+            });
+        };
+        says(cx, true);
+        click(cx, "to-microphone");
+        assert_eq!(sends(), [true, true, false]);
+        says(cx, false);
+        click(cx, "stream-fader");
+        press(cx, window, &["v"]);
+        assert_eq!(sends(), [true; 3]);
+        says(cx, true);
+        click(cx, "monitor-mute");
+        assert_eq!(sends(), [false, true, true]);
+        click(cx, "stream-mute");
+        assert_eq!(sends(), [false, false, true]);
+        click(cx, "monitor-mute");
+        click(cx, "stream-mute");
+    }
 
-    // Muted in one mix after the other.
-    mixer.click(cx, CALLS, "stream-mute");
-    mixer.click(cx, CALLS, "to-microphone");
-    mixer.click(cx, CALLS, "unmute");
-    assert_eq!(sends(CALLS), [false, true, true]);
-    mixer.click(cx, OWN, "monitor-mute");
-    mixer.click(cx, OWN, "unmute");
-    assert_eq!(sends(OWN), [true, false, false]);
-
-    // Muted as a whole.
+    // Muted in one mix after the other, it comes back for everybody.
     let audio = mixer.services().audio.mixer().unwrap();
-    audio.set_muted(mixer.id(CALLS), true).unwrap();
+    for control in ["monitor-mute", "stream-mute", "to-microphone", "unmute"] {
+        mixer.click(cx, NAME, control);
+    }
+    assert_eq!(sends(), [true; 3]);
+    // Muted as a whole, into the mix that was asked for.
+    audio.set_muted(id, true).unwrap();
     settle_quietly(cx, Duration::from_millis(300));
-    assert_eq!(sends(CALLS), [false; 3]);
-    mixer.click(cx, CALLS, "stream-mute");
-    assert_eq!(sends(CALLS), [false, true, true]);
+    assert_eq!(sends(), [false; 3]);
+    mixer.click(cx, NAME, "monitor-mute");
+    assert_eq!(sends(), [true, false, false]);
+}
+
+/// What was made while the soundboard had two channels, one for the user and one for the others.
+#[test]
+fn what_names_the_old_channels_of_the_soundboard_still_works() {
+    use deck_dsp::{ChainSlot, GainParams};
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::prepare(folder.path()).unwrap();
+    let config_dir = app.services.paths.config_dir.clone();
+    drop(app);
+    let file = config_dir.join("mixer.json");
+    let old = json!({ "version": 2, "next_channel_id": 4, "channels": [
+        { "id": 1, "name": "Microphone", "to_microphone": true,
+          "source": { "type": "device", "device": "default" } },
+        { "id": 2, "name": "Soundboard (Me)",
+          "source": { "type": "push", "key": "soundboard.monitor" } },
+        { "id": 3, "name": "Soundboard (Microphone)", "to_microphone": true,
+          "source": { "type": "push", "key": "soundboard.stream" } },
+    ] });
+    std::fs::write(&file, old.to_string()).unwrap();
+    let chain = |db: f32| {
+        let slot = ChainSlot::from(EffectConfig::from(GainParams { gain_db: db }));
+        json!({ "enabled": true, "effects": [slot] })
+    };
+    let effects = json!({ "channels": { "2": chain(-5.0), "3": chain(-7.0) } });
+    std::fs::write(config_dir.join("mixer-effects.json"), effects.to_string()).unwrap();
+
+    let gains = |app: &Headless| {
+        let target = ChainTarget::Channel(ChannelId(3));
+        let read = |chain: &mut deck_dsp::ChainHandle| {
+            let nodes = chain.nodes().iter();
+            nodes
+                .map(|node| node.config.param("gain_db").unwrap())
+                .collect::<Vec<_>>()
+        };
+        app.services.audio.with_chain(target, read).unwrap()
+    };
+    let (app, _sound) = start(folder.path(), true);
+    let audio = &app.services.audio;
+    let commands = &app.services.commands;
+    let channel = || {
+        audio
+            .config()
+            .unwrap()
+            .channel(ChannelId(3))
+            .unwrap()
+            .clone()
+    };
+    // The effects that others heard stay, and the user's are kept as a preset.
+    assert_eq!(gains(&app), [-7.0]);
+    let presets = deck_dsp::load_presets(audio.presets_dir()).unwrap().presets;
+    assert_eq!(presets.len(), 1);
+
+    // Shortcuts and macros by the old id: what the user hears, and nothing else.
+    let run = |id: &str, args: Value| commands.invoke(&Invocation::with_args(id, args));
+    run("mixer.channel.2.toggle_mute", Value::Null).unwrap();
+    assert!(channel().monitor.muted && !channel().stream.muted && channel().to_microphone);
+    run("mixer.channel.2.toggle_mute", Value::Null).unwrap();
+    assert!(!channel().monitor.muted);
+    let is_offered = commands.list();
+    let mut is_offered = is_offered.iter().map(|command| command.id.as_str());
+    assert!(is_offered.all(|id| !id.starts_with("mixer.channel.2.")));
+    // By the names they had.
+    for (args, expected) in [
+        (
+            json!({ "channel": "Soundboard (Me)", "db": -10 }),
+            (-10.0, 0.0),
+        ),
+        (
+            json!({ "channel": 2, "mix": "monitor", "db": -11 }),
+            (-11.0, 0.0),
+        ),
+        (
+            json!({ "channel": "Soundboard (Microphone)", "mix": "stream", "db": -12 }),
+            (-11.0, -12.0),
+        ),
+    ] {
+        run("mixer.set_volume", args).unwrap();
+        let now = channel();
+        assert_eq!((now.monitor.gain_db, now.stream.gain_db), expected);
+    }
+    let refused = run(
+        "mixer.set_volume",
+        json!({ "channel": 2, "mix": "stream", "db": 0 }),
+    );
+    assert!(refused.is_err());
+
+    // Recordings of either channel.
+    let sources = audio.tap_sources();
+    for id in ["mixer:channel:2", "mixer:channel:3"] {
+        assert!(
+            sources.iter().any(|source| source.id.as_str() == id),
+            "{id}"
+        );
+        audio.open_tap(&id.into()).unwrap();
+    }
+
+    // Written once, and the same after that.
+    let config = audio.config().unwrap();
+    drop(app);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("soundboard."), "{text}");
+    let (app, _sound) = start(folder.path(), true);
+    let again = app.services.audio.config().unwrap();
+    assert_eq!(again.channel(ChannelId(3)), config.channel(ChannelId(3)));
+    assert_eq!(gains(&app), [-7.0]);
+    let presets = deck_dsp::load_presets(app.services.audio.presets_dir())
+        .unwrap()
+        .presets;
+    assert_eq!(presets.len(), 1);
 }
 
 #[test]
@@ -1443,7 +1571,7 @@ fn bring_up_to_date(is_other_file_lost: bool) {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    wait(&app, "the channels", &|c| c.channels.len() >= 8);
+    wait(&app, "the channels", &|c| c.channels.len() >= 7);
     let config_dir = app.services.paths.config_dir.clone();
     drop(app);
 
@@ -1698,7 +1826,7 @@ fn wait_for_outputs(app: &Headless) -> deck_audio::MixerConfig {
     loop {
         let config = app.services.audio.config().unwrap();
         let is_there = |mix| config.mix(mix).device != deck_audio::DeviceSelection::None;
-        if config.channels.len() >= 8 && is_there(MixId::Microphone) && is_there(MixId::Stream) {
+        if config.channels.len() >= 7 && is_there(MixId::Microphone) && is_there(MixId::Stream) {
             return config;
         }
         assert!(Instant::now() < until, "{config:?}");
