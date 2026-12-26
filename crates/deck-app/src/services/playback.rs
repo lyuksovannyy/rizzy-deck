@@ -10,6 +10,7 @@
 
 mod output;
 mod previews;
+mod reading;
 mod views;
 
 pub use output::{EngineOutput, SilentOutput};
@@ -26,10 +27,11 @@ use deck_recorder::takes::{
 };
 use deck_recorder::{Ffmpeg, Manifest, RecorderError, RecorderSettings};
 use previews::Previews;
+use reading::Reading;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use views::Views;
 
 /// Gives what reads the files. It may look for ffmpeg, which takes a moment, and is asked again for every
@@ -116,6 +118,7 @@ struct Inner {
     recorder: Recorder,
     previews: Previews,
     views: Views,
+    reading: Reading,
 }
 
 impl Playback {
@@ -125,11 +128,27 @@ impl Playback {
             recorder: recorder.clone(),
             previews: Previews::new(paths.cache_dir.join("recording-previews")),
             views: Views::new(notify),
+            reading: Reading::default(),
         }))
     }
 
     pub(super) fn set(&self, system: PlaybackSystem) {
         *lock(&self.0.system) = Some(system);
+    }
+
+    /// The application quits: nothing is heard any more, and no file is opened. It does not wait.
+    pub(super) fn end(&self) {
+        self.0.reading.end();
+    }
+
+    /// Waits, after [`Self::end`], until what was changed is written, and every file, sound output and ffmpeg
+    /// is closed.
+    pub(super) fn finish(&self, limit: Duration) {
+        let until = Instant::now() + limit;
+        self.finish_views(None, limit);
+        if !self.0.reading.wait(until) {
+            log::warn!("a recording was still being read when the application quit");
+        }
     }
 
     fn system(&self) -> Result<PlaybackSystem, ServiceError> {
@@ -160,6 +179,8 @@ impl Playback {
         if self.is_written(folder) {
             return Err(PlaybackError::StillWritten);
         }
+        // Dropped last, when the files are closed.
+        let _reads = self.0.reading.begin(halt).ok_or(RecorderError::Closed)?;
         let media = self.media()?;
         let mut take = Take::load(folder, manifest)?;
         let unreadable = take.measure(&*media, halt);
@@ -215,7 +236,8 @@ impl Playback {
         Ok((system.media)()?)
     }
 
-    /// Opens a player with the files of `media` and the sound output of this system. It does not block.
+    /// Opens a player with the files of `media` and the sound output of this system. It does not block. When
+    /// the application quits, the player ends by itself.
     pub fn open(
         &self,
         media: Arc<dyn Media>,
@@ -223,7 +245,11 @@ impl Playback {
         on_pictures: OnPictures,
     ) -> Result<Player, PlaybackError> {
         let system = self.system()?;
-        Ok(Player::open(media, take, system.sound, on_pictures)?)
+        let player = Player::open(media, take, system.sound, on_pictures)?;
+        if !self.0.reading.add(player.stopper(), player.ended()) {
+            return Err(RecorderError::Closed.into());
+        }
+        Ok(player)
     }
 }
 
@@ -270,7 +296,6 @@ mod tests {
     use deck_core::settings::SettingsStore;
     use deck_recorder::takes::fake::{FakeFile, take};
     use deck_recorder::takes::{Placed, StageRect, StageSize};
-    use std::time::Instant;
 
     /// A recording of 65 seconds whose program is a file with nonsense.
     pub(super) fn write_recording(folder: &Path) {
@@ -328,6 +353,67 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         player.close();
+    }
+
+    #[test]
+    fn quitting_ends_all_that_reads_recordings() {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.media.set_others(FakeFile {
+            sounds: 1,
+            ..FakeFile::video(64, 48)
+        });
+        let playback = &app.services.playback;
+        let media = playback.media().unwrap();
+        let open = || playback.open(media.clone(), Arc::new(take(&[], 1)), Box::new(|_| {}));
+        let player = open().unwrap();
+        player.play();
+        let end = Instant::now() + Duration::from_secs(30);
+        while app.speaker.waiting() == 0 {
+            assert!(Instant::now() < end, "nothing plays");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A preview that would take minutes.
+        app.media.set_others(FakeFile {
+            delay: Duration::from_secs(600),
+            ..FakeFile::video(1920, 1080)
+        });
+        let before = app.media.open_streams();
+        let recording = folder.path().join("take");
+        write_recording(&recording);
+        let manifest = Manifest::load(&recording).unwrap();
+        let _preview = playback.preview(&recording, &manifest);
+        while app.media.open_streams() <= before {
+            assert!(Instant::now() < end, "no preview is made");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // The recorder may take a minute to complete its files.
+        let (speaker, media_now) = (app.speaker.clone(), app.media.clone());
+        let (tell, told) = deck_core::flume::bounded(1);
+        let recorder = move || {
+            let end = Instant::now() + Duration::from_secs(30);
+            while speaker.is_open() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = tell.send(speaker.is_open());
+        };
+        let limit = Duration::from_secs(60);
+        let lifecycle = &app.services.lifecycle;
+        lifecycle.on_stop(ServiceId::Recorder, limit, recorder);
+        app.services.shutdown();
+        assert_eq!(told.recv(), Ok(false), "it is silent before that");
+        assert_eq!(media_now.open_streams(), 0);
+        assert!(player.ended().is_disconnected());
+
+        // Nothing begins any more.
+        let is_closed = |error| matches!(error, PlaybackError::Recorder(RecorderError::Closed));
+        assert!(is_closed(open().unwrap_err()));
+        let load = playback.load(&recording, &manifest, &Halt::default());
+        assert!(is_closed(load.err().unwrap()));
+        let late = playback.preview(&recording, &manifest).result();
+        assert!(late.recv_timeout(Duration::from_secs(30)).is_err());
+        assert_eq!(media_now.open_streams(), 0);
     }
 
     #[test]

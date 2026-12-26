@@ -347,7 +347,7 @@ impl Services {
             self.playback.set(system);
             let playback = self.playback.clone();
             (self.lifecycle).on_stop(ServiceId::Recorder, STOP_LIMIT, move || {
-                playback.finish_views(None, STOP_LIMIT);
+                playback.finish(STOP_LIMIT);
             });
         }
         if self.settings.get::<ExperimentalSettings>().discord {
@@ -577,6 +577,8 @@ impl Services {
     /// child processes ended and held keys released. Blocks until that is done, or until a service
     /// has used up its time. Another call finds nothing to do.
     pub fn shutdown(&self) -> Vec<Stopped> {
+        // First of all: otherwise it would be heard until the recorder has completed its files.
+        self.playback.end();
         let stopped = self.lifecycle.stop();
         // What was starting undoes itself as soon as it has started.
         if !self.wait_started(STOP_LIMIT) {

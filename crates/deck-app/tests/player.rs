@@ -150,6 +150,15 @@ impl Test {
         found
     }
 
+    fn label(&self, cx: &mut TestAppContext, id: &str) -> String {
+        let mut found = String::new();
+        self.act(cx, |window, _| {
+            let element = window.find(id.to_owned());
+            found = element.label().unwrap_or_default().to_owned();
+        });
+        found
+    }
+
     fn bounds(&self, cx: &mut TestAppContext, id: &str) -> Bounds<Pixels> {
         let mut found = Bounds::default();
         self.act(cx, |window, _| found = window.find(id.to_owned()).bounds());
@@ -302,6 +311,13 @@ impl Test {
     fn saved_view(&self, name: &str) -> Value {
         let text = std::fs::read_to_string(self.path(name).join(VIEW_FILE)).unwrap();
         serde_json::from_str(&text).unwrap()
+    }
+
+    /// Whether M or the button has muted the player.
+    fn is_muted(&self, cx: &mut TestAppContext) -> bool {
+        self.player(cx).update(cx, |player, _| player.save());
+        let settings: PlaybackSettings = self.app.services.settings.get();
+        settings.is_muted
     }
 
     fn position(&self, cx: &TestAppContext) -> Duration {
@@ -511,7 +527,7 @@ fn a_custom_layout_can_be_the_usual_one(cx: &mut TestAppContext) {
     let video = test.bounds(cx, "video-Wide").center();
     test.drag(cx, video, video + point(px(0.0), px(25.0)));
     let moved = test.place(cx, "Wide");
-    test.click(cx, "use-for-new");
+    test.click(cx, "use-for-others");
     test.click(cx, "stop-arranging");
     test.save(cx);
     test.click_label(
@@ -526,11 +542,74 @@ fn a_custom_layout_can_be_the_usual_one(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn nothing_is_muted_while_its_button_is_away(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    test.pick_layout(cx, "Custom");
+    test.give_keys(cx);
+    assert!(test.has(cx, "arrange-bar") && !test.has(cx, "mute"));
+    test.press(cx, &["m"]);
+    assert!(!test.is_muted(cx));
+    test.click(cx, "stop-arranging");
+    test.press(cx, &["m"]);
+    assert!(test.is_muted(cx) && test.has_label(cx, "Unmute"));
+}
+
+#[gpui_kit::test]
+fn quitting_ends_what_plays(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    test.give_keys(cx);
+    test.press(cx, &["space"]);
+    settle(cx, "sound", |_| test.app.speaker.waiting() > 0);
+    assert!(test.app.speaker.is_open() && test.app.media.open_streams() > 0);
+    test.app.services.shutdown();
+    assert!(!test.app.speaker.is_open());
+    assert_eq!(test.app.media.open_streams(), 0);
+    // What the page still draws or is told changes nothing.
+    test.press(cx, &["space", "m"]);
+    assert!(!test.app.speaker.is_open());
+}
+
+#[gpui_kit::test]
+fn a_closed_row_says_how_many_people_there_were(cx: &mut TestAppContext) {
+    let call = |people| Made { people, ..split() };
+    let test = Test::open(
+        cx,
+        &[
+            ("one", call(&["Ada", "Grace"])),
+            ("two", call(&["Ada"])),
+            ("three", split()),
+        ],
+    );
+    cx.simulate_window_resize(test.window, size(px(620.0), px(1100.0)));
+    test.act(cx, |_, _| {});
+    let lines = |cx: &mut TestAppContext| {
+        let mut found = Vec::new();
+        test.act(cx, |window, _| {
+            let all = window.find_all(("recording-facts", 0usize)).into_iter();
+            found = all
+                .map(|line| line.label().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>();
+        });
+        found
+    };
+    let closed = lines(cx);
+    assert!(closed[0].ends_with("2 people"), "{closed:?}");
+    assert!(closed[1].ends_with("1 person"), "{closed:?}");
+    assert!(closed[2].ends_with("files"), "{closed:?}");
+    // There they are named.
+    test.click_first_row(cx);
+    let open = lines(cx);
+    assert!(open[0].ends_with("files"), "{open:?}");
+}
+
+#[gpui_kit::test]
 fn what_is_arranged_belongs_to_the_recording(cx: &mut TestAppContext) {
     let test = Test::open(cx, &[("one", split()), ("two", split())]);
     test.wait(cx);
     test.pick_layout(cx, "Custom");
-    test.click(cx, "use-for-new");
+    test.click(cx, "use-for-others");
     test.click(cx, "stop-arranging");
     // This one has the custom layout only because it is the usual one.
     test.choose(cx, 1);
@@ -698,7 +777,10 @@ fn one_video_can_be_shown_alone(cx: &mut TestAppContext) {
     test.click(cx, "video-Right");
     assert_eq!(test.names(cx), ["Right"]);
     assert!(test.place(cx, "Right").width > small.width * 1.5);
-    assert!(test.has(cx, "stage-alone"));
+    assert_eq!(
+        test.label(cx, "stage-alone"),
+        "Only Right is shown. Esc shows all."
+    );
     test.wait(cx);
     test.press(cx, &["escape"]);
     assert_eq!(test.names(cx).len(), 3);
@@ -715,7 +797,13 @@ fn one_video_can_be_shown_alone(cx: &mut TestAppContext) {
     assert_eq!(test.names(cx).len(), 3);
     test.press(cx, &["f"]);
     assert!(test.ask(cx, RecordingPlayer::is_full_screen) && test.has(cx, "full-screen"));
-    test.press(cx, &["escape"]);
+    test.press(cx, &["2"]);
+    // Escape leaves full screen first.
+    assert_eq!(
+        test.label(cx, "stage-alone"),
+        "Only Left is shown. 0 shows all."
+    );
+    test.press(cx, &["0", "escape"]);
     assert!(!test.has(cx, "full-screen"));
 }
 
@@ -937,6 +1025,10 @@ fn without_ffmpeg_it_says_so_until_there_is_one(cx: &mut TestAppContext) {
     test.click_label(cx, "Open the file of Wide");
     assert_eq!(test.app.opened.list().len(), 1);
     assert!(!test.has(cx, "transport"));
+    // Nothing would show that the next recording is silent.
+    test.give_keys(cx);
+    test.press(cx, &["m"]);
+    assert!(!test.is_muted(cx));
 
     is_there.store(true, Ordering::Relaxed);
     diagnostics.clear(ServiceId::Recorder, "ffmpeg");

@@ -149,13 +149,18 @@ impl Previews {
                 }
                 work
             };
-            let folder = match &work {
+            let (folder, reads) = match &work {
                 None => return,
-                Some(Work::Look(order) | Work::Make(order, _)) => order.folder.clone(),
+                Some(Work::Look(order) | Work::Make(order, _)) => {
+                    let reads = playback.0.reading.begin(&order.halt);
+                    (order.folder.clone(), reads)
+                }
             };
             // Whoever does not want the answer any more is not there to get it.
             match work {
                 None => return,
+                // The application quits.
+                Some(_) if reads.is_none() => {}
                 Some(Work::Look(order)) => match self.look(playback, &order) {
                     Ok((take, None)) => {
                         lock(&self.queue.0).missing.push((order, take));

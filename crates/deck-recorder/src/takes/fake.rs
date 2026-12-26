@@ -465,6 +465,7 @@ struct Output {
     heard: usize,
     restarts: usize,
     opened: usize,
+    open: usize,
     problem: Option<String>,
 }
 
@@ -477,8 +478,11 @@ impl FakeSound {
     pub fn maker(&self) -> SoundMaker {
         let this = self.clone();
         Arc::new(move || {
-            this.0.lock().opened += 1;
-            Box::new(this.clone())
+            let mut output = this.0.lock();
+            output.opened += 1;
+            output.open += 1;
+            drop(output);
+            Box::new(OpenSound(this.clone()))
         })
     }
 
@@ -514,36 +518,50 @@ impl FakeSound {
         self.0.lock().opened
     }
 
+    /// Whether a player has it open.
+    pub fn is_open(&self) -> bool {
+        self.0.lock().open > 0
+    }
+
     /// Makes it one without a device.
     pub fn set_problem(&self, problem: Option<String>) {
         self.0.lock().problem = problem;
     }
 }
 
-impl SoundOut for FakeSound {
+/// What a player has of a [`FakeSound`].
+struct OpenSound(FakeSound);
+
+impl Drop for OpenSound {
+    fn drop(&mut self) {
+        self.0.0.lock().open -= 1;
+    }
+}
+
+impl SoundOut for OpenSound {
     fn free(&self) -> usize {
-        HOLDS - self.waiting()
+        HOLDS - self.0.waiting()
     }
 
     fn push(&mut self, stereo: &[f32]) -> usize {
         let frames = self.free().min(stereo.len() / 2);
-        self.0.lock().pushed.extend(&stereo[..2 * frames]);
+        self.0.0.lock().pushed.extend(&stereo[..2 * frames]);
         frames
     }
 
     fn heard(&self) -> u64 {
-        self.0.lock().heard as u64
+        self.0.0.lock().heard as u64
     }
 
     fn restart(&mut self) {
-        let mut output = self.0.lock();
+        let mut output = self.0.0.lock();
         output.pushed.clear();
         output.heard = 0;
         output.restarts += 1;
     }
 
     fn problem(&self) -> Option<String> {
-        self.0.lock().problem.clone()
+        self.0.0.lock().problem.clone()
     }
 }
 

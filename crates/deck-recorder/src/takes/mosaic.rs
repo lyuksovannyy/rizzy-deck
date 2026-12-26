@@ -199,7 +199,8 @@ pub enum Layout<'a> {
 }
 
 /// The order of the videos: the one with the most pixels first, and equal ones as they came. The
-/// digit keys go by it, and so does a custom arrangement for new recordings.
+/// digit keys go by it, and so does a custom arrangement for recordings without
+/// one of their own.
 pub fn ranks(sizes: &[(u32, u32)]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..sizes.len()).collect();
     order.sort_by_key(|input| {

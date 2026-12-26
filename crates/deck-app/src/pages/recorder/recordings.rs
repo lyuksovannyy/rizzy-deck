@@ -607,6 +607,14 @@ impl RecorderPage {
             Look::Fold { is_tight } => {
                 // Where there is no room for all, whole ones are left out.
                 let mut facts = self.facts(session, now);
+                // They are named when it is open.
+                let people = session.manifest.participants.len();
+                if people > 0 && !is_open {
+                    facts.push(match people {
+                        1 => "1 person".into(),
+                        _ => format!("{people} people"),
+                    });
+                }
                 if is_tight {
                     facts.truncate(2);
                 }
@@ -707,8 +715,12 @@ impl RecorderPage {
                     .min_w_0()
                     .line_height(u(20.0))
                     .child(div().truncate().child(first))
-                    .children(lines.map(|line| {
+                    .children(lines.enumerate().map(|(index, line)| {
                         div()
+                            .id(("recording-facts", index))
+                            .role(Role::Label)
+                            .aria_label(line.clone())
+                            .test_support()
                             .truncate()
                             .text_size(u(text::SMALL))
                             .line_height(u(16.0))

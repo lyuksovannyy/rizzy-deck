@@ -181,6 +181,7 @@ fn main() -> Result<()> {
         videos: &[("Desk Camera", (1280, 720))],
         sounds: &["Microphone Mix"],
         seconds: 3725,
+        people: &["Ada", "Grace", "Linus"],
         ..Made::default()
     };
     let five = Made {

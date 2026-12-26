@@ -4,7 +4,7 @@
 //! without using the processor while nothing plays.
 
 use super::edit::Edit;
-use super::media::Media;
+use super::media::{Media, Stopper};
 use super::playing::{Command, Shared, Worker};
 use super::sound::SoundMaker;
 use super::strip::KeyPictures;
@@ -121,6 +121,7 @@ pub struct Player {
     commands: Sender<Command>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    ended: Receiver<()>,
 }
 
 impl fmt::Debug for Player {
@@ -150,9 +151,12 @@ impl Player {
         let shared = Arc::<Shared>::default();
         let sender = commands.clone();
         let state = shared.clone();
+        let (runs, ended) = flume::bounded::<()>(1);
         let worker = std::thread::Builder::new()
             .name("deck-player".into())
             .spawn(move || {
+                // Dropped after everything else, even when the player panics.
+                let _runs = runs;
                 Worker::new(media, take, sound, on_pictures, sender, state).run(&received);
             })
             .map_err(RecorderError::io("starting a player"))?;
@@ -160,6 +164,7 @@ impl Player {
             commands,
             shared,
             worker: Some(worker),
+            ended,
         })
     }
 
@@ -216,6 +221,19 @@ impl Player {
     /// made for videos that are in the view.
     pub fn key_pictures(&self, tile: usize) -> Option<Arc<KeyPictures>> {
         self.shared.keys.lock().get(&tile).cloned()
+    }
+
+    /// Ends it from another thread, as dropping it does.
+    pub fn stopper(&self) -> Stopper {
+        let commands = self.commands.clone();
+        // It may have ended already.
+        Stopper::new(move || drop(commands.send(Command::Close)))
+    }
+
+    /// Nothing is ever sent here. It is disconnected once the player has ended, and every file and the sound
+    /// output are closed.
+    pub fn ended(&self) -> Receiver<()> {
+        self.ended.clone()
     }
 
     /// Ends it, and returns when every file is closed, so that they can be replaced or deleted on Windows,

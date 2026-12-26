@@ -661,6 +661,11 @@ impl RecordingPlayer {
         matches!(self.status, Status::Failed(_))
     }
 
+    /// Whether the controls for playing are there.
+    fn has_controls(&self) -> bool {
+        self.take.is_some() && !self.has_failed() && self.arranging.is_none()
+    }
+
     fn player(&self) -> Option<&Player> {
         self.open.as_ref().map(|open| &open.player)
     }
@@ -843,6 +848,8 @@ impl RecordingPlayer {
         // While a key is held, small pictures are enough.
         let how = if is_held { Seek::Drag } else { Seek::Exact };
         match press {
+            // Nothing would show that it is on, and the next recording would be silent.
+            Press::Mute if !self.has_controls() => return false,
             // These go back and forth, so they do it once. The key is still ours.
             Press::Play | Press::Video(_) | Press::Mute | Press::FullScreen | Press::Back
                 if is_held => {}
@@ -1042,9 +1049,8 @@ impl Render for RecordingPlayer {
         let name = self.session.title(std::time::SystemTime::now());
         let notes = self.render_notes(cx);
         let bar = self.render_arrange_bar(cx);
-        let has_media = self.take.is_some() && !self.has_failed();
         // One in the place of the other, so that the stage keeps its size and nothing jumps.
-        let transport = (has_media && bar.is_none()).then(|| self.transport.clone());
+        let transport = self.has_controls().then(|| self.transport.clone());
         let is_full = self.full != FullScreen::Off;
         let screen = div()
             .flex()

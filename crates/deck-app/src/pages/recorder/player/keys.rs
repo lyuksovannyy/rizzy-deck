@@ -79,7 +79,7 @@ pub const KEYS: &[PlayerKey] = &[
     key(&all::EIGHTH_VIDEO, When::Always, Press::Video(7)),
     key(&all::NINTH_VIDEO, When::Always, Press::Video(8)),
     key(&all::ALL_VIDEOS, When::Watching, Press::All),
-    key(&all::MUTE_PLAYER, When::Always, Press::Mute),
+    key(&all::MUTE_PLAYER, When::Watching, Press::Mute),
     key(&all::FULL_SCREEN, When::Always, Press::FullScreen),
     key(&all::MOVE_VIDEO_LEFT, When::Arranging, Press::Move(-1.0, 0.0)),
     key(&all::MOVE_VIDEO_RIGHT, When::Arranging, Press::Move(1.0, 0.0)),
@@ -196,6 +196,8 @@ mod tests {
         assert_eq!(press("shift-left", false), Some(Press::Skip(-1)));
         assert_eq!(press("shift-left", true), Some(Press::Move(-10.0, 0.0)));
         assert_eq!(press("+", true), Some(Press::Resize(10.0)));
+        assert_eq!(press("m", false), Some(Press::Mute));
+        assert_eq!(press("m", true), None, "its button is not there");
         assert_eq!(press("up", false), None);
         assert_eq!(press("ctrl-f", false), None);
         assert_eq!(key_of(Press::Mute).unwrap().keys, "M");

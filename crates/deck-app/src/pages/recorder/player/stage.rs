@@ -3,7 +3,7 @@
 use super::super::picture::filled;
 use super::super::widgets::Titled as _;
 use super::actions::Entry;
-use super::keys;
+use super::keys::{self, Press};
 use super::transport::TRANSPORT;
 use super::{FullScreen, RecordingPlayer, Status};
 use crate::builtin_keys as all;
@@ -112,7 +112,7 @@ impl RecordingPlayer {
         self.changed(cx);
     }
 
-    fn use_for_new(&mut self, cx: &mut Context<Self>) {
+    fn use_for_others(&mut self, cx: &mut Context<Self>) {
         let Some(take) = self.take.clone() else {
             return;
         };
@@ -123,7 +123,7 @@ impl RecordingPlayer {
         self.unsaved.1 = true;
         self.changed(cx);
         let notify = &self.services.notify;
-        notify.success("New recordings use this layout", "");
+        notify.success("Recordings without their own layout use this one", "");
     }
 
     /// Puts a video there, above all others.
@@ -306,11 +306,11 @@ impl RecordingPlayer {
                     .on_click(cx.listener(|this, _, _, cx| this.reset_custom(cx))),
             )
             .child(
-                Button::new("use-for-new")
+                Button::new("use-for-others")
                     .outline()
                     .small()
-                    .title("Use for new recordings")
-                    .on_click(cx.listener(|this, _, _, cx| this.use_for_new(cx))),
+                    .title("Use for other recordings")
+                    .on_click(cx.listener(|this, _, _, cx| this.use_for_others(cx))),
             )
             .child(
                 Button::new("stop-arranging")
@@ -385,14 +385,13 @@ impl RecordingPlayer {
             ("stage-loading", "Loading\u{2026}".to_owned())
         } else {
             let name = self.alone()?;
-            (
-                "stage-alone",
-                match self.full {
-                    FullScreen::Off => format!("Only {name} is shown. Esc shows all."),
-                    // There Esc leaves full screen first.
-                    _ => format!("Only {name} is shown. 0 shows all."),
-                },
-            )
+            let press = match self.full {
+                FullScreen::Off => Press::Back,
+                // There that leaves full screen first.
+                _ => Press::All,
+            };
+            let keys = keys::key_of(press).and_then(|key| key.hint(cx));
+            ("stage-alone", only_shown(name, keys))
         };
         let pill = div()
             .absolute()
@@ -809,6 +808,15 @@ fn render_keys(cx: &App) -> impl IntoElement + use<> {
         )
 }
 
+/// `keys` show all again, unless a shortcut of the user has them.
+fn only_shown(name: &str, keys: Option<String>) -> String {
+    let only = format!("Only {name} is shown.");
+    match keys {
+        Some(keys) => format!("{only} {keys} shows all."),
+        None => only,
+    }
+}
+
 fn render_message(
     sign: &'static str,
     title: SharedString,
@@ -847,4 +855,18 @@ fn render_message(
                 .text_color(tokens.text_secondary)
                 .child(about),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_shown;
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_key_is_named_only_if_it_works() {
+        let words = only_shown("Left", Some("0".into()));
+        assert_eq!(words, "Only Left is shown. 0 shows all.");
+        assert_eq!(only_shown("Left", None), "Only Left is shown.");
+    }
 }

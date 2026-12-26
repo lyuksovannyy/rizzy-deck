@@ -14,6 +14,8 @@ pub struct Made<'a> {
     pub seconds: u64,
     /// When the user set a mark, in seconds.
     pub marks: &'a [u64],
+    /// Who was in the call.
+    pub people: &'a [&'a str],
 }
 
 impl Default for Made<'_> {
@@ -24,6 +26,7 @@ impl Default for Made<'_> {
             program: None,
             seconds: 10,
             marks: &[],
+            people: &[],
         }
     }
 }
@@ -76,10 +79,15 @@ pub fn write(folder: &Path, created_unix_ms: u64, made: &Made<'_>) {
             "file": "program.mkv", "audio_streams": ["Mix"], "width": width, "height": height,
         })
     });
+    let people = made.people.iter();
+    let people: Vec<Value> = people
+        .map(|name| json!({ "user_id": name, "name": name }))
+        .collect();
     let manifest = json!({
         "kind": "recording", "call_type": "server", "date": "2026-12-24",
         "created_unix_ms": created_unix_ms, "duration_ms": length, "full_audio": null,
         "tracks": tracks, "marks": marks, "program": program, "complete": true,
+        "participants": people,
     });
     std::fs::write(folder.join(MANIFEST_FILE), manifest.to_string()).unwrap();
 }
