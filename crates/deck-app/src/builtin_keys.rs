@@ -29,6 +29,8 @@ pub enum Where {
     Mixer,
     /// On the page Soundboard.
     Soundboard,
+    /// On the page Macros.
+    Macros,
     /// In the list of macros.
     MacroList,
     /// In the actions of a macro.
@@ -61,7 +63,7 @@ impl Where {
             Self::MainWindow => "main window",
             Self::Mixer => "Mixer",
             Self::Soundboard => "Soundboard",
-            Self::MacroList | Self::MacroActions => "Macros",
+            Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
             Self::Recorder => "Recorder",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
@@ -155,12 +157,12 @@ builtin_keys! {
     MOVE_EFFECT_DOWN: Mixer, "Alt+Down", "Move";
     UNDO_EFFECT: Mixer, "Mod+Z", "Undo";
 
-    NEW_MACRO: MacroList, "Mod+N", "New macro";
-    SEARCH_MACROS: MacroList, "Mod+F", "Search";
-    UNDO_MACRO: MacroList, "Mod+Z", "Undo";
-    REDO_MACRO: MacroList, "Mod+Shift+Z", "Redo";
-    REDO_MACRO_TOO: MacroList, "Mod+Y", "Redo";
-    TEST_MACRO: MacroList, "Mod+Enter", "Test run";
+    NEW_MACRO: Macros, "Mod+N", "New macro";
+    SEARCH_MACROS: Macros, "Mod+F", "Search";
+    UNDO_MACRO: Macros, "Mod+Z", "Undo";
+    REDO_MACRO: Macros, "Mod+Shift+Z", "Redo";
+    REDO_MACRO_TOO: Macros, "Mod+Y", "Redo";
+    TEST_MACRO: Macros, "Mod+Enter", "Test run";
     EDIT_MACRO: MacroList, "Enter", "Edit";
     TOGGLE_MACRO: MacroList, "Space", "Turn on or off";
     DUPLICATE_MACRO: MacroList, "Mod+D", "Duplicate";
