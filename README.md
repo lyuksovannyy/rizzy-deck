@@ -46,7 +46,7 @@ it on those systems yet.** [Status](#status) has the details.
 | Feature | Linux | Windows | macOS |
 |---|---|---|---|
 | Palette, calculator, application search | Works | Not run | Not run |
-| Emoji picker: finding, copying | Works on KDE (Wayland) [4] | Not run | Not run |
+| Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [4]; keys and copying are tested without a display | Not run | Not run |
 | Emoji picker: pasting into the app you were in | Partly: tested with a pretended keyboard and clipboard; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
 | Mouse buttons as shortcuts | Works, needs the `input` group | Not run | Not run, needs Input Monitoring |
