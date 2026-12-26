@@ -1622,7 +1622,7 @@ impl RecorderPage {
                     }
                     .into();
                 }
-                let file = pick.source.file_path(self.settings.audio_files);
+                let file = pick.source.file_path(self.sound_format());
                 row.detail = file.display().to_string().into();
                 (format!("chosen-{}", pick.id), row)
             }

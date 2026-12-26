@@ -126,12 +126,28 @@ pub fn choice<T: Clone + PartialEq + 'static>(
     set: impl Fn(&mut RecorderPage, T, &mut Context<RecorderPage>) + Clone + 'static,
     cx: &Context<RecorderPage>,
 ) -> AnyElement {
+    let options = options
+        .into_iter()
+        .map(|(value, title)| (value, title, None));
+    choice_with(id, label, options.collect(), current, set, cx)
+}
+
+/// A [`choice`] in which an option can have the reason why it cannot be chosen here. It is in the list
+/// all the same, with that reason.
+pub fn choice_with<T: Clone + PartialEq + 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    options: Vec<(T, SharedString, Option<SharedString>)>,
+    current: &T,
+    set: impl Fn(&mut RecorderPage, T, &mut Context<RecorderPage>) + Clone + 'static,
+    cx: &Context<RecorderPage>,
+) -> AnyElement {
     let page = cx.weak_entity();
     let label = label.into();
     let shown = options
         .iter()
-        .find(|(value, _)| value == current)
-        .map_or_else(SharedString::default, |(_, title)| title.clone());
+        .find(|(value, ..)| value == current)
+        .map_or_else(SharedString::default, |(_, title, _)| title.clone());
     let current = current.clone();
     Button::new(id)
         .outline()
@@ -140,15 +156,20 @@ pub fn choice<T: Clone + PartialEq + 'static>(
         .dropdown_caret(true)
         .accessibility_label(format!("{label}: {shown}"))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            options.iter().fold(menu, |menu, (value, title)| {
+            options.iter().fold(menu, |menu, (value, title, reason)| {
                 let (page, value, set) = (page.clone(), value.clone(), set.clone());
                 let checked = value == current;
-                menu.item(PopupMenuItem::new(title.clone()).checked(checked).on_click(
-                    move |_, _, cx| {
-                        // Fails when the page is gone.
-                        let _ = page.update(cx, |page, cx| set(page, value.clone(), cx));
-                    },
-                ))
+                let title = match reason {
+                    Some(reason) => format!("{title} ({reason})").into(),
+                    None => title.clone(),
+                };
+                let item = PopupMenuItem::new(title)
+                    .checked(checked)
+                    .disabled(reason.is_some());
+                menu.item(item.on_click(move |_, _, cx| {
+                    // Fails when the page is gone.
+                    let _ = page.update(cx, |page, cx| set(page, value.clone(), cx));
+                }))
             })
         })
         .into_any_element()

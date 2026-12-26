@@ -9,10 +9,10 @@ use deck_capture::{CaptureError, CaptureSource, PickTarget};
 use deck_core::command::Invocation;
 use deck_core::media::{SourceId, SourceInfo, SourceKind};
 use deck_recorder::{
-    AudioTrackSpec, CallRule, CanvasSize, FrameRate, FrameReport, IsoMedia, IsoSource, Person,
-    Phase, RecorderHandle, RecorderMode, RecorderSettings, RecorderState, Rotation, Scene,
-    SceneCollection, SceneItem, Shortfall, SourceSpec, TestPattern, TrackHealth, TrackKind,
-    TrackSource, TrackState,
+    AudioCodec, AudioFileFormat, AudioSupport, AudioTrackSpec, BitDepth, CallRule, CanvasSize,
+    FrameRate, FrameReport, IsoMedia, IsoSource, Person, Phase, RecorderHandle, RecorderMode,
+    RecorderSettings, RecorderState, Rotation, SampleRate, Scene, SceneCollection, SceneItem,
+    Shortfall, SourceSpec, TestPattern, TrackHealth, TrackKind, TrackSource, TrackState,
 };
 use deck_routing::RoutingBackend as _;
 use deck_sunbird::protocol::TapState;
@@ -1583,6 +1583,100 @@ fn the_length_of_the_replay_waits_for_the_end_of_the_typing(cx: &mut TestAppCont
     assert_eq!(test.settings().replay_seconds, was);
     test.press(cx, &["enter"]);
     assert_eq!(test.settings().replay_seconds, 90);
+}
+
+#[gpui_kit::test]
+fn the_format_of_sound_is_chosen_under_output(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.tab(cx, Tab::Output);
+    let everything = AudioSupport::default();
+    test.page
+        .update(cx, |page, cx| page.pretend_sounds(everything, cx));
+    let choose = |cx: &mut TestAppContext, id: &str, option: &str| {
+        test.click(cx, id);
+        test.click_last_label(cx, option);
+    };
+    // AAC has a bitrate and FLAC a bit depth.
+    assert_eq!(test.label(cx, "audio-codec"), "Sound in videos: AAC");
+    assert_eq!(test.label(cx, "audio-files"), "Sound files: FLAC");
+    assert_eq!(
+        test.label(cx, "audio-bitrate"),
+        "Bitrate of sound: 192 kbit/s"
+    );
+    assert!(test.has(cx, "audio-file-bits") && !test.has(cx, "audio-bits"));
+
+    choose(cx, "audio-codec", "FLAC");
+    assert_eq!(test.settings().audio_codec, AudioCodec::Flac);
+    assert!(!test.has(cx, "audio-bitrate"), "nothing has a bitrate");
+    assert_eq!(test.label(cx, "audio-bits"), "Bit depth in videos: 24 bit");
+    choose(cx, "audio-bits", "16 bit");
+    choose(cx, "audio-file-bits", "24 bit");
+    choose(cx, "audio-rate", "44.1 kHz");
+    let settings = test.settings();
+    assert_eq!(settings.audio_bits, BitDepth::Bits16);
+    assert_eq!(settings.audio_file_bits, BitDepth::Bits24);
+    assert_eq!(settings.audio_rate, SampleRate::Hz44100);
+
+    choose(cx, "audio-files", "MP3");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::Mp3);
+    assert!(!test.has(cx, "audio-file-bits"));
+    choose(cx, "audio-bitrate", "128 kbit/s");
+    assert_eq!(test.settings().audio_bitrate, 128);
+    choose(cx, "audio-files", "Opus");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::Opus);
+    assert!(test.has(cx, "audio-rate"), "FLAC in videos still has it");
+    choose(cx, "audio-codec", "Opus");
+    assert!(!test.has(cx, "audio-rate"), "Opus has only one");
+    assert!(test.has(cx, "audio-bitrate") && !test.has(cx, "audio-bits"));
+    // What does not apply now is not forgotten.
+    assert_eq!(test.settings().audio_rate, SampleRate::Hz44100);
+}
+
+#[gpui_kit::test]
+fn sound_that_ffmpeg_cannot_make_is_not_offered(cx: &mut TestAppContext) {
+    let test = open(cx);
+    let mut settings = test.settings();
+    settings.audio_codec = AudioCodec::Opus;
+    test.app.services.settings.set(&settings).unwrap();
+    test.tab(cx, Tab::Output);
+    let few = AudioSupport::with_encoders(|name| !name.starts_with("lib"));
+    test.page
+        .update(cx, |page, cx| page.pretend_sounds(few, cx));
+    // What is set stays set, and the page says what is recorded.
+    assert_eq!(
+        test.label(cx, "audio-codec-replaced"),
+        "This ffmpeg cannot make Opus, because it was built without libopus. AAC is used instead."
+    );
+    assert!(!test.has(cx, "audio-files-replaced"));
+    test.click(cx, "audio-files");
+    test.click_last_label(cx, "MP3 (ffmpeg has no libmp3lame)");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::Flac);
+    test.press(cx, &["escape"]);
+    test.click(cx, "audio-files");
+    test.click_last_label(cx, "M4A (AAC)");
+    assert_eq!(test.settings().audio_files, AudioFileFormat::M4a);
+    test.click(cx, "audio-codec");
+    test.click_last_label(cx, "AAC");
+    assert!(!test.has(cx, "audio-codec-replaced"));
+}
+
+#[gpui_kit::test]
+fn while_recording_the_page_says_when_a_change_counts(cx: &mut TestAppContext) {
+    let test = open(cx);
+    test.tab(cx, Tab::Output);
+    assert!(!test.has(cx, "counts-later"));
+    let mut state = RecorderState {
+        phase: Phase::Recording,
+        ..RecorderState::default()
+    };
+    let shown = state.clone();
+    test.page.update(cx, |page, cx| page.pretend(shown, cx));
+    let text = "A change here counts from the next recording on.";
+    assert_eq!(test.label(cx, "counts-later"), text);
+    state.replay.active = true;
+    test.page.update(cx, |page, cx| page.pretend(state, cx));
+    let both = format!("{text} Instant replay begins anew with it at once.");
+    assert_eq!(test.label(cx, "counts-later"), both);
 }
 
 #[gpui_kit::test]
