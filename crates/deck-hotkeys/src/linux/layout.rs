@@ -12,7 +12,7 @@ use x11rb::protocol::xproto::ConnectionExt as _;
 use xkeysym::Keysym;
 
 /// The keysyms of the keys that differ between layouts. Empty for a US keyboard.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Layout(BTreeMap<Key, u32>);
 
 impl Layout {
@@ -63,16 +63,11 @@ impl Layout {
         let us = shortcut.to_portal_accelerator()?;
         let name = (shortcut.key())
             .and_then(|key| self.0.get(&key))
-            .and_then(|&keysym| Keysym::new(keysym).name());
+            .and_then(|&keysym| name_of(keysym));
         let Some(name) = name else {
             return Some(us);
         };
         let modifiers = us.rfind('+').map_or("", |plus| &us[..=plus]);
-        // The crate names them like the C macros: XK_eacute, XF86XK_Tools.
-        let name = match name.strip_prefix("XF86XK_") {
-            Some(name) => format!("XF86{name}"),
-            None => name.trim_start_matches("XK_").to_owned(),
-        };
         Some(format!("{modifiers}{name}"))
     }
 
@@ -93,6 +88,16 @@ impl Layout {
         text.parse().ok()
     }
 
+    /// The key with this name in the keymap, such as "eacute" or "XF86Tools". In any case, as
+    /// Hyprland takes them.
+    pub fn key_named(&self, name: &str) -> Option<Key> {
+        let named = |key: &Key| {
+            let keysym = self.0.get(key).copied().unwrap_or_else(|| key.to_keysym());
+            name_of(keysym).is_some_and(|known| known.eq_ignore_ascii_case(name))
+        };
+        Key::all().find(named)
+    }
+
     fn key_typing(&self, keysym: u32) -> Option<Key> {
         let differing = self.0.iter().find(|(_, typed)| **typed == keysym);
         differing.map(|(key, _)| *key).or_else(|| {
@@ -101,6 +106,16 @@ impl Layout {
             })
         })
     }
+}
+
+/// What X11 calls a keysym.
+fn name_of(keysym: u32) -> Option<String> {
+    // The crate names them like the C macros: XK_eacute, XF86XK_Tools.
+    let name = Keysym::new(keysym).name()?;
+    Some(match name.strip_prefix("XF86XK_") {
+        Some(name) => format!("XF86{name}"),
+        None => name.trim_start_matches("XK_").to_owned(),
+    })
 }
 
 /// Letters, digits and punctuation; not the numpad and not Space.
@@ -162,6 +177,10 @@ mod tests {
         assert_eq!(portal("Ctrl+F13"), "CTRL+XF86Tools");
         assert_eq!(portal("F14"), "F14");
         assert_eq!(portal("F24"), "F24");
+        assert_eq!(layout.key_named("xf86tools"), Some(Key::F13));
+        assert_eq!(layout.key_named("F24"), Some(Key::F24));
+        assert_eq!(layout.key_named("Prior"), Some(Key::PageUp));
+        assert_eq!(layout.key_named("nothing"), None);
     }
 
     #[test]

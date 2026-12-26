@@ -5,6 +5,7 @@ use crate::router::{BackendState, Binding, Router};
 use crate::types::{BackendStatus, BindingStatus, CaptureProgress, HotkeyEvent, HotkeyState};
 use crate::{BackendKind, CaptureOptions, HotkeyError, RawEvent};
 use deck_core::bus::Bus;
+use deck_core::injected::OwnInput;
 use deck_core::keys::Modifiers;
 use deck_core::shortcut::{Shortcut, Trigger};
 use flume::{Receiver, Sender};
@@ -94,17 +95,30 @@ pub(crate) struct Hub {
     events: Bus<HotkeyEvent>,
     raw: Bus<RawEvent>,
     changes: Bus<BindingStatus>,
+    /// Tells the keys that the deck presses.
+    own: OwnInput,
 }
 
 impl Hub {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_own_input(OwnInput::default())
+    }
+
+    pub fn with_own_input(own: OwnInput) -> Self {
         Self {
+            own,
             inner: Mutex::new(Inner::default()),
             settled: Condvar::new(),
             events: Bus::with_capacity(EVENT_QUEUE),
             raw: Bus::with_capacity(EVENT_QUEUE),
             changes: Bus::with_capacity(1024),
         }
+    }
+
+    /// The keys that the deck presses. For the backends, which say what is in force and lift it.
+    pub fn own_input(&self) -> &OwnInput {
+        &self.own
     }
 
     pub fn set_backends(&self, backends: Vec<Box<dyn Backend>>) {
@@ -195,6 +209,26 @@ impl Hub {
 
     /// A binding went down or up.
     pub fn input(&self, kind: BackendKind, token: u64, down: bool, at: Instant) {
+        self.reported(kind, token, down, at, None);
+    }
+
+    /// [`Self::input`] with the time that the system gives, by its own clock. The press of a key that
+    /// the deck itself sent ends here, also while the shortcuts are muted. A release always counts:
+    /// without a press before it, it does nothing.
+    pub fn reported(
+        &self,
+        kind: BackendKind,
+        token: u64,
+        down: bool,
+        at: Instant,
+        time: Option<u32>,
+    ) {
+        if !down {
+            self.own.released(token);
+        } else if self.own.is_echo(token, time) {
+            log::debug!("a key of our own came back from {kind}");
+            return;
+        }
         let mut inner = self.inner.lock();
         let quiet = inner.quiet_until.is_some_and(|until| at < until);
         let muted = inner.capture.is_some() || quiet || inner.closed;

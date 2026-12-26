@@ -2,6 +2,8 @@
 //!
 //! Run for real on KDE Plasma 6 (Wayland); see the crate documentation for what exactly.
 
+mod hyprland;
+mod kde;
 mod layout;
 mod portal;
 mod sys;

@@ -26,12 +26,22 @@ impl HotkeyManager {
     /// This does not fail: what is missing shows in [`Self::status`], and may still turn up (a
     /// permission granted later, a portal that starts).
     pub fn new(config: HotkeyConfig) -> Self {
-        let hub = Arc::new(Hub::new());
-        let mut backends = crate::platform::backends(&hub, &config);
-        if !input_devices_allowed() {
+        Self::with_backends(config, |hub, config| {
+            let backends = crate::platform::backends(hub, config);
+            if input_devices_allowed() {
+                return backends;
+            }
             log::info!("shortcuts only come from the desktop: {NO_INPUT_DEVICES_ENV} is set");
-            backends = crate::blocked::block(backends);
-        }
+            crate::blocked::block(backends)
+        })
+    }
+
+    pub(crate) fn with_backends(
+        config: HotkeyConfig,
+        open: impl FnOnce(&Arc<Hub>, &HotkeyConfig) -> Vec<Box<dyn crate::hub::Backend>>,
+    ) -> Self {
+        let hub = Arc::new(Hub::with_own_input(config.own_input.clone()));
+        let backends = open(&hub, &config);
         hub.set_backends(backends);
         Self { hub, config }
     }

@@ -94,6 +94,8 @@ mod hub;
 mod manager;
 mod matcher;
 mod router;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod types;
 
 #[cfg(target_os = "linux")]

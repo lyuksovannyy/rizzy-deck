@@ -20,12 +20,20 @@
 //!   they are gone.
 //! - Shortcuts can be bound once in a session, so every change needs a new session. The old one
 //!   has to be closed first, or its end would turn off the keys of the new one.
+//!
+//! The desktops do not tell the keys that the deck presses from the user's. On KDE our shortcuts are
+//! away for the moment of such a press ([`kde`](super::kde)). Elsewhere the activation is recognized
+//! by its time, or by counting where the time is of no use; see [`deck_core::injected`].
 
+use super::hyprland::Hyprland;
+use super::kde::{self, Kde};
 use super::layout::Layout;
 use crate::hub::{Backend, Hub};
 use crate::router::{BackendState, Binding, Effective};
 use crate::types::BackendStatus;
 use crate::{BackendKind, HotkeyConfig, HotkeyError};
+use deck_core::injected::{Gate, InForce, KeyEffect, Keys as InForceKeys, Lift, OwnInput, Source};
+use deck_core::keys::Key;
 use deck_core::platform::PlatformError;
 use deck_core::renamed;
 use deck_core::shortcut::Shortcut;
@@ -68,6 +76,8 @@ type Keys = BTreeMap<String, String>;
 enum Message {
     Apply(Vec<Binding>, bool),
     Settings(Sender<Result<(), HotkeyError>>),
+    /// Switch on again what may be off.
+    Rebind,
     Stop,
     /// From the connection with this number.
     Signal(u32, zbus::Message),
@@ -81,6 +91,34 @@ pub(super) struct Portal {
     availability: Arc<Mutex<Result<(), String>>>,
     /// Or why there is none.
     thread: Result<JoinHandle<()>, String>,
+    /// [`OwnInput`] only knows it as long as this backend has it.
+    _gate: Arc<dyn Gate>,
+}
+
+/// What can be done here about a key that the deck presses.
+struct PortalGate {
+    kde: Arc<Kde>,
+    hyprland: Option<Arc<Hyprland>>,
+}
+
+impl Gate for PortalGate {
+    fn refresh(&self) {
+        if let Some(hyprland) = &self.hyprland {
+            hyprland.refresh();
+        }
+    }
+
+    fn lift(&self, key: Key, tokens: &[u64]) -> Lift {
+        self.kde.lift(key, tokens)
+    }
+
+    fn effect(&self) -> KeyEffect {
+        if self.kde.is_here() {
+            KeyEffect::EndsHold
+        } else {
+            KeyEffect::Kept
+        }
+    }
 }
 
 impl Portal {
@@ -96,6 +134,20 @@ impl Portal {
             dir.join("shortcuts")
                 .join(format!("{}.json", config.app_id))
         });
+        let own = hub.own_input().clone();
+        let sender = orders.clone();
+        let kde = Arc::new(Kde::new(address.clone(), move || {
+            // Fails when the backend is on its way out, which ends the session.
+            let _ = sender.send(Message::Rebind);
+        }));
+        // On a bus of its own there is no such desktop.
+        let hyprland = address.is_none().then(|| Hyprland::of_session(&own));
+        let hyprland = hyprland.flatten().map(Arc::new);
+        let gate: Arc<dyn Gate> = Arc::new(PortalGate {
+            kde: Arc::clone(&kde),
+            hyprland: hyprland.clone(),
+        });
+        own.set_gate(Arc::downgrade(&gate));
         let worker = Worker {
             hub: Arc::clone(hub),
             config: config.clone(),
@@ -113,6 +165,11 @@ impl Portal {
             client: None,
             session: None,
             working: BTreeSet::new(),
+            own,
+            kde,
+            hyprland,
+            texts: Keys::new(),
+            untold: BTreeSet::new(),
         };
         let thread = std::thread::Builder::new()
             .name("hotkeys-portal".to_owned())
@@ -125,6 +182,7 @@ impl Portal {
             orders,
             availability,
             thread,
+            _gate: gate,
         }
     }
 }
@@ -484,6 +542,13 @@ struct Worker {
     session: Option<OwnedObjectPath>,
     /// The ids that are reported as active.
     working: BTreeSet<String>,
+    own: OwnInput,
+    kde: Arc<Kde>,
+    hyprland: Option<Arc<Hyprland>>,
+    /// The desktop's wording of the keys, by id.
+    texts: Keys,
+    /// The ids that work although the desktop names no keys for them.
+    untold: BTreeSet<String>,
 }
 
 impl Worker {
@@ -515,6 +580,7 @@ impl Worker {
             };
             match message {
                 Message::Stop => break,
+                Message::Rebind => self.due = Some(Instant::now()),
                 Message::Apply(bindings, prune) => self.take(bindings, prune),
                 Message::Settings(answer) => {
                     let _ = answer.send(self.open_settings());
@@ -589,6 +655,8 @@ impl Worker {
     }
 
     fn disconnect(&mut self) {
+        self.kde.clear();
+        self.own.set_in_force(Source::Portal, Vec::new());
         self.session = None;
         self.client = None;
     }
@@ -598,6 +666,8 @@ impl Worker {
     }
 
     fn end_session(&mut self) {
+        // Before the end, which switches our shortcuts off for good.
+        self.kde.clear();
         if let Some(session) = self.session.take() {
             if let Some(client) = &self.client {
                 client.close_session(&session);
@@ -682,6 +752,7 @@ impl Worker {
                         self.say_waiting();
                     }
                 }
+                Some(Message::Rebind) => self.due = Some(Instant::now()),
                 Some(Message::Settings(answer)) => {
                     let _ = answer.send(self.open_settings());
                 }
@@ -754,6 +825,7 @@ impl Worker {
             self.working.remove(&id);
         }
         if self.wanted.is_empty() {
+            self.own.set_in_force(Source::Portal, Vec::new());
             return Ok(());
         }
         self.layout = Layout::read();
@@ -816,8 +888,40 @@ impl Worker {
         Ok(())
     }
 
+    /// Finds out which keys run the bindings, and tells it to whoever presses keys.
+    fn follow_keys(&mut self, bindings: &[Binding]) {
+        if let Some(hyprland) = &self.hyprland {
+            let ids = bindings.iter().map(|it| (it.token, it.id.clone()));
+            hyprland.follow(&self.config.app_id, ids.collect(), &self.layout);
+            return;
+        }
+        let text = |binding: &Binding| self.texts.get(&binding.id).map_or("", String::as_str);
+        let known: Vec<_> = bindings.iter().map(|it| (it, text(it))).collect();
+        let parse = |text: &str| self.layout.parse(text);
+        let in_force = self.kde.fill(&self.config.app_id, &known, parse);
+        let in_force = in_force.unwrap_or_else(|| {
+            let known = known.iter().filter_map(|(binding, text)| {
+                let keys = if !text.is_empty() {
+                    // How many keys the wording has is not known here.
+                    kde::read(text, kde::combinations(text), parse)
+                } else if self.untold.contains(&binding.id) {
+                    InForceKeys::Unknown
+                } else {
+                    return None;
+                };
+                let token = binding.token;
+                Some(InForce { token, keys })
+            });
+            known.collect()
+        });
+        self.own.set_in_force(Source::Portal, in_force);
+    }
+
     /// Reports what became of the bindings and remembers it.
     fn note(&mut self, bindings: &[Binding], wanted: &[Wanted], keys: &Keys) {
+        self.texts.clone_from(keys);
+        // First, as the user may see what it leads to once the state is reported.
+        self.follow_keys(bindings);
         for binding in bindings {
             let text = keys.get(&binding.id).cloned().unwrap_or_default();
             let known = self.known.list.get(&binding.id);
@@ -880,7 +984,7 @@ impl Worker {
                     u64,
                     HashMap<String, OwnedValue>,
                 )> = body.deserialize();
-                let Ok((session, id, ..)) = content else {
+                let Ok((session, id, time, _)) = content else {
                     log::warn!("cannot read the portal's signal {member}");
                     return Ok(());
                 };
@@ -893,12 +997,17 @@ impl Worker {
                 };
                 if !self.working.contains(&id) {
                     // Desktops where the user assigns the keys in a file do not tell which.
+                    self.untold.insert(id.clone());
                     self.working.insert(id);
+                    let bindings = self.wanted.clone();
+                    self.follow_keys(&bindings);
                     self.hub
                         .report(KIND, binding.token, BackendState::Active(None));
                 }
                 let down = member.as_str() == "Activated";
-                self.hub.input(KIND, binding.token, down, Instant::now());
+                // Milliseconds, if the desktop tells them at all. Cut off like the clock they are of.
+                let (at, time) = (Instant::now(), Some(time as u32));
+                self.hub.reported(KIND, binding.token, down, at, time);
             }
             "ShortcutsChanged" => {
                 let Ok((session, listed)) = body.deserialize::<(OwnedObjectPath, Listed)>() else {
@@ -930,6 +1039,10 @@ impl Worker {
 
     /// The user changed keys in the desktop's settings.
     fn keys_changed(&mut self, keys: &Keys) {
+        let news = keys.iter().map(|(id, text)| (id.clone(), text.clone()));
+        self.texts.extend(news);
+        let bindings = self.wanted.clone();
+        self.follow_keys(&bindings);
         for binding in self.wanted.clone() {
             let Some(text) = keys.get(&binding.id) else {
                 continue;
