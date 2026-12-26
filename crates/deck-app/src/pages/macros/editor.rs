@@ -16,7 +16,6 @@ use crate::ui::{
     ActionTooltip as _, DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField,
     ShortcutFieldEvent, SteadyTooltip as _, Switch, icon,
 };
-use deck_core::injected::KeyEffect;
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::BindingState;
 use deck_macros::{
@@ -2158,39 +2157,46 @@ fn render_keys(window: &Window, cx: &App) -> impl IntoElement + use<> {
 /// The shortcuts of ours that `keys` belong to when this macro presses them, and what becomes of the
 /// keys.
 fn shortcuts_on(keys: Shortcut, draft: &Macro, shortcuts: &Shortcuts) -> Vec<ShortcutUse> {
-    let Some(effect) = shortcuts.own_keys() else {
-        return Vec::new();
-    };
-    let is_kept = effect == KeyEffect::Kept;
     let own = binding_of(&draft.id);
-    let others = shortcuts.titles_in_force_on(keys).into_iter();
-    let mut found: Vec<_> = others
-        .filter(|(id, _)| *id != own)
-        .map(|(_, title)| ShortcutUse {
+    let (ours, others): (Vec<_>, Vec<_>) =
+        (shortcuts.uses_of(keys).into_iter()).partition(|found| found.id == own);
+    let mut found: Vec<_> = (others.into_iter())
+        .filter(|other| other.is_exact)
+        .map(|other| ShortcutUse {
             keys,
-            title,
-            effect: if is_kept {
-                OwnKeys::Kept
-            } else {
-                OwnKeys::Pass
+            title: other.title,
+            effect: match other.effect.reaches_app {
+                true => OwnKeys::Pass,
+                false => OwnKeys::Kept,
             },
         })
         .collect();
-    // The desktop may have given it other keys. Those of a change are not known to it yet.
-    let trigger = draft.trigger.shortcut.filter(|_| draft.enabled);
-    let trigger = trigger.map(|asked| shortcuts.keys_in_force(&own).unwrap_or(asked));
-    if let Some(trigger) = trigger {
+    let Some(asked) = draft.trigger.shortcut.filter(|_| draft.enabled) else {
+        return found;
+    };
+    // The keys of a change are not known to the system yet. After that, only those count that it has,
+    // which can be others, or none.
+    let own = if shortcuts.is_unanswered(&own, asked) {
+        let effect = shortcuts.own_keys();
+        effect
+            .filter(|_| asked.trigger == keys.trigger)
+            .map(|effect| (effect, asked == keys))
+    } else {
+        ours.first().map(|own| (own.effect, own.is_exact))
+    };
+    if let Some((effect, is_exact)) = own {
         let is_held = matches!(draft.trigger.mode, TriggerMode::Hold { .. });
-        // KDE ends every shortcut with this key, whatever its modifiers are.
-        let ends_hold = effect == KeyEffect::EndsHold && is_held && trigger.trigger == keys.trigger;
-        let effect = match () {
-            () if is_kept && trigger == keys => Some(OwnKeys::TriggerKept),
-            () if ends_hold => Some(OwnKeys::TriggerEndsHold),
-            () => None,
+        // This ends every shortcut with the key, whatever its modifiers are.
+        let ends_hold = is_held && effect.ends_hold;
+        let effect = match (effect.reaches_app, ends_hold) {
+            (true, true) => Some(OwnKeys::TriggerEndsHold),
+            (false, true) => Some(OwnKeys::TriggerKeptEndsHold),
+            (false, false) if is_exact => Some(OwnKeys::TriggerKept),
+            _ => None,
         };
         found.extend(effect.map(|effect| ShortcutUse {
             keys: match effect {
-                OwnKeys::TriggerEndsHold => {
+                OwnKeys::TriggerEndsHold | OwnKeys::TriggerKeptEndsHold => {
                     Shortcut::new(deck_core::keys::Modifiers::NONE, keys.trigger)
                 }
                 _ => keys,

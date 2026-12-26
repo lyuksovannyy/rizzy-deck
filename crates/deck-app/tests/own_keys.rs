@@ -3,15 +3,16 @@
 
 use deck_core::flume;
 use deck_core::keys::{Key, Modifiers, MouseButton};
+use deck_hotkeys::BindingState;
 use deck_hotkeys::testing::{FakeDesktop, Profile};
 use deck_input::{Backend, Point, Rect, Simulator};
 use deck_macros::{
     Action, ActionPath, Macro, MacroId, Phase, RepeatCount, TriggerMode, WhileRunning,
 };
 use gpui_kit::AppContext as _;
-use rizzy_deck::pages::macros::MacrosPage;
+use rizzy_deck::pages::macros::{MacroEditor, MacrosPage};
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{Backends, BindingId, GlobalKeys};
+use rizzy_deck::services::{Backends, BindingHealth, BindingId, GlobalKeys};
 use rizzy_deck::ui::ShortcutField;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -87,6 +88,23 @@ impl Stage {
     }
 
     fn with(profile: Profile, macros: Vec<Macro>, change: impl FnOnce(&FakeDesktop)) -> Self {
+        let ids: Vec<_> = macros.iter().map(|makro| makro.id.to_string()).collect();
+        let stage = Self::prepared(profile, macros, change);
+        stage.wait_for("the shortcuts", || {
+            let list = stage.app.services.shortcuts.list();
+            ids.iter().all(|id| {
+                let id = BindingId::Owned {
+                    owner: "macros".into(),
+                    id: id.clone(),
+                };
+                list.iter().any(|it| it.id == id && it.health.is_active())
+            })
+        });
+        stage
+    }
+
+    /// Without waiting for the shortcuts.
+    fn prepared(profile: Profile, macros: Vec<Macro>, change: impl FnOnce(&FakeDesktop)) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let mut app = Headless::prepare(folder.path()).unwrap();
         let desktop = FakeDesktop::new(profile, &app.services.own_input);
@@ -104,26 +122,14 @@ impl Stage {
             ..app.backends()
         };
         app.run(backends).unwrap();
-        let ids: Vec<_> = macros.iter().map(|makro| makro.id.to_string()).collect();
         for makro in macros {
             app.services.macros.save(makro).unwrap();
         }
-        let stage = Self {
+        Self {
             app,
             desktop,
             _folder: folder,
-        };
-        stage.wait_for("the shortcuts", || {
-            let list = stage.app.services.shortcuts.list();
-            ids.iter().all(|id| {
-                let id = BindingId::Owned {
-                    owner: "macros".into(),
-                    id: id.clone(),
-                };
-                list.iter().any(|it| it.id == id && it.health.is_active())
-            })
-        });
-        stage
+        }
     }
 
     fn wait_for(&self, what: &str, is: impl Fn() -> bool) {
@@ -416,17 +422,19 @@ fn a_held_modifier_does_not_turn_the_decks_key_into_a_shortcut() {
 }
 
 /// A desktop that is so slow that nobody can tell the echo from the user runs the macro once too often,
-/// and not for ever.
+/// and not for ever. Also when it does not tell which keys the shortcut has.
 #[test]
 fn a_very_late_echo_runs_once_more_and_no_more() {
-    let one = makro("one", "F13", Key::A, vec![tap(Key::F13)]);
-    let stage = Stage::new(Profile::KdeWithoutLift, vec![one]);
-    stage.desktop.lag(Duration::from_millis(1200));
-    stage.desktop.tap(Key::F13);
-    stage.wait_for("the runs", || stage.count(Key::A) == 2);
-    std::thread::sleep(Duration::from_secs(3));
-    stage.rest();
-    assert_eq!(stage.count(Key::A), 2);
+    for profile in [Profile::KdeWithoutLift, Profile::Hyprland] {
+        let one = makro("one", "F13", Key::A, vec![tap(Key::F13)]);
+        let stage = Stage::new(profile, vec![one]);
+        stage.desktop.lag(Duration::from_millis(1200));
+        stage.desktop.tap(Key::F13);
+        stage.wait_for("the runs", || stage.count(Key::A) == 2);
+        std::thread::sleep(Duration::from_secs(4));
+        stage.rest();
+        assert_eq!(stage.count(Key::A), 2, "{profile:?}");
+    }
     // By time it is no question.
     let one = makro("one", "F13", Key::A, vec![tap(Key::F13)]);
     let stage = Stage::new(Profile::Gnome, vec![one]);
@@ -437,14 +445,90 @@ fn a_very_late_echo_runs_once_more_and_no_more() {
     assert_eq!(stage.count(Key::A), 1);
 }
 
-/// What the editor says about actions that press the macro's own key, that of another macro, and one
-/// that is nobody's.
-fn said(cx: &mut gpui_kit::TestAppContext, profile: Profile) -> [Vec<String>; 3] {
+/// F20 and the microphone key are one for most desktops.
+#[test]
+fn a_macro_that_presses_the_twin_of_its_key_runs_once() {
+    for profile in ALL {
+        let one = makro("one", "F20", Key::A, vec![tap(Key::MicMute)]);
+        let stage = Stage::with(profile, vec![one], |desktop| {
+            let both = ["F20", "MicMute"].map(|keys| keys.parse().unwrap());
+            desktop.assign(both[0], &both);
+        });
+        for run in 1..=2 {
+            stage.desktop.tap(Key::F20);
+            stage.wait_for("the run", || stage.count(Key::A) == run);
+            stage.rest();
+            assert_eq!(stage.count(Key::A), run, "{profile:?}");
+        }
+        let through = if gets_through(profile) { 2 } else { 0 };
+        assert_eq!(stage.count(Key::MicMute), through, "{profile:?}");
+        stage.is_tidy(&format!("{profile:?}"));
+    }
+}
+
+/// The configuration of Hyprland can give two shortcuts the same key, and then it runs both.
+#[test]
+fn two_macros_on_one_key_run_once_each() {
+    for told in [true, false] {
+        let one = makro("one", "F13", Key::A, vec![tap(Key::F13)]);
+        let two = makro("two", "F14", Key::B, vec![tap(Key::F13)]);
+        let stage = Stage::with(Profile::Hyprland, vec![one, two], |desktop| {
+            let [f13, f14] = ["F13", "F14"].map(|keys| keys.parse().unwrap());
+            desktop.assign(f13, &[f13]);
+            desktop.assign(f14, &[f13]);
+            if !told {
+                desktop.speak_foreign();
+            }
+        });
+        stage.desktop.tap(Key::F13);
+        stage.wait_for("the runs", || {
+            stage.count(Key::A) >= 1 && stage.count(Key::B) >= 1
+        });
+        stage.rest();
+        let runs = (stage.count(Key::A), stage.count(Key::B));
+        assert_eq!(runs, (1, 1), "{told}");
+        stage.is_tidy("both");
+    }
+}
+
+/// The user lets go of a modifier before the macro presses the rest of its keys: nothing comes back
+/// then, and the user's next presses count.
+#[test]
+fn a_key_without_its_modifier_hides_no_press_of_the_user() {
+    let one = makro("one", "Meta+F13", Key::A, vec![wait(30), tap(Key::F13)]);
+    let stage = Stage::new(Profile::KdeWithoutLift, vec![one]);
+    for run in 1..=4 {
+        stage.desktop.user(Key::MetaLeft, true);
+        stage.desktop.tap(Key::F13);
+        stage.desktop.user(Key::MetaLeft, false);
+        stage.wait_for("the run", || stage.count(Key::A) == run);
+        std::thread::sleep(Duration::from_millis(1300));
+    }
+    stage.is_tidy("modifier");
+}
+
+/// A macro that is held and presses its own key, that of another macro, and one that is nobody's, in
+/// the editor.
+fn edited(
+    cx: &mut gpui_kit::TestAppContext,
+    profile: Profile,
+    change: impl FnOnce(&FakeDesktop),
+) -> (Stage, gpui_kit::Entity<MacroEditor>) {
     let press = vec![tap(Key::F13), tap(Key::F14), tap(Key::F15)];
     let mut one = makro("one", "F13", Key::A, press);
     one.trigger.mode = TriggerMode::Hold { repeat: false };
+    one.release = vec![tap(Key::F13)];
     let two = makro("two", "F14", Key::B, Vec::new());
-    let stage = Stage::new(profile, vec![one, two]);
+    let stage = Stage::prepared(profile, vec![one, two], change);
+    stage.wait_for("the answers of the desktop", || {
+        let list = stage.app.services.shortcuts.list();
+        list.iter()
+            .filter(|it| it.title.starts_with("Macro"))
+            .all(|it| match &it.health {
+                BindingHealth::System(status) => status.state != BindingState::Starting,
+                _ => false,
+            })
+    });
     stage.app.install(cx);
     let (page, window) = stage.app.open_page::<MacrosPage>(cx);
     settle(cx, "the list", |cx| {
@@ -456,10 +540,27 @@ fn said(cx: &mut gpui_kit::TestAppContext, profile: Profile) -> [Vec<String>; 3]
             page.editor().cloned().unwrap()
         })
     });
-    editor.unwrap().read_with(cx, |editor, _| {
-        // The first action is the trace.
-        [1, 2, 3].map(|index| editor.problems(&ActionPath::top(Phase::Press, index)))
-    })
+    (stage, editor.unwrap())
+}
+
+/// What it says about the three actions, once that is so.
+fn says(
+    cx: &mut gpui_kit::TestAppContext,
+    editor: &gpui_kit::Entity<MacroEditor>,
+    expected: [&[&str]; 3],
+) {
+    let problems = |cx: &gpui_kit::TestAppContext| {
+        editor.read_with(cx, |editor, _| {
+            // The first action is the trace.
+            [1, 2, 3].map(|index| editor.problems(&ActionPath::top(Phase::Press, index)))
+        })
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while problems(cx) != expected && Instant::now() < until {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(problems(cx), expected);
 }
 
 const PASSES: &str = "F14 is your shortcut for “Macro: two”. The app in front gets the key, but \
@@ -468,30 +569,109 @@ const KEPT: &str = "F14 is your shortcut for “Macro: two”, so the desktop ke
                     does not get it, and “Macro: two” does not run. Choose other keys for one of \
                     them.";
 
+const ENDS: &str = "On KDE, holding F13 ends when this macro presses F13. Use another key for the \
+                    shortcut to hold it longer.";
+const KEPT_AND_ENDS: &str = "F13 also starts this macro, so the desktop keeps it: the app in front \
+                             does not get it, and holding F13 ends. Use another key for the \
+                             shortcut.";
+const OWN_KEPT: &str = "F13 also starts this macro, so the desktop keeps it: the app in front does \
+                        not get it. Choose another shortcut, such as Super+F13.";
+
 #[gpui_kit::test]
 fn on_kde_the_editor_says_that_holding_ends(cx: &mut gpui_kit::TestAppContext) {
-    let [own, other, nobody] = said(cx, Profile::Kde);
-    let ends = "On KDE, holding F13 ends when this macro presses F13. Use another key for the \
-                shortcut to hold it longer.";
-    assert_eq!((own, other), (vec![ends.into()], vec![PASSES.into()]));
-    assert!(nobody.is_empty());
+    let (_stage, editor) = edited(cx, Profile::Kde, |_| ());
+    says(cx, &editor, [&[ENDS], &[PASSES], &[]]);
+    // The release actions run after the hold.
+    let release = ActionPath::top(Phase::Release, 0);
+    assert!(editor.read_with(cx, |editor, _| editor.problems(&release).is_empty()));
 }
 
 #[gpui_kit::test]
 fn on_x11_the_editor_has_nothing_to_say_about_the_own_key(cx: &mut gpui_kit::TestAppContext) {
-    let [own, other, nobody] = said(cx, Profile::X11);
-    assert!(own.is_empty() && nobody.is_empty(), "{own:?}");
-    assert_eq!(other, [PASSES]);
+    let (_stage, editor) = edited(cx, Profile::X11, |_| ());
+    says(cx, &editor, [&[], &[PASSES], &[]]);
 }
 
 #[gpui_kit::test]
 fn on_gnome_the_editor_says_that_the_desktop_keeps_the_key(cx: &mut gpui_kit::TestAppContext) {
-    let [own, other, nobody] = said(cx, Profile::Gnome);
-    let text = "F13 also starts this macro, so the desktop keeps it: the app in front does not get \
-                it. Choose another shortcut, such as ";
-    assert!(own.len() == 1 && own[0].starts_with(text), "{own:?}");
-    assert_eq!(other, [KEPT]);
-    assert!(nobody.is_empty());
+    let (_stage, editor) = edited(cx, Profile::Gnome, |_| ());
+    says(cx, &editor, [&[OWN_KEPT], &[KEPT], &[]]);
+}
+
+#[gpui_kit::test]
+fn where_kde_lifts_nothing_the_editor_says_it(cx: &mut gpui_kit::TestAppContext) {
+    let (_stage, editor) = edited(cx, Profile::KdeWithoutLift, |_| ());
+    says(cx, &editor, [&[KEPT_AND_ENDS], &[KEPT], &[]]);
+}
+
+#[gpui_kit::test]
+fn on_hyprland_the_editor_says_that_the_key_is_kept(cx: &mut gpui_kit::TestAppContext) {
+    let (_stage, editor) = edited(cx, Profile::Hyprland, |desktop| {
+        for keys in ["F13", "F14"].map(|keys| keys.parse().unwrap()) {
+            desktop.assign(keys, &[keys]);
+        }
+    });
+    says(cx, &editor, [&[KEPT_AND_ENDS], &[KEPT], &[]]);
+}
+
+#[gpui_kit::test]
+fn of_keys_that_are_not_known_the_editor_says_nothing(cx: &mut gpui_kit::TestAppContext) {
+    let (_stage, editor) = edited(cx, Profile::Hyprland, |_| ());
+    says(cx, &editor, [&[], &[], &[]]);
+}
+
+fn refuse_all(desktop: &FakeDesktop) {
+    for keys in ["F13", "F14"] {
+        desktop.refuse(keys.parse().unwrap());
+    }
+}
+
+#[gpui_kit::test]
+fn on_kde_the_editor_says_nothing_about_refused_shortcuts(cx: &mut gpui_kit::TestAppContext) {
+    let (_stage, editor) = edited(cx, Profile::Kde, refuse_all);
+    says(cx, &editor, [&[], &[], &[]]);
+}
+
+/// Also what Sway does, where no shortcut of ours works.
+#[gpui_kit::test]
+fn on_gnome_the_editor_says_nothing_about_refused_shortcuts(cx: &mut gpui_kit::TestAppContext) {
+    let (_stage, editor) = edited(cx, Profile::Gnome, refuse_all);
+    says(cx, &editor, [&[], &[], &[]]);
+}
+
+#[gpui_kit::test]
+fn the_editor_goes_by_the_keys_that_the_desktop_really_has(cx: &mut gpui_kit::TestAppContext) {
+    let (_stage, editor) = edited(cx, Profile::X11, |desktop| {
+        let [f14, f15, f16] = ["F14", "F15", "F16"].map(|keys| keys.parse().unwrap());
+        desktop.assign(f14, &[f15, f16]);
+    });
+    let other = PASSES.replace("F14", "F15");
+    says(cx, &editor, [&[], &[], &[&other]]);
+}
+
+#[gpui_kit::test]
+fn once_kwin_took_no_key_the_editor_says_that_it_is_kept(cx: &mut gpui_kit::TestAppContext) {
+    let (stage, editor) = edited(cx, Profile::Kde, FakeDesktop::lose_exact_way);
+    // Nobody knows before the first one.
+    says(cx, &editor, [&[ENDS], &[PASSES], &[]]);
+    stage.desktop.deck(Key::F14, true);
+    stage.desktop.deck(Key::F14, false);
+    editor.update(cx, MacroEditor::check);
+    says(cx, &editor, [&[KEPT_AND_ENDS], &[KEPT], &[]]);
+}
+
+#[gpui_kit::test]
+fn the_editor_follows_the_shortcuts_while_it_is_open(cx: &mut gpui_kit::TestAppContext) {
+    let (stage, editor) = edited(cx, Profile::X11, |_| ());
+    says(cx, &editor, [&[], &[PASSES], &[]]);
+    let talk = stage.app.services.shortcuts.owner("talk");
+    talk.register("talk", "F15".parse().unwrap(), "Push to talk")
+        .unwrap();
+    let text = "F15 is your shortcut for “Push to talk”. The app in front gets the key, but “Push to \
+                talk” does not run. To run it, add Run command.";
+    says(cx, &editor, [&[], &[PASSES], &[text]]);
+    talk.unregister("talk");
+    says(cx, &editor, [&[], &[PASSES], &[]]);
 }
 
 /// Recording a shortcut in a window, which cannot tell the keyboards apart.

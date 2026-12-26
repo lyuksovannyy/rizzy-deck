@@ -141,6 +141,8 @@ pub enum OwnKeys {
     TriggerKept,
     /// They are those that the user holds to keep the macro running, and count as let go then.
     TriggerEndsHold,
+    /// The same, and the desktop keeps them.
+    TriggerKeptEndsHold,
 }
 
 impl std::fmt::Display for ShortcutUse {
@@ -185,6 +187,11 @@ impl std::fmt::Display for ShortcutUse {
                     None => write!(f, " Choose another shortcut."),
                 }
             }
+            OwnKeys::TriggerKeptEndsHold => write!(
+                f,
+                "{name} also starts this macro, so the desktop keeps it: the app in front does not get \
+                 it, and holding {name} ends. Use another key for the shortcut."
+            ),
             OwnKeys::TriggerEndsHold => write!(
                 f,
                 "On KDE, holding {name} ends when this macro presses {name}. Use another key for the \
@@ -445,7 +452,15 @@ impl Validator<'_> {
             _ => None,
         });
         let modifiers = held.fold(modifiers, Modifiers::union);
-        for found in shortcuts(Shortcut::new(modifiers, key)) {
+        for mut found in shortcuts(Shortcut::new(modifiers, key)) {
+            // The release actions run when nothing is held any more.
+            if self.path.phase == Phase::Release {
+                match found.effect {
+                    OwnKeys::TriggerEndsHold => continue,
+                    OwnKeys::TriggerKeptEndsHold => found.effect = OwnKeys::TriggerKept,
+                    _ => {}
+                }
+            }
             self.report(IssueKind::OwnShortcut(found));
         }
     }
@@ -727,6 +742,45 @@ mod tests {
     }
 
     #[test]
+    fn the_release_actions_end_no_hold() {
+        let press_f13 = || {
+            vec![Action::KeyTap {
+                key: Key::F13,
+                modifiers: Modifiers::NONE,
+                hold_ms: None,
+            }]
+        };
+        let makro = hold(press_f13(), press_f13());
+        let effects = |effect| {
+            let on = |keys| {
+                let title = String::new();
+                vec![ShortcutUse {
+                    keys,
+                    title,
+                    effect,
+                }]
+            };
+            let issues = validate(&makro, None, Some(&on)).into_iter();
+            let effects = issues.filter_map(|issue| match issue.kind {
+                IssueKind::OwnShortcut(found) => Some((issue.path?.phase, found.effect)),
+                _ => None,
+            });
+            effects.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            effects(OwnKeys::TriggerEndsHold),
+            [(Phase::Press, OwnKeys::TriggerEndsHold)]
+        );
+        assert_eq!(
+            effects(OwnKeys::TriggerKeptEndsHold),
+            [
+                (Phase::Press, OwnKeys::TriggerKeptEndsHold),
+                (Phase::Release, OwnKeys::TriggerKept)
+            ]
+        );
+    }
+
+    #[test]
     fn says_what_becomes_of_the_keys() {
         let text = |keys: &str, effect| {
             let keys = keys.parse().unwrap();
@@ -759,6 +813,11 @@ mod tests {
             text("F13", OwnKeys::TriggerEndsHold),
             "On KDE, holding F13 ends when this macro presses F13. Use another key for the shortcut \
              to hold it longer."
+        );
+        assert_eq!(
+            text("F13", OwnKeys::TriggerKeptEndsHold),
+            "F13 also starts this macro, so the desktop keeps it: the app in front does not get it, \
+             and holding F13 ends. Use another key for the shortcut."
         );
     }
 
