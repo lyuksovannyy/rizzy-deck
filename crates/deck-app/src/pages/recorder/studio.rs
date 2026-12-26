@@ -12,8 +12,10 @@ use crate::builtin_keys;
 use crate::services::{Media, ServiceId, Use, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_height, design_width, radius, text, u};
+pub use crate::ui::keyed_item;
 use crate::ui::{
-    ActionTooltip as _, Keycaps, Segmented, SteadyTooltip as _, Weight, icon, page_action,
+    ActionTooltip as _, EntryMenu as _, EntryMenus as _, Segmented, SteadyTooltip as _, Weight,
+    does, icon, page_action,
 };
 use deck_recorder::{
     CallRule, IsoSource, Phase, RecorderMode, SceneId, Shortfall, SourceError, SourceSpec,
@@ -21,7 +23,7 @@ use deck_recorder::{
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -870,7 +872,6 @@ impl RecorderPage {
             let (id, on_click) = (scene.id.clone(), scene.id.clone());
             let name = SharedString::from(scene.name.clone());
             let dragged = DraggedScene(scene.id.clone(), name.clone());
-            let page = cx.weak_entity();
             let (rest, hovered, pressed) = if is_active {
                 (
                     tokens.selected,
@@ -923,7 +924,18 @@ impl RecorderPage {
                     }
                 }))
                 .child(div().truncate().child(name))
-                .context_menu(move |menu, _, _| scene_menu(menu, &page, &id, index, count));
+                .entry_menu_of(
+                    cx.weak_entity(),
+                    is_active.then_some(&self.current_scene),
+                    {
+                        let id = id.clone();
+                        move |this, window, cx| {
+                            this.scenes_focus.focus(window, cx);
+                            this.switch_scene(&id, cx);
+                        }
+                    },
+                    move |page, menu, _, _| scene_menu(menu, page, &id, index, count),
+                );
             if is_active {
                 in_view(tab.into_any_element())
             } else {
@@ -976,6 +988,7 @@ impl RecorderPage {
                             .aria_label("Scenes")
                             .test_support()
                             .track_focus(&self.scenes_focus)
+                            .entry_menus(&self.current_scene)
                             .w_full()
                             .min_w_0()
                             .flex()
@@ -1013,8 +1026,8 @@ impl RecorderPage {
                             }
                             menu = menu.separator();
                         }
-                        match at {
-                            Some(at) => scene_menu(menu, &page, &active, at, count),
+                        match at.zip(page.upgrade()) {
+                            Some((at, page)) => scene_menu(menu, &page, &active, at, count),
                             None => menu,
                         }
                     },
@@ -1299,26 +1312,9 @@ const fn advice(why: Shortfall, is_split: bool) -> &'static str {
     }
 }
 
-/// An item of a menu with the key that does the same in the list it belongs to.
-pub fn keyed_item(title: impl Into<SharedString>, key: &'static str) -> PopupMenuItem {
-    let title = title.into();
-    let label = title.clone();
-    PopupMenuItem::element(move |_, _| {
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(u(24.0))
-            .child(title.clone())
-            .child(Keycaps::parse(key))
-    })
-    .accessibility_label(label)
-}
-
 fn scene_menu(
     menu: PopupMenu,
-    page: &WeakEntity<RecorderPage>,
+    page: &Entity<RecorderPage>,
     id: &SceneId,
     index: usize,
     count: usize,
@@ -1332,15 +1328,14 @@ fn scene_menu(
         &mut Window,
         &mut Context<RecorderPage>,
     )| {
-        let (page, id) = (page.clone(), id.clone());
+        let id = id.clone();
         let item = if key.is_empty() {
             PopupMenuItem::new(title)
         } else {
             keyed_item(title, key)
         };
-        item.on_click(move |_, window, cx| {
-            // Fails when the window is closing.
-            let _ = page.update(cx, |page, cx| run(page, &id, index, window, cx));
+        does(page, item, move |page, window, cx| {
+            run(page, &id, index, window, cx)
         })
     };
     menu.item(item(

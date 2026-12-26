@@ -9,7 +9,7 @@ use super::meters::MeterView;
 use super::output::free_name;
 use super::sharing::Offer;
 use super::sources::ask_tip;
-use super::studio::{BAR, is_stacked, main_width};
+use super::studio::{BAR, is_stacked, keyed_item, main_width};
 use super::text::{bytes, clock, count, frames_lost, kind_icon, measured, sentence, source_icon};
 use super::thumbs::Thumb;
 use super::undo::Gone;
@@ -21,7 +21,10 @@ use super::{RecorderPage, View};
 use crate::builtin_keys;
 use crate::services::{Audio, Media, MediaSource, Sharing, is_matched, split_source};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, ROW_INSET, SearchField, SectionHeader, SteadyTooltip as _, icon};
+use crate::ui::{
+    DISABLED, EntryMenu as _, EntryMenus as _, ROW_INSET, SearchField, SectionHeader,
+    SteadyTooltip as _, does, icon,
+};
 use deck_capture::PickTarget;
 use deck_core::media::{SourceId, SourceKind};
 use deck_recorder::{
@@ -32,7 +35,7 @@ use deck_sunbird::protocol::parse_source_id;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -131,6 +134,9 @@ pub struct Split {
     rows: FocusRows,
     filter: Entity<InputState>,
     groups: Vec<(Group, FocusHandle)>,
+    /// Where the keys are in each group and in the list of what was ticked, for the menus there.
+    current: HashMap<Group, FocusHandle>,
+    current_chosen: FocusHandle,
     /// Where the keys are in each group; at the first one if it is not there.
     at: HashMap<Group, SourceId>,
     /// The group that had the keyboard when it was drawn last.
@@ -171,6 +177,8 @@ impl Split {
             rows: FocusRows::default(),
             filter,
             groups: Group::ALL.map(|group| (group, list_focus(cx))).into(),
+            current: HashMap::from(Group::ALL.map(|group| (group, cx.focus_handle()))),
+            current_chosen: cx.focus_handle(),
             at: HashMap::new(),
             had_keys: None,
             reveal: false,
@@ -1126,6 +1134,9 @@ impl RecorderPage {
             .when_some(self.split.focus_of(group), |this, focus| {
                 this.track_focus(focus)
             })
+            .when_some(self.split.current.get(&group), |this, current| {
+                this.entry_menus(current)
+            })
             .w_full()
             .on_key_down(cx.listener(move |this, event, _, cx| {
                 this.pick_key(group, columns, event, cx);
@@ -1152,7 +1163,11 @@ impl RecorderPage {
         let at = self.at(group, picks);
         let cards = picks.iter().map(|pick| {
             let is_at = shown.focused == Some(group) && at == Some(&pick.id);
-            shown.place(self.render_card(pick, card, is_at, cx), is_at)
+            let current = (at == Some(&pick.id)).then(|| self.split.current.get(&group));
+            shown.place(
+                self.render_card(pick, card, is_at, current.flatten(), cx),
+                is_at,
+            )
         });
         let cards: Vec<AnyElement> = cards.collect();
         let grid = div()
@@ -1170,6 +1185,7 @@ impl RecorderPage {
         pick: &Pick,
         width: f32,
         has_ring: bool,
+        current: Option<&FocusHandle>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.tokens();
@@ -1248,7 +1264,8 @@ impl RecorderPage {
             (tokens.separator, tokens.outline)
         };
         let gone = pick.id.clone();
-        let can_go = pick.group() == Group::Asked && !is_recorded;
+        let can_go = self.can_go(pick);
+        let (on_right, of) = (pick.clone(), pick.clone());
         let remove = can_go.then(|| {
             div()
                 .absolute()
@@ -1352,7 +1369,25 @@ impl RecorderPage {
             .child(card)
             .steady_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(&clicked, cx)))
+            .entry_menu_of(
+                cx.weak_entity(),
+                current,
+                move |this, window, cx| {
+                    let group = on_right.group();
+                    this.split.at.insert(group, on_right.id.clone());
+                    if let Some(focus) = this.split.focus_of(group) {
+                        focus.focus(window, cx);
+                    }
+                    cx.notify();
+                },
+                move |page, menu, _, cx| card_menu(menu, page, &of, cx),
+            )
             .into_any_element()
+    }
+
+    /// Whether something can be taken out of the cards for good.
+    fn can_go(&self, pick: &Pick) -> bool {
+        pick.group() == Group::Asked && !self.is_recorded(&pick.id)
     }
 
     /// A sound with its check box and its level.
@@ -1558,10 +1593,11 @@ impl RecorderPage {
             .into_iter()
             .enumerate()
             .map(|(index, row)| {
-                let is_at = has_keys && index == at;
+                let is_current = index == at;
+                let is_at = has_keys && is_current;
                 let row = div()
                     .w_full()
-                    .child(self.render_chosen(index, row, is_at, cx));
+                    .child(self.render_chosen(index, row, is_current, is_at, cx));
                 match is_at {
                     true => bring(row, &scroll, Align::Near).into_any_element(),
                     false => row.into_any_element(),
@@ -1574,6 +1610,7 @@ impl RecorderPage {
             .aria_label("To record")
             .test_support()
             .track_focus(&self.split.chosen)
+            .entry_menus(&self.split.current_chosen)
             .w_full()
             .flex()
             .flex_col()
@@ -1663,6 +1700,7 @@ impl RecorderPage {
         &self,
         index: usize,
         chosen: Chosen,
+        is_current: bool,
         has_ring: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1697,9 +1735,10 @@ impl RecorderPage {
         row.has_ring = has_ring;
         let title = row.title.clone();
         let label = match &chosen {
-            Chosen::Rule(..) => format!("Remove the rule: {title}"),
-            Chosen::Pick(_) => format!("Do not record {title}"),
+            Chosen::Rule(..) => format!("{}: {title}", chosen.leave()),
+            Chosen::Pick(_) => format!("{} {title}", chosen.leave()),
         };
+        let of = chosen.clone();
         let renamed = match &chosen {
             Chosen::Pick(pick) => Some(pick.id.clone()),
             Chosen::Rule(..) => None,
@@ -1728,6 +1767,33 @@ impl RecorderPage {
         .when(can_rename, |this| {
             this.steady_tooltip(|window, cx| Tooltip::new(how_to_rename(cx)).build(window, cx))
         })
+        .entry_menu_of(
+            cx.weak_entity(),
+            is_current.then_some(&self.split.current_chosen),
+            move |this, window, cx| {
+                this.split.chosen_at = index;
+                this.split.chosen.focus(window, cx);
+                cx.notify();
+            },
+            move |page, menu, _, _| {
+                let menu = match &of {
+                    Chosen::Pick(pick) => {
+                        let id = pick.id.clone();
+                        let rename = keyed_item("Rename", builtin_keys::RENAME_FILE.keys);
+                        menu.item(does(page, rename, move |page, window, cx| {
+                            page.name_pick(&id, window, cx);
+                        }))
+                        .separator()
+                    }
+                    Chosen::Rule(..) => menu,
+                };
+                let (of, label) = (of.clone(), of.leave());
+                let leave = keyed_item(label, "Delete").danger();
+                menu.item(does(page, leave, move |page, _, cx| {
+                    page.drop_chosen(&of, cx)
+                }))
+            },
+        )
         .into_any_element()
     }
 
@@ -1921,6 +1987,54 @@ enum Chosen {
     /// With how much it finds now.
     Rule(Rule, usize),
     Pick(Box<Pick>),
+}
+
+impl Chosen {
+    /// What leaving it out is called.
+    const fn leave(&self) -> &'static str {
+        match self {
+            Self::Rule(..) => "Remove the rule",
+            Self::Pick(_) => "Do not record",
+        }
+    }
+}
+
+/// What can be done with something among the cards beside ticking it. Without that there is no menu.
+fn card_menu(menu: PopupMenu, page: &Entity<RecorderPage>, pick: &Pick, cx: &App) -> PopupMenu {
+    let this = page.read(cx);
+    let offer = this.offer_for(pick).filter(|offer| !offer.is_waiting);
+    let can_go = this.can_go(pick);
+    if offer.is_none() && !can_go {
+        return menu;
+    }
+    let menu = match (offer, &pick.source.media) {
+        (Some(offer), IsoMedia::Video { source, .. }) => {
+            let source = source.clone();
+            let ask = keyed_item(offer.button, builtin_keys::SHARE_AGAIN.keys);
+            menu.item(does(page, ask, move |page, _, cx| {
+                page.ask_for(&source, cx)
+            }))
+            .separator()
+        }
+        _ => menu,
+    };
+    let is_fixed = pick.is_matched || this.is_recorded(&pick.id);
+    let ticked = pick.clone();
+    let tick = keyed_item("Record into its own file", "Space")
+        .checked(pick.is_on())
+        .disabled(is_fixed);
+    let menu = menu.item(does(page, tick, move |page, _, cx| {
+        page.toggle_pick(&ticked, cx);
+    }));
+    if !can_go {
+        return menu;
+    }
+    let gone = pick.id.clone();
+    let remove = keyed_item("Remove", "Delete").danger();
+    menu.separator()
+        .item(does(page, remove, move |page, _, cx| {
+            page.remove_pick(&gone, cx)
+        }))
 }
 
 /// Where the keys are, and whether that has to come into view.
