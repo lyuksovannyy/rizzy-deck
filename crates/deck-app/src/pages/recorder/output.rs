@@ -1498,8 +1498,7 @@ pub fn free_name(name: &str, sources: &[IsoSource]) -> String {
     names.find(is_free).unwrap_or_default()
 }
 
-/// A row that is a check box as a whole.
-/// Something that can be ticked. `about` stands below the title, `action` before the box.
+/// A row that is a check box as a whole. `about` stands below the title, `action` before the box.
 fn check_row(
     id: String,
     sign: &'static str,
