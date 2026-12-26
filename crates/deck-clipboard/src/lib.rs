@@ -34,7 +34,9 @@ mod store;
 mod transform;
 
 pub use blobs::Blob;
-pub use engine::{Config, Engine, Event, Options, Passwords, Pause, Pixels, Snapshot, Status};
+pub use engine::{
+    Config, Engine, Event, Options, Passwords, Pause, Pixels, SkipNext, Snapshot, Status,
+};
 pub use error::{ClipboardError, Result, Skipped};
 pub use history::{Entry, EntryId, Limits, Picture, Removed};
 pub use ignore::{Focus, SourceApp};

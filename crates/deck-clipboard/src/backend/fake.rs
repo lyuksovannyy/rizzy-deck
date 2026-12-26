@@ -1,9 +1,10 @@
 //! A clipboard for tests, of this crate and of the ones that use it. It is a clipboard like any
 //! other, except that nobody else has access to it.
 
-use super::{Backend, Current, Offer, PutId, Received, Selection, Sink, Unread};
+use super::is_reoffer;
+use super::{Backend, Current, MAX_SELECTED, Offer, PutId, Received, Selection, Sink, Unread};
 use crate::content::{Content, KDE_SECRET};
-use crate::error::{ClipboardError, Result};
+use crate::error::{ClipboardError, Result, Skipped};
 use crate::ignore::SourceApp;
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
@@ -34,6 +35,10 @@ struct Shared {
 struct State {
     sink: Option<Arc<dyn Sink>>,
     current: Current,
+    /// What is selected, with whether it is a secret.
+    primary: Option<(Content, bool)>,
+    /// How often an application copied something.
+    changes: u64,
     /// The last of the puts, while it is there.
     ours: Option<PutId>,
     puts: Vec<Put>,
@@ -66,16 +71,22 @@ impl Fake {
         selection: Selection,
     ) {
         let types = content.formats().iter().map(|format| format.mime.clone());
-        let types = types.collect();
+        let types: Vec<String> = types.collect();
         let sink = {
             let mut state = self.shared.state.lock();
             if selection == Selection::Clipboard {
                 state.ours = None;
+                if !is_reoffer(&types) {
+                    state.changes += 1;
+                }
                 state.current = Current {
                     content: content.clone(),
                     sensitive: sensitive || content.get(KDE_SECRET).is_some(),
                     unread: Vec::new(),
                 };
+            } else {
+                let is_secret = sensitive || content.get(KDE_SECRET).is_some();
+                state.primary = Some((content.clone(), is_secret));
             }
             state.sink.clone()
         };
@@ -87,6 +98,7 @@ impl Fake {
             types,
             sensitive,
             source: app.map_or_else(|| sink.focus(), Into::into),
+            at: Instant::now(),
         };
         self.shared
             .state
@@ -112,6 +124,14 @@ impl Fake {
             })
             .collect();
         sink.received(&offer, received);
+    }
+
+    /// The user selects a text in an application, without copying it, or nothing.
+    pub fn select(&self, text: Option<&str>) {
+        match text {
+            Some(text) => self.copy_as(Content::text(text), false, None, Selection::Primary),
+            None => self.shared.state.lock().primary = None,
+        }
     }
 
     /// An application pastes. Returns what it gets.
@@ -197,6 +217,26 @@ impl Backend for Fake {
         let mut current = self.shared.state.lock().current.clone();
         current.content = current.content.without_notes();
         Ok(current)
+    }
+
+    fn changes(&self) -> u64 {
+        self.shared.state.lock().changes
+    }
+
+    fn primary_text(&self) -> Result<Option<String>> {
+        let state = self.shared.state.lock();
+        let Some((content, is_secret)) = &state.primary else {
+            return Ok(None);
+        };
+        if *is_secret {
+            return Err(ClipboardError::NotKept(Skipped::Sensitive));
+        }
+        match content.plain_text() {
+            Some(text) if text.len() > MAX_SELECTED => {
+                Err(ClipboardError::NotKept(Skipped::TooLarge))
+            }
+            text => Ok(text.filter(|text| !text.is_empty())),
+        }
     }
 
     fn has(&self, put: PutId) -> bool {

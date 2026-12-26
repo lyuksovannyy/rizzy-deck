@@ -201,6 +201,20 @@ fn check(engine: &Engine, ours: &dyn Backend) -> Outcome {
     }
     expect("own content: not recorded again", !news(700))?;
 
+    // A copy that the application asks for itself.
+    let changes = ours.changes();
+    ours.set(&Content::text("ours"), false)?;
+    expect("changes: not by own content", ours.changes() == changes)?;
+    let skip = engine.skip_next(Duration::from_secs(5));
+    holders.push(copy("text")?);
+    expect("skipped: not recorded", !news(700))?;
+    expect("skipped: a change all the same", ours.changes() > changes)?;
+    drop(skip);
+    let changes = ours.changes();
+    holders.push(copy("text")?);
+    expect("after the skipped one: recorded", news(5000))?;
+    expect("the same text again: a change", ours.changes() > changes)?;
+
     // Pasting something and putting the old content back.
     holders.push(copy("rich")?);
     news(1000);

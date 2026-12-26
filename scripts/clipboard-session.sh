@@ -53,6 +53,21 @@ inner=$RIZZY_DECK_SESSION_DIR/inner
     echo
 } >"$inner"
 chmod +x "$inner"
+# A bus that starts no services: the portals and wallets of the system find no desktop here and crash.
+cat >"$RIZZY_DECK_SESSION_DIR/bus.conf" <<'END'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+END
 
 env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DISPLAY -u XAUTHORITY -u DBUS_SESSION_BUS_ADDRESS \
     HOME="$RIZZY_DECK_SESSION_DIR/home" \
@@ -64,7 +79,7 @@ env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u DISPLAY -u XAUTHORITY -u DBUS_SESSIO
     RIZZY_DECK_NO_INPUT_DEVICES=1 \
     RIZZY_DECK_CLIPBOARD_TEST=1 \
     KWIN_COMPOSE=Q \
-    dbus-run-session -- kwin_wayland --virtual --xwayland --no-lockscreen --no-global-shortcuts \
+    dbus-run-session --config-file "$RIZZY_DECK_SESSION_DIR/bus.conf" -- kwin_wayland --virtual --xwayland --no-lockscreen --no-global-shortcuts \
     --socket rizzy-deck-test --exit-with-session "$inner" 2>"$RIZZY_DECK_SESSION_DIR/kwin.log" ||
     true
 
