@@ -16,6 +16,7 @@ use super::widgets::{
     choice, hint, icon_button, list_focus,
 };
 use super::{RecorderPage, View};
+use crate::builtin_keys;
 use crate::services::{Audio, Media, MediaSource, is_matched, split_source};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, ROW_INSET, SearchField, SectionHeader, icon};
@@ -1559,7 +1560,7 @@ impl RecorderPage {
             "down" => self.split.chosen_at = (at + 1).min(last),
             "home" => self.split.chosen_at = 0,
             "end" => self.split.chosen_at = last,
-            "f2" => {
+            _ if builtin_keys::RENAME_FILE.pressed(&event.keystroke) => {
                 if let Chosen::Pick(pick) = row {
                     self.name_pick(&pick.id, window, cx);
                 }

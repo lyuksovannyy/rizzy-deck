@@ -519,7 +519,8 @@ impl RecorderPage {
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "delete" | "backspace") {
+                let is_plain = !event.keystroke.modifiers.modified();
+                if is_plain && matches!(event.keystroke.key.as_str(), "delete" | "backspace") {
                     cx.stop_propagation();
                     this.ask_to_delete(&on_key, window, cx);
                 }
