@@ -387,7 +387,7 @@ impl State {
     }
 
     fn bind(&mut self, bindings: Vec<Binding>) {
-        let list = bindings.iter().map(|it| (it.shortcut, it.token));
+        let list = (bindings.iter()).flat_map(|it| it.all_keys().map(|keys| (keys, it.token)));
         self.matcher.set_bindings(list);
         self.bindings = bindings;
         self.update();

@@ -5,6 +5,12 @@
 //! the raw events of XInput 2, which also serve recordings and
 //! [`raw_events`](crate::HotkeyManager::raw_events). None of this needs a permission.
 //!
+//! A grab is for one exact state of the modifiers, so each further combination of a shortcut
+//! ([`Binding::also`]) has grabs of its own. The binding is held by the key, whatever the modifiers do
+//! meanwhile. While it is held, the server sends every other key here as well, and the focused program
+//! gets none of them, also no Ctrl. That is so with a plain grab, too. Keys to pass through are not
+//! grabbed, and then the program gets everything. The further combinations were not run on X11 yet.
+//!
 //! A grab takes the keys that the deck presses as well. So it is given back for as long as the deck
 //! holds the key, which then reaches the focused program ([`deck_core::injected`]). What is watched
 //! says which device it is from, and those of the deck are left out.
@@ -16,7 +22,7 @@ use super::sys::{self, Waker};
 use super::worker::{Mailbox, News, Worker};
 use crate::hub::{Backend, Hub, Observe};
 use crate::matcher::Matcher;
-use crate::router::{BackendState, Binding};
+use crate::router::{BackendState, Binding, active_without};
 use crate::types::BackendStatus;
 use crate::{BackendKind, HotkeyError};
 use deck_core::injected::{
@@ -25,7 +31,7 @@ use deck_core::injected::{
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
 use flume::{Receiver, Sender};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -53,6 +59,9 @@ const LOOK_EVERY: Duration = Duration::from_millis(250);
 const USER_HOLDS: Duration = Duration::from_millis(250);
 /// How much longer than that the thread may take for its answer.
 const ANSWER: Duration = Duration::from_millis(250);
+
+/// Why a combination is [missing](crate::BindingStatus::missing).
+const TAKEN: &str = "another program has it";
 
 /// The backend. Its thread and connection start with the first binding.
 pub(super) struct X11 {
@@ -453,6 +462,22 @@ struct Grab {
     is_away: bool,
 }
 
+/// The bindings that are grabbed, each with all of its combinations.
+fn in_force(grabs: &[Grab]) -> Vec<InForce> {
+    let mut keys: BTreeMap<u64, Vec<Shortcut>> = BTreeMap::new();
+    for grab in grabs {
+        if let Some(key) = key_of(grab.code.into()) {
+            let shortcut = Shortcut::new(grab.modifiers, key);
+            keys.entry(grab.token).or_default().push(shortcut);
+        }
+    }
+    let known = |(token, keys)| InForce {
+        token,
+        keys: Keys::Known(keys),
+    };
+    keys.into_iter().map(known).collect()
+}
+
 /// The deck wants to press a key that the user still holds.
 struct Waiting {
     code: u8,
@@ -528,6 +553,8 @@ struct Client {
 struct Session {
     server: Server,
     grabs: Vec<Grab>,
+    /// The further combinations that the server did not give, by token.
+    missing: HashMap<u64, Vec<(Shortcut, String)>>,
     /// The binding each grabbed key pressed.
     pressed: HashMap<u8, u64>,
     held_before: HeldBefore,
@@ -546,6 +573,7 @@ impl Session {
         Self {
             server,
             grabs: Vec::new(),
+            missing: HashMap::new(),
             pressed: HashMap::new(),
             held_before: HeldBefore::default(),
             watching: false,
@@ -558,14 +586,7 @@ impl Session {
     }
 
     fn in_force(&self) -> Vec<InForce> {
-        let grabs = self.grabs.iter().filter_map(|grab| {
-            let shortcut = Shortcut::new(grab.modifiers, key_of(grab.code.into())?);
-            Some(InForce {
-                token: grab.token,
-                keys: Keys::Known(vec![shortcut]),
-            })
-        });
-        grabs.collect()
+        in_force(&self.grabs)
     }
 
     /// Whether the deck pressed or released this key, and not the user.
@@ -785,30 +806,55 @@ impl Client {
                 }
                 Err(why) => {
                     server.ungrab(grab.code, grab.mask)?;
-                    lost.push((grab.token, why));
+                    lost.push((grab.token, grab.modifiers, why));
                 }
             }
         }
-        if !lost.is_empty() {
-            grabs.retain(|grab| !lost.iter().any(|(token, _)| *token == grab.token));
+        let mut reports = Vec::new();
+        for (token, modifiers, why) in lost {
+            let Some(binding) = self.bindings.iter().find(|it| it.token == token) else {
+                continue;
+            };
+            if modifiers == binding.shortcut.modifiers {
+                // Without its own keys it does not work.
+                for grab in session.grabs.extract_if(.., |grab| grab.token == token) {
+                    session.server.ungrab(grab.code, grab.mask)?;
+                }
+                reports.push((token, BackendState::Failed(why)));
+                continue;
+            }
+            let is_it = |grab: &mut Grab| grab.token == token && grab.modifiers == modifiers;
+            session.grabs.extract_if(.., is_it).for_each(drop);
+            let keys = Shortcut::new(modifiers, binding.shortcut.trigger);
+            let missing = session.missing.entry(token).or_default();
+            missing.push((keys, TAKEN.to_owned()));
+            reports.push((token, active_without(binding, missing.clone())));
+        }
+        if !reports.is_empty() {
             self.own.set_in_force(Source::X11, session.in_force());
         }
         // The user may have pressed it meanwhile.
         self.note_held(session, &codes)?;
-        for (token, why) in lost {
-            self.hub.report(KIND, token, BackendState::Failed(why));
+        for (token, state) in reports {
+            self.hub.report(KIND, token, state);
         }
         Ok(())
     }
 
     /// Brings the grabs in line with the bindings.
     fn grab_all(&mut self, session: &mut Session) -> Result<(), Error> {
-        let Session { server, grabs, .. } = session;
+        let Session {
+            server,
+            grabs,
+            missing,
+            ..
+        } = session;
         let is_wanted = |grab: &Grab| self.bindings.iter().any(|it| it.token == grab.token);
         for grab in grabs.iter().filter(|grab| !is_wanted(grab)) {
             server.ungrab(grab.code, grab.mask)?;
         }
         grabs.retain(is_wanted);
+        missing.retain(|token, _| self.bindings.iter().any(|it| it.token == *token));
         let mut new = Vec::new();
         let mut reports = Vec::new();
         for binding in &self.bindings {
@@ -818,24 +864,37 @@ impl Client {
                     if grabs.iter().any(|grab| grab.token == binding.token) {
                         continue;
                     }
-                    let mask = server.modifiers.mask_of(shortcut.modifiers);
-                    match server.grab(code, mask) {
-                        Ok(()) => {
-                            new.push(code);
-                            grabs.push(Grab {
+                    let mut gone = Vec::new();
+                    let mut problem = None;
+                    for keys in binding.all_keys() {
+                        let mask = server.modifiers.mask_of(keys.modifiers);
+                        match server.grab(code, mask) {
+                            Ok(()) => grabs.push(Grab {
                                 code,
                                 mask,
-                                modifiers: shortcut.modifiers,
+                                modifiers: keys.modifiers,
                                 token: binding.token,
                                 is_away: false,
-                            });
-                            BackendState::Active(None)
+                            }),
+                            Err(why) => {
+                                // Some of the lock states may have worked.
+                                server.ungrab(code, mask)?;
+                                if keys == shortcut {
+                                    // Nor would the others be of use.
+                                    problem = Some(why);
+                                    break;
+                                }
+                                log::info!("no {keys} from the X11 server: {why}");
+                                gone.push((keys, TAKEN.to_owned()));
+                            }
                         }
-                        Err(why) => {
-                            // Some of the lock states may have worked.
-                            server.ungrab(code, mask)?;
-                            BackendState::Failed(why)
-                        }
+                    }
+                    if let Some(why) = problem {
+                        BackendState::Failed(why)
+                    } else {
+                        new.push(code);
+                        missing.insert(binding.token, gone.clone());
+                        active_without(binding, gone)
                     }
                 }
                 _ => BackendState::Active(None),
@@ -843,8 +902,10 @@ impl Client {
             reports.push((binding.token, state));
         }
         let watched = self.bindings.iter().filter(|it| is_watched(it));
-        self.matcher
-            .set_bindings(watched.map(|it| (it.shortcut, it.token)));
+        let combinations = |it: &Binding| -> Vec<(Shortcut, u64)> {
+            it.all_keys().map(|keys| (keys, it.token)).collect()
+        };
+        self.matcher.set_bindings(watched.flat_map(combinations));
         // The release of a key that already pressed another binding is still to come.
         new.retain(|code| !session.pressed.contains_key(code));
         self.note_held(session, &new)?;

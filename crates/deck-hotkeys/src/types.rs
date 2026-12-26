@@ -130,6 +130,12 @@ pub struct HotkeySpec {
     pub id: String,
     /// The keys.
     pub shortcut: Shortcut,
+    /// Further keys that do the same: those with [more
+    /// modifiers](deck_core::shortcut::Shortcut::with_more_modifiers), as
+    /// [`share_out`](deck_core::shortcut::share_out) gave them out. One that cannot be had is
+    /// [missing](BindingStatus::missing), and the rest works all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Shortcut>,
     /// What it does, for the desktop's own shortcut settings.
     pub description: String,
     /// Whether the focused program should get the keys, too. It prefers the backends that then
@@ -145,9 +151,17 @@ impl HotkeySpec {
         Self {
             id: id.into(),
             shortcut,
+            also: Vec::new(),
             description: description.into(),
             pass_through: false,
         }
+    }
+
+    /// Sets [`Self::also`].
+    #[must_use]
+    pub fn with_also(mut self, also: Vec<Shortcut>) -> Self {
+        self.also = also;
+        self
     }
 
     /// Sets [`Self::pass_through`].
@@ -194,11 +208,17 @@ pub struct BindingStatus {
     pub description: String,
     /// The shortcut that was asked for.
     pub shortcut: Shortcut,
+    /// The further keys that were asked for ([`HotkeySpec::also`]).
+    pub also: Vec<Shortcut>,
     /// The keys that really trigger it, as the desktop words them, if the desktop has a say.
     pub effective_text: Option<String>,
-    /// The same as a shortcut, unless the desktop's wording cannot be understood. It differs from
-    /// [`Self::shortcut`] after the user changed the keys in the desktop's settings.
-    pub effective: Option<Shortcut>,
+    /// All keys that really trigger it. Empty while it does not work, or if the desktop's wording
+    /// cannot be understood. [`Self::shortcut`] is not among them after the user chose others in the
+    /// desktop's settings.
+    pub keys: Vec<Shortcut>,
+    /// The keys of [`Self::also`] that do not work, with the reason as the end of a sentence:
+    /// "another program has it".
+    pub missing: Vec<(Shortcut, String)>,
     /// How far it has come.
     pub state: BindingState,
     /// The backend that serves it. Only with [`BindingState::Active`].
@@ -209,6 +229,20 @@ pub struct BindingStatus {
     pub reason: String,
     /// Every backend that was tried, best first.
     pub attempts: Vec<BackendAttempt>,
+}
+
+/// How a shortcut gets [further keys](HotkeySpec::also) on this system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoreModifiers {
+    /// Without any effort of the user.
+    Quiet,
+    /// The desktop asks about each of them and lists it on its own: GNOME.
+    Listed,
+    /// Only in the configuration of the desktop: Hyprland. [`HotkeySpec::also`] is ignored.
+    ByHand,
+    /// Not at all, or nobody knows. [`HotkeySpec::also`] is ignored.
+    No,
 }
 
 /// Whether a backend can be used on this system.

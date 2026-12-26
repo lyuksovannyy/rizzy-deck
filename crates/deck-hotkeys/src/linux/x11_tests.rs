@@ -262,6 +262,7 @@ fn whoever_lifts_a_grab_gives_it_back_whatever_the_answer_is() {
 #[test]
 fn keys_to_pass_on_are_watched_and_not_grabbed() {
     let binding = |keys: &str, pass_through| Binding {
+        also: Vec::new(),
         token: 1,
         id: "a".into(),
         shortcut: keys.parse().unwrap(),
@@ -397,4 +398,45 @@ fn a_key_of_the_deck_reaches_the_window_and_runs_nothing() {
         assert_eq!(leaked(&typist), 0);
     }
     hub.close();
+}
+
+#[test]
+fn every_combination_of_a_grabbed_shortcut_is_told() {
+    let grab = |keys: &str, token| {
+        let keys: Shortcut = keys.parse().unwrap();
+        Grab {
+            code: keycode(keys.key().unwrap()).unwrap(),
+            mask: 0,
+            modifiers: keys.modifiers,
+            token,
+            is_away: false,
+        }
+    };
+    // Also those that are away: they come back.
+    let away = Grab {
+        is_away: true,
+        ..grab("Shift+F13", 1)
+    };
+    let grabs = [grab("F13", 1), grab("F14", 2), away];
+    let keys = |list: &[&str]| Keys::Known(list.iter().map(|it| it.parse().unwrap()).collect());
+    let expected = [(1, keys(&["F13", "Shift+F13"])), (2, keys(&["F14"]))];
+    let expected = expected.map(|(token, keys)| InForce { token, keys });
+    assert_eq!(in_force(&grabs), expected);
+}
+
+#[test]
+#[ignore = "sends input (XTEST): run only when asked by the user"]
+fn a_grab_for_every_combination() {
+    let typist = Typist::new();
+    let hub = start();
+    let events = hub.events();
+    let shortcut: Shortcut = "F16".parse().unwrap();
+    let spec = HotkeySpec::new("key", shortcut, "").with_also(shortcut.with_more_modifiers());
+    hub.update(false, |router, _| router.insert(spec, vec![KIND]))
+        .unwrap();
+    assert!(hub.wait_settled(Duration::from_secs(5)));
+    typist.send(&[(CTRL, true), (F16, true), (CTRL, false), (F16, false)]);
+    assert_eq!(heard(&events), "+key -key");
+    typist.send(&[(F16, true), (CTRL, true), (F16, false), (CTRL, false)]);
+    assert_eq!(heard(&events), "+key -key");
 }

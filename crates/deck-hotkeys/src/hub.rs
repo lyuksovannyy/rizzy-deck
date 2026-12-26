@@ -167,12 +167,12 @@ impl Hub {
     /// See [`HotkeyManager::uses_of`](crate::HotkeyManager::uses_of).
     pub fn uses_of(&self, shortcut: Shortcut) -> Vec<KeyUse> {
         let bindings = self.inner.lock().router.tokens();
-        let use_of = |(id, token, keys): (String, u64, Option<Shortcut>)| {
+        let use_of = |(id, token, keys): (String, u64, Vec<Shortcut>)| {
             let known = match self.own.keys_of(token) {
                 Some(Keys::Known(known)) => known,
                 Some(Keys::Unknown) => return None,
                 // Watched rather than registered.
-                None => vec![keys?],
+                None => keys,
             };
             if !known.iter().any(|it| it.trigger == shortcut.trigger) {
                 return None;

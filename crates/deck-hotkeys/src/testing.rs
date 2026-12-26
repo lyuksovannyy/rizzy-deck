@@ -5,7 +5,7 @@
 //! gets. It touches nothing outside of the test.
 
 use crate::hub::{Backend, Hub};
-use crate::router::{BackendState, Binding, Effective};
+use crate::router::{BackendState, Binding, Effective, active_without};
 use crate::types::BackendStatus;
 use crate::{BackendKind, HotkeyConfig, HotkeyError, HotkeyManager};
 use deck_core::injected::{Gate, InForce, KeyEffect, Keys, Lift, Lifted, Out, OwnInput, Source};
@@ -27,7 +27,8 @@ pub enum Profile {
     /// The same with a service that does not answer.
     KdeWithoutLift,
     /// Lifts nothing and reports times. A key that is held by one keyboard is not pressed again by
-    /// another.
+    /// another. Every combination is a shortcut of its own, and a release is only reported if the
+    /// modifiers are still those of a combination that was pressed.
     Gnome,
     /// Lifts nothing, reports whole seconds, and runs every shortcut that a key has. Which keys they
     /// have is not known unless [`FakeDesktop::assign`] says it.
@@ -74,8 +75,8 @@ struct State {
     shortcuts: Vec<Shown>,
     /// What each keyboard holds.
     down: Vec<(Who, Key)>,
-    /// The shortcuts that are held, by their keys.
-    running: BTreeMap<Key, Vec<u64>>,
+    /// The shortcuts that are held, by their keys, with the combination that ran each.
+    running: BTreeMap<Key, Vec<(u64, Shortcut)>>,
     /// What the app in front has got, and what it takes for held.
     received: Vec<(Key, bool)>,
     app_down: Vec<Key>,
@@ -147,7 +148,7 @@ impl FakeDesktop {
         (self.0.state.lock().assigned).insert(asked, keys.to_vec());
     }
 
-    /// Does not take this shortcut.
+    /// Does not take this shortcut, or this one of its combinations.
     pub fn refuse(&self, asked: Shortcut) {
         self.0.state.lock().refused.push(asked);
     }
@@ -182,6 +183,24 @@ impl FakeDesktop {
     pub fn tap(&self, key: Key) {
         self.user(key, true);
         self.user(key, false);
+    }
+
+    /// The keyboard of the user repeats a key that is held.
+    pub fn repeat(&self, key: Key) {
+        let mut state = self.0.state.lock();
+        let held: Modifiers = state.down.iter().map(|(_, key)| *key).collect();
+        let pressed = Shortcut::new(held, key);
+        let runs = self.runs(&state, pressed);
+        if runs.is_empty() {
+            // Also if a shortcut has the press.
+            state.received.push((key, true));
+        } else if self.0.profile == Profile::Gnome {
+            let time = self.0.own.now();
+            for token in runs {
+                self.report(&state, token, true, time);
+                state.running.entry(key).or_default().push((token, pressed));
+            }
+        }
     }
 
     /// The deck presses a key or lets it go, through the [`OwnInput`].
@@ -222,23 +241,18 @@ impl FakeDesktop {
                 return;
             }
             // Not a repeat but another keyboard: the shortcut ends first.
-            for token in state.running.remove(&key).unwrap_or_default() {
+            for (token, _) in state.running.remove(&key).unwrap_or_default() {
                 self.report(&state, token, false, time);
             }
             let held: Modifiers = state.down.iter().map(|(_, key)| *key).collect();
             let pressed = Shortcut::new(held, key);
-            let runs = (state.shortcuts.iter())
-                .filter(|it| !it.is_away && it.keys.contains(&pressed))
-                .map(|it| it.token);
-            let runs: Vec<u64> = match self.0.profile {
-                Profile::Hyprland => runs.collect(),
-                _ => runs.take(1).collect(),
-            };
+            let runs = self.runs(&state, pressed);
             if !runs.is_empty() {
                 for token in &runs {
                     self.report(&state, *token, true, time);
                 }
-                state.running.insert(key, runs);
+                let runs = runs.into_iter().map(|token| (token, pressed));
+                state.running.insert(key, runs.collect());
             } else {
                 state.received.push((key, true));
                 state.app_down.push(key);
@@ -251,13 +265,27 @@ impl FakeDesktop {
             if before > 1 && self.0.profile.merges() {
                 return;
             }
-            for token in state.running.remove(&key).unwrap_or_default() {
-                self.report(&state, token, false, time);
+            let held: Modifiers = state.down.iter().map(|(_, key)| *key).collect();
+            for (token, pressed) in state.running.remove(&key).unwrap_or_default() {
+                if self.0.profile != Profile::Gnome || pressed.modifiers == held {
+                    self.report(&state, token, false, time);
+                }
             }
             if state.app_down.contains(&key) {
                 state.app_down.retain(|held| *held != key);
                 state.received.push((key, false));
             }
+        }
+    }
+
+    /// The shortcuts that this combination runs.
+    fn runs(&self, state: &State, pressed: Shortcut) -> Vec<u64> {
+        let runs = (state.shortcuts.iter())
+            .filter(|it| !it.is_away && it.keys.contains(&pressed))
+            .map(|it| it.token);
+        match self.0.profile {
+            Profile::Hyprland => runs.collect(),
+            _ => runs.take(1).collect(),
         }
     }
 
@@ -400,9 +428,7 @@ impl Backend for FakeBackend {
         let mut state = desk.state.lock();
         let (mut in_force, mut shown) = (Vec::new(), Vec::new());
         for binding in bindings {
-            let Binding {
-                token, shortcut, ..
-            } = binding;
+            let (token, shortcut) = (binding.token, binding.shortcut);
             if state.refused.contains(&shortcut) {
                 let why = BackendState::Failed("The test does not allow it.".to_owned());
                 let _ = desk.reports.send(Report::State(token, why));
@@ -410,7 +436,13 @@ impl Backend for FakeBackend {
             }
             let assigned = state.assigned.get(&shortcut).cloned();
             let is_told = desk.profile != Profile::Hyprland || assigned.is_some();
-            let keys = assigned.clone().unwrap_or_else(|| vec![shortcut]);
+            // Hyprland knows nothing of the further ones.
+            let also = binding.also.iter().copied();
+            let also = also.filter(|_| desk.profile != Profile::Hyprland);
+            let (missing, also): (Vec<_>, Vec<_>) =
+                also.partition(|keys| state.refused.contains(keys));
+            let all = std::iter::once(shortcut).chain(also).collect();
+            let keys = assigned.clone().unwrap_or(all);
             in_force.push(InForce {
                 token,
                 keys: match is_told && !state.has_foreign_words {
@@ -418,16 +450,23 @@ impl Backend for FakeBackend {
                     false => Keys::Unknown,
                 },
             });
-            // Several keys are no shortcut that could be shown.
             let text = |keys: Vec<Shortcut>| Effective {
-                text: keys
-                    .iter()
-                    .map(Shortcut::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                shortcut: keys.first().copied().filter(|_| keys.len() == 1),
+                text: Some(
+                    (keys.iter().map(Shortcut::to_string))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                keys,
+                missing: Vec::new(),
             };
-            let active = BackendState::Active(assigned.map(text));
+            let active = match assigned {
+                Some(assigned) => BackendState::Active(Some(text(assigned))),
+                None => {
+                    let why = "another program has it".to_owned();
+                    let missing = missing.into_iter().map(|keys| (keys, why.clone()));
+                    active_without(&binding, missing.collect())
+                }
+            };
             let _ = desk.reports.send(Report::State(token, active));
             shown.push(Shown {
                 token,
@@ -465,7 +504,8 @@ impl Drop for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HotkeyState;
+    use crate::{BindingState, HotkeySpec, HotkeyState};
+    use deck_core::shortcut::share_out;
 
     /// What a binding on F13 hears, as signs.
     fn heard(events: &flume::Receiver<crate::HotkeyEvent>) -> String {
@@ -549,5 +589,239 @@ mod tests {
         assert_eq!(heard(&events), "+-");
         desktop.deck(Key::F13, false);
         assert_eq!(heard(&events), "");
+    }
+
+    /// Those that can have more modifiers.
+    const WITH_MORE: [Profile; 4] = [
+        Profile::Kde,
+        Profile::KdeWithoutLift,
+        Profile::Gnome,
+        Profile::X11,
+    ];
+
+    fn keys(text: &str) -> Shortcut {
+        text.parse().unwrap()
+    }
+
+    /// Shortcuts by their keys, which are their ids, and whether they want more modifiers.
+    fn specs(wanted: &[(&str, bool)]) -> Vec<HotkeySpec> {
+        let list: Vec<_> = wanted
+            .iter()
+            .map(|(text, more)| (keys(text), *more))
+            .collect();
+        let specs = wanted.iter().zip(share_out(&list));
+        specs
+            .map(|((text, _), also)| HotkeySpec::new(*text, keys(text), "").with_also(also))
+            .collect()
+    }
+
+    fn start_with(
+        profile: Profile,
+        wanted: &[(&str, bool)],
+    ) -> (
+        FakeDesktop,
+        HotkeyManager,
+        flume::Receiver<crate::HotkeyEvent>,
+    ) {
+        let start = Instant::now();
+        let own = OwnInput::with_clock(move || start.elapsed().as_millis() as u32 + 5_000_000);
+        let desktop = FakeDesktop::new(profile, &own);
+        let manager = desktop.manager();
+        let events = manager.events();
+        assert!(manager.replace_all(specs(wanted)).is_empty());
+        assert!(manager.wait_settled(Duration::from_secs(5)));
+        (desktop, manager, events)
+    }
+
+    /// The ids that were pressed and released.
+    fn named(events: &flume::Receiver<crate::HotkeyEvent>) -> String {
+        let mut all = Vec::new();
+        while let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
+            let sign = match event.state {
+                HotkeyState::Pressed => '+',
+                HotkeyState::Released => '-',
+            };
+            all.push(format!("{sign}{}", event.id));
+        }
+        all.join(" ")
+    }
+
+    const MIXES: [&[Key]; 8] = [
+        &[],
+        &[Key::ControlLeft],
+        &[Key::ShiftLeft],
+        &[Key::AltLeft],
+        &[Key::ControlLeft, Key::ShiftLeft],
+        &[Key::ControlLeft, Key::AltLeft],
+        &[Key::ShiftLeft, Key::AltLeft],
+        &[Key::ControlLeft, Key::ShiftLeft, Key::AltLeft],
+    ];
+
+    #[test]
+    fn a_shortcut_works_with_every_mix_of_modifiers() {
+        for profile in WITH_MORE {
+            let (desktop, _manager, events) = start_with(profile, &[("F13", true)]);
+            for mix in MIXES {
+                mix.iter().for_each(|key| desktop.user(*key, true));
+                desktop.tap(Key::F13);
+                mix.iter().for_each(|key| desktop.user(*key, false));
+                assert_eq!(named(&events), "+F13 -F13", "{profile:?} {mix:?}");
+            }
+            // The app has the modifiers, and never the key.
+            let received = desktop.received();
+            assert_eq!(received.len(), 24, "{profile:?}");
+            assert!(received.iter().all(|(key, _)| *key != Key::F13));
+            // That one belongs to the desktop.
+            desktop.user(Key::MetaLeft, true);
+            desktop.tap(Key::F13);
+            assert_eq!(named(&events), "", "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn without_the_option_only_the_exact_keys_work() {
+        let (desktop, _manager, events) = start_with(Profile::Kde, &[("F13", false)]);
+        desktop.user(Key::ControlLeft, true);
+        desktop.tap(Key::F13);
+        assert_eq!(named(&events), "");
+        assert!(desktop.received().contains(&(Key::F13, true)));
+        // What the option is for as well: the repeats of a key that is held go to the app.
+        desktop.user(Key::ControlLeft, false);
+        desktop.user(Key::F13, true);
+        desktop.user(Key::ControlLeft, true);
+        let before = desktop.received().len();
+        desktop.repeat(Key::F13);
+        assert_eq!(desktop.received()[before..], [(Key::F13, true)]);
+    }
+
+    #[test]
+    fn a_modifier_that_changes_does_not_end_a_hold() {
+        for profile in WITH_MORE {
+            let (desktop, _manager, events) = start_with(profile, &[("F13", true)]);
+            // It comes while the key is held.
+            desktop.user(Key::F13, true);
+            desktop.user(Key::ControlLeft, true);
+            desktop.repeat(Key::F13);
+            desktop.repeat(Key::F13);
+            assert_eq!(named(&events), "+F13", "{profile:?}");
+            desktop.user(Key::F13, false);
+            assert_eq!(named(&events), "-F13", "{profile:?}");
+            // It goes while the key is held.
+            desktop.user(Key::F13, true);
+            desktop.user(Key::ControlLeft, false);
+            desktop.repeat(Key::F13);
+            desktop.user(Key::F13, false);
+            assert_eq!(named(&events), "+F13 -F13", "{profile:?}");
+            let gets_it = desktop.received().iter().any(|(key, _)| *key == Key::F13);
+            assert!(!gets_it, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn gnome_can_lose_a_release_and_the_next_press_ends_the_hold() {
+        let (desktop, _manager, events) = start_with(Profile::Gnome, &[("F13", true)]);
+        desktop.user(Key::F13, true);
+        desktop.user(Key::ControlLeft, true);
+        desktop.user(Key::F13, false);
+        assert_eq!(named(&events), "+F13");
+        desktop.tap(Key::F13);
+        assert_eq!(named(&events), "-F13");
+    }
+
+    #[test]
+    fn an_exact_shortcut_goes_first() {
+        for profile in WITH_MORE {
+            let wanted = [("F13", true), ("Ctrl+F13", false)];
+            let (desktop, _manager, events) = start_with(profile, &wanted);
+            desktop.tap(Key::F13);
+            desktop.user(Key::ControlLeft, true);
+            desktop.tap(Key::F13);
+            desktop.user(Key::ShiftLeft, true);
+            desktop.tap(Key::F13);
+            let expected = "+F13 -F13 +Ctrl+F13 -Ctrl+F13 +F13 -F13";
+            assert_eq!(named(&events), expected, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn two_shortcuts_trade_a_combination_in_one_save() {
+        let before = [("F13", true), ("Ctrl+F13", false)];
+        let (desktop, manager, events) = start_with(Profile::Kde, &before);
+        let run = || {
+            desktop.user(Key::ControlLeft, true);
+            desktop.tap(Key::F13);
+            desktop.user(Key::ControlLeft, false);
+            named(&events)
+        };
+        assert_eq!(run(), "+Ctrl+F13 -Ctrl+F13");
+        // The other one gets different keys, and this one takes over.
+        let mut after = specs(&[("F13", true), ("F14", false)]);
+        after[1].id = "Ctrl+F13".into();
+        assert!(manager.replace_all(after).is_empty());
+        assert!(manager.wait_settled(Duration::from_secs(5)));
+        assert_eq!(run(), "+F13 -F13");
+        assert!(manager.replace_all(specs(&before)).is_empty());
+        assert!(manager.wait_settled(Duration::from_secs(5)));
+        assert_eq!(run(), "+Ctrl+F13 -Ctrl+F13");
+    }
+
+    #[test]
+    fn a_combination_that_the_system_refuses_is_named() {
+        let own = OwnInput::default();
+        let desktop = FakeDesktop::new(Profile::X11, &own);
+        desktop.refuse(keys("Ctrl+F13"));
+        let manager = desktop.manager();
+        assert!(manager.replace_all(specs(&[("F13", true)])).is_empty());
+        assert!(manager.wait_settled(Duration::from_secs(5)));
+        let status = manager.status();
+        let binding = status.binding("F13").unwrap();
+        assert_eq!(binding.state, BindingState::Active);
+        assert_eq!(binding.keys.len(), 7);
+        assert_eq!(binding.missing[0].0, keys("Ctrl+F13"));
+    }
+
+    /// The whole point of a macro on the key that it presses, while a game holds Ctrl.
+    #[test]
+    fn what_the_deck_presses_runs_no_combination() {
+        for profile in WITH_MORE {
+            let (desktop, manager, events) = start_with(profile, &[("F13", true)]);
+            let lifts = matches!(profile, Profile::Kde | Profile::X11);
+            desktop.user(Key::ControlLeft, true);
+            desktop.tap(Key::F13);
+            assert_eq!(named(&events), "+F13 -F13", "{profile:?}");
+            // F13 while the user holds Ctrl.
+            desktop.deck(Key::F13, true);
+            desktop.deck(Key::F13, false);
+            desktop.user(Key::ControlLeft, false);
+            // Ctrl+F13, all of it by the deck.
+            desktop.deck(Key::ControlLeft, true);
+            desktop.deck(Key::F13, true);
+            desktop.deck(Key::F13, false);
+            desktop.deck(Key::ControlLeft, false);
+            assert_eq!(named(&events), "", "{profile:?}");
+            let got = desktop.received().into_iter();
+            let got = got.filter(|it| *it == (Key::F13, true)).count();
+            assert_eq!(got, if lifts { 2 } else { 0 }, "{profile:?}");
+            // Every combination is back.
+            assert_eq!(desktop.away(), 0);
+            for mix in MIXES {
+                mix.iter().for_each(|key| desktop.user(*key, true));
+                desktop.tap(Key::F13);
+                mix.iter().for_each(|key| desktop.user(*key, false));
+                assert_eq!(named(&events), "+F13 -F13", "{profile:?} {mix:?}");
+            }
+            let uses = manager.uses_of(keys("Ctrl+F13"));
+            assert!(uses[0].is_exact, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn switching_the_option_lets_go_of_what_is_held() {
+        let (desktop, manager, events) = start_with(Profile::Kde, &[("F13", true)]);
+        desktop.user(Key::ControlLeft, true);
+        desktop.user(Key::F13, true);
+        assert_eq!(named(&events), "+F13");
+        assert!(manager.replace_all(specs(&[("F13", false)])).is_empty());
+        assert_eq!(named(&events), "-F13");
     }
 }

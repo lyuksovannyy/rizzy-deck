@@ -3,6 +3,11 @@
 //!
 //! Its portal does not tell them, nor when they change, so they are asked for over Hyprland's own
 //! socket. Not run on Hyprland yet.
+//!
+//! Whether a bind ignores the modifiers (`ignore_mods`) is for the user to write there, and Hyprland does
+//! not tell which binds do. So each is taken to run with more modifiers as well: this is only about keys
+//! that the deck presses. With a configuration in Lua the answer does not even name our shortcuts, and
+//! their keys are not known.
 
 use super::layout::Layout;
 use deck_core::injected::{InForce, Keys, OwnInput, Source};
@@ -136,6 +141,7 @@ fn shortcuts_of(bind: &Bind, layout: &Layout) -> Option<Vec<Shortcut>> {
     let has = |bit| bind.modmask & bit != 0;
     let modifiers = Modifiers::new(has(4), has(1), has(8), has(64));
     let keys = keys.into_iter().map(|key| Shortcut::new(modifiers, key));
+    let keys = keys.flat_map(|keys| std::iter::once(keys).chain(keys.with_more_modifiers()));
     Some(keys.collect()).filter(|keys: &Vec<_>| !keys.is_empty())
 }
 
@@ -155,8 +161,13 @@ mod tests {
     fn finds_the_keys_of_our_shortcuts() {
         let binds: Vec<Bind> = serde_json::from_str(BINDS).unwrap();
         let keys = |name: &str| keys_of(&binds, name, &Layout::default());
-        let known = ["F13", "Ctrl+Shift+Meta+A"].map(|keys| keys.parse().unwrap());
-        assert_eq!(keys("app:macros:a"), Keys::Known(known.to_vec()));
+        let [f13, letter] = ["F13", "Ctrl+Shift+Meta+A"].map(|keys| keys.parse().unwrap());
+        let Keys::Known(known) = keys("app:macros:a") else {
+            panic!("they are known");
+        };
+        // The answer does not say whether the bind ignores the modifiers.
+        assert!(known.len() == 9 && known[0] == f13 && known[8] == letter);
+        assert_eq!(known[1..8], f13.with_more_modifiers());
         assert_eq!(keys("app:macros:b"), Keys::Unknown, "it starts a program");
         assert_eq!(keys("app:macros:c"), Keys::Unknown);
     }

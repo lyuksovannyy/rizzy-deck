@@ -90,7 +90,11 @@ impl HotkeyManager {
         let update = self.hub.update(true, |router, backends| {
             // Changed ones go first, so that two bindings can trade their shortcuts.
             let unchanged = |status: &BindingStatus| {
-                (specs.iter()).any(|spec| spec.id == status.id && spec.shortcut == status.shortcut)
+                (specs.iter()).any(|spec| {
+                    spec.id == status.id
+                        && spec.shortcut == status.shortcut
+                        && spec.also == status.also
+                })
             };
             let statuses = router.status();
             let keep = statuses.into_iter().filter(unchanged);

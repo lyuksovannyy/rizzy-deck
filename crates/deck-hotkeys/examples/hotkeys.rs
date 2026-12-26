@@ -6,6 +6,7 @@
 //!   --app-id ID       the app id for the portal
 //!   --desktop-entry   create a hidden desktop entry for the app id if it has none
 //!   --state-dir DIR   where to remember what the desktop has
+//!   --more            also with Ctrl, Shift or Alt held
 //!   --capture         record a shortcut first and register it as "recorded"
 //!   --raw             also print every key and button
 //!   --settings        open the desktop's settings for the shortcuts
@@ -13,8 +14,10 @@
 //!   --forget          remove the shortcuts from the desktop's list at the end
 //! ```
 
+use deck_core::shortcut::{Shortcut, share_out};
 use deck_hotkeys::{
-    BackendKind, CaptureOptions, DesktopEntry, HotkeyConfig, HotkeyManager, HotkeyStatus,
+    BackendKind, CaptureOptions, DesktopEntry, HotkeyConfig, HotkeyManager, HotkeySpec,
+    HotkeyStatus,
 };
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -79,6 +82,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut config = HotkeyConfig::new("dev.rizzydeck.HotkeysExample", "Hotkeys Example");
     let mut shortcuts = Vec::new();
     let (mut capture, mut raw, mut settings, mut forget) = (false, false, false, false);
+    let mut more = false;
     let mut deadline = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -97,6 +101,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     hidden: true,
                 });
             }
+            "--more" => more = true,
             "--capture" => capture = true,
             "--raw" => raw = true,
             "--settings" => settings = true,
@@ -126,10 +131,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             Err(error) => println!("Nothing recorded: {error}"),
         }
     }
-    for (id, shortcut) in &shortcuts {
-        if let Err(error) = manager.register(id, *shortcut, format!("Example {id}")) {
-            println!("{id}: {error}");
-        }
+    let wanted: Vec<_> = (shortcuts.iter().map(|(_, keys)| (*keys, more))).collect();
+    let specs = shortcuts.iter().zip(share_out(&wanted));
+    let specs = specs.map(|((id, shortcut), also)| {
+        HotkeySpec::new(id, *shortcut, format!("Example {id}")).with_also(also)
+    });
+    for (spec, error) in manager.replace_all(specs) {
+        println!("{}: {error}", spec.id);
     }
     if !manager.wait_settled(Duration::from_secs(10)) {
         println!("Some shortcuts are still starting.");
@@ -157,10 +165,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         for change in changes.try_iter() {
-            let keys = change.effective.map(|keys| keys.to_string());
             println!(
-                "changed: {} {:?} {keys:?} {}",
-                change.id, change.state, change.reason
+                "changed: {} {:?} {:?} {}",
+                change.id,
+                change.state,
+                names(&change.keys),
+                change.reason
             );
         }
     }
@@ -183,6 +193,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn names(keys: &[Shortcut]) -> Vec<String> {
+    keys.iter().map(Shortcut::to_string).collect()
+}
+
 fn print_status(status: &HotkeyStatus) {
     for backend in &status.backends {
         let mark = if backend.available { "ok" } else { "--" };
@@ -198,10 +212,13 @@ fn print_status(status: &HotkeyStatus) {
             binding.shortcut,
             binding.state,
             binding.backend,
-            binding.effective.map(|keys| keys.to_string()),
+            names(&binding.keys),
             binding.effective_text,
             binding.consumed,
             binding.reason
         );
+        for (keys, why) in &binding.missing {
+            println!("    not as {keys}: {why}");
+        }
     }
 }

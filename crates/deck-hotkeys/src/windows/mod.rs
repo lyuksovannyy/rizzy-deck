@@ -12,6 +12,9 @@
 //! - `RegisterHotKey` does not tell the two Enter keys apart: a shortcut with the main one also
 //!   fires for the one on the numpad and keeps it from other programs. One with the numpad's own
 //!   Enter is therefore left to the hook. If both are bound, each key runs its own.
+//! - Each further combination of a shortcut ([`Binding::also`]) is registered as a hotkey of its own with
+//!   the same token, so that all of them are held and lifted as one. One that another program has is left
+//!   out. If that is the shortcut's own, the hooks serve all of them.
 //! - Input that the deck simulates is no input of the user ([`deck_core::injected`]): the hooks skip
 //!   what has its mark, which `RegisterHotKey` does not show. It would also keep the key from the
 //!   focused program. So the shortcut is given back for the moment of the press ([`HotkeyGate`]) and
@@ -24,7 +27,7 @@
 use crate::held::Reading;
 use crate::hub::{Backend, Hub, Observe};
 use crate::matcher::Matcher;
-use crate::router::{BackendState, Binding};
+use crate::router::{BackendState, Binding, active_without};
 use crate::types::{BackendStatus, is_observed_only};
 use crate::{BackendKind, HotkeyConfig, HotkeyError, INJECTED_MARKER};
 use deck_core::injected::{Gate, InForce, KeyEffect, Keys, Lift, Lifted, Source};
@@ -33,7 +36,7 @@ use deck_core::platform::PlatformError;
 use deck_core::shortcut::{Shortcut, Trigger};
 use flume::{Receiver, Sender};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ptr::null_mut;
 use std::sync::{Arc, Weak};
@@ -291,15 +294,18 @@ struct Hotkey {
 }
 
 impl Hotkey {
-    fn register(id: i32, binding: &Binding) -> Result<Self, String> {
-        let key = binding.shortcut.key();
+    /// `shortcut` is one of the combinations of the binding with this token.
+    fn register(id: i32, token: u64, shortcut: Shortcut) -> Result<Self, Refused> {
+        let key = shortcut.key();
         let Some((key, vk)) = key.and_then(|key| Some((key, vk_of(key)?))) else {
-            return Err("Windows has no code for this key.".to_owned());
+            return Err(Refused::Other(
+                "Windows has no code for this key.".to_owned(),
+            ));
         };
         let mut hotkey = Self {
             id,
-            token: binding.token,
-            shortcut: binding.shortcut,
+            token,
+            shortcut,
             key,
             vk,
             is_away: true,
@@ -309,7 +315,7 @@ impl Hotkey {
     }
 
     /// Asks Windows for it.
-    fn take(&mut self) -> Result<(), String> {
+    fn take(&mut self) -> Result<(), Refused> {
         let modifiers = [
             (Modifiers::CTRL, MOD_CONTROL),
             (Modifiers::ALT, MOD_ALT),
@@ -324,9 +330,9 @@ impl Hotkey {
             let error = io::Error::last_os_error();
             let taken = ERROR_HOTKEY_ALREADY_REGISTERED as i32;
             return Err(if error.raw_os_error() == Some(taken) {
-                "Another program or Windows itself already has this shortcut.".to_owned()
+                Refused::Taken
             } else {
-                format!("Windows refused it: {error}.")
+                Refused::Other(format!("Windows refused it: {error}."))
             });
         }
         self.is_away = false;
@@ -344,6 +350,36 @@ impl Hotkey {
 impl Drop for Hotkey {
     fn drop(&mut self) {
         self.give_back();
+    }
+}
+
+/// Why Windows did not register a shortcut.
+enum Refused {
+    Taken,
+    /// A sentence for the user.
+    Other(String),
+}
+
+impl Refused {
+    /// For the shortcut's own keys.
+    fn sentence(self) -> String {
+        match self {
+            Self::Taken => {
+                "Another program or Windows itself already has this shortcut.".to_owned()
+            }
+            Self::Other(why) => why,
+        }
+    }
+
+    /// For one of its further combinations, as the end of a sentence.
+    fn reason(self) -> String {
+        match self {
+            Self::Taken => "another program or Windows itself has it".to_owned(),
+            Self::Other(why) => {
+                log::info!("a combination is left out: {why}");
+                "Windows refused it".to_owned()
+            }
+        }
     }
 }
 
@@ -446,6 +482,10 @@ struct State {
     orders: Receiver<Order>,
     is_stopped: bool,
     hotkeys: Vec<Hotkey>,
+    /// What the hotkeys are for.
+    registered: Vec<Binding>,
+    /// The further combinations that Windows did not give, by token.
+    missing: BTreeMap<u64, Vec<(Shortcut, String)>>,
     next_id: i32,
     /// The registered shortcuts that are down.
     held: Vec<HeldKey>,
@@ -576,6 +616,8 @@ impl State {
             orders,
             is_stopped: false,
             hotkeys: Vec::new(),
+            registered: Vec::new(),
+            missing: BTreeMap::new(),
             next_id: 0,
             held: Vec::new(),
             held_before: Vec::new(),
@@ -620,7 +662,8 @@ impl State {
                 }
                 Order::Restore(tokens) => self.restore(&tokens),
                 Order::Bind(_, bindings) => {
-                    let list = bindings.iter().map(|it| (it.shortcut, it.token));
+                    let list =
+                        (bindings.iter()).flat_map(|it| it.all_keys().map(|keys| (keys, it.token)));
                     self.matcher.set_bindings(list);
                     self.watched = bindings;
                     let state = match self.update_hooks() {
@@ -646,8 +689,8 @@ impl State {
         (self.hub.own_input()).set_in_force(Source::WindowsHotkey, Vec::new());
         let fail = |kind, token| (self.hub).report(kind, token, BackendState::Failed(why.clone()));
         self.hub.cannot_observe(BackendKind::WindowsHook, &why);
-        for hotkey in &self.hotkeys {
-            fail(BackendKind::WindowsHotkey, hotkey.token);
+        for binding in &self.registered {
+            fail(BackendKind::WindowsHotkey, binding.token);
         }
         for binding in &self.watched {
             fail(BackendKind::WindowsHook, binding.token);
@@ -674,23 +717,39 @@ impl State {
             .retain(|held| bindings.iter().any(|it| it.token == held.token));
         self.held_before
             .retain(|(token, _)| bindings.iter().any(|it| it.token == *token));
+        self.missing
+            .retain(|token, _| bindings.iter().any(|it| it.token == *token));
+        self.registered = bindings.to_vec();
         let mut reports = Vec::new();
         for binding in bindings {
             if self.hotkeys.iter().any(|it| it.token == binding.token) {
                 continue;
             }
-            // Programs may use the ids up to 0xBFFF.
-            self.next_id = self.next_id % 0xbfff + 1;
-            let state = match Hotkey::register(self.next_id, binding) {
-                Ok(hotkey) => {
-                    if is_down(hotkey.vk) {
-                        self.held_before.push((hotkey.token, hotkey.vk));
+            let mut state = None;
+            let mut missing = Vec::new();
+            for keys in binding.all_keys() {
+                // Programs may use the ids up to 0xBFFF.
+                self.next_id = self.next_id % 0xbfff + 1;
+                match Hotkey::register(self.next_id, binding.token, keys) {
+                    Ok(hotkey) => {
+                        let held = (hotkey.token, hotkey.vk);
+                        if is_down(hotkey.vk) && !self.held_before.contains(&held) {
+                            self.held_before.push(held);
+                        }
+                        self.hotkeys.push(hotkey);
                     }
-                    self.hotkeys.push(hotkey);
-                    BackendState::Active(None)
+                    Err(why) if keys == binding.shortcut => {
+                        // The hook gets the binding, with all its combinations.
+                        state = Some(BackendState::Failed(why.sentence()));
+                        break;
+                    }
+                    Err(why) => missing.push((keys, why.reason())),
                 }
-                Err(why) => BackendState::Failed(why),
-            };
+            }
+            let state = state.unwrap_or_else(|| {
+                self.missing.insert(binding.token, missing.clone());
+                active_without(binding, missing)
+            });
             reports.push((binding.token, state));
         }
         self.say_what_is_in_force();
@@ -702,16 +761,24 @@ impl State {
     }
 
     fn say_what_is_in_force(&self) {
-        let hotkeys = self.hotkeys.iter().map(|hotkey| InForce {
-            token: hotkey.token,
-            keys: Keys::Known(same_for_windows(hotkey.shortcut)),
-        });
-        (self.hub.own_input()).set_in_force(Source::WindowsHotkey, hotkeys.collect());
+        let mut keys: BTreeMap<u64, Vec<Shortcut>> = BTreeMap::new();
+        for hotkey in &self.hotkeys {
+            let keys = keys.entry(hotkey.token).or_default();
+            keys.extend(same_for_windows(hotkey.shortcut));
+        }
+        let known = |(token, keys)| InForce {
+            token,
+            keys: Keys::Known(keys),
+        };
+        let hotkeys = keys.into_iter().map(known).collect();
+        (self.hub.own_input()).set_in_force(Source::WindowsHotkey, hotkeys);
     }
 
     /// Registers shortcuts again that were given back.
     fn restore(&mut self, tokens: &[u64]) {
         let mut lost = Vec::new();
+        let mut partly = BTreeSet::new();
+        let (registered, missing) = (&self.registered, &mut self.missing);
         self.hotkeys.retain_mut(|hotkey| {
             if !hotkey.is_away || !tokens.contains(&hotkey.token) {
                 return true;
@@ -719,21 +786,38 @@ impl State {
             match hotkey.take() {
                 Ok(()) => true,
                 Err(why) => {
-                    log::warn!("{} did not come back: {why}", hotkey.shortcut);
-                    lost.push((hotkey.token, why));
+                    log::warn!("{} did not come back", hotkey.shortcut);
+                    let is_own =
+                        |it: &Binding| it.token == hotkey.token && it.shortcut == hotkey.shortcut;
+                    if registered.iter().any(is_own) {
+                        lost.push((hotkey.token, why.sentence()));
+                    } else {
+                        let missing = missing.entry(hotkey.token).or_default();
+                        missing.push((hotkey.shortcut, why.reason()));
+                        partly.insert(hotkey.token);
+                    }
                     false
                 }
             }
         });
-        if lost.is_empty() {
+        if lost.is_empty() && partly.is_empty() {
             return;
         }
+        // Without its own keys, none of a shortcut's other combinations stays.
+        self.hotkeys
+            .retain(|hotkey| !lost.iter().any(|(token, _)| *token == hotkey.token));
+        partly.retain(|token| !lost.iter().any(|(gone, _)| gone == token));
         self.held
             .retain(|held| !lost.iter().any(|(token, _)| *token == held.token));
         self.say_what_is_in_force();
         for (token, why) in lost {
             let state = BackendState::Failed(why);
             (self.hub).report(BackendKind::WindowsHotkey, token, state);
+        }
+        for binding in (self.registered.iter()).filter(|it| partly.contains(&it.token)) {
+            let missing = self.missing.get(&binding.token).cloned();
+            let state = active_without(binding, missing.unwrap_or_default());
+            (self.hub).report(BackendKind::WindowsHotkey, binding.token, state);
         }
         let _ = self.update_hooks();
     }
@@ -1100,6 +1184,26 @@ mod tests {
         state.say_what_is_in_force();
         let tokens = state.hotkeys.iter().map(|it| it.token).collect();
         (state, tokens, events)
+    }
+
+    /// The keys of a binding, which all have the same token.
+    #[test]
+    fn all_combinations_of_a_shortcut_are_one_for_the_decks_own_keys() {
+        let (mut state, tokens, _) = state(&["F13", "F14"]);
+        let own = &state.hotkeys[0];
+        let more = Hotkey {
+            id: 9,
+            token: own.token,
+            shortcut: "Ctrl+F13".parse().unwrap(),
+            key: own.key,
+            vk: own.vk,
+            is_away: true,
+        };
+        state.hotkeys.push(more);
+        state.say_what_is_in_force();
+        let keys = state.hub.own_input().keys_of(tokens[0]);
+        let expected = ["F13", "Ctrl+F13"].map(|keys| keys.parse().unwrap());
+        assert_eq!(keys, Some(Keys::Known(expected.to_vec())));
     }
 
     fn marked(vk: u32, flags: u32) -> KBDLLHOOKSTRUCT {
