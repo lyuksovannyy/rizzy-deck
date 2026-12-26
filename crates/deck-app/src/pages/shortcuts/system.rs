@@ -192,10 +192,11 @@ fn part(backend: &BackendStatus, is_waiting: bool) -> Part {
             BackendKind::Portal if is_waiting => State::Waiting,
             _ => State::On,
         },
-        text: if backend.available {
-            text.into()
-        } else {
-            format!("{text} {}", backend.message)
+        text: match backend.backend {
+            _ if backend.available => text.into(),
+            // What the desktop does with shortcuts is not true of one that cannot take any.
+            BackendKind::Portal => backend.message.clone(),
+            _ => format!("{text} {}", backend.message),
         },
         remedy: match remedy {
             // Nothing is listed there without the portal.
@@ -262,6 +263,7 @@ mod tests {
         let found = explain(&status);
         assert!(found.urgent && found.broken);
         assert_eq!(found.parts[0].remedy, None, "there is nothing to open");
+        assert_eq!(found.parts[0].text, "Why.", "not what other desktops do");
     }
 
     #[test]
