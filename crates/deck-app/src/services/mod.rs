@@ -11,7 +11,7 @@
 //!    into,
 //! 2. [`Soundboard`], whose player is a source of the mixer, then [`Audio`] and [`Routes`],
 //! 3. [`Media`]: the screens, and Discord if [`ExperimentalSettings`] say so, then [`Recorder`], then
-//!    [`VirtualCamera`],
+//!    [`VirtualCamera`]. [`Playback`] has nothing to start,
 //! 4. [`Input`], then [`Macros`], which press keys through it,
 //! 5. [`Clipboard`], which pastes through [`Input`], too,
 //! 6. [`Ai`] and [`Extensions`], then [`Radial`],
@@ -39,6 +39,7 @@ mod macros;
 mod media;
 mod notify;
 mod overview;
+mod playback;
 pub mod radial;
 mod rates;
 mod recorder;
@@ -85,6 +86,9 @@ pub use media::{
 };
 pub use notify::{Level, Notice, Notifier};
 pub use overview::{Condition, ServiceReport};
+pub use playback::{
+    MediaMaker, Playback, PlaybackError, PlaybackSettings, PlaybackSystem, SilentOutput,
+};
 pub use radial::Radial;
 pub use recorder::{Recorder, ffmpeg_command, is_matched, split_source};
 pub use routes::{RouteError, RouteHealth, RouteInfo, RouteMeters, Routes};
@@ -187,6 +191,8 @@ pub struct Services {
     pub media: Media,
     /// Scenes and recordings.
     pub recorder: Recorder,
+    /// Playing recordings.
+    pub playback: Playback,
     /// The virtual camera.
     pub camera: VirtualCamera,
     /// Simulated keys, the focused window, the clipboard.
@@ -283,6 +289,7 @@ impl Services {
             audio,
             routes,
             recorder,
+            playback: Playback::default(),
             extensions,
             finder,
             paths,
@@ -316,7 +323,7 @@ impl Services {
     /// Starts the back ends in the background and returns at once. Call it after every page was
     /// [installed](crate::pages::Page::install), so that the shortcuts they own are there when the
     /// desktop is told of them. Only the first call does something.
-    pub fn start(&self, backends: Backends) {
+    pub fn start(&self, mut backends: Backends) {
         let (done, running) = flume::bounded::<()>(0);
         {
             let mut starting = lock(&self.starting);
@@ -327,6 +334,10 @@ impl Services {
             *starting = Some(running);
         }
         register_microphone(self);
+        // Nothing is opened before a recording is watched, so there is nothing to wait for.
+        if let Some(system) = backends.playback.take() {
+            self.playback.set(system);
+        }
         if self.settings.get::<ExperimentalSettings>().discord {
             self.media.discord().offer();
             self.register_section::<deck_sunbird::SunbirdSettings>();
@@ -350,6 +361,7 @@ impl Services {
             discord,
             plugin,
             recorder,
+            playback: _,
             camera,
             input,
             windows,
@@ -608,6 +620,7 @@ fn register_sections(settings: &SettingsStore, defaults: &SettingsStore) {
         store.register::<deck_soundboard::SoundboardSettings>();
         store.register::<CaptureSettings>();
         store.register::<deck_recorder::RecorderSettings>();
+        store.register::<PlaybackSettings>();
         store.register::<CameraSettings>();
         store.register::<InputSettings>();
         store.register::<ClipboardSettings>();
