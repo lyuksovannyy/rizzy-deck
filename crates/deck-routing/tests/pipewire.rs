@@ -1090,18 +1090,85 @@ fn private_a_route_goes_to_another_output() {
     near(hear(), [0.0, 0.5]);
 
     drop(game);
-    stage.wait_for("out", waiting);
-    let _game = stage.game();
+    stage.wait_for("out", waiting.clone());
+    let game = stage.game();
     stage.wait_for("out", RouteState::Active);
     near(hear(), [0.0, 0.5]);
 
     out.keep_audible = true;
     stage.set(vec![out.clone()]);
     near(hear(), [0.5, 0.5]);
+
+    // Changed while the application does not run. The session manager still remembers the bus.
+    out.keep_audible = false;
+    stage.set(vec![out.clone()]);
+    near(hear(), [0.0, 0.5]);
+    drop(game);
+    stage.wait_for("out", waiting);
+    out.keep_audible = true;
+    stage.set(vec![out]);
+    let _game = stage.game();
+    stage.wait_for("out", RouteState::Active);
+    near(hear(), [0.5, 0.5]);
     stage.set(Vec::new());
     near(hear(), [0.5, 0.0]);
     stage.end();
     assert_eq!(devices_named("rizzy_test_route_out"), [""; 0]);
+}
+
+/// The last output is unplugged. What the computer plays has to go somewhere, and that must not be
+/// the call.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_nothing_else_gets_into_a_call_without_an_output() {
+    let stage = Stage::new("rizzy-test-route-unplug");
+    let _game = stage.game();
+    let voice = stage.dir.path().join("voice");
+    let browser = Stream::new("--playback", "Browser", None, &voice);
+    let call = stage.call("call");
+    let to_call = RouteDestination::App {
+        app: app("Call"),
+        keep_microphone: false,
+    };
+    stage.set(vec![route("game", plays("Game"), to_call)]);
+    stage.wait_for("game", RouteState::Active);
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.5);
+    assert_tone(&sound, VOICE, 0.0);
+
+    for output in &stage.hardware[..2] {
+        stage.backend.remove_device(output).unwrap();
+    }
+    let silence = "rizzy_test_route_unplug.silence";
+    eventually("the silence as the default", || {
+        (stage.backend.graph().defaults.sink.as_deref() == Some(silence)).then_some(())
+    });
+    let sound = call.hears();
+    assert_tone(&sound, GAME, 0.5);
+    assert_tone(&sound, VOICE, 0.0);
+    let node = browser.node(stage.backend.as_ref());
+    assert_eq!(names_of(&stage.backend.graph(), node.id), [silence]);
+    // It is not only so at the end: nothing of it was heard in between.
+    let bytes = std::fs::read(&call.file).unwrap();
+    let left = bytes.as_chunks::<8>().0.iter();
+    let left: Vec<f32> = left
+        .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+        .collect();
+    let since_the_route = &left[left.len() - (RATE * 2.4) as usize..];
+    for (i, part) in since_the_route.chunks_exact(4_800).enumerate() {
+        assert!(tone(part, VOICE) < 0.01, "part {i}: {}", tone(part, VOICE));
+    }
+
+    // A new output is chosen again.
+    let again = speakers(stage.backend.as_ref());
+    eventually("the new output", || {
+        let on = names_of(&stage.backend.graph(), node.id);
+        (on == ["test.speakers"]).then_some(())
+    });
+    drop((call, browser));
+    stage.backend.remove_device(&again).unwrap();
+    stage.end();
+    assert_eq!(devices_named("rizzy_test_route_unplug"), [""; 0]);
 }
 
 /// A virtual microphone that applications choose, fed by an input device and by what an output
@@ -1177,9 +1244,9 @@ fn private_a_route_ends_with_the_next_start_after_a_crash() {
         .output()
         .unwrap();
     let namespace = "rizzy_test_route_crash";
-    // The bus and the virtual microphone.
+    // The silence, the bus and the virtual microphone.
     let left = devices_named(namespace);
-    assert_eq!(left.len(), 2, "{left:?} {output:?}");
+    assert_eq!(left.len(), 3, "{left:?} {output:?}");
     // The links are PipeWire's own, so the sound goes on without the program.
     let sound = call.hears();
     assert_tone(&sound, GAME, 0.5);

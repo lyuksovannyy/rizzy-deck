@@ -327,8 +327,13 @@ fn routes_in_a_circle_are_refused() {
         Err(RoutingError::Feedback(text)) => text,
         other => panic!("{other:?}"),
     };
-    assert!(refused(&back).contains("speakers"), "{}", refused(&back));
-    assert!(refused(&own).contains("itself"));
+    // It says what would be heard, by which way, and how to get out of it.
+    let text = "this would howl: headphones \u{2192} speakers \u{2192} headphones. Choose another \
+                output, or switch off the route \u{201c}Sound of speakers to headphones\u{201d}";
+    assert_eq!(refused(&back), text);
+    let text = "this would send the sound of the default output (speakers) back to itself and \
+                howl. Choose another output";
+    assert_eq!(refused(&own), text);
     // Whoever puts it into the settings all the same.
     let errors = reconfigure(&router, |c| c.routes.push(back.clone()));
     assert!(
@@ -352,11 +357,13 @@ fn circles_through_the_mixer_and_filters_are_found() {
     };
     let path = |from: MixerEnd, to: MixerEnd| MixerPath { from, to };
     let mix = || MixerEnd::Sound(DeckSound::Stream);
+    let music = || MixerEnd::Sound(DeckSound::Channel("music".into()));
     let sink = |name: &str| MixerEnd::Device(name.into(), Direction::Playback);
     let config = RoutingConfig {
         stream_device: true,
         mixer_paths: vec![
-            path(sink("test.channel.music"), mix()),
+            path(sink("test.channel.music"), music()),
+            path(music(), mix()),
             path(mix(), sink("test.stream")),
         ],
         ..RoutingConfig::default()
@@ -365,10 +372,15 @@ fn circles_through_the_mixer_and_filters_are_found() {
     let sound = |sound| RouteSource::Deck { sound };
     let into_music = RouteDestination::Output { device: channel };
     let looped = AudioRoute::new("1", sound(DeckSound::Stream), into_music.clone());
-    assert!(matches!(
-        router.check_route(&looped),
-        Err(RoutingError::Feedback(_))
-    ));
+    let Err(RoutingError::Feedback(text)) = router.check_route(&looped) else {
+        panic!("it is a loop");
+    };
+    // By the names that people know, not by ids.
+    assert_eq!(
+        text,
+        "this would howl: Stream mix \u{2192} Music channel \u{2192} Stream mix. Choose another \
+         output, or take the Music channel out of the stream mix"
+    );
     let fine = AudioRoute::new("1", sound(DeckSound::Microphone), into_music);
     assert!(router.check_route(&fine).is_ok());
 
@@ -533,15 +545,251 @@ fn routes_without_links_are_carried() {
         name: "mic".into(),
         side: Direction::Recording,
     };
-    assert_eq!(job.inputs[..1], [microphone]);
+    // It is not for the volume and the mute of the route.
+    assert_eq!(job.inputs, [CarryInput::Program("game".into())]);
+    assert_eq!(job.besides, [microphone]);
     assert!(job.output.starts_with("CABLE Input"));
     assert_eq!(
         after(&fake, "CABLE Output (VB-Audio Virtual Cable)"),
         set(&["Call"])
     );
 
+    // Two routes into one application share its cable, and the microphone is in it once.
+    fake.add("Music", NodeClass::PlaybackStream);
+    let second = AudioRoute::new("2", plays("Music"), to_app("Call", true));
+    assert_eq!(reconfigure(&router, |c| c.routes.push(second)), []);
+    let jobs = router.carry_jobs();
+    assert_eq!(jobs[0].output, jobs[1].output);
+    assert_eq!((jobs[0].besides.len(), jobs[1].besides.len()), (1, 0));
+    assert_eq!(reconfigure(&router, |c| c.routes[0].enabled = false), []);
+    assert_eq!(router.carry_jobs()[0].besides.len(), 1);
+
     assert_eq!(reconfigure(&router, |c| c.routes.clear()), []);
     eventually(|| after(&fake, "mic") == set(&["Call"]));
+}
+
+/// Windows: a channel that is not there has no sound.
+#[test]
+fn a_channel_that_is_off_is_not_carried() {
+    let fake = Fake::with(Capabilities::none());
+    fake.add("headphones", NodeClass::Sink);
+    fake.add("cable", NodeClass::Sink);
+    let source = RouteSource::Deck {
+        sound: DeckSound::Channel("music".into()),
+    };
+    let mut config = with(vec![AudioRoute::new("1", source, to_output("headphones"))]);
+    config.channels.retain(|channel| channel.id == "music");
+    config.channels[0].device = Some("cable".into());
+    config.microphone_device = false;
+    config.stream_device = false;
+    let router = start(&fake, config);
+    assert_eq!(state(&router, "1"), RouteState::Active);
+    assert_eq!(router.carry_jobs().len(), 1);
+    reconfigure(&router, |c| c.channels[0].enabled = false);
+    let RouteState::Failed(error) = state(&router, "1") else {
+        panic!("{:?}", state(&router, "1"));
+    };
+    assert!(error.to_string().contains("Music"), "{error}");
+    assert!(router.carry_jobs().is_empty());
+    reconfigure(&router, |c| c.channels.clear());
+    assert!(matches!(state(&router, "1"), RouteState::Failed(_)));
+}
+
+/// Windows: the desktop is what the other programs play, wherever that is.
+#[test]
+fn the_sound_of_programs_is_not_that_of_an_output() {
+    let fake = Fake::new();
+    fake.add("Call", NodeClass::PlaybackStream);
+    fake.add("Call", NodeClass::RecordingStream);
+    let mix = || MixerEnd::Sound(DeckSound::Stream);
+    let config = RoutingConfig {
+        mixer_paths: vec![MixerPath {
+            from: MixerEnd::Programs,
+            to: mix(),
+        }],
+        ..RoutingConfig::default()
+    };
+    let router = start(&fake, config);
+    let stream = || RouteSource::Deck {
+        sound: DeckSound::Stream,
+    };
+    let to_default = RouteDestination::Output {
+        device: device(None),
+    };
+    let route = AudioRoute::new("1", stream(), to_default);
+    assert_eq!(router.check_route(&route).unwrap().warning, None);
+    // The others in a call are in it all the same.
+    let call = AudioRoute::new("1", stream(), to_app("Call", true));
+    let warning = router.check_route(&call).unwrap().warning.unwrap();
+    assert!(warning.contains("others hear themselves"), "{warning}");
+}
+
+/// Discord, whose streams are not called Discord, and not even alike.
+#[test]
+fn an_application_is_followed_by_its_program() {
+    let fake = Fake::new();
+    let add = |name: &str, class| {
+        let id = fake.add(name, class);
+        fake.change(|g| {
+            let app = &mut g.nodes.get_mut(&id).unwrap().app;
+            (app.name, app.binary) = (name.to_owned(), "Discord".to_owned());
+        });
+        id
+    };
+    add("discord", NodeClass::PlaybackStream);
+    add("Chromium", NodeClass::PlaybackStream);
+    fake.add("Game", NodeClass::PlaybackStream);
+    fake.add("headphones", NodeClass::Sink);
+    let discord = AppRef {
+        name: "Discord".into(),
+        binary: "discord".into(),
+    };
+    let of_all = RouteSource::App {
+        app: discord.clone(),
+        title: None,
+    };
+    let into = RouteDestination::App {
+        app: discord,
+        keep_microphone: false,
+    };
+    let itself = AudioRoute::new("3", of_all.clone(), into.clone());
+    let router = start(
+        &fake,
+        with(vec![
+            AudioRoute::new("1", of_all, to_output("headphones")),
+            AudioRoute::new("2", plays("Game"), into),
+        ]),
+    );
+    for name in ["discord", "Chromium"] {
+        assert!(after(&fake, name).contains("test.route.1"), "{name}");
+    }
+    assert_eq!(
+        state(&router, "2"),
+        RouteState::Waiting("Discord to record".into())
+    );
+    add("WEBRTC VoiceEngine", NodeClass::RecordingStream);
+    eventually(|| state(&router, "2") == RouteState::Active);
+    let Err(RoutingError::Feedback(text)) = router.check_route(&itself) else {
+        panic!("it would hear itself");
+    };
+    assert!(text.starts_with("Discord would hear itself"), "{text}");
+}
+
+/// The session manager puts a stream where it was the last time.
+fn restore(fake: &Fake, stream: NodeId, device: &str) {
+    let device = fake.live.get().node_by_name(device).unwrap().id;
+    fake.move_stream(stream, Some(device)).unwrap();
+}
+
+#[test]
+fn a_restarted_application_is_heard_where_the_route_says_now() {
+    let fake = Fake::new();
+    fake.add("headphones", NodeClass::Sink);
+    let mut route = AudioRoute::new("1", plays("Game"), to_output("headphones"));
+    route.keep_audible = false;
+    let router = start(&fake, with(vec![route.clone()]));
+    let game = fake.add("Game", NodeClass::PlaybackStream);
+    eventually(|| fake.device_of(game) == ["test.route.1"]);
+    fake.change(|g| remove_node(g, game));
+    eventually(|| waits(&router, "1"));
+
+    route.keep_audible = true;
+    assert_eq!(reconfigure(&router, |c| c.routes = vec![route.clone()]), []);
+    let game = fake.add("Game", NodeClass::PlaybackStream);
+    restore(&fake, game, "test.route.1");
+    eventually(|| after(&fake, "Game") == set(&["speakers", "test.route.1"]));
+    assert_eq!(fake.live.get().node(game).unwrap().target, None);
+    assert_eq!(state(&router, "1"), RouteState::Active);
+
+    // Neither does another application belong there.
+    let other = fake.add("Browser", NodeClass::PlaybackStream);
+    restore(&fake, other, "test.route.1");
+    eventually(|| after(&fake, "Browser") == set(&["speakers"]));
+
+    // One that insists is not fought forever.
+    for _ in 0..5 {
+        restore(&fake, other, "test.route.1");
+        router.reconcile();
+    }
+    assert_eq!(fake.device_of(other), ["test.route.1"]);
+}
+
+#[test]
+fn a_restarted_call_does_not_keep_a_microphone_without_sound() {
+    let fake = Fake::new();
+    let call = fake.add("Call", NodeClass::RecordingStream);
+    fake.add("Game", NodeClass::PlaybackStream);
+    let route = AudioRoute::new("1", plays("Game"), to_app("Call", false));
+    let radio = AudioRoute::new("2", plays("Game"), to_microphone("Radio"));
+    let router = start(&fake, with(vec![route, radio]));
+    assert_eq!(fake.device_of(call), ["test.input.for_call"]);
+    fake.change(|g| {
+        for name in ["Game", "Call"] {
+            let id = g.node_by_name(name).unwrap().id;
+            remove_node(g, id);
+        }
+    });
+    eventually(|| waits(&router, "1"));
+    // The game is not there, so the call is to hear the user.
+    let call = fake.add("Call", NodeClass::RecordingStream);
+    restore(&fake, call, "test.input.for_call");
+    eventually(|| fake.device_of(call) == ["mic"]);
+    // A microphone with a name of its own is for everybody who chooses it.
+    let other = fake.add("Recorder", NodeClass::RecordingStream);
+    restore(&fake, other, "test.input.radio");
+    router.reconcile();
+    assert_eq!(fake.device_of(other), ["test.input.radio"]);
+}
+
+#[test]
+fn the_silence_takes_what_has_no_output() {
+    let fake = Fake::new();
+    fake.add("Game", NodeClass::PlaybackStream);
+    let to_default = RouteDestination::Output {
+        device: device(None),
+    };
+    let stream = RouteSource::Input {
+        device: device(None),
+    };
+    let route = AudioRoute::new("1", plays("Game"), to_microphone("Radio"));
+    let router = start(
+        &fake,
+        with(vec![route, AudioRoute::new("2", stream, to_default)]),
+    );
+    let devices = router.devices();
+    let priority = |device: &DeckDevice| devices[device].spec.priority;
+    let silence = priority(&DeckDevice::Silence);
+    for device in devices.keys().filter(|d| **d != DeckDevice::Silence) {
+        assert!(priority(device) < silence, "{device:?}");
+    }
+    assert_eq!(state(&router, "2"), RouteState::Active);
+    // The last output is unplugged, and the system takes what is left. That is not an output.
+    fake.change(|g| {
+        let speakers = g.node_by_name("speakers").unwrap().id;
+        remove_node(g, speakers);
+        g.defaults.sink = Some("test.silence".into());
+    });
+    let waiting = RouteState::Waiting("an output to be connected".into());
+    eventually(|| state(&router, "2") == waiting);
+    assert_eq!(reconfigure(&router, |c| c.routes.clear()), []);
+    assert!(!router.devices().contains_key(&DeckDevice::Silence));
+}
+
+#[test]
+fn no_route_is_made_without_the_silence() {
+    let fake = Fake::new();
+    fake.add("headphones", NodeClass::Sink);
+    let router = start(&fake, with(Vec::new()));
+    let error = RoutingError::Invalid("no room".into());
+    fake.failures.lock().push(error.clone());
+    let route = AudioRoute::new("1", output(None), to_output("headphones"));
+    let errors = reconfigure(&router, |c| c.routes.push(route));
+    assert_eq!(errors, std::slice::from_ref(&error));
+    assert_eq!(state(&router, "1"), RouteState::Failed(error));
+    let is_bus = |device: &DeckDevice| matches!(device, DeckDevice::Route(_));
+    assert!(!router.devices().keys().any(is_bus));
+    assert_eq!(reconfigure(&router, |_| {}), []);
+    assert_eq!(state(&router, "1"), RouteState::Active);
 }
 
 /// macOS: the output of the route is a tap.

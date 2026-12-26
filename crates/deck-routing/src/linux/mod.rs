@@ -487,7 +487,7 @@ fn node_properties(spec: &DeviceSpec, owner: &OwnerTag) -> String {
         "node.virtual": true,
         "object.linger": true,
         // Lower than any hardware, and than the fallback of an empty session.
-        "priority.session": 1,
+        "priority.session": spec.priority,
         "priority.driver": 1,
         // Someone turning down a channel in the system's mixer expects to hear less of it.
         "monitor.channel-volumes": true,

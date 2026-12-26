@@ -644,7 +644,7 @@ impl Inner {
             specs.retain(|(device, _)| *device != DeckDevice::MicrophoneFeed);
         }
         specs.retain(|(device, _)| has_device(device, config, &capabilities));
-        let unwanted: Vec<_> = state
+        let mut unwanted: Vec<_> = state
             .devices
             .iter()
             .filter(|(device, existing)| {
@@ -654,6 +654,7 @@ impl Inner {
             })
             .map(|(device, existing)| (device.clone(), existing.clone()))
             .collect();
+        unwanted.sort_by_key(|(device, _)| *device == DeckDevice::Silence);
         for (device, existing) in unwanted {
             if self.is_stopping() {
                 return false;
@@ -709,6 +710,13 @@ impl Inner {
                     });
             if exists {
                 state.failed.remove(&key);
+                continue;
+            }
+            // Without it a bus could become the default output.
+            let is_early = matches!(device, DeckDevice::Route(_))
+                && names.contains(&DeckDevice::Silence)
+                && !state.devices.contains_key(&DeckDevice::Silence);
+            if is_early {
                 continue;
             }
             let paused = state.devices_paused.is_some_and(|at| at > Instant::now());
@@ -971,6 +979,7 @@ impl Inner {
         // The session manager can only connect a moved stream to ports that no copy has taken, and
         // the links of a move are not to be taken for those of a copy.
         self.undo_copies(&graph, &copies, state, errors);
+        self.send_strays_away(&graph, &forced, state);
         self.undo_route_links(&graph, &planned, state, errors);
         self.sync_route_levels(&graph, &planned, state);
         let finished = self.sync_moves(&forced, &moves, config, state, errors)
@@ -1157,7 +1166,12 @@ impl Inner {
                     }
                     known
                 }
-                None => Moved::new(device, stream.target.clone(), None),
+                None => {
+                    // An earlier run or route may have left it on a device that is not for it.
+                    let is_stray = self.route_target(&graph, state, stream).is_some();
+                    let previous = stream.target.clone().filter(|_| !is_stray);
+                    Moved::new(device, previous, None)
+                }
             };
             moved.route = forced.contains(&key);
             let in_time = self.move_to(&graph, stream, device, &mut moved);

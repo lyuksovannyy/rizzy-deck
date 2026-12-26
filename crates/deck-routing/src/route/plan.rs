@@ -1,8 +1,8 @@
 //! What each route needs in a graph, without changing anything.
 
 use super::{
-    AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MixerEnd, RouteDestination, RouteDevice,
-    RouteSource, devices, own_sound,
+    APP_MICROPHONE, AppRef, AudioRoute, CarryInput, CarryJob, DeckSound, MixerEnd,
+    RouteDestination, RouteDevice, RouteSource, devices, own_sound,
 };
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::device::{Capabilities, VirtualCable, detect_cables};
@@ -104,12 +104,15 @@ fn recorded(graph: &Graph, device: NodeId) -> Place {
 /// Which place is heard where.
 struct Ways {
     next: BTreeMap<Place, BTreeSet<Place>>,
+    /// The routes that make a way which would not be there without them, by what to call them.
+    routes: BTreeMap<(Place, Place), String>,
 }
 
 impl Ways {
     fn new(world: &World<'_>) -> Self {
         let mut ways = Self {
             next: BTreeMap::new(),
+            routes: BTreeMap::new(),
         };
         let graph = world.graph;
         for link in graph.links.iter().filter(|link| !(world.is_ours)(link)) {
@@ -154,20 +157,30 @@ impl Ways {
                 ways.add(Place::Node(sink), recorded(graph, source));
             }
         }
-        let place = |end: &MixerEnd| match end {
-            MixerEnd::Sound(sound) => Some(Place::Sound(sound.clone())),
-            MixerEnd::Device(name, side) => {
-                let mut devices = graph.devices(*side);
-                let node = devices.find(|device| device.name == *name)?.id;
-                Some(match side {
-                    Direction::Playback => Place::Node(node),
-                    Direction::Recording => recorded(graph, node),
-                })
+        let places = |end: &MixerEnd| -> Vec<Place> {
+            match end {
+                MixerEnd::Sound(sound) => vec![Place::Sound(sound.clone())],
+                MixerEnd::Device(name, side) => {
+                    let mut devices = graph.devices(*side);
+                    let node = devices.find(|device| device.name == *name);
+                    let place = node.map(|node| match side {
+                        Direction::Playback => Place::Node(node.id),
+                        Direction::Recording => recorded(graph, node.id),
+                    });
+                    place.into_iter().collect()
+                }
+                MixerEnd::Programs => {
+                    let streams = graph.streams(Direction::Playback);
+                    let streams = streams.filter(|stream| is_routable(stream, world.own_process));
+                    streams.map(|stream| Place::Node(stream.id)).collect()
+                }
             }
         };
         for path in &world.config.mixer_paths {
-            if let (Some(from), Some(to)) = (place(&path.from), place(&path.to)) {
-                ways.add(from, to);
+            for from in places(&path.from) {
+                for to in places(&path.to) {
+                    ways.add(from.clone(), to);
+                }
             }
         }
         ways
@@ -226,6 +239,7 @@ pub(crate) fn plan(world: &World<'_>) -> Vec<Planned> {
         world,
         ways: Ways::new(world),
         moved: BTreeMap::new(),
+        voiced: BTreeSet::new(),
         cables: world.cables.clone(),
         taken: BTreeMap::new(),
     };
@@ -242,6 +256,8 @@ struct Planner<'a> {
     ways: Ways,
     /// Where routes move streams to.
     moved: BTreeMap<NodeId, NodeId>,
+    /// The cables, by their users, that a job plays the user's microphone into already.
+    voiced: BTreeSet<String>,
     /// The cables that are left, and who has the others.
     cables: Vec<VirtualCable>,
     taken: BTreeMap<String, VirtualCable>,
@@ -286,8 +302,12 @@ impl Planner<'_> {
     /// The device at one end, or what to wait for.
     fn device(&self, device: &RouteDevice, side: Direction) -> Result<NodeId, Stop> {
         let graph = self.world.graph;
+        let is_silence = |node: &Node| {
+            (self.world.node_of)(&DeckDevice::Silence).is_some_and(|silence| silence == node.id)
+        };
         let found = match &device.name {
-            None => graph.default_device(side),
+            // It is the default while there is no real one.
+            None => (graph.default_device(side)).filter(|device| !is_silence(device)),
             Some(name) => graph.device(side, name),
         };
         found.map(|node| node.id).ok_or_else(|| {
@@ -367,7 +387,9 @@ impl Planner<'_> {
             DeckSound::Channel(id) => (DeviceRef::Channel(id.clone()), false, Direction::Playback),
             DeckSound::Monitor | DeckSound::Soundboard => return Ok(carried),
         };
-        if !world.capabilities.port_links {
+        let is_carried = !world.capabilities.port_links;
+        // The mixer has its own mixes always, and a channel for as long as that is on.
+        if is_carried && played {
             return Ok(carried);
         }
         if played {
@@ -385,6 +407,7 @@ impl Planner<'_> {
             }
         }
         match (world.resolve)(&device, recorded) {
+            Some(_) if is_carried => Ok(carried),
             Some(node) => Ok(End {
                 nodes: vec![node],
                 places: vec![Place::Node(node), place],
@@ -416,15 +439,7 @@ impl Planner<'_> {
         heard: &[Place],
     ) -> Result<Option<String>, Stop> {
         if let Some(way) = self.ways.find(heard, &source.places) {
-            let names: Vec<String> = way.iter().map(|place| self.name(place)).collect();
-            let text = match &names[..] {
-                [one] => format!("{one} would be sent to itself"),
-                names => format!(
-                    "the sound would go round in a circle and howl, because {} is heard here: {}",
-                    names[0],
-                    names[1..].join(", then ")
-                ),
-            };
+            let text = self.circle(route, &way);
             return Err(Stop::Failed(RoutingError::Feedback(text)));
         }
         let graph = self.world.graph;
@@ -440,6 +455,11 @@ impl Planner<'_> {
         let mut warning = None;
         for listener in listeners {
             let app = AppRef::of(listener);
+            // Its streams may be called something else than the application.
+            let label = match &route.destination {
+                RouteDestination::App { app: chosen, .. } if chosen.is_same(&app) => chosen.label(),
+                _ => app.label(),
+            };
             let process = listener.app.process_id;
             let is_same = |stream: &Node| {
                 app.matches(stream) || (process.is_some() && stream.app.process_id == process)
@@ -448,7 +468,7 @@ impl Planner<'_> {
             if matches!(route.source, RouteSource::App { title: None, .. })
                 && own.into_iter().any(is_same)
             {
-                return Err(Stop::Failed(own_sound(app.label())));
+                return Err(Stop::Failed(own_sound(label)));
             }
             let played: Vec<Place> = self
                 .streams(Direction::Playback, is_same)
@@ -458,35 +478,111 @@ impl Planner<'_> {
                 .collect();
             if self.ways.find(&played, &source.places).is_some() {
                 warning = Some(format!(
-                    "What {0} plays is part of this sound. In a call, the others hear themselves: \
-                     let {0} play somewhere else.",
-                    app.label()
+                    "What {label} plays is part of this sound. In a call, the others hear \
+                     themselves: let {label} play somewhere else."
                 ));
             }
         }
         for from in &source.places {
             for to in heard {
+                let is_new = !(self.ways.next.get(from)).is_some_and(|known| known.contains(to));
                 self.ways.add(from.clone(), to.clone());
+                if is_new {
+                    let title = route.title(self.world.config);
+                    self.ways.routes.insert((from.clone(), to.clone()), title);
+                }
             }
         }
         Ok(warning)
     }
 
-    fn name(&self, place: &Place) -> String {
-        match place {
-            Place::Node(id) | Place::Input(id) => self.node(*id).map_or_else(
-                || "a device".to_owned(),
-                |node| match node.is_sink() || node.stream_direction().is_none() {
-                    true => node.label().to_owned(),
-                    false => format!("{} (application)", node.label()),
-                },
-            ),
-            Place::Sound(DeckSound::Stream) => "the stream mix".to_owned(),
-            Place::Sound(DeckSound::Monitor) => "the monitor mix".to_owned(),
-            Place::Sound(DeckSound::Microphone) => "the microphone mix".to_owned(),
-            Place::Sound(DeckSound::Soundboard) => "the soundboard".to_owned(),
-            Place::Sound(DeckSound::Channel(id)) => format!("the channel {id}"),
+    /// Says how a sound would come back to where it is taken from, and what to do about it. `way`
+    /// leads from the destination to the source.
+    fn circle(&self, route: &AudioRoute, way: &[Place]) -> String {
+        let choose = match &route.destination {
+            RouteDestination::Output { .. } => "Choose another output",
+            RouteDestination::App { .. } => "Choose another application",
+            RouteDestination::Microphone { .. } => "Choose another destination",
+        };
+        // A device of the deck and the sound that it has are the same to people.
+        let mut names: Vec<String> = way.iter().map(|place| self.name(place)).collect();
+        names.dedup();
+        if names.len() < 2 {
+            let what = match &route.source {
+                RouteSource::Output { device } if device.name.is_none() => {
+                    format!("the sound of the default output ({})", names.concat())
+                }
+                RouteSource::Output { .. } => format!("the sound of {}", names.concat()),
+                _ => names.concat(),
+            };
+            return format!("this would send {what} back to itself and howl. {choose}");
         }
+        if let Some(source) = names.last().cloned() {
+            names.insert(0, source);
+        }
+        let links = || way.windows(2);
+        let out_of_mix = links().find_map(|link| {
+            let mix = match &link[1] {
+                Place::Sound(DeckSound::Monitor) => "monitor mix",
+                Place::Sound(DeckSound::Stream) => "stream mix",
+                Place::Sound(DeckSound::Microphone) => "microphone",
+                _ => return None,
+            };
+            let what = match &link[0] {
+                Place::Sound(_) => format!("the {}", self.name(&link[0])),
+                _ => self.name(&link[0]),
+            };
+            Some(format!("take {what} out of the {mix}"))
+        });
+        let without_route = || {
+            let title = links().find_map(|link| {
+                let ends = (link[0].clone(), link[1].clone());
+                self.ways.routes.get(&ends)
+            })?;
+            Some(format!("switch off the route “{title}”"))
+        };
+        let or = match out_of_mix.or_else(without_route) {
+            Some(other) => format!(", or {other}"),
+            None => String::new(),
+        };
+        format!("this would howl: {}. {choose}{or}", names.join(" → "))
+    }
+
+    /// What people call a place.
+    fn name(&self, place: &Place) -> String {
+        let config = self.world.config;
+        let id = match place {
+            Place::Sound(sound) => return sound.label(config),
+            Place::Node(id) | Place::Input(id) => *id,
+        };
+        let is = |device: &DeviceRef| {
+            let sides = [Direction::Playback, Direction::Recording];
+            (sides.into_iter()).any(|side| (self.world.resolve)(device, side) == Some(id))
+        };
+        let channels = config.channels.iter();
+        let mut channels = channels.map(|channel| DeckSound::Channel(channel.id.clone()));
+        let of_channel = channels.find(|sound| match sound {
+            DeckSound::Channel(id) => is(&DeviceRef::Channel(id.clone())),
+            _ => false,
+        });
+        if let Some(sound) = of_channel {
+            return sound.label(config);
+        }
+        let Some(node) = self.node(id) else {
+            return "a device".to_owned();
+        };
+        // Otherwise the user has chosen a device of their own for it, which they know by its name.
+        if node.owner.is_some() {
+            for (device, sound) in [
+                (DeviceRef::Stream, DeckSound::Stream),
+                (DeviceRef::Microphone, DeckSound::Microphone),
+            ] {
+                if is(&device) {
+                    return sound.label(config);
+                }
+            }
+        }
+        node.label().to_owned()
     }
 
     /// The node of a virtual device that the route needs.
@@ -564,6 +660,7 @@ impl Planner<'_> {
             need.job = Some(CarryJob {
                 route: route.id.clone(),
                 inputs: vec![CarryInput::Deck(sound.clone())],
+                besides: Vec::new(),
                 output: self.node(bus).map(|n| n.name.clone()).unwrap_or_default(),
                 // The bus does the rest.
                 volume: 100,
@@ -662,6 +759,8 @@ impl Planner<'_> {
         let name_of = |id: NodeId| graph.node(id).map(|n| n.name.clone()).unwrap_or_default();
         let mut need = Need::default();
         let mut inputs = Vec::new();
+        let mut besides = Vec::new();
+        let mut voiced = None;
         let output = match &route.destination {
             RouteDestination::Output { device } => {
                 let device = self.device(device, Direction::Playback)?;
@@ -688,7 +787,7 @@ impl Planner<'_> {
                     )));
                 }
                 let listeners = self.listeners(app)?;
-                let user = format!("app:{}/{}", app.binary, app.name).to_lowercase();
+                let user = format!("{APP_MICROPHONE}{}", app.key());
                 let cable = self.cable(&user, None);
                 let what = "sending a sound to an application";
                 let cable = cable.ok_or_else(|| no_cable(what))?;
@@ -712,11 +811,17 @@ impl Planner<'_> {
                     ))));
                 }
                 let own = graph.default_device(Direction::Recording);
-                if *keep_microphone && let Some(own) = own.filter(|own| own.id != microphone) {
-                    inputs.push(CarryInput::Device {
+                // All routes into an application share its cable, where the microphone is to be
+                // heard once.
+                if *keep_microphone
+                    && !self.voiced.contains(&user)
+                    && let Some(own) = own.filter(|own| own.id != microphone)
+                {
+                    besides.push(CarryInput::Device {
                         name: own.name.clone(),
                         side: Direction::Recording,
                     });
+                    voiced = Some(user);
                 }
                 need.destinations = listeners;
                 sink
@@ -781,9 +886,11 @@ impl Planner<'_> {
         let mut heard = vec![Place::Node(output)];
         heard.extend(need.destinations.iter().copied().map(Place::Node));
         need.warning = self.connect(route, source, &heard)?;
+        self.voiced.extend(voiced);
         need.job = Some(CarryJob {
             route: route.id.clone(),
             inputs,
+            besides,
             output: name_of(output),
             volume: route.volume,
             muted: route.muted,

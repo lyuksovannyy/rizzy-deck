@@ -127,6 +127,11 @@ impl Default for RoutingConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeckDevice {
+    /// A sink that nobody hears, for as long as there are routes. When the last real output is
+    /// unplugged, the system makes another sink the default by itself, and everything that plays goes
+    /// there. That must not be a [`Self::Route`], or the people in a call would hear it. The first
+    /// one, so that it is the last to be removed.
+    Silence,
     /// The sink of a mixer channel, by its id. The mixer records its monitor.
     Channel(String),
     /// The sink with the stream mix, for streaming software to record.
@@ -152,7 +157,7 @@ impl DeckDevice {
             Self::Stream => DeviceRef::Stream,
             Self::MicrophoneFeed | Self::Microphone => DeviceRef::Microphone,
             Self::Desktop => DeviceRef::Desktop,
-            Self::Route(_) | Self::RouteMicrophone(_) => return None,
+            Self::Silence | Self::Route(_) | Self::RouteMicrophone(_) => return None,
         })
     }
 }
@@ -253,6 +258,13 @@ impl RoutingConfig {
             name
         };
         let mut microphones: BTreeMap<DeckDevice, String> = BTreeMap::new();
+        if self.routes.iter().any(|route| route.enabled) {
+            let name = format!("{namespace}.silence");
+            let description = format!("{prefix} Silence");
+            let mut spec = DeviceSpec::stereo(name, description, Direction::Playback);
+            spec.priority = 2;
+            specs.push((DeckDevice::Silence, spec));
+        }
         for route in &self.routes {
             let (bus, microphone) = crate::route::devices(route);
             let name = free(format!(

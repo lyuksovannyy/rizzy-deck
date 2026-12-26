@@ -2,14 +2,15 @@
 
 use super::failure::{Failure, is_temporary, is_timeout};
 use super::resolve::{device_key, own_node, resolve, spare_cables, unresolved};
-use super::{Inner, RouterEvent, STREAM_TRIES, State, StreamKey};
+use super::{Inner, RouterEvent, STREAM_TRIES, State, StreamKey, is_target};
 use crate::config::{DeckDevice, RoutingConfig, is_route_name};
 use crate::error::{Result, RoutingError};
 use crate::graph::{Direction, Graph, Link, Node, NodeId, PortId};
 use crate::route::{
-    AudioRoute, CarryJob, Need, Planned, RouteState, RouteStatus, Stop, World, plan,
+    APP_MICROPHONE, AudioRoute, CarryJob, Need, Planned, RouteState, RouteStatus, Stop, World, plan,
 };
 use crate::rules::{PlannedRoute, is_routable};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,8 @@ pub(super) struct Work {
     /// The serial of each bus with the level and mute it was given.
     levels: BTreeMap<String, (u64, f32, bool)>,
     copies: BTreeMap<String, (NodeId, Vec<NodeId>)>,
+    /// How often each stream was sent away from the device of a route, by the serial of that.
+    sent_away: HashMap<(StreamKey, u64), u32>,
 }
 
 /// A link that was made.
@@ -102,7 +105,11 @@ impl Inner {
                     .contains_key(&self.key_of(stream, by_process))
             },
             node_of: &|device| Some(own_node(graph, state.devices.get(device)?)?.id),
-            problem_of: &|device| Some(state.failed.get(&device_key(device))?.error.clone()),
+            problem_of: &|device| {
+                // Without the silence there is no bus either.
+                let mut keys = [device_key(device), device_key(&DeckDevice::Silence)].into_iter();
+                keys.find_map(|key| Some(state.failed.get(&key)?.error.clone()))
+            },
             resolve: &|device, direction| resolve(graph, config, state, device, direction),
             unresolved: &|device, direction| unresolved(config, state, device, direction),
             cables: spare_cables(graph, config),
@@ -144,6 +151,68 @@ impl Inner {
         routes.overridden.retain(|key, device| {
             (by_process || streams.contains_key(key)) && graph.node_by_serial(*device).is_some()
         });
+    }
+
+    /// Whether this is the bus of a route, or the microphone that one makes for an application: a
+    /// device that nobody chooses.
+    fn is_of_route(&self, graph: &Graph, state: &State, serial: u64) -> bool {
+        let mut devices = state.devices.iter();
+        devices.any(|(kind, device)| {
+            let is_private = match kind {
+                DeckDevice::Route(_) => true,
+                DeckDevice::RouteMicrophone(name) => name.starts_with(APP_MICROPHONE),
+                _ => false,
+            };
+            is_private && device.serial == serial && own_node(graph, device).is_some()
+        })
+    }
+
+    /// The device of a route that a stream has as its target, by its serial.
+    pub(super) fn route_target(&self, graph: &Graph, state: &State, stream: &Node) -> Option<u64> {
+        let target = stream.target.as_ref()?;
+        let mut nodes = graph.nodes.values();
+        let device = nodes.find(|node| is_target(target, node.serial, &node.name))?;
+        self.is_of_route(graph, state, device.serial)
+            .then_some(device.serial)
+    }
+
+    /// Sends streams away from the devices of routes that do not want them there.
+    ///
+    /// The session manager remembers where an application played and puts it there again when it
+    /// starts. That may be the bus of a route which has been changed in the meantime: the
+    /// application would be silent where the user expects it, or be heard where it should not.
+    pub(super) fn send_strays_away(
+        &self,
+        graph: &Graph,
+        wanted: &[PlannedRoute],
+        state: &mut State,
+    ) {
+        let by_process = self.backend.capabilities().moves_whole_process;
+        let streams = graph.nodes.values();
+        for stream in streams.filter(|node| node.stream_direction().is_some()) {
+            let Some(device) = self.route_target(graph, state, stream) else {
+                continue;
+            };
+            let key = self.key_of(stream, by_process);
+            let mut wanted = wanted.iter();
+            // What the router has moved itself, it also puts back.
+            if state.moves.contains_key(&key) || wanted.any(|step| step.stream == stream.id) {
+                continue;
+            }
+            let tries = match state.routes.sent_away.entry((key, device)) {
+                Entry::Occupied(known) if *known.get() >= STREAM_TRIES => continue,
+                known => known.or_default(),
+            };
+            *tries += 1;
+            log::info!("{} does not belong to an audio route", stream.label());
+            if let Err(error) = self.backend.move_stream(stream.id, None)
+                && !self.has_ended(stream)
+            {
+                log::warn!("cannot take {} off an audio route: {error}", stream.label());
+            }
+        }
+        let is_there = |serial| graph.node_by_serial(serial).is_some();
+        (state.routes.sent_away).retain(|(_, device), _| is_there(*device));
     }
 
     /// Removes the links that no route needs any more.
@@ -517,7 +586,7 @@ pub(super) fn has_device(
                 && capabilities.virtual_sinks
                 && routes.any(|route| route.id == *id && of_app(route))
         }
-        DeckDevice::RouteMicrophone(_) => capabilities.port_links,
+        DeckDevice::Silence | DeckDevice::RouteMicrophone(_) => capabilities.port_links,
         _ => true,
     }
 }

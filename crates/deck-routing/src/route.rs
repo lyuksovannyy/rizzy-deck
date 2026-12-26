@@ -48,13 +48,70 @@ pub(crate) use plan::{Need, Planned, Stop, World, plan};
 /// The loudest a route can be, in percent.
 pub const MAX_ROUTE_VOLUME: u16 = 200;
 
+/// Programs that run others, or that anybody uses to play something: many applications have the
+/// executable of one of these, so it does not tell which one it is. Without the digits of a version
+/// at the end, and written like [`plain`] does.
+const HOSTS: [&str; 33] = [
+    "wine",
+    "winepreloader",
+    "wine64preloader",
+    "proton",
+    "electron",
+    "java",
+    "javaw",
+    "python",
+    "pythonw",
+    "node",
+    "nodejs",
+    "bun",
+    "deno",
+    "mono",
+    "dotnet",
+    "ruby",
+    "perl",
+    "lua",
+    "luajit",
+    "gjs",
+    "webkitwebprocess",
+    "qtwebengineprocess",
+    "msedgewebview",
+    "gstlaunch",
+    "pwcat",
+    "pwplay",
+    "pwrecord",
+    "pacat",
+    "paplay",
+    "parec",
+    "parecord",
+    "aplay",
+    "arecord",
+];
+
+/// The letters and digits of a name: "Signal Desktop" and "signal-desktop.exe" are the same.
+fn plain(name: &str) -> String {
+    let name = name.trim().to_lowercase();
+    let short = name.strip_suffix(".exe").unwrap_or(&name);
+    let letters: String = short.chars().filter(|c| c.is_alphanumeric()).collect();
+    if letters.is_empty() { name } else { letters }
+}
+
+/// Whether the name of an executable, as [`plain`] writes it, says nothing about the application.
+fn is_host(binary: &str) -> bool {
+    let program = binary.trim_end_matches(|c: char| c.is_ascii_digit());
+    HOSTS.contains(&binary) || HOSTS.contains(&program)
+}
+
 /// Names an application by what its streams say about it, so that it is found again after a restart.
+///
+/// Its executable is what counts. The names of its streams do not: Discord plays as "Chromium" and
+/// records as "WEBRTC VoiceEngine". Only where the executable is one that runs many applications,
+/// such as that of Wine, and where it is not known, the name decides.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppRef {
-    /// Its display name: "Spotify".
+    /// What to call it: "Spotify".
     pub name: String,
-    /// The name of its executable: "spotify". May be empty.
+    /// The name of its executable: "spotify". May be empty, such as for a name that was typed.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub binary: String,
 }
@@ -72,17 +129,43 @@ impl AppRef {
         }
     }
 
-    /// Whether a stream belongs to it. Both names have to fit: every program that runs in Electron
-    /// may be called "Chromium", and every Windows game has the executable of Wine.
+    /// Whether a stream belongs to it.
     pub fn matches(&self, stream: &Node) -> bool {
         self.is_same(&Self::of(stream))
     }
 
-    fn is_same(&self, other: &Self) -> bool {
-        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
-        let binary =
-            self.binary.is_empty() || other.binary.is_empty() || same(&self.binary, &other.binary);
-        same(&self.name, &other.name) && binary
+    /// Whether both are the same application.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self.program(), other.program()) {
+            (Some(a), Some(b)) => a == b,
+            // Two that the same host runs, or one that says nothing but its name.
+            _ => {
+                let (a, b) = (plain(&self.binary), plain(&other.binary));
+                let other_host = !a.is_empty() && !b.is_empty() && a != b;
+                !other_host && {
+                    let names = [Some(plain(&self.name)), self.program()];
+                    let others = [Some(plain(&other.name)), other.program()];
+                    let mut names = names.iter().flatten().filter(|name| !name.is_empty());
+                    names.any(|name| others.iter().flatten().any(|other| other == name))
+                }
+            }
+        }
+    }
+
+    /// The executable, if that tells which application it is.
+    fn program(&self) -> Option<String> {
+        let binary = plain(&self.binary);
+        (!binary.is_empty() && !is_host(&binary)).then_some(binary)
+    }
+
+    /// Whether its executable tells which application it is, whatever its streams are called.
+    pub fn has_own_program(&self) -> bool {
+        self.program().is_some()
+    }
+
+    /// The same text for everything that [is the same](Self::is_same), as far as one can tell.
+    pub(crate) fn key(&self) -> String {
+        self.program().unwrap_or_else(|| plain(&self.name))
     }
 
     /// The name to show.
@@ -131,6 +214,23 @@ pub enum DeckSound {
     Soundboard,
     /// What applications play into a mixer channel, by the id of the channel.
     Channel(String),
+}
+
+impl DeckSound {
+    /// What people call it.
+    pub fn label(&self, config: &RoutingConfig) -> String {
+        match self {
+            Self::Stream => "Stream mix".to_owned(),
+            Self::Monitor => "Monitor mix".to_owned(),
+            Self::Microphone => "Microphone with effects".to_owned(),
+            Self::Soundboard => "Soundboard".to_owned(),
+            Self::Channel(id) => {
+                let channel = config.channels.iter().find(|channel| channel.id == *id);
+                let name = channel.map_or(id, |channel| &channel.name);
+                format!("{name} channel")
+            }
+        }
+    }
 }
 
 impl fmt::Display for DeckSound {
@@ -238,6 +338,9 @@ pub enum RouteDestination {
     },
 }
 
+/// Starts the names of the virtual microphones that are for one application alone.
+pub(crate) const APP_MICROPHONE: &str = "app:";
+
 impl RouteDestination {
     /// Names the virtual microphone it needs, if it needs one.
     pub(crate) fn microphone(&self) -> Option<String> {
@@ -245,11 +348,7 @@ impl RouteDestination {
             Self::App {
                 app,
                 keep_microphone: false,
-            } => Some(format!(
-                "app:{}/{}",
-                app.binary.trim().to_lowercase(),
-                app.name.trim().to_lowercase()
-            )),
+            } => Some(format!("{APP_MICROPHONE}{}", app.key())),
             Self::Microphone { name } => Some(format!("name:{}", name.trim())),
             _ => None,
         }
@@ -322,17 +421,7 @@ impl AudioRoute {
             RouteSource::Output { device } => {
                 format!("Sound of {}", device_label(device, "the default output"))
             }
-            RouteSource::Deck { sound } => match sound {
-                DeckSound::Stream => "Stream mix".to_owned(),
-                DeckSound::Monitor => "Monitor mix".to_owned(),
-                DeckSound::Microphone => "Microphone with effects".to_owned(),
-                DeckSound::Soundboard => "Soundboard".to_owned(),
-                DeckSound::Channel(id) => {
-                    let channel = config.channels.iter().find(|channel| channel.id == *id);
-                    let name = channel.map_or(id, |channel| &channel.name);
-                    format!("{name} channel")
-                }
-            },
+            RouteSource::Deck { sound } => sound.label(config),
         }
     }
 
@@ -479,8 +568,11 @@ pub enum CarryInput {
 pub struct CarryJob {
     /// The id of the route.
     pub route: String,
-    /// What to record.
+    /// What to record, at the level of the route.
     pub inputs: Vec<CarryInput>,
+    /// What to record besides, as it is: the volume, the mute and the mono switch of the route are
+    /// not for it. The microphone of an application that goes on hearing it.
+    pub besides: Vec<CarryInput>,
     /// The [`Node::name`] of the output to play into.
     pub output: String,
     /// In percent of a volume slider.
@@ -499,6 +591,8 @@ pub enum MixerEnd {
     /// A device by its [`Node::name`]: what it records, or with [`Direction::Playback`] an output,
     /// which can be recorded, too.
     Device(String, Direction),
+    /// What every other application plays, on whatever output. Nothing goes there.
+    Programs,
 }
 
 /// A way that sound takes through the mixer, which the audio system does not see. Without them,
@@ -543,13 +637,51 @@ mod tests {
     }
 
     #[test]
-    fn applications_are_told_apart_by_both_names() {
-        let vesktop = app("Chromium", "vesktop");
-        assert!(vesktop.is_same(&app("chromium", "Vesktop")));
-        assert!(!vesktop.is_same(&app("Chromium", "signal-desktop")));
-        assert!(!vesktop.is_same(&app("Vesktop", "vesktop")));
-        assert!(vesktop.is_same(&app("Chromium", "")), "it does not tell");
+    fn applications_are_told_apart_by_their_programs() {
+        // What Discord calls its streams.
+        let discord = app("Discord", "Discord");
+        for name in ["WEBRTC VoiceEngine", "Chromium", "discord"] {
+            assert!(discord.is_same(&app(name, "Discord")), "{name}");
+            assert!(app(name, "discord.exe").is_same(&app("Chromium", "Discord")));
+        }
+        assert!(!discord.is_same(&app("Chromium", "signal-desktop")));
+        assert!(!app("Chromium", "vesktop").is_same(&app("Chromium", "chromium")));
+        // A name that was typed, and a stream that does not tell its program.
+        assert!(app("discord", "").is_same(&app("WEBRTC VoiceEngine", "Discord")));
+        assert!(app("Signal Desktop", "").is_same(&app("Chromium", "signal-desktop")));
+        assert!(app("Chromium", "vesktop").is_same(&app("Chromium", "")));
+        assert!(!app("Celeste", "").is_same(&discord));
+        assert!(!app("", "").is_same(&app("", "")));
         assert_eq!(app("", "mpv").label(), "mpv");
+    }
+
+    #[test]
+    fn a_program_that_runs_others_does_not_say_which() {
+        for host in [
+            "wine64-preloader",
+            "electron",
+            "electron37",
+            "python3.12",
+            "java",
+        ] {
+            let one = app("Celeste.exe", host);
+            assert!(!one.has_own_program(), "{host}");
+            assert!(one.is_same(&app("celeste", host)), "{host}");
+            assert!(!one.is_same(&app("Stardew Valley", host)), "{host}");
+            assert!(app("Celeste", "").is_same(&one), "{host}");
+            assert!(!app(host, "").is_same(&one), "{host}");
+            assert!(!one.is_same(&app("Celeste.exe", "celeste-linux")), "{host}");
+        }
+    }
+
+    #[test]
+    fn one_application_has_one_microphone() {
+        let to = |name, binary| to_app(app(name, binary)).microphone();
+        assert_eq!(
+            to("Chromium", "Discord"),
+            to("WEBRTC VoiceEngine", "discord")
+        );
+        assert_ne!(to("A.exe", "wine"), to("B.exe", "wine"));
     }
 
     #[test]

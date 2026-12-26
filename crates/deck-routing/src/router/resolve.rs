@@ -228,7 +228,10 @@ pub(super) fn with_setting(error: RoutingError, device: &DeckDevice) -> RoutingE
             "an installed cable is used by itself, or set its two sides as the microphone cable"
         }
         // Whoever wants it records the default output instead, and a route says itself what it lacks.
-        DeckDevice::Desktop | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => {
+        DeckDevice::Desktop
+        | DeckDevice::Silence
+        | DeckDevice::Route(_)
+        | DeckDevice::RouteMicrophone(_) => {
             return RoutingError::Unsupported(PlatformError::Unsupported { feature, os, hint });
         }
     };
