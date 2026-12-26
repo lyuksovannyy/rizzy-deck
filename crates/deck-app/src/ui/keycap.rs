@@ -1,5 +1,5 @@
-use crate::keys;
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
+use crate::{builtin_keys, keys};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,6 +13,8 @@ const GAP: f32 = 4.0;
 #[derive(IntoElement)]
 pub struct Keycaps {
     parts: Vec<SharedString>,
+    /// The keys of something that this application does in its own window.
+    builtin: Option<Shortcut>,
     wraps: bool,
 }
 
@@ -25,17 +27,28 @@ impl Keycaps {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            builtin: None,
             wraps: false,
         }
     }
 
-    /// A shortcut in its written form, such as "Mod+K", where `Mod` is Cmd on macOS and Ctrl
+    /// The keys of something in a window of this application, not of a shortcut of the user. Nothing
+    /// is drawn while such a shortcut [has them](builtin_keys), because they do nothing here then.
+    pub fn builtin(shortcut: Shortcut) -> Self {
+        Self {
+            builtin: Some(shortcut),
+            ..Self::new(shortcut)
+        }
+    }
+
+    /// The same in the written form, such as "Mod+K", where `Mod` is Cmd on macOS and Ctrl
     /// elsewhere. Nothing is drawn for one that does not parse.
     pub fn parse(shortcut: &str) -> Self {
         match keys::parse(shortcut) {
-            Some(shortcut) => Self::new(shortcut),
+            Some(shortcut) => Self::builtin(shortcut),
             None => Self {
                 parts: Vec::new(),
+                builtin: None,
                 wraps: false,
             },
         }
@@ -71,6 +84,10 @@ impl Keycaps {
 
 impl RenderOnce for Keycaps {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        if (self.builtin).is_some_and(|keys| builtin_keys::has_shortcut(keys, cx)) {
+            // Without a gap around it, either.
+            return div().hidden();
+        }
         let tokens = cx.tokens();
         div()
             .flex()

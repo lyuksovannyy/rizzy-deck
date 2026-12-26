@@ -6,7 +6,7 @@ use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SEARCH_HEIGHT, SectionHeader, icon,
 };
-use crate::{bridge, keys, mod_key};
+use crate::{bridge, builtin_keys, keys, mod_key};
 use deck_core::flume;
 use gpui_kit::base::{
     ElementExt as _, TestSupportExt as _, VirtualListScrollHandle, v_virtual_list,
@@ -443,7 +443,8 @@ impl PaletteView {
     /// Carries out the action whose shortcut was pressed. Comes before the key bindings, because the
     /// search field has some of its own.
     fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.pushed.is_empty() {
+        // Every reader of key presses hears of one, also after another has stopped it.
+        if !self.pushed.is_empty() || builtin_keys::is_replaced(keystroke, cx) {
             return;
         }
         let Some(shortcut) = keys::shortcut_of(keystroke) else {
@@ -851,7 +852,7 @@ impl PaletteView {
                             if index == 0 {
                                 element = element.trailing(Keycaps::parse("Enter"));
                             } else if let Some(shortcut) = action.shortcut {
-                                element = element.trailing(Keycaps::new(shortcut));
+                                element = element.trailing(Keycaps::builtin(shortcut));
                             }
                             element
                         })),

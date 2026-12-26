@@ -16,7 +16,6 @@ pub use welcome::{Welcome, WelcomeSettings, greet};
 
 use super::Page;
 use super::diagnostics::{from_failure, header, header_link, row};
-use crate::bridge;
 use crate::mod_key;
 use crate::services::{
     BindingHealth, BindingId, BindingInfo, Keybindings, Level, Notice, Request, ServiceError,
@@ -28,6 +27,7 @@ use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, PageScaffold, ROW_INSET, SearchField, ShortcutField, confirm,
     icon,
 };
+use crate::{bridge, builtin_keys};
 use deck_core::command::{Command, CommandId};
 use deck_core::platform::Platform;
 use deck_core::settings::Section as _;
@@ -830,6 +830,7 @@ fn owned_row(
         info.title.clone().into(),
         SharedString::default(),
         note,
+        builtin_keys::replaced_by(&info.id, cx),
         keys,
         window,
         cx,

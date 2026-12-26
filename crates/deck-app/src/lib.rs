@@ -58,12 +58,17 @@
 //! What pages share is in [`ui`], such as [`ui::ShortcutField`], which records a global shortcut and
 //! says who else has the keys.
 //!
+//! Every key that does something in a window by itself is listed in [`builtin_keys`]. Bind or compare
+//! it with the entry there: a key gives way while a shortcut of the user has it, and the list is what
+//! names it then. [`unused_keys`] sees to it that a key without a use changes nothing on the screen.
+//!
 //! Test pages with [`services::headless::Headless`], which runs the services over stand-ins for the
 //! devices, opens a page in a window that is not shown, and tells what the page did to them.
 
 pub mod app;
 pub mod assets;
 pub mod bridge;
+pub mod builtin_keys;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
@@ -79,3 +84,4 @@ pub mod startup;
 pub mod system;
 pub mod theme;
 pub mod ui;
+pub mod unused_keys;
