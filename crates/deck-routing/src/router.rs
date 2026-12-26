@@ -21,7 +21,7 @@ use deck_core::paths::Paths;
 use failure::{Failure, is_temporary, is_timeout};
 use microphone::Takeover;
 use parking_lot::Mutex;
-use resolve::{device_key, own_node, resolve, unresolved, with_setting};
+use resolve::{device_key, own_node, resolve, resolve_among, unresolved, with_setting};
 use routes::{Seen, Work, has_device, route_moves};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -35,12 +35,10 @@ use std::time::{Duration, Instant};
 const SETTLE: Duration = Duration::from_millis(30);
 /// The least time between two looks without a change.
 const PAUSE: Duration = Duration::from_millis(100);
-/// How long an output with a copy stays without anybody who listens to it. Looking at a page with
-/// levels and leaving it again is not to make devices come and go in the whole session.
-const LINGER: Duration = match cfg!(test) {
-    true => Duration::from_millis(300),
-    false => Duration::from_secs(10),
-};
+/// See [`RouterOptions::linger`].
+const LINGER: Duration = Duration::from_secs(10);
+/// How long [`Router::shutdown`] may take.
+const CLOSE_LIMIT: Duration = Duration::from_secs(4);
 /// How often to try to move a stream. One that still refuses is not meant to be moved.
 const STREAM_TRIES: u32 = 3;
 const DIRECTIONS: [Direction; 2] = [Direction::Playback, Direction::Recording];
@@ -61,6 +59,9 @@ pub struct RouterOptions {
     /// Where to note the previous default devices while they are changed, so that a run after a
     /// crash can restore them.
     pub state_file: Option<PathBuf>,
+    /// How long an output with a copy stays without anybody who listens to it. Looking at a page
+    /// with levels and leaving it again is not to make devices come and go in the whole session.
+    pub linger: Duration,
 }
 
 impl Default for RouterOptions {
@@ -68,6 +69,7 @@ impl Default for RouterOptions {
         Self {
             namespace: DEFAULT_NAMESPACE.to_owned(),
             state_file: None,
+            linger: LINGER,
         }
     }
 }
@@ -141,8 +143,7 @@ pub enum RouterEvent {
 /// [`RouterEvent::Failed`] that says what to install or to set.
 ///
 /// Calls may wait for a change of the graph that is under way, up to a few seconds, so make them
-/// outside of the UI thread; [`set_config`](Self::set_config), [`config`](Self::config) and
-/// [`subscribe`](Self::subscribe) return at once.
+/// outside of the UI thread. Those that say so return at once, whatever the router is doing.
 pub struct Router {
     inner: Arc<Inner>,
     worker: Option<JoinHandle<()>>,
@@ -152,7 +153,10 @@ struct Inner {
     backend: Arc<dyn RoutingBackend>,
     options: RouterOptions,
     config: Mutex<RoutingConfig>,
+    /// Held for as long as a round of work takes, which may be seconds.
     state: Mutex<State>,
+    /// [`State::devices`] for those who cannot wait for that. Only held for a moment.
+    devices: Arc<Mutex<Arc<DeviceMap>>>,
     /// How the routes are doing. Only held for a moment.
     seen: Mutex<Seen>,
     events: Bus<RouterEvent>,
@@ -165,6 +169,45 @@ struct Inner {
     microphone: Mutex<SystemMicrophone>,
 }
 
+type DeviceMap = BTreeMap<DeckDevice, VirtualDevice>;
+
+/// The devices that are for use. Every change is there at once for those who do not wait for the
+/// router, so that nobody is given a device which is being removed.
+#[derive(Default)]
+struct Devices {
+    known: DeviceMap,
+    shown: Arc<Mutex<Arc<DeviceMap>>>,
+}
+
+impl Devices {
+    fn change<T>(&mut self, change: impl FnOnce(&mut DeviceMap) -> T) -> T {
+        let result = change(&mut self.known);
+        *self.shown.lock() = Arc::new(self.known.clone());
+        result
+    }
+
+    fn insert(&mut self, kind: DeckDevice, device: VirtualDevice) {
+        self.change(|known| known.insert(kind, device));
+    }
+
+    fn remove(&mut self, kind: &DeckDevice) {
+        self.change(|known| known.remove(kind));
+    }
+
+    /// Everything there was. None of it is for use any more.
+    fn take(&mut self) -> DeviceMap {
+        self.change(std::mem::take)
+    }
+}
+
+impl std::ops::Deref for Devices {
+    type Target = DeviceMap;
+
+    fn deref(&self) -> &DeviceMap {
+        &self.known
+    }
+}
+
 #[derive(Default)]
 struct State {
     started: bool,
@@ -175,7 +218,7 @@ struct State {
     unfinished: bool,
     /// The session manager is new and may not know the default devices.
     check_defaults: bool,
-    devices: BTreeMap<DeckDevice, VirtualDevice>,
+    devices: Devices,
     /// Sinks that nothing asks for any more and that still exist. Nothing is sent to them.
     retired: Vec<Retired>,
     /// No device is created before this time.
@@ -342,11 +385,13 @@ impl Router {
         // One pending wake-up is enough.
         let (wake, woken) = flume::bounded(1);
         let _ = wake.try_send(());
+        let state = State::default();
         let inner = Arc::new(Inner {
             backend,
             options,
             config: Mutex::new(config),
-            state: Mutex::default(),
+            devices: state.devices.shown.clone(),
+            state: Mutex::new(state),
             seen: Mutex::default(),
             events: Bus::new(),
             wake,
@@ -376,18 +421,18 @@ impl Router {
         &self.inner.backend
     }
 
-    /// Reports what the router does.
+    /// Reports what the router does. Returns at once.
     pub fn subscribe(&self) -> flume::Receiver<RouterEvent> {
         self.inner.events.subscribe()
     }
 
-    /// The configuration in effect.
+    /// The configuration in effect. Returns at once.
     pub fn config(&self) -> RoutingConfig {
         self.inner.config.lock().clone()
     }
 
     /// Changes the configuration. The worker creates and removes devices and applies the rules
-    /// accordingly.
+    /// accordingly. Returns at once.
     pub fn set_config(&self, config: RoutingConfig) {
         *self.inner.config.lock() = config;
         self.inner.retry.store(true, Ordering::Release);
@@ -452,21 +497,21 @@ impl Router {
         self.inner.microphone.lock().clone()
     }
 
-    /// The virtual devices that exist.
+    /// The virtual devices that exist and are for use. Returns at once.
     pub fn devices(&self) -> BTreeMap<DeckDevice, VirtualDevice> {
-        self.inner.state.lock().devices.clone()
+        self.inner.shown_devices().as_ref().clone()
     }
 
     /// The node behind a device of the deck, whether virtual or an existing device in its place.
+    /// Returns at once.
     ///
     /// The mixer records a channel from the monitor of
     /// `resolve(Channel(id), Playback)`, and plays the processed microphone into
     /// `resolve(Microphone, Playback)`.
     pub fn resolve(&self, device: &DeviceRef, direction: Direction) -> Option<Node> {
         let graph = self.inner.backend.graph();
-        let config = self.config();
-        let state = self.inner.state.lock();
-        let id = resolve(&graph, &config, &state, device, direction)?;
+        let (config, devices) = (self.config(), self.inner.shown_devices());
+        let id = resolve_among(&graph, &config, &devices, device, direction)?;
         graph.node(id).cloned()
     }
 
@@ -481,24 +526,38 @@ impl Router {
     }
 
     /// Puts everything back and returns what failed. Dropping the router does the same and logs
-    /// failures.
-    pub fn shutdown(mut self) -> Vec<RoutingError> {
-        self.close()
+    /// failures. Takes 4 seconds at most, however slow the audio system is.
+    pub fn shutdown(self) -> Vec<RoutingError> {
+        self.shutdown_within(CLOSE_LIMIT)
     }
 
-    fn close(&mut self) -> Vec<RoutingError> {
+    /// Like [`shutdown`](Self::shutdown), with another limit. When time runs out, the devices are
+    /// removed all the same, even if something still plays into them.
+    pub fn shutdown_within(mut self, limit: Duration) -> Vec<RoutingError> {
+        self.close(limit)
+    }
+
+    fn close(&mut self, limit: Duration) -> Vec<RoutingError> {
+        let now = Instant::now();
         self.inner.stop.store(true, Ordering::Release);
         self.inner.wake();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        self.inner.teardown()
+        let Some(worker) = self.worker.take() else {
+            // It was closed before.
+            return Vec::new();
+        };
+        // Half of the time is for removing the devices, which nobody else would do.
+        let halfway = now + limit / 2;
+        self.inner.backend.set_deadline(Some(halfway));
+        let _ = worker.join();
+        let errors = self.inner.teardown(halfway, now + limit);
+        self.inner.backend.set_deadline(None);
+        errors
     }
 }
 
 impl Drop for Router {
     fn drop(&mut self) {
-        for error in self.close() {
+        for error in self.close(CLOSE_LIMIT) {
             log::warn!("while closing audio routing: {error}");
         }
     }
@@ -507,6 +566,11 @@ impl Drop for Router {
 impl Inner {
     fn wake(&self) {
         let _ = self.wake.try_send(());
+    }
+
+    /// The devices that are for use, without waiting for the worker.
+    fn shown_devices(&self) -> Arc<DeviceMap> {
+        self.devices.lock().clone()
     }
 
     fn is_stopping(&self) -> bool {
@@ -548,7 +612,7 @@ impl Inner {
             if lost {
                 // Everything went away with the server, and serials start anew.
                 let state = &mut *self.state.lock();
-                state.devices.clear();
+                state.devices.take();
                 state.retired.clear();
                 state.devices_paused = None;
                 state.moves.clear();
@@ -727,7 +791,7 @@ impl Inner {
         for (kind, device) in unwanted {
             state.devices.remove(&kind);
             let linger = match kind {
-                DeckDevice::Desktop | DeckDevice::App(_) => LINGER,
+                DeckDevice::Desktop | DeckDevice::App(_) => self.options.linger,
                 _ => Duration::ZERO,
             };
             self.events
@@ -743,6 +807,7 @@ impl Inner {
             let same = |r: &Retired| r.kind == *kind && r.device.spec == *spec;
             if let Some(index) = state.retired.iter().position(same) {
                 let Retired { device, .. } = state.retired.remove(index);
+                state.failed.remove(&removal_key(&device));
                 if own_node(&self.backend.graph(), &device).is_some() {
                     state.devices.insert(kind.clone(), device.clone());
                     self.events
@@ -838,16 +903,24 @@ impl Inner {
     /// Removes those of the retired devices that `is_due` picks. Returns `false` if it had to stop
     /// early.
     fn remove_devices(&self, state: &mut State, is_due: impl Fn(&Retired) -> bool) -> bool {
-        for retired in state.retired.clone().iter().filter(|r| is_due(r)) {
-            if self.is_stopping() {
-                return false;
-            }
-            let device = &retired.device;
+        if self.is_stopping() {
+            return false;
+        }
+        let due = state.retired.iter().filter(|retired| is_due(retired));
+        let due = due.map(|retired| retired.device.clone());
+        let due: Vec<_> = due
+            .filter(|device| {
+                let failure = state.failed.get(&removal_key(device));
+                !failure.is_some_and(Failure::blocks)
+            })
+            .collect();
+        if due.is_empty() {
+            return true;
+        }
+        let mut in_time = true;
+        for (device, result) in due.iter().zip(self.backend.remove_devices(&due)) {
             let key = removal_key(device);
-            if state.failed.get(&key).is_some_and(Failure::blocks) {
-                continue;
-            }
-            match self.backend.remove_device(device) {
+            match result {
                 Ok(()) => {
                     state.failed.remove(&key);
                     state.retired.retain(|r| r.device.serial != device.serial);
@@ -856,13 +929,11 @@ impl Inner {
                     let timeout = is_timeout(&error);
                     let action = format!("remove {}", device.spec.description);
                     self.note(&mut state.failed, &key, &action, error);
-                    if timeout {
-                        return false;
-                    }
+                    in_time &= !timeout;
                 }
             }
         }
-        true
+        in_time
     }
 
     /// Reports the existing devices that are to be used in place of virtual ones and are missing.
@@ -1662,7 +1733,9 @@ impl Inner {
         Ok(())
     }
 
-    fn teardown(&self) -> Vec<RoutingError> {
+    /// Undoes everything. The devices are removed by `until`, and what comes before that may take until
+    /// `halfway`, which is the deadline of the backend now.
+    fn teardown(&self, halfway: Instant, until: Instant) -> Vec<RoutingError> {
         let (restore, takes_microphone) = {
             let config = self.config.lock();
             (config.restore_defaults, config.takes_microphone())
@@ -1678,7 +1751,9 @@ impl Inner {
             // The server is gone, and so is everything in it.
             return errors;
         }
-        for (pair, copy) in state.copies.drain() {
+        let is_late = || Instant::now() >= halfway;
+        // Those that are left go with the devices.
+        for (pair, copy) in state.copies.drain().take_while(|_| !is_late()) {
             errors.extend(self.undo_copy(&graph, pair, &copy).err());
         }
         // Without a session manager nobody would follow these requests. The previous defaults stay
@@ -1707,20 +1782,27 @@ impl Inner {
                 {
                     let timeout = is_timeout(&error);
                     errors.push(error);
-                    if timeout {
+                    if timeout || is_late() {
                         // Every further one would take as long.
                         break;
                     }
                 }
             }
         }
-        for retired in state.retired.drain(..) {
-            errors.extend(self.backend.remove_device(&retired.device).err());
-        }
-        while let Some((device, existing)) = state.devices.pop_last() {
-            match self.backend.remove_device(&existing) {
-                Ok(()) => drop(self.events.publish(RouterEvent::DeviceRemoved(device))),
-                Err(error) => errors.push(error),
+        self.backend.set_deadline(Some(until));
+        // All at once, so that those who still play into them are waited for only once.
+        let retired = state.retired.drain(..).map(|r| (None, r.device));
+        let ours = state.devices.take().into_iter().rev();
+        let (kinds, devices): (Vec<_>, Vec<_>) = retired
+            .chain(ours.map(|(kind, device)| (Some(kind), device)))
+            .unzip();
+        for (kind, result) in kinds.into_iter().zip(self.backend.remove_devices(&devices)) {
+            match (result, kind) {
+                (Ok(()), Some(kind)) => {
+                    self.events.publish(RouterEvent::DeviceRemoved(kind));
+                }
+                (Ok(()), None) => {}
+                (Err(error), _) => errors.push(error),
             }
         }
         state.takeover = Takeover::default();

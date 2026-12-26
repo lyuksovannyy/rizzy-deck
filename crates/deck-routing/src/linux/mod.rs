@@ -64,6 +64,12 @@ const APPLY_TIMEOUT: Duration = Duration::from_secs(4);
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long nobody has played into a sink when it is removed. The session manager knows by then.
 const QUIET: Duration = Duration::from_millis(400);
+/// How much of the time before a deadline is kept for the removal itself.
+const REMOVAL_TIME: Duration = Duration::from_millis(500);
+/// What a tool gets at least, even when there is no time left.
+const COMMAND_TIME: Duration = Duration::from_millis(200);
+/// How long to wait before looking whether there is a new deadline.
+const STEP: Duration = Duration::from_millis(50);
 /// How often to cut links to a sink that somebody makes again.
 const CUTS: usize = 3;
 /// How long to wait before connecting to a server that went away.
@@ -85,6 +91,8 @@ struct Shared {
     child: Mutex<Option<Child>>,
     /// When the last link into a node was removed, by the serial of the node.
     left: Mutex<HashMap<u64, Instant>>,
+    /// See [`RoutingBackend::set_deadline`].
+    deadline: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -92,6 +100,30 @@ impl Shared {
     fn set(&self, graph: Graph) {
         note_left(&self.live.get(), &graph, &mut self.left.lock());
         self.live.set(graph);
+    }
+
+    /// This time, or the deadline if that is earlier.
+    fn by_deadline(&self, at: Instant) -> Instant {
+        self.deadline.lock().map_or(at, |deadline| deadline.min(at))
+    }
+
+    /// How long it is until this time, or until there is only `reserve` left before the deadline.
+    fn left_until(&self, at: Instant, reserve: Duration) -> Duration {
+        let now = Instant::now();
+        let at = at.saturating_duration_since(now);
+        let deadline = *self.deadline.lock();
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(now));
+        left.map_or(at, |left| left.saturating_sub(reserve).min(at))
+    }
+
+    /// For each of these sinks that something has just left: how long until the session manager
+    /// knows for sure.
+    fn unrest(&self, sinks: &[&Node]) -> impl Iterator<Item = Duration> {
+        let left = self.left.lock();
+        let at = sinks.iter().filter_map(|sink| left.get(&sink.serial));
+        let rest = at.filter_map(|at| QUIET.checked_sub(at.elapsed()));
+        let rest: Vec<_> = rest.filter(|rest| !rest.is_zero()).collect();
+        rest.into_iter()
     }
 }
 
@@ -152,11 +184,36 @@ impl PipeWire {
         })
     }
 
+    /// Runs one of the tools. Close to the deadline it gets just the time that it usually needs.
+    fn run(&self, program: &str, args: &[&str]) -> Result<Vec<u8>> {
+        let end = self.shared.by_deadline(Instant::now() + command::TIMEOUT);
+        let left = end.saturating_duration_since(Instant::now());
+        command::run_within(left.max(COMMAND_TIME), program, args)
+    }
+
     /// Waits until `find` finds something in the graph. Before giving up it asks the server, in case
     /// only the monitor is behind.
     fn wait_for<T>(&self, find: impl Fn(&Graph) -> Option<T>) -> Option<T> {
-        let found = self.shared.live.wait_for(APPLY_TIMEOUT, &find);
+        let found = self.wait_before(APPLY_TIMEOUT, Duration::ZERO, &find);
         found.or_else(|| find(&self.snapshot().ok()?))
+    }
+
+    /// Waits for that until `timeout`, or until there is only `reserve` left before the deadline.
+    fn wait_before<T>(
+        &self,
+        timeout: Duration,
+        reserve: Duration,
+        find: impl Fn(&Graph) -> Option<T>,
+    ) -> Option<T> {
+        let until = Instant::now() + timeout;
+        loop {
+            // In short steps, because the deadline may be set in the meantime.
+            let left = self.shared.left_until(until, reserve);
+            let found = self.shared.live.wait_for(left.min(STEP), &find);
+            if found.is_some() || left <= STEP {
+                return found;
+            }
+        }
     }
 
     /// The node in the graph as last reported, or else in a new one.
@@ -169,59 +226,127 @@ impl PipeWire {
         node.ok_or_else(|| RoutingError::NotFound(format!("audio node {id}")))
     }
 
-    /// Lets everybody leave a sink, so that nobody is paused when it goes.
-    fn vacate(&self, sink: &Node) {
-        // Those that were sent elsewhere are on their way.
-        let stays = |g: &Graph, link: &Link| {
-            let target = g.node(link.output_node).and_then(|n| n.target.as_ref());
-            target.is_some_and(|t| *t == sink.name || t.parse() == Ok(sink.serial))
+    /// Lets everybody leave these sinks, so that nobody is paused when they go. The waiting is for all
+    /// of them together.
+    fn vacate(&self, sinks: &[&Node]) {
+        let into = |graph: &Graph| -> Vec<Link> {
+            let links = sinks.iter().flat_map(|sink| links_into(graph, sink.id));
+            links.cloned().collect()
         };
-        let live = &self.shared.live;
-        live.wait_for(LEAVE_TIMEOUT, |g| {
-            links_into(g, sink.id).all(|l| stays(g, l)).then_some(())
+        // Those that were sent elsewhere are on their way.
+        let is_leaving = |graph: &Graph, link: &Link| {
+            let from = graph.node(link.output_node);
+            let target = from.and_then(|node| node.target.as_ref());
+            let is_stream = from.is_some_and(|node| node.stream_direction().is_some());
+            let is_meant = |sink: &&Node| {
+                sink.id == link.input_node
+                    && target.is_some_and(|t| *t == sink.name || t.parse() == Ok(sink.serial))
+            };
+            is_stream && !sinks.iter().any(is_meant)
+        };
+        let reserve = REMOVAL_TIME + QUIET + COMMAND_TIME;
+        self.wait_before(LEAVE_TIMEOUT, reserve, |graph| {
+            let mut links = into(graph).into_iter();
+            (!links.any(|link| is_leaving(graph, &link))).then_some(())
         });
+        let is_late = || {
+            let left = self.shared.left_until(Instant::now() + STEP, REMOVAL_TIME);
+            left.is_zero()
+        };
         for _ in 0..CUTS {
-            let graph = self.graph();
-            for link in links_into(&graph, sink.id) {
-                if let Err(error) = self.unlink_ports(link.output_port, link.input_port) {
-                    log::warn!("cannot take a stream off {}: {error}", sink.label());
+            for link in into(&self.graph()) {
+                if is_late() {
+                    break;
+                }
+                let ports = [link.output_port, link.input_port].map(|port| port.to_string());
+                match self.run("pw-link", &["-d", &ports[0], &ports[1]]) {
+                    // It has left by itself.
+                    Err(RoutingError::Command { message, .. })
+                        if message.contains("No such file or directory") => {}
+                    Err(error) => log::warn!("cannot take a stream off an output: {error}"),
+                    Ok(_) => {}
                 }
             }
-            loop {
-                let left = self.shared.left.lock().get(&sink.serial).copied();
-                let rest = left.and_then(|at| QUIET.checked_sub(at.elapsed()));
-                match rest.filter(|rest| !rest.is_zero()) {
-                    Some(rest) => std::thread::sleep(rest),
-                    None => break,
+            self.wait_before(LEAVE_TIMEOUT, REMOVAL_TIME, |graph| {
+                into(graph).is_empty().then_some(())
+            });
+            // Whoever has left last counts for all.
+            while let Some(rest) = self.shared.unrest(sinks).max() {
+                let left = self.shared.left_until(Instant::now() + rest, REMOVAL_TIME);
+                if left.is_zero() {
+                    break;
                 }
+                std::thread::sleep(left.min(STEP));
             }
-            if links_into(&self.graph(), sink.id).next().is_none() {
-                return;
+            if is_late() || into(&self.graph()).is_empty() {
+                break;
             }
         }
-        log::warn!("{} is removed while something plays into it", sink.label());
+        let graph = self.graph();
+        for sink in sinks {
+            if links_into(&graph, sink.id).next().is_some() {
+                log::warn!("{} is removed while something plays into it", sink.label());
+            } else if self.shared.unrest(&[sink]).next().is_some() {
+                let label = sink.label();
+                log::warn!("{label} is removed right after something has played into it");
+            }
+        }
     }
 
-    fn destroy(&self, node: &Node) -> Result<()> {
-        if node.is_sink() {
-            self.vacate(node);
+    /// Removes nodes, in this order.
+    fn destroy(&self, nodes: &[&Node]) -> Vec<Result<()>> {
+        let sinks: Vec<&Node> = nodes.iter().filter(|n| n.is_sink()).copied().collect();
+        if !sinks.is_empty() {
+            self.vacate(&sinks);
         }
-        let result = command::run("pw-cli", &["destroy", &node.id.to_string()]);
-        match result {
-            Err(RoutingError::Command { message, .. }) if message.contains("unknown global") => {}
-            other => drop(other?),
+        let mut results: Vec<Result<()>> = Vec::new();
+        for node in nodes {
+            let is_late = self
+                .shared
+                .left_until(Instant::now() + STEP, Duration::ZERO)
+                .is_zero();
+            let result = match results.last() {
+                // Every further one would take as long.
+                Some(Err(error)) if is_late => Err(error.clone()),
+                _ => match self.run("pw-cli", &["destroy", &node.id.to_string()]) {
+                    Err(RoutingError::Command { message, .. })
+                        if message.contains("unknown global") =>
+                    {
+                        Ok(())
+                    }
+                    other => other.map(drop),
+                },
+            };
+            results.push(result);
         }
-        let gone = |g: &Graph| g.node_by_serial(node.serial).is_none().then_some(());
-        self.wait_for(gone).ok_or_else(|| {
-            RoutingError::NotApplied(format!("the audio device {} did not go away", node.name))
-        })
+        let is_there = |graph: &Graph, node: &Node| graph.node_by_serial(node.serial).is_some();
+        let all_gone = |graph: &Graph| {
+            let mut asked = nodes.iter().zip(&results).filter(|(_, r)| r.is_ok());
+            (!asked.any(|(node, _)| is_there(graph, node))).then_some(())
+        };
+        if self.wait_for(all_gone).is_none() {
+            let graph = self.snapshot().unwrap_or_else(|_| (*self.graph()).clone());
+            for (node, result) in nodes.iter().zip(&mut results) {
+                if result.is_ok() && is_there(&graph, node) {
+                    *result = Err(RoutingError::NotApplied(format!(
+                        "the audio device {} did not go away",
+                        node.name
+                    )));
+                }
+            }
+        }
+        results
+    }
+
+    fn destroy_one(&self, node: &Node) -> Result<()> {
+        self.destroy(&[node]).into_iter().collect()
     }
 
     fn set_metadata(&self, subject: u64, key: &str, value: Option<(&str, &str)>) -> Result<()> {
         let subject = subject.to_string();
         let result = match value {
-            Some((value, kind)) => command::run("pw-metadata", &["--", &subject, key, value, kind]),
-            None => command::run("pw-metadata", &["-d", &subject, key]),
+            Some((value, kind)) => self.run("pw-metadata", &["--", &subject, key, value, kind]),
+            None => self.run("pw-metadata", &["-d", &subject, key]),
         };
         result.map(drop)
     }
@@ -235,7 +360,7 @@ impl PipeWire {
     fn control(&self, node: &Node, verb: &str, wpctl: &str, pactl: &str) -> Result<()> {
         if self.has_wpctl {
             let id = node.id.to_string();
-            return command::run("wpctl", &[verb, &id, wpctl]).map(drop);
+            return self.run("wpctl", &[verb, &id, wpctl]).map(drop);
         }
         if !self.has_pactl {
             return Err(RoutingError::unsupported(
@@ -252,7 +377,8 @@ impl PipeWire {
         let what = verb.trim_start_matches("set-");
         // pactl numbers objects by their serial.
         let serial = node.serial.to_string();
-        command::run("pactl", &[&format!("set-{kind}-{what}"), &serial, pactl]).map(drop)
+        self.run("pactl", &[&format!("set-{kind}-{what}"), &serial, pactl])
+            .map(drop)
     }
 
     fn controllable(&self, id: NodeId) -> Result<Node> {
@@ -306,7 +432,8 @@ impl RoutingBackend for PipeWire {
     }
 
     fn snapshot(&self) -> Result<Graph> {
-        Ok(read_objects(&[])?.graph())
+        let json = self.run("pw-dump", &[])?;
+        Ok(parse(&json)?.graph())
     }
 
     fn subscribe(&self) -> flume::Receiver<GraphEvent> {
@@ -328,7 +455,7 @@ impl RoutingBackend for PipeWire {
             match &existing.owner {
                 Some(owner) if *owner == self.owner => return Ok(device(existing)),
                 Some(owner) if owner.namespace == self.owner.namespace && !owner.is_alive() => {
-                    self.destroy(existing)?;
+                    self.destroy_one(existing)?;
                 }
                 owner => {
                     return Err(RoutingError::NameTaken {
@@ -341,7 +468,7 @@ impl RoutingBackend for PipeWire {
                 }
             }
         }
-        command::run(
+        self.run(
             "pw-cli",
             &[
                 "create-node",
@@ -360,7 +487,7 @@ impl RoutingBackend for PipeWire {
             return Ok(device);
         }
         if let Some(incomplete) = self.graph().node_by_name(&spec.name) {
-            self.destroy(incomplete)?;
+            self.destroy_one(incomplete)?;
         }
         Err(RoutingError::NotApplied(format!(
             "the audio device {:?} did not appear",
@@ -369,24 +496,46 @@ impl RoutingBackend for PipeWire {
     }
 
     fn remove_device(&self, device: &VirtualDevice) -> Result<()> {
+        let results = self.remove_devices(std::slice::from_ref(device));
+        results.into_iter().collect()
+    }
+
+    fn remove_devices(&self, devices: &[VirtualDevice]) -> Vec<Result<()>> {
         // Ids are reused, so look at what the id means now.
-        let graph = self.snapshot()?;
-        match graph.node_by_serial(device.serial) {
-            Some(node) if node.owner.as_ref() == Some(&self.owner) => self.destroy(node),
+        let graph = match self.snapshot() {
+            Ok(graph) => graph,
+            Err(error) => return vec![Err(error); devices.len()],
+        };
+        let nodes: Vec<Option<&Node>> = devices
+            .iter()
+            .map(|device| graph.node_by_serial(device.serial))
+            .collect();
+        let is_ours = |node: &Node| node.owner.as_ref() == Some(&self.owner);
+        let ours = nodes.iter().flatten().filter(|node| is_ours(node));
+        let ours: Vec<&Node> = ours.copied().collect();
+        let mut removed = self.destroy(&ours).into_iter();
+        let results = nodes.into_iter().map(|node| match node {
+            None => Ok(()),
+            Some(node) if is_ours(node) => removed.next().unwrap_or(Ok(())),
             Some(node) => Err(RoutingError::Invalid(format!(
                 "{} was not created by this process",
                 node.name
             ))),
-            None => Ok(()),
-        }
+        });
+        results.collect()
+    }
+
+    fn set_deadline(&self, at: Option<Instant>) {
+        *self.shared.deadline.lock() = at;
     }
 
     fn reclaim_stale(&self) -> Result<Vec<String>> {
         let graph = self.snapshot()?;
         let stale = stale_devices(&graph, &self.owner, OwnerTag::is_alive);
         let mut names = Vec::new();
-        for node in stale.iter().filter_map(|id| graph.node(*id)) {
-            self.destroy(node)?;
+        let stale: Vec<&Node> = stale.iter().filter_map(|id| graph.node(*id)).collect();
+        for (node, result) in stale.iter().zip(self.destroy(&stale)) {
+            result?;
             log::info!("removed {}, left behind by an earlier run", node.name);
             names.push(node.name.clone());
         }
@@ -394,7 +543,7 @@ impl RoutingBackend for PipeWire {
     }
 
     fn link_ports(&self, output: PortId, input: PortId) -> Result<()> {
-        match command::run("pw-link", &[&output.to_string(), &input.to_string()]) {
+        match self.run("pw-link", &[&output.to_string(), &input.to_string()]) {
             Err(RoutingError::Command { message, .. }) if message.contains("File exists") => {}
             Err(RoutingError::Command { message, .. })
                 if message.contains("No such file or directory") =>
@@ -417,7 +566,7 @@ impl RoutingBackend for PipeWire {
 
     fn unlink_ports(&self, output: PortId, input: PortId) -> Result<()> {
         let ports = [&output.to_string(), &input.to_string()];
-        match command::run("pw-link", &["-d", ports[0], ports[1]]) {
+        match self.run("pw-link", &["-d", ports[0], ports[1]]) {
             Err(RoutingError::Command { message, .. })
                 if message.contains("No such file or directory") => {}
             other => drop(other?),
@@ -579,8 +728,11 @@ fn node_properties(spec: &DeviceSpec, owner: &OwnerTag) -> String {
 }
 
 fn read_objects(args: &[&str]) -> Result<Objects> {
-    let json = command::run("pw-dump", args)?;
-    Objects::parse(&json).map_err(|e| RoutingError::Parse(format!("pw-dump: {e}")))
+    parse(&command::run("pw-dump", args)?)
+}
+
+fn parse(json: &[u8]) -> Result<Objects> {
+    Objects::parse(json).map_err(|e| RoutingError::Parse(format!("pw-dump: {e}")))
 }
 
 /// Follows the graph until the backend is dropped.

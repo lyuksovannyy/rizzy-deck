@@ -31,7 +31,7 @@ fn open(namespace: &str) -> Arc<dyn RoutingBackend> {
 fn options(namespace: &str) -> RouterOptions {
     RouterOptions {
         namespace: namespace.into(),
-        state_file: None,
+        ..RouterOptions::default()
     }
 }
 
@@ -1782,6 +1782,64 @@ fn private_players_are_not_paused() {
     let destroyed = Command::new("pw-cli").args(["destroy", &id]).status();
     assert!(destroyed.unwrap().success());
     eventually("the pause", || (player.pauses() > 0).then_some(()));
+}
+
+/// The user has sent these players into the channels, so nobody but the deck takes them out, and the
+/// session manager puts them back. All of them together may not take longer than one.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_stubborn_players_do_not_hold_up_the_end() {
+    const NAMESPACE: &str = "rizzy-test-stubborn";
+    const CHANNELS: [&str; 4] = ["system", "game", "voice", "music"];
+    require_private();
+    let dir = tempfile::tempdir().unwrap();
+    let sound = dir.path().join("sound");
+    write_sine(&sound, 440.0, 0.5, 120.0);
+    let backend = open(NAMESPACE);
+    let _hardware = speakers(backend.as_ref());
+    let names = ["One", "Two", "Three", "Four"];
+    let players = names.map(|name| Player::new(name, &sound, dir.path()));
+    let config = RoutingConfig {
+        channels: CHANNELS
+            .iter()
+            .map(|id| deck_routing::ChannelConfig::new(*id, *id))
+            .collect(),
+        ..settings()
+    };
+    for limit in [Duration::from_secs(4), Duration::from_millis(200)] {
+        let router = Router::start(backend.clone(), config.clone(), options(NAMESPACE)).unwrap();
+        assert_eq!(router.reconcile(), []);
+        for (player, id) in players.iter().zip(CHANNELS) {
+            let channel = format!("rizzy_test_stubborn.channel.{id}");
+            let stream = eventually("the stream", || {
+                let graph = backend.graph();
+                let mut streams = graph.streams(Direction::Playback);
+                let stream = streams.find(|node| node.app.name == player.app)?;
+                Some(stream.id)
+            });
+            let device = backend.graph().node_by_name(&channel).unwrap().id;
+            backend.move_stream(stream, Some(device)).unwrap();
+            eventually("the move", || {
+                (player.outputs(backend.as_ref()) == [channel.as_str()]).then_some(())
+            });
+        }
+        let started = std::time::Instant::now();
+        let errors = router.shutdown_within(limit);
+        let took = started.elapsed();
+        eprintln!("{} players, {limit:?}: {took:?}, {errors:?}", players.len());
+        assert!(took < Duration::from_millis(4500), "{took:?}");
+        eventually("the end of the devices", || {
+            devices_named("rizzy_test_stubborn")
+                .is_empty()
+                .then_some(())
+        });
+        if limit > Duration::from_secs(1) {
+            assert_eq!(errors, []);
+            std::thread::sleep(Duration::from_millis(1500));
+            let pauses = players.iter().map(Player::pauses);
+            assert_eq!(pauses.collect::<Vec<_>>(), [0; 4]);
+        }
+    }
 }
 
 /// Plays into a channel and the copies until it is killed.

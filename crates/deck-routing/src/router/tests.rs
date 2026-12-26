@@ -15,6 +15,12 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     /// Those that played into a sink when it was removed. WirePlumber asks them to pause.
     paused: Mutex<Vec<String>>,
+    /// While there is one, a removal waits for a message.
+    gate: Mutex<Option<flume::Receiver<()>>>,
+    /// How many devices were removed together, each time.
+    removals: Mutex<Vec<usize>>,
+    /// Whether there was a deadline, at each change of it.
+    deadlines: Mutex<Vec<Option<Instant>>>,
     /// Errors for the next attempts to create a device.
     failures: Mutex<Vec<RoutingError>>,
     /// There is always a chosen default, and it exists.
@@ -56,6 +62,9 @@ impl Fake {
             capabilities,
             calls: Mutex::default(),
             paused: Mutex::default(),
+            gate: Mutex::default(),
+            removals: Mutex::default(),
+            deadlines: Mutex::default(),
             failures: Mutex::default(),
             is_strict: Mutex::default(),
             call_microphone: Mutex::default(),
@@ -302,8 +311,19 @@ impl RoutingBackend for Fake {
             spec: spec.clone(),
         })
     }
+    fn remove_devices(&self, devices: &[VirtualDevice]) -> Vec<Result<()>> {
+        self.removals.lock().push(devices.len());
+        devices.iter().map(|d| self.remove_device(d)).collect()
+    }
+    fn set_deadline(&self, at: Option<Instant>) {
+        self.deadlines.lock().push(at);
+    }
     fn remove_device(&self, device: &VirtualDevice) -> Result<()> {
         self.call(format!("remove {}", device.spec.name));
+        let gate = self.gate.lock().clone();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(20));
+        }
         let graph = self.live.get();
         let into = graph.links.iter().filter(|l| l.input_node == device.node);
         let from = into.filter_map(|l| graph.node(l.output_node));
@@ -442,7 +462,8 @@ impl RoutingBackend for Fake {
 fn options() -> RouterOptions {
     RouterOptions {
         namespace: "test".into(),
-        state_file: None,
+        linger: Duration::from_millis(300),
+        ..RouterOptions::default()
     }
 }
 
@@ -1278,6 +1299,65 @@ fn a_copy_comes_and_goes_beside_what_plays() {
     assert_eq!(after.node(player), before.node(player));
     assert_eq!(after.defaults, before.defaults);
     assert_eq!(after.configured_defaults, before.configured_defaults);
+}
+
+/// The pages ask while they are drawn, and are invited to by the message that a device goes.
+#[test]
+fn nobody_waits_for_a_removal_to_see_the_devices() {
+    let fake = Fake::new();
+    let router = Arc::new(start(&fake, RoutingConfig::default()));
+    let kind = DeckDevice::Channel("music".into());
+    let resolved = |router: &Router| router.resolve(&music(), Direction::Playback);
+    assert!(router.devices().contains_key(&kind) && resolved(&router).is_some());
+    let old = resolved(&router).unwrap().serial;
+    let events = router.subscribe();
+    let (open, gate) = flume::unbounded();
+    *fake.gate.lock() = Some(gate);
+
+    // With another name it is made anew.
+    let mut config = router.config();
+    let channel = config.channels.iter_mut().find(|c| c.id == "music");
+    channel.unwrap().name = "Tunes".into();
+    router.set_config(config);
+    let gone = RouterEvent::DeviceRemoved(kind.clone());
+    eventually(|| events.try_iter().any(|event| event == gone));
+    eventually(|| fake.calls("remove test.channel.music") == 1);
+    let (tell, told) = flume::bounded(1);
+    let asked = router.clone();
+    std::thread::spawn(move || {
+        let seen = (asked.devices(), resolved(&asked), asked.config());
+        let _ = tell.send(seen);
+    });
+    let seen = told.recv_timeout(Duration::from_secs(5));
+    let (devices, node, _) = seen.expect("it waits for the removal");
+    assert!(!devices.contains_key(&kind) && node.is_none(), "half gone");
+    assert!(fake.live.get().node_by_serial(old).is_some(), "still there");
+
+    *fake.gate.lock() = None;
+    open.send(()).unwrap();
+    eventually(|| router.devices().contains_key(&kind));
+    assert_ne!(router.devices()[&kind].serial, old);
+}
+
+#[test]
+fn the_end_empties_all_outputs_together_and_in_time() {
+    let fake = Fake::new();
+    let router = start(&fake, RoutingConfig::default());
+    reconfigure(&router, |c| c.desktop_device = true);
+    // One that lingers goes along.
+    reconfigure(&router, |c| c.desktop_device = false);
+    let count = router.devices().len() + 1;
+    assert_eq!(*fake.removals.lock(), [0; 0]);
+    let limit = Duration::from_secs(3);
+    let started = Instant::now();
+    assert_eq!(router.shutdown_within(limit), []);
+    assert_eq!(*fake.removals.lock(), [count]);
+    let deadlines = fake.deadlines.lock();
+    let [Some(first), Some(last), None] = deadlines[..] else {
+        panic!("{deadlines:?}");
+    };
+    assert!(first < last && last <= started + limit + Duration::from_millis(500));
+    assert_eq!(fake.live.get().devices(Direction::Playback).count(), 1);
 }
 
 #[test]

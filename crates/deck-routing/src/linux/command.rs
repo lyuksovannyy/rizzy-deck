@@ -7,7 +7,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// The tools answer within milliseconds. One that hangs means that the server does.
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where a program is, if it is installed.
 pub(super) fn find(program: &str) -> Option<PathBuf> {
@@ -29,7 +29,7 @@ pub(super) struct Output {
 }
 
 /// Runs a command to its end, whatever its exit status is.
-pub(super) fn output(program: &str, args: &[&str]) -> Result<Output> {
+fn output(timeout: Duration, program: &str, args: &[&str]) -> Result<Output> {
     let failed = |message: String| RoutingError::Command {
         command: format!("{program} {}", args.join(" ")),
         message,
@@ -43,7 +43,7 @@ pub(super) fn output(program: &str, args: &[&str]) -> Result<Output> {
         .map_err(|e| failed(e.to_string()))?;
     let stdout = read_all(child.stdout.take());
     let stderr = read_all(child.stderr.take());
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut pause = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
@@ -57,7 +57,7 @@ pub(super) fn output(program: &str, args: &[&str]) -> Result<Output> {
                 let _ = child.wait();
                 return Err(failed(match result {
                     Err(e) => e.to_string(),
-                    _ => format!("no answer within {} s", TIMEOUT.as_secs()),
+                    _ => format!("no answer within {timeout:.1?}"),
                 }));
             }
         }
@@ -83,7 +83,12 @@ fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle
 
 /// Runs a command and returns what it printed, or an error if it failed.
 pub(super) fn run(program: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let output = output(program, args)?;
+    run_within(TIMEOUT, program, args)
+}
+
+/// Like [`run`], with another limit.
+pub(super) fn run_within(timeout: Duration, program: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let output = output(timeout, program, args)?;
     // pw-cli reports a failure in its output and still exits with 0.
     let text = String::from_utf8_lossy(&output.stdout);
     let reported = text
