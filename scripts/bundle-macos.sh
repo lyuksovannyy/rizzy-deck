@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds "Rizzy Deck.app" on a Mac. Not run on a Mac yet.
+# Builds "Rizzy Deck.app" on a Mac. .github/workflows/build.yml runs it, without a certificate.
 #
 #   scripts/bundle-macos.sh                 build, pack and sign
 #   scripts/bundle-macos.sh --debug         the same with a debug build

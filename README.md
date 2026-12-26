@@ -19,11 +19,15 @@ One script installs what the build needs, builds the program and installs it. Fr
 | Windows | `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1` |
 
 It knows Arch, Debian 12, Ubuntu 24.04, Fedora, openSUSE (Leap 16 or Tumbleweed) and what is based on them; on
-others it lists what to install and stops.
+others it lists what to install and stops. The PipeWire of Debian 12 is too old for a build: the script stops
+there and names the command that builds newer headers. A ready program needs none of that.
 
 On Linux, `scripts/make-desktop-entry.sh` only writes the launcher entry for a program that is already built,
 without installing or copying anything. It takes the program from `--binary FILE`, the script's own folder, the
 folder you are in, or the build output (release before debug), and `--remove` takes the entry away again.
+
+Without a build: the files under [Downloads and CI](#downloads-and-ci) are ready programs, and that section says
+how these scripts install them.
 
 **What was tried**: in containers of Debian 13, installing packages, a ready program and the optional programs, and
 removing the program again; on Debian 12, Ubuntu 24.04, Arch, Fedora 45 and Tumbleweed, the packages to run it. The
@@ -54,7 +58,8 @@ It prints a plan, shows every command before it runs, and asks before it uses ro
 Run it again after an update of the code, or after it was interrupted: it does only what is missing.
 
 A ready program for Linux only starts where glibc is at least as new as where it was built: one from an up-to-date
-Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and installs it only if you insist.
+Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and installs it only if you insist. The
+[downloads](#downloads-and-ci) are built for glibc 2.35.
 
 ## Features
 
@@ -245,8 +250,8 @@ A release build compiles several hundred crates and takes several minutes. The p
 
 ### Build on Linux
 
-You need a C and C++ compiler, `pkg-config`, clang with libclang, and the development files of PipeWire 0.3.65 or
-later, ALSA, xkbcommon with its X11 part, xcb and fontconfig.
+You need a C and C++ compiler, `pkg-config`, clang with libclang, and the development files of PipeWire, ALSA,
+xkbcommon with its X11 part, xcb and fontconfig.
 
 ```sh
 # Arch
@@ -255,10 +260,13 @@ sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbco
 ```
 
 ```sh
-# Debian, Ubuntu (package names not tried)
+# Debian 13, Ubuntu 24.04 and later
 sudo apt install build-essential pkg-config clang libclang-dev libpipewire-0.3-dev libasound2-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
 ```
+
+The headers of PipeWire have to be 0.3.68 or later. Ubuntu 22.04 and Debian 12 have older ones:
+`scripts/linux-build-deps.sh PREFIX` installs the packages and builds newer headers.
 
 ```sh
 cargo run --release -p rizzy-deck
@@ -279,7 +287,8 @@ It installs into `~/.local`; `PREFIX` changes that, and `--uninstall` removes it
 
 ### Build on Windows
 
-Not tried on Windows; the code was only type-checked from Linux. The expected steps:
+The workflow **Build** does this on GitHub's machines (see [Downloads and CI](#downloads-and-ci)). There the
+program was built and started with `--version`; nobody has used it on Windows yet.
 
 1. Install the Visual Studio Build Tools with the C++ workload, and LLVM for libclang
    (`winget install LLVM.LLVM`). Set `LIBCLANG_PATH` to `C:\Program Files\LLVM\bin`.
@@ -292,8 +301,10 @@ The installer is not signed, so Windows warns before it starts. The program alon
 
 ### Build on macOS
 
-Not tried on macOS; the code was only type-checked from Linux. With the command line tools of Apple
-(`xcode-select --install`), or Xcode should the build ask for the Metal compiler:
+The workflow **Build** does this on GitHub's machines, for Apple silicon and Intel (see
+[Downloads and CI](#downloads-and-ci)). There the program was built and started with `--version`; nobody has
+used it on a Mac yet. You need the command line tools of Apple (`xcode-select --install`), or Xcode should the
+build ask for the Metal compiler. GitHub's machines have Xcode, so the tools alone were not tried:
 
 ```sh
 scripts/bundle-macos.sh
@@ -308,6 +319,41 @@ trying things, but has no notifications and no login item under its name.
 
 `cargo build --release -p rizzy-deck --no-default-features` leaves out extensions in TypeScript and, on
 Linux, capturing the screen on Wayland, which needs PipeWire's files. With `--features tsx` added, extensions stay.
+
+## Downloads and CI
+
+The workflow **Build** makes the files below. Start it on GitHub under Actions, Build, Run workflow, where you
+choose the systems, or with `gh workflow run build.yml`. The run lists its files with their sizes and SHA-256,
+and keeps them for download at the bottom of its page, each in a zip of GitHub's. A pushed tag such as
+`v0.1.0` starts it too and puts the files into a draft release; that part was not tried yet.
+
+The names start with `rizzy-deck-<version>-<commit>`:
+
+| File | What it is |
+|---|---|
+| `-linux-x86_64.tar.gz` | The program with `install.sh` and a README of what it needs. For glibc 2.35 or later: Ubuntu 22.04, Debian 12, Fedora 36 |
+| `-linux-x86_64.AppImage` | The same program in one file. Make it executable and start it; without FUSE, add `--appimage-extract-and-run`. PipeWire, ALSA, xcb and the graphics driver come from your system |
+| `-macos-arm64.zip`, `-macos-x86_64.zip` | `Rizzy Deck.app` for Apple silicon and for Intel, macOS 14.2 or later |
+| `-windows-x64-setup.exe` | The installer, which also registers the virtual camera on Windows 11 |
+| `-windows-x64.zip` | The program and the camera component without an installer |
+
+To install a download on Linux:
+
+- The unpacked `tar.gz` has its own `install.sh`, which needs nothing else.
+- From a clone of this repository, `scripts/setup.sh --binary FILE` installs the program of the unpacked `tar.gz`
+  or the AppImage, with the packages it needs, and offers the optional steps of [Setup](#setup). It first starts
+  the file with `--version`, for which an AppImage needs FUSE. It refuses Ubuntu 22.04 as too old: use
+  `install.sh` there.
+- `scripts/make-desktop-entry.sh --binary FILE` leaves the program or the AppImage where it is and only adds it
+  to the application menu.
+
+ffmpeg is in none of them: it is large, has a license of its own, and the program finds the one you install.
+
+**Nothing is signed.** Linux does not mind. Windows says "Windows protected your PC": choose More info, Run
+anyway; with Smart App Control on, it refuses. macOS refuses the first start: move the app into
+Applications, try to open it, then choose Open Anyway in System Settings under Privacy & Security. It also asks
+for every permission again after each new build. `scripts/build-appimage.sh` and `scripts/build-tarball.sh` make
+the Linux files on your own computer.
 
 ## Use
 
@@ -369,9 +415,9 @@ cargo clippy -p <crate> --all-targets -- -D warnings
 On Linux, `scripts/check-macos.sh` type-checks the code for macOS, and `cargo check --target
 x86_64-pc-windows-gnu` that for Windows.
 
-There is no continuous integration. `.github/workflows` has a workflow for Windows and one for macOS, which
-build and test there, but pushing starts neither: run them by hand on the Actions page. Neither has been run
-yet.
+Pushing a branch starts no workflow. `.github/workflows` has one for Windows and one for macOS, which build and
+test there; run them by hand on the Actions page. Neither has been run yet. The third,
+[Build](#downloads-and-ci), makes the files for users.
 
 Tests that need a device, a display or the network are marked `#[ignore]`. **Some of them create a virtual
 keyboard and mouse and use them**, which types and clicks in whatever has the focus. Read the reason in the

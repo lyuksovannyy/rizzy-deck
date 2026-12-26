@@ -5,12 +5,24 @@
 #   packaging/linux/install.sh [binary]       install into $PREFIX (default: ~/.local)
 #   packaging/linux/install.sh --uninstall    remove what this script installed
 #
+# The same script is in the downloaded archive, beside the program: ./install.sh
+#
 # Files that are already as they should be are left alone. DESTDIR is put before every path, for
 # building a package. Settings and content of the user are never touched.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+if [[ -f "$HERE/rizzy-deck.svg" ]]; then
+  # Unpacked from the archive that scripts/build-tarball.sh makes: everything is beside this script.
+  PROGRAM="$HERE/rizzy-deck"
+  PICTURE="$HERE/rizzy-deck.svg"
+  LICENSES="$HERE/licenses"
+else
+  ROOT="$(cd "$HERE/../.." && pwd)"
+  PROGRAM="${CARGO_TARGET_DIR:-$ROOT/target}/release/rizzy-deck"
+  PICTURE="$ROOT/packaging/rizzy-deck.svg"
+  LICENSES="$ROOT/crates/deck-emoji/data"
+fi
 PREFIX="${PREFIX:-$HOME/.local}"
 DEST="${DESTDIR:-}$PREFIX"
 
@@ -68,7 +80,7 @@ case "${1:-}" in
     ;;
 esac
 
-BUILT="${1:-${CARGO_TARGET_DIR:-$ROOT/target}/release/rizzy-deck}"
+BUILT="${1:-$PROGRAM}"
 if [[ ! -f "$BUILT" || ! -x "$BUILT" ]]; then
   echo "error: there is no program at $BUILT" >&2
   echo "Build it with: cargo build --release -p rizzy-deck" >&2
@@ -78,14 +90,21 @@ fi
 # With the whole path, since a desktop does not always have ~/.local/bin in its PATH.
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-sed "s|^Exec=rizzy-deck|Exec=\"$PREFIX/bin/rizzy-deck\"|" "$HERE/rizzy-deck.desktop" >"$WORK/entry"
+# Quoted as deck_core::executables::quote_for_desktop_entry does it.
+QUOTED="$(printf '%s' "$PREFIX/bin/rizzy-deck" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
+while IFS= read -r line; do
+  case "$line" in
+    Exec=rizzy-deck*) line="Exec=\"$QUOTED\"${line#Exec=rizzy-deck}" ;;
+  esac
+  printf '%s\n' "$line"
+done <"$HERE/rizzy-deck.desktop" >"$WORK/entry"
 
 echo "Files:"
 put 755 "$BUILT" "$BINARY"
 put 644 "$WORK/entry" "$ENTRY"
-put 644 "$ROOT/packaging/rizzy-deck.svg" "$ICON"
-put 644 "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
-put 644 "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
+put 644 "$PICTURE" "$ICON"
+put 644 "$LICENSES/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
+put 644 "$LICENSES/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
 if [[ "$CHANGED" == yes ]]; then
   refresh
   echo "Installed."
