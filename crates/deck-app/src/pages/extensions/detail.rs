@@ -7,7 +7,7 @@ use super::{
 };
 use crate::services::{Request, Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, u};
-use crate::ui::{ICON_GAP, Keycaps, ROW_INSET, SectionHeader, icon};
+use crate::ui::{ActionTooltip as _, ICON_GAP, Keycaps, ROW_INSET, SectionHeader, icon};
 use deck_core::command::{CommandId, Invocation};
 use deck_ext::api::PaletteRow;
 use deck_ext::manifest::{CommandAction, CommandSpec, PaletteItem, RowAction};
@@ -379,7 +379,7 @@ impl ExtensionsPage {
                 .disabled(!enabled)
                 .when(index == 0, |this| {
                     let what = "Open the page, from the list";
-                    this.tooltip_with_action(what, &OpenSelected, Some(LIST_CONTEXT))
+                    this.tooltip_with_keys(what, &OpenSelected, LIST_CONTEXT, cx)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open(target.clone(), window, cx);

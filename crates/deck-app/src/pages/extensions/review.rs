@@ -5,7 +5,7 @@ use super::{Asked, CONTEXT, Choice, ExtensionsPage, Failure, InstallFolder, butt
 use crate::pages::diagnostics::open_file;
 use crate::services::{ServiceId, Services, sentence};
 use crate::theme::{ActiveTokens as _, Tokens, u};
-use crate::ui::{ICON_GAP, ROW_INSET, icon};
+use crate::ui::{ActionTooltip as _, ICON_GAP, ROW_INSET, icon};
 use deck_ext::manifest::MANIFEST_FILE;
 use deck_ext::{Capabilities, ExtensionHost, Manifest, runs_scripts};
 use gpui_kit::base::TestSupportExt as _;
@@ -337,7 +337,7 @@ impl ExtensionsPage {
         let tokens = cx.tokens();
         let actions = [
             button("choose-another", "Choose another folder\u{2026}")
-                .tooltip_with_action("Choose another folder", &InstallFolder, Some(CONTEXT))
+                .tooltip_with_keys("Choose another folder", &InstallFolder, CONTEXT, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.ask_folder(window, cx))),
             button("dismiss-not-installed", "Dismiss").on_click(cx.listener(
                 |this, _, window, cx| {
