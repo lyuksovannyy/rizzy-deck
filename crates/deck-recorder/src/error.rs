@@ -95,6 +95,12 @@ pub enum RecorderError {
          yourself and restart Rizzy Deck"
     )]
     NotSaved,
+    /// None of the files of a recording is there.
+    #[error("the files of this recording were moved or deleted")]
+    NothingToPlay,
+    /// A part of the application that is still to be written.
+    #[error("{0} is not possible in this version yet")]
+    NotYet(&'static str),
     /// The recorder has shut down.
     #[error("the recorder is not running")]
     Closed,
@@ -104,6 +110,18 @@ impl RecorderError {
     pub(crate) fn io(what: impl Into<String>) -> impl FnOnce(io::Error) -> Self {
         let what = what.into();
         move |source| Self::Io { what, source }
+    }
+
+    /// Whether it is about a place this program may only read, so that trying again would not help.
+    pub fn is_read_only(&self) -> bool {
+        let Self::File(FsError::Write { source, .. }) = self else {
+            return false;
+        };
+        let kind = source.kind();
+        matches!(
+            kind,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        )
     }
 
     /// The error for a missing ffmpeg, with what to do about it on this system.

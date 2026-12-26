@@ -7,6 +7,7 @@ use deck_core::media::{
     audio_channel, video_channel,
 };
 use deck_core::paths::Paths;
+use deck_recorder::takes::Take;
 use deck_recorder::*;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -723,6 +724,9 @@ fn a_replay_of_split_mode() {
         println!("{} {first} {track:?}", track.file);
         assert!(first.abs_diff(track.file_start_ms) <= 1, "{track:?}");
         assert_eq!(track.file_start_ms > 500, is_late, "{track:?}");
+        let across = info["streams"][0]["width"].as_u64();
+        assert_eq!(track.width.map(u64::from), across, "{track:?}");
+        assert_eq!(track.fps.is_some(), across.is_some(), "{track:?}");
         let seen = track.start_offset_ms;
         assert!(!is_late || seen.abs_diff(first) < 100, "{track:?}");
     }
@@ -941,7 +945,10 @@ fn a_dead_encoder_is_replaced() {
 
     let manifest = Manifest::load(&saved.folder).unwrap();
     assert!(manifest.complete);
-    assert_eq!(manifest.program.unwrap().more_files, ["program_2.mkv"]);
+    let take = Take::load(&saved.folder, &manifest).unwrap();
+    let program = manifest.program.unwrap();
+    assert_eq!(program.more_files, ["program_2.mkv"]);
+    assert_eq!(program.fps, Some(FrameRate::FPS_30));
     // A viewer that knows only tracks finds both, one after the other.
     let [one, two] = &manifest.tracks[..] else {
         panic!("{:?}", manifest.tracks);
@@ -949,6 +956,16 @@ fn a_dead_encoder_is_replaced() {
     assert_eq!((&*one.file, &*two.file), ("program.mkv", "program_2.mkv"));
     assert_eq!(one.start_offset_ms, 0);
     assert_eq!(one.duration_ms, two.start_offset_ms);
+    assert_eq!(program.more_from_ms, [two.start_offset_ms]);
+    // For the player they are one video.
+    let [tile] = &take.tiles[..] else {
+        panic!("{:?}", take.tiles);
+    };
+    assert_eq!(
+        (tile.id.as_str(), tile.size()),
+        (deck_recorder::takes::PROGRAM, Some((320, 180)))
+    );
+    assert_eq!(tile.parts[1].from, ms(two.start_offset_ms));
     assert_eq!(two.start_offset_ms + two.duration_ms, manifest.duration_ms);
     // What the dead one had not written is counted.
     let kept = times(&folder.join("program.mkv"), "v:0").len() as f64;
@@ -1171,6 +1188,14 @@ fn a_source_that_grows_goes_on_in_a_larger_file() {
         };
         assert_eq!(size(&small.file), (Some(320), Some(180)));
         assert_eq!(size(&large.file), (Some(640), Some(360)));
+        // The player shows both as one video with one sound.
+        let take = Take::load(&folder, &manifest).unwrap();
+        assert_eq!((take.tiles.len(), take.sounds.len()), (1, 1));
+        let sizes = take.tiles[0].parts.iter().filter_map(|part| part.picture);
+        let sizes: Vec<_> = sizes
+            .map(|picture| (picture.width, picture.height))
+            .collect();
+        assert_eq!(sizes, [(320, 180), (640, 360)]);
         // One goes on where the other ends, and both have their sound.
         let end = small.start_offset_ms + small.duration_ms;
         assert!(end.abs_diff(large.start_offset_ms) <= 40, "{end}");
