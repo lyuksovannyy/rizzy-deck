@@ -16,6 +16,7 @@ use crate::services::{BindingId, Services, Shortcuts};
 use crate::{bridge, keys, unused_keys};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, SharedString};
 
 /// Where a key works.
@@ -37,6 +38,12 @@ pub enum Where {
     MacroActions,
     /// On the page Recorder.
     Recorder,
+    /// In the list of recordings.
+    Recordings,
+    /// In the player of a recording.
+    Player,
+    /// There, while the videos of a custom layout are moved.
+    Arranging,
     /// On the page Radial Menus.
     Radial,
     /// On the page AI, or in the answer that the palette shows.
@@ -64,7 +71,7 @@ impl Where {
             Self::Mixer => "Mixer",
             Self::Soundboard => "Soundboard",
             Self::Macros | Self::MacroList | Self::MacroActions => "Macros",
-            Self::Recorder => "Recorder",
+            Self::Recorder | Self::Recordings | Self::Player | Self::Arranging => "Recorder",
             Self::Radial => "Radial Menus",
             Self::Ai => "AI",
             Self::Extensions => "Extensions",
@@ -166,6 +173,7 @@ builtin_keys! {
     MINIMIZE: Everywhere, "Cmd+M", "Minimize";
     // The Kit binds it.
     OPEN_ITEM_MENU: Everywhere, "Shift+F10", "Open the menu of an item";
+    OPEN_ITEM_MENU_TOO: Everywhere, "Menu", "Open the menu of an item";
 
     RENAME_CHANNEL: Mixer, "F2", "Rename";
     MOVE_CHANNEL_LEFT: Mixer, "Alt+Left", "Move";
@@ -234,13 +242,54 @@ builtin_keys! {
     RENAME_SCENE: Recorder, "F2", "Rename";
     RENAME_FILE: Recorder, "F2", "Rename";
     DELETE_SCENE: Recorder, "Delete", "Delete";
-    DELETE_RECORDING: Recorder, "Delete", "Delete";
     MOVE_SCENE_LEFT: Recorder, "Alt+Left", "Move";
     MOVE_SCENE_RIGHT: Recorder, "Alt+Right", "Move";
     MOVE_SOURCE_UP: Recorder, "Alt+Up", "Move";
     MOVE_SOURCE_DOWN: Recorder, "Alt+Down", "Move";
     // For what is not shared, in the list of sources and in the cards of split mode.
     SHARE_AGAIN: Recorder, "A", "Ask to share again";
+
+    PLAY_CHOSEN: Recordings, "Space", "Play or pause";
+    GO_TO_PLAYER: Recordings, "Enter", "Go to the player";
+    DELETE_RECORDING: Recordings, "Delete", "Delete";
+    DELETE_RECORDING_TOO: Recordings, "Backspace", "Delete";
+
+    PLAY_RECORDING: Player, "Space", "Play or pause";
+    SKIP_BACK: Player, "Left", "Back 5 s";
+    SKIP_FORWARD: Player, "Right", "Forward 5 s";
+    NUDGE_BACK: Player, "Shift+Left", "Back 1 s";
+    NUDGE_FORWARD: Player, "Shift+Right", "Forward 1 s";
+    PREVIOUS_PICTURE: Player, "Comma", "Previous picture";
+    NEXT_PICTURE: Player, "Period", "Next picture";
+    GO_TO_START: Player, "Home", "Go to the start";
+    GO_TO_END: Player, "End", "Go to the end";
+    PREVIOUS_MARK: Player, "P", "Previous mark";
+    NEXT_MARK: Player, "N", "Next mark";
+    // While the videos are arranged, these select one.
+    FIRST_VIDEO: Player, "1", "Show only one video";
+    SECOND_VIDEO: Player, "2", "Show only one video";
+    THIRD_VIDEO: Player, "3", "Show only one video";
+    FOURTH_VIDEO: Player, "4", "Show only one video";
+    FIFTH_VIDEO: Player, "5", "Show only one video";
+    SIXTH_VIDEO: Player, "6", "Show only one video";
+    SEVENTH_VIDEO: Player, "7", "Show only one video";
+    EIGHTH_VIDEO: Player, "8", "Show only one video";
+    NINTH_VIDEO: Player, "9", "Show only one video";
+    ALL_VIDEOS: Player, "0", "Show all videos";
+    MUTE_PLAYER: Player, "M", "Mute";
+    FULL_SCREEN: Player, "F", "Full screen";
+    STEP_BACK: Player, "Escape", "One step back";
+    MOVE_VIDEO_LEFT: Arranging, "Left", "Move";
+    MOVE_VIDEO_RIGHT: Arranging, "Right", "Move";
+    MOVE_VIDEO_UP: Arranging, "Up", "Move";
+    MOVE_VIDEO_DOWN: Arranging, "Down", "Move";
+    MOVE_VIDEO_FAR_LEFT: Arranging, "Shift+Left", "Move farther";
+    MOVE_VIDEO_FAR_RIGHT: Arranging, "Shift+Right", "Move farther";
+    MOVE_VIDEO_FAR_UP: Arranging, "Shift+Up", "Move farther";
+    MOVE_VIDEO_FAR_DOWN: Arranging, "Shift+Down", "Move farther";
+    SHRINK_VIDEO: Arranging, "Minus", "Make smaller";
+    ENLARGE_VIDEO: Arranging, "Equal", "Make larger";
+    ENLARGE_VIDEO_TOO: Arranging, "Shift+Equal", "Make larger";
 
     MOVE_ITEM_LEFT: Radial, "Alt+Left", "Move";
     MOVE_ITEM_RIGHT: Radial, "Alt+Right", "Move";
@@ -310,6 +359,8 @@ builtin_keys! {
 
 /// Lets the shortcuts of the user go first, in every window that is open now or later.
 pub(crate) fn install(cx: &mut App) {
+    // The Kit binds only Shift+F10.
+    cx.bind_keys([OPEN_ITEM_MENU_TOO.bind(ShowContextMenu, None, cx)]);
     // Before the key bindings and before every view. What reads keys the same way, to record them,
     // still gets them; the lists with such a reader of their own ask `is_replaced` themselves.
     cx.intercept_keystrokes(|event, window, cx| {

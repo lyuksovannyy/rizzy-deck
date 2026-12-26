@@ -5,7 +5,7 @@ use super::super::widgets::{Titled as _, icon_button};
 use super::RecordingPlayer;
 use super::keys::{Press, hint};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::percent;
+use crate::ui::{SteadyTooltip as _, percent};
 use deck_recorder::takes::{LayoutMode, Seek};
 use gpui_kit::accesskit::ActionData;
 use gpui_kit::base::TestSupportExt as _;
@@ -36,7 +36,7 @@ impl RecordingPlayer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.tokens().clone();
-        let is_playing = self.state.is_playing;
+        let is_playing = self.is_playing();
         let (sign, title) = match is_playing {
             true => ("pause", "Pause"),
             false => ("play", "Play"),
@@ -47,7 +47,7 @@ impl RecordingPlayer {
                       press: Press,
                       cx: &mut Context<Self>| {
             icon_button(id, sign, title, cx)
-                .tooltip(hint(title, press))
+                .tooltip(hint(title, press, cx))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if !event.is_keyboard() {
                         // So that the keys go on working, and Space plays.
@@ -84,7 +84,7 @@ impl RecordingPlayer {
                 .id("reduced-rate")
                 .flex_none()
                 .child(small(format!("{fps} fps")))
-                .tooltip(|window, cx| {
+                .steady_tooltip(|window, cx| {
                     let why = "This computer is too slow to show every picture.";
                     Tooltip::new(why).build(window, cx)
                 })
@@ -248,7 +248,7 @@ impl RecordingPlayer {
                     .justify_center()
                     .items_center()
                     .child(div().w(px(2.0)).h(u(12.0)).bg(tokens.text_secondary))
-                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                    .steady_tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
             });
         let marks: Vec<_> = marks.collect();
         let (bounds, is_seeking) = (self.bar.clone(), self.is_seeking);

@@ -7,11 +7,13 @@
 //! - `stage` has the videos, and moves them in the custom layout.
 //! - `transport` has the time, the volume and the layout.
 //! - `tracks` lists the videos and sounds.
+//! - `actions` has what can be done with one of them.
 //! - [`keys`] has all keys.
 //!
 //! How a recording is watched is kept beside it, in its [`TakeView`]. The volume, and the layout for
 //! recordings without one of their own, are in the [`PlaybackSettings`].
 
+mod actions;
 pub mod keys;
 mod stage;
 mod tracks;
@@ -36,7 +38,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -232,6 +234,8 @@ pub struct RecordingPlayer {
     pictures: BTreeMap<usize, Arc<RenderImage>>,
     /// The time the controls show.
     position: Duration,
+    /// It plays as soon as it is open.
+    plays_soon: bool,
     /// The pointer holds the time.
     is_seeking: bool,
     /// The place in [`Take::tiles`] of the one video that is shown alone.
@@ -252,6 +256,8 @@ pub struct RecordingPlayer {
     rooms: BTreeMap<usize, CanvasSize>,
     /// What the player was told last.
     told: Option<PlayView>,
+    /// The keyboard of each video on the stage, by its place in the take.
+    tile_focus: RefCell<HashMap<usize, FocusHandle>>,
     volume: Entity<SliderState>,
     volumes: HashMap<String, Entity<SliderState>>,
     tracks_scroll: ScrollHandle,
@@ -323,6 +329,7 @@ impl RecordingPlayer {
             state: PlayerState::default(),
             pictures: BTreeMap::new(),
             position: Duration::ZERO,
+            plays_soon: false,
             is_seeking: false,
             solo: None,
             arranging: None,
@@ -334,6 +341,7 @@ impl RecordingPlayer {
             bar: Rc::default(),
             rooms: BTreeMap::new(),
             told: None,
+            tile_focus: RefCell::default(),
             volume,
             volumes: HashMap::new(),
             tracks_scroll: ScrollHandle::new(),
@@ -455,6 +463,7 @@ impl RecordingPlayer {
             }
             Err(error) => {
                 log::info!("{} is not played: {error}", self.session.folder.display());
+                self.plays_soon = false;
                 self.status = Status::Failed(Trouble::of(&error));
             }
         }
@@ -520,6 +529,9 @@ impl RecordingPlayer {
             }),
         });
         self.tell();
+        if std::mem::take(&mut self.plays_soon) {
+            self.toggle_play(cx);
+        }
     }
 
     fn on_event(&mut self, event: PlayerEvent, cx: &mut Context<Self>) {
@@ -561,6 +573,7 @@ impl RecordingPlayer {
             self.leave_full_screen(window);
             self.arranging = None;
             self.is_seeking = false;
+            self.plays_soon = false;
             self.open = None;
             self.pictures.clear();
             self.state.is_playing = false;
@@ -601,9 +614,9 @@ impl RecordingPlayer {
 
     // What the user does
 
-    /// Whether it plays.
+    /// Whether it plays, or will as soon as it can.
     pub fn is_playing(&self) -> bool {
-        self.state.is_playing
+        self.state.is_playing || self.plays_soon
     }
 
     /// The time that is shown.
@@ -640,6 +653,10 @@ impl RecordingPlayer {
         let is_playing = self.state.is_playing;
         self.is_used = true;
         let Some(player) = self.player() else {
+            if matches!(self.status, Status::Opening { .. }) {
+                self.plays_soon = !self.plays_soon;
+                cx.notify();
+            }
             return;
         };
         if is_playing {
@@ -1047,6 +1064,7 @@ impl Render for RecordingPlayer {
             .key_context("RecordingPlayer")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_action(cx.listener(Self::open_menu))
             .w_full()
             .when(self.standing == Standing::Beside, |this| this.h_full())
             .flex()

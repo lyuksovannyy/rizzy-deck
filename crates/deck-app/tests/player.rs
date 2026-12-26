@@ -8,10 +8,10 @@ use deck_core::serde_json::{self, Value};
 use deck_recorder::RecorderError;
 use deck_recorder::takes::fake::{Asked, FakeFile};
 use deck_recorder::takes::{LayoutMode, StageRect, VIEW_FILE};
-use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point,
-    ScrollDelta, TestAppContext, Window, point, px, size,
+    Role, ScrollDelta, TestAppContext, Window, point, px, size,
 };
 use rizzy_deck::pages::recorder::player::RecordingPlayer;
 use rizzy_deck::pages::recorder::player::keys::Press;
@@ -168,6 +168,45 @@ impl Test {
             window.pointer_up(to, MouseButton::Left, cx);
             window.change_modifiers(Modifiers::default(), cx);
         });
+    }
+
+    fn right_click(&self, cx: &mut TestAppContext, at: Point<Pixels>) {
+        self.act(cx, |window, cx| {
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Right, cx);
+            window.pointer_up(at, MouseButton::Right, cx);
+        });
+        self.act(cx, |_, _| {});
+    }
+
+    fn center(&self, cx: &mut TestAppContext, id: &str) -> Point<Pixels> {
+        self.bounds(cx, id).center()
+    }
+
+    /// The middle of a row in the list.
+    fn row(&self, cx: &mut TestAppContext, index: usize) -> Point<Pixels> {
+        let mut at = Point::default();
+        self.act(cx, |window, _| {
+            at = window.find_all("header")[index].bounds().center();
+        });
+        at
+    }
+
+    /// What the open menu offers.
+    fn menu(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let mut found = Vec::new();
+        self.act(cx, |window, _| {
+            let all = window.elements().into_iter();
+            let items = all.filter(|element| element.role() == Some(Role::MenuItem));
+            found = items
+                .filter_map(|item| Some(item.label()?.to_owned()))
+                .collect();
+        });
+        found
+    }
+
+    fn shown(&self, cx: &TestAppContext) -> String {
+        self.ask(cx, |player| player.session().folder_name())
     }
 
     fn player(&self, cx: &TestAppContext) -> Entity<RecordingPlayer> {
@@ -981,4 +1020,215 @@ fn a_volume_is_not_lost_with_the_next_recording(cx: &mut TestAppContext) {
     test.wait(cx);
     assert_eq!(test.ask(cx, |player| player.session().folder_name()), "two");
     assert!(test.has_label(cx, "Unmute"));
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_the_actions_of_a_recording(cx: &mut TestAppContext) {
+    let test = Test::open(
+        cx,
+        &[("one", split()), ("two", split()), ("three", split())],
+    );
+    test.wait(cx);
+    let all = [
+        "Play",
+        "Open folder",
+        "Show in folder",
+        "Delete recording\u{2026}",
+    ];
+    let second = test.row(cx, 1);
+    test.right_click(cx, second);
+    assert_eq!(test.menu(cx), all);
+    assert_eq!(test.shown(cx), "two", "it is selected");
+    test.press(cx, &["escape"]);
+    assert!(test.menu(cx).is_empty());
+    // The row has the keyboard again.
+    test.press(cx, &["down"]);
+    assert_eq!(test.shown(cx), "three");
+    test.press(cx, &["up"]);
+
+    // From the keyboard, and with it to the end.
+    for key in ["shift-f10", "menu"] {
+        test.press(cx, &[key]);
+        assert_eq!(test.menu(cx), all, "{key}");
+        test.press(cx, &["escape"]);
+        assert!(test.menu(cx).is_empty(), "{key}");
+    }
+    test.wait(cx);
+    test.press(cx, &["shift-f10", "down", "enter"]);
+    assert!(test.menu(cx).is_empty(), "it closes after an action");
+    assert!(test.ask(cx, RecordingPlayer::is_playing));
+    test.press(cx, &["shift-f10"]);
+    assert_eq!(test.menu(cx)[0], "Pause");
+    // A click elsewhere closes it.
+    let elsewhere = test.center(cx, "recording-player");
+    test.act(cx, |window, cx| {
+        window.pointer_move(elsewhere, None, cx);
+        window.pointer_down(elsewhere, MouseButton::Left, cx);
+        window.pointer_up(elsewhere, MouseButton::Left, cx);
+    });
+    assert!(test.menu(cx).is_empty());
+
+    // The button has the same, but for what has buttons beside it.
+    test.click(cx, "recording-menu");
+    assert_eq!(test.menu(cx), all[2..]);
+    test.press(cx, &["escape"]);
+
+    // One that is not open yet plays as soon as it is.
+    let third = test.row(cx, 2);
+    test.right_click(cx, third);
+    test.click_label(cx, "Play");
+    assert_eq!(test.shown(cx), "three");
+    test.wait(cx);
+    assert!(test.ask(cx, RecordingPlayer::is_playing));
+    settle(cx, "sound", |cx| {
+        test.app.speaker.advance(Duration::from_millis(10));
+        test.position(cx) > Duration::from_millis(100)
+    });
+
+    // Both keys and the menu ask before they delete.
+    for by in ["delete", "backspace", "menu"] {
+        let third = test.row(cx, 2);
+        if by == "menu" {
+            test.right_click(cx, third);
+            test.click_label(cx, "Delete recording\u{2026}");
+        } else {
+            test.right_click(cx, third);
+            test.press(cx, &["escape", by]);
+        }
+        assert!(test.has_label(cx, "Delete recording"), "{by}");
+        test.press(cx, &["escape"]);
+        assert!(!test.has_label(cx, "Delete recording"), "{by}");
+    }
+    assert!(test.path("three").exists());
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_row_that_opens_below_itself(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split()), ("two", split())]);
+    cx.simulate_window_resize(test.window, size(px(620.0), px(1100.0)));
+    let second = test.row(cx, 1);
+    test.right_click(cx, second);
+    let is_open = |cx: &TestAppContext| {
+        let player = |page: &RecorderPage, _: &App| page.recording_player().is_some();
+        test.page.read_with(cx, player)
+    };
+    assert!(!is_open(cx), "nothing moves from under the menu");
+    test.click_label(cx, "Play");
+    assert!(is_open(cx));
+    assert_eq!(test.shown(cx), "two");
+    test.wait(cx);
+    assert!(test.ask(cx, RecordingPlayer::is_playing));
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_the_actions_of_a_video(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    let left = test.center(cx, "video-Left");
+    test.right_click(cx, left);
+    assert_eq!(test.menu(cx), ["Show only this video", "Hide", "Open file"]);
+    assert_eq!(test.names(cx).len(), 3, "a right click alone does nothing");
+    // The keys of the player go on working after it.
+    test.press(cx, &["escape", "space"]);
+    assert!(test.ask(cx, RecordingPlayer::is_playing));
+    test.press(cx, &["space"]);
+
+    test.right_click(cx, left);
+    test.click_label(cx, "Show only this video");
+    assert_eq!(test.names(cx), ["Left"]);
+    test.press(cx, &["space"]);
+    assert!(test.ask(cx, RecordingPlayer::is_playing));
+    test.press(cx, &["space"]);
+    // The one on the stage needs no pointer.
+    for key in ["shift-f10", "menu"] {
+        test.press(cx, &[key]);
+        assert_eq!(
+            test.menu(cx),
+            ["Show all videos", "Hide", "Open file"],
+            "{key}"
+        );
+        test.press(cx, &["escape"]);
+    }
+    test.press(cx, &["menu", "down", "enter"]);
+    assert_eq!(test.names(cx).len(), 3);
+
+    // In full screen, too.
+    test.press(cx, &["f"]);
+    let left = test.center(cx, "video-Left");
+    test.right_click(cx, left);
+    test.click_label(cx, "Hide");
+    assert_eq!(test.names(cx), ["Wide", "Right"]);
+    test.press(cx, &["escape"]);
+    assert!(!test.has(cx, "full-screen"));
+
+    // The rows below say the same.
+    let row = |cx: &mut TestAppContext, name: &str| {
+        let mut at = None;
+        test.act(cx, |window, _| {
+            let mut all = window.elements().into_iter();
+            let is_it = |element: &ElementSnapshot| {
+                element.role() == Some(Role::ListItem) && element.label() == Some(name)
+            };
+            at = all.find(is_it).map(|row| row.bounds().center());
+        });
+        at.unwrap()
+    };
+    let at = row(cx, "Left");
+    test.right_click(cx, at);
+    assert_eq!(test.menu(cx), ["Show", "Open file"]);
+    test.click_label(cx, "Show");
+    assert_eq!(test.names(cx).len(), 3);
+    let at = row(cx, "Music");
+    test.right_click(cx, at);
+    assert_eq!(test.menu(cx), ["Mute", "Open file"]);
+    test.click_label(cx, "Mute");
+    assert!(test.has_label(cx, "Unmute Music"));
+    test.right_click(cx, at);
+    test.click_label(cx, "Open file");
+    let opened = test.app.opened.list();
+    assert!(opened[0].ends_with("one/Music.flac"), "{opened:?}");
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_video_has_its_sound(cx: &mut TestAppContext) {
+    let made = Made {
+        program: Some((1920, 1080)),
+        ..split()
+    };
+    let test = Test::open(cx, &[("one", made)]);
+    test.wait(cx);
+    let scene = test.center(cx, "video-program");
+    test.right_click(cx, scene);
+    // There is no other video to hide for this one.
+    assert_eq!(test.menu(cx), ["Hide", "Mute its sound", "Open file"]);
+    test.click_label(cx, "Mute its sound");
+    assert!(test.has_label(cx, "Unmute Whole mix"));
+    test.right_click(cx, scene);
+    test.click_label(cx, "Unmute its sound");
+    assert!(test.has_label(cx, "Mute Whole mix"));
+}
+
+#[gpui_kit::test]
+fn the_menu_selects_a_video_that_is_arranged(cx: &mut TestAppContext) {
+    let test = Test::open(cx, &[("one", split())]);
+    test.wait(cx);
+    test.pick_layout(cx, "Custom");
+    let all = ["Make larger", "Make smaller", "Hide", "Open file"];
+    let left = test.center(cx, "video-Left");
+    test.right_click(cx, left);
+    assert_eq!(test.menu(cx), all);
+    assert!(test.has(cx, "place-handle+1+1"), "it is selected");
+    let before = test.place(cx, "Left");
+    test.click_label(cx, "Make larger");
+    let larger = test.place(cx, "Left");
+    assert!((larger.width - before.width - 10.0).abs() < 0.1);
+    // By number, and then from the keyboard.
+    test.press(cx, &["3", "menu"]);
+    assert_eq!(test.menu(cx), all);
+    test.press(cx, &["escape", "right"]);
+    near(test.place(cx, "Left"), larger);
+    test.press(cx, &["menu"]);
+    test.click_label(cx, "Hide");
+    assert_eq!(test.names(cx), ["Wide", "Left"]);
+    assert!(!test.has(cx, "place-handle+1+1"));
 }

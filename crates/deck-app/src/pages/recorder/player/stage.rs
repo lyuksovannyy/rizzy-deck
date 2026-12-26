@@ -2,10 +2,13 @@
 
 use super::super::picture::filled;
 use super::super::widgets::Titled as _;
+use super::actions::Entry;
+use super::keys;
 use super::transport::TRANSPORT;
 use super::{FullScreen, RecordingPlayer, Status};
+use crate::builtin_keys as all;
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
-use crate::ui::icon;
+use crate::ui::{Keycaps, SteadyTooltip as _, icon};
 use deck_recorder::CanvasSize;
 use deck_recorder::takes::{
     CustomLayout, LayoutMode, PlaceHandle, Placed, ProblemWith, SNAP_REACH, SnapGuides, SnapLines,
@@ -14,6 +17,7 @@ use deck_recorder::takes::{
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, ShowContextMenu};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -283,17 +287,15 @@ impl RecordingPlayer {
             .child(
                 div()
                     .id("arrange-hint")
+                    .test_support()
                     .flex_1()
                     .min_w(u(180.0))
                     .text_size(u(text::SMALL))
                     .line_height(u(16.0))
                     .text_color(tokens.text_secondary)
                     .child("Drag a video to move it, or a handle to resize it.")
-                    .tooltip(|window, cx| {
-                        let keys = "Keys: 1 to 9 select a video, the arrows move it (Shift: faster), \
-                                    - and = resize it. Alt turns snapping off, Shift lets the \
-                                    shape change.";
-                        Tooltip::new(keys).build(window, cx)
+                    .steady_tooltip(|window, cx| {
+                        Tooltip::element(|_, _| render_keys()).build(window, cx)
                     }),
             )
             .child(
@@ -504,8 +506,11 @@ impl RecordingPlayer {
                 .child(words)
         };
         let is_empty = picture.is_none() && problem.is_none();
+        let focus = self.tile_focus(tile, can_choose, cx);
+        let player = cx.weak_entity();
         div()
             .id(group.clone())
+            .track_focus(&focus)
             .role(if can_choose {
                 Role::Button
             } else {
@@ -549,7 +554,7 @@ impl RecordingPlayer {
                             .line_height(u(16.0))
                             .child("Can\u{2019}t play this video"),
                     )
-                    .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+                    .steady_tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
             })
             .child(
                 div()
@@ -566,8 +571,7 @@ impl RecordingPlayer {
                     .child(caption(name.clone())),
             )
             .when(can_choose, |this| {
-                this.tab_index(0)
-                    .cursor_pointer()
+                this.cursor_pointer()
                     .child(
                         // Over the picture, which would hide a border below it.
                         div()
@@ -590,7 +594,50 @@ impl RecordingPlayer {
                     }))
             })
             .when(is_arranging, |this| this.cursor(CursorStyle::OpenHand))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    // After the menu Space plays, as after a click.
+                    this.focus.focus(window, cx);
+                    window.prevent_default();
+                }),
+            )
+            .context_menu(move |menu, _, cx| {
+                Self::entry_menu(&player, Entry::Video(tile), menu, cx)
+            })
             .into_any_element()
+    }
+
+    /// The keyboard of a video. It is a stop for Tab only where a click does something.
+    fn tile_focus(&self, tile: usize, is_stop: bool, cx: &App) -> FocusHandle {
+        let mut all = self.tile_focus.borrow_mut();
+        let focus = all.entry(tile).or_insert_with(|| cx.focus_handle());
+        focus.clone().tab_index(0).tab_stop(is_stop)
+    }
+
+    /// Opens the menu of the video that is selected, or that is the only one on the stage, while the player
+    /// itself has the keyboard. The menu of a video or a row with the keyboard goes first.
+    pub(super) fn open_menu(
+        &mut self,
+        _: &ShowContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (videos, places) = self.places(self.size);
+        let only = match &places[..] {
+            [place] => Some(videos[place.input]),
+            _ => None,
+        };
+        let selected = self.arranging.as_ref().and_then(|now| now.selected);
+        let focus = selected.or(only);
+        let focus = focus.and_then(|tile| self.tile_focus.borrow().get(&tile).cloned());
+        match focus.filter(|focus| !focus.is_focused(window)) {
+            Some(focus) => {
+                focus.focus(window, cx);
+                window.dispatch_action(Box::new(ShowContextMenu), cx);
+            }
+            None => cx.propagate(),
+        }
     }
 
     fn render_outline(&self, tile: usize, rect: StageRect, cx: &Context<Self>) -> AnyElement {
@@ -722,6 +769,39 @@ fn follow(player: Entity<RecordingPlayer>) -> impl IntoElement {
     )
     .absolute()
     .inset_0()
+}
+
+/// What the keys do while the videos are arranged.
+fn render_keys() -> impl IntoElement {
+    let line = |title: &'static str, keys: Vec<AnyElement>| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(u(24.0))
+            .child(title)
+            .child(div().flex().items_center().gap(u(4.0)).children(keys))
+    };
+    let number = |key: &all::BuiltinKey| Keycaps::parse(key.keys).at(key.place).into_any_element();
+    let numbers = vec![
+        number(&all::FIRST_VIDEO),
+        "to".into_any_element(),
+        number(&all::NINTH_VIDEO),
+    ];
+    let others = keys::for_arranging().into_iter();
+    let others = others.map(|(title, keys)| {
+        let keys = keys.into_iter().map(IntoElement::into_any_element);
+        line(title, keys.collect())
+    });
+    div()
+        .id("arrange-keys")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap(u(4.0))
+        .child(line("Select a video", numbers))
+        .children(others)
+        .child("Alt turns snapping off. Shift lets the shape change.")
 }
 
 fn render_message(

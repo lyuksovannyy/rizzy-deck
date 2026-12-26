@@ -3,17 +3,19 @@
 use super::super::studio::main_width;
 use super::super::text::{bytes, sentence, track_kind};
 use super::super::widgets::{PANEL_INSET, icon_button};
-use super::{PlayerRequest, RecordingPlayer, Standing};
+use super::actions::{Entry, Offer, opening, own};
+use super::{RecordingPlayer, Standing};
 use crate::theme::{ActiveTokens as _, text, u};
-use crate::ui::{icon, number};
+use crate::ui::{SteadyTooltip as _, icon, number};
 use deck_recorder::takes::{MAX_DB, Part, ProblemWith, SILENT_DB, Sound, Tile, TrackView};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
 
 /// The height of a row, in design pixels.
 const ROW: f32 = 32.0;
@@ -34,15 +36,6 @@ fn decibels(db: f32) -> String {
     let db = (db * 10.0).round() / 10.0;
     let sign = if db > 0.0 { "+" } else { "" };
     format!("{sign}{} dB", number(f64::from(db)))
-}
-
-/// What opens a video or sound with another program: its file, or the folder if there are more.
-fn target(parts: &[Part]) -> Option<PathBuf> {
-    match parts {
-        [part] => Some(part.file.clone()),
-        [part, ..] => part.file.parent().map(ToOwned::to_owned),
-        [] => None,
-    }
 }
 
 impl RecordingPlayer {
@@ -73,13 +66,13 @@ impl RecordingPlayer {
         let is_narrow = main_width(window) < NARROW;
         let mut index = 0;
         let mut groups: [Vec<AnyElement>; 2] = Default::default();
-        for tile in &take.tiles {
-            let row = self.render_video_row(index, tile, is_narrow, cx);
+        for (at, tile) in take.tiles.iter().enumerate() {
+            let row = self.render_video_row(index, (at, tile), is_narrow, cx);
             groups[usize::from(!tile.is_on)].push(row);
             index += 1;
         }
-        for sound in &take.sounds {
-            let row = self.render_sound_row(index, sound, is_narrow, window, cx);
+        for (at, sound) in take.sounds.iter().enumerate() {
+            let row = self.render_sound_row(index, (at, sound), is_narrow, window, cx);
             groups[usize::from(!sound.is_on)].push(row);
             index += 1;
         }
@@ -118,7 +111,7 @@ impl RecordingPlayer {
 
     fn render_row(
         &self,
-        index: usize,
+        (index, entry): (usize, Entry),
         switch: Option<AnyElement>,
         (sign, name, is_on): (&'static str, &str, bool),
         middle: AnyElement,
@@ -131,18 +124,15 @@ impl RecordingPlayer {
             false => tokens.text_tertiary,
         };
         let label = SharedString::from(name.to_owned());
-        let opened = target(parts);
         let title = match parts.len() {
             1 => format!("Open the file of {name}"),
             n => format!("Open the folder with the {n} files of {name}"),
         };
-        let open = opened.map(|file| {
-            icon_button(("file", index), "external-link", title, cx).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    cx.emit(PlayerRequest::Open(file.clone()));
-                },
-            ))
+        let open = opening(parts).map(|offer| {
+            icon_button(("file", index), "external-link", title, cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.act(&offer.act, cx)))
         });
+        let player = cx.weak_entity();
         div()
             .id(("track", index))
             .role(Role::ListItem)
@@ -174,32 +164,35 @@ impl RecordingPlayer {
                     .justify_end()
                     .children(open),
             )
+            .context_menu(move |menu, _, cx| Self::entry_menu(&player, entry, menu, cx))
             .into_any_element()
+    }
+
+    /// The button that turns a video or sound on and off.
+    fn render_switch(
+        &self,
+        index: usize,
+        sign: &'static str,
+        name: &str,
+        offer: Offer,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let title = format!("{} {name}", offer.title);
+        icon_button(("switch", index), sign, title, cx)
+            .on_click(cx.listener(move |this, _, _, cx| this.act(&offer.act, cx)))
     }
 
     fn render_video_row(
         &self,
         index: usize,
-        tile: &Tile,
+        (at, tile): (usize, &Tile),
         is_narrow: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_on = self.view.is_shown(&tile.id, tile.is_on);
-        let name = tile.label.clone();
-        let (sign, title) = match is_on {
-            true => ("eye", format!("Hide {name}")),
-            false => ("eye-off", format!("Show {name}")),
-        };
-        let (id, default) = (tile.id.clone(), tile.is_on);
-        let switch = icon_button(("switch", index), sign, title, cx).on_click(cx.listener(
-            move |this, _, _, cx| {
-                let is_shown = !this.view.is_shown(&id, default);
-                this.solo = None;
-                this.change(&id, cx, |track| {
-                    track.is_shown = (is_shown != default).then_some(is_shown);
-                });
-            },
-        ));
+        let sign = if is_on { "eye" } else { "eye-off" };
+        let offer = self.video_switch(at, tile);
+        let switch = self.render_switch(index, sign, &tile.label, offer, cx);
         let with = ProblemWith::Tile(tile.id.clone());
         let middle = match self.problem_with(&with) {
             Some(problem) => {
@@ -218,7 +211,7 @@ impl RecordingPlayer {
         let is_on = is_on || has_failed;
         let what = (kind, &*tile.label, is_on);
         self.render_row(
-            index,
+            (index, Entry::Video(at)),
             (!has_failed).then(|| switch.into_any_element()),
             what,
             middle,
@@ -230,7 +223,7 @@ impl RecordingPlayer {
     fn render_sound_row(
         &mut self,
         index: usize,
-        sound: &Sound,
+        (at, sound): (usize, &Sound),
         is_narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -247,7 +240,7 @@ impl RecordingPlayer {
                 None => size,
             };
             return self.render_row(
-                index,
+                (index, Entry::Sound(at)),
                 None,
                 (sign, &sound.label, true),
                 size,
@@ -256,18 +249,11 @@ impl RecordingPlayer {
             );
         }
         let track = self.view.track(&sound.id);
-        let is_heard = self.view.is_shown(&sound.id, sound.is_on) && !track.is_muted;
+        let is_heard = self.is_heard(sound);
         let name = sound.label.clone();
-        let (state, title) = match is_heard {
-            true => ("volume-2", format!("Mute {name}")),
-            false => ("volume-x", format!("Unmute {name}")),
-        };
-        let (id, default) = (sound.id.clone(), sound.is_on);
-        let switch = icon_button(("switch", index), state, title, cx).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.change(&id, cx, |track| hear(track, default, !is_heard));
-            },
-        ));
+        let state = if is_heard { "volume-2" } else { "volume-x" };
+        let offer = self.sound_switch(at, sound);
+        let switch = self.render_switch(index, state, &name, offer, cx);
         let with = ProblemWith::Sound(sound.id.clone());
         let middle =
             if let Some(problem) = self.problem_with(&with) {
@@ -296,7 +282,7 @@ impl RecordingPlayer {
             };
         let what = (sign, &*sound.label, is_heard);
         self.render_row(
-            index,
+            (index, Entry::Sound(at)),
             Some(switch.into_any_element()),
             what,
             middle,
@@ -321,12 +307,17 @@ impl RecordingPlayer {
             .text_size(u(text::SMALL))
             .text_color(tokens.danger)
             .child(title)
-            .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
             .into_any_element()
     }
 
     /// Changes how a video or sound is watched.
-    fn change(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut TrackView)) {
+    pub(super) fn change(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut TrackView),
+    ) {
         self.view.change_track(id, change);
         self.unsaved.0 = true;
         self.changed(cx);
@@ -368,21 +359,6 @@ impl RecordingPlayer {
     }
 }
 
-/// The files that are only for this sound.
-fn own(sound: &Sound) -> &[Part] {
-    match sound.in_tile {
-        Some(_) => &[],
-        None => &sound.parts,
-    }
-}
-
-/// Makes a sound heard, or silent. One that is on by itself is only muted, so that it comes back at once;
-/// one of the others is not read at all while it is off.
-fn hear(track: &mut TrackView, is_on: bool, is_heard: bool) {
-    track.is_muted = is_on && !is_heard;
-    track.is_shown = (is_heard && !is_on).then_some(true);
-}
-
 fn about(words: String, cx: &App) -> Div {
     div()
         .flex_none()
@@ -397,19 +373,6 @@ mod tests {
     use super::*;
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
-
-    #[test]
-    fn sounds_are_muted_or_left_out() {
-        let mut track = TrackView::default();
-        hear(&mut track, true, false);
-        assert!(track.is_muted && track.is_shown.is_none());
-        hear(&mut track, true, true);
-        assert_eq!(track, TrackView::default());
-        hear(&mut track, false, true);
-        assert_eq!(track.is_shown, Some(true));
-        hear(&mut track, false, false);
-        assert_eq!(track, TrackView::default());
-    }
 
     #[test]
     fn volumes_are_written_short() {

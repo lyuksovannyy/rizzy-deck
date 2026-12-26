@@ -1,13 +1,17 @@
 //! Keys that the windows use themselves: they give way to the shortcuts of the user, and a key that
 //! nothing uses changes nothing on the screen. No key reaches the system.
 
+#[path = "support/playing.rs"]
+mod playing;
+
 use deck_core::command::Command;
 use deck_core::keys::{Key, Modifiers};
 use deck_core::shortcut::Shortcut;
 use deck_hotkeys::{BindingState, HotkeyStatus};
 use deck_macros::{Action, Macro, MacroId};
+use deck_recorder::takes::fake::FakeFile;
 use gpui_kit::base::Root;
-use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
+use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent,
@@ -22,12 +26,13 @@ use rizzy_deck::pages::emoji::{EmojiPage, open_settings};
 use rizzy_deck::pages::macros::MacrosPage;
 use rizzy_deck::pages::mixer::MixerPage;
 use rizzy_deck::pages::radial::RadialPage;
-use rizzy_deck::pages::recorder::{RecorderPage, Tab as RecorderTab};
+use rizzy_deck::pages::recorder::player::RecordingPlayer;
+use rizzy_deck::pages::recorder::{RecorderPage, Tab as RecorderTab, View};
 use rizzy_deck::pages::shortcuts::ShortcutsPage;
 use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{Headless, settle};
-use rizzy_deck::services::{OnConflict, Request, ShortcutOwner};
+use rizzy_deck::services::{OnConflict, PlaybackSettings, Request, ShortcutOwner};
 use rizzy_deck::theme::ActiveTokens as _;
 use rizzy_deck::{builtin_keys, keys, mod_key};
 use std::sync::Arc;
@@ -90,6 +95,34 @@ impl<'a> Stage<'a> {
         });
         stage.act(|_, _| {});
         (stage, page)
+    }
+
+    /// The list of recordings with one of two videos and a mark, whose player is ready and was clicked.
+    fn recording(cx: &'a mut TestAppContext) -> (Self, Entity<RecordingPlayer>) {
+        let made = playing::Made {
+            videos: &[("Left", (1920, 1080)), ("Right", (1280, 720))],
+            sounds: &["Music"],
+            marks: &[4],
+            ..Default::default()
+        };
+        let (mut stage, page) = Self::with::<RecorderPage>(cx, |app| {
+            app.media.set_others(FakeFile::video(1920, 1080));
+            let settings: deck_recorder::RecorderSettings = app.services.settings.get();
+            playing::write(&settings.output_folder().join("one"), 1_000_000, &made);
+        });
+        let window = stage.window;
+        (stage.cx).simulate_window_resize(window, size(px(1080.0), px(900.0)));
+        page.update(stage.cx, |page, cx| page.show(View::Recordings, cx));
+        settle(stage.cx, "the first pictures", |cx| {
+            in_window(cx, window, |_, _| {});
+            let player = page.read_with(cx, |page, _| page.recording_player().cloned());
+            player.is_some_and(|player| player.read_with(cx, |player, _| player.has_pictures()))
+        });
+        let player = page.read_with(stage.cx, |page, _| page.recording_player().cloned());
+        // Two clicks on the button leave it as it was, and give the player the keyboard.
+        stage.click("mute");
+        stage.click("mute");
+        (stage, player.unwrap())
     }
 
     /// The mixer without devices, so that no meter moves, and the strip that the soundboard has for
@@ -270,6 +303,11 @@ fn elements(stage: &mut Stage) -> Vec<ElementSnapshot> {
         "clipboard-primary",
         "emoji-about",
         "emoji-add",
+        "recordings",
+        "recording-player",
+        "transport",
+        "tracks",
+        "arrange-bar",
     ];
     stage.act(|window, _| ids.iter().flat_map(|id| window.find_all(*id)).collect())
 }
@@ -485,6 +523,126 @@ fn unused_keys_change_nothing_under_output(cx: &mut TestAppContext) {
     unused_keys_change_nothing(&mut stage);
     let after: deck_recorder::RecorderSettings = stage.app.services.settings.get();
     assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_on_the_player(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    let now = |stage: &Stage| {
+        player.read_with(stage.cx, |player, _| {
+            (
+                player.view().clone(),
+                player.position(),
+                player.is_playing(),
+            )
+        })
+    };
+    let before = now(&stage);
+    unused_keys_change_nothing(&mut stage);
+    // Known keys with other modifiers are unused ones, too.
+    for key in [
+        "ctrl-m",
+        "alt-f",
+        "ctrl-1",
+        "alt-left",
+        "ctrl-space",
+        "shift-home",
+        "up",
+    ] {
+        stage.press(key);
+        assert_eq!(now(&stage), before, "{key}");
+        assert!(!stage.shows("full-screen"), "{key}");
+    }
+}
+
+#[gpui_kit::test]
+fn unused_keys_change_nothing_while_videos_are_arranged(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    stage.act(|_, cx| {
+        player.update(cx, |player, cx| {
+            player.pick_layout(deck_recorder::takes::LayoutMode::Custom, cx)
+        });
+    });
+    // A click on what is no button gives the player the keyboard.
+    stage.click("arrange-hint");
+    let before = player.read_with(stage.cx, |player, _| player.placed());
+    unused_keys_change_nothing(&mut stage);
+    let after = player.read_with(stage.cx, |player, _| player.placed());
+    assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn unused_keys_leave_a_tooltip_on_the_player(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    a_tooltip_stays(&mut stage, ("mark", 0_usize));
+    a_tooltip_stays(&mut stage, "play");
+    stage.act(|_, cx| {
+        player.update(cx, |player, cx| {
+            player.pick_layout(deck_recorder::takes::LayoutMode::Custom, cx)
+        });
+    });
+    a_tooltip_stays(&mut stage, "arrange-hint");
+}
+
+/// The letters, numbers and arrows of the player can belong to no shortcut, or nobody could type them.
+#[gpui_kit::test]
+fn the_keys_of_the_player_give_way(cx: &mut TestAppContext) {
+    let (mut stage, player) = Stage::recording(cx);
+    let has_menu = |stage: &mut Stage| {
+        stage.act(|window, _| {
+            let mut all = window.elements().into_iter();
+            all.any(|element| element.label() == Some("Open file"))
+        })
+    };
+    // With one video on the stage the player opens its menu.
+    stage.press("2");
+    let owner = stage.bind("Shift+F10");
+    stage.press("shift-f10");
+    assert!(!has_menu(&mut stage), "the shortcut has the keys");
+    stage.press("menu");
+    assert!(has_menu(&mut stage), "this is another key");
+    stage.press("escape");
+    // A row of the list, whose menu the Kit opens.
+    stage.act(|window, cx| window.click("header", cx));
+    stage.press("shift-f10");
+    assert!(!has_menu(&mut stage));
+    stage.free(&owner, "Shift+F10");
+    stage.press("shift-f10");
+    let lists = stage.act(|window, _| {
+        let mut all = window.elements().into_iter();
+        all.any(|element| element.label() == Some("Show in folder"))
+    });
+    assert!(lists, "it opens again");
+    stage.press("escape");
+
+    // Even if the desktop says that it gave one to a shortcut, it stays.
+    let hint = |stage: &mut Stage| stage.cx.update(|cx| builtin_keys::MUTE_PLAYER.hint(cx));
+    assert_eq!(hint(&mut stage).as_deref(), Some("M"));
+    let owner = stage.app.services.shortcuts.owner("letters");
+    for key in builtin_keys::ALL {
+        let places = [
+            builtin_keys::Where::Recordings,
+            builtin_keys::Where::Player,
+            builtin_keys::Where::Arranging,
+        ];
+        if places.contains(&key.place) {
+            let taken = owner.register("one", key.shortcut().unwrap(), "Something else");
+            assert!(taken.is_err(), "{}", key.keys);
+        }
+    }
+    let _owner = stage.bind("F9");
+    let m = keys::parse("M").unwrap();
+    stage.report(move |status| {
+        for binding in &mut status.bindings {
+            binding.effective = Some(m);
+        }
+    });
+    stage.wait_for_keys(keys::parse("F9").unwrap(), false);
+    stage.act(|window, cx| player.read(cx).focus_handle().focus(window, cx));
+    stage.press("m");
+    player.update(stage.cx, |player, _| player.save());
+    let settings: PlaybackSettings = stage.app.services.settings.get();
+    assert!(settings.is_muted);
 }
 
 #[gpui_kit::test]

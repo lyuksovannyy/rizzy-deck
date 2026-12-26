@@ -10,6 +10,7 @@ use super::widgets::{
     PANEL_INSET, Titled as _, Tone, hint, icon_button, line, list_focus, note, person_picture,
     reveal,
 };
+use crate::builtin_keys;
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{EmptyState, ROW_INSET, SteadyTooltip as _, confirm, icon};
@@ -674,18 +675,25 @@ impl RecorderPage {
                 if keystroke.modifiers.modified() {
                     return;
                 }
+                let is_one_of = |keys: &[&builtin_keys::BuiltinKey]| {
+                    keys.iter().any(|key| key.pressed(keystroke))
+                };
+                let deletes = is_one_of(&[
+                    &builtin_keys::DELETE_RECORDING,
+                    &builtin_keys::DELETE_RECORDING_TOO,
+                ]);
                 let player = this.recordings.player.clone().filter(|_| is_open);
                 match (keystroke.key.as_str(), player) {
-                    ("delete" | "backspace", _) => this.ask_to_delete(&on_key, window, cx),
+                    _ if deletes => this.ask_to_delete(&on_key, window, cx),
                     ("up", _) if is_row => this.choose_next(-1, cx),
                     ("down", _) if is_row => this.choose_next(1, cx),
                     // The row is chosen already, so the keys are free for what it shows.
-                    ("space", Some(player)) if is_row => {
+                    (_, Some(_)) if is_row && is_one_of(&[&builtin_keys::PLAY_CHOSEN]) => {
                         if !event.is_held {
-                            player.update(cx, RecordingPlayer::toggle_play);
+                            this.play(&on_key, window, cx);
                         }
                     }
-                    ("enter", Some(player)) if is_row => {
+                    (_, Some(player)) if is_row && is_one_of(&[&builtin_keys::GO_TO_PLAYER]) => {
                         player.read(cx).focus_handle().focus(window, cx);
                     }
                     _ => return,
@@ -739,8 +747,21 @@ impl RecorderPage {
             .w_full()
             .flex_none()
             .child(header)
-            .context_menu(move |menu, _, _| {
-                actions(menu, &menu_page, &menu_session, is_busy, true)
+            .context_menu(move |menu, _, cx| {
+                // Fails when the window is closing.
+                let is_playing = menu_page.update(cx, |page, cx| {
+                    if is_row {
+                        // Where a row opens below itself, it would move from under the menu.
+                        page.recordings.open = Some(menu_session.folder.clone());
+                        cx.notify();
+                    }
+                    page.is_playing(&menu_session.folder, cx)
+                });
+                let row = RowMenu {
+                    is_playing: is_playing.unwrap_or_default(),
+                    plays_with_key: is_row,
+                };
+                actions(menu, &menu_page, &menu_session, is_busy, Some(row))
             });
         match is_open && !is_row {
             // Its own menu ends with the row: what is below has others.
@@ -833,9 +854,27 @@ impl RecorderPage {
             .on_click(cx.listener(move |this, _, _, cx| this.open_whole(&open, cx)));
         let more = icon_button("recording-menu", "ellipsis", "More", cx)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                actions(menu, &page, &listed, is_busy, false)
+                actions(menu, &page, &listed, is_busy, None)
             });
         [open.into_any_element(), more.into_any_element()]
+    }
+
+    fn is_playing(&self, folder: &Path, cx: &App) -> bool {
+        let player = self.recordings.player.as_ref();
+        player.is_some_and(|player| {
+            let player = player.read(cx);
+            player.session().folder == folder && player.is_playing()
+        })
+    }
+
+    /// Plays or pauses a recording, and shows it if another one is shown.
+    fn play(&mut self, session: &Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.recordings.open = Some(session.folder.clone());
+        self.follow_player(window, cx);
+        if let Some(player) = &self.recordings.player {
+            player.update(cx, RecordingPlayer::toggle_play);
+        }
+        cx.notify();
     }
 
     /// Opens a recording with another program. None of the files of a split recording is the whole of it.
@@ -856,13 +895,21 @@ fn open_title(session: &Session) -> &'static str {
     }
 }
 
-/// The menu of a recording; `has_open` where there is no button for that.
+/// What only the menu of a row has: beside the button with the others there are buttons for it.
+#[derive(Clone, Copy)]
+struct RowMenu {
+    is_playing: bool,
+    /// Whether the key for it works on the row, and does not open it.
+    plays_with_key: bool,
+}
+
+/// The menu of a recording, for the button and for the row.
 fn actions(
     menu: PopupMenu,
     page: &WeakEntity<RecorderPage>,
     session: &Session,
     is_busy: bool,
-    has_open: bool,
+    row: Option<RowMenu>,
 ) -> PopupMenu {
     type Run = fn(&mut RecorderPage, &Session, &mut Window, &mut Context<RecorderPage>);
     let item = |item: PopupMenuItem, run: Run| {
@@ -872,12 +919,20 @@ fn actions(
             let _ = page.update(cx, |page, cx| run(page, &session, window, cx));
         })
     };
-    let menu = match has_open {
-        true => menu.item(item(
-            PopupMenuItem::new(open_title(session)),
-            |page, session, _, cx| page.open_whole(session, cx),
-        )),
-        false => menu,
+    let menu = match row {
+        Some(row) => {
+            let title = if row.is_playing { "Pause" } else { "Play" };
+            let play = match row.plays_with_key {
+                true => keyed_item(title, builtin_keys::PLAY_CHOSEN.keys),
+                false => PopupMenuItem::new(title),
+            };
+            let play = item(play, RecorderPage::play).disabled(is_busy);
+            menu.item(play).item(item(
+                PopupMenuItem::new(open_title(session)),
+                |page, session, _, cx| page.open_whole(session, cx),
+            ))
+        }
+        None => menu,
     };
     menu.item(item(
         PopupMenuItem::new("Show in folder"),
@@ -886,7 +941,10 @@ fn actions(
     .separator()
     .item(
         item(
-            keyed_item("Delete recording\u{2026}", "Delete"),
+            keyed_item(
+                "Delete recording\u{2026}",
+                builtin_keys::DELETE_RECORDING.keys,
+            ),
             |page, session, window, cx| page.ask_to_delete(session, window, cx),
         )
         .danger()
