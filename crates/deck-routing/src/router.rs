@@ -35,6 +35,12 @@ use std::time::{Duration, Instant};
 const SETTLE: Duration = Duration::from_millis(30);
 /// The least time between two looks without a change.
 const PAUSE: Duration = Duration::from_millis(100);
+/// How long an output with a copy stays without anybody who listens to it. Looking at a page with
+/// levels and leaving it again is not to make devices come and go in the whole session.
+const LINGER: Duration = match cfg!(test) {
+    true => Duration::from_millis(300),
+    false => Duration::from_secs(10),
+};
 /// How often to try to move a stream. One that still refuses is not meant to be moved.
 const STREAM_TRIES: u32 = 3;
 const DIRECTIONS: [Direction; 2] = [Direction::Playback, Direction::Recording];
@@ -81,7 +87,8 @@ impl RouterOptions {
 pub enum RouterEvent {
     /// A device of the deck exists now.
     DeviceCreated(DeckDevice, VirtualDevice),
-    /// A device of the deck was removed.
+    /// A device of the deck is not used any more. It is removed as soon as nobody plays into it, and
+    /// the copy of a sound a moment later, in case somebody asks for it again.
     DeviceRemoved(DeckDevice),
     /// Devices of a crashed run were removed.
     Reclaimed(Vec<String>),
@@ -169,6 +176,8 @@ struct State {
     /// The session manager is new and may not know the default devices.
     check_defaults: bool,
     devices: BTreeMap<DeckDevice, VirtualDevice>,
+    /// Sinks that nothing asks for any more and that still exist. Nothing is sent to them.
+    retired: Vec<Retired>,
     /// No device is created before this time.
     devices_paused: Option<Instant>,
     /// What does not work, by a name for the attempt.
@@ -184,6 +193,19 @@ struct State {
     takeover: Takeover,
     /// The input through which the deck's microphone would hear itself, and since when.
     echo: Option<(String, Instant)>,
+}
+
+/// A sink that is removed once nobody plays into it.
+///
+/// To the session manager a sink that goes away under a stream is a headset that was unplugged:
+/// WirePlumber then asks every media player with a link to it to pause, even if that was only a copy
+/// (`linking.pause-playback`, on by default). So the streams leave first.
+#[derive(Clone)]
+struct Retired {
+    kind: DeckDevice,
+    device: VirtualDevice,
+    /// It stays at least until then.
+    until: Instant,
 }
 
 /// What a move is remembered by.
@@ -248,6 +270,11 @@ impl Moved {
     fn is_overridden(&self, stream: &Node) -> bool {
         stream.target.as_ref().is_some_and(|t| !self.is_target(t))
     }
+}
+
+/// Where a failure to remove a device is noted.
+fn removal_key(device: &VirtualDevice) -> String {
+    format!("remove {}", device.spec.name)
 }
 
 /// How a failure to move a stream is reported.
@@ -522,6 +549,7 @@ impl Inner {
                 // Everything went away with the server, and serials start anew.
                 let state = &mut *self.state.lock();
                 state.devices.clear();
+                state.retired.clear();
                 state.devices_paused = None;
                 state.moves.clear();
                 state.copies.clear();
@@ -546,8 +574,10 @@ impl Inner {
         }
         let takeover = state.takeover.wake_at();
         let echo = state.echo_at();
+        // Nothing is removed while there is no session manager.
+        let retired = state.next_removal().filter(|_| !state.unmanaged);
         let failures = state.failures().filter_map(|f| f.retry_at());
-        failures.chain(takeover).chain(echo).min()
+        failures.chain(takeover).chain(echo).chain(retired).min()
     }
 
     fn reconcile(&self) -> Vec<RoutingError> {
@@ -592,7 +622,8 @@ impl Inner {
         // it goes on.
         let finished = self.sync_devices(&config, state)
             && self.sync_defaults(&config, state)
-            && self.sync_routes(&config, state, &mut errors);
+            && self.sync_routes(&config, state, &mut errors)
+            && self.remove_retired(state);
         state.unfinished = !finished && !self.is_stopping();
         if finished {
             state.failures().for_each(Failure::postpone);
@@ -693,29 +724,39 @@ impl Inner {
             .map(|(device, existing)| (device.clone(), existing.clone()))
             .collect();
         unwanted.sort_by_key(|(device, _)| *device == DeckDevice::Silence);
-        for (device, existing) in unwanted {
-            if self.is_stopping() {
-                return false;
-            }
-            let key = format!("remove {}", existing.spec.name);
-            if state.failed.get(&key).is_some_and(Failure::blocks) {
-                continue;
-            }
-            match self.backend.remove_device(&existing) {
-                Ok(()) => {
-                    state.failed.remove(&key);
-                    state.devices.remove(&device);
-                    self.events.publish(RouterEvent::DeviceRemoved(device));
+        for (kind, device) in unwanted {
+            state.devices.remove(&kind);
+            let linger = match kind {
+                DeckDevice::Desktop | DeckDevice::App(_) => LINGER,
+                _ => Duration::ZERO,
+            };
+            self.events
+                .publish(RouterEvent::DeviceRemoved(kind.clone()));
+            state.retired.push(Retired {
+                kind,
+                device,
+                until: Instant::now() + linger,
+            });
+        }
+        // The same device again, before it was gone.
+        for (kind, spec) in &specs {
+            let same = |r: &Retired| r.kind == *kind && r.device.spec == *spec;
+            if let Some(index) = state.retired.iter().position(same) {
+                let Retired { device, .. } = state.retired.remove(index);
+                if own_node(&self.backend.graph(), &device).is_some() {
+                    state.devices.insert(kind.clone(), device.clone());
+                    self.events
+                        .publish(RouterEvent::DeviceCreated(kind.clone(), device));
                 }
-                Err(error) => {
-                    let timeout = is_timeout(&error);
-                    let action = format!("remove {}", existing.spec.description);
-                    self.note(&mut state.failed, &key, &action, error);
-                    if timeout {
-                        return false;
-                    }
-                }
             }
+        }
+        // Nobody is paused when a microphone goes, and a name is needed for the next device.
+        let is_in_the_way = |retired: &Retired| {
+            let spec = &retired.device.spec;
+            spec.direction == Direction::Recording || specs.iter().any(|(_, s)| s.name == spec.name)
+        };
+        if !self.remove_devices(state, is_in_the_way) {
+            return false;
         }
 
         // One that keeps failing must not keep the others from being created.
@@ -757,8 +798,10 @@ impl Inner {
             if is_early {
                 continue;
             }
+            // One that could not be removed has the name.
+            let is_taken = (state.retired.iter()).any(|r| r.device.spec.name == spec.name);
             let paused = state.devices_paused.is_some_and(|at| at > Instant::now());
-            if paused || state.failed.get(&key).is_some_and(Failure::blocks) {
+            if is_taken || paused || state.failed.get(&key).is_some_and(Failure::blocks) {
                 continue;
             }
             state.devices.remove(&device);
@@ -784,6 +827,42 @@ impl Inner {
         self.check_devices(config, state, &names);
 
         self.link_microphone(config, state)
+    }
+
+    /// Removes the sinks that nothing plays into any more. Returns `false` if it had to stop early.
+    fn remove_retired(&self, state: &mut State) -> bool {
+        let now = Instant::now();
+        self.remove_devices(state, |retired| retired.until <= now)
+    }
+
+    /// Removes those of the retired devices that `is_due` picks. Returns `false` if it had to stop
+    /// early.
+    fn remove_devices(&self, state: &mut State, is_due: impl Fn(&Retired) -> bool) -> bool {
+        for retired in state.retired.clone().iter().filter(|r| is_due(r)) {
+            if self.is_stopping() {
+                return false;
+            }
+            let device = &retired.device;
+            let key = removal_key(device);
+            if state.failed.get(&key).is_some_and(Failure::blocks) {
+                continue;
+            }
+            match self.backend.remove_device(device) {
+                Ok(()) => {
+                    state.failed.remove(&key);
+                    state.retired.retain(|r| r.device.serial != device.serial);
+                }
+                Err(error) => {
+                    let timeout = is_timeout(&error);
+                    let action = format!("remove {}", device.spec.description);
+                    self.note(&mut state.failed, &key, &action, error);
+                    if timeout {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Reports the existing devices that are to be used in place of virtual ones and are missing.
@@ -1635,6 +1714,9 @@ impl Inner {
                 }
             }
         }
+        for retired in state.retired.drain(..) {
+            errors.extend(self.backend.remove_device(&retired.device).err());
+        }
         while let Some((device, existing)) = state.devices.pop_last() {
             match self.backend.remove_device(&existing) {
                 Ok(()) => drop(self.events.publish(RouterEvent::DeviceRemoved(device))),
@@ -1655,6 +1737,13 @@ impl State {
             .as_ref()
             .map(|(_, since)| *since + microphone::FOLLOWING);
         at.filter(|at| *at > Instant::now())
+    }
+
+    /// When to remove the next retired device. A failure to do so says itself when to try again.
+    fn next_removal(&self) -> Option<Instant> {
+        let retired = self.retired.iter();
+        let waiting = retired.filter(|r| !self.failed.contains_key(&removal_key(&r.device)));
+        waiting.map(|r| r.until).min()
     }
 
     /// What does not work.

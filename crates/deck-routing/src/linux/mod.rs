@@ -24,6 +24,13 @@
 //!   outlives a crash of the deck, and applications keep their device until the next start, which
 //!   finds and replaces it.
 //!
+//! # Why a sink is empty before it goes
+//!
+//! WirePlumber takes a sink that is removed for a headset that was unplugged, and asks every media
+//! player with a link to it to pause (`linking.pause-playback`, on by default), also if that link was
+//! only a copy and the player is heard elsewhere. It goes by the links it knew of when the sink went,
+//! and learns of a change a little later. So the streams leave first, and the sink a moment after.
+//!
 //! Devices get the lowest session priority, so that the session manager does not make one the
 //! default by itself while there is hardware. They also ask it not to remember their volume: it
 //! would bring back a channel muted in an earlier run, while the levels of the deck are its mixer's.
@@ -34,24 +41,31 @@ mod dump;
 use crate::backend::{GraphEvent, MoveOutcome, RoutingBackend, check_level};
 use crate::device::{Capabilities, DeviceSpec, VirtualDevice};
 use crate::error::{Result, RoutingError};
-use crate::graph::{Direction, Graph, Node, NodeId, PortId};
+use crate::graph::{Direction, Graph, Link, Node, NodeId, PortId};
 use crate::live::LiveGraph;
 use crate::ownership::{OwnerTag, stale_devices};
 use dump::{OWNER_KEY, Objects};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The highest level offered: 200 percent, 18 dB above the original.
 const MAX_LEVEL: f32 = 2.0;
 /// How long the session manager may take to follow a request. It is a matter of milliseconds, unless
 /// the machine is busy with something else.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a stream may take to leave a sink that is to be removed, before its link is cut.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long nobody has played into a sink when it is removed. The session manager knows by then.
+const QUIET: Duration = Duration::from_millis(400);
+/// How often to cut links to a sink that somebody makes again.
+const CUTS: usize = 3;
 /// How long to wait before connecting to a server that went away.
 const RECONNECT: Duration = Duration::from_millis(500);
 
@@ -69,6 +83,36 @@ struct Shared {
     live: LiveGraph,
     stop: AtomicBool,
     child: Mutex<Option<Child>>,
+    /// When the last link into a node was removed, by the serial of the node.
+    left: Mutex<HashMap<u64, Instant>>,
+}
+
+impl Shared {
+    /// Takes over a new graph.
+    fn set(&self, graph: Graph) {
+        note_left(&self.live.get(), &graph, &mut self.left.lock());
+        self.live.set(graph);
+    }
+}
+
+/// Notes the nodes that something played into in the graph `before` and does not in the graph `now`.
+fn note_left(before: &Graph, now: &Graph, left: &mut HashMap<u64, Instant>) {
+    let links: HashSet<u64> = now.links.iter().map(|link| link.id).collect();
+    for link in before.links.iter().filter(|l| !links.contains(&l.id)) {
+        if let Some(node) = before.node(link.input_node) {
+            left.insert(node.serial, Instant::now());
+        }
+    }
+    left.retain(|_, at| at.elapsed() < QUIET);
+}
+
+/// The links into a sink, except for those of this program, which is no media player.
+fn links_into(graph: &Graph, sink: NodeId) -> impl Iterator<Item = &Link> {
+    let own = Some(std::process::id());
+    graph.links.iter().filter(move |link| {
+        let from = graph.node(link.output_node);
+        link.input_node == sink && from.is_none_or(|node| node.app.process_id != own)
+    })
 }
 
 impl PipeWire {
@@ -88,7 +132,7 @@ impl PipeWire {
         }
         let shared = Arc::new(Shared::default());
         // Fails early, and lets the first look at the graph see it whole.
-        shared.live.set(read_objects(&[])?.graph());
+        shared.set(read_objects(&[])?.graph());
         let monitor = {
             let shared = shared.clone();
             std::thread::Builder::new()
@@ -125,7 +169,43 @@ impl PipeWire {
         node.ok_or_else(|| RoutingError::NotFound(format!("audio node {id}")))
     }
 
+    /// Lets everybody leave a sink, so that nobody is paused when it goes.
+    fn vacate(&self, sink: &Node) {
+        // Those that were sent elsewhere are on their way.
+        let stays = |g: &Graph, link: &Link| {
+            let target = g.node(link.output_node).and_then(|n| n.target.as_ref());
+            target.is_some_and(|t| *t == sink.name || t.parse() == Ok(sink.serial))
+        };
+        let live = &self.shared.live;
+        live.wait_for(LEAVE_TIMEOUT, |g| {
+            links_into(g, sink.id).all(|l| stays(g, l)).then_some(())
+        });
+        for _ in 0..CUTS {
+            let graph = self.graph();
+            for link in links_into(&graph, sink.id) {
+                if let Err(error) = self.unlink_ports(link.output_port, link.input_port) {
+                    log::warn!("cannot take a stream off {}: {error}", sink.label());
+                }
+            }
+            loop {
+                let left = self.shared.left.lock().get(&sink.serial).copied();
+                let rest = left.and_then(|at| QUIET.checked_sub(at.elapsed()));
+                match rest.filter(|rest| !rest.is_zero()) {
+                    Some(rest) => std::thread::sleep(rest),
+                    None => break,
+                }
+            }
+            if links_into(&self.graph(), sink.id).next().is_none() {
+                return;
+            }
+        }
+        log::warn!("{} is removed while something plays into it", sink.label());
+    }
+
     fn destroy(&self, node: &Node) -> Result<()> {
+        if node.is_sink() {
+            self.vacate(node);
+        }
         let result = command::run("pw-cli", &["destroy", &node.id.to_string()]);
         match result {
             Err(RoutingError::Command { message, .. }) if message.contains("unknown global") => {}
@@ -515,7 +595,7 @@ fn watch(shared: &Shared) {
         if std::mem::replace(&mut connected, false) {
             let reason = result.err().unwrap_or_else(|| "it ended".to_owned());
             log::warn!("lost the connection to PipeWire: {reason}");
-            shared.live.set(Graph::default());
+            shared.set(Graph::default());
             shared.live.events.publish(GraphEvent::Disconnected);
         }
         std::thread::park_timeout(RECONNECT);
@@ -563,7 +643,7 @@ fn watch_once(shared: &Shared, connected: &mut bool) -> std::result::Result<(), 
                 log::info!("connected to PipeWire again");
                 shared.live.events.publish(GraphEvent::Connected);
             }
-            shared.live.set(objects.graph());
+            shared.set(objects.graph());
         }
     }
     if let Some(mut child) = shared.child.lock().take() {
@@ -576,6 +656,37 @@ fn watch_once(shared: &Shared, connected: &mut bool) -> std::result::Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::NodeClass;
+    use crate::graph::tests::{add_node, link};
+
+    #[test]
+    fn a_sink_that_was_just_left_is_known() {
+        let mut playing = Graph::default();
+        let [player, sink, other] = [
+            (1, NodeClass::PlaybackStream),
+            (2, NodeClass::Sink),
+            (3, NodeClass::Sink),
+        ]
+        .map(|(id, class)| add_node(&mut playing, id, "x", class, &["FL", "FR"]));
+        link(&mut playing, player, sink);
+        link(&mut playing, player, other);
+        assert_eq!(links_into(&playing, sink).count(), 2);
+        let mut quiet = playing.clone();
+        quiet.links.retain(|l| l.input_node != sink);
+        assert_eq!(links_into(&quiet, sink).count(), 0);
+
+        let mut left = HashMap::new();
+        note_left(&playing, &quiet, &mut left);
+        assert_eq!(left.keys().collect::<Vec<_>>(), [&2]);
+        left.insert(2, Instant::now() - QUIET);
+        note_left(&quiet, &quiet, &mut left);
+        assert!(left.is_empty());
+
+        // The mixer's own stream may stay until the end.
+        let node = playing.nodes.get_mut(&player).unwrap();
+        node.app.process_id = Some(std::process::id());
+        assert_eq!(links_into(&playing, sink).count(), 0);
+    }
 
     #[test]
     fn device_properties() {

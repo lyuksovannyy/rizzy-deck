@@ -79,7 +79,8 @@ pub struct RoutingConfig {
     #[serde(skip)]
     pub mixer_paths: Vec<MixerPath>,
     /// Create a sink with a copy of everything that plays outside the mixer channels, for whoever
-    /// records the desktop. Not a setting: it exists while somebody records from it.
+    /// records the desktop. Not a setting: it exists while somebody records from it, and for a
+    /// moment longer, with nothing in it.
     #[serde(skip)]
     pub desktop_device: bool,
     /// Applications whose sound is wanted apart, by name: each gets a sink with a copy of what it
