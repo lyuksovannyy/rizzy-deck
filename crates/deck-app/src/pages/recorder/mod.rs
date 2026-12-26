@@ -1107,6 +1107,13 @@ impl RecorderPage {
         self.follow_view(cx);
     }
 
+    /// Shows the page as it is while the desktop asks for this, for pictures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pretend_picking(&mut self, target: deck_capture::PickTarget, cx: &mut Context<Self>) {
+        self.output.pretend_picking(target);
+        cx.notify();
+    }
+
     /// How often the scenes, the panel and the inspector were drawn, for tests.
     pub fn section_renders(&self, cx: &App) -> usize {
         let sections = self.sections.iter();

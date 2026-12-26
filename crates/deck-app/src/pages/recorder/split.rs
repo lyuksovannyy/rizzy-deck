@@ -849,8 +849,8 @@ impl RecorderPage {
                 shown.place(self.render_sound(pick, is_at, cx), is_at)
             });
             let rows: Vec<AnyElement> = rows.collect();
-            let list = self.group(group, 1, cx).flex().flex_col().children(rows);
-            lines.push(Line::Other(list.into_any_element()));
+            let list = div().w_full().flex().flex_col().children(rows);
+            lines.push(Line::Other(self.framed(group, 1, list, cx)));
         }
         let has_mixer = self.split_picks().iter().any(|pick| {
             let group = pick.group();
@@ -1083,7 +1083,7 @@ impl RecorderPage {
     }
 
     /// The frame of a group, which has the keyboard for everything in it.
-    fn group(&self, group: Group, columns: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn framed(&self, group: Group, columns: usize, content: Div, cx: &Context<Self>) -> AnyElement {
         div()
             .id(SharedString::from(format!("group-{group:?}")))
             .role(Role::Group)
@@ -1096,6 +1096,8 @@ impl RecorderPage {
             .on_key_down(cx.listener(move |this, event, _, cx| {
                 this.pick_key(group, columns, event, cx);
             }))
+            .child(content)
+            .into_any_element()
     }
 
     fn render_cards(
@@ -1119,13 +1121,14 @@ impl RecorderPage {
             shown.place(self.render_card(pick, card, is_at, cx), is_at)
         });
         let cards: Vec<AnyElement> = cards.collect();
-        self.group(group, columns as usize, cx)
+        let grid = div()
+            .w_full()
             .flex()
             .flex_wrap()
             .gap(u(GAP))
             .px(u(inset))
-            .children(cards)
-            .into_any_element()
+            .children(cards);
+        self.framed(group, columns as usize, grid, cx)
     }
 
     fn render_card(

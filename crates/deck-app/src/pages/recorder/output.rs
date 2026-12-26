@@ -101,6 +101,11 @@ impl OutputPanel {
         self.picking
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn pretend_picking(&mut self, target: PickTarget) {
+        self.picking = Some(target);
+    }
+
     /// Whether the list of separate files is open.
     pub(super) fn is_choosing(&self) -> bool {
         self.is_choosing

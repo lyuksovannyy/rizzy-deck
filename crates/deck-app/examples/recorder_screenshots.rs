@@ -137,6 +137,28 @@ fn main() -> Result<()> {
         })?;
     }
     shots.take("recorder-canvas-9x16-large", LARGE, |_, _| {})?;
+    // A screen at its own size on a smaller canvas.
+    let mut large = shaped(1920, 1080, folder.path());
+    let item = SceneItem::new(
+        large.items[0].source.clone(),
+        -768.0,
+        -432.0,
+        3456.0,
+        1944.0,
+    );
+    large.items = vec![item];
+    recorder.set_scenes(SceneCollection::of(large))?;
+    let last = |page: &mut RecorderPage, cx: &mut Context<RecorderPage>| {
+        let item = page.scene().and_then(|scene| scene.items.last());
+        let id = item.map(|item| item.id.clone());
+        page.select(id, cx);
+    };
+    shots.take("recorder-canvas-larger", WINDOW, last)?;
+    shots.take(
+        "recorder-canvas-larger-small",
+        size(px(900.0), px(600.0)),
+        last,
+    )?;
     recorder.set_scenes(normal)?;
 
     split(&mut shots, &recorder)?;
@@ -226,6 +248,21 @@ fn main() -> Result<()> {
     recorder.set_scenes(scenes)?;
     shots.take("recorder-undo", WINDOW, |_, _| {})?;
     shots.take("recorder-scenes", WINDOW, |_, _| {})?;
+    shots.take("recorder-mode", WINDOW, |_, _| {})?;
+    // The camera has a scene of its own, and then that scene is deleted.
+    let camera = app.services.camera.clone();
+    let mut scenes = recorder.scenes();
+    let own = scenes.scenes[4].id.clone();
+    camera.set_scene(Some(&own))?;
+    shots.take("recorder-camera-scene", WINDOW, |page, cx| {
+        page.open_tab(Tab::Output, cx);
+    })?;
+    scenes.scenes.retain(|scene| scene.id != own);
+    recorder.set_scenes(scenes)?;
+    shots.take("recorder-camera-scene-deleted", WINDOW, |page, cx| {
+        page.open_tab(Tab::Output, cx);
+    })?;
+    camera.set_scene(None)?;
     let out = shots.out.clone();
     drop(shots);
 
@@ -435,6 +472,55 @@ fn desktop() -> Vec<CaptureSource> {
     ]
 }
 
+/// The same with a lot of windows.
+fn many_windows() -> Vec<CaptureSource> {
+    let apps = ["Firefox", "Celeste", "Kate", "Dolphin", "Blender"];
+    let windows = (0..30).map(|n| {
+        let app = apps[n * 7 % apps.len()];
+        let title = format!("{app} {}", n + 1);
+        CaptureSource {
+            info: SourceInfo::new(
+                format!("window:many-{n}"),
+                deck_core::media::SourceKind::Window,
+                &title,
+            )
+            .with_detail(app),
+            spec: deck_capture::SourceSpec::Window {
+                id: format!("many-{n}"),
+                app: app.into(),
+                title,
+            },
+            size: Some(deck_capture::Size::new(1600, 900)),
+            formats: Vec::new(),
+        }
+    });
+    let mut all = desktop();
+    all.extend(windows);
+    all
+}
+
+/// A desktop that has a dialog for screens and windows, as on Wayland.
+fn asking_desktop() -> Vec<CaptureSource> {
+    use deck_capture::PickTarget;
+    use deck_core::media::SourceKind;
+    let ask = |id: &str, kind, target| CaptureSource {
+        info: SourceInfo::new(id, kind, "Choose"),
+        spec: deck_capture::SourceSpec::Picker {
+            target,
+            key: id.into(),
+        },
+        size: None,
+        formats: Vec::new(),
+    };
+    let mut all = vec![
+        ask("portal:display", SourceKind::Display, PickTarget::Display),
+        ask("portal:window", SourceKind::Window, PickTarget::Window),
+    ];
+    let cameras = desktop().into_iter();
+    all.extend(cameras.filter(|source| source.info.kind == SourceKind::Camera));
+    all
+}
+
 /// The pictures of split mode.
 fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
     let normal = recorder.setup();
@@ -471,9 +557,49 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
     shots.take("recorder-split-end", WINDOW, |_, _| {})?;
     shots.take("recorder-split-large", LARGE, |_, _| {})?;
     shots.take("recorder-split-small", SMALLEST, |_, _| {})?;
+    shots.take("recorder-split-focus", WINDOW, |_, _| {})?;
+    shots.take("recorder-split-focus-ticked", WINDOW, |_, _| {})?;
+    shots.take("recorder-split-naming", WINDOW, |_, _| {})?;
     shots.take("recorder-split-output", WINDOW, |page, cx| {
         page.open_tab(Tab::Output, cx);
     })?;
+    shots.app.screens.list(many_windows(), Vec::new());
+    shots.app.services.media.refresh();
+    shots.take("recorder-split-many", WINDOW, |_, _| {})?;
+    shots.take("recorder-split-filter", WINDOW, |_, _| {})?;
+    shots.app.screens.list(asking_desktop(), Vec::new());
+    shots.app.services.media.refresh();
+    let ticked = recorder.setup();
+    let mut nothing = ticked.clone();
+    nothing.split = SplitSetup::default();
+    recorder.set_setup(nothing.clone());
+    shots.take("recorder-split-asks", WINDOW, |_, _| {})?;
+    shots.take("recorder-split-asks-small", SMALLEST, |_, _| {})?;
+    let target = deck_capture::PickTarget::Display;
+    shots.take("recorder-split-asks-waiting", WINDOW, move |page, cx| {
+        page.pretend_picking(target, cx);
+    })?;
+    let picked = |target| Media::new_picker_id(target);
+    let id = picked(target);
+    nothing.split.off = vec![id.clone()];
+    let title = String::new();
+    let window = picked(deck_capture::PickTarget::Window);
+    nothing.split.sources = vec![
+        IsoSource::video("Game", SourceSpec::Display { id: picked(target) }),
+        IsoSource::video("Second screen", SourceSpec::Display { id }),
+        IsoSource::video("Chat", SourceSpec::Window { id: window, title }),
+    ];
+    for source in &nothing.split.sources {
+        // As if the user had answered the dialog.
+        if let Some(id) = source.id() {
+            drop(shots.app.services.media.open_video(id)?);
+        }
+    }
+    recorder.set_setup(nothing);
+    shots.take("recorder-split-asks-chosen", WINDOW, |_, _| {})?;
+    recorder.set_setup(ticked);
+    shots.app.screens.list(desktop(), Vec::new());
+    shots.app.services.media.refresh();
     shots.look(Theme::Light, Accent::Green, 1.0)?;
     shots.take("recorder-split-light", WINDOW, |_, _| {})?;
 
@@ -492,6 +618,7 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
         source: Some(source),
         health,
         bytes,
+        recorded: Duration::from_secs(754),
         ..TrackState::default()
     };
     let recording_ = TrackHealth::Recording;
@@ -519,6 +646,7 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
         91_000_000,
     );
     notes.problem = Some("the window was closed".into());
+    notes.recorded = Duration::from_secs(81);
     let sound = |id: &str| TrackSource::Audio { id: id.into() };
     let microphone = track(
         "Microphone Mix",
@@ -535,6 +663,7 @@ fn split(shots: &mut Shots, recorder: &RecorderHandle) -> Result<()> {
         0,
     );
     spotify.problem = Some("Spotify plays nothing".into());
+    spotify.recorded = Duration::ZERO;
     let state = RecorderState {
         mode: RecorderMode::Split,
         bytes_written: 1_864_000_000,
@@ -700,6 +829,41 @@ impl Shots<'_> {
         }
         if name == "recorder-scenes" {
             cx.update_window(window, |_, window, cx| window.click("scene-menu", cx))?;
+            settle(cx, window)?;
+        }
+        if name.starts_with("recorder-split-focus") {
+            // From the filter past the two ways, the frame rate and the rule for screens.
+            cx.update_window(window, |_, window, cx| {
+                window.click("split-filter", cx);
+                window.render_frame(cx);
+                let last = if name.ends_with("ticked") {
+                    "home"
+                } else {
+                    "right"
+                };
+                for key in ["tab", "tab", "tab", "tab", "tab", last] {
+                    window.press(key, cx);
+                    window.render_frame(cx);
+                }
+            })?;
+            settle(cx, window)?;
+        }
+        if name == "recorder-split-filter" {
+            cx.update_window(window, |_, window, cx| {
+                window.click("split-filter", cx);
+                window.input("kate", cx);
+            })?;
+            settle(cx, window)?;
+        }
+        if name == "recorder-split-naming" {
+            cx.update_window(window, |_, window, cx| {
+                window.click("chosen-display:test", cx);
+                window.press("f2", cx);
+            })?;
+            settle(cx, window)?;
+        }
+        if name == "recorder-mode" {
+            cx.update_window(window, |_, window, cx| window.click("recorder-mode", cx))?;
             settle(cx, window)?;
         }
         if name == "recorder-files" {

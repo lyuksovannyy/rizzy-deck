@@ -2437,6 +2437,40 @@ fn a_split_recording_is_one_entry_with_all_its_files(_: &mut TestAppContext) {
     assert!(opened[1].ends_with("recordings/split"), "{opened:?}");
 }
 
+/// A rule finds a window that was opened while only the replay runs, with nobody asking for the list.
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_replay_has_a_window_that_came_later() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path(), |backends| backends);
+    let source = |id: &str, app: &str| CaptureSource {
+        info: SourceInfo::new(format!("window:{id}"), SourceKind::Window, id).with_detail(app),
+        spec: deck_capture::SourceSpec::Window {
+            id: id.into(),
+            app: app.into(),
+            title: id.into(),
+        },
+        size: None,
+        formats: Vec::new(),
+    };
+    app.screens.list(vec![source("Mail", "Other")], Vec::new());
+    app.services.media.refresh();
+    let recorder = app.services.recorder.handle().unwrap();
+    let mut setup = recorder.setup();
+    setup.mode = RecorderMode::Split;
+    setup.split.rules.windows_of = vec!["Test".into()];
+    recorder.set_setup(setup);
+    recorder.start_replay().wait().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let both = vec![source("Mail", "Other"), source("Later", "Test")];
+    app.screens.list(both, Vec::new());
+    std::thread::sleep(Duration::from_secs(7));
+    let saved = recorder.save_replay(None).wait().unwrap();
+    let manifest = deck_recorder::Manifest::load(&saved.folder).unwrap();
+    let names: Vec<_> = manifest.tracks.iter().map(|track| &*track.label).collect();
+    assert_eq!(names, ["Later"]);
+}
+
 /// Records what is ticked into files of their own, all of them in one folder.
 #[gpui_kit::test]
 #[ignore = "needs ffmpeg"]
