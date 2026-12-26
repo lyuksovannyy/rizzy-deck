@@ -1005,7 +1005,7 @@ step_brew_cask() { # cask, title, what it is for, question
 }
 
 step_permissions() {
-  local anchor name purpose
+  local anchor
   STEP="the permissions of macOS"
   title "Permissions, which only you can give in System Settings > Privacy & Security"
   say "  macOS asks for each when a feature first needs it. Install the app first: a permission belongs"
