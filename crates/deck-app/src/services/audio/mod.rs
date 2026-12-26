@@ -243,7 +243,7 @@ pub struct MixMicrophone {
     pub is_present: bool,
     /// Whether its channel is muted in the mixer.
     pub is_muted: bool,
-    /// Whether the device is muted in the system.
+    /// Whether the device, or the user as a whole, is muted in the system.
     pub is_muted_in_system: bool,
 }
 
@@ -942,6 +942,8 @@ impl Audio {
         let config = self.config().unwrap_or_default();
         let devices = (self.mixer().map(|mixer| mixer.devices())).unwrap_or_default();
         let graph = self.0.routing.graph().ok();
+        // Then none of them is in the mix, whichever device was muted.
+        let is_user_muted = self.0.routing.microphone_mute().is_muted;
         let channels = config.channels.iter();
         let channels = channels.filter(|channel| self.is_voice(channel, &devices));
         let find = |channel: &deck_audio::ChannelConfig| {
@@ -969,7 +971,7 @@ impl Audio {
                 name: label,
                 is_present,
                 is_muted: channel.muted,
-                is_muted_in_system: volume.is_some_and(|volume| volume.muted),
+                is_muted_in_system: is_user_muted || volume.is_some_and(|volume| volume.muted),
             })
         };
         channels.filter_map(find).collect()

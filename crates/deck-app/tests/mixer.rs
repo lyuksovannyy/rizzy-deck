@@ -2030,7 +2030,19 @@ fn the_line_names_the_microphones_that_calls_hear(cx: &mut TestAppContext) {
     says(cx, "with Test Microphone");
     let routing = mixer.services().routing.clone();
     assert!(routing.mute_microphone(None).unwrap());
-    says(cx, "Test Microphone is muted in the system");
+    says(
+        cx,
+        "Test Microphone is muted in the system. Calls still hear sounds",
+    );
+    // The mute is for whichever microphone the mixer has.
+    handle.set_source(voice, records("test:line")).unwrap();
+    says(
+        cx,
+        "Scarlett 2i2 Line In is muted in the system. Calls still hear sounds",
+    );
+    handle
+        .set_source(voice, deck_audio::SourceConfig::default_input())
+        .unwrap();
     assert!(!routing.mute_microphone(None).unwrap());
     says(cx, "with Test Microphone");
     handle.set_mix_muted(MixId::Microphone, true).unwrap();

@@ -549,6 +549,8 @@ fn make_old(folder: &std::path::Path) {
         } else if name.ends_with(".json") || name.ends_with(".toml") {
             let text = std::fs::read_to_string(&path).unwrap();
             let old = text
+                .replace("Soundboard (Me)", "Soundboard (Monitor)")
+                .replace("Soundboard (Microphone)", "Soundboard (Stream)")
                 .replace("soundboard", "soundpad")
                 .replace("Soundboard", "Soundpad");
             std::fs::write(&path, old).unwrap();
