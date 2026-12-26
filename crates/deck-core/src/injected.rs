@@ -19,7 +19,7 @@
 //! | KDE | KDE's own shortcut service | count: its portal reports no time |
 //! | GNOME | nothing | time |
 //! | Hyprland | nothing | count: whole seconds are no use |
-//! | X11 | giving the grab back | time |
+//! | X11 | giving the grab back | time, or the device of a watched key |
 //! | Windows | `UnregisterHotKey` | time |
 //! | macOS | moving the shortcut to the event tap | count: Carbon reports no time |
 //!

@@ -59,6 +59,21 @@
 //! [`MacHotkey`]: BackendKind::MacHotkey
 //! [`MacEventTap`]: BackendKind::MacEventTap
 //!
+//! # Keys that the deck presses itself
+//!
+//! Give the [`OwnInput`](deck_core::injected::OwnInput) that the simulator uses to
+//! [`HotkeyConfig::with_own_input`]: then those keys run no shortcut, and where the system allows it, the
+//! focused program gets them although they belong to a shortcut.
+//!
+//! | System | What happens to the shortcut | The focused program gets the key |
+//! |---|---|---|
+//! | KDE | off for the moment of the press | yes |
+//! | GNOME | the activation is dropped by its time | no |
+//! | Hyprland | the activation is dropped by counting | no |
+//! | X11 | not grabbed while the deck holds the key | yes |
+//! | Windows | not registered for the moment of the press | yes |
+//! | macOS | moves to [`MacEventTap`] with the first press | yes, with Accessibility |
+//!
 //! # What the systems need
 //!
 //! - **Linux, portal**: an installed desktop entry `<app_id>.desktop`
@@ -123,10 +138,9 @@ pub use types::{
 /// Marks simulated input that must not trigger shortcuts, or macros could trigger each other.
 ///
 /// `deck-input` sets it as `dwExtraInfo` with `SendInput` on Windows, and as the event's
-/// `kCGEventSourceUserData` on macOS. The hook and the event tap then skip it. `RegisterHotKey`
-/// and `RegisterEventHotKey` do not know such marks; for them the simulator notes its keys, see
-/// [`deck_core::injected`]. On Linux neither the desktop nor the X11 server tells simulated keys from
-/// real ones, so there a macro that types the keys of a shortcut runs it.
+/// `kCGEventSourceUserData` on macOS. The hook and the event tap then skip it. Nothing else knows such
+/// marks: `RegisterHotKey`, `RegisterEventHotKey` and the desktops of Linux go by what
+/// [`deck_core::injected`] says, and watched keys on X11 by the device they are from.
 pub const INJECTED_MARKER: usize = deck_core::injected::MARKER;
 
 /// Whether shortcuts can only come from the desktop's portal here: on Linux, everywhere but in an X11

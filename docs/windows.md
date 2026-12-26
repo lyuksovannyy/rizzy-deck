@@ -96,7 +96,10 @@ One pass on Windows 10 and one on Windows 11, as unit tests cannot tell:
 2. Shortcuts of each kind: registered ones, those with a mouse button or a single key, and hold-to-talk. The
    palette has the keyboard each time, also in front of a program that runs as administrator, where it may
    close at once but must not stay without the keyboard.
-3. A macro that types the shortcut of another macro does not start it. The on-screen keyboard and an input
+3. A macro that types the shortcut of another macro does not start it, and the program in front gets the keys. A
+   macro on F13 that presses F13 runs once, as Toggle goes on until F13 is pressed again, and as While held goes
+   on until F13 is let go, also when that happens on the lock screen. If the program does not get F13, Windows
+   looks for shortcuts only after `SendInput` has returned, and the shortcut has to come back later. The on-screen keyboard and an input
    method type normally, and are not recorded as nonsense.
 4. The Desktop channel, "Sound of" a device and of a program: silence between sounds, a program that quits
    and comes back, and another default device in the middle of it.
