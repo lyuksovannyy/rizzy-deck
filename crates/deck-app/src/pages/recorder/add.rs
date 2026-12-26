@@ -398,7 +398,7 @@ impl RecorderPage {
     }
 
     /// Asks macOS, which also enters the application into the list, and shows that list.
-    fn allow_screens(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn allow_screens(&mut self, cx: &mut Context<Self>) {
         if let Err(error) = self.media().request_screens() {
             let services = Services::global(cx);
             (services.notify).error("macOS was not asked for the permission", error);

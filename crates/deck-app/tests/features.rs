@@ -1,6 +1,6 @@
 //! What pages build on: the seams for them, and the stand-ins for devices.
 
-use deck_capture::{PickTarget, SourceSpec};
+use deck_capture::{NotShared, PickTarget, SourceSpec};
 use deck_core::color::Rgb;
 use deck_core::flume::Receiver;
 use deck_core::keys::Key;
@@ -24,7 +24,7 @@ use rizzy_deck::pages::recorder::RecorderPage;
 use rizzy_deck::pages::shortcuts::ShortcutsPage;
 use rizzy_deck::pages::{Page, PageEntry};
 use rizzy_deck::palette::PaletteView;
-use rizzy_deck::services::headless::{FakeSound, Headless, settle};
+use rizzy_deck::services::headless::{Answer, FakeSound, Headless, settle};
 use rizzy_deck::services::{
     Backends, BindingId, CameraError, CameraScene, CameraSettings, MediaError, Request,
     ServiceError, ServiceId, VideoSource,
@@ -84,14 +84,22 @@ fn screens_windows_and_cameras_show_a_pattern() {
         Err(MediaError::NotFound(_))
     ));
     let picker = rizzy_deck::services::Media::new_picker_id(PickTarget::Any);
-    app.screens
-        .refuse(Some(deck_capture::CaptureError::Cancelled));
+    // Nobody has asked for it, so the desktop does not either.
     assert_eq!(
         media.open_video(&picker).map(drop),
-        Err(MediaError::Capture(deck_capture::CaptureError::Cancelled))
+        Err(MediaError::NotChosen)
     );
-    app.screens.refuse(None);
+    app.screens.answer(Answer::Cancel);
+    media.ask(&picker);
+    let declined = MediaError::NotShared(NotShared::Declined);
+    assert_eq!(media.open_video(&picker).map(drop), Err(declined.clone()));
+    app.screens.answer(Answer::Choose);
+    assert_eq!(media.open_video(&picker).map(drop), Err(declined));
+    assert_eq!(app.screens.asks(), 1);
+    soon("the end of the question", || !media.is_asking(&picker));
+    media.ask(&picker);
     next(media.open_video(&picker).unwrap().items());
+    assert_eq!(app.screens.asks(), 2);
     media.forget_choice(&picker).unwrap();
     assert_eq!(app.screens.forgotten(), [picker.as_str()]);
     assert!(matches!(

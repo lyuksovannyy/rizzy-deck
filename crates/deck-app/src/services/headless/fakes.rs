@@ -4,11 +4,12 @@ use super::Opened;
 use crate::services::state::lock;
 use crate::services::{CameraBackend, CameraOutput, CameraSink, CaptureBackend, MacroSystem};
 use deck_capture::{
-    Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, Size, SourceListing,
-    SourceSpec, StreamEnder,
+    Capture, CaptureError, CaptureOptions, CaptureSource, CaptureStream, NotShared, Size,
+    SourceListing, SourceSpec, Stage, StreamEnder,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
+use deck_core::fs::{load_json, save_json};
 use deck_core::media::{SourceInfo, VideoFrame};
 use deck_core::paths::Paths;
 use deck_macros::{ActionError, Exit, RunningProgram};
@@ -21,8 +22,10 @@ use deck_vcam::{
     Availability, BackendInfo, BackendKind, CameraDevice, OutputFormat, Picture, Setup, VcamConfig,
     VcamError, VcamEvent, VcamStatus,
 };
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 /// The sources that a [`FakeScreens`] has at first: a screen, a window and a camera.
 fn sources() -> Vec<CaptureSource> {
@@ -68,22 +71,49 @@ struct Screens {
     /// The ends of what was opened.
     enders: Vec<(SourceSpec, StreamEnder)>,
     forgotten: Vec<String>,
-    /// The keys of pickers in which something was chosen.
-    chosen: BTreeSet<String>,
+    /// The keys of pickers in which something was chosen, and whether that choice still opens without a
+    /// question.
+    chosen: BTreeMap<String, bool>,
+    answer: Answer,
+    /// How often the user was asked with a dialog.
+    asks: usize,
+    /// How many dialogs are open now, and were at most.
+    dialogs: (usize, usize),
     requests: usize,
 }
 
-/// Screens, windows and cameras that show a test pattern. A picker chooses at once. Clones share
-/// them.
+/// What the user does with the dialog of a picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Chooses something.
+    Choose,
+    /// Closes it.
+    Cancel,
+    /// The desktop closes it.
+    Dismiss,
+    /// Nobody answers, and the time is up at once.
+    Ignore,
+    /// Leaves it open until there is another answer.
+    Wait,
+}
+
+/// Screens, windows and cameras that show a test pattern. A picker asks for a new choice, which comes at
+/// once ([`Self::answer`]), and opens a remembered one without asking. Clones share them.
 #[derive(Clone)]
 pub struct FakeScreens {
     state: Arc<Mutex<Screens>>,
+    answered: Arc<Condvar>,
+    /// Where the choices are between two runs.
+    choices: PathBuf,
+    /// Keeps what is not shared, as in the application.
     real: Capture,
 }
 
 impl FakeScreens {
     pub(super) fn new(paths: &Paths) -> Self {
+        let choices = paths.state_dir.join("fake-choices.json");
         Self {
+            answered: Arc::default(),
             state: Arc::new(Mutex::new(Screens {
                 sources: sources(),
                 problems: Vec::new(),
@@ -92,9 +122,14 @@ impl FakeScreens {
                 rates: Vec::new(),
                 enders: Vec::new(),
                 forgotten: Vec::new(),
-                chosen: BTreeSet::new(),
+                // There is none at first.
+                chosen: load_json(&choices).unwrap_or_default(),
+                answer: Answer::Choose,
+                asks: 0,
+                dialogs: (0, 0),
                 requests: 0,
             })),
+            choices,
             real: Capture::new(paths),
         }
     }
@@ -107,8 +142,69 @@ impl FakeScreens {
         state.problems = problems;
     }
 
-    /// Makes every opening fail like this from now on, or work again with `None`. Closing the
-    /// picker is [`CaptureError::Cancelled`].
+    /// What the user does with every dialog from now on, and with the ones that are open.
+    pub fn answer(&self, answer: Answer) {
+        lock(&self.state).answer = answer;
+        self.answered.notify_all();
+    }
+
+    /// How often the user was asked with a dialog.
+    pub fn asks(&self) -> usize {
+        lock(&self.state).asks
+    }
+
+    /// How many dialogs were open at the same time at most.
+    pub fn most_dialogs(&self) -> usize {
+        lock(&self.state).dialogs.1
+    }
+
+    /// The desktop forgets every choice without telling: they are still remembered here, and opening one
+    /// asks again.
+    pub fn spoil_choices(&self) {
+        let mut state = lock(&self.state);
+        state.chosen.values_mut().for_each(|works| *works = false);
+        self.save(&state);
+    }
+
+    fn save(&self, state: &Screens) {
+        if let Err(error) = save_json(&self.choices, &state.chosen) {
+            log::error!("the choices of the test are lost: {error}");
+        }
+    }
+
+    /// The dialog of a picker, if it needs one. Returns when it is closed.
+    fn pick(&self, key: &str) -> Result<(), CaptureError> {
+        let mut state = lock(&self.state);
+        if state.chosen.get(key) == Some(&true) {
+            return Ok(());
+        }
+        state.asks += 1;
+        state.dialogs.0 += 1;
+        state.dialogs.1 = state.dialogs.1.max(state.dialogs.0);
+        while state.answer == Answer::Wait {
+            state = (self.answered.wait(state)).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.dialogs.0 -= 1;
+        // Like the portal, which takes a choice for used up whatever comes of it.
+        state.chosen.remove(key);
+        let answer = match state.answer {
+            Answer::Choose | Answer::Wait => {
+                state.chosen.insert(key.to_owned(), true);
+                Ok(())
+            }
+            Answer::Cancel => Err(CaptureError::Cancelled),
+            Answer::Dismiss => Err(CaptureError::Dismissed),
+            Answer::Ignore => Err(CaptureError::Timeout {
+                stage: Stage::Picker,
+                waited: Duration::from_millis(1),
+            }),
+        };
+        self.save(&state);
+        answer
+    }
+
+    /// Makes every opening fail like this from now on, before any dialog, or work again with `None`. For
+    /// the answer to a dialog see [`Self::answer`].
     pub fn refuse(&self, error: Option<CaptureError>) {
         lock(&self.state).refused = error;
     }
@@ -137,6 +233,7 @@ impl FakeScreens {
         let pickers: Vec<SourceSpec> = {
             let mut state = lock(&self.state);
             state.chosen.clear();
+            self.save(&state);
             let opened = state.enders.iter().map(|(spec, _)| spec);
             opened
                 .filter(|spec| matches!(spec, SourceSpec::Picker { .. }))
@@ -173,18 +270,18 @@ impl CaptureBackend for FakeScreens {
         spec: &SourceSpec,
         options: &CaptureOptions,
     ) -> Result<CaptureStream, CaptureError> {
+        if let Some(error) = lock(&self.state).refused.clone() {
+            return Err(error);
+        }
+        if let SourceSpec::Picker { key, .. } = spec {
+            self.pick(key)?;
+        }
         let size = {
             let mut state = lock(&self.state);
-            if let Some(error) = &state.refused {
-                return Err(error.clone());
-            }
             let listed = state.sources.iter().find(|source| source.spec == *spec);
             let size = listed.map(|source| source.size.unwrap_or(Size::new(320, 180)));
             state.opened.push(spec.clone());
             state.rates.push(options.frame_rate.fps());
-            if let SourceSpec::Picker { key, .. } = spec {
-                state.chosen.insert(key.clone());
-            }
             size
         };
         let shown = match (spec, size) {
@@ -210,12 +307,25 @@ impl CaptureBackend for FakeScreens {
     fn forget(&self, key: &str) -> Result<(), CaptureError> {
         let mut state = lock(&self.state);
         state.chosen.remove(key);
+        self.save(&state);
         state.forgotten.push(key.to_owned());
         Ok(())
     }
 
     fn remembers(&self, key: &str) -> bool {
-        lock(&self.state).chosen.contains(key)
+        lock(&self.state).chosen.contains_key(key)
+    }
+
+    fn remembered(&self) -> Vec<String> {
+        lock(&self.state).chosen.keys().cloned().collect()
+    }
+
+    fn not_shared(&self) -> BTreeMap<String, NotShared> {
+        self.real.not_shared()
+    }
+
+    fn set_not_shared(&self, key: &str, why: Option<NotShared>) -> Result<(), CaptureError> {
+        self.real.set_not_shared(key, why)
     }
 
     fn request_screens(&self) -> Result<(), String> {

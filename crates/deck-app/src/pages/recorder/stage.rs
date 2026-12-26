@@ -2,7 +2,8 @@
 //! cropped.
 
 use super::geometry::{Guides, Handle, Rect, SnapLines, cropped, fitted, moved, resized};
-use super::text::{item_name, pick, source_icon};
+use super::sharing::Offer;
+use super::text::{item_name, source_icon};
 use super::widgets::{Titled as _, list_focus};
 use crate::bridge;
 use crate::theme::{ActiveTokens as _, radius, text, u};
@@ -13,8 +14,8 @@ use deck_recorder::{
     CanvasSize, FrameRate, ItemId, PreviewOptions, RecorderHandle, Scene, SceneItem,
 };
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -53,6 +54,10 @@ pub struct Message {
     pub title: SharedString,
     pub text: SharedString,
     pub action: Option<SharedString>,
+    /// The action for a screen reader, if it needs more words.
+    pub label: Option<SharedString>,
+    /// The action is under way.
+    pub is_waiting: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,8 +94,8 @@ pub struct Stage {
     /// The size of the selected item's source, if it is known.
     source_size: Option<(u32, u32)>,
     message: Option<Message>,
-    /// The items that show nothing until the user has picked a screen or window.
-    unchosen: Vec<ItemId>,
+    /// The items that show nothing until the user has picked or shared something.
+    unchosen: Vec<(ItemId, Offer)>,
     /// Handles crop instead of resizing.
     pub cropping: bool,
     /// Where the canvas was drawn last.
@@ -165,7 +170,7 @@ impl Stage {
         self.message = message;
     }
 
-    pub fn set_unchosen(&mut self, items: Vec<ItemId>) {
+    pub fn set_unchosen(&mut self, items: Vec<(ItemId, Offer)>) {
         self.unchosen = items;
     }
 
@@ -581,12 +586,19 @@ fn render_unchosen(stage: &Stage, window: &Window, cx: &Context<Stage>) -> Vec<A
     let width = stage.bounds.get().size.width / crate::theme::to_px(u(1.0), window);
     let items = stage.scene.iter().flat_map(|scene| &scene.items);
     items
-        .filter(|item| item.visible && stage.unchosen.contains(&item.id))
-        .map(|item| {
+        .filter(|item| item.visible)
+        .filter_map(|item| {
+            let mut offers = stage.unchosen.iter();
+            Some((item, &offers.find(|(id, _)| *id == item.id)?.1))
+        })
+        .map(|(item, offer)| {
             let rect = Rect::of(item);
             let id = item.id.clone();
             let name = SharedString::from(item_name(item));
-            let what = pick(&item.source).1;
+            let tip = match offer.is_not_shared() {
+                true => format!("\u{201c}{name}\u{201d} is not shared. {}", offer.reason),
+                false => format!("{} \u{201c}{name}\u{201d} shows nothing yet", offer.button),
+            };
             let has_room = rect.width / canvas.0 * width >= WHOLE_LABEL;
             div()
                 .absolute()
@@ -606,9 +618,14 @@ fn render_unchosen(stage: &Stage, window: &Window, cx: &Context<Stage>) -> Vec<A
                         .outline()
                         .small()
                         .icon(icon(source_icon(&item.source), 14.0, tokens.text_secondary))
-                        .title(if has_room { what } else { "Choose\u{2026}" })
+                        .title(match has_room {
+                            true => offer.button.clone(),
+                            false => offer.short.into(),
+                        })
+                        .accessibility_label(offer.label.clone())
+                        .disabled(offer.is_waiting)
                         .bg(tokens.panel)
-                        .tooltip(format!("{what} \u{201c}{name}\u{201d} shows nothing yet"))
+                        .tooltip(tip)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(StageEvent::Choose(id.clone()));
                         })),
@@ -659,6 +676,8 @@ impl Render for Stage {
                 title: "Starting the preview\u{2026}".into(),
                 text: SharedString::default(),
                 action: None,
+                label: None,
+                is_waiting: false,
             })
         });
         let unchosen = render_unchosen(self, window, cx);
@@ -899,6 +918,10 @@ fn render_message(
                                 .primary()
                                 .small()
                                 .title(action)
+                                .disabled(message.is_waiting)
+                                .when_some(message.label, |this, label| {
+                                    this.accessibility_label(label)
+                                })
                                 .on_click(move |_, _, cx| {
                                     // Fails when the window is closing.
                                     let _ = stage.update(cx, |_, cx| cx.emit(StageEvent::Act));

@@ -4,17 +4,17 @@
 use super::RecorderPage;
 use super::sources::is_voice;
 use super::studio::is_stacked;
-use super::text::{bytes, item_name, kind_icon, pick, preference, preference_name, source_icon};
+use super::text::{bytes, item_name, kind_icon, preference, preference_name, source_icon};
 use super::widgets::{
     Titled as _, Tone, check_box, choice, commands, control_size, copy_button, field, hint,
     icon_button, line, note, section_line,
 };
 use crate::services::{
-    CameraScene, Media, MediaError, MediaSource, Request, ServiceId, Services, person, sources_of,
+    CameraScene, Media, MediaSource, Request, ServiceId, Services, Use, person, sources_of,
 };
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{ROW_INSET, SectionHeader, icon};
-use deck_capture::{CaptureError, PickTarget};
+use deck_capture::PickTarget;
 use deck_core::media::SourceKind;
 use deck_palette::open::Opener;
 use deck_recorder::{
@@ -280,6 +280,9 @@ impl RecorderPage {
     }
 
     fn switch_camera(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.ask_for_unanswered(Use::Camera, cx);
+        }
         let camera = self.services.camera.clone();
         self.output.is_switching = true;
         let done = cx.background_spawn(async move {
@@ -630,7 +633,7 @@ impl RecorderPage {
         let media = self.media().clone();
         let wanted = id.clone();
         // Opened once, so that the dialog comes now and not when the recording starts.
-        let opened = cx.background_spawn(async move { media.open_video(&wanted).map(drop) });
+        let opened = cx.background_spawn(async move { media.open_chosen(&wanted) });
         cx.spawn(async move |this, cx| {
             let opened = opened.await;
             // Fails when the page is gone.
@@ -656,7 +659,8 @@ impl RecorderPage {
                         let source = IsoSource::video(free_name(name, &listed), source);
                         this.edit_setup(|setup| setup.sources.push(source), cx);
                     }
-                    Err(MediaError::Capture(CaptureError::Cancelled)) => {}
+                    // The user did not want to, or has left the page.
+                    Err(error) if error.is_unshared() => {}
                     Err(error) => {
                         let notify = &this.services.notify;
                         notify.error("The desktop gave no picture", error);
@@ -850,7 +854,12 @@ impl RecorderPage {
                 bytes(state.bytes)
             )
         } else {
-            "Keeps the last moments ready, so that you can save them after they happened.".into()
+            let what =
+                "Keeps the last moments ready, so that you can save them after they happened.";
+            match self.asks_first(Use::Replay) {
+                "" => what.to_owned(),
+                asks => format!("{what} {asks}"),
+            }
         };
         let mut rows = vec![
             SectionHeader::new("Instant replay").into_any_element(),
@@ -860,6 +869,9 @@ impl RecorderPage {
                     .checked(state.active)
                     .accessibility_label("Keep a replay ready")
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        if *on {
+                            this.ask_for_unanswered(Use::Replay, cx);
+                        }
                         if let Ok(recorder) = &this.recorder {
                             // A failure is told by the service.
                             if *on {
@@ -1133,8 +1145,6 @@ impl RecorderPage {
                     let notify = &page.services.notify;
                     notify.error("The scene of the camera was not changed", error);
                 }
-                // It may have something that was never chosen.
-                page.ask_if_used(cx);
                 page.poll(cx);
                 cx.notify();
             },
@@ -1163,19 +1173,25 @@ impl RecorderPage {
     /// else says so where that scene is not on the canvas.
     fn render_camera_gap(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let scene = self.camera_scene()?;
-        let mut items = scene.items.iter();
-        let item = items.find(|item| item.visible && self.is_unchosen(item))?;
+        let items = scene.items.iter();
+        let (item, offer) = items
+            .filter(|item| item.visible)
+            .find_map(|item| Some((item, self.offer_of(item)?)))?;
         let id = item.id.clone();
-        let text = format!("\u{201c}{}\u{201d} shows nothing yet.", item_name(item));
-        let (what, title) = pick(&item.source);
-        let fix = format!("Your desktop asks which {what} the camera may show.");
+        let name = item_name(item);
+        let text = match offer.is_not_shared() {
+            true => format!("\u{201c}{name}\u{201d} is not shared."),
+            false => format!("\u{201c}{name}\u{201d} shows nothing yet."),
+        };
         let action = Button::new("choose-for-camera")
             .outline()
             .small()
-            .title(title)
+            .title(offer.button)
+            .accessibility_label(offer.label)
+            .disabled(offer.is_waiting)
             .on_click(cx.listener(move |this, _, _, cx| this.choose(&id, cx)));
         let action = div().flex().child(action).into_any_element();
-        let fix = Some(fix.into());
+        let fix = Some(offer.reason.into());
         Some(note("camera-gap", Tone::Info, text, fix, Some(action), cx))
     }
 

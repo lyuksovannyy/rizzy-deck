@@ -13,21 +13,30 @@
 //! entries "Display" and "Window". Each use needs an id of its own to remember its choice: make one
 //! with [`Media::new_picker_id`], and forget it with [`Media::forget_choice`] when it is deleted.
 //! The choices are kept between runs.
+//!
+//! The dialog opens only when the user pressed something that says so: [`Media::ask`] and
+//! [`Media::open_chosen`] let it open once. Everything else, which is thumbnails, the preview, recordings,
+//! the replay, the virtual camera and opening anew for another frame rate, opens what has a remembered
+//! choice and gets an error for the rest. What the user refused stays refused, also after a restart,
+//! until they ask for it; [`Media::sharing`] tells. All of that is decided in one place, [`sharing`], which
+//! every opening passes.
 
 mod discord;
 mod hub;
 mod plugin;
+mod sharing;
 
 pub use discord::{Discord, person, sources_of};
 pub use hub::{Stream, Subscription};
 pub use plugin::{PluginError, PluginKit, PluginLibrary, PluginState};
+pub use sharing::Sharing;
 
 use super::diagnostics::{Diagnostic, Diagnostics};
 use super::state::{ServiceError, ServiceId, Slot, lock};
 use super::{Audio, AudioServiceError, DESKTOP, Factory, Lifecycle, STOP_LIMIT};
 use deck_capture::{
-    Capture, CaptureError, CaptureOptions, CaptureStream, FrameRate, PickTarget, SourceListing,
-    SourceSpec as CaptureSpec,
+    Capture, CaptureError, CaptureOptions, CaptureStream, FrameRate, NotShared, PickTarget,
+    SourceListing, SourceSpec as CaptureSpec,
 };
 use deck_core::bus::Bus;
 use deck_core::flume::Receiver;
@@ -41,7 +50,8 @@ use deck_sunbird::protocol::{SourceType, parse_source_id, source_id};
 use deck_vcam::CameraDevice;
 use hub::{Hub, Opened};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use sharing::Shares;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -140,10 +150,12 @@ pub enum MediaError {
     /// There is no source with this id, or not one of this kind.
     #[error("the source \"{0}\" was not found")]
     NotFound(SourceId),
-    /// It would open a dialog of the desktop, and somebody asked for none, see
-    /// [`Media::hold_dialogs`].
+    /// It would open a dialog of the desktop, and the user did not ask for one, see [`Media::ask`].
     #[error("no screen or window is chosen yet")]
     NotChosen,
+    /// The user has refused it, or stopped sharing it, and did not ask for it again.
+    #[error("{0}")]
+    NotShared(NotShared),
     /// It is the camera that shows the recorder's picture.
     #[error("this is the virtual camera of Rizzy Deck, which would show itself")]
     OwnCamera,
@@ -153,6 +165,30 @@ pub enum MediaError {
     /// Something else.
     #[error("{0}")]
     Failed(String),
+}
+
+impl MediaError {
+    /// Whether trying again could help without anybody doing something.
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::Capture(error) => {
+                error.refusal().is_none()
+                    && !matches!(
+                        error,
+                        CaptureError::Unsupported(_)
+                            | CaptureError::PortalMissing { .. }
+                            | CaptureError::MissingProgram { .. }
+                    )
+            }
+            Self::NotChosen | Self::NotShared(_) | Self::OwnCamera => false,
+            _ => true,
+        }
+    }
+
+    /// Whether nobody has done anything wrong: the user has not chosen, or does not want to share it.
+    pub fn is_unshared(&self) -> bool {
+        matches!(self, Self::NotChosen | Self::NotShared(_))
+    }
 }
 
 impl PartialEq for MediaError {
@@ -199,6 +235,12 @@ pub trait CaptureBackend: Send + Sync {
     fn forget(&self, key: &str) -> Result<(), CaptureError>;
     /// [`Capture::remembers`]
     fn remembers(&self, key: &str) -> bool;
+    /// [`Capture::remembered`]
+    fn remembered(&self) -> Vec<String>;
+    /// [`Capture::not_shared`]
+    fn not_shared(&self) -> BTreeMap<String, NotShared>;
+    /// [`Capture::set_not_shared`]
+    fn set_not_shared(&self, key: &str, why: Option<NotShared>) -> Result<(), CaptureError>;
     /// Asks the user to let this program see the screen, where the system wants that.
     fn request_screens(&self) -> Result<(), String> {
         Permission::ScreenRecording.request()
@@ -225,44 +267,22 @@ impl CaptureBackend for Capture {
     fn remembers(&self, key: &str) -> bool {
         self.remembers(key)
     }
-}
 
-/// Which dialogs of the desktop may open.
-#[derive(Default)]
-struct Dialogs {
-    /// How many [`DialogHold`]s there are.
-    holds: usize,
-    allowed: HashSet<SourceId>,
-    /// What the user stopped sharing from the desktop. It is not opened for the recorder before
-    /// somebody allows it again, whether there is a hold or not.
-    withdrawn: HashSet<SourceId>,
-}
-
-/// While one of these exists, the recorder does not open a dialog of the desktop for a source that
-/// was not allowed to. From [`Media::hold_dialogs`].
-pub struct DialogHold(Arc<Inner>);
-
-impl DialogHold {
-    /// Lets the dialog for this id open from now on, also after the user stopped sharing it.
-    pub fn allow(&self, id: SourceId) {
-        let mut dialogs = lock(&self.0.dialogs);
-        dialogs.withdrawn.remove(&id);
-        dialogs.allowed.insert(id);
+    fn remembered(&self) -> Vec<String> {
+        self.remembered()
     }
-}
 
-impl Drop for DialogHold {
-    fn drop(&mut self) {
-        let mut dialogs = lock(&self.0.dialogs);
-        dialogs.holds -= 1;
-        if dialogs.holds == 0 {
-            dialogs.allowed.clear();
-        }
+    fn not_shared(&self) -> BTreeMap<String, NotShared> {
+        self.not_shared()
+    }
+
+    fn set_not_shared(&self, key: &str, why: Option<NotShared>) -> Result<(), CaptureError> {
+        self.set_not_shared(key, why)
     }
 }
 
 struct Inner {
-    dialogs: Mutex<Dialogs>,
+    shares: Shares,
     capture: Slot<Arc<dyn CaptureBackend>>,
     listing: Mutex<Vec<(SourceInfo, CaptureSpec)>>,
     listing_state: AtomicU8,
@@ -298,7 +318,7 @@ impl Media {
         states: &Bus<ServiceId>,
     ) -> Self {
         Self(Arc::new(Inner {
-            dialogs: Mutex::default(),
+            shares: Shares::default(),
             capture: Slot::new(ServiceId::Capture, states.clone()),
             listing: Mutex::default(),
             listing_state: AtomicU8::new(IDLE),
@@ -328,6 +348,8 @@ impl Media {
         match open() {
             Ok(capture) => {
                 self.0.diagnostics.clear_failure(ServiceId::Capture);
+                // Before anything can be opened.
+                self.0.shares.load(&capture);
                 let _ = self.0.capture.ready(capture);
             }
             Err(error) => {
@@ -500,11 +522,11 @@ impl Media {
             Diagnostic::warning(ServiceId::Capture, key, problem.to_string())
         });
         (self.0.diagnostics).replace(ServiceId::Capture, "list:", problems.collect());
-        *lock(&self.0.listing) = found
-            .sources
-            .into_iter()
+        let listing: Vec<_> = (found.sources.into_iter())
             .map(|source| (source.info, source.spec))
             .collect();
+        self.0.shares.follow_listing(&listing, &found.problems);
+        *lock(&self.0.listing) = listing;
     }
 
     /// Whether there are no screens and windows because the system does not let this program see
@@ -547,8 +569,9 @@ impl Media {
         picker(id).is_some()
     }
 
-    /// Forgets what the user picked for this id, so that the next opening asks again.
+    /// Forgets what the user picked for this id, and that they refused it: the source is gone for good.
     pub fn forget_choice(&self, id: &SourceId) -> Result<(), MediaError> {
+        self.forget_refusal(id);
         Ok(self.0.capture.get()?.forget(id.as_str())?)
     }
 
@@ -557,42 +580,6 @@ impl Media {
     pub fn remembers_choice(&self, id: &SourceId) -> bool {
         !Self::is_picker(id)
             || (self.0.capture.get()).is_ok_and(|capture| capture.remembers(id.as_str()))
-    }
-
-    /// Keeps the recorder from opening dialogs of the desktop nobody asked for, for as long as the
-    /// result lives. A source that has nothing chosen yet is then refused
-    /// ([`Media::is_not_chosen`]), until it is allowed and tried again. Without a hold it asks.
-    pub fn hold_dialogs(&self) -> DialogHold {
-        lock(&self.0.dialogs).holds += 1;
-        DialogHold(self.0.clone())
-    }
-
-    fn is_held(&self, id: &SourceId) -> bool {
-        let is_held = {
-            let dialogs = lock(&self.0.dialogs);
-            dialogs.holds > 0 && !dialogs.allowed.contains(id)
-        };
-        is_held && !self.remembers_choice(id)
-    }
-
-    /// Whether the user stopped sharing this id from the desktop and has not chosen anew.
-    pub fn is_withdrawn(&self, id: &SourceId) -> bool {
-        lock(&self.0.dialogs).withdrawn.contains(id)
-    }
-
-    /// Remembers that the desktop took the permission for a source back.
-    fn withdraw(&self, spec: &CaptureSpec) {
-        if let CaptureSpec::Picker { key, .. } = spec {
-            let mut dialogs = lock(&self.0.dialogs);
-            let id = SourceId::from(key.as_str());
-            dialogs.allowed.remove(&id);
-            dialogs.withdrawn.insert(id);
-        }
-    }
-
-    /// Whether a source was refused because of a [`DialogHold`].
-    pub fn is_not_chosen(error: &SourceError) -> bool {
-        matches!(error, SourceError::Denied(text) if *text == MediaError::NotChosen.to_string())
     }
 
     /// Opens a picture by its id. Blocks.
@@ -678,24 +665,17 @@ impl Media {
                     cursor: settings.cursor,
                     ..CaptureOptions::default()
                 };
-                let stream = this.0.capture.get()?.open(spec, &options)?;
+                let (stream, open) = this.open_shared(spec, &options)?;
                 let items = stream.frames().clone();
                 let stream = Arc::new(stream);
                 let ended = stream.clone();
-                let (this, wanted) = (this.clone(), wanted.clone());
+                let (this, spec) = (this.clone(), spec.clone());
                 Ok(Opened {
                     items,
                     // Asked once, before anybody hears of the end.
-                    error: Box::new(move || {
-                        let error = ended.error();
-                        if error == Some(CaptureError::Stopped)
-                            && let VideoSource::Capture(spec) = &wanted
-                        {
-                            this.withdraw(spec);
-                        }
-                        error.map(MediaError::Capture)
-                    }),
-                    _guard: Box::new(stream),
+                    error: Box::new(move || Some(this.ended(&spec, ended.error()?))),
+                    // The stream first: it is open until it is closed.
+                    _guard: Box::new((stream, open)),
                 })
             }
             VideoSource::Discord(id) => {
@@ -845,14 +825,6 @@ pub struct DeckSources(Media);
 
 impl SourceProvider for DeckSources {
     fn open_video(&self, spec: &SourceSpec) -> Result<VideoStream, SourceError> {
-        if let SourceSpec::Display { id } | SourceSpec::Window { id, .. } = spec {
-            if self.0.is_withdrawn(id) {
-                return Err(source_error(CaptureError::Stopped.into()));
-            }
-            if self.0.is_held(id) {
-                return Err(source_error(MediaError::NotChosen));
-            }
-        }
         let source = self.0.resolve(spec).map_err(source_error)?;
         let stream = self.0.open_video_source(source).map_err(source_error)?;
         let (frames, ended, open) = stream.into_parts();
@@ -877,10 +849,8 @@ fn source_error(error: MediaError) -> SourceError {
         // These want only the name of what is missing.
         MediaError::NotFound(id) => SourceError::NotFound(format!("the source \"{id}\"")),
         MediaError::Capture(CaptureError::NotFound(what)) => SourceError::NotFound(what),
-        MediaError::Capture(
-            CaptureError::PermissionDenied { .. } | CaptureError::Cancelled | CaptureError::Stopped,
-        )
-        | MediaError::NotChosen => SourceError::Denied(text),
+        MediaError::Capture(error) if error.refusal().is_some() => SourceError::Denied(text),
+        MediaError::NotChosen | MediaError::NotShared(_) => SourceError::Denied(text),
         MediaError::Capture(
             CaptureError::Unsupported(_)
             | CaptureError::PortalMissing { .. }
@@ -936,10 +906,28 @@ mod tests {
 
     #[test]
     fn a_refusal_is_not_tried_again() {
-        let denied = source_error(MediaError::Capture(CaptureError::Cancelled));
-        assert!(matches!(denied, SourceError::Denied(_)));
-        assert!(!Media::is_not_chosen(&denied));
-        assert!(Media::is_not_chosen(&source_error(MediaError::NotChosen)));
+        let refusals = [
+            CaptureError::Cancelled,
+            CaptureError::Dismissed,
+            CaptureError::Stopped,
+            CaptureError::Timeout {
+                stage: deck_capture::Stage::Picker,
+                waited: Duration::from_secs(1),
+            },
+        ];
+        for refusal in refusals {
+            let why = refusal.refusal().unwrap();
+            for error in [MediaError::Capture(refusal), MediaError::NotShared(why)] {
+                assert!(!error.may_pass());
+                let is_told = error.is_unshared();
+                let denied = source_error(error);
+                assert!(matches!(denied, SourceError::Denied(_)));
+                assert_eq!(Media::is_unshared(&denied), is_told, "{denied}");
+            }
+        }
+        assert!(Media::is_unshared(&source_error(MediaError::NotChosen)));
+        let busy = MediaError::Capture(CaptureError::Busy("the camera".into()));
+        assert!(busy.may_pass() && matches!(source_error(busy), SourceError::Failed(_)));
         let missing = source_error(MediaError::NotFound("x".into()));
         assert_eq!(missing.to_string(), "the source \"x\" is not available");
         let missing = CaptureError::NotFound("the camera Webcam".into());
