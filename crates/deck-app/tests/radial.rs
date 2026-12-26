@@ -1754,7 +1754,22 @@ fn a_right_click_opens_what_can_be_done_with_an_item_and_a_page(cx: &mut TestApp
             ring.center() + gpui_kit::point(away(x), away(y))
         })
     };
-    let of_item = ["Can be picked", "Duplicate", "Move to page", "Remove"];
+    let of_item = [
+        "Can be picked",
+        "Duplicate",
+        "Move left",
+        "Move right",
+        "Move to page",
+        "Remove",
+    ];
+    let of_page = [
+        "Rename\u{2026}",
+        "Set as initial page",
+        "Move left",
+        "Move right",
+        "Duplicate",
+        "Delete",
+    ];
 
     // "one" is above the center.
     let ring = hand.act(|window, _| window.find("ring").bounds());
@@ -1770,6 +1785,11 @@ fn a_right_click_opens_what_can_be_done_with_an_item_and_a_page(cx: &mut TestApp
     assert!(menus.items(hand.cx).is_empty());
     assert_eq!(hand.selected().0, Some(0));
     menus.check_keys(hand.cx, &of_item);
+    // With an item selected and its panel closed, the pages stay where they are, too.
+    for page in [1_usize, 0] {
+        menus.check(hand.cx, ("page", page), &of_page);
+        assert_eq!(hand.act(|window, _| window.find("ring").bounds()), ring);
+    }
     // Neither an empty place nor the center has something.
     for (x, y) in [(-1.0, 0.0), (0.0, 0.0)] {
         let at = place(&mut hand, x, y);
@@ -1790,20 +1810,18 @@ fn a_right_click_opens_what_can_be_done_with_an_item_and_a_page(cx: &mut TestApp
     assert_eq!(count(&mut hand), before + 1);
     // The panel of the copy is open now, and the ring moved over for it.
     let above = place(&mut hand, 0.0, -1.0);
+    // To the next slot and back.
+    menus.right_click_at(hand.cx, above);
+    menus.choose(hand.cx, "Move right");
+    assert_eq!(hand.selected(), (Some(1), Some("one".into())));
+    hand.press("alt-left");
+    assert_eq!(hand.selected(), (Some(0), Some("one".into())));
     menus.right_click_at(hand.cx, above);
     menus.choose(hand.cx, "Remove");
     assert_eq!(count(&mut hand), before);
     assert_eq!(hand.labels()[0], None);
 
     // The pages.
-    let of_page = [
-        "Rename\u{2026}",
-        "Set as initial page",
-        "Move left",
-        "Move right",
-        "Duplicate",
-        "Delete",
-    ];
     menus.check(hand.cx, ("page", 1_usize), &of_page);
     let shown = |hand: &mut Hand| {
         let page = hand.see(|editor| editor.page().unwrap().id.clone());

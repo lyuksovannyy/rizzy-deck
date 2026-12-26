@@ -13,8 +13,8 @@ use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, EntryMenu as _, EntryMenus as _, Keycaps, ListRow, Named as _,
     PageScaffold, RevealOnTab as _, SearchField, SectionHeader, Segmented, SteadyTooltip as _,
-    Swatches, Switch, Unavailable, UndoBar, Weight, color_button, confirm, does, icon, page_action,
-    percent,
+    Swatches, Switch, Unavailable, UndoBar, Weight, color_button, confirm, does, icon,
+    keyed_danger, keyed_item, page_action, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -849,6 +849,15 @@ impl RadialPage {
         }
     }
 
+    /// Shows the page below the pointer, whose menu opens then. A closed panel stays closed here, too.
+    fn right_click_page(&mut self, id: &PageId, cx: &mut Context<Self>) {
+        let was_closed = self.panel == Panel::Closed;
+        self.select_page(id, cx);
+        if was_closed {
+            self.panel = Panel::Closed;
+        }
+    }
+
     fn hover(
         &mut self,
         slot: Option<usize>,
@@ -1091,7 +1100,7 @@ impl RadialPage {
                 .entry_menu_of(
                     cx.weak_entity(),
                     None,
-                    move |this, _, cx| this.select_page(&selected, cx),
+                    move |this, _, cx| this.right_click_page(&selected, cx),
                     move |this, popup, _, _| {
                         let this = this.downgrade();
                         Self::page_menu(popup, &this, &of, (index, count), is_initial)
@@ -2196,6 +2205,11 @@ fn item_menu(
         return popup;
     };
     let has_pages = page.menu().is_some_and(|menu| menu.pages.len() > 1);
+    let can_move = page.page().is_some_and(|page| page.slots.len() > 1);
+    let (left, right) = (
+        builtin_keys::MOVE_ITEM_LEFT.shown(cx),
+        builtin_keys::MOVE_ITEM_RIGHT.shown(cx),
+    );
     let of = this.clone();
     popup
         .item(does(
@@ -2208,6 +2222,16 @@ fn item_menu(
             PopupMenuItem::new("Duplicate"),
             |this, _, cx| this.duplicate_item(cx),
         ))
+        .item(does(
+            this,
+            keyed_item("Move left", left).disabled(!can_move),
+            |this, _, cx| this.move_item(-1, cx),
+        ))
+        .item(does(
+            this,
+            keyed_item("Move right", right).disabled(!can_move),
+            |this, _, cx| this.move_item(1, cx),
+        ))
         .when(has_pages, |popup| {
             popup.submenu("Move to page", window, cx, move |popup, _, cx| {
                 pages_menu(popup, &of, cx)
@@ -2216,7 +2240,7 @@ fn item_menu(
         .separator()
         .item(does(
             this,
-            PopupMenuItem::new("Remove").danger(),
+            keyed_danger("Remove", "Delete"),
             |this, _, cx| this.remove_item(cx),
         ))
 }
