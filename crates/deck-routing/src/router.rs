@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use resolve::{device_key, own_node, resolve, resolve_among, unresolved, with_setting};
 use routes::{Seen, Work, has_device, route_moves};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -313,6 +313,15 @@ impl Moved {
     fn is_overridden(&self, stream: &Node) -> bool {
         stream.target.as_ref().is_some_and(|t| !self.is_target(t))
     }
+}
+
+/// What to say of two nodes that stay connected because there was no time, by their serials. Nothing if
+/// one of them has ended.
+fn left_behind(graph: &Graph, (one, other): (u64, u64)) -> Option<RoutingError> {
+    let label = |serial| graph.node_by_serial(serial).map(Node::label);
+    let (one, other) = (label(one)?, label(other)?);
+    let message = format!("{one} and {other} stay connected: there was no time to undo that");
+    Some(RoutingError::NotApplied(message))
 }
 
 /// Where a failure to remove a device is noted.
@@ -1709,7 +1718,7 @@ impl Inner {
         self.backend.move_stream(stream.id, previous.map(|n| n.id))
     }
 
-    /// Removes the links that were made for a copy.
+    /// Removes the links that were made for a copy: all that can be, and the first error is returned.
     fn undo_copy(&self, graph: &Graph, pair: (u64, u64), copy: &Copied) -> Result<()> {
         let nodes = (graph.node_by_serial(pair.0), graph.node_by_serial(pair.1));
         let (Some(output), Some(input)) = nodes else {
@@ -1724,17 +1733,19 @@ impl Inner {
             // Someone has moved the stream there meanwhile, and it has no other links.
             return Ok(());
         }
+        let mut result = Ok(());
         for link in graph.links_between(output.id, input.id) {
             if copy.ours.contains(&(link.output_port, link.input_port)) {
-                self.backend
-                    .unlink_ports(link.output_port, link.input_port)?;
+                let unlinked = self.backend.unlink_ports(link.output_port, link.input_port);
+                result = result.and(unlinked);
             }
         }
-        Ok(())
+        result
     }
 
     /// Undoes everything. The devices are removed by `until`, and what comes before that may take until
-    /// `halfway`, which is the deadline of the backend now.
+    /// `halfway`, which is the deadline of the backend now. Only what was done to devices that are not
+    /// the deck's is undone even later: that would outlast this program.
     fn teardown(&self, halfway: Instant, until: Instant) -> Vec<RoutingError> {
         let (restore, takes_microphone) = {
             let config = self.config.lock();
@@ -1752,8 +1763,28 @@ impl Inner {
             return errors;
         }
         let is_late = || Instant::now() >= halfway;
+        // The backend does not wait any more by then, so each of these takes a moment only.
+        let last_call = halfway + until.saturating_duration_since(halfway) / 2;
+        let is_too_late = || Instant::now() >= last_call;
+        let retired = state.retired.iter().map(|r| r.device.serial);
+        let own: HashSet<u64> = state
+            .devices
+            .values()
+            .map(|d| d.serial)
+            .chain(retired)
+            .collect();
+        let is_own = |(output, input): &(u64, u64)| own.contains(output) || own.contains(input);
+        let (ours, foreign): (Vec<_>, Vec<_>) =
+            state.copies.drain().partition(|(pair, _)| is_own(pair));
+        for (pair, copy) in foreign {
+            if is_too_late() {
+                errors.extend(left_behind(&graph, pair));
+            } else {
+                errors.extend(self.undo_copy(&graph, pair, &copy).err());
+            }
+        }
         // Those that are left go with the devices.
-        for (pair, copy) in state.copies.drain().take_while(|_| !is_late()) {
+        for (pair, copy) in ours.into_iter().take_while(|_| !is_late()) {
             errors.extend(self.undo_copy(&graph, pair, &copy).err());
         }
         // Without a session manager nobody would follow these requests. The previous defaults stay
@@ -1773,16 +1804,23 @@ impl Inner {
                 errors.extend(failure.map(|failure| failure.error.clone()));
             }
             let streams = self.streams(&graph);
-            for (key, moved) in state.moves.drain() {
+            let (ours, foreign): (Vec<_>, Vec<_>) =
+                (state.moves.drain()).partition(|(_, moved)| own.contains(&moved.device));
+            for (key, moved) in foreign.into_iter().chain(ours) {
+                let is_foreign = !own.contains(&moved.device);
                 let Some(stream) = streams.get(&key).map(|s| s[0]) else {
                     continue;
                 };
+                if is_foreign && is_too_late() {
+                    errors.extend(left_behind(&graph, (stream.serial, moved.device)));
+                    continue;
+                }
                 if let Err(error) = self.undo_move(&graph, stream, &moved)
                     && !self.has_ended(stream)
                 {
                     let timeout = is_timeout(&error);
                     errors.push(error);
-                    if timeout || is_late() {
+                    if !is_foreign && (timeout || is_late()) {
                         // Every further one would take as long.
                         break;
                     }

@@ -23,6 +23,8 @@ struct Fake {
     deadlines: Mutex<Vec<Option<Instant>>>,
     /// Errors for the next attempts to create a device.
     failures: Mutex<Vec<RoutingError>>,
+    /// Moves and removed links are not confirmed, as after the deadline.
+    is_unconfirmed: Mutex<bool>,
     /// There is always a chosen default, and it exists.
     is_strict: Mutex<bool>,
     call_microphone: Mutex<Option<String>>,
@@ -66,6 +68,7 @@ impl Fake {
             removals: Mutex::default(),
             deadlines: Mutex::default(),
             failures: Mutex::default(),
+            is_unconfirmed: Mutex::default(),
             is_strict: Mutex::default(),
             call_microphone: Mutex::default(),
             refused_defaults: Mutex::default(),
@@ -145,6 +148,13 @@ impl Fake {
             node.map_or("nothing", |node| &node.name).to_owned()
         };
         format!("{change} {} {}", name(output), name(input))
+    }
+
+    fn confirm<T>(&self, done: T) -> Result<T> {
+        if *self.is_unconfirmed.lock() {
+            return Err(RoutingError::NotApplied("no answer".into()));
+        }
+        Ok(done)
     }
 
     fn call(&self, text: String) {
@@ -360,7 +370,7 @@ impl RoutingBackend for Fake {
         self.call(self.link_name("unlink", output, input));
         let same = |l: &crate::graph::Link| l.output_port == output && l.input_port == input;
         self.change(|g| g.links.retain(|l| !same(l)));
-        Ok(())
+        self.confirm(())
     }
     fn move_stream(&self, stream: NodeId, device: Option<NodeId>) -> Result<MoveOutcome> {
         let id = *self.next.lock() + 1;
@@ -374,7 +384,7 @@ impl RoutingBackend for Fake {
             }
             if !self.capabilities.moves_whole_process {
                 settle(g, stream);
-                return Ok(MoveOutcome::Moved);
+                return self.confirm(MoveOutcome::Moved);
             }
             // The application opens a new stream on the other device.
             *self.next.lock() = id;
@@ -1358,6 +1368,71 @@ fn the_end_empties_all_outputs_together_and_in_time() {
     };
     assert!(first < last && last <= started + limit + Duration::from_millis(500));
     assert_eq!(fake.live.get().devices(Direction::Playback).count(), 1);
+}
+
+/// Three applications that play into the headphones, which are not the deck's: one is copied there and
+/// two are moved. The copied one is also heard by the deck's microphone.
+fn with_headphones(fake: &Arc<Fake>) -> (Router, NodeId, [NodeId; 2]) {
+    fake.add("headphones", NodeClass::Sink);
+    let copied = fake.add("Copied", NodeClass::PlaybackStream);
+    let moved = ["Moved 1", "Moved 2"].map(|name| fake.add(name, NodeClass::PlaybackStream));
+    let rule = |name: &str| RoutingRule::playback(name, DeviceRef::Device("headphones".into()));
+    let copy = |rule: RoutingRule| RoutingRule {
+        mode: RouteMode::Copy,
+        ..rule
+    };
+    let config = with_rules(vec![
+        copy(rule("Copied")),
+        copy(RoutingRule::playback("Copied", DeviceRef::Microphone)),
+        rule("Moved 1"),
+        rule("Moved 2"),
+    ]);
+    let router = start(fake, config);
+    let mut devices = fake.device_of(copied);
+    devices.sort();
+    assert_eq!(devices, ["headphones", "speakers", "test.microphone_feed"]);
+    for stream in moved {
+        assert_eq!(fake.device_of(stream), ["headphones"]);
+    }
+    (router, copied, moved)
+}
+
+/// The worker may have used up the first half of the time.
+#[test]
+fn a_late_end_still_undoes_what_would_outlast_it() {
+    let fake = Fake::new();
+    let (router, copied, moved) = with_headphones(&fake);
+    *fake.is_unconfirmed.lock() = true;
+    let now = Instant::now();
+    let errors = router.inner.teardown(now, now + Duration::from_secs(60));
+    // Both sides of the copy are gone, although the first was not confirmed.
+    assert_eq!(fake.device_of(copied), ["speakers"]);
+    assert_eq!(fake.calls("unlink Copied headphones"), 2);
+    for stream in moved {
+        assert_eq!(fake.device_of(stream), ["speakers"]);
+    }
+    // These go with the device.
+    assert_eq!(fake.calls("unlink Copied test.microphone_feed"), 0);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+}
+
+#[test]
+fn an_end_without_any_time_says_what_it_leaves_behind() {
+    let fake = Fake::new();
+    let (router, copied, moved) = with_headphones(&fake);
+    let now = Instant::now();
+    let errors = router.inner.teardown(now, now);
+    let errors: Vec<_> = errors.iter().map(ToString::to_string).collect();
+    for name in ["Copied", "Moved 1", "Moved 2"] {
+        let is_named = |e: &&String| e.contains(&format!("{name} and headphones stay connected"));
+        assert_eq!(errors.iter().filter(is_named).count(), 1, "{errors:?}");
+    }
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert_eq!(fake.device_of(copied).len(), 2);
+    assert_eq!(fake.device_of(moved[0]), ["headphones"]);
+    // The devices go in any case.
+    let left = fake.live.get().devices(Direction::Playback).count();
+    assert_eq!(left, 2, "speakers and headphones");
 }
 
 #[test]
