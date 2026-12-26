@@ -4,15 +4,15 @@
 #
 #   scripts/linux-build-deps.sh PREFIX
 #
-# deck-capture needs the headers of PipeWire 0.3.65. An older system, such as Ubuntu 22.04 with 0.3.48,
-# gets that version built into PREFIX, and PKG_CONFIG_PATH has to point there: the script prints the line,
+# deck-capture needs the headers of PipeWire 0.3.68: its libspa names a constant that came with it. An
+# older system, such as Ubuntu 22.04 with 0.3.48, gets that version built into PREFIX, and PKG_CONFIG_PATH has to point there: the script prints the line,
 # and writes it to $GITHUB_ENV if that is set. Only the build uses it. The program calls no function that is
 # newer than 0.3.48, and takes the library of the computer it runs on.
 set -euo pipefail
 
-PIPEWIRE_VERSION=0.3.65
+PIPEWIRE_VERSION=0.3.68
 # The tag of that version. Git checks the content against it.
-PIPEWIRE_COMMIT=9558a5d5e0360d8af822431c76ee858a8c7495ac
+PIPEWIRE_COMMIT=950c4487e96c7941f58311a066f4ba8289ca984a
 
 PREFIX="${1:?usage: scripts/linux-build-deps.sh PREFIX}"
 SUDO=""

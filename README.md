@@ -193,12 +193,12 @@ sudo pacman -S --needed base-devel clang pipewire alsa-lib libxkbcommon libxkbco
 ```
 
 ```sh
-# Debian, Ubuntu 24.04 and later
+# Debian 13, Ubuntu 24.04 and later
 sudo apt install build-essential pkg-config libclang-dev libpipewire-0.3-dev libasound2-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
 ```
 
-The headers of PipeWire have to be 0.3.65 or later. Ubuntu 22.04 has older ones:
+The headers of PipeWire have to be 0.3.68 or later. Ubuntu 22.04 and Debian 12 have older ones:
 `scripts/linux-build-deps.sh PREFIX` installs the packages and builds newer headers.
 
 ```sh
