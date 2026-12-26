@@ -17,6 +17,7 @@
 #                are never set up this way. Windows still asks for an administrator where one is needed.
 #   -DryRun      ask nothing and print every command instead of running it
 #   -Debug       a debug build: built faster, runs slower
+#   -Binary FILE install this ready rizzy-deck.exe and build nothing, so no tools and no Rust are installed
 #   -Uninstall   remove what -Install put in place; your settings and content stay
 #   -Help        this text
 #
@@ -29,7 +30,8 @@
 # would bring a -Debug of their own. Without them, unknown options end up in $args.
 param(
     [switch]$Deps, [switch]$Build, [switch]$Install, [switch]$Optional,
-    [switch]$Installer, [switch]$Yes, [switch]$DryRun, [switch]$Debug, [switch]$Uninstall, [switch]$Help
+    [switch]$Installer, [switch]$Yes, [switch]$DryRun, [switch]$Debug, [switch]$Uninstall, [switch]$Help,
+    [string]$Binary
 )
 $ErrorActionPreference = "Stop"
 
@@ -52,8 +54,25 @@ if ($Uninstall -and ($Deps -or $Build -or $Install -or $Optional -or $Installer)
     Write-Host "error: -Uninstall goes alone"
     exit 2
 }
+if ($PSBoundParameters.ContainsKey("Binary")) {
+    if ($Build -or $Debug -or $Installer -or $Uninstall) {
+        Write-Host "error: -Binary goes without -Build, -Debug, -Installer and -Uninstall"
+        exit 2
+    }
+    # A word without a name in front of it ends up here, too.
+    if (-not $Binary -or -not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
+        Write-Host "error: there is no file ""$Binary""; see -Help"
+        exit 2
+    }
+    if ([IO.Path]::GetExtension($Binary) -ne ".exe") {
+        Write-Host "error: $Binary is not an .exe file"
+        exit 2
+    }
+    $Binary = (Resolve-Path -LiteralPath $Binary).ProviderPath
+}
 if (-not ($Deps -or $Build -or $Install -or $Optional)) {
-    $Deps = $Build = $Install = $Optional = $true
+    $Deps = $Install = $Optional = $true
+    $Build = -not $Binary
 }
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -134,6 +153,7 @@ function Get-RestOfSteps {
     if ($Optional) { $flags += " -Optional" }
     if ($Installer) { $flags += " -Installer" }
     if ($Debug) { $flags += " -Debug" }
+    if ($Binary) { $flags += " -Binary ""$Binary""" }
     "$self$flags"
 }
 
@@ -332,6 +352,25 @@ function Stop-RizzyDeck($path) {
     if ($running | Where-Object { -not $_.HasExited }) { throw "Rizzy Deck still runs. Quit it from its tray icon." }
 }
 
+# A ready program can be for another processor or a newer Windows. Better known before it takes the place of
+# one that works. A program with a window does not make PowerShell wait, hence Start-Process.
+function Test-Binary {
+    if ($DryRun) { return }
+    $code = "none"
+    try {
+        $process = Start-Process $Binary -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden
+        $code = $process.ExitCode
+    } catch {
+        Say "  $($_.Exception.Message)"
+    }
+    if ($code -eq 0) { Say "  The program starts here."; return }
+    Say "  This program does not start on this system (exit code $code): $Binary"
+    if (-not (Read-Answer "Install it anyway?" $false)) {
+        throw "The program does not start on this system, so it was not installed."
+    }
+    $script:notes += "The installed program does not start on this system; see above."
+}
+
 # Whether it had to be copied.
 function Copy-Changed($from, $to) {
     if (-not $DryRun -and (Test-Path $to) -and (Get-FileHash $from).Hash -eq (Get-FileHash $to).Hash) { return $false }
@@ -406,7 +445,8 @@ function Invoke-Install {
         $script:Install = $false
         return
     }
-    $from = Join-Path $built "rizzy-deck.exe"
+    $from = if ($Binary) { $Binary } else { Join-Path $built "rizzy-deck.exe" }
+    if ($Binary) { Test-Binary }
     if (-not $DryRun) {
         if (-not (Test-Path $from)) { throw "There is no program at $from. $self -Build makes it." }
         Stop-RizzyDeck $program
@@ -599,6 +639,12 @@ try {
     Say ""
     Say "Plan"
     $missing = @()
+    if ($Binary) {
+        # build.ps1 links the C runtime into it.
+        if ($Deps) { Say "  Tools      none: a ready program needs nothing else to run" }
+        Say "  Build      none: the ready program $Binary is taken"
+        $Deps = $false
+    }
     if ($Deps) {
         $missing = @($tools | Where-Object { -not (& $_.Test) })
         if ($missing) {
