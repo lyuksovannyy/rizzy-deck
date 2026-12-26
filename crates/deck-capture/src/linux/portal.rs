@@ -522,7 +522,11 @@ fn ask_for_screen(
     let (code, results) = portal.request(SCREEN_CAST, "CreateSession", &(create,), stop)?;
     if code != 0 {
         log::info!("{key}: the portal made no session (code {code})");
-        return Err(refused(code));
+        // No desktop asks the user this early, so any other code than that of a no is a fault.
+        return Err(match code {
+            1 => CaptureError::Cancelled,
+            _ => broken(format!("no session (code {code})")),
+        });
     }
     let session = text(&results, "session_handle").ok_or_else(|| broken("no session"))?;
     let session_path = OwnedObjectPath::try_from(session.as_str()).map_err(broken)?;
@@ -547,7 +551,8 @@ fn ask_for_screen(
     let body = (&session_path, select);
     let (code, _) = portal.request(SCREEN_CAST, "SelectSources", &body, stop)?;
     if code != 0 {
-        log::info!("{key}: the portal refused the options (code {code})");
+        // Those of wlroots and Hyprland ask here already.
+        log::info!("{key}: the portal selected no source (code {code})");
         return Err(refused(code));
     }
     sink.stage(Stage::SourcesSelected);

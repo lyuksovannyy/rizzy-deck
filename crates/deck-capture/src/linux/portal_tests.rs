@@ -351,10 +351,8 @@ fn a_token_is_used_up_by_every_start_and_an_answer_is_no_fault() {
         open([Some(1), ok, ok], long),
         (cancelled.clone(), old.clone())
     );
-    assert_eq!(
-        open([Some(2), ok, ok], long),
-        (CaptureError::Dismissed, old.clone())
-    );
+    let (fault, token) = open([Some(2), ok, ok], long);
+    assert_eq!((fault.refusal(), token), (None, old.clone()), "{fault}");
     assert_eq!(
         open([ok, Some(1), ok], long),
         (cancelled.clone(), old.clone())

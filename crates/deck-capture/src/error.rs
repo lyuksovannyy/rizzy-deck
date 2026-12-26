@@ -116,8 +116,9 @@ impl CaptureError {
         match self {
             Self::Cancelled => Some(NotShared::Declined),
             Self::Dismissed => Some(NotShared::Dismissed),
+            // Some portals ask as soon as they get the kind of source, before they are told to start.
             Self::Timeout {
-                stage: Stage::Picker,
+                stage: Stage::SessionCreated | Stage::SourcesSelected | Stage::Picker,
                 ..
             } => Some(NotShared::Unanswered),
             Self::Stopped => Some(NotShared::Stopped),
