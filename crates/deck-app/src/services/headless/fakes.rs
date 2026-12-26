@@ -440,6 +440,14 @@ struct Sound {
     next: u64,
     /// Nodes have ports, which can be linked, as with PipeWire.
     has_links: bool,
+    /// Muted microphones can let sound through, as with PipeWire.
+    has_passes: bool,
+    /// Those that do.
+    passing: BTreeSet<NodeId>,
+    /// See [`FakeSound::changes`].
+    changes: Vec<String>,
+    /// See [`FakeSound::paused`].
+    paused: Vec<String>,
 }
 
 /// The ids of the links that somebody asked for start with this.
@@ -566,6 +574,10 @@ impl FakeSound {
                 },
                 next: 1,
                 has_links,
+                has_passes: true,
+                passing: BTreeSet::new(),
+                changes: Vec::new(),
+                paused: Vec::new(),
             })),
             events: Bus::new(),
         };
@@ -592,6 +604,44 @@ impl FakeSound {
             }
         });
         lock(&self.state).has_links = true;
+    }
+
+    /// A muted device is silent, as with a virtual cable on Windows or macOS. Before the services start.
+    pub fn forbid_sounds_through_mute(&self) {
+        lock(&self.state).has_passes = false;
+    }
+
+    /// Whether a device is marked as muted, by its internal name.
+    pub fn is_muted(&self, name: &str) -> bool {
+        let state = lock(&self.state);
+        let volume = state.graph.node_by_name(name).and_then(|node| node.volume);
+        volume.is_some_and(|volume| volume.muted)
+    }
+
+    /// Whether applications record from this device unless they are told otherwise.
+    pub fn is_default_microphone(&self, name: &str) -> bool {
+        lock(&self.state).graph.defaults.source.as_deref() == Some(name)
+    }
+
+    /// Whether what goes into this device comes out of it: it is not muted, or lets sound through all
+    /// the same.
+    pub fn lets_sound_through(&self, name: &str) -> bool {
+        let is_muted = self.is_muted(name);
+        let state = lock(&self.state);
+        let node = state.graph.node_by_name(name);
+        node.is_some_and(|node| !is_muted || state.passing.contains(&node.id))
+    }
+
+    /// Mutes or unmutes a device, as the desktop does.
+    pub fn mute(&self, name: &str, muted: bool) {
+        let node = {
+            let state = lock(&self.state);
+            state.graph.node_by_name(name).map(|node| node.id)
+        };
+        if let Some(node) = node {
+            // Fails only if it is unplugged at this moment.
+            let _ = self.edit_volume(node, |volume| volume.muted = muted);
+        }
     }
 
     /// Starts an application that plays something, and returns its stream.
@@ -643,6 +693,35 @@ impl FakeSound {
             graph.defaults.source = Some(name.to_owned());
             graph.configured_defaults.source = Some(name.to_owned());
         });
+    }
+
+    /// What was changed about devices and streams from outside so far: outputs and inputs made and
+    /// removed, streams linked, unlinked and moved, defaults chosen.
+    pub fn changes(&self) -> Vec<String> {
+        lock(&self.state).changes.clone()
+    }
+
+    /// The applications that played into an output when it was removed. The desktop would have asked
+    /// them to pause.
+    pub fn paused(&self) -> Vec<String> {
+        lock(&self.state).paused.clone()
+    }
+
+    fn note(&self, change: String) {
+        lock(&self.state).changes.push(change);
+    }
+
+    /// The name of a node, for [`Self::changes`].
+    fn name_of(&self, node: Option<NodeId>) -> String {
+        let state = lock(&self.state);
+        let node = node.and_then(|id| state.graph.node(id));
+        node.map_or("nothing", |node| &node.name).to_owned()
+    }
+
+    fn note_link(&self, change: &str, ports: [PortId; 2]) {
+        let node = |port| Some(lock(&self.state).graph.ports.get(&port)?.node);
+        let [from, to] = ports.map(|port| self.name_of(node(port)));
+        self.note(format!("{change} {from} {to}"));
     }
 
     /// Ends a stream, or unplugs a device.
@@ -760,6 +839,7 @@ impl RoutingBackend for FakeSound {
             set_defaults: true,
             live_events: true,
             port_links: self.has_links(),
+            sounds_through_mute: lock(&self.state).has_passes,
             max_device_level: 1.5,
             ..Capabilities::none()
         }
@@ -778,6 +858,7 @@ impl RoutingBackend for FakeSound {
     }
 
     fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice, RoutingError> {
+        self.note(format!("create {}", spec.name));
         let class = match spec.direction {
             Direction::Playback => NodeClass::Sink,
             Direction::Recording => NodeClass::Source,
@@ -798,6 +879,14 @@ impl RoutingBackend for FakeSound {
     }
 
     fn remove_device(&self, device: &VirtualDevice) -> Result<(), RoutingError> {
+        self.note(format!("remove {}", device.spec.name));
+        let cut_off: Vec<String> = {
+            let graph = &lock(&self.state).graph;
+            let streams = graph.streams(Direction::Playback);
+            let inside = streams.filter(|s| graph.devices_of(s.id).contains(&device.node));
+            inside.map(|stream| stream.name.clone()).collect()
+        };
+        lock(&self.state).paused.extend(cut_off);
         self.stop(device.node);
         Ok(())
     }
@@ -807,6 +896,7 @@ impl RoutingBackend for FakeSound {
     }
 
     fn link_ports(&self, output: PortId, input: PortId) -> Result<(), RoutingError> {
+        self.note_link("link", [output, input]);
         self.change(|graph| {
             let node = |port: PortId| graph.ports.get(&port).map(|port| port.node);
             let gone = |port: PortId| RoutingError::NotFound(format!("audio port {port}"));
@@ -823,6 +913,7 @@ impl RoutingBackend for FakeSound {
     }
 
     fn unlink_ports(&self, output: PortId, input: PortId) -> Result<(), RoutingError> {
+        self.note_link("unlink", [output, input]);
         self.change(|graph| {
             let is_it = |link: &Link| (link.output_port, link.input_port) == (output, input);
             graph.links.retain(|link| !is_it(link));
@@ -835,6 +926,8 @@ impl RoutingBackend for FakeSound {
         stream: NodeId,
         device: Option<NodeId>,
     ) -> Result<MoveOutcome, RoutingError> {
+        let [from, to] = [Some(stream), device].map(|node| self.name_of(node));
+        self.note(format!("move {from} {to}"));
         let has_links = self.has_links();
         self.edit(stream, |node| {
             node.attached_to = device.filter(|_| !has_links);
@@ -854,7 +947,21 @@ impl RoutingBackend for FakeSound {
         self.edit_volume(node, |volume| volume.muted = muted)
     }
 
+    fn set_sounds_through_mute(
+        &self,
+        node: NodeId,
+        level: Option<f32>,
+    ) -> Result<(), RoutingError> {
+        let passing = &mut lock(&self.state).passing;
+        match level {
+            Some(_) => passing.insert(node),
+            None => passing.remove(&node),
+        };
+        Ok(())
+    }
+
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<(), RoutingError> {
+        self.note(format!("default {direction:?} {name:?}"));
         self.change(|graph| {
             let name = name.map(str::to_owned);
             // Without a choice, the system takes a device of its own.

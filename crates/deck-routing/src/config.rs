@@ -79,7 +79,8 @@ pub struct RoutingConfig {
     #[serde(skip)]
     pub mixer_paths: Vec<MixerPath>,
     /// Create a sink with a copy of everything that plays outside the mixer channels, for whoever
-    /// records the desktop. Not a setting: it exists while somebody records from it.
+    /// records the desktop. Not a setting: it exists while somebody records from it, and for a
+    /// moment longer, with nothing in it.
     #[serde(skip)]
     pub desktop_device: bool,
     /// Applications whose sound is wanted apart, by name: each gets a sink with a copy of what it
@@ -109,6 +110,9 @@ pub struct RoutingConfig {
     /// Be the microphone of the system although no real microphone is heard in it. The router does
     /// not look at this: whoever has the mixer decides before.
     pub sounds_only: bool,
+    /// Muting the microphone mutes the user, and what else goes into the deck's microphone is still
+    /// heard: the soundboard and routes. Otherwise nothing is.
+    pub sounds_while_muted: bool,
     /// What is recorded for the deck's microphone: names of inputs, and [`DeviceRef::Default`] for
     /// the inherited one. If the deck's microphone is heard in one of them, everybody would hear an
     /// echo, so it stays silent then and is not the default. Not a setting: the mixer says so.
@@ -149,6 +153,7 @@ impl Default for RoutingConfig {
             fixed_microphone: None,
             move_direct_recorders: false,
             sounds_only: false,
+            sounds_while_muted: true,
             recorded: vec![DeviceRef::Default],
         }
     }
@@ -442,6 +447,23 @@ impl Section for RoutingConfig {
                      real one to it, so calls do not hear you.",
                 )
                 .with_keywords(["default", "soundboard"]),
+            toggle(
+                "sounds_while_muted",
+                "Sounds and routes stay on when the microphone is muted",
+            )
+            .with_description(match cfg!(target_os = "linux") {
+                true => {
+                    "Muting your microphone in the system mutes only your voice. Off silences sounds \
+                     and routes with it. The mute button of a call always silences everything."
+                }
+                // A driver's device is silent while it is muted.
+                false => {
+                    "The microphone mute of Rizzy Deck mutes only your voice. Off silences sounds and \
+                     routes with it. Muting the virtual microphone in the system, or yourself in a \
+                     call, always silences everything."
+                }
+            })
+            .with_keywords(["mute", "soundboard", "pads", "call", "push to talk", "audio links"]),
             new("stream_endpoint", "Stream device", SettingKind::Text)
                 .with_description("An existing output to use as the stream output."),
             new(

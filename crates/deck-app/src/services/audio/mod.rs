@@ -44,7 +44,8 @@ use super::{DiscordChannels, Factory, Lifecycle, Notifier, Routing, STOP_LIMIT};
 use chain::{Entry, SharedAnalyzer, StoredChain};
 use deck_audio::{
     AudioEngine, AudioError, AudioEvent, ChannelId, DeviceId, DeviceSelection, Endpoint,
-    EngineConfig, MeterPoint, Meters, MixId, MixerConfig, MixerHandle, SourceConfig, TapPoint,
+    EngineConfig, MeterPoint, Meters, MixId, MixerConfig, MixerHandle, SourceConfig, StreamState,
+    TapPoint,
 };
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
@@ -141,6 +142,8 @@ pub enum AudioNews {
     ChainChanged(ChainTarget),
     /// There is a new engine, so [`Audio::mixer`] gives another handle, and taps ended.
     EngineRestarted,
+    /// The output of a mix is there now, or is not there any more.
+    OutputsChanged,
 }
 
 /// What belongs to the mixer, but not into its own file.
@@ -243,7 +246,7 @@ pub struct MixMicrophone {
     pub is_present: bool,
     /// Whether its channel is muted in the mixer.
     pub is_muted: bool,
-    /// Whether the device is muted in the system.
+    /// Whether the device, or the user as a whole, is muted in the system.
     pub is_muted_in_system: bool,
 }
 
@@ -341,6 +344,15 @@ impl Audio {
             self.split_microphone(&mut config, &mut extras);
         }
         let is_renamed = layout::rename_channels(&mut config);
+        for channel in &config.channels {
+            let sends = Self::soundboard_sends(&channel.source);
+            if sends.is_some_and(|[.., calls]| calls) && !channel.to_microphone {
+                log::info!(
+                    "the channel \"{}\" is not in the microphone mix",
+                    channel.name
+                );
+            }
+        }
         *lock(&self.0.extras) = extras;
         *lock(&self.0.known) = Some(config.clone());
         let awaits_desktop = is_new && layout::HAS_DESKTOP;
@@ -358,6 +370,7 @@ impl Audio {
             changed_at: (is_old || is_renamed).then(Instant::now),
             restart_at: None,
             is_metering: true,
+            waiting: [false; MixId::COUNT],
             guard: FeedbackGuard::default(),
         };
         keeper.follow_settings();
@@ -555,6 +568,70 @@ impl Audio {
     pub fn soundboard_channel(&self, target: Target) -> Option<ChannelId> {
         let mixer = self.mixer().ok()?;
         mixer.channel_for_key(layout::soundboard_key(target))
+    }
+
+    /// The output that plays into the deck's microphone, if it is there.
+    pub fn microphone_feed(&self) -> Option<DeviceId> {
+        let feed = (self.0.routing).resolve(&DeviceRef::Microphone, Direction::Playback)?;
+        self.output_of(&feed.name)
+    }
+
+    /// Plays the microphone mix into the deck's microphone.
+    pub fn connect_microphone(&self) -> Result<(), AudioServiceError> {
+        let unknown = || AudioServiceError::UnknownSource("the virtual microphone".into());
+        let device = DeviceSelection::Id(self.microphone_feed().ok_or_else(unknown)?);
+        Ok((self.mixer()?).select_output(MixId::Microphone, device)?)
+    }
+
+    /// Whether a channel with this source is in each mix, in the order of [`MixId::ALL`], unless the user
+    /// changes it. `None` if it is not one of the soundboard, which belong to one side each.
+    pub fn soundboard_sends(source: &SourceConfig) -> Option<[bool; MixId::COUNT]> {
+        match source {
+            SourceConfig::Push { key } => layout::soundboard_sends(key),
+            _ => None,
+        }
+    }
+
+    /// Ends the mute of a channel as a whole. One that is in no mix goes into those where it belongs: a
+    /// channel of the soundboard is there for one side, and another one is heard in every mix with a
+    /// fader. Whether others hear that one in a call is a decision of its own.
+    pub fn unmute_channel(mixer: &MixerHandle, id: ChannelId) -> Result<(), AudioError> {
+        let channel = mixer.channel(id).ok_or(AudioError::UnknownChannel(id))?;
+        if MixId::ALL.into_iter().all(|mix| channel.send(mix).muted) {
+            let own = Self::soundboard_sends(&channel.source);
+            let sends = own.unwrap_or(MixId::ALL.map(|mix| mix != MixId::Microphone));
+            for (mix, is_in) in MixId::ALL.into_iter().zip(sends) {
+                mixer.set_send_muted(id, mix, !is_in)?;
+            }
+        }
+        mixer.set_muted(id, false)
+    }
+
+    /// Lets a channel into a mix. One that was muted as a whole comes back into this one only, except
+    /// that a channel of the soundboard is still in the microphone mix if it was: it is there for calls,
+    /// and nobody would notice.
+    pub fn let_into(mixer: &MixerHandle, id: ChannelId, mix: MixId) -> Result<(), AudioError> {
+        let channel = mixer.channel(id).ok_or(AudioError::UnknownChannel(id))?;
+        if channel.muted {
+            let keeps_microphone = Self::soundboard_sends(&channel.source).is_some();
+            for other in MixId::ALL.into_iter().filter(|other| *other != mix) {
+                if other != MixId::Microphone || !keeps_microphone {
+                    mixer.set_send_muted(id, other, true)?;
+                }
+            }
+        }
+        mixer.set_send_muted(id, mix, false)?;
+        mixer.set_muted(id, false)
+    }
+
+    /// Whether a channel of the soundboard is in the microphone mix.
+    pub fn sends_sounds(config: &MixerConfig) -> bool {
+        let mut channels = config.channels.iter();
+        channels.any(|channel| {
+            Self::soundboard_sends(&channel.source).is_some()
+                && !channel.muted
+                && !channel.send(MixId::Microphone).muted
+        })
     }
 
     /// The channel of the routing whose applications play into this mixer channel. Rules refer to
@@ -911,6 +988,8 @@ impl Audio {
         let config = self.config().unwrap_or_default();
         let devices = (self.mixer().map(|mixer| mixer.devices())).unwrap_or_default();
         let graph = self.0.routing.graph().ok();
+        // Then none of them is in the mix, whichever device was muted.
+        let is_user_muted = self.0.routing.microphone_mute().is_muted;
         let channels = config.channels.iter();
         let channels = channels.filter(|channel| self.is_voice(channel, &devices));
         let find = |channel: &deck_audio::ChannelConfig| {
@@ -938,7 +1017,7 @@ impl Audio {
                 name: label,
                 is_present,
                 is_muted: channel.muted,
-                is_muted_in_system: volume.is_some_and(|volume| volume.muted),
+                is_muted_in_system: is_user_muted || volume.is_some_and(|volume| volume.muted),
             })
         };
         channels.filter_map(find).collect()
@@ -946,6 +1025,16 @@ impl Audio {
 
     /// Whether a channel gives the user's voice to the microphone mix, muted or not.
     fn is_voice(
+        &self,
+        channel: &deck_audio::ChannelConfig,
+        devices: &deck_audio::DeviceList,
+    ) -> bool {
+        channel.to_microphone && self.has_voice(channel, devices)
+    }
+
+    /// Whether a channel records a microphone, or another input that is not known to be what the
+    /// computer plays.
+    fn has_voice(
         &self,
         channel: &deck_audio::ChannelConfig,
         devices: &deck_audio::DeviceList,
@@ -960,7 +1049,7 @@ impl Audio {
             }
             _ => false,
         };
-        channel.to_microphone && is_microphone && self.app_channel(channel.id).is_none()
+        is_microphone && self.app_channel(channel.id).is_none()
     }
 
     /// What the channels record: the inputs in the microphone mix, and the names of the others.
@@ -1082,6 +1171,27 @@ impl Audio {
     }
 }
 
+/// Writes down that a channel of the soundboard came into the microphone mix or left it, whoever did it:
+/// others stop hearing sounds with that, and nobody remembers why later.
+fn log_soundboard(before: &MixerConfig, now: &MixerConfig) {
+    for channel in &now.channels {
+        if Audio::soundboard_sends(&channel.source).is_none() {
+            continue;
+        }
+        let is_in = |config: &MixerConfig| {
+            let channel = config.channel(channel.id)?;
+            Some(channel.to_microphone && !channel.muted)
+        };
+        let what = match (is_in(before), is_in(now)) {
+            (before, now) if before == now => continue,
+            (_, Some(true)) => "is in the microphone mix now",
+            (Some(_), _) => "is no longer in the microphone mix",
+            (None, _) => continue,
+        };
+        log::info!("the channel \"{}\" {what}", channel.name);
+    }
+}
+
 /// Whether a device has one of these names, inside or on the outside.
 fn is_named(device: &deck_audio::DeviceInfo, names: &[String]) -> bool {
     let mut names = names.iter();
@@ -1167,6 +1277,8 @@ struct Keeper {
     restart_at: Option<Instant>,
     /// Whether the engine measures levels.
     is_metering: bool,
+    /// Whether the output of each mix is missing or cannot be opened.
+    waiting: [bool; MixId::COUNT],
     guard: FeedbackGuard,
 }
 
@@ -1224,6 +1336,7 @@ impl Keeper {
                     self.arrange();
                 }
                 Ok(Next::Routing(RouterEvent::SystemMicrophone(_))) => self.follow_microphone(),
+                Ok(Next::Routing(RouterEvent::MicrophoneMute(_))) => self.follow_mute(),
                 Ok(Next::Graph) => self.look_for_listeners(),
                 Ok(_) | Err(_) => {}
             }
@@ -1263,6 +1376,8 @@ impl Keeper {
         self.service.0.slot.starting();
         self.engine = None;
         self.events = None;
+        // The next mixer knows nothing of the mute.
+        self.service.0.routing.hold_voice(false);
         for entry in lock(&self.service.0.chains).values_mut() {
             entry.attached = false;
         }
@@ -1281,6 +1396,10 @@ impl Keeper {
             let engine = engine.map_err(AudioServiceError::from);
             let ready = engine.and_then(|engine| {
                 let mixer = engine.handle();
+                if inner.routing.microphone_mute().is_muted {
+                    // The device may still let sounds through from before.
+                    mixer.hold_from_microphone(&MixerConfig::default(), Some(&[]))?;
+                }
                 mixer.apply_config(self.config.clone())?;
                 layout::furnish(&mixer, self.is_new)?;
                 if layout::HAS_DESKTOP && self.is_new {
@@ -1445,6 +1564,7 @@ impl Keeper {
         }
         self.check_server(&devices);
         self.look_for_listeners();
+        self.follow_mute();
         self.tell_paths(&mixer);
         self.tell_feed();
     }
@@ -1471,6 +1591,30 @@ impl Keeper {
         let sides = sides.into_iter().flatten().map(|node| node.name);
         let inherited = inner.routing.system_microphone().inherited;
         inner.inputs.set(own, sides.collect(), inherited);
+    }
+
+    /// Keeps the voice out of the microphone mix while the user is muted in the system, and says when
+    /// that is done. Everything else in the mix goes on, and the voice does so in the other mixes, as
+    /// far as the real microphone is not muted itself.
+    fn follow_mute(&self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let mixer = engine.handle();
+        let routing = &self.service.0.routing;
+        // As it is now: the message may be older.
+        let is_muted = routing.microphone_mute().is_muted;
+        let (config, devices) = (mixer.config(), mixer.devices());
+        let channels = config.channels.iter();
+        let voices = channels.filter(|c| is_muted && self.service.has_voice(c, &devices));
+        let voices: Vec<ChannelId> = voices.map(|channel| channel.id).collect();
+        match mixer.hold_from_microphone(&config, is_muted.then_some(&voices)) {
+            Ok(()) => routing.hold_voice(is_muted),
+            Err(error) => {
+                routing.hold_voice(false);
+                log::warn!("the microphone mix does not follow the mute: {error}");
+            }
+        }
     }
 
     /// Tells the routing whether anything would be heard in the deck's microphone, without which it
@@ -1585,6 +1729,14 @@ impl Keeper {
             return;
         };
         let mixer = engine.handle();
+        // The engine does not tell of a device that is not there.
+        let waiting = MixId::ALL.map(|mix| {
+            let status = mixer.stream_status(Endpoint::Mix(mix));
+            matches!(status.state, StreamState::Waiting(_))
+        });
+        if std::mem::replace(&mut self.waiting, waiting) != waiting {
+            self.service.0.news.publish(AudioNews::OutputsChanged);
+        }
         let config = mixer.config();
         if config == self.config {
             return;
@@ -1612,6 +1764,10 @@ impl Keeper {
         if outputs(&config) != outputs(&self.config) || inputs(&config) != inputs(&self.config) {
             self.tell_feed();
         }
+        if inputs(&config) != inputs(&self.config) {
+            self.follow_mute();
+        }
+        log_soundboard(&self.config, &config);
         *lock(&self.service.0.known) = Some(config.clone());
         self.commands.sync(&config);
         self.config = config;

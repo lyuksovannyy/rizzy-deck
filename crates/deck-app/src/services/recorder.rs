@@ -287,7 +287,14 @@ impl Rules {
         let is_running = is_recording || state.replay.active;
         let has_pictures = rules.screens || !rules.windows_of.is_empty();
         let is_old = (self.listed).is_none_or(|listed| listed.elapsed() > 2 * LOOK);
-        if is_on && has_pictures && is_running && is_old {
+        // Where the desktop asks for each, looking again finds nothing that a rule could add.
+        let is_asked = || {
+            let sources = media.sources();
+            sources
+                .iter()
+                .any(|source| Media::is_picker(&source.info.id))
+        };
+        if is_on && has_pictures && is_running && is_old && !is_asked() {
             self.listed = Some(Instant::now());
             media.refresh();
         }

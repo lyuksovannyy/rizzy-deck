@@ -61,8 +61,8 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 - **Palette**: a window over any app that runs commands, starts applications, calculates (functions, number
   bases, units, dates), finds settings, searches the web and asks a language model.
 - **Emoji picker**: Super+. opens every emoji and several thousand Unicode symbols over any app, sorted by
-  category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub, Slack and Discord, and
-  writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
+  category; Tab goes to the next one. The search knows the names, keywords and shortcodes of Unicode, GitHub,
+  Slack and Discord, and writes what it does not find in other letters: 🇭​🇪​🇱​🇱​🇴, 𝓱𝓮𝓵𝓵𝓸, 1️⃣2️⃣3️⃣.
 - **Global shortcuts** for every command, sound, voice and macro. On Linux they come from the
   desktop's shortcut portal on Wayland, which takes keys only, and from the X11 server, which also takes mouse
   buttons.
@@ -77,16 +77,22 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   E-mail addresses, tokens, private keys and card numbers are hidden until you choose Show. Recording can be
   paused, limited, or kept in memory only.
 - **Soundboard**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
-  FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
+  FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC. The page says who hears sounds, and repairs what keeps somebody
+  from hearing them. In the Mixer, "Soundboard (Me)" is what you hear, and "Soundboard (Microphone)" what calls
+  hear.
 - **Mixer**: channels from devices, applications and the soundboard, with separate volumes for what
   you hear and what others hear. Effects include equalizers, dynamics, noise removal (RNNoise), reverb,
   delay and voice changers. While it runs, its microphone can be the one of the system, so that calls hear your
-  voice with its effects and the soundboard without choosing anything.
+  voice with its effects and the soundboard without choosing anything. Muting your microphone in the system
+  mutes your voice, while sounds and routes stay on; a setting silences them with it [8]. The mute button of the
+  call itself always silences everything: the deck cannot get around that.
 - **Routes**: the sound of an application, a microphone or a device sent live to another output, into the
   microphone of another application, or to a virtual microphone with a name of your choice.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
+  Videos are MKV or MP4, in H.264, HEVC or AV1, with sound in AAC, Opus or FLAC. Files with only sound are FLAC,
+  WAV, MP3, M4A or Opus (`.ogg` or `.opus`). The bitrate, the bit depth and the sample rate can be chosen.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
@@ -118,6 +124,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
+| Muting the microphone mutes the voice, and calls still hear sounds [8] | Works on PipeWire, tested in a session of its own; not yet tried with the microphone key of a desktop or in a call | Not run; only with the mute of Rizzy Deck | Not run; only with the mute of Rizzy Deck |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
 | Routes: the sound of an application or device into an application's microphone, a virtual microphone or another output | Works on PipeWire, tested in a session of its own | Not run; an application is copied to an output or a virtual cable | Not run, macOS 14.6 or later for applications; needs a virtual device to be a microphone |
@@ -156,6 +163,13 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
    shortcut go down and up, so holding a shortcut works, but it has no mouse buttons and no single modifier keys,
    it always keeps the keys from the app in front, and it tells of no other key. A new shortcut is recorded only
    while the window of Rizzy Deck has the keyboard.
+8. The microphone key of the desktop, its applet and the command of Rizzy Deck all switch the same mute, and
+   so may a button on the microphone. Rizzy Deck Microphone shows as muted, and lets everything but the voices
+   through. Windows and macOS have no such device: there the mute of Rizzy Deck mutes your real microphone, and
+   a mute of the virtual one silences sounds as well, which the Soundboard page says. Turn off "Sounds and
+   routes stay on when the microphone is muted" in the settings to silence everything with it. The mute button
+   of a call, in Discord for example, works on what the call has received already, so it silences sounds, too.
+   You stay muted when a microphone is plugged in again or another one takes its place.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
@@ -176,7 +190,7 @@ rest keeps working.
 | Starting at all | the libraries of PipeWire, ALSA, xkbcommon (with its X11 part) and xcb, and a graphics driver with Vulkan or OpenGL |
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
-| Recording | `ffmpeg` 5.1 or later in the `PATH` |
+| Recording | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |

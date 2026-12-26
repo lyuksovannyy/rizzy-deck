@@ -7,6 +7,9 @@
 //! The page is the application's own, over running services with stand-ins for the devices. The
 //! sounds are made here, so that there are waveforms to see.
 
+#[path = "../tests/support/sound.rs"]
+mod sound;
+
 use deck_core::accent::Accent;
 use deck_core::settings::{Appearance, Theme};
 use deck_soundboard::{PlayMode, Sound, SoundIcon, SoundId, Soundboard};
@@ -138,6 +141,8 @@ fn empty_and_full(out: &Path) -> Done {
     let mut app = Headless::prepare(folder.path())?;
     let backends = Backends {
         routing: Some(Arc::new(|| Ok(Arc::new(FakeSound::default())))),
+        // With outputs, or the page would say that nobody hears anything.
+        audio: Some(Arc::new(|| Ok(Box::new(sound::FakeAudio)))),
         ..app.backends()
     };
     app.run(backends)?;
@@ -228,6 +233,12 @@ fn empty_and_full(out: &Path) -> Done {
     })?;
     shot.save(cx, out, "soundboard-import")?;
     shot.click(cx, "dismiss-import")?;
+    // Somebody has switched the microphone off in the mixer.
+    let mixer = app.services.audio.mixer()?;
+    let calls = (app.services.audio).soundboard_channel(deck_soundboard::Target::Microphone);
+    let calls = calls.ok_or("no channel for calls")?;
+    mixer.set_send_muted(calls, deck_audio::MixId::Microphone, true)?;
+    shot.wait(cx)?;
     shot.click(cx, "microphone-why")?;
     shot.save(cx, out, "soundboard-microphone")?;
     shot.press(cx, &["escape"])?;

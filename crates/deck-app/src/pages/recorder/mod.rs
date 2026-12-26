@@ -15,6 +15,7 @@ mod library;
 mod meters;
 mod output;
 mod recordings;
+mod sound;
 mod sources;
 mod split;
 mod stage;
@@ -225,8 +226,8 @@ impl Page for RecorderPage {
             if changed.contains(&ServiceId::Recorder) {
                 this.connect(cx);
             }
+            // The screens and cameras are listed when their service starts, and a message says so.
             if changed.contains(&ServiceId::Capture) || changed.contains(&ServiceId::Audio) {
-                this.media().refresh();
                 this.list_sources(cx);
             }
             if changed.contains(&ServiceId::VirtualCamera) {
@@ -514,6 +515,10 @@ impl RecorderPage {
         let settings: RecorderSettings = self.services.settings.get();
         let moved = settings.output_dir != self.settings.output_dir;
         let codec = settings.codec != self.settings.codec;
+        if settings.ffmpeg_path != self.settings.ffmpeg_path {
+            // Asked again when the page is shown: the recorder may not know of the new one yet.
+            self.forget_ffmpeg();
+        }
         self.settings = settings;
         if moved {
             self.scan_recordings(cx);
@@ -562,6 +567,10 @@ impl RecorderPage {
         self.sync_stage(cx);
         if self.is_shown && self.view == View::Recordings {
             self.scan_recordings(cx);
+        }
+        if self.is_shown && self.view == View::Studio {
+            // Also for the names of the files in split mode.
+            self.look_for_sounds(cx);
         }
         if self.is_shown && self.view == View::Studio && self.tab == Tab::Output {
             self.look_for_encoders(cx);

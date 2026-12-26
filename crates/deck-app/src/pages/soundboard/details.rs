@@ -1085,7 +1085,7 @@ impl Render for SoundDetails {
             && hears(|outputs| outputs.microphone.is_some());
         let targets_note = match targets {
             _ if nothing_is_heard => "Nothing is heard until the mixer runs.",
-            _ if others_hear_nothing => "Others hear nothing until the virtual microphone works.",
+            _ if others_hear_nothing => "Others do not hear sounds at the moment.",
             Some(index) => TARGETS[index].2,
             None => "",
         };

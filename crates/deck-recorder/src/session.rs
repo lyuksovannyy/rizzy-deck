@@ -11,7 +11,9 @@ use crate::audio::{Limiter, SpeechLog, Stereo};
 use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
 use crate::disk;
 use crate::early::EarlySound;
-use crate::encoder::{AudioFileFormat, Backend, Encoder, EncoderCatalog, Room, VideoCodec};
+use crate::encoder::{
+    AudioFileFormat, Backend, BitDepth, Encoder, EncoderCatalog, Room, SampleRate, VideoCodec,
+};
 use crate::error::RecorderError;
 use crate::events::{Events, RecorderEvent, TrackHealth, TrackState};
 use crate::ffmpeg::Ffmpeg;
@@ -82,6 +84,8 @@ pub(crate) enum Destination {
 pub(crate) struct SessionPlan {
     pub destination: Destination,
     pub settings: RecorderSettings,
+    /// The format for sound that is encoded once more later.
+    pub lossless: AudioFileFormat,
     pub catalog: EncoderCatalog,
     pub hub: SourceHub,
     pub events: Events,
@@ -314,6 +318,11 @@ impl Entry {
         Some(self.track.lock().as_ref()?.encoder()?.codec)
     }
 
+    /// Whether it has only sound up to now, but is there for pictures.
+    fn awaits_picture(&self) -> bool {
+        self.picture.is_some() && self.size.lock().is_none()
+    }
+
     fn is_removed(&self) -> bool {
         self.removed.lock().is_some()
     }
@@ -497,6 +506,7 @@ impl Core {
     ) -> Result<(), RecorderError> {
         let settings = &self.plan.settings;
         let is_video = video.is_some();
+        let is_waiting = !is_video && entry.awaits_picture();
         let size = video.map(|(size, _)| size.even());
         let video = match video {
             Some((size, rate)) => {
@@ -535,7 +545,10 @@ impl Core {
                 let target = if is_video {
                     Target::Matroska(path("mkv"))
                 } else {
-                    let format = settings.audio_files;
+                    let format = match is_waiting {
+                        true => self.plan.lossless,
+                        false => settings.audio_files,
+                    };
                     Target::AudioFile(path(format.extension()), format)
                 };
                 let (Target::Matroska(file) | Target::AudioFile(file, _)) = &target else {
@@ -563,16 +576,22 @@ impl Core {
                 Target::Ring(ring)
             }
         };
-        let codec_args = match (&self.plan.destination, is_video) {
-            (_, true) => settings.audio_codec.args(settings.audio_bitrate),
-            (Destination::Folder(_), false) => {
-                settings.audio_files.codec_args(settings.audio_bitrate)
-            }
-            // Encoded once more when it is saved, to begin at exactly the right sample.
+        let (codec_args, rate) = match (&self.plan.destination, is_video) {
+            (_, true) => settings.video_sound(),
+            // It becomes part of a video, or gets the format that is set when the recording ends.
+            (Destination::Folder(_), false) if is_waiting => waiting_sound(self.plan.lossless),
+            (Destination::Folder(_), false) => settings.file_sound(),
+            // Encoded once more when it is saved, to begin at exactly the right sample, and only
+            // then in the format that is set. It has to be as exact as that.
             (Destination::Rings { .. }, false) => {
-                let mut args = AudioFileFormat::Flac.codec_args(0);
-                args.extend(["-frame_size", "1024"].map(str::to_owned));
-                args
+                let depth = match is_waiting {
+                    true => BitDepth::Bits24,
+                    false => settings.audio_file_bits,
+                };
+                (
+                    buffer_args(self.plan.lossless, depth),
+                    SampleRate::default(),
+                )
             }
         };
         let has_early = is_video && entry.track.lock().is_some();
@@ -598,6 +617,7 @@ impl Core {
             AudioPart {
                 titles: entry.streams.clone(),
                 codec_args,
+                rate,
             },
             at,
             Before {
@@ -1610,6 +1630,25 @@ impl Session {
                 }
             }
         }
+        // Now it is certain that no picture comes any more.
+        for (entry, files) in files.iter_mut().filter(|(entry, _)| entry.awaits_picture()) {
+            for Part { file, .. } in files {
+                match self.complete_sound(&folder.join(&*file)) {
+                    Ok(path) => {
+                        if let Ok(relative) = path.strip_prefix(&folder) {
+                            *file = relative.to_owned();
+                        }
+                    }
+                    // The file without loss is still there and complete.
+                    Err(error) => {
+                        self.core.plan.events.publish(RecorderEvent::Failed {
+                            what: format!("completing {}", entry.stem.display()),
+                            reason: error.to_string(),
+                        });
+                    }
+                }
+            }
+        }
         if files.iter().all(|(_, files)| files.is_empty()) {
             let _ = fs::remove_file(folder.join(crate::manifest::MANIFEST_FILE));
             let _ = fs::remove_dir(&folder);
@@ -1701,6 +1740,20 @@ impl Session {
             Container::Mp4 => "mp4",
         };
         replace_file(self.core.ffmpeg(), file, chapters, extension, &format)
+    }
+
+    /// Gives sound that waited for a picture the format of sound files. Returns the file that takes
+    /// the place of `file`.
+    fn complete_sound(&self, file: &Path) -> Result<PathBuf, RecorderError> {
+        let plan = &self.core.plan;
+        let format = plan.settings.audio_files;
+        let is_done =
+            format == plan.lossless && plan.settings.file_sound() == waiting_sound(plan.lossless);
+        if is_done {
+            return Ok(file.to_owned());
+        }
+        let args = sound_file_args(&plan.settings, 0);
+        replace_file(self.core.ffmpeg(), file, None, format.extension(), &args)
     }
 
     /// The time in the session at a time of the media clock.
@@ -1808,11 +1861,8 @@ impl Session {
         let settings = &self.core.plan.settings;
         let is_program = entry.id == PROGRAM_STEM;
         let (extension, args) = if entry.size.lock().is_none() {
-            let format = settings.audio_files;
-            let mut args = format.codec_args(settings.audio_bitrate);
-            args.extend(["-af".to_owned(), replay_padding(first_ms)]);
-            args.extend(format.container_args().iter().map(|arg| (*arg).to_owned()));
-            (format.extension(), args)
+            let extension = settings.audio_files.extension();
+            (extension, sound_file_args(settings, first_ms))
         } else if is_program && settings.container == Container::Mp4 {
             ("mp4", container_args(Container::Mp4, entry.codec()))
         } else {
@@ -1875,12 +1925,39 @@ fn part_span(
     (start, activity.1.min(end).max(start))
 }
 
+/// How sound is encoded that waits for the first picture of its source: better than any choice for
+/// the video needs it.
+fn waiting_sound(lossless: AudioFileFormat) -> (Vec<String>, SampleRate) {
+    let args = lossless.codec_args(0, BitDepth::Bits24);
+    (args, SampleRate::default())
+}
+
+/// How sound by itself is encoded in a replay buffer.
+fn buffer_args(lossless: AudioFileFormat, depth: BitDepth) -> Vec<String> {
+    let mut args = lossless.codec_args(0, depth);
+    // Sound that is not compressed comes in the blocks that the encoder is given.
+    if lossless == AudioFileFormat::Flac {
+        args.extend(["-frame_size", "1024"].map(str::to_owned));
+    }
+    args
+}
+
+/// How to turn sound without loss that begins this late into a sound file as it is set.
+fn sound_file_args(settings: &RecorderSettings, first_ms: u64) -> Vec<String> {
+    let (mut args, rate) = settings.file_sound();
+    args.extend(["-af".to_owned(), replay_padding(first_ms, rate)]);
+    let container = settings.audio_files.container_args();
+    args.extend(container.iter().map(|arg| (*arg).to_owned()));
+    args
+}
+
 /// The filter that puts silence before the sound of a replay that begins this late. `aresample` can
 /// do that as well, but makes all of it at once in memory.
-fn replay_padding(first_ms: u64) -> String {
+fn replay_padding(first_ms: u64, rate: SampleRate) -> String {
     let samples = first_ms * u64::from(SAMPLE_RATE) / 1000;
     format!(
-        "aresample=async=1:min_hard_comp=0.01,adelay=delays={samples}S:all=1,asetpts=N,{}",
+        "aresample=async=1:min_hard_comp=0.01,adelay=delays={samples}S:all=1,asetpts=N{},{}",
+        rate.filter(),
         crate::pipeline::even_blocks(4096)
     )
 }
@@ -1894,7 +1971,9 @@ pub(crate) fn separate_streams(audio: &[AudioTrackSpec]) -> Vec<(SourceId, Strin
         .collect()
 }
 
-/// How to copy media into a file of this kind.
+/// How to copy media into a file of this kind. Both take every [`AudioCodec`](crate::AudioCodec);
+/// older versions of ffmpeg call Opus and FLAC in MP4 an experiment, and want to be told that it is
+/// meant.
 fn container_args(container: Container, codec: Option<VideoCodec>) -> Vec<String> {
     let args: &[&str] = match (container, codec) {
         (Container::Mkv, _) => &["-c", "copy", "-f", "matroska"],
@@ -1904,12 +1983,23 @@ fn container_args(container: Container, codec: Option<VideoCodec>) -> Vec<String
             "copy",
             "-tag:v",
             "hvc1",
+            "-strict",
+            "experimental",
             "-f",
             "mp4",
             "-movflags",
             "+faststart",
         ],
-        (Container::Mp4, _) => &["-c", "copy", "-f", "mp4", "-movflags", "+faststart"],
+        (Container::Mp4, _) => &[
+            "-c",
+            "copy",
+            "-strict",
+            "experimental",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+faststart",
+        ],
     };
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
@@ -2280,5 +2370,191 @@ mod tests {
         assert_eq!(picture[..16], data[..16], "the brightness is not touched");
         let woven: Vec<u8> = (0..4).flat_map(|n| [data[16 + n], data[20 + n]]).collect();
         assert_eq!(picture[16..], woven[..]);
+    }
+
+    #[test]
+    fn sound_that_is_encoded_again_later_has_no_loss() {
+        use BitDepth::{Bits16, Bits24};
+        let (flac, wav) = (AudioFileFormat::Flac, AudioFileFormat::Wav);
+        let flac24 = "-c:a flac -sample_fmt s32 -bits_per_raw_sample 24";
+        let waiting = |lossless| {
+            let (args, rate) = waiting_sound(lossless);
+            assert_eq!(rate, SampleRate::Hz48000);
+            args.join(" ")
+        };
+        assert_eq!(waiting(flac), flac24);
+        assert_eq!(waiting(wav), "-c:a pcm_s24le");
+        let buffer = |lossless, depth| buffer_args(lossless, depth).join(" ");
+        assert_eq!(buffer(flac, Bits24), format!("{flac24} -frame_size 1024"));
+        // For an ffmpeg without FLAC. The option is unknown to it.
+        assert_eq!(buffer(wav, Bits16), "-c:a pcm_s16le");
+        assert_eq!(buffer(wav, Bits24), "-c:a pcm_s24le");
+    }
+
+    /// What ffprobe says about the sound of a file: codec, sample rate, bits and length.
+    fn sound_of(file: &Path) -> (String, u32, u32, f64) {
+        let entries = "stream=codec_name,sample_rate,bits_per_raw_sample:format=duration";
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0", "-of", "json"])
+            .args(["-show_entries", entries])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", file.display());
+        assert!(output.stderr.is_empty(), "{}", file.display());
+        let found: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let stream = &found["streams"][0];
+        let number = |value: &serde_json::Value| value.as_str().and_then(|v| v.parse::<f64>().ok());
+        (
+            stream["codec_name"].as_str().unwrap_or_default().to_owned(),
+            number(&stream["sample_rate"]).unwrap_or_default() as u32,
+            number(&stream["bits_per_raw_sample"]).unwrap_or_default() as u32,
+            number(&found["format"]["duration"]).unwrap_or_default(),
+        )
+    }
+
+    /// Reads a file to its end, as a player does.
+    fn plays(ffmpeg: &Ffmpeg, file: &Path) {
+        let args = ["-xerror", "-i", &file_argument(file), "-f", "null", "-"];
+        let limit = Duration::from_secs(20);
+        ffmpeg.run("playing", args, &[], limit).unwrap();
+    }
+
+    /// Every combination of the settings for sound, with the arguments a recording has. It needs
+    /// nothing but ffmpeg and ffprobe, and leaves nothing outside of its temporary folder.
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn every_kind_of_sound_is_written_and_opens() {
+        use crate::encoder::{AudioCodec, BitDepth, Quality};
+        use crate::pipeline::{Output, Pipeline, SoundStart, VideoPart};
+        let ffmpeg = Ffmpeg::locate(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let picture = Bytes::from(vec![100; 64 * 64 * 3 / 2]);
+        let video = VideoPart {
+            raw: RawVideo {
+                width: 64,
+                height: 64,
+                rate: FrameRate::FPS_30,
+            },
+            encoder: Encoder {
+                backend: Backend::Software,
+                codec: VideoCodec::H264,
+                device: None,
+            },
+            quality: Quality::Small,
+            share: 1,
+        };
+        // A second of a tone.
+        let record = |video: Option<&VideoPart>, output, (codec_args, rate)| {
+            let part = AudioPart {
+                titles: vec!["Tone".into()],
+                codec_args,
+                rate,
+            };
+            let start = SoundStart {
+                from: Some(0),
+                earlier: None,
+            };
+            let pipeline = Pipeline::start(&ffmpeg, video, &part, output, start).unwrap();
+            for n in 0..30 {
+                if video.is_some() {
+                    pipeline.push_video(FrameRate::FPS_30.time_of(n), picture.clone());
+                }
+                let tone = |i: u64| [((n * 1600 + i) as f32 * 0.0576).sin() * 0.3; 2];
+                let tone: Vec<_> = (0..1600).map(tone).collect();
+                pipeline.push_audio(0, n * 1600, &tone);
+            }
+            pipeline.finish().unwrap();
+        };
+        let check = |what: &str, file: &Path, codec: &str, rate: u32, bits: Option<u32>| {
+            let found = sound_of(file);
+            plays(&ffmpeg, file);
+            println!(
+                "{what:<36} {} {} {} {:.3} s",
+                found.0, found.1, found.2, found.3
+            );
+            assert_eq!((&*found.0, found.1), (codec, rate), "{what}");
+            assert!(bits.is_none_or(|bits| bits == found.2), "{what}: {found:?}");
+            assert!((found.3 - 1.0).abs() < 0.08, "{what}: {found:?}");
+        };
+        let mut settings = RecorderSettings::default();
+        for (depth, rate) in BitDepth::ALL
+            .into_iter()
+            .flat_map(|depth| SampleRate::ALL.map(|rate| (depth, rate)))
+        {
+            settings.audio_bits = depth;
+            settings.audio_file_bits = depth;
+            settings.audio_rate = rate;
+            let about = format!("{} bit {} Hz", depth.bits(), rate.hertz());
+            for codec in AudioCodec::ALL {
+                settings.audio_codec = codec;
+                let mkv = dir.path().join("a.mkv");
+                let sound = settings.video_sound();
+                let hertz = sound.1.hertz();
+                record(Some(&video), Output::Matroska(mkv.clone()), sound);
+                let bits = codec.is_lossless().then_some(depth.bits());
+                let name = codec.name().to_lowercase();
+                check(
+                    &format!("MKV {} {about}", codec.name()),
+                    &mkv,
+                    &name,
+                    hertz,
+                    bits,
+                );
+                let args = container_args(Container::Mp4, Some(VideoCodec::H264));
+                let mp4 = replace_file(&ffmpeg, &mkv, None, "mp4", &args).unwrap();
+                check(
+                    &format!("MP4 {} {about}", codec.name()),
+                    &mp4,
+                    &name,
+                    hertz,
+                    bits,
+                );
+            }
+            for format in AudioFileFormat::ALL {
+                settings.audio_files = format;
+                let end = format.extension();
+                let file = dir.path().join(format!("a.{end}"));
+                let sound = settings.file_sound();
+                let hertz = sound.1.hertz();
+                record(None, Output::AudioFile(file.clone(), format), sound);
+                let codec = match (format, depth) {
+                    (AudioFileFormat::Flac, _) => "flac",
+                    (AudioFileFormat::Wav, BitDepth::Bits16) => "pcm_s16le",
+                    (AudioFileFormat::Wav, BitDepth::Bits24) => "pcm_s24le",
+                    (AudioFileFormat::Mp3, _) => "mp3",
+                    (AudioFileFormat::M4a, _) => "aac",
+                    (AudioFileFormat::Ogg | AudioFileFormat::Opus, _) => "opus",
+                };
+                // ffprobe has no raw bits for WAV with 16.
+                let bits = (format == AudioFileFormat::Flac).then_some(depth.bits());
+                check(
+                    &format!("{} {about}", format.name()),
+                    &file,
+                    codec,
+                    hertz,
+                    bits,
+                );
+                // As a replay is saved.
+                let raw = dir.path().join("raw.mkv");
+                let args = sound_file_args(&settings, 0);
+                for lossless in [AudioFileFormat::Flac, AudioFileFormat::Wav] {
+                    let ring = buffer_args(lossless, settings.audio_file_bits);
+                    let sound = (ring, SampleRate::default());
+                    record(None, Output::Matroska(raw.clone()), sound);
+                    let saved = dir.path().join(format!("replay.{end}"));
+                    remux(&ffmpeg, &raw, None, &args, &saved).unwrap();
+                    let what = format!("replay {} {about}", format.name());
+                    check(&what, &saved, codec, hertz, bits);
+                    // As sound that waited for a picture until the end.
+                    let waited = dir.path().join(format!("w.{}", lossless.extension()));
+                    let output = Output::AudioFile(waited.clone(), lossless);
+                    record(None, output, waiting_sound(lossless));
+                    let done = replace_file(&ffmpeg, &waited, None, end, &args).unwrap();
+                    let what = format!("waited {} {about}", format.name());
+                    check(&what, &done, codec, hertz, bits);
+                }
+            }
+        }
     }
 }

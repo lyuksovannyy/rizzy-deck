@@ -2,9 +2,9 @@
 
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
-use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
-use crate::builtin_keys;
-use crate::services::{ChainTarget, ServiceError, Services};
+use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button, with_key};
+use crate::builtin_keys::{self, BuiltinKey};
+use crate::services::{Audio, ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::SteadyTooltip as _;
 use crate::ui::{confirm, icon};
@@ -174,7 +174,7 @@ impl StripState {
     }
 
     /// Whether all there is to say about its source is what its name says already, as with
-    /// "Soundboard (Stream)".
+    /// "Soundboard (Microphone)".
     fn is_named_after_source(&self) -> bool {
         self.is_soundboard()
             && self.config.name.starts_with(self.source.as_str())
@@ -295,13 +295,7 @@ impl Strip {
 
     fn toggle_mute(&mut self, mix: MixId, cx: &mut Context<Self>) {
         if self.state.config.muted {
-            // Back into this mix, and into this one only.
-            self.act(cx, |mixer, id| {
-                for other in MixId::ALL {
-                    mixer.set_send_muted(id, other, other != mix)?;
-                }
-                mixer.set_muted(id, false)
-            });
+            self.act(cx, |mixer, id| Audio::let_into(mixer, id, mix));
             return;
         }
         let muted = !self.state.config.send(mix).muted;
@@ -310,18 +304,7 @@ impl Strip {
 
     /// Ends every mute of a channel that is in no mix.
     fn unmute(&mut self, cx: &mut Context<Self>) {
-        let everywhere = MixId::ALL
-            .into_iter()
-            .all(|mix| self.state.config.send(mix).muted);
-        self.act(cx, |mixer, id| {
-            if everywhere {
-                // Whether others hear it in a call is a decision of its own.
-                for mix in MixId::FADERS {
-                    mixer.set_send_muted(id, mix, false)?;
-                }
-            }
-            mixer.set_muted(id, false)
-        });
+        self.act(cx, Audio::unmute_channel);
     }
 
     /// Lets the user type a level in place of its number.
@@ -446,13 +429,17 @@ impl Strip {
             _ if builtin_keys::RENAME_CHANNEL.pressed(stroke) => self.rename(window, cx),
             _ if builtin_keys::MOVE_CHANNEL_LEFT.pressed(stroke) => self.move_by(-1, cx),
             _ if builtin_keys::MOVE_CHANNEL_RIGHT.pressed(stroke) => self.move_by(1, cx),
-            ("m", false, false) => self.toggle_mute(MixId::Monitor, cx),
-            ("m", false, true) => self.toggle_mute(MixId::Stream, cx),
-            ("s", false, false) => self.toggle_solo(cx),
-            ("l", false, false) => self.toggle_link(cx),
-            ("v", false, false) => self.toggle_mute(MixId::Microphone, cx),
-            ("e", false, false) => cx.emit(StripEvent::OpenEffects),
-            ("delete", false, false) => self.remove(window, cx),
+            _ if builtin_keys::MUTE_MONITOR.pressed(stroke) => {
+                self.toggle_mute(MixId::Monitor, cx);
+            }
+            _ if builtin_keys::MUTE_STREAM.pressed(stroke) => self.toggle_mute(MixId::Stream, cx),
+            _ if builtin_keys::TOGGLE_MICROPHONE.pressed(stroke) => {
+                self.toggle_mute(MixId::Microphone, cx);
+            }
+            _ if builtin_keys::SOLO_CHANNEL.pressed(stroke) => self.toggle_solo(cx),
+            _ if builtin_keys::LINK_FADERS.pressed(stroke) => self.toggle_link(cx),
+            _ if builtin_keys::OPEN_EFFECTS.pressed(stroke) => cx.emit(StripEvent::OpenEffects),
+            _ if builtin_keys::REMOVE_CHANNEL.pressed(stroke) => self.remove(window, cx),
             ("up", true, false) if self.narrow => self.move_by(-1, cx),
             ("down", true, false) if self.narrow => self.move_by(1, cx),
             ("left", false, false) if !self.narrow => cx.emit(StripEvent::FocusStep(-1)),
@@ -540,40 +527,85 @@ impl Strip {
         })
     }
 
+    /// For one of [`MixId::FADERS`]; the microphone has [`Self::microphone_switch`].
     fn mute_button(&self, mix: MixId, cx: &Context<Self>) -> IconToggle {
         let muted = self.state.is_muted(mix);
-        let (id, key) = match mix {
-            MixId::Monitor => ("monitor-mute", "M"),
-            MixId::Stream => ("stream-mute", "Shift M"),
-            MixId::Microphone => return self.microphone_button(cx),
+        let (id, key): (_, &BuiltinKey) = match mix {
+            MixId::Monitor => ("monitor-mute", &builtin_keys::MUTE_MONITOR),
+            MixId::Stream | MixId::Microphone => ("stream-mute", &builtin_keys::MUTE_STREAM),
         };
         let label = match (mix, muted) {
             (MixId::Monitor, false) => "Mute for you",
             (MixId::Monitor, true) => "Let yourself hear it",
-            (MixId::Stream, false) => "Mute for the stream",
+            (_, false) => "Mute for the stream",
             (_, true) => "Let the stream hear it",
-            (MixId::Microphone, false) => "Keep it out of the virtual microphone",
         };
         IconToggle::new(id, mute_icon(muted), label)
-            .key(key)
+            .builtin_key(key, cx)
             .on(muted)
             .on_color(cx.tokens().danger)
             .tab_index(3)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(mix, cx)))
     }
 
-    /// Whether others hear the channel through the deck's microphone.
-    fn microphone_button(&self, cx: &Context<Self>) -> IconToggle {
+    /// Whether others hear the channel through the deck's microphone. With words, as this is how
+    /// sounds get into a call, and an icon alone was not seen as that.
+    fn microphone_switch(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let sent = !self.state.is_muted(MixId::Microphone);
-        let label = match sent {
+        let tokens = cx.tokens();
+        let tooltip = match sent {
             true => "In the virtual microphone. Keep it out",
             false => "Send it to the virtual microphone, as loud as on the stream",
         };
-        IconToggle::new("to-microphone", mix_icon(MixId::Microphone), label)
-            .key("V")
-            .on(sent)
+        let key = builtin_keys::TOGGLE_MICROPHONE.hint(cx);
+        let tooltip = with_key(tooltip.into(), key.map(Into::into));
+        let (color, rest, hovered, pressed) = match sent {
+            true => (
+                tokens.accent_text,
+                tokens.selected,
+                tokens.selected_hover,
+                tokens.selected_pressed,
+            ),
+            false => (
+                tokens.text_secondary,
+                tokens.hovered.opacity(0.0),
+                tokens.hovered,
+                tokens.pressed,
+            ),
+        };
+        div()
+            .id("to-microphone")
+            .role(Role::Switch)
+            .aria_label(format!("{}, Microphone", self.state.config.name))
+            .aria_toggled(sent.into())
+            .test_support()
+            .h(u(IconToggle::SIZE))
+            .px(u(2.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius::SMALL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .bg(rest)
+            .text_size(u(text::SMALL))
+            .text_color(color)
+            .whitespace_nowrap()
+            .cursor_pointer()
             .tab_index(5)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(MixId::Microphone, cx)))
+            .hover(|style| style.bg(hovered))
+            .active(|style| style.bg(pressed))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .steady_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_mute(MixId::Microphone, cx);
+            }))
+            .child(match sent {
+                true => "Microphone on",
+                false => "Microphone off",
+            })
     }
 
     fn link_button(&self, cx: &Context<Self>) -> IconToggle {
@@ -583,7 +615,7 @@ impl Strip {
             false => ("unlink", "Move both faders together"),
         };
         IconToggle::new("link", icon, label)
-            .key("L")
+            .builtin_key(&builtin_keys::LINK_FADERS, cx)
             .on(linked)
             .tab_index(4)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_link(cx)))
@@ -598,7 +630,7 @@ impl Strip {
             (false, SoloScope::Both) => "Solo: only this, also on the stream",
         };
         IconToggle::new("solo", "ear", label)
-            .key("S")
+            .builtin_key(&builtin_keys::SOLO_CHANNEL, cx)
             .on(solo)
             .tab_index(6)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_solo(cx)))
@@ -606,7 +638,7 @@ impl Strip {
 
     fn effects_button(&self, cx: &Context<Self>) -> IconToggle {
         IconToggle::new("effects", "audio-waveform", "Effects")
-            .key("E")
+            .builtin_key(&builtin_keys::OPEN_EFFECTS, cx)
             .count(self.state.effects)
             .tab_index(7)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(StripEvent::OpenEffects)))
@@ -957,10 +989,16 @@ impl Strip {
             )
             .child(
                 div()
-                    .mt(u(8.0))
+                    .mt(u(4.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.microphone_switch(cx)),
+            )
+            .child(
+                div()
+                    .mt(u(4.0))
                     .flex()
                     .justify_center()
-                    .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))
                     .child(self.effects_button(cx)),
             )
@@ -1034,7 +1072,6 @@ impl Strip {
                             }),
                     )
                     .child(self.link_button(cx))
-                    .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))
                     .child(self.effects_button(cx))
                     .child(self.menu_button(cx)),
@@ -1047,6 +1084,12 @@ impl Strip {
                     .child(self.meter.clone()),
             )
             .child(row(MixId::Stream))
+            .child(
+                div()
+                    .pl(u(IconToggle::SIZE + 4.0))
+                    .flex()
+                    .child(self.microphone_switch(cx)),
+            )
     }
 }
 
@@ -1313,7 +1356,7 @@ mod tests {
                 solo_scope: SoloScope::Monitor,
             }
         };
-        let own = state("Soundboard (Stream)", "soundboard.stream");
+        let own = state("Soundboard (Microphone)", "soundboard.stream");
         assert!(own.is_named_after_source());
         assert!(!state("Horns", "soundboard.stream").is_named_after_source());
         assert!(!state("Discord call", "discord.call").is_named_after_source());

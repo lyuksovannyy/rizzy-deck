@@ -1,5 +1,6 @@
 //! Small controls that the parts of the mixer share.
 
+use crate::builtin_keys::BuiltinKey;
 use crate::services::{Diagnostic, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{DISABLED, SteadyTooltip as _, icon};
@@ -64,6 +65,13 @@ impl IconToggle {
         self
     }
 
+    /// The same for one of the [list](crate::builtin_keys::ALL), which is not named while a shortcut
+    /// of the user has it.
+    pub fn builtin_key(mut self, key: &BuiltinKey, cx: &App) -> Self {
+        self.hint = key.hint(cx).map(Into::into);
+        self
+    }
+
     /// Whether it is switched on. Without this it is a plain button.
     pub fn on(mut self, on: bool) -> Self {
         self.on = Some(on);
@@ -114,6 +122,18 @@ impl IconToggle {
         self.on_click = Some(Rc::new(handler));
         self
     }
+
+    fn tooltip(&self) -> SharedString {
+        with_key(self.label.clone(), self.hint.clone())
+    }
+}
+
+/// What a control does, with the key that does the same.
+pub fn with_key(text: SharedString, key: Option<SharedString>) -> SharedString {
+    match key {
+        Some(key) => format!("{text}  ({key})").into(),
+        None => text,
+    }
 }
 
 impl RenderOnce for IconToggle {
@@ -130,10 +150,7 @@ impl RenderOnce for IconToggle {
                 false => tokens.text_secondary,
             }
         };
-        let tooltip = match self.hint {
-            Some(key) => SharedString::from(format!("{}  ({key})", self.label)),
-            None => self.label.clone(),
-        };
+        let tooltip = self.tooltip();
         // What is on differs by its background as well, and what warns has another than what is
         // chosen.
         let (rest, hovered, pressed) = match (on && !self.plain, self.on_color) {
@@ -508,4 +525,58 @@ pub fn text_button(
                 .children(icon_name.map(|name| icon(name, 14.0, cx.tokens().text_secondary)))
                 .child(label),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin_keys;
+    use crate::services::headless::{Headless, settle};
+    // GPUI has a `test` of its own.
+    use core::prelude::v1::test;
+    use deck_core::platform::Platform;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_tooltip_names_its_key_until_a_shortcut_has_it(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.install(cx);
+        // The keys that the strips name are letters, which no shortcut can take.
+        let key = &builtin_keys::MOVE_CHANNEL_LEFT;
+        let shortcut = key.shortcut().unwrap();
+        let named = format!("Move  ({})", shortcut.display_for(Platform::current()));
+        let tooltips = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let button = IconToggle::new("move", "arrow-left", "Move").builtin_key(key, cx);
+                let switch = with_key("Move".into(), key.hint(cx).map(Into::into));
+                [button.tooltip(), switch].map(String::from)
+            })
+        };
+        assert_eq!(tooltips(cx), [named.clone(), named.clone()]);
+
+        let shortcuts = app.services.shortcuts.clone();
+        let owner = shortcuts.owner("test");
+        owner.register("one", shortcut, "Something else").unwrap();
+        settle(cx, "the shortcut", |_| shortcuts.is_in_force(shortcut));
+        assert_eq!(tooltips(cx), ["Move", "Move"]);
+        owner.unregister("one");
+        settle(cx, "the keys", |_| !shortcuts.is_in_force(shortcut));
+        assert_eq!(tooltips(cx), [named.clone(), named]);
+    }
+
+    /// Written there, a key would stay in the tooltip when a shortcut has it.
+    #[test]
+    fn a_strip_takes_the_keys_of_its_tooltips_from_the_list() {
+        let source = include_str!("strip.rs");
+        let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for key in ["MUTE_MONITOR", "MUTE_STREAM", "LINK_FADERS", "SOLO_CHANNEL"] {
+            assert!(source.matches(key).count() >= 2, "{key} works and is named");
+        }
+        assert!(source.contains("TOGGLE_MICROPHONE.hint(cx)"));
+        for own in [".key(", "  ("] {
+            let line = (source.lines()).find(|line| line.trim_start().contains(own));
+            assert_eq!(line, None, "a key is written there");
+        }
+    }
 }

@@ -153,6 +153,86 @@ fn a_caller_is_in_the_stream_and_not_in_the_microphone() {
     assert!(rig.handle.channel(voice).unwrap().to_microphone);
 }
 
+/// The user is muted, and sounds go on.
+#[test]
+fn a_held_voice_leaves_the_microphone_and_nothing_else() {
+    let mut rig = Rig::new();
+    let voice = rig.constant(0.1, 0.1);
+    let sounds = rig.constant(0.2, 0.2);
+    let microphone = MixId::Microphone;
+    for id in [voice, sounds] {
+        rig.handle.set_send_muted(id, microphone, false).unwrap();
+    }
+    let hears = |rig: &mut Rig, level: f32| {
+        rig.expect([0.3; 2], [0.3; 2]);
+        let heard = rig.level(microphone)[0];
+        assert!((heard - level).abs() < 1e-4, "{heard} instead of {level}");
+    };
+    hears(&mut rig, 0.3);
+    let before = rig.handle.config();
+    for _ in 0..2 {
+        let seen = rig.handle.config();
+        (rig.handle.hold_from_microphone(&seen, Some(&[voice]))).unwrap();
+        hears(&mut rig, 0.2);
+    }
+    assert_eq!(rig.handle.config(), before, "no setting");
+    // Neither its send nor another configuration lets it in.
+    rig.handle.set_send_muted(voice, microphone, true).unwrap();
+    rig.handle.set_send_muted(voice, microphone, false).unwrap();
+    hears(&mut rig, 0.2);
+    rig.handle.apply_config(before.clone()).unwrap();
+    hears(&mut rig, 0.2);
+    rig.handle.hold_from_microphone(&before, None).unwrap();
+    hears(&mut rig, 0.3);
+}
+
+/// Whoever is muted plugs in another microphone.
+#[test]
+fn a_microphone_that_comes_during_a_mute_is_held_from_its_first_block() {
+    let mut rig = Rig::new();
+    let microphone = MixId::Microphone;
+    let old = rig.constant(0.1, 0.1);
+    rig.handle.set_send_muted(old, microphone, false).unwrap();
+    let before = rig.handle.config();
+    (rig.handle.hold_from_microphone(&before, Some(&[]))).unwrap();
+    // One is new, and the other one records a microphone now.
+    let input = SourceConfig::default_input();
+    let new = ChannelConfig::new("", input.clone());
+    assert!(new.to_microphone);
+    let new = rig.handle.add_channel(new).unwrap();
+    rig.handle.set_source(old, input.clone()).unwrap();
+    // Devices are not opened here. What stands for them is held for as long as nobody has looked at it.
+    let tone = SourceConfig::Tone {
+        frequency: 440.0,
+        level_db: 0.0,
+    };
+    let devices = rig.handle.config();
+    for id in [old, new] {
+        rig.handle.set_source(id, tone.clone()).unwrap();
+    }
+    for seen in [&before, &devices] {
+        rig.handle.hold_from_microphone(seen, Some(&[])).unwrap();
+        for _ in 0..20 {
+            rig.run(1);
+            let is_silent = |mix| rig.mixer.output(mix).iter().all(|sample| *sample == 0.0);
+            assert!(is_silent(microphone));
+        }
+        assert!(rig.mixer.output(STREAM).iter().any(|s| s.abs() > 0.1));
+    }
+    // Looked at, and found to be no voice.
+    let now = rig.handle.config();
+    (rig.handle.hold_from_microphone(&now, Some(&[]))).unwrap();
+    rig.settle();
+    assert!(rig.mixer.output(microphone).iter().any(|s| s.abs() > 0.1));
+    // Without a mute a microphone starts as ever.
+    rig.handle.set_source(old, input).unwrap();
+    rig.handle.hold_from_microphone(&now, None).unwrap();
+    rig.handle.set_source(old, tone).unwrap();
+    rig.handle.remove_channel(new).unwrap();
+    rig.run(100);
+    assert!(rig.mixer.output(microphone).iter().any(|s| s.abs() > 0.1));
+}
+
 #[test]
 fn linked_faders_move_together() {
     let rig = Rig::new();

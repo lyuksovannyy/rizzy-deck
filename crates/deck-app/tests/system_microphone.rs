@@ -218,6 +218,130 @@ fn private_a_call_hears_the_soundboard() {
     assert_eq!(default_source(), "test.mic");
 }
 
+/// How loud a tone is in the last half second, whatever else there is.
+fn level_of(file: &Path, frequency: f32) -> f32 {
+    let bytes = std::fs::read(file).unwrap();
+    let frames = bytes.as_chunks::<8>().0;
+    let half = RATE as usize / 2;
+    assert!(frames.len() > half, "only {} frames", frames.len());
+    let (mut re, mut im) = (0.0_f64, 0.0_f64);
+    for (at, frame) in frames[frames.len() - half..].iter().enumerate() {
+        let sample = f64::from(f32::from_le_bytes(frame[..4].try_into().unwrap()));
+        let phase = at as f64 * f64::from(frequency) / f64::from(RATE) * std::f64::consts::TAU;
+        re += sample * phase.cos();
+        im += sample * phase.sin();
+    }
+    (re.hypot(im) * 2.0 / half as f64) as f32
+}
+
+/// The user speaks into the real microphone, with a tone of 220 Hz.
+fn speak(folder: &Path) -> Recorder {
+    let tone = folder.join("voice.raw");
+    let samples = (0..RATE * 60).flat_map(|i| {
+        let phase = i as f32 * 220.0 / RATE as f32;
+        [((phase.fract() * std::f32::consts::TAU).sin() * 0.3).to_le_bytes(); 2]
+    });
+    std::fs::write(&tone, samples.flatten().collect::<Vec<_>>()).unwrap();
+    let voice = Command::new("pw-cat")
+        .args(["--playback", "--raw", "--format", "f32", "--channels", "2"])
+        .args(["--rate", "48000", "--target", "0", "-P"])
+        .arg("{ node.name = voice, node.autoconnect = false }")
+        .arg(&tone)
+        .stdin(Stdio::null())
+        .spawn();
+    let voice = Recorder(voice.unwrap());
+    for side in ["FL", "FR"] {
+        let ports = [
+            format!("voice:output_{side}"),
+            format!("test.mic:input_{side}"),
+        ];
+        eventually("the voice", || {
+            let link = Command::new("pw-link").args(&ports).output().unwrap();
+            link.status.success()
+        });
+    }
+    voice
+}
+
+/// The mute of the desktop is for the voice. Sounds reach the call, and everybody sees the mute.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_a_muted_user_still_sends_sounds() {
+    let _devices = Devices::new();
+    let folder = tempfile::tempdir().unwrap();
+    let app = start(folder.path());
+    let services = app.services.clone();
+    let is_active = || services.routing.system_microphone().state == MicrophoneState::Active;
+    eventually("the takeover", is_active);
+    let _voice = speak(folder.path());
+    let hear = |name: &str| {
+        let file = folder.path().join(name);
+        let call = Recorder::start(&file);
+        std::thread::sleep(Duration::from_secs(2));
+        drop(call);
+        [220.0, 660.0].map(|frequency| level_of(&file, frequency) > 0.02)
+    };
+    let is_muted = |name: &str| run("pactl", &["get-source-mute", name]) == "Mute: yes";
+    let ours = "rizzy_deck.microphone";
+    // Keeps the way open, as a call does.
+    let _call = Recorder::start(&folder.path().join("whole.raw"));
+    assert_eq!(hear("open"), [true, false], "the voice");
+
+    for (round, blocks) in [(0, false), (1, true), (2, false)] {
+        let setting = "routing.sounds_while_muted";
+        services.settings.set_value(setting, !blocks).unwrap();
+        run("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", "1"]);
+        eventually("the mute of the real one", || is_muted("test.mic"));
+        if round == 2 {
+            // A microphone that does not stay muted is no way in.
+            run("pactl", &["set-source-mute", "test.mic", "0"]);
+        }
+        play(&app, folder.path(), 3 + round);
+        std::thread::sleep(Duration::from_millis(500));
+        let heard = hear(&format!("muted{round}"));
+        assert_eq!(heard, [false, !blocks], "round {round}");
+        assert!(is_muted(ours), "as the desktop shows");
+        assert_eq!(is_muted("test.mic"), round != 2);
+        assert_eq!(services.routing.microphone_mute().blocks_sounds, blocks);
+        run("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", "0"]);
+        eventually("the end", || !is_muted(ours) && !is_muted("test.mic"));
+        std::thread::sleep(Duration::from_millis(3_000));
+        assert_eq!(hear(&format!("open{round}")), [true, false]);
+    }
+    app.services.shutdown();
+}
+
+/// Whoever quits while muted is muted in the system after that, and whoever is not is not.
+#[test]
+#[ignore = "needs the session of private-pipewire.sh"]
+fn private_the_end_leaves_the_user_as_muted_as_before() {
+    let _devices = Devices::new();
+    let folder = tempfile::tempdir().unwrap();
+    let is_muted = |name: &str| run("pactl", &["get-source-mute", name]) == "Mute: yes";
+    for (starts_muted, ends_muted) in [(false, true), (true, true), (true, false), (false, false)] {
+        assert_eq!(is_muted("test.mic"), starts_muted);
+        let app = start(folder.path());
+        let routing = app.services.routing.clone();
+        eventually("the takeover", || {
+            routing.system_microphone().state == MicrophoneState::Active
+                && routing.microphone_mute().is_muted == starts_muted
+        });
+        let _call = Recorder::start(&folder.path().join("call.raw"));
+        std::thread::sleep(Duration::from_secs(1));
+        if starts_muted != ends_muted {
+            assert_eq!(routing.mute_microphone(None).unwrap(), ends_muted);
+        }
+        let started = Instant::now();
+        app.services.shutdown();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(default_source(), "test.mic");
+        assert_eq!(is_muted("test.mic"), ends_muted, "from {starts_muted}");
+        let left = run("pactl", &["list", "short", "sources"]);
+        assert!(!left.contains("rizzy_deck"), "{left}");
+    }
+}
+
 /// A noise filter that records the default input is the microphone of the mixer. Nobody hears a sound
 /// again and again, and the user hears why the deck is not the microphone of the system.
 #[test]
