@@ -853,7 +853,7 @@ fn render_message(
                 .role(Role::Status)
                 .aria_label(message.title.clone())
                 .test_support()
-                .max_w(relative(if is_low { 1.0 } else { 0.9 }))
+                .max_w(relative(if is_low { 0.94 } else { 0.9 }))
                 .flex()
                 .items_center()
                 .map(|this| match is_low {
@@ -879,6 +879,7 @@ fn render_message(
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text)
+                        .when(is_low, |this| this.min_w_0().text_size(u(text::SMALL)))
                         .child(message.title),
                 )
                 .when(!is_low && !message.text.is_empty(), |this| {

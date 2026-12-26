@@ -32,7 +32,7 @@ use gpui_kit::{
 use rizzy_deck::assets::Assets;
 use rizzy_deck::pages::recorder::{RecorderPage, Tab, View};
 use rizzy_deck::services::headless::{FakeSound, Headless};
-use rizzy_deck::services::{Backends, Media, ServiceId, Services};
+use rizzy_deck::services::{Backends, Diagnostic, Media, ServiceId, Services};
 use rizzy_deck::shell::MainWindow;
 use rizzy_deck::{app, pages};
 use std::error::Error;
@@ -189,14 +189,18 @@ fn main() -> Result<()> {
     let scene = Scene::new("Screen").with_item(screen);
     recorder.set_scenes(SceneCollection::of(scene))?;
     shots.take("recorder-choose", WINDOW, |_, _| {})?;
+    // Below a note there is little room for it.
+    let note =
+        "The recordings of the last time were not finished, and are repaired when you open them.";
+    let diagnostics = &app.services.diagnostics;
+    diagnostics.report(Diagnostic::warning(ServiceId::Recorder, "note", note));
     shots.take(
         "recorder-choose-small",
         size(px(900.0), px(600.0)),
-        |page, cx| page.pretend(warned(), cx),
+        |_, _| {},
     )?;
-    shots.take("recorder-choose-smallest", SMALLEST, |page, cx| {
-        page.pretend(warned(), cx);
-    })?;
+    shots.take("recorder-choose-smallest", SMALLEST, |_, _| {})?;
+    diagnostics.clear(ServiceId::Recorder, "note");
     let mut scene = recorder.scenes().scenes.remove(0);
     let pattern = SourceSpec::Camera {
         id: "camera:test".into(),
@@ -347,14 +351,6 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     }
     if !done() {
         eprintln!("{what} did not happen");
-    }
-}
-
-/// Nothing is recorded, but there is a note above the canvas.
-fn warned() -> RecorderState {
-    RecorderState {
-        phase: Phase::Idle,
-        ..recording(Some(Shortfall::Encoder))
     }
 }
 
