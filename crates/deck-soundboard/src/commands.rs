@@ -170,15 +170,28 @@ impl Soundboard {
                 Action::TogglePause,
             ),
             (
-                command("soundboard.board.next", "Next Board", &["page"]),
+                command(
+                    "soundboard.board.next",
+                    "Next Board of the Soundboard",
+                    &["page"],
+                ),
                 Action::Step(1),
             ),
             (
-                command("soundboard.board.previous", "Previous Board", &["page"]),
+                command(
+                    "soundboard.board.previous",
+                    "Previous Board of the Soundboard",
+                    &["page"],
+                ),
                 Action::Step(-1),
             ),
             (
-                needy("soundboard.board.open", "Open a Board", "board", &["page"]),
+                needy(
+                    "soundboard.board.open",
+                    "Open a Board of the Soundboard",
+                    "board",
+                    &["page"],
+                ),
                 Action::OpenBoard,
             ),
         ];
@@ -360,6 +373,12 @@ mod tests {
         assert_eq!(registry.get(&id).unwrap().title, "Horn");
         // Only that one was registered again.
         assert_eq!(changes.drain().count(), 1);
+
+        // The desktop lists shortcuts by the title alone, where a bare "Next Board" says little.
+        for id in ["next", "previous", "open"] {
+            let command = registry.get(&CommandId::new(format!("soundboard.board.{id}")));
+            assert!(command.unwrap().title.contains("Soundboard"), "{id}");
+        }
 
         // What cannot run without arguments says so.
         for command in registry.list() {
