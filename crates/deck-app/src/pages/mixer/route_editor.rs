@@ -2,10 +2,13 @@
 //! happens to what is heard there now.
 
 use super::route_choices::{
-    Draft, Offer, Offers, destination_icon, explain, image_of, look, microphone, source_icon,
+    Draft, Offer, Offers, destination_icon, explain, image_of, is_voice, look, microphone,
+    source_icon,
 };
 use super::widgets::note;
-use crate::pages::macros::picker::{Choice, Picker, PickerEvent, picker_button};
+use crate::pages::macros::picker::{
+    Choice, LeftOut, Picker, PickerEvent, Typed, is_wider, picker_button,
+};
 use crate::services::{RouteError, Services, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{Named as _, Switch, icon};
@@ -14,6 +17,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::Path;
@@ -28,8 +32,23 @@ pub enum End {
     Destination,
 }
 
-/// The editor is done.
-pub struct Done;
+/// The editor is done, with the id of the route that it made or changed.
+pub struct Done(pub Option<String>);
+
+/// How many entries of a kind are listed before something is typed, so that the other kinds are
+/// seen.
+const LIMIT: usize = 5;
+/// In front of what was typed, for the two things that a destination can be.
+const APP: &str = "app:";
+const NEW_MICROPHONE: &str = "microphone:";
+
+/// Something to know about a route that can be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Remark {
+    text: SharedString,
+    /// It is something that the user may not want.
+    warns: bool,
+}
 
 /// What is known about the draft as it is.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -38,7 +57,7 @@ enum Verdict {
     #[default]
     Open,
     /// It can be made; with what is good to know.
-    Good(SharedString, bool),
+    Good(Vec<Remark>),
     /// It cannot, and why.
     Bad(SharedString),
 }
@@ -50,6 +69,8 @@ pub struct RouteEditor {
     offers: Offers,
     images: [Option<Arc<Path>>; 2],
     picker: Option<(End, Entity<Picker>)>,
+    /// How wide the buttons of the ends are.
+    widths: [Pixels; 2],
     verdict: Verdict,
     /// Counts the questions to the router; an answer to an older one is not wanted.
     turn: usize,
@@ -61,19 +82,32 @@ pub struct RouteEditor {
 
 impl EventEmitter<Done> for RouteEditor {}
 
-/// The entries that can be chosen, and a sentence about the others.
-fn sorted<T>(offers: &[Offer<T>]) -> (Vec<Choice>, Option<SharedString>) {
+/// The entries that can be chosen, the others with the reason, and a line about how many these are.
+/// `is_itself` says which of them nobody would miss.
+fn sorted<T>(
+    offers: &[Offer<T>],
+    is_itself: impl Fn(&T) -> bool,
+) -> (Vec<Choice>, Vec<LeftOut>, Option<SharedString>) {
     let (good, bad): (Vec<_>, Vec<_>) = offers.iter().partition(|offer| offer.problem.is_none());
-    let left_out = bad.first().and_then(|first| {
-        let title = &first.choice.title;
-        let problem = first.problem.as_ref()?;
-        Some(match bad.len() {
-            1 => format!("{title} is not offered: {problem}"),
-            count => format!("{count} are not offered. {title}: {problem}"),
+    let missed: Vec<_> = bad.iter().filter(|offer| !is_itself(&offer.end)).collect();
+    let howls = |offer: &&&Offer<T>| (offer.problem.as_ref()).is_some_and(|p| p.contains("howl"));
+    let line = match (missed.len(), missed.iter().all(howls)) {
+        (0, _) => None,
+        (1, true) => Some("1 more would howl and is not listed.".to_owned()),
+        (count, true) => Some(format!("{count} more would howl and are not listed.")),
+        (1, false) => Some("1 more cannot be used. Type its name to see why.".to_owned()),
+        (count, false) => Some(format!(
+            "{count} more cannot be used. Type a name to see why."
+        )),
+    };
+    let left_out = bad.iter().filter_map(|offer| {
+        Some(LeftOut {
+            title: offer.choice.title.clone(),
+            reason: offer.problem.clone()?,
         })
     });
     let good = good.into_iter().map(|offer| offer.choice.clone());
-    (good.collect(), left_out.map(Into::into))
+    (good.collect(), left_out.collect(), line.map(Into::into))
 }
 
 /// The end with the id that a list gave.
@@ -93,6 +127,7 @@ impl RouteEditor {
             offers: Offers::default(),
             images: [None, None],
             picker: None,
+            widths: [px(0.0); 2],
             verdict: Verdict::Open,
             turn: 0,
             saving: false,
@@ -120,7 +155,20 @@ impl RouteEditor {
 
     /// Whether the route can be made as it is.
     pub fn is_ready(&self) -> bool {
-        matches!(self.verdict, Verdict::Good(..)) && !self.saving
+        matches!(self.verdict, Verdict::Good(_)) && !self.saving
+    }
+
+    /// The keyboard is here while it is on none of the controls.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    /// What is good to know about it.
+    pub fn remarks(&self) -> Vec<SharedString> {
+        match &self.verdict {
+            Verdict::Good(remarks) => remarks.iter().map(|remark| remark.text.clone()).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Why it cannot, if that is known.
@@ -147,15 +195,7 @@ impl RouteEditor {
         let job = cx.background_executor().spawn(async move {
             let offers = look(&services, &draft);
             let image = |app: Option<&AppRef>| image_of(&services, app?);
-            let source = match &draft.source {
-                Some(RouteSource::App { app, .. }) => Some(app),
-                _ => None,
-            };
-            let destination = match &draft.destination {
-                Some(RouteDestination::App { app, .. }) => Some(app),
-                _ => None,
-            };
-            let images = [image(source), image(destination)];
+            let images = [image(draft.source_app()), image(draft.destination_app())];
             (offers, images, judge(&services, &draft))
         });
         cx.spawn(async move |this, cx| {
@@ -177,10 +217,25 @@ impl RouteEditor {
         .detach();
     }
 
-    fn choices(&self, end: End) -> (Vec<Choice>, Option<SharedString>) {
+    fn choices(&self, end: End) -> (Vec<Choice>, Vec<LeftOut>, Option<SharedString>) {
+        // That an application is not offered to itself is no news.
+        let (source, destination) = (self.draft.source_app(), self.draft.destination_app());
         match end {
-            End::Source => sorted(&self.offers.sources),
-            End::Destination => sorted(&self.offers.destinations),
+            End::Source => sorted(&self.offers.sources, |source| match source {
+                RouteSource::App { app, title: None } => {
+                    destination.is_some_and(|known| known.is_same(app))
+                }
+                _ => false,
+            }),
+            End::Destination => {
+                let is_itself = |destination: &RouteDestination| match destination {
+                    RouteDestination::App { app, .. } => {
+                        source.is_some_and(|known| known.is_same(app))
+                    }
+                    _ => false,
+                };
+                sorted(&self.offers.destinations, is_itself)
+            }
         }
     }
 
@@ -188,12 +243,10 @@ impl RouteEditor {
         let Some((end, picker)) = &self.picker else {
             return;
         };
-        let (choices, left_out) = self.choices(*end);
+        let (choices, left_out, note) = self.choices(*end);
         picker.update(cx, |picker, cx| {
             picker.set_choices(choices, cx);
-            if let Some(left_out) = left_out {
-                picker.set_note(left_out, cx);
-            }
+            picker.set_left_out(left_out, note, cx);
         });
     }
 
@@ -211,19 +264,47 @@ impl RouteEditor {
             cx.notify();
             return;
         }
-        let (choices, left_out) = self.choices(end);
-        let (label, verb) = match end {
-            End::Source => ("Search applications and devices", "Application called"),
-            End::Destination => ("Search, or name a new microphone", "New microphone called"),
+        let (choices, left_out, note) = self.choices(end);
+        let app = |detail: &'static str| Typed {
+            prefix: APP.into(),
+            verb: "Application called".into(),
+            detail: detail.into(),
+            icon: "app-window".into(),
+            always: false,
         };
+        let (label, typed) = match end {
+            End::Source => (
+                "Search applications and devices",
+                vec![app("As soon as it plays")],
+            ),
+            End::Destination => {
+                let microphone = Typed {
+                    prefix: NEW_MICROPHONE.into(),
+                    verb: "New microphone called".into(),
+                    detail: SharedString::default(),
+                    icon: "mic".into(),
+                    always: true,
+                };
+                let typed = vec![app("As soon as it records"), microphone];
+                ("Search, or name a new microphone", typed)
+            }
+        };
+        let width = self.widths[end as usize];
         let picker = cx.new(|cx| {
             let picker = Picker::new(label, choices, window, cx);
-            picker.with_free_text(verb).with_note(left_out)
+            let mut picker = picker.with_typed(typed).with_limit(LIMIT, cx);
+            picker.set_left_out(left_out, note, cx);
+            picker.set_min_width(width, cx);
+            picker
         });
         cx.subscribe_in(&picker, window, move |this, _, event, window, cx| {
             this.picker = None;
-            if let PickerEvent::Chosen(id) = event {
-                this.choose(end, id, window, cx);
+            match event {
+                PickerEvent::Chosen(id) => this.choose(end, id, window, cx),
+                // The keyboard goes on here and not where it was before the editor came.
+                PickerEvent::Closed => cx.defer_in(window, |this, window, cx| {
+                    this.focus.focus(window, cx);
+                }),
             }
             cx.notify();
         })
@@ -234,20 +315,28 @@ impl RouteEditor {
 
     /// Takes an entry of a list by its id, or what was typed there.
     pub fn choose(&mut self, end: End, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let called = |name: &str| AppRef {
+            name: name.trim().to_owned(),
+            ..AppRef::default()
+        };
         match end {
             End::Source => {
                 let known = find(&self.offers.sources, id).cloned();
                 self.draft.source = Some(known.unwrap_or_else(|| RouteSource::App {
-                    app: AppRef {
-                        name: id.trim().to_owned(),
-                        binary: String::new(),
-                    },
+                    app: called(id.strip_prefix(APP).unwrap_or(id)),
                     title: None,
                 }));
             }
             End::Destination => {
                 let known = find(&self.offers.destinations, id).cloned();
-                self.draft.destination = Some(known.unwrap_or_else(|| microphone(id)));
+                let typed = || match id.strip_prefix(APP) {
+                    Some(name) => RouteDestination::App {
+                        app: called(name),
+                        keep_microphone: false,
+                    },
+                    None => microphone(id.strip_prefix(NEW_MICROPHONE).unwrap_or(id)),
+                };
+                self.draft.destination = Some(known.unwrap_or_else(typed));
             }
         }
         self.verdict = Verdict::Open;
@@ -260,6 +349,18 @@ impl RouteEditor {
                 this.focus.focus(window, cx);
             }
         });
+    }
+
+    /// The lists are as wide as the buttons that they open from.
+    fn set_width(&mut self, end: End, width: Pixels, cx: &mut Context<Self>) {
+        if self.widths[end as usize] == width {
+            return;
+        }
+        self.widths[end as usize] = width;
+        if let Some((_, picker)) = self.picker.as_ref().filter(|(open, _)| *open == end) {
+            picker.update(cx, |picker, cx| picker.set_min_width(width, cx));
+        }
+        cx.notify();
     }
 
     fn set_draft(&mut self, change: impl FnOnce(&mut Draft), cx: &mut Context<Self>) {
@@ -285,7 +386,7 @@ impl RouteEditor {
             let _ = this.update(cx, |this, cx| {
                 this.saving = false;
                 match result {
-                    Ok(_) => cx.emit(Done),
+                    Ok(id) => cx.emit(Done(Some(id))),
                     Err(error) => {
                         let problem = match &error {
                             RouteError::Routing(error) => explain(error),
@@ -301,7 +402,12 @@ impl RouteEditor {
     }
 
     /// The button with one end and the list behind it.
-    fn render_end(&self, end: End, cx: &Context<Self>) -> impl IntoElement {
+    fn render_end(
+        &self,
+        end: End,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let config = self.services.settings.get::<RoutingConfig>();
         let named = |source: RouteSource, destination: RouteDestination| {
@@ -333,6 +439,11 @@ impl RouteEditor {
         let image = self.images[end as usize].clone();
         let is_empty = chosen.is_none();
         let (icon_name, title) = chosen.unwrap_or(("plus", empty.to_owned()));
+        let title = SharedString::from(title);
+        // What the two icons, the gaps and the insets of the button leave.
+        let width = self.widths[end as usize];
+        let room = width - u(16.0 + 14.0 + 2.0 * 8.0 + 2.0 * 16.0).to_pixels(window.rem_size());
+        let full = (width > px(0.0) && is_wider(&title, room, window)).then(|| title.clone());
         let picture = match image.filter(|_| !is_empty) {
             Some(path) => img(path).size(u(16.0)).flex_none().into_any_element(),
             None => icon(icon_name, 16.0, tokens.text_secondary).into_any_element(),
@@ -365,7 +476,24 @@ impl RouteEditor {
             );
         let open = self.picker.as_ref().filter(|(known, _)| *known == end);
         let this = cx.weak_entity();
+        let measured = cx.weak_entity();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                let width = bounds.size.width;
+                window.defer(cx, move |_, cx| {
+                    // Fails when the editor is gone.
+                    let _ = measured.update(cx, |this, cx| this.set_width(end, width, cx));
+                });
+            },
+            |_, (), _, _| {},
+        );
         div()
+            .id(SharedString::from(format!("{id}-end")))
+            .when_some(full, |field, full| {
+                field.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            })
+            .relative()
+            .child(measure.absolute().inset_0())
             .flex()
             .flex_col()
             .gap(u(4.0))
@@ -415,17 +543,33 @@ impl RouteEditor {
             .child(div().min_w_0().child(label))
     }
 
-    fn render_verdict(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn render_verdict(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let tokens = cx.tokens();
-        let (text, icon_name, color) = match &self.verdict {
-            Verdict::Open => return None,
-            Verdict::Good(text, _) if text.is_empty() => return None,
-            Verdict::Good(text, true) => (text, "triangle-alert", tokens.warning),
-            Verdict::Good(text, false) => (text, "info", tokens.text_tertiary),
-            Verdict::Bad(text) => (text, "triangle-alert", tokens.danger),
+        let lines: Vec<_> = match &self.verdict {
+            Verdict::Open => Vec::new(),
+            Verdict::Good(remarks) => {
+                let remarks = remarks.iter().map(|remark| match remark.warns {
+                    true => (&remark.text, "triangle-alert", tokens.warning),
+                    false => (&remark.text, "info", tokens.text_tertiary),
+                });
+                remarks.collect()
+            }
+            Verdict::Bad(text) => vec![(text, "triangle-alert", tokens.danger)],
         };
+        let lines = lines.into_iter().enumerate();
+        lines
+            .map(|(index, line)| Self::render_remark(index, line, cx))
+            .collect()
+    }
+
+    fn render_remark(
+        index: usize,
+        (text, icon_name, color): (&SharedString, &str, Hsla),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tokens = cx.tokens();
         let line = div()
-            .id("route-verdict")
+            .id(("route-verdict", index))
             .role(Role::Status)
             .aria_label(text.clone())
             .test_support()
@@ -436,7 +580,7 @@ impl RouteEditor {
             .text_color(tokens.text_secondary)
             .child(div().pt(u(1.0)).child(icon(icon_name, 14.0, color)))
             .child(div().flex_1().min_w_0().child(text.clone()));
-        Some(line.into_any_element())
+        line.into_any_element()
     }
 }
 
@@ -447,24 +591,46 @@ fn judge(services: &Services, draft: &Draft) -> Verdict {
     };
     match services.routes.check(&route) {
         Err(error) => Verdict::Bad(explain(&error).into()),
-        Ok(status) => match (status.warning, status.state) {
-            (Some(warning), _) => Verdict::Good(warning.into(), true),
-            (None, RouteState::Waiting(what)) => {
-                Verdict::Good(format!("It waits for {what}.").into(), false)
+        Ok(status) => {
+            let mut remarks = Vec::new();
+            let mut say = |text: String, warns| {
+                let text = text.into();
+                remarks.push(Remark { text, warns });
+            };
+            if let Some(warning) = status.warning {
+                say(warning, true);
             }
-            (None, _) => match &route.destination {
+            match &route.destination {
                 RouteDestination::Microphone { name } => {
                     let text = format!("Choose “{name}” as the microphone in any application.");
-                    Verdict::Good(text.into(), false)
+                    say(text, false);
                 }
-                _ => Verdict::Good(SharedString::default(), false),
-            },
-        },
+                RouteDestination::App {
+                    app,
+                    keep_microphone: false,
+                } if !is_voice(&route.source) => {
+                    let config = services.settings.get::<RoutingConfig>();
+                    let (app, source) = (app.label(), route.source_label(&config));
+                    let text = format!(
+                        "{app} hears {source} instead of your microphone: others will not hear \
+                         you."
+                    );
+                    say(text, false);
+                }
+                _ => {}
+            }
+            if let RouteState::Waiting(what) = status.state {
+                say(format!("It waits for {what}."), false);
+            }
+            Verdict::Good(remarks)
+        }
     }
 }
 
 impl Render for RouteEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = self.render_end(End::Source, window, cx);
+        let destination = self.render_end(End::Destination, window, cx);
         let tokens = cx.tokens();
         let is_new = self.draft.of.is_none();
         let title = match is_new {
@@ -472,14 +638,8 @@ impl Render for RouteEditor {
             false => "Change the route",
         };
         let arrow = icon("arrow-right", 16.0, tokens.text_tertiary);
-        let of_app = match &self.draft.source {
-            Some(RouteSource::App { app, .. }) => Some(app.label().to_owned()),
-            _ => None,
-        };
-        let to_app = match &self.draft.destination {
-            Some(RouteDestination::App { app, .. }) => Some(app.label().to_owned()),
-            _ => None,
-        };
+        let of_app = self.draft.source_app().map(|app| app.label().to_owned());
+        let to_app = (self.draft.destination_app()).map(|app| app.label().to_owned());
         div()
             .id("route-editor")
             .role(Role::Group)
@@ -488,7 +648,7 @@ impl Render for RouteEditor {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "escape" if this.picker.is_none() => cx.emit(Done),
+                    "escape" if this.picker.is_none() => cx.emit(Done(None)),
                     // The keyboard is here once both ends are chosen, and not on a button.
                     "enter" if this.focus.is_focused(window) => this.save(cx),
                     _ => return,
@@ -519,7 +679,7 @@ impl Render for RouteEditor {
                         true => ends.flex_col(),
                         false => ends.items_end(),
                     })
-                    .child(self.render_end(End::Source, cx))
+                    .child(source)
                     .when(!self.narrow, |ends| {
                         ends.child(
                             div()
@@ -530,7 +690,7 @@ impl Render for RouteEditor {
                                 .child(arrow),
                         )
                     })
-                    .child(self.render_end(End::Destination, cx)),
+                    .child(destination),
             )
             .children(of_app.map(|app| {
                 self.render_option(
@@ -545,9 +705,9 @@ impl Render for RouteEditor {
                 self.render_option(
                     "keep-microphone",
                     format!("{app} keeps hearing its microphone, too"),
-                    self.draft.keep_microphone,
+                    self.draft.keeps_microphone(),
                     cx,
-                    |draft, on| draft.keep_microphone = on,
+                    |draft, on| draft.keep_microphone = Some(on),
                 )
             }))
             .children(self.render_verdict(cx))
@@ -561,7 +721,7 @@ impl Render for RouteEditor {
                             .ghost()
                             .small()
                             .named("Cancel")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Done))),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Done(None)))),
                     )
                     .child(
                         Button::new("route-save")

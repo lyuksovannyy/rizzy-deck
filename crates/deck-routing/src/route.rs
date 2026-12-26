@@ -87,6 +87,11 @@ const HOSTS: [&str; 33] = [
     "arecord",
 ];
 
+/// Programs that start others, as [`plain`] writes them.
+const STARTERS: [&str; 10] = [
+    "flatpak", "snap", "steam", "sh", "bash", "env", "gtklaunch", "xdgopen", "lutris", "explorer",
+];
+
 /// The letters and digits of a name: "Signal Desktop" and "signal-desktop.exe" are the same.
 fn plain(name: &str) -> String {
     let name = name.trim().to_lowercase();
@@ -114,6 +119,10 @@ pub struct AppRef {
     /// The name of its executable: "spotify". May be empty, such as for a name that was typed.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub binary: String,
+    /// The program that the menu of the system starts it with, for an application that has not been
+    /// heard yet. That may be a script, so a stream that has another executable can belong to it, too.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub starter: String,
 }
 
 impl AppRef {
@@ -126,6 +135,7 @@ impl AppRef {
         Self {
             name: name.to_owned(),
             binary: stream.app.binary.clone(),
+            starter: String::new(),
         }
     }
 
@@ -143,10 +153,8 @@ impl AppRef {
                 let (a, b) = (plain(&self.binary), plain(&other.binary));
                 let other_host = !a.is_empty() && !b.is_empty() && a != b;
                 !other_host && {
-                    let names = [Some(plain(&self.name)), self.program()];
-                    let others = [Some(plain(&other.name)), other.program()];
-                    let mut names = names.iter().flatten().filter(|name| !name.is_empty());
-                    names.any(|name| others.iter().flatten().any(|other| other == name))
+                    let others = other.names();
+                    self.names().iter().any(|name| others.contains(name))
                 }
             }
         }
@@ -156,6 +164,16 @@ impl AppRef {
     fn program(&self) -> Option<String> {
         let binary = plain(&self.binary);
         (!binary.is_empty() && !is_host(&binary)).then_some(binary)
+    }
+
+    /// Everything that it may be called.
+    fn names(&self) -> Vec<String> {
+        let starter = plain(&self.starter);
+        let is_other = is_host(&starter) || STARTERS.contains(&starter.as_str());
+        let starter = Some(starter).filter(|_| !is_other);
+        let names = [Some(plain(&self.name)), self.program(), starter];
+        let names = names.into_iter().flatten();
+        names.filter(|name| !name.is_empty()).collect()
     }
 
     /// Whether its executable tells which application it is, whatever its streams are called.
@@ -622,6 +640,7 @@ mod tests {
         AppRef {
             name: name.into(),
             binary: binary.into(),
+            starter: String::new(),
         }
     }
 
@@ -651,6 +670,17 @@ mod tests {
         assert!(app("Signal Desktop", "").is_same(&app("Chromium", "signal-desktop")));
         assert!(app("Chromium", "vesktop").is_same(&app("Chromium", "")));
         assert!(!app("Celeste", "").is_same(&discord));
+        // From the menu of the system: by its name, or by the program that starts it.
+        let from_menu = |name: &str, starter: &str| AppRef {
+            starter: starter.into(),
+            ..app(name, "")
+        };
+        let signal = app("Chromium", "signal-desktop");
+        assert!(from_menu("Signal", "signal-desktop").is_same(&signal));
+        let chrome = app("Google Chrome", "chrome");
+        assert!(from_menu("Google Chrome", "google-chrome-stable").is_same(&chrome));
+        assert!(!from_menu("Signal", "flatpak").is_same(&from_menu("Slack", "flatpak")));
+        assert!(!from_menu("Celeste", "steam").is_same(&app("Steam", "steam")));
         assert!(!app("", "").is_same(&app("", "")));
         assert_eq!(app("", "mpv").label(), "mpv");
     }

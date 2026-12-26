@@ -114,13 +114,15 @@ pub(super) fn device_id(
 }
 
 /// How sound passes the mixer: from devices and applications into the mixes, and from those to their
-/// outputs. `route_of` is the channel of the routing that plays into a mixer channel.
+/// outputs. `route_of` is the channel of the routing that plays into a mixer channel, and
+/// `without_us` says whether the sound of the desktop leaves out what this program plays.
 ///
 /// A channel that is muted as a whole still counts, because that is switched often and a route that
 /// feeds back must not begin to howl with it.
 pub(super) fn mixer_paths(
     config: &MixerConfig,
     devices: &DeviceList,
+    without_us: bool,
     route_of: impl Fn(ChannelId) -> Option<String>,
 ) -> Vec<MixerPath> {
     let id_of = |direction, device: &DeviceSelection| match device {
@@ -150,7 +152,7 @@ pub(super) fn mixer_paths(
                 let Some(id) = id_of(Direction::Input, device) else {
                     continue;
                 };
-                let device = recorded_end(&id, devices);
+                let device = recorded_end(&id, devices, without_us);
                 match (route_of(channel.id), device) {
                     (Some(route), device) => {
                         let sound = MixerEnd::Sound(DeckSound::Channel(route));
@@ -186,12 +188,16 @@ pub(super) fn mixer_paths(
 
 /// What an input records, in the names of the routing: a microphone, or what plays on an output.
 /// `None` for a single program, which has its sound from nowhere else.
-fn recorded_end(id: &DeviceId, devices: &DeviceList) -> Option<MixerEnd> {
+fn recorded_end(id: &DeviceId, devices: &DeviceList, without_us: bool) -> Option<MixerEnd> {
     use deck_routing::Direction as Side;
     if id.as_str().starts_with("wasapi-process:") {
         return None;
     }
     if id.as_str() == deck_audio::DESKTOP_SOUND {
+        // A route that plays on the default output is played by this program, and does not come back.
+        if without_us {
+            return Some(MixerEnd::Programs);
+        }
         let output = devices.default_device(Direction::Output)?;
         return Some(MixerEnd::Device(
             output.id.name().to_owned(),
@@ -589,7 +595,7 @@ mod tests {
         let output = DeviceSelection::Id(DeviceId::new("pulseaudio:headphones"));
         mixer.select_output(MixId::Monitor, output).unwrap();
         let devices = DeviceList(vec![device("pulseaudio:mic", Direction::Input, true)]);
-        let paths = mixer_paths(&mixer.config(), &devices, |id| {
+        let paths = mixer_paths(&mixer.config(), &devices, true, |id| {
             (id == music).then(|| "music".to_owned())
         });
         let has = |from: MixerEnd, to: MixerEnd| paths.contains(&MixerPath { from, to });
@@ -611,6 +617,24 @@ mod tests {
             .iter()
             .filter(|path| path.from == sound(DeckSound::Microphone));
         assert_eq!(none.count(), 0, "it has no output here");
+    }
+
+    #[test]
+    fn the_desktop_is_what_the_other_programs_play() {
+        let offline = offline();
+        let mixer = offline.handle();
+        furnish_desktop(&mixer).unwrap();
+        let devices = DeviceList(vec![device("wasapi:out", Direction::Output, true)]);
+        let from = |without_us| {
+            let paths = mixer_paths(&mixer.config(), &devices, without_us, |_| None);
+            let stream = MixerEnd::Sound(DeckSound::Stream);
+            let into = paths.into_iter().filter(|path| path.to == stream);
+            into.map(|path| path.from).collect::<Vec<_>>()
+        };
+        assert_eq!(from(true), [MixerEnd::Programs]);
+        // An old Windows records what the default output plays, a route to it included.
+        let output = MixerEnd::Device("out".into(), deck_routing::Direction::Playback);
+        assert_eq!(from(false), [output]);
     }
 
     #[test]

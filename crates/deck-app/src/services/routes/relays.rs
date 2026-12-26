@@ -2,8 +2,10 @@
 
 use super::{RouteHealth, RouteMeters};
 use crate::services::{Audio, Factory, sentence};
-use deck_audio::{DeviceId, DeviceSelection, Relay, RelayInput};
-use deck_routing::{CarryInput, CarryJob, level_to_linear};
+use deck_audio::{DeviceId, DeviceSelection, Relay, RelayInput, RelayProblem};
+use deck_routing::{
+    AudioRoute, CarryInput, CarryJob, RouteDestination, RouteSource, RoutingConfig, level_to_linear,
+};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 struct Carried {
     job: CarryJob,
     since: Instant,
-    relay: Result<Relay, (String, Instant)>,
+    relay: Result<Relay, (RelayProblem, Instant)>,
 }
 
 /// The relays that run.
@@ -29,7 +31,7 @@ pub(super) struct Relays {
 
 /// Whether two jobs differ in their levels at most.
 fn is_same_way(a: &CarryJob, b: &CarryJob) -> bool {
-    a.inputs == b.inputs && a.output == b.output
+    a.inputs == b.inputs && a.besides == b.besides && a.output == b.output
 }
 
 fn set_level(relay: &Relay, job: &CarryJob) {
@@ -73,7 +75,9 @@ impl Relays {
                 .as_ref()
                 .map_or_else(Instant::now, |known| known.since);
             let relay = match known.map(|known| known.relay) {
-                Some(Ok(relay)) => Ok(relay),
+                // What has ended is asked for again: a channel of the mixer is another one after it
+                // was switched off and on.
+                Some(Ok(relay)) if !relay.has_ended() => Ok(relay),
                 Some(Err((problem, at))) if at.elapsed() < RETRY => Err((problem, at)),
                 _ => self
                     .carry(audio, &job)
@@ -93,7 +97,7 @@ impl Relays {
             if known.is_none_or(|(_, relay, at)| relay.is_none() && at.elapsed() > RETRY) {
                 let device = DeviceId::new(format!("pulseaudio:{bus}.monitor"));
                 let input = RelayInput::Device(DeviceSelection::Id(device));
-                let relay = self.relay(vec![input], DeviceSelection::None);
+                let relay = self.relay(vec![input], Vec::new(), DeviceSelection::None);
                 let relay = relay
                     .inspect_err(|error| log::warn!("a route has no meter: {error}"))
                     .ok();
@@ -102,48 +106,68 @@ impl Relays {
         }
     }
 
-    fn relay(&self, inputs: Vec<RelayInput>, output: DeviceSelection) -> Result<Relay, String> {
+    fn relay(
+        &self,
+        inputs: Vec<RelayInput>,
+        besides: Vec<RelayInput>,
+        output: DeviceSelection,
+    ) -> Result<Relay, String> {
         let open = self.open.as_ref().ok_or("there are no audio devices")?;
         let backend = open().map_err(|error| error.to_string())?;
-        Relay::start(backend, inputs, output).map_err(|error| error.to_string())
+        Relay::start(backend, inputs, besides, output).map_err(|error| error.to_string())
     }
 
-    fn carry(&self, audio: &Audio, job: &CarryJob) -> Result<Relay, String> {
-        let missing = |name: &str| format!("the audio device {name} is not there");
-        let input = |input: &CarryInput| {
+    fn carry(&self, audio: &Audio, job: &CarryJob) -> Result<Relay, RelayProblem> {
+        let missing = |input| RelayProblem {
+            input,
+            is_missing: true,
+            reason: "the audio system does not list the device".to_owned(),
+        };
+        let input = |(at, input): (usize, &CarryInput)| {
             let device = match input {
                 CarryInput::Deck(sound) => {
-                    let sound = audio.open_sound(sound).map_err(|error| error.to_string())?;
+                    let sound = audio.open_sound(sound).map_err(|error| RelayProblem {
+                        reason: error.to_string(),
+                        ..missing(Some(at))
+                    })?;
                     return Ok(RelayInput::Fed(sound));
                 }
                 CarryInput::Program(program) => {
                     DeviceId::new(format!("wasapi-process:{}", program.to_lowercase()))
                 }
                 CarryInput::Device { name, side } => {
-                    (audio.input_of(name, *side)).ok_or_else(|| missing(name))?
+                    (audio.input_of(name, *side)).ok_or_else(|| missing(Some(at)))?
                 }
             };
-            Ok::<_, String>(RelayInput::Device(DeviceSelection::Id(device)))
+            Ok::<_, RelayProblem>(RelayInput::Device(DeviceSelection::Id(device)))
         };
-        let inputs = job.inputs.iter().map(input).collect::<Result<_, _>>()?;
-        let output = (audio.output_of(&job.output)).ok_or_else(|| missing(&job.output))?;
-        self.relay(inputs, DeviceSelection::Id(output))
+        let all = job.inputs.iter().chain(&job.besides).enumerate();
+        let mut inputs: Vec<RelayInput> = all.map(input).collect::<Result<_, _>>()?;
+        let besides = inputs.split_off(job.inputs.len());
+        let output = audio.output_of(&job.output).ok_or_else(|| missing(None))?;
+        let relay = self.relay(inputs, besides, DeviceSelection::Id(output));
+        relay.map_err(|reason| RelayProblem {
+            input: None,
+            is_missing: false,
+            reason,
+        })
     }
 
     /// What does not work, by the id of the route.
-    pub(super) fn problems(&self) -> BTreeMap<String, RouteHealth> {
+    pub(super) fn problems(&self, config: &RoutingConfig) -> BTreeMap<String, RouteHealth> {
         let problem = |(id, carried): (&String, &Carried)| {
             let problem = match &carried.relay {
                 Ok(relay) => relay.problem()?,
                 Err((problem, _)) => problem.clone(),
             };
+            let route = config.routes.iter().find(|route| route.id == *id)?;
             // The devices of a route are made a moment before they can be opened.
             let health = match carried.since.elapsed() < PATIENCE {
                 true => RouteHealth::Waiting("its audio devices".to_owned()),
-                false => RouteHealth::Failed {
-                    problem: sentence(&problem),
-                    fix: None,
-                },
+                false => {
+                    log::debug!("the route {id} is not carried: {problem:?}");
+                    explain(route, &carried.job, &problem, config)
+                }
             };
             Some((id.clone(), health))
         };
@@ -159,5 +183,141 @@ impl Relays {
         // The output of a route has its volume in it, which a relay into it has not.
         let all = carried.chain(measured);
         all.map(|(id, relay)| (id.clone(), relay.meter())).collect()
+    }
+}
+
+/// Says what does not work in the words of the user: by the ends of the route, not by the devices
+/// that it is made of.
+fn explain(
+    route: &AudioRoute,
+    job: &CarryJob,
+    problem: &RelayProblem,
+    config: &RoutingConfig,
+) -> RouteHealth {
+    const AGAIN: &str = "Switch the route off and on again.";
+    let (what, fix) = match problem.input {
+        None => match &route.destination {
+            RouteDestination::Output { device } => (
+                match device.name {
+                    None => "The sound cannot be played to the default output".to_owned(),
+                    Some(_) => {
+                        let label = route.destination_label();
+                        format!("The sound cannot be played to {label}")
+                    }
+                },
+                "Connect it, or choose another output.",
+            ),
+            _ => {
+                let label = route.destination_label();
+                (format!("The sound does not get to {label}"), AGAIN)
+            }
+        },
+        Some(at) if at >= job.inputs.len() => (
+            "Your microphone cannot be recorded".to_owned(),
+            "Connect it, or choose another default microphone in the settings of the system.",
+        ),
+        Some(_) => {
+            let source = route.source_label(config);
+            match &route.source {
+                RouteSource::App { .. } => (format!("{source} cannot be recorded"), AGAIN),
+                RouteSource::Input { .. } => (
+                    format!("{source} cannot be recorded"),
+                    "Connect it, or choose another source.",
+                ),
+                RouteSource::Output { .. } => (
+                    format!("{source} cannot be recorded"),
+                    "Connect the output, or choose another source.",
+                ),
+                RouteSource::Deck { .. } => (
+                    format!("{source} is not in the mixer"),
+                    "Switch it on there, or choose another source.",
+                ),
+            }
+        }
+    };
+    let (problem, fix) = match problem.is_missing {
+        true => (sentence(&what), fix.to_owned()),
+        // Then connecting it does not help, and what the system says may.
+        false => (
+            sentence(&format!("{what}: {}", problem.reason)),
+            AGAIN.to_owned(),
+        ),
+    };
+    RouteHealth::Failed {
+        problem,
+        fix: Some(fix),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_routing::{AppRef, DeckSound, Direction, RouteDevice};
+
+    #[test]
+    fn problems_are_told_by_the_ends_of_the_route() {
+        let config = RoutingConfig::default();
+        let source = RouteSource::Deck {
+            sound: DeckSound::Channel("game".into()),
+        };
+        let output = |name: Option<&str>| RouteDestination::Output {
+            device: RouteDevice {
+                name: name.map(str::to_owned),
+                label: "Desk Speakers".into(),
+            },
+        };
+        let job = CarryJob {
+            route: "loop".into(),
+            inputs: vec![CarryInput::Program("game.exe".into())],
+            besides: vec![CarryInput::Device {
+                name: "mic".into(),
+                side: Direction::Recording,
+            }],
+            output: "rizzy_deck.route.loop".into(),
+            volume: 100,
+            muted: false,
+            mono: false,
+        };
+        let say = |destination, input, is_missing| {
+            let route = AudioRoute::new("loop", source.clone(), destination);
+            let problem = RelayProblem {
+                input,
+                is_missing,
+                reason: "rizzy_deck.route.loop is not connected".into(),
+            };
+            match explain(&route, &job, &problem, &config) {
+                RouteHealth::Failed { problem, fix } => format!("{problem} {}", fix.unwrap()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let call = RouteDestination::App {
+            app: AppRef {
+                name: "Discord".into(),
+                binary: String::new(),
+                ..AppRef::default()
+            },
+            keep_microphone: true,
+        };
+        assert_eq!(
+            say(output(None), None, true),
+            "The sound cannot be played to the default output. Connect it, or choose another output."
+        );
+        let text = say(output(Some("desk")), None, true);
+        assert!(text.contains("played to Desk Speakers."), "{text}");
+        let text = say(call.clone(), None, true);
+        assert!(
+            text.starts_with("The sound does not get to Discord."),
+            "{text}"
+        );
+        let text = say(call.clone(), Some(0), true);
+        assert!(
+            text.starts_with("Game channel is not in the mixer."),
+            "{text}"
+        );
+        let text = say(call, Some(1), true);
+        assert!(text.starts_with("Your microphone cannot"), "{text}");
+        // What the system says is told where it is not only that something is missing.
+        let text = say(output(None), None, false);
+        assert!(text.contains("is not connected"), "{text}");
     }
 }

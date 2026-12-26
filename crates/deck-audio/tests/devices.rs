@@ -241,7 +241,7 @@ mod pipewire {
         sink("test.to");
         let start = |inputs, output| {
             let backend = Box::new(SystemBackend::new());
-            Relay::start(backend, inputs, output).unwrap()
+            Relay::start(backend, inputs, Vec::new(), output).unwrap()
         };
         let (tx, rx) = audio_channel();
         let samples = vec![0.25; 960];
@@ -281,13 +281,17 @@ mod pipewire {
         wait_for("the program alone", || is(0.125));
         relay.set_level(1.0, true);
         wait_for("the full volume", || is(0.25));
-        drop(relay);
-        wait_for("silence", || is(0.0));
+        assert!(!relay.has_ended());
         drop(stop);
         feeder.join().unwrap();
+        wait_for("the end of the program's sound", || relay.has_ended());
+        drop(relay);
+        wait_for("silence", || is(0.0));
 
         let nowhere = start(Vec::new(), id("test.missing"));
         wait_for("the problem", || nowhere.problem().is_some());
+        let problem = nowhere.problem().unwrap();
+        assert!(problem.is_missing && problem.input.is_none(), "{problem:?}");
     }
 
     /// What the engine costs while nothing happens; run it with `--release` and look at the output.

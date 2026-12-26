@@ -31,7 +31,7 @@ use deck_core::flume::{self, Receiver, Selector};
 use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsError, SettingsStore};
 use deck_routing::{
-    AudioRoute, MAX_ROUTE_VOLUME, RouteState, RouteStatus, RouterEvent, RoutingConfig, RoutingError,
+    AudioRoute, MAX_ROUTE_VOLUME, RouteDestination, RouteState, RouteStatus, RouterEvent, RoutingConfig, RoutingError,
 };
 use relays::Relays;
 use std::collections::BTreeMap;
@@ -244,7 +244,7 @@ impl Routes {
                 Some((id, status.bus.filter(|_| is_active && watched)?))
             });
             relays.follow(&self.0.audio, jobs, buses.collect(), watched);
-            let problems = relays.problems();
+            let problems = relays.problems(&self.config());
             let is_different = {
                 let mut known = lock(&self.0.problems);
                 let is_different = *known != problems;
@@ -384,6 +384,18 @@ impl Routes {
         self.change(id, |route| route.keep_audible = keep)
     }
 
+    /// Whether the application at the end of a route goes on hearing its own microphone, too.
+    pub fn set_keep_microphone(&self, id: &str, keep: bool) -> Result<(), RouteError> {
+        self.change(id, |route| {
+            if let RouteDestination::App {
+                keep_microphone, ..
+            } = &mut route.destination
+            {
+                *keep_microphone = keep;
+            }
+        })
+    }
+
     /// Gives a route a name, or with an empty one the names of its ends.
     pub fn rename(&self, id: &str, name: &str) -> Result<(), RouteError> {
         self.change(id, |route| route.name = name.trim().to_owned())
@@ -454,7 +466,7 @@ fn free_id(config: &RoutingConfig, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_routing::{AppRef, DeckSound, RouteDestination, RouteSource};
+    use deck_routing::{AppRef, DeckSound, RouteSource};
 
     fn route(id: &str) -> AudioRoute {
         AudioRoute::new(
@@ -466,6 +478,7 @@ mod tests {
                 app: AppRef {
                     name: "Discord".into(),
                     binary: String::new(),
+                    ..AppRef::default()
                 },
                 keep_microphone: false,
             },

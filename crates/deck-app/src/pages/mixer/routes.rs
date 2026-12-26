@@ -2,10 +2,10 @@
 
 use super::level::{Fader, Scale};
 use super::meter::MeterView;
-use super::route_choices::{destination_icon, image_of, source_icon};
+use super::route_choices::{destination_icon, image_of, is_voice, source_icon};
 use super::route_editor::{Done, End, RouteEditor};
 use super::strip::mute_icon;
-use super::widgets::{IconToggle, ask_name, note, report, text_button, why};
+use super::widgets::{IconToggle, Name, ask_name, report, text_button, why};
 use crate::bridge;
 use crate::services::{AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
@@ -20,6 +20,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -29,8 +30,14 @@ use std::time::{Duration, Instant};
 /// How long a volume must rest before it is kept.
 const REST: Duration = Duration::from_millis(300);
 /// The widths of the meter and the volume, in design pixels.
-const METER: f32 = 96.0;
-const FADER: f32 = 120.0;
+const METER: f32 = 80.0;
+const FADER: f32 = 104.0;
+/// How far a fader is from the edges of its place, to have room for its handle at the ends.
+const FADER_INSET: f32 = 7.0;
+/// How high the first line of a row is: as high as its buttons.
+const LINE: f32 = IconToggle::SIZE;
+/// More than this does not help to see what belongs together.
+const MAX_WIDTH: f32 = 1040.0;
 
 /// Why no route sounds, whatever is wrong with each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +63,10 @@ pub struct RoutesView {
     removed: Option<Removed<(usize, AudioRoute)>>,
     narrow: bool,
     scroll: ScrollHandle,
+    /// The rows, by the ids of the routes, and the button that adds one: where the keyboard goes when
+    /// the editor is closed.
+    rows: BTreeMap<String, FocusHandle>,
+    add_focus: FocusHandle,
     _tasks: [Task<()>; 4],
 }
 
@@ -91,6 +102,8 @@ impl RoutesView {
             removed: None,
             narrow: false,
             scroll: ScrollHandle::new(),
+            rows: BTreeMap::new(),
+            add_focus: cx.focus_handle(),
             _tasks: tasks,
         };
         this.refresh(cx);
@@ -162,7 +175,11 @@ impl RoutesView {
         (self.routes, self.down, self.pause) = (routes, down, pause);
         let routes = &self.routes;
         (self.meters).retain(|id, _| routes.iter().any(|info| info.route.id == *id));
+        (self.rows).retain(|id, _| routes.iter().any(|info| info.route.id == *id));
         for info in routes {
+            if !self.rows.contains_key(&info.route.id) {
+                (self.rows).insert(info.route.id.clone(), cx.focus_handle());
+            }
             if !self.meters.contains_key(&info.route.id) {
                 let meter = cx.new(|_| MeterView::new(Axis::Horizontal));
                 self.meters.insert(info.route.id.clone(), meter);
@@ -236,13 +253,25 @@ impl RoutesView {
 
     fn open_editor(&mut self, of: Option<AudioRoute>, window: &mut Window, cx: &mut Context<Self>) {
         let narrow = self.narrow;
+        let changed = of.as_ref().map(|route| route.id.clone());
         let editor = cx.new(|cx| RouteEditor::new(of, narrow, cx));
-        cx.subscribe_in(&editor, window, |this, _, _: &Done, _, cx| {
+        cx.subscribe_in(&editor, window, move |this, _, Done(made), window, cx| {
             this.editor = None;
             this.refresh(cx);
+            // To what it was about, or Tab would start again at the top of the window.
+            let row = made.as_ref().or(changed.as_ref());
+            let at = row.and_then(|id| this.rows.get(id));
+            let focus = at.unwrap_or(&this.add_focus).clone();
+            let index = |id: &String| this.routes.iter().position(|info| info.route.id == *id);
+            if let Some(index) = made.as_ref().and_then(index) {
+                this.scroll.scroll_to_item(index);
+            }
+            cx.defer_in(window, move |_, window, cx| focus.focus(window, cx));
             cx.notify();
         })
         .detach();
+        let focus = editor.read(cx).focus_handle().clone();
+        cx.defer_in(window, move |_, window, cx| focus.focus(window, cx));
         self.editor = Some(editor);
         self.scroll.scroll_to_item(0);
         cx.notify();
@@ -384,9 +413,49 @@ impl RoutesView {
             .accessibility_label(format!("More for {title}"))
             .dropdown_menu(move |menu, _, _| {
                 let (rename, edit, remove) = (this.clone(), this.clone(), this.clone());
+                let (mono, keep) = (this.clone(), this.clone());
+                let is_mono = route.mono;
+                let of_call = match &route.destination {
+                    RouteDestination::App {
+                        app,
+                        keep_microphone,
+                    } => Some((app.label().to_owned(), *keep_microphone)),
+                    _ => None,
+                };
                 let (named, edited, id) = (route.clone(), route.clone(), route.id.clone());
                 let title = title.clone();
+                let menu = match of_call {
+                    None => menu,
+                    Some((app, keeps)) => {
+                        let id = id.clone();
+                        menu.item(
+                            PopupMenuItem::new(format!("{app} hears your microphone, too"))
+                                .checked(keeps)
+                                .on_click(move |_, _, cx| {
+                                    // Fails only while the window is being closed.
+                                    let _ = keep.update(cx, |this, cx| {
+                                        let routes = &this.services.routes;
+                                        let result = routes.set_keep_microphone(&id, !keeps);
+                                        this.change(result, cx);
+                                    });
+                                }),
+                        )
+                    }
+                };
+                let mono_id = id.clone();
                 menu.item(
+                    PopupMenuItem::new("Mono: the same on both sides")
+                        .checked(is_mono)
+                        .on_click(move |_, _, cx| {
+                            // Fails only while the window is being closed.
+                            let _ = mono.update(cx, |this, cx| {
+                                let result = this.services.routes.set_mono(&mono_id, !is_mono);
+                                this.change(result, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
                     PopupMenuItem::new("Rename\u{2026}").on_click(move |_, window, cx| {
                         let (this, id) = (rename.clone(), named.id.clone());
                         let current = match named.name.is_empty() {
@@ -434,13 +503,18 @@ impl RoutesView {
         let route = &info.route;
         let title = &info.title;
         let id = || route.id.clone();
+        // What is off does not ask to be looked at.
+        let quiet = |button: IconToggle| match route.enabled {
+            true => button,
+            false => button.plain(),
+        };
         let mute = {
             let id = id();
             let label = match route.muted {
                 true => format!("Unmute {title}"),
                 false => format!("Mute {title}"),
             };
-            IconToggle::new("mute", mute_icon(route.muted), label)
+            quiet(IconToggle::new("mute", mute_icon(route.muted), label))
                 .on(route.muted)
                 .on_color(cx.tokens().danger)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -448,28 +522,18 @@ impl RoutesView {
                     this.change(result, cx);
                 }))
         };
-        let mono = {
-            let (id, on) = (id(), !route.mono);
-            let label = match route.mono {
-                true => "Mono: both sides are the same",
-                false => "Stereo. Make both sides the same",
-            };
-            IconToggle::new("mono", "merge", label)
-                .on(route.mono)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let result = this.services.routes.set_mono(&id, on);
-                    this.change(result, cx);
-                }))
-        };
         let audible = match &route.source {
             RouteSource::App { app, .. } => {
                 let (id, keep) = (id(), !route.keep_audible);
                 let app = app.label();
-                let label = match route.keep_audible {
-                    true => format!("You hear {app} where it usually plays"),
-                    false => format!("{app} is heard only by {}", info.destination),
+                let (icon, label) = match route.keep_audible {
+                    true => ("ear", format!("You hear {app} where it usually plays")),
+                    false => (
+                        "ear-off",
+                        format!("You do not hear {app} where it usually plays"),
+                    ),
                 };
-                let button = IconToggle::new("audible", "ear", label)
+                let button = quiet(IconToggle::new("audible", icon, label))
                     .on(route.keep_audible)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let result = this.services.routes.set_audible(&id, keep);
@@ -495,8 +559,11 @@ impl RoutesView {
             .flex()
             .items_center()
             .gap(u(4.0))
-            .children(audible)
-            .child(mono)
+            .child(match audible {
+                Some(audible) => audible.into_any_element(),
+                // The others stand below each other all the same.
+                None => div().size(u(IconToggle::SIZE)).into_any_element(),
+            })
             .child(mute)
             .child(self.menu_button(info, cx))
             .child(div().pl(u(4.0)).child(switch))
@@ -526,11 +593,13 @@ impl RoutesView {
             });
         });
         div()
+            .h(u(LINE))
             .flex()
             .items_center()
-            .gap(u(8.0))
+            .gap(u(4.0))
             .child(match self.narrow {
-                true => div().flex_1().min_w_0().child(fader),
+                // The track begins where the meter and the text above it do.
+                true => div().flex_1().min_w_0().ml(u(-FADER_INSET)).child(fader),
                 false => div().w(u(FADER)).child(fader),
             })
             .child(
@@ -547,55 +616,54 @@ impl RoutesView {
     /// How a route is doing, in a line, or in as many as a problem needs.
     fn render_state(&self, info: &RouteInfo, cx: &Context<Self>) -> impl IntoElement {
         let tokens = cx.tokens();
-        let (dot, state) = match &info.health {
-            RouteHealth::Off if info.route.enabled => (tokens.text_tertiary, "Paused".to_owned()),
-            RouteHealth::Off => (tokens.text_tertiary, "Off".to_owned()),
-            RouteHealth::Active => {
-                let how = match (&info.microphone, info.route.muted) {
-                    (_, true) => "Muted".to_owned(),
-                    (Some(name), _) => {
-                        format!("Active. Choose “{name}” as the microphone in any application")
-                    }
-                    (None, _) => match &info.route.destination {
-                        RouteDestination::App {
-                            keep_microphone: true,
-                            ..
-                        } => "Active, together with its microphone".to_owned(),
-                        RouteDestination::App { .. } => {
-                            "Active, in place of its microphone".to_owned()
-                        }
-                        _ => "Active".to_owned(),
-                    },
-                };
-                (tokens.accent, how)
-            }
-            RouteHealth::Waiting(what) => (tokens.warning, format!("Waiting for {what}")),
-            RouteHealth::Failed { problem, fix } => {
-                let fix = fix.as_deref().unwrap_or_default();
-                (tokens.danger, format!("{problem} {fix}").trim().to_owned())
-            }
+        let is_failed = matches!(info.health, RouteHealth::Failed { .. });
+        let warns = info.health == RouteHealth::Active && info.warning.is_some();
+        let state = state_text(info);
+        let dot = |color: Hsla, is_filled: bool| {
+            div().h(u(16.0)).w(u(12.0)).flex_none().flex().items_center().child(
+                div()
+                    .size(u(6.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(color)
+                    .when(is_filled, |dot| dot.bg(color)),
+            )
         };
-        let warning = info.warning.clone();
+        let alert = |color: Hsla| {
+            let mark = icon("triangle-alert", 12.0, color);
+            div().h(u(16.0)).flex_none().flex().items_center().child(mark)
+        };
+        // Not only by the color, which can be that of the accent.
+        let mark = match &info.health {
+            RouteHealth::Failed { .. } => alert(tokens.danger),
+            RouteHealth::Active if warns => alert(tokens.warning),
+            RouteHealth::Active if info.route.muted => dot(tokens.text_tertiary, true),
+            RouteHealth::Active => dot(tokens.accent, true),
+            RouteHealth::Waiting(_) => dot(tokens.warning, false),
+            RouteHealth::Off => dot(tokens.text_tertiary, false),
+        };
+        let warning = info.warning.clone().filter(|_| warns);
+        let change = is_failed.then(|| {
+            let route = info.route.clone();
+            text_button("route-change", None, "Change\u{2026}", cx).on_click(cx.listener(
+                move |this, _, window, cx| this.open_editor(Some(route.clone()), window, cx),
+            ))
+        });
         div()
             .id("route-state")
             .role(Role::Status)
             .aria_label(state.clone())
             .test_support()
-            .flex_1()
             .min_w_0()
             .flex()
-            .gap(u(6.0))
+            .gap(u(4.0))
             .text_size(u(text::SMALL))
             .line_height(u(16.0))
-            .text_color(tokens.text_secondary)
-            .child(
-                div()
-                    .mt(u(5.0))
-                    .size(u(6.0))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(dot),
-            )
+            .text_color(match is_failed {
+                true => tokens.text,
+                false => tokens.text_secondary,
+            })
+            .child(mark)
             .child(
                 div()
                     .flex_1()
@@ -603,14 +671,23 @@ impl RoutesView {
                     .child(state)
                     .children(warning.map(|warning| div().child(warning))),
             )
+            .children(change)
     }
 
-    fn render_route(&self, index: usize, info: &RouteInfo, cx: &Context<Self>) -> AnyElement {
+    /// Where the sound comes from and who hears it, in two columns that are the same in every row.
+    fn render_ends(&self, info: &RouteInfo, cx: &Context<Self>) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let route = &info.route;
-        let color = match route.enabled {
-            true => tokens.text,
-            false => tokens.text_tertiary,
+        // A name of its own stands above them, and is what the route is called then.
+        let is_named = !route.name.is_empty();
+        let color = match (route.enabled, is_named) {
+            (true, false) => tokens.text,
+            (true, true) => tokens.text_secondary,
+            (false, _) => tokens.text_tertiary,
+        };
+        let (size, height) = match is_named {
+            true => (text::SMALL, 16.0),
+            false => (text::BODY, LINE),
         };
         let source_app = match &route.source {
             RouteSource::App { app, .. } => Some(app),
@@ -620,39 +697,57 @@ impl RoutesView {
             RouteDestination::App { app, .. } => Some(app),
             _ => None,
         };
-        let end = |picture: AnyElement, name: &str| {
+        let end = |id: &'static str, picture: AnyElement, name: &str| {
             div()
+                .flex_1()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .gap(u(8.0))
                 .child(picture)
-                .child(div().min_w_0().truncate().child(name.to_owned()))
+                .child(Name::new(id, name.to_owned()))
         };
-        let ends = div()
-            .flex_1()
-            .min_w_0()
+        div()
+            .h(u(height))
             .flex()
             .items_center()
             .gap(u(8.0))
-            .text_size(u(text::BODY))
-            .line_height(u(20.0))
+            .text_size(u(size))
+            .line_height(u(height.min(20.0)))
             .text_color(color)
             .child(end(
+                "source",
                 self.picture(source_app, source_icon(&route.source), cx),
                 &info.source,
             ))
             .child(icon("arrow-right", 14.0, tokens.text_tertiary))
             .child(end(
+                "destination",
                 self.picture(destination_app, destination_icon(&route.destination), cx),
                 &info.destination,
-            ));
+            ))
+    }
+
+    fn render_route(&self, index: usize, info: &RouteInfo, cx: &Context<Self>) -> AnyElement {
+        let tokens = cx.tokens();
+        let route = &info.route;
         let name = (!route.name.is_empty()).then(|| {
-            note(route.name.clone(), cx)
-                .truncate()
-                .text_color(tokens.text_secondary)
+            div()
+                .h(u(LINE))
+                .flex()
+                .items_center()
+                .text_size(u(text::BODY))
+                .line_height(u(20.0))
+                .text_color(match route.enabled {
+                    true => tokens.text,
+                    false => tokens.text_tertiary,
+                })
+                .child(Name::new("name", route.name.clone()))
         });
-        let meter = self.meters.get(&route.id).cloned();
+        // One that measures nothing would look like silence.
+        let is_active = info.health == RouteHealth::Active;
+        let meter = self.meters.get(&route.id).filter(|_| is_active).cloned();
+        let ends = self.render_ends(info, cx);
         let state = self.render_state(info, cx);
         let volume = self.render_volume(info, cx);
         let buttons = self.render_buttons(info, cx);
@@ -661,39 +756,49 @@ impl RoutesView {
             .role(Role::ListItem)
             .aria_label(info.title.clone())
             .test_support()
-            .px(u(ROW_INSET))
-            .py(u(8.0))
-            .flex()
-            .flex_col()
-            .gap(u(4.0))
+            .when_some(self.rows.get(&route.id), |row, focus| {
+                row.track_focus(focus)
+            })
+            .px(u(ROW_INSET - 1.0))
+            .py(u(5.0))
             .rounded(px(radius::CONTROL))
-            .hover(|style| style.bg(tokens.hovered))
-            .children(name);
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .hover(|style| style.bg(tokens.hovered));
         let row = match self.narrow {
             false => row
+                .flex()
+                .items_start()
+                .gap(u(12.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(u(12.0))
+                        .flex_1()
+                        .min_w_0()
+                        .children(name)
                         .child(ends)
-                        .child(buttons),
+                        .child(state),
                 )
                 .child(
                     div()
+                        .h(u(LINE))
+                        .w(u(METER))
+                        .flex_none()
                         .flex()
-                        .items_start()
-                        .gap(u(12.0))
-                        .child(state)
-                        .child(div().w(u(METER)).flex_none().mt(u(3.0)).children(meter))
-                        .child(volume),
-                ),
+                        .flex_col()
+                        .justify_center()
+                        .children(meter),
+                )
+                .child(volume)
+                .child(buttons),
             true => row
+                .children(name)
                 .child(ends)
                 .child(state)
-                .children(meter.map(|meter| div().py(u(2.0)).child(meter)))
+                .children(meter.map(|meter| div().pt(u(6.0)).child(meter)))
                 .child(
                     div()
+                        .pt(u(2.0))
                         .flex()
                         .items_center()
                         .gap(u(8.0))
@@ -714,8 +819,49 @@ impl RoutesView {
         this.update(cx, |this, cx| {
             let is_open = this.down.is_none() && this.editor.is_none();
             let weight = Weight::beside_empty(this.routes.is_empty());
-            is_open.then(|| Self::add_button("add-route", weight, compact, cx))
+            let focus = this.add_focus.clone();
+            is_open.then(|| {
+                Self::add_button("add-route", weight, compact, cx).track_focus(&focus)
+            })
         })
+    }
+}
+
+/// How a route is doing, in words. Says what became of the sound where it usually plays, and of the
+/// microphone that it takes the place of.
+fn state_text(info: &RouteInfo) -> String {
+    let route = &info.route;
+    let unheard = match &route.source {
+        RouteSource::App { app, .. } if !route.keep_audible => Some(app.label()),
+        _ => None,
+    };
+    let state = match &info.health {
+        RouteHealth::Off if route.enabled => return "Paused".to_owned(),
+        RouteHealth::Off => return "Off".to_owned(),
+        RouteHealth::Waiting(what) => return format!("Waiting for {what}"),
+        RouteHealth::Failed { problem, fix } => {
+            let fix = fix.as_deref().unwrap_or_default();
+            return format!("{problem} {fix}").trim().to_owned();
+        }
+        RouteHealth::Active if route.muted => "Muted".to_owned(),
+        RouteHealth::Active => match (&info.microphone, &route.destination) {
+            (Some(name), _) => {
+                format!("Active. Choose \u{201c}{name}\u{201d} as the microphone in any application")
+            }
+            (None, RouteDestination::Output { .. }) if unheard.is_some() => {
+                return format!("Active, heard only on {}", info.destination);
+            }
+            (None, RouteDestination::App { .. }) if is_voice(&route.source) => "Active".to_owned(),
+            (None, RouteDestination::App { keep_microphone, .. }) => match keep_microphone {
+                true => "Active, together with its microphone".to_owned(),
+                false => "Active, in place of its microphone".to_owned(),
+            },
+            _ => "Active".to_owned(),
+        },
+    };
+    match unheard {
+        Some(app) => format!("{state}. You do not hear {app}"),
+        None => state,
     }
 }
 
@@ -743,6 +889,7 @@ impl Render for RoutesView {
                 .action(Self::add_button("add-first-route", Weight::Main, false, cx))
                 .into_any_element();
         }
+        let wide = || div().w_full().max_w(u(MAX_WIDTH));
         let rows = self.routes.iter().enumerate();
         let rows: Vec<AnyElement> = rows
             .map(|(index, info)| self.render_route(index, info, cx))
@@ -761,9 +908,9 @@ impl Render for RoutesView {
                     .px(u(8.0))
                     .pt(u(4.0))
                     .pb(u(16.0))
-                    .children(self.editor.clone())
-                    .children(self.pause.map(|pause| self.render_pause(pause, cx)))
-                    .children(rows),
+                    .children(self.editor.clone().map(|editor| wide().child(editor)))
+                    .children(self.pause.map(|pause| wide().child(self.render_pause(pause, cx))))
+                    .children(rows.into_iter().map(|row| wide().child(row))),
             )
             .vertical_scrollbar(&self.scroll)
             .children(self.render_undo(cx))

@@ -334,6 +334,7 @@ fn routes(folder: &Path, out: &Path) -> Result<()> {
     let app = |name: &str| AppRef {
         name: name.into(),
         binary: String::new(),
+        ..AppRef::default()
     };
     let of = |name: &str| RouteSource::App {
         app: app(name),

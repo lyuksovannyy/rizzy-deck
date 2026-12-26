@@ -38,56 +38,102 @@ pub struct Offers {
     pub destinations: Vec<Offer<RouteDestination>>,
 }
 
-/// The applications with a stream in this direction, each with its streams.
-fn apps(graph: &Graph, direction: Direction) -> Vec<(AppRef, Vec<&Node>)> {
+/// What streams are called by the libraries that programs are made with. It says nothing about the
+/// program.
+const LIBRARIES: [&str; 5] = [
+    "webrtc voiceengine",
+    "chromium",
+    "audioipc server",
+    "sdl application",
+    "playback",
+];
+
+/// The applications with a stream in this direction, each with its streams and with the name that
+/// people know it by.
+fn apps<'a>(
+    graph: &'a Graph,
+    direction: Direction,
+    installed: &[App],
+) -> Vec<(AppRef, Vec<&'a Node>)> {
     let mut apps: Vec<(AppRef, Vec<&Node>)> = Vec::new();
     let streams = graph.streams(direction);
     let own = std::process::id();
     for stream in streams.filter(|stream| is_routable(stream, own) && !stream.captures_monitor) {
-        let app = AppRef::of(stream);
-        match apps.iter_mut().find(|(known, _)| *known == app) {
+        match apps.iter_mut().find(|(known, _)| known.matches(stream)) {
             Some((_, streams)) => streams.push(stream),
-            None => apps.push((app, vec![stream])),
+            None => apps.push((named(AppRef::of(stream), installed), vec![stream])),
         }
     }
     apps.sort_by_key(|(app, _)| app.label().to_lowercase());
     apps
 }
 
-/// Whether an installed application is the one that a stream belongs to. The names of streams are
-/// not those of the menu, so its program and the id of its entry count as well.
-fn is_app(installed: &App, app: &AppRef) -> bool {
-    let known = [app.label(), app.binary.as_str()];
+/// An application with the name that it has in the menu of the system, instead of that of a stream:
+/// Discord records as "WEBRTC VoiceEngine".
+fn named(app: AppRef, installed: &[App]) -> AppRef {
+    // Without a program of its own, the name is what it is found by.
+    if !app.has_own_program() {
+        return app;
+    }
+    let name = match find_app(installed, &app) {
+        Some(known) => known.name.clone(),
+        None if LIBRARIES.contains(&app.name.to_lowercase().as_str()) => {
+            let binary = app.binary.as_str();
+            binary.strip_suffix(".exe").unwrap_or(binary).to_owned()
+        }
+        None => return app,
+    };
+    AppRef { name, ..app }
+}
+
+/// Whether an installed application is called this, by its program or the id of its entry as well.
+fn is_called(installed: &App, known: &str) -> bool {
+    let known = known.strip_suffix(".exe").unwrap_or(known);
     let same = |name: &str| {
         let name = name.strip_suffix(".desktop").unwrap_or(name);
         let short = name.rsplit(['/', '.', '\\']).next().unwrap_or(name);
-        known.iter().any(|known| {
-            let known = known.strip_suffix(".exe").unwrap_or(known);
-            !known.is_empty()
-                && (known.eq_ignore_ascii_case(name) || known.eq_ignore_ascii_case(short))
-        })
+        !known.is_empty() && (known.eq_ignore_ascii_case(name) || known.eq_ignore_ascii_case(short))
     };
+    let program = program_of(installed);
+    same(&installed.name) || same(&installed.id) || program.is_some_and(|name| same(&name))
+}
+
+fn program_of(installed: &App) -> Option<String> {
     let program = match &installed.launch {
         Launch::Command(command) => Path::new(&command.program).file_stem(),
         Launch::Open(path) => path.file_stem(),
     };
-    let program = program.map(|name| name.to_string_lossy());
-    same(&installed.name) || same(&installed.id) || program.is_some_and(|name| same(&name))
+    program.map(|name| name.to_string_lossy().into_owned())
+}
+
+/// The installed application that a stream belongs to. Its program tells, and the name of the stream
+/// only if that says nothing.
+fn find_app<'a>(installed: &'a [App], app: &AppRef) -> Option<&'a App> {
+    let by = |known: &str| installed.iter().find(|installed| is_called(installed, known));
+    let by_program = app.has_own_program().then(|| by(&app.binary)).flatten();
+    by_program.or_else(|| {
+        let is_library = LIBRARIES.contains(&app.name.to_lowercase().as_str());
+        by(&app.name).filter(|_| !(is_library && app.has_own_program()))
+    })
+}
+
+/// The installed applications. Looks at the disk at times, so not while something is drawn.
+fn installed(services: &Services) -> Arc<Vec<App>> {
+    let apps = services.finder.engine().apps();
+    apps.refresh_if_older(FRESH);
+    apps.get()
 }
 
 /// The picture of an application, from the menu of the system. Looks through a list, so not while
 /// something is drawn.
 pub fn image_of(services: &Services, app: &AppRef) -> Option<Arc<Path>> {
-    let apps = services.finder.engine().apps();
-    apps.refresh_if_older(FRESH);
-    let apps = apps.get();
-    app_image(apps.iter().find(|installed| is_app(installed, app))?)
+    app_image(find_app(&installed(services), app)?)
 }
 
 struct Catalog<'a> {
-    services: &'a Services,
     config: &'a RoutingConfig,
     graph: &'a Graph,
+    installed: &'a [App],
 }
 
 /// What a device or a sound is drawn with.
@@ -117,7 +163,28 @@ pub fn destination_icon(destination: &RouteDestination) -> &'static str {
 
 impl Catalog<'_> {
     fn image(&self, app: &AppRef) -> Option<Arc<Path>> {
-        image_of(self.services, app)
+        app_image(find_app(self.installed, app)?)
+    }
+
+    /// The installed applications besides these. They are found by their names, whether they run or
+    /// not.
+    fn others(&self, listed: &[(AppRef, Vec<&Node>)]) -> Vec<(AppRef, Option<Arc<Path>>)> {
+        let mut others: Vec<(AppRef, Option<Arc<Path>>)> = Vec::new();
+        for app in self.installed {
+            let known = AppRef {
+                name: app.name.clone(),
+                binary: String::new(),
+                starter: program_of(app).unwrap_or_default(),
+            };
+            let listed = listed.iter().map(|(app, _)| app);
+            let mut listed = listed.chain(others.iter().map(|(app, _)| app));
+            if !listed.any(|app| app.is_same(&known)) {
+                // Not those that have to be looked for in a theme: there are hundreds.
+                let has_file = matches!(app.icon, Some(deck_palette::Icon::Image(_)));
+                others.push((known, has_file.then(|| app_image(app)).flatten()));
+            }
+        }
+        others
     }
 
     /// The devices that are not the deck's own, after the default one.
@@ -133,6 +200,7 @@ impl Catalog<'_> {
 
     fn sources(&self, single_streams: bool) -> Vec<Offer<RouteSource>> {
         const APPS: &str = "Applications that play";
+        const OTHERS: &str = "Applications that do not play now";
         let mut list = Vec::new();
         let mut add = |end: RouteSource, detail: String, section: &str, image| {
             let route = AudioRoute::new("", end.clone(), microphone(MICROPHONE));
@@ -147,7 +215,7 @@ impl Catalog<'_> {
                 end,
             ));
         };
-        let playing = apps(self.graph, Direction::Playback);
+        let playing = apps(self.graph, Direction::Playback, self.installed);
         for (app, streams) in &playing {
             let detail = match streams.as_slice() {
                 [one] if one.media_name != app.label() => one.media_name.clone(),
@@ -211,11 +279,21 @@ impl Catalog<'_> {
             let section = "Everything that plays on an output";
             add(RouteSource::Output { device }, detail, section, None);
         }
+        for (app, image) in self.others(&playing) {
+            let source = RouteSource::App { app, title: None };
+            add(source, "As soon as it plays".into(), OTHERS, image);
+        }
+        for offer in &mut list {
+            offer.choice.only_found = offer.choice.section == OTHERS;
+        }
         list
     }
 
     fn destinations(&self) -> Vec<Offer<RouteDestination>> {
         const MICROPHONES: &str = "A microphone that any application can choose";
+        const RECORDING: &str = "Applications that record: hear it as their microphone";
+        const OTHERS: &str = "Applications that do not record now";
+        const INSTALLED: &str = "Other applications";
         let mut list = Vec::new();
         let mut add = |end: RouteDestination, title: Option<&str>, detail: &str, section, image| {
             let source = RouteSource::Deck {
@@ -238,30 +316,9 @@ impl Catalog<'_> {
             app: app.clone(),
             keep_microphone: false,
         };
-        let recording = apps(self.graph, Direction::Recording);
-        for (app, _) in &recording {
-            let detail = "Hears it as its microphone";
-            add(
-                to(app),
-                None,
-                detail,
-                "Applications that record",
-                self.image(app),
-            );
-        }
-        let playing = apps(self.graph, Direction::Playback);
-        for (app, _) in playing
-            .iter()
-            .filter(|(app, _)| recording.iter().all(|r| r.0 != *app))
-        {
-            let detail = "As soon as it records";
-            add(
-                to(app),
-                None,
-                detail,
-                "Applications that do not record now",
-                self.image(app),
-            );
+        let mut listed = apps(self.graph, Direction::Recording, self.installed);
+        for (app, _) in &listed {
+            add(to(app), None, "", RECORDING, self.image(app));
         }
         let mut names: Vec<&str> = Vec::new();
         for route in &self.config.routes {
@@ -297,6 +354,20 @@ impl Catalog<'_> {
                 None,
             );
         }
+        // The least likely ones last.
+        const LATER: &str = "As soon as it records";
+        for (app, streams) in apps(self.graph, Direction::Playback, self.installed) {
+            if listed.iter().all(|(known, _)| !known.is_same(&app)) {
+                add(to(&app), None, LATER, OTHERS, self.image(&app));
+                listed.push((app, streams));
+            }
+        }
+        for (app, image) in self.others(&listed) {
+            add(to(&app), None, LATER, INSTALLED, image);
+        }
+        for offer in &mut list {
+            offer.choice.only_found = offer.choice.section == INSTALLED;
+        }
         list
     }
 }
@@ -326,6 +397,7 @@ fn offer<T>(
             icon: icon.into(),
             image,
             section: section.to_owned().into(),
+            only_found: false,
         },
         problem: None,
     }
@@ -339,10 +411,11 @@ pub fn look(services: &Services, draft: &Draft) -> Offers {
         return Offers::default();
     };
     let capabilities = (services.routing).with_router(|router| router.backend().capabilities());
+    let installed = installed(services);
     let catalog = Catalog {
-        services,
         config: &config,
         graph: &graph,
+        installed: &installed,
     };
     let single_streams = capabilities.is_ok_and(|able| able.port_links);
     let mut offers = Offers {
@@ -354,13 +427,16 @@ pub fn look(services: &Services, draft: &Draft) -> Offers {
         let error = services.routes.check(&route).err()?;
         Some(SharedString::from(explain(&error)))
     };
+    // One that is not there cannot howl, and there are hundreds of them. The one that is chosen is
+    // checked anyway.
     if let Some(destination) = &draft.destination {
-        for offer in &mut offers.sources {
+        for offer in offers.sources.iter_mut().filter(|offer| !offer.choice.only_found) {
             offer.problem = problem_of(&offer.end, destination);
         }
     }
     if let Some(source) = &draft.source {
-        for offer in &mut offers.destinations {
+        let destinations = offers.destinations.iter_mut();
+        for offer in destinations.filter(|offer| !offer.choice.only_found) {
             offer.problem = problem_of(source, &offer.end);
         }
     }
@@ -381,6 +457,17 @@ pub fn explain(error: &crate::services::RoutingServiceError) -> String {
     }
 }
 
+/// Whether this is what the user says.
+pub fn is_voice(source: &RouteSource) -> bool {
+    matches!(
+        source,
+        RouteSource::Input { .. }
+            | RouteSource::Deck {
+                sound: DeckSound::Microphone
+            }
+    )
+}
+
 /// A route that is being made or changed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Draft {
@@ -390,8 +477,9 @@ pub struct Draft {
     pub source: Option<RouteSource>,
     /// Its destination, once chosen.
     pub destination: Option<RouteDestination>,
-    /// For a destination that is an application.
-    pub keep_microphone: bool,
+    /// For a destination that is an application: whether it goes on hearing its microphone. `None`
+    /// until the user says.
+    pub keep_microphone: Option<bool>,
     /// For a source that is an application.
     pub keep_audible: bool,
 }
@@ -402,18 +490,24 @@ impl Draft {
         let source = of.as_ref().map(|route| route.source.clone());
         let destination = of.as_ref().map(|route| route.destination.clone());
         Self {
-            keep_microphone: matches!(
-                destination,
+            keep_microphone: match destination {
                 Some(RouteDestination::App {
-                    keep_microphone: true,
-                    ..
-                })
-            ),
+                    keep_microphone, ..
+                }) => Some(keep_microphone),
+                _ => None,
+            },
             keep_audible: of.as_ref().is_none_or(|route| route.keep_audible),
             of,
             source,
             destination,
         }
+    }
+
+    /// Whether an application goes on hearing its microphone. Unless the user says otherwise it does,
+    /// or the others in a call would not hear them any more. A source that is their voice comes in
+    /// place of it, as they would be heard twice.
+    pub fn keeps_microphone(&self) -> bool {
+        (self.keep_microphone).unwrap_or(!self.source.as_ref().is_some_and(is_voice))
     }
 
     /// The route from here to there, with everything else as it is.
@@ -422,7 +516,11 @@ impl Draft {
             keep_microphone, ..
         } = &mut destination
         {
-            *keep_microphone = self.keep_microphone;
+            let draft = Self {
+                source: Some(source.clone()),
+                ..self.clone()
+            };
+            *keep_microphone = draft.keeps_microphone();
         }
         let mut route = match &self.of {
             Some(route) => AudioRoute {
@@ -434,6 +532,22 @@ impl Draft {
         };
         route.keep_audible = self.keep_audible;
         route
+    }
+
+    /// The application that the sound comes from.
+    pub fn source_app(&self) -> Option<&AppRef> {
+        match &self.source {
+            Some(RouteSource::App { app, .. }) => Some(app),
+            _ => None,
+        }
+    }
+
+    /// The application that hears it.
+    pub fn destination_app(&self) -> Option<&AppRef> {
+        match &self.destination {
+            Some(RouteDestination::App { app, .. }) => Some(app),
+            _ => None,
+        }
     }
 
     /// The route, once both ends are chosen.
@@ -466,18 +580,36 @@ mod tests {
         let app = |name: &str, binary: &str| AppRef {
             name: name.into(),
             binary: binary.into(),
+            ..AppRef::default()
         };
         let firefox = installed(
             "Firefox",
             "org.mozilla.firefox.desktop",
             "/usr/lib/firefox/run",
         );
-        assert!(is_app(&firefox, &app("Firefox", "")));
-        assert!(is_app(&firefox, &app("AudioIPC Server", "firefox")));
         let discord = installed("Discord Chat", "a.desktop", "/usr/bin/Discord");
-        assert!(is_app(&discord, &app("WEBRTC VoiceEngine", "Discord")));
-        assert!(!is_app(&discord, &app("Spotify", "spotify")));
-        assert!(!is_app(&discord, &app("", "")));
+        let chromium = installed("Chromium", "chromium.desktop", "/usr/bin/chromium");
+        let all = [chromium, firefox, discord];
+        let find = |name: &str, binary: &str| {
+            let found = find_app(&all, &app(name, binary));
+            found.map(|app| app.name.as_str())
+        };
+        assert_eq!(find("Firefox", ""), Some("Firefox"));
+        assert_eq!(find("AudioIPC Server", "firefox"), Some("Firefox"));
+        // What Discord calls its streams, one of which is the name of another program.
+        assert_eq!(find("WEBRTC VoiceEngine", "Discord"), Some("Discord Chat"));
+        assert_eq!(find("Chromium", "Discord"), Some("Discord Chat"));
+        assert_eq!(find("Chromium", "chromium"), Some("Chromium"));
+        assert_eq!(find("Chromium", "vesktop"), None);
+        assert_eq!(find("Spotify", "spotify"), None);
+        assert_eq!(find("", ""), None);
+
+        let name = |of: &str, binary: &str| named(app(of, binary), &all).name;
+        assert_eq!(name("WEBRTC VoiceEngine", "Discord"), "Discord Chat");
+        assert_eq!(name("Chromium", "vesktop"), "vesktop");
+        assert_eq!(name("OBS Studio", "obs"), "OBS Studio");
+        // The name is all that tells it from other programs of the same host.
+        assert_eq!(name("firefox", "wine64-preloader"), "firefox");
     }
 
     #[test]
@@ -492,8 +624,9 @@ mod tests {
         let app = AppRef {
             name: "Discord".into(),
             binary: String::new(),
+            ..AppRef::default()
         };
-        draft.keep_microphone = true;
+        draft.keep_microphone = Some(true);
         draft.destination = Some(RouteDestination::App {
             app,
             keep_microphone: false,
@@ -508,5 +641,31 @@ mod tests {
             }
         ));
         assert_eq!(Draft::new(None).finished(), None);
+    }
+
+    #[test]
+    fn a_new_route_leaves_the_user_their_voice() {
+        let call = RouteDestination::App {
+            app: AppRef {
+                name: "Discord".into(),
+                binary: String::new(),
+                ..AppRef::default()
+            },
+            keep_microphone: false,
+        };
+        let mut draft = Draft::new(None);
+        draft.destination = Some(call);
+        let sound = |sound| Some(RouteSource::Deck { sound });
+        draft.source = sound(DeckSound::Soundboard);
+        assert!(draft.keeps_microphone());
+        let route = draft.finished().unwrap();
+        // It is not heard twice.
+        draft.source = sound(DeckSound::Microphone);
+        assert!(!draft.keeps_microphone());
+        draft.keep_microphone = Some(false);
+        draft.source = sound(DeckSound::Soundboard);
+        assert!(!draft.keeps_microphone());
+        // A route that is changed stays as it is.
+        assert!(Draft::new(Some(route)).keeps_microphone());
     }
 }

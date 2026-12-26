@@ -29,6 +29,15 @@ pub const DESKTOP_SOUND: &str = if cfg!(target_os = "macos") {
     "wasapi-loopback:desktop"
 };
 
+/// Whether [`DESKTOP_SOUND`] is really without the sound of this program. Before Windows 10 2004 it
+/// is what the default output plays, whoever plays it.
+pub fn desktop_is_without_us() -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::has_process_loopback();
+    #[cfg(not(target_os = "windows"))]
+    true
+}
+
 #[cfg(any(target_os = "windows", test))]
 const PROCESS: &str = "wasapi-process:";
 /// What cpal calls the system's own devices.

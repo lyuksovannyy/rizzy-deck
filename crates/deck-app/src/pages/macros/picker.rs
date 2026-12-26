@@ -8,7 +8,8 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 use std::ops::Range;
 use std::path::Path;
@@ -17,8 +18,10 @@ use std::sync::Arc;
 /// How wide the list is, in design pixels.
 const WIDTH: f32 = 344.0;
 /// How high its rows may get together.
-const MAX_HEIGHT: f32 = 288.0;
+const MAX_HEIGHT: f32 = 304.0;
 const ROW: f32 = 32.0;
+/// The space above the first row and below the last.
+const PADDING: f32 = 4.0;
 /// How many rows are drawn at most. Whoever wants more types a letter.
 const MAX_ROWS: usize = 160;
 
@@ -62,6 +65,28 @@ pub struct Choice {
     pub image: Option<Arc<Path>>,
     /// The title above it and the others that have the same. Entries of a section stand together.
     pub section: SharedString,
+    /// Not in the list until something is typed that fits it, such as one of all programs there are.
+    pub only_found: bool,
+}
+
+/// What becomes of a text that is typed and is none of the entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Typed {
+    /// What the id of the choice starts with; the text follows.
+    pub prefix: SharedString,
+    /// The words in front of the text: "Add".
+    pub verb: SharedString,
+    pub detail: SharedString,
+    pub icon: SharedString,
+    /// Also offered if an entry has that name.
+    pub always: bool,
+}
+
+/// Something that is not in the list, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub title: SharedString,
+    pub reason: SharedString,
 }
 
 /// What the user did.
@@ -73,9 +98,19 @@ pub enum PickerEvent {
     Closed,
 }
 
+/// What a row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// By its index.
+    Choice(usize),
+    /// What was typed, taken in one of the ways there are.
+    Typed(usize),
+    /// Shows the rest of the section that this choice is in, which has as many entries.
+    More(usize, usize),
+}
+
 struct Found {
-    /// Index into the choices; `None` for what was typed.
-    choice: Option<usize>,
+    row: Row,
     highlights: Vec<Range<usize>>,
 }
 
@@ -86,9 +121,15 @@ pub struct Picker {
     choices: Vec<Choice>,
     found: Vec<Found>,
     selected: usize,
-    /// Whether what is typed can be chosen as it is, with these words in front of it.
-    free_text: Option<SharedString>,
+    /// The ways in which what is typed can be chosen as it is.
+    typed: Vec<Typed>,
     note: Option<SharedString>,
+    left_out: Vec<LeftOut>,
+    /// How many entries of a section are shown before something is typed.
+    limit: usize,
+    /// The sections that are shown whole.
+    whole: Vec<SharedString>,
+    min_width: Pixels,
     scroll: ScrollHandle,
     /// Whether the search field has been given the keyboard.
     is_shown: bool,
@@ -120,8 +161,12 @@ impl Picker {
             choices,
             found: Vec::new(),
             selected: 0,
-            free_text: None,
+            typed: Vec::new(),
             note: None,
+            left_out: Vec::new(),
+            limit: usize::MAX,
+            whole: Vec::new(),
+            min_width: px(0.0),
             scroll: ScrollHandle::new(),
             is_shown: false,
         };
@@ -130,9 +175,75 @@ impl Picker {
     }
 
     /// Lets the user take what is typed; `verb` is in front of it: "Add".
-    pub fn with_free_text(mut self, verb: impl Into<SharedString>) -> Self {
-        self.free_text = Some(verb.into());
+    pub fn with_free_text(self, verb: impl Into<SharedString>) -> Self {
+        self.with_typed(vec![Typed {
+            prefix: SharedString::default(),
+            verb: verb.into(),
+            detail: SharedString::default(),
+            icon: "plus".into(),
+            always: false,
+        }])
+    }
+
+    /// The same with several meanings of what is typed.
+    pub fn with_typed(mut self, typed: Vec<Typed>) -> Self {
+        self.typed = typed;
         self
+    }
+
+    /// Shows only the first entries of a long section, and a row that shows the others.
+    pub fn with_limit(mut self, limit: usize, cx: &mut Context<Self>) -> Self {
+        self.limit = limit;
+        self.find(cx);
+        self
+    }
+
+    /// At least as wide as this.
+    pub fn set_min_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if self.min_width != width {
+            self.min_width = width;
+            cx.notify();
+        }
+    }
+
+    /// What is missing in the list. The user is told why when they look for it.
+    /// Until then the quiet line is `note`.
+    pub fn set_left_out(
+        &mut self,
+        left_out: Vec<LeftOut>,
+        note: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        (self.left_out, self.note) = (left_out, note);
+        self.find(cx);
+    }
+
+    /// The line at the bottom: why something that the user looks for is not in the list, or else
+    /// what the owner has to say.
+    fn bottom_line(&self, cx: &App) -> Option<SharedString> {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        // Letters that are somewhere in it do not mean that it was asked for.
+        let fits = |left_out: &&LeftOut| {
+            let title = left_out.title.to_lowercase();
+            let starts = title.match_indices(&query).map(|(at, _)| at);
+            let mut words = starts.map(|at| title[..at].chars().next_back());
+            words.any(|before| before.is_none_or(|c| !c.is_alphanumeric()))
+        };
+        let mut missing = self.left_out.iter().filter(fits);
+        let asked = match query.is_empty() {
+            // Nothing to choose at all has a reason as well.
+            true => self.left_out.first().filter(|_| self.found.is_empty()),
+            false => missing.next(),
+        };
+        let Some(LeftOut { title, reason }) = asked else {
+            return self.note.clone();
+        };
+        Some(format!("\u{201c}{title}\u{201d} is not offered. {reason}").into())
+    }
+
+    /// The line at the bottom, as it is shown.
+    pub fn note(&self, cx: &App) -> Option<SharedString> {
+        self.bottom_line(cx)
     }
 
     /// A quiet line at the bottom.
@@ -156,15 +267,59 @@ impl Picker {
     fn find(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().trim().to_owned();
         self.found = search(&self.choices, &query);
-        let is_known = |choice: &Choice| choice.id == query || choice.title == *query;
-        if self.free_text.is_some() && !query.is_empty() && !self.choices.iter().any(is_known) {
-            self.found.push(Found {
-                choice: None,
+        if query.is_empty() {
+            self.shorten();
+        } else {
+            let is_same = |title: &str| title.to_lowercase() == query.to_lowercase();
+            let mut choices = self.choices.iter();
+            let is_known = choices.any(|choice| choice.id == query || is_same(&choice.title))
+                || self.left_out.iter().any(|left_out| is_same(&left_out.title));
+            let typed = self.typed.iter().enumerate();
+            let typed = typed.filter(|(_, typed)| typed.always || !is_known);
+            self.found.extend(typed.map(|(index, _)| Found {
+                row: Row::Typed(index),
                 highlights: Vec::new(),
-            });
+            }));
         }
         self.selected = self.selected.min(self.found.len().saturating_sub(1));
         cx.notify();
+    }
+
+    /// Leaves out what goes beyond the limit of each section.
+    fn shorten(&mut self) {
+        let mut counts: Vec<(SharedString, usize)> = Vec::new();
+        for found in &self.found {
+            let Row::Choice(choice) = found.row else {
+                continue;
+            };
+            let section = &self.choices[choice].section;
+            match counts.iter_mut().find(|(known, _)| known == section) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((section.clone(), 1)),
+            }
+        }
+        for (section, count) in counts {
+            // A row that shows one more could be that one.
+            if count <= self.limit.saturating_add(1) || self.whole.contains(&section) {
+                continue;
+            }
+            let choices = &self.choices;
+            let in_section = |found: &Found| match found.row {
+                Row::Choice(choice) => choices[choice].section == section,
+                _ => false,
+            };
+            let Some(first) = self.found.iter().position(in_section) else {
+                continue;
+            };
+            let rest = first + self.limit;
+            if let Row::Choice(choice) = self.found[rest].row {
+                self.found[rest] = Found {
+                    row: Row::More(choice, count),
+                    highlights: Vec::new(),
+                };
+                self.found.drain(rest + 1..first + count);
+            }
+        }
     }
 
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
@@ -184,7 +339,10 @@ impl Picker {
     }
 
     fn section(&self, index: usize) -> Option<&SharedString> {
-        let choice = &self.choices[self.found.get(index)?.choice?];
+        let choice = match self.found.get(index)?.row {
+            Row::Choice(choice) | Row::More(choice, _) => &self.choices[choice],
+            Row::Typed(_) => return None,
+        };
         Some(&choice.section).filter(|section| !section.is_empty())
     }
 
@@ -197,11 +355,40 @@ impl Picker {
         let Some(found) = self.found.get(index) else {
             return;
         };
-        let id = match found.choice {
-            Some(choice) => self.choices[choice].id.clone(),
-            None => self.search.read(cx).value().trim().to_owned(),
+        let id = match found.row {
+            Row::Choice(choice) => self.choices[choice].id.clone(),
+            Row::Typed(typed) => {
+                let text = self.search.read(cx).value();
+                format!("{}{}", self.typed[typed].prefix, text.trim())
+            }
+            Row::More(choice, _) => {
+                self.whole.push(self.choices[choice].section.clone());
+                self.selected = index;
+                self.find(cx);
+                return;
+            }
         };
         cx.emit(PickerEvent::Chosen(id));
+    }
+
+    /// How high the list is: all of it, or as much as there is room for. Half of a row at the end
+    /// shows that there is more.
+    fn height(&self) -> f32 {
+        let mut y = PADDING;
+        let mut cut = None;
+        for index in 0..self.found.len() {
+            if self.has_header(index) {
+                y += SectionHeader::HEIGHT;
+            }
+            if y + ROW / 2.0 <= MAX_HEIGHT {
+                cut = Some(y + ROW / 2.0);
+            }
+            y += ROW;
+        }
+        match y + PADDING <= MAX_HEIGHT {
+            true => y + PADDING,
+            false => cut.unwrap_or(MAX_HEIGHT),
+        }
     }
 }
 
@@ -211,6 +398,7 @@ fn search(choices: &[Choice], query: &str) -> Vec<Found> {
     let mut found: Vec<(i32, usize, Vec<Range<usize>>)> = choices
         .iter()
         .enumerate()
+        .filter(|(_, choice)| !query.is_empty() || !choice.only_found)
         .filter_map(|(index, choice)| {
             let in_title = matcher.matches(&choice.title);
             // What is only in the details counts less than anything in a title.
@@ -241,7 +429,7 @@ fn search(choices: &[Choice], query: &str) -> Vec<Found> {
         .into_iter()
         .take(MAX_ROWS)
         .map(|(_, index, highlights)| Found {
-            choice: Some(index),
+            row: Row::Choice(index),
             highlights,
         })
         .collect()
@@ -263,6 +451,8 @@ impl Render for Picker {
             window.defer(cx, move |window, cx| search.focus(window, cx));
         }
         let tokens = cx.tokens().clone();
+        let rem = window.rem_size();
+        let width = u(WIDTH).to_pixels(rem).max(self.min_width);
         let mut lines: Vec<AnyElement> = Vec::new();
         let count = self.found.len();
         for (index, found) in self.found.iter().enumerate() {
@@ -271,9 +461,14 @@ impl Render for Picker {
             {
                 lines.push(SectionHeader::new(section.clone()).into_any_element());
             }
-            let row = match found.choice {
-                Some(choice) => {
+            let mut cut = None;
+            let row = match found.row {
+                Row::Choice(choice) => {
                     let choice = &self.choices[choice];
+                    // The room for a title: without the insets of the row and the list, and the icon.
+                    let room = width - u(ROW_INSET * 2.0 + 16.0 + ICON_GAP + 8.0).to_pixels(rem);
+                    let is_cut = is_wider(&choice.title, room, window);
+                    cut = is_cut.then(|| choice.title.clone());
                     let row = ListRow::new(("choice", index), choice.title.clone())
                         .highlights(found.highlights.clone())
                         .subtitle(choice.detail.clone());
@@ -283,29 +478,43 @@ impl Render for Picker {
                         None => row.icon(choice.icon.clone()),
                     }
                 }
-                None => {
-                    let verb = self.free_text.clone().unwrap_or_default();
-                    let typed = self.search.read(cx).value();
-                    let title = format!("{verb} \u{201c}{}\u{201d}", typed.trim());
-                    ListRow::new(("choice", index), title).icon("plus")
+                Row::Typed(typed) => {
+                    let typed = &self.typed[typed];
+                    let text = self.search.read(cx).value();
+                    let title = format!("{} \u{201c}{}\u{201d}", typed.verb, text.trim());
+                    ListRow::new(("choice", index), title)
+                        .subtitle(typed.detail.clone())
+                        .icon(typed.icon.clone())
+                }
+                Row::More(_, all) => {
+                    ListRow::new(("choice", index), format!("Show all {all}")).icon("chevron-down")
                 }
             };
-            lines.push(
-                row.height(ROW)
-                    .selected(index == self.selected)
-                    .position(index, count)
-                    .on_click(cx.listener(move |this, _, _, cx| this.take(index, cx)))
+            let row = row
+                .height(ROW)
+                .selected(index == self.selected)
+                .position(index, count)
+                .on_click(cx.listener(move |this, _, _, cx| this.take(index, cx)));
+            // One element for each line, or the list would scroll to another one.
+            lines.push(match cut {
+                None => row.into_any_element(),
+                Some(title) => div()
+                    .id(("cut", index))
+                    .flex_none()
+                    .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                    .child(row)
                     .into_any_element(),
-            );
+            });
         }
         let is_empty = lines.is_empty();
+        let note = self.bottom_line(cx);
         div()
             .key_context("MacroPicker")
             .on_action(cx.listener(|this, _: &Next, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &Previous, _, cx| this.step(false, cx)))
             .on_action(cx.listener(|this, _: &Take, _, cx| this.take(this.selected, cx)))
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(PickerEvent::Closed)))
-            .w(u(WIDTH))
+            .w(width)
             .flex()
             .flex_col()
             .text_size(u(text::BODY))
@@ -352,16 +561,21 @@ impl Render for Picker {
                             .role(Role::ListBox)
                             .aria_label(self.label.clone())
                             .test_support()
-                            .max_h(u(MAX_HEIGHT))
+                            .h(u(self.height()))
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
-                            .p(u(4.0))
+                            .p(u(PADDING))
                             .children(lines),
                     )
-                    .vertical_scrollbar(&self.scroll)
+                    .child(
+                        // Seen without scrolling, or nobody would know that there is more.
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always),
+                        ),
+                    )
                     .into_any_element()
             })
-            .children(self.note.clone().map(|note| {
+            .children(note.map(|note| {
                 div()
                     .flex_none()
                     .id("note")
@@ -378,6 +592,14 @@ impl Render for Picker {
                     .child(note)
             }))
     }
+}
+
+/// Whether a line of text in the size of a list takes more room than there is.
+pub fn is_wider(line: &SharedString, room: Pixels, window: &Window) -> bool {
+    let size = u(text::BODY).to_pixels(window.rem_size());
+    let run = window.text_style().to_run(line.len());
+    let shaped = (window.text_system()).shape_line(line.clone(), size, &[run], None);
+    shaped.width > room
 }
 
 /// The button that opens the list, with the list while it is open.

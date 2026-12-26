@@ -896,9 +896,10 @@ impl Apps {
             DeckDevice::Channel(id) => format!("device-{id}"),
             DeckDevice::Stream => "device-stream".into(),
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "device-microphone".into(),
-            DeckDevice::Desktop | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => {
-                "device-other".into()
-            }
+            DeckDevice::Desktop
+            | DeckDevice::Silence
+            | DeckDevice::Route(_)
+            | DeckDevice::RouteMicrophone(_) => "device-other".into(),
         };
         let trailing =
             match device {
@@ -938,7 +939,7 @@ impl Apps {
             DeckDevice::Stream => "radio",
             DeckDevice::MicrophoneFeed | DeckDevice::Microphone => "mic",
             DeckDevice::Desktop => "monitor",
-            DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => "route",
+            DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => "route",
         };
         let device_picker = (wanted && !can_create).then(|| self.device_picker(device, cx));
         let row = ListRow::new(SharedString::from(name), title)
@@ -988,7 +989,9 @@ impl Apps {
             DeckDevice::Stream | DeckDevice::Desktop => {
                 capabilities.virtual_sinks && !capabilities.private_sinks
             }
-            DeckDevice::Channel(_) | DeckDevice::Route(_) => capabilities.virtual_sinks,
+            DeckDevice::Channel(_) | DeckDevice::Silence | DeckDevice::Route(_) => {
+                capabilities.virtual_sinks
+            }
         }
     }
 
@@ -1135,7 +1138,7 @@ impl Apps {
             // It comes and goes by itself.
             DeckDevice::Desktop => false,
             // The view of the routes has those.
-            DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => false,
+            DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => false,
         }
     }
 
@@ -1298,7 +1301,7 @@ fn is_of_route(problem: &Diagnostic, config: &RoutingConfig) -> bool {
     action.contains("audio route")
         || matches!(
             device,
-            Some(DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_))
+            Some(DeckDevice::Silence | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_))
         )
 }
 
@@ -1395,7 +1398,10 @@ fn use_device(
             config.microphone_sink = choice;
             config.microphone_source = source;
         }
-        DeckDevice::Desktop | DeckDevice::Route(_) | DeckDevice::RouteMicrophone(_) => {}
+        DeckDevice::Desktop
+        | DeckDevice::Silence
+        | DeckDevice::Route(_)
+        | DeckDevice::RouteMicrophone(_) => {}
     }
 }
 

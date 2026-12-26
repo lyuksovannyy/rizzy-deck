@@ -10,6 +10,7 @@ fn app(name: &str) -> AppRef {
     AppRef {
         name: name.into(),
         binary: String::new(),
+        ..AppRef::default()
     }
 }
 
@@ -643,6 +644,7 @@ fn an_application_is_followed_by_its_program() {
     let discord = AppRef {
         name: "Discord".into(),
         binary: "discord".into(),
+        ..AppRef::default()
     };
     let of_all = RouteSource::App {
         app: discord.clone(),

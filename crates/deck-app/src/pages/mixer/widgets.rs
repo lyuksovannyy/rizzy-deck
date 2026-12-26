@@ -190,6 +190,62 @@ impl RenderOnce for IconToggle {
     }
 }
 
+/// A name on one line, which is cut where there is no room for it. Then its tooltip has all of it.
+#[derive(IntoElement)]
+pub struct Name {
+    id: ElementId,
+    text: SharedString,
+}
+
+impl Name {
+    /// The id tells it from the other names around it.
+    pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+        }
+    }
+}
+
+impl RenderOnce for Name {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_cut = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let text = self.text;
+        let whole = is_cut.read(cx).then(|| text.clone());
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let run = style.to_run(text.len());
+        let line = (window.text_system()).shape_line(text.clone(), size, &[run], None);
+        let measure = canvas(
+            move |bounds, window, cx| {
+                // Rounded to whole pixels, a line may be a little wider than its place.
+                let now = line.width > bounds.size.width + px(1.0);
+                if *is_cut.read(cx) != now {
+                    window.defer(cx, move |_, cx| {
+                        is_cut.update(cx, |is_cut, cx| {
+                            *is_cut = now;
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        );
+        div()
+            .id(self.id)
+            .test_support()
+            .relative()
+            .min_w_0()
+            .truncate()
+            .when_some(whole, |this, whole| {
+                this.aria_label(whole.clone())
+                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+            })
+            .child(measure.absolute().inset_0())
+            .child(text)
+    }
+}
+
 /// A sentence or two in small type.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div()

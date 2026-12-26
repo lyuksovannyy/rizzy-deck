@@ -825,6 +825,7 @@ fn app(name: &str) -> AppRef {
     AppRef {
         name: name.into(),
         binary: String::new(),
+        ..AppRef::default()
     }
 }
 
@@ -1155,7 +1156,7 @@ fn private_nothing_else_gets_into_a_call_without_an_output() {
         .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
         .collect();
     let since_the_route = &left[left.len() - (RATE * 2.4) as usize..];
-    for (i, part) in since_the_route.chunks_exact(4_800).enumerate() {
+    for (i, part) in since_the_route.as_chunks::<4_800>().0.iter().enumerate() {
         assert!(tone(part, VOICE) < 0.01, "part {i}: {}", tone(part, VOICE));
     }
 

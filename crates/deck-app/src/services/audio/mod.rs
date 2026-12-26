@@ -1245,10 +1245,12 @@ impl Keeper {
     /// Lets the routing know how sound passes the mixer.
     fn tell_paths(&self, mixer: &MixerHandle) {
         let routes = lock(&self.service.0.extras).routes.clone();
-        let paths = layout::mixer_paths(&mixer.config(), &mixer.devices(), |id| {
+        let route_of = |id| {
             let mut routes = routes.iter();
             routes.find_map(|(route, channel)| (*channel == id).then(|| route.clone()))
-        });
+        };
+        let without_us = deck_audio::desktop_is_without_us();
+        let paths = layout::mixer_paths(&mixer.config(), &mixer.devices(), without_us, route_of);
         self.service.0.routing.follow_paths(paths);
     }
 

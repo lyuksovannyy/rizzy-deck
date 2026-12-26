@@ -240,6 +240,7 @@ fn only_pairs_that_work_are_offered(cx: &mut TestAppContext) {
     let app = deck_routing::AppRef {
         name: "Discord".into(),
         binary: String::new(),
+        ..Default::default()
     };
     let route = AudioRoute::new(
         "",
@@ -269,6 +270,7 @@ fn the_controls_of_a_route(cx: &mut TestAppContext) {
     let app = deck_routing::AppRef {
         name: "Celeste".into(),
         binary: "celeste".into(),
+        ..Default::default()
     };
     let source = RouteSource::App { app, title: None };
     let id = stage.save(source, microphone("Podcast"));
@@ -348,6 +350,7 @@ fn a_route_follows_what_comes_and_goes(cx: &mut TestAppContext) {
     let app = |name: &str| deck_routing::AppRef {
         name: name.into(),
         binary: String::new(),
+        ..Default::default()
     };
     let source = RouteSource::App {
         app: app("Firefox"),
@@ -400,6 +403,7 @@ fn the_soundboard_is_carried_by_the_application(cx: &mut TestAppContext) {
         app: deck_routing::AppRef {
             name: "Discord".into(),
             binary: String::new(),
+            ..Default::default()
         },
         keep_microphone: false,
     };
