@@ -2,6 +2,7 @@
 //! such as hiding the application.
 
 use super::main_window::{CloseWindow, NextPage, OpenPalette, OpenSettings, PreviousPage, Quit};
+use crate::builtin_keys;
 use crate::pages;
 use crate::services::{Request, Services};
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
@@ -32,11 +33,11 @@ struct OpenPage(SharedString);
 pub(super) fn install(cx: &mut App) {
     cx.bind_keys([
         // Quitting works without a window, too.
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("alt-cmd-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
+        builtin_keys::QUIT.bind(Quit, None, cx),
+        builtin_keys::OPEN_SETTINGS.bind(OpenSettings, None, cx),
+        builtin_keys::HIDE.bind(Hide, None, cx),
+        builtin_keys::HIDE_OTHERS.bind(HideOthers, None, cx),
+        builtin_keys::MINIMIZE.bind(Minimize, None, cx),
     ]);
     fn ask(request: Request, cx: &App) {
         Services::global(cx).request(request);
