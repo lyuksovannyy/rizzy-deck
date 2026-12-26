@@ -8,7 +8,8 @@ use super::widgets::{IconToggle, Typing, ask_name, note, report, text_button};
 use crate::services::{AudioNews, ChainTarget, Services, Spectrum};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, confirm, does, icon, keyed_item,
+    EmptyState, EntryMenu as _, EntryMenus as _, Removed, UndoBar, confirm, does, icon,
+    keyed_danger, keyed_item,
 };
 use crate::{bridge, builtin_keys};
 use deck_audio::MixId;
@@ -156,6 +157,9 @@ pub struct EffectsView {
     /// The height that the picture keeps while the menu of an effect is open, which would not be at its
     /// effect any more otherwise: whether it is the high one.
     kept_height: Option<bool>,
+    /// How often a right click opened the menu of an effect. One menu can replace another, and what
+    /// closes the first is told only after that click.
+    right_clicks: usize,
     list_scroll: ScrollHandle,
     pub(super) panel_scroll: ScrollHandle,
     pub(super) width: f32,
@@ -226,6 +230,7 @@ impl EffectsView {
             focus,
             current_row: cx.focus_handle(),
             kept_height: None,
+            right_clicks: 0,
             list_scroll: ScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
             width: 0.0,
@@ -444,6 +449,7 @@ impl EffectsView {
         self.focus.focus(window, cx);
         self.select(Some(id), cx);
         self.kept_height = Some(was_tall);
+        self.right_clicks += 1;
         if self.is_narrow() {
             // The list is in there, too.
             self.panel_scroll.set_offset(offset);
@@ -477,18 +483,18 @@ impl EffectsView {
         .separator()
         .item(does(
             this,
-            keyed_item("Move up", up.keys).disabled(node.is_voice || at == 0),
+            keyed_item("Move up", up.shown(cx)).disabled(node.is_voice || at == 0),
             move |this, _, cx| this.move_to(id, at.saturating_sub(1), cx),
         ))
         .item(does(
             this,
-            keyed_item("Move down", down.keys).disabled(node.is_voice || at >= last),
+            keyed_item("Move down", down.shown(cx)).disabled(node.is_voice || at >= last),
             move |this, _, cx| this.move_to(id, at + 1, cx),
         ))
         .separator()
         .item(does(
             this,
-            keyed_item("Remove", "Delete").danger(),
+            keyed_danger("Remove", "Delete"),
             move |this, _, cx| this.remove(id, cx),
         ))
     }
@@ -1243,10 +1249,13 @@ impl EffectsView {
             move |this, window, cx| this.right_click(id, window, cx),
             move |this, menu, _, cx| {
                 let popup = cx.entity();
-                this.update(cx, |_, cx| {
-                    let closed = cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
-                        this.kept_height = None;
-                        cx.notify();
+                this.update(cx, |this, cx| {
+                    let opened_by = this.right_clicks;
+                    let closed = cx.subscribe(&popup, move |this, _, _: &DismissEvent, cx| {
+                        if this.right_clicks == opened_by {
+                            this.kept_height = None;
+                            cx.notify();
+                        }
                     });
                     closed.detach();
                 });

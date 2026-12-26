@@ -7,7 +7,7 @@ use super::widgets::{IconToggle, Typing, picker, report, value_button};
 use crate::services::{ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::SteadyTooltip as _;
-use crate::ui::{EntryMenu as _, does, icon};
+use crate::ui::{EntryMenu as _, FieldMenu as _, does, icon};
 use deck_audio::{
     AudioError, DeviceSelection, Direction, Endpoint, MixConfig, MixId, MixerHandle, SoloScope,
     StreamState,
@@ -203,9 +203,9 @@ impl Master {
         let tokens = cx.tokens();
         let label = format!("{} mix level", mix_name(self.mix));
         let content = match &self.typing {
-            Some(typing) => typing
-                .field("level-input", label)
-                .text_size(u(text::SMALL))
+            Some(typing) => div()
+                .keeps_field_menu()
+                .child(typing.field("level-input", label).text_size(u(text::SMALL)))
                 .into_any_element(),
             None => value_button(
                 "level",
@@ -228,15 +228,21 @@ impl Master {
         div().w(u(LEVEL)).flex_none().child(content)
     }
 
-    /// What is rarely needed: whom a solo is for. Only the monitor mix has something here.
+    /// What can be done with the mix, as with its buttons. For the monitor mix also whom a solo is for.
     fn menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
         let master = this.read(cx);
+        let mute = PopupMenuItem::new("Mute").checked(master.state.config.muted);
+        let menu = menu
+            .item(does(this, PopupMenuItem::new("Effects"), |_, _, cx| {
+                cx.emit(OpenEffects);
+            }))
+            .item(does(this, mute, |this, _, cx| this.toggle_mute(cx)));
         if master.mix != MixId::Monitor {
             return menu;
         }
         let both = master.state.solo_scope == SoloScope::Both;
         let item = PopupMenuItem::new("Solo silences the stream, too").checked(both);
-        menu.item(does(this, item, move |this, _, cx| {
+        menu.separator().item(does(this, item, move |this, _, cx| {
             let scope = match both {
                 true => SoloScope::Monitor,
                 false => SoloScope::Both,
@@ -245,6 +251,7 @@ impl Master {
         }))
     }
 
+    /// Only the monitor mix has something that is not a button already.
     fn menu_button(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.mix != MixId::Monitor {
             return None;

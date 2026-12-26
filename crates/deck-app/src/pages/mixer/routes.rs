@@ -428,6 +428,22 @@ impl RoutesView {
             })
     }
 
+    fn set_enabled(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        let result = self.services.routes.set_enabled(id, Some(on));
+        self.change(result, cx);
+    }
+
+    fn toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
+        let result = self.services.routes.set_muted(id, None);
+        self.change(result, cx);
+    }
+
+    /// Whether the application is also heard where it plays without the route.
+    fn set_audible(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        let result = self.services.routes.set_audible(id, on);
+        self.change(result, cx);
+    }
+
     /// What can be done with a route.
     fn menu(this: &Entity<Self>, menu: PopupMenu, route: &AudioRoute, title: &str) -> PopupMenu {
         let id = || route.id.clone();
@@ -438,7 +454,7 @@ impl RoutesView {
             } => Some((app.label().to_owned(), *keep_microphone)),
             _ => None,
         };
-        let menu = match of_call {
+        let of_call = |menu: PopupMenu| match of_call {
             None => menu,
             Some((app, keeps)) => {
                 let id = id();
@@ -449,52 +465,75 @@ impl RoutesView {
                 }))
             }
         };
+        let (switched, is_on) = (id(), route.enabled);
+        let switch = PopupMenuItem::new(if is_on { "Turn off" } else { "Turn on" });
+        let (muted, mute) = (id(), PopupMenuItem::new("Mute").checked(route.muted));
+        let menu = menu
+            .item(does(this, switch, move |this, _, cx| {
+                this.set_enabled(&switched, !is_on, cx);
+            }))
+            .item(does(this, mute, move |this, _, cx| {
+                this.toggle_mute(&muted, cx);
+            }));
+        let menu = match &route.source {
+            RouteSource::App { app, .. } => {
+                let (id, is_audible) = (id(), route.keep_audible);
+                let title = format!("Hear {} where it usually plays", app.label());
+                let item = PopupMenuItem::new(title).checked(is_audible);
+                menu.item(does(this, item, move |this, _, cx| {
+                    this.set_audible(&id, !is_audible, cx);
+                }))
+            }
+            _ => menu,
+        };
+        let menu = menu.separator();
         let (is_mono, mono, removed) = (route.mono, id(), id());
         let (rename, named, edited) = (this.downgrade(), route.clone(), route.clone());
         let current = match route.name.is_empty() {
             true => title.to_owned(),
             false => route.name.clone(),
         };
-        menu.item(does(
-            this,
-            PopupMenuItem::new("Mono: the same on both sides").checked(is_mono),
-            move |this, _, cx| {
-                let result = this.services.routes.set_mono(&mono, !is_mono);
-                this.change(result, cx);
-            },
-        ))
-        .separator()
-        .item(
-            PopupMenuItem::new("Rename\u{2026}").on_click(move |_, window, cx| {
-                let (this, id) = (rename.clone(), named.id.clone());
-                ask_name(
-                    "Rename the route",
-                    "Shortcuts, the palette and radial menus call it that, too.",
-                    "Rename",
-                    current.clone(),
-                    window,
-                    cx,
-                    move |name, _, cx| {
-                        // Fails only while the window is being closed.
-                        let _ = this.update(cx, |this, cx| {
-                            let result = this.services.routes.rename(&id, &name);
-                            this.change(result, cx);
-                        });
-                    },
-                );
-            }),
-        )
-        .item(does(
-            this,
-            PopupMenuItem::new("Change source or destination\u{2026}"),
-            move |this, window, cx| this.open_editor(Some(edited.clone()), window, cx),
-        ))
-        .separator()
-        .item(does(
-            this,
-            PopupMenuItem::new("Remove"),
-            move |this, _, cx| this.remove(&removed, cx),
-        ))
+        of_call(menu)
+            .item(does(
+                this,
+                PopupMenuItem::new("Mono: the same on both sides").checked(is_mono),
+                move |this, _, cx| {
+                    let result = this.services.routes.set_mono(&mono, !is_mono);
+                    this.change(result, cx);
+                },
+            ))
+            .separator()
+            .item(
+                PopupMenuItem::new("Rename\u{2026}").on_click(move |_, window, cx| {
+                    let (this, id) = (rename.clone(), named.id.clone());
+                    ask_name(
+                        "Rename the route",
+                        "Shortcuts, the palette and radial menus call it that, too.",
+                        "Rename",
+                        current.clone(),
+                        window,
+                        cx,
+                        move |name, _, cx| {
+                            // Fails only while the window is being closed.
+                            let _ = this.update(cx, |this, cx| {
+                                let result = this.services.routes.rename(&id, &name);
+                                this.change(result, cx);
+                            });
+                        },
+                    );
+                }),
+            )
+            .item(does(
+                this,
+                PopupMenuItem::new("Change source or destination\u{2026}"),
+                move |this, window, cx| this.open_editor(Some(edited.clone()), window, cx),
+            ))
+            .separator()
+            .item(does(
+                this,
+                PopupMenuItem::new("Remove"),
+                move |this, _, cx| this.remove(&removed, cx),
+            ))
     }
 
     /// The buttons at the right end of a route.
@@ -517,8 +556,7 @@ impl RoutesView {
                 .on(route.muted)
                 .on_color(cx.tokens().danger)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let result = this.services.routes.set_muted(&id, None);
-                    this.change(result, cx);
+                    this.toggle_mute(&id, cx);
                 }))
         };
         let audible = match &route.source {
@@ -535,8 +573,7 @@ impl RoutesView {
                 let button = quiet(IconToggle::new("audible", icon, label))
                     .on(route.keep_audible)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let result = this.services.routes.set_audible(&id, keep);
-                        this.change(result, cx);
+                        this.set_audible(&id, keep, cx);
                     }));
                 Some(button)
             }
@@ -549,8 +586,7 @@ impl RoutesView {
                 .checked(route.enabled)
                 .accessibility_label(format!("Route {title}"))
                 .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                    let result = this.services.routes.set_enabled(&id, Some(*on));
-                    this.change(result, cx);
+                    this.set_enabled(&id, *on, cx);
                 }))
         };
         div()

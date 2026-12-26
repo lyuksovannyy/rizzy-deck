@@ -857,6 +857,9 @@ fn a_right_click_opens_what_can_be_done_with_a_route(cx: &mut TestAppContext) {
         found
     });
     let of_route = [
+        "Turn off",
+        "Mute",
+        "Hear Celeste where it usually plays",
         "Mono: the same on both sides",
         "Rename\u{2026}",
         "Change source or destination\u{2026}",
@@ -875,7 +878,26 @@ fn a_right_click_opens_what_can_be_done_with_a_route(cx: &mut TestAppContext) {
     assert_eq!(menus.items(cx), of_route);
     stage.press(cx, "escape");
 
-    menus.take(cx, ("route", 1_usize), of_route[0]);
+    // What the row has buttons for, twice, so that it is as before.
+    let state = || {
+        let route = stage.config().routes[1].clone();
+        (route.enabled, route.muted, route.keep_audible)
+    };
+    let before = state();
+    for (item, back, then) in [
+        ("Turn off", "Turn on", (!before.0, before.1, before.2)),
+        ("Mute", "Mute", (before.0, !before.1, before.2)),
+        (of_route[2], of_route[2], (before.0, before.1, !before.2)),
+    ] {
+        menus.take(cx, ("route", 1_usize), item);
+        assert_eq!(state(), then, "{item}");
+        menus.take(cx, ("route", 1_usize), back);
+        assert_eq!(state(), before, "{back}");
+    }
+    let first = &stage.config().routes[0];
+    assert!(first.enabled && !first.muted);
+
+    menus.take(cx, ("route", 1_usize), of_route[3]);
     let mono = || {
         stage
             .config()
@@ -885,7 +907,7 @@ fn a_right_click_opens_what_can_be_done_with_a_route(cx: &mut TestAppContext) {
             .collect::<Vec<_>>()
     };
     assert_eq!(mono(), [false, true]);
-    menus.take(cx, ("route", 1_usize), of_route[1]);
+    menus.take(cx, ("route", 1_usize), of_route[4]);
     stage.press(cx, "secondary-a");
     stage.type_and_take(cx, "Quiet");
     assert_eq!(stage.config().routes[1].name, "Quiet");
@@ -893,6 +915,6 @@ fn a_right_click_opens_what_can_be_done_with_a_route(cx: &mut TestAppContext) {
     assert_eq!(stage.config().routes.len(), 1);
     stage.click(cx, "undo-removal");
     assert_eq!(stage.config().routes.len(), 2);
-    menus.take(cx, ("route", 0_usize), of_route[2]);
+    menus.take(cx, ("route", 0_usize), of_route[5]);
     assert!(stage.editor(cx, |_| ()).is_some());
 }
