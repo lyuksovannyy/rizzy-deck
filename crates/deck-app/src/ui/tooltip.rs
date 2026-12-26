@@ -21,7 +21,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::{
     Action, AnyElement, AnyTooltip, AnyView, App, Context, DispatchPhase, ElementId, Global,
     HitboxBehavior, IntoElement, KeyContext, LongPressEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled as _, Task, TouchPhase, WeakEntity, Window, WindowId,
     canvas, div, px,
 };
@@ -36,6 +36,10 @@ pub const SHOW_DELAY: Duration = Duration::from_millis(300);
 /// How long after the last tooltip the next one still shows at once.
 pub const RUN_GAP: Duration = Duration::from_secs(1);
 
+/// The delay while a mouse button is held, as when a fader is dragged across the controls beside it.
+/// Nobody holds it for as long as this, and the Kit has no switch for its tooltips.
+const HELD_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How long a tooltip of the Kit stays when the pointer has left. Not zero: for a key press without a
 /// use the Kit begins to hide its tooltip and takes that back in the next frame, see [`unused_keys`].
 const KIT_LINGER: Duration = Duration::from_millis(40);
@@ -45,8 +49,8 @@ const ENTER_DURATION: Duration = Duration::from_millis(150);
 
 /// Gives the tooltips of every window that is opened from now on their timing.
 pub(crate) fn install(cx: &mut App) {
-    set_delay(SHOW_DELAY, cx);
-    Root::register_plugin::<Scrolls>(cx, |_, _| Scrolls);
+    Timing::follow(cx);
+    Root::register_plugin::<Watch>(cx, |_, _| Watch);
     cx.observe_new(|overlay: &mut TooltipOverlay, window, cx| {
         let Some(window) = window else {
             return;
@@ -66,32 +70,35 @@ pub(crate) fn install(cx: &mut App) {
     .detach();
 }
 
-/// Hides the tooltips, and lets the next one wait again.
+/// Hides the tooltips of a window, and lets the next one wait again.
 pub(crate) fn dismiss(window: &mut Window, cx: &mut App) {
-    set_delay(SHOW_DELAY, cx);
+    let id = window.window_handle().window_id();
     let timing = cx.default_global::<Timing>();
     timing.showing = None;
     timing.run = None;
-    let tips = std::mem::take(&mut timing.tips);
-    let overlay = timing.overlays.get(&window.window_handle().window_id());
-    if let Some(overlay) = overlay.and_then(WeakEntity::upgrade) {
-        overlay.update(cx, |overlay, cx| overlay.hide(cx));
-    }
-    for tip in tips.iter().filter_map(Weak::upgrade) {
-        Tip::dismiss(&tip, window);
+    let is_here = |tip: &mut (WindowId, Weak<_>)| tip.0 == id;
+    let tips: Vec<_> = timing.tips.extract_if(.., is_here).collect();
+    Timing::follow(cx);
+    hide_kit(window, cx);
+    for (_, tip) in tips {
+        if let Some(tip) = tip.upgrade() {
+            Tip::dismiss(&tip, window);
+        }
     }
 }
 
-fn set_delay(delay: Duration, cx: &mut App) {
-    TooltipDefaults::new()
-        .with_show_delay(delay)
-        .with_grace_period(KIT_LINGER)
-        .install(cx);
+/// Hides the tooltip of a control of the Kit in this window.
+fn hide_kit(window: &Window, cx: &mut App) {
+    let overlays = &cx.default_global::<Timing>().overlays;
+    let overlay = overlays.get(&window.window_handle().window_id());
+    if let Some(overlay) = overlay.and_then(WeakEntity::upgrade) {
+        overlay.update(cx, |overlay, cx| overlay.hide(cx));
+    }
 }
 
 /// Whether tooltips show at once.
 fn is_run(cx: &App) -> bool {
-    TooltipDefaults::global(cx).show_delay().is_zero()
+    (cx.try_global::<Timing>()).is_some_and(|timing| timing.run.is_some())
 }
 
 /// Kept for as long as a tooltip shows, also by a window that closes with it.
@@ -101,11 +108,13 @@ type Showing = flume::Sender<()>;
 struct Timing {
     /// What the tooltips that show now hold.
     showing: Option<flume::WeakSender<()>>,
-    /// Ends the run when they have been gone for long enough.
+    /// The run. Ends it when they have been gone for long enough.
     run: Option<Task<()>>,
+    /// Whether a mouse button is held.
+    is_held: bool,
     overlays: HashMap<WindowId, WeakEntity<TooltipOverlay>>,
-    /// The other tooltips that show or are about to.
-    tips: Vec<Weak<RefCell<Tip>>>,
+    /// The other tooltips that show or are about to, and where.
+    tips: Vec<(WindowId, Weak<RefCell<Tip>>)>,
 }
 
 impl Global for Timing {}
@@ -119,24 +128,49 @@ impl Timing {
         }
         let (showing, gone) = flume::bounded::<()>(1);
         timing.showing = Some(showing.downgrade());
-        set_delay(Duration::ZERO, cx);
         let run = cx.spawn(async move |cx| {
             // Nothing is ever sent: this ends with the last of the senders.
             let _ = gone.recv_async().await;
             cx.background_executor().timer(RUN_GAP).await;
-            cx.update(|cx| set_delay(SHOW_DELAY, cx));
+            cx.update(|cx| {
+                cx.default_global::<Self>().run = None;
+                Self::follow(cx);
+            });
         });
         cx.default_global::<Self>().run = Some(run);
+        Self::follow(cx);
         showing
     }
 
-    fn watch(tip: &SharedTip, cx: &mut App) {
+    /// Tells the Kit how long its tooltips wait from now on.
+    fn follow(cx: &mut App) {
+        let timing = cx.default_global::<Self>();
+        let delay = match (timing.is_held, timing.run.is_some()) {
+            (true, _) => HELD_DELAY,
+            (false, true) => Duration::ZERO,
+            (false, false) => SHOW_DELAY,
+        };
+        TooltipDefaults::new()
+            .with_show_delay(delay)
+            .with_grace_period(KIT_LINGER)
+            .install(cx);
+    }
+
+    /// Notes whether a mouse button is held.
+    fn hold(is_held: bool, cx: &mut App) {
+        let timing = cx.default_global::<Self>();
+        if std::mem::replace(&mut timing.is_held, is_held) != is_held {
+            Self::follow(cx);
+        }
+    }
+
+    fn watch(tip: &SharedTip, window: &Window, cx: &mut App) {
         let tips = &mut cx.default_global::<Self>().tips;
-        tips.retain(|other| {
+        tips.retain(|(_, other)| {
             (other.upgrade())
                 .is_some_and(|other| !Rc::ptr_eq(&other, tip) && other.borrow().is_on())
         });
-        tips.push(Rc::downgrade(tip));
+        tips.push((window.window_handle().window_id(), Rc::downgrade(tip)));
     }
 }
 
@@ -168,16 +202,17 @@ fn kit_look(
     }
 }
 
-/// Hides the tooltips of a window when something scrolls: what is under the pointer moves away.
-struct Scrolls;
+/// Hides the tooltips of a window when something scrolls, as what is under the pointer moves away, and
+/// keeps those of the Kit's controls away while a mouse button is held.
+struct Watch;
 
-impl RootPlugin for Scrolls {
+impl RootPlugin for Watch {
     fn has_open_layers(&self, _: &App) -> bool {
         false
     }
 }
 
-impl Render for Scrolls {
+impl Render for Watch {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         canvas(
             |_, _, _| {},
@@ -185,6 +220,24 @@ impl Render for Scrolls {
                 window.on_mouse_event(|_: &ScrollEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         dismiss(window, cx);
+                    }
+                });
+                // Before the controls hear of it.
+                window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        Timing::hold(true, cx);
+                        hide_kit(window, cx);
+                    }
+                });
+                window.on_mouse_event(|event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        // Also after a release that no window heard of.
+                        Timing::hold(event.pressed_button.is_some(), cx);
+                    }
+                });
+                window.on_mouse_event(|_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        Timing::hold(false, cx);
                     }
                 });
             },
@@ -414,7 +467,7 @@ impl Tip {
         if this.borrow().is_on() || this.borrow().is_dismissed {
             return;
         }
-        Timing::watch(this, cx);
+        Timing::watch(this, window, cx);
         if is_run(cx) {
             return Self::show(this, &**build, window, cx);
         }
@@ -498,6 +551,12 @@ mod tests {
                 .size_full()
                 .track_focus(&self.0)
                 .on_action(|_: &Act, _, _| {})
+                // A view that reads its keys itself.
+                .on_key_down(|event, _, cx| {
+                    if event.keystroke.key == "k" {
+                        cx.stop_propagation();
+                    }
+                })
                 .children(steady)
                 .children(kit)
         }
@@ -708,7 +767,7 @@ mod tests {
                 ..Default::default()
             }));
             assert_eq!(hand.shown(), NONE);
-            hand.send(PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+            hand.send(PlatformInput::MouseUp(MouseUpEvent {
                 position,
                 button: MouseButton::Left,
                 click_count: 1,
@@ -729,11 +788,76 @@ mod tests {
         }
     }
 
+    /// As when a fader is moved across the buttons beside it.
+    #[gpui_kit::test]
+    fn nothing_shows_while_a_button_is_held(cx: &mut TestAppContext) {
+        let mut hand = Hand::new(cx);
+        for first in [STEADY, KIT] {
+            hand.begin(first);
+            let position = point(px(30.0), px(350.0));
+            hand.leave();
+            hand.send(PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }));
+            assert_eq!(hand.shown(), NONE);
+            for index in ALL {
+                hand.send(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(index as f32 * STEP + 30.0), px(TOP + 10.0)),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }));
+                assert_eq!(hand.shown(), NONE, "{index}");
+            }
+            hand.wait(SHOW_DELAY);
+            assert_eq!(hand.shown(), NONE);
+            hand.send(PlatformInput::MouseUp(MouseUpEvent {
+                position: point(px(KIT_TOO as f32 * STEP + 30.0), px(TOP + 10.0)),
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }));
+            // The run goes on.
+            for index in [KIT, STEADY] {
+                hand.hover(index);
+                hand.wait(KIT_LINGER);
+                assert_eq!(hand.shown(), [index]);
+            }
+        }
+    }
+
+    /// A key in one window is about the tooltips there.
+    #[gpui_kit::test]
+    fn a_key_in_another_window_leaves_a_tooltip_alone(cx: &mut TestAppContext) {
+        let mut hand = Hand::new(cx);
+        let first = hand.window;
+        let second = Hand::open(hand.cx);
+        for index in [STEADY, KIT] {
+            hand.window = first;
+            hand.begin(index);
+            hand.window = second;
+            hand.press_key("ctrl-j");
+            hand.window = first;
+            assert_eq!(hand.shown(), [index]);
+            // Its own window still knows it.
+            hand.press_key("ctrl-j");
+            assert_eq!(hand.shown(), NONE, "{index}");
+        }
+    }
+
     #[gpui_kit::test]
     fn a_scroll_and_a_key_with_a_use_end_a_run(cx: &mut TestAppContext) {
         let mut hand = Hand::new(cx);
         for index in [STEADY, KIT] {
-            for key in [None, Some("ctrl-j"), Some("f8"), Some("tab")] {
+            for key in [
+                None,
+                Some("ctrl-j"),
+                Some("ctrl-k"),
+                Some("f8"),
+                Some("tab"),
+            ] {
                 hand.begin(index);
                 match key {
                     Some(key) => hand.press_key(key),
@@ -745,14 +869,16 @@ mod tests {
                 assert_eq!(hand.shown(), NONE, "{index} {key:?}");
                 hand.assert_waits(index + 1);
             }
-            // This one is of no use to anybody.
-            hand.begin(index);
-            hand.press_key("f9");
-            assert_eq!(hand.shown(), [index]);
-            hand.wait(KIT_LINGER * 2);
-            assert_eq!(hand.shown(), [index]);
-            hand.hover(index + 1);
-            assert_eq!(hand.shown(), [index + 1]);
+            // These are of no use to anybody.
+            for key in ["f9", "ctrl-l"] {
+                hand.begin(index);
+                hand.press_key(key);
+                assert_eq!(hand.shown(), [index], "{key}");
+                hand.wait(KIT_LINGER * 2);
+                assert_eq!(hand.shown(), [index], "{key}");
+                hand.hover(index + 1);
+                assert_eq!(hand.shown(), [index + 1], "{key}");
+            }
         }
     }
 

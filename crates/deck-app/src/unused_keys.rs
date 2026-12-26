@@ -33,12 +33,15 @@ pub(crate) fn install(cx: &mut App) {
     Root::register_plugin::<InputMode>(cx, |_, _| InputMode::default());
     // The first to hear of a key press.
     cx.intercept_keystrokes(|_, window, cx| {
-        if let Some(mode) = mode(window, cx) {
+        let mode = mode(window, cx);
+        if let Some(mode) = &mode {
             mode.key_pressed(window);
         }
         // When everybody was asked.
-        window.defer(cx, |window, cx| {
-            if is_used_with_keyboard(window, cx) {
+        window.defer(cx, move |window, cx| {
+            // With Ctrl or Cmd, the window is not used with the keyboard for GPUI.
+            let was_taken = mode.is_some_and(|mode| mode.is_open.replace(false));
+            if was_taken || is_used_with_keyboard(window, cx) {
                 tooltip::dismiss(window, cx);
             }
         });
@@ -46,11 +49,14 @@ pub(crate) fn install(cx: &mut App) {
     .detach();
     // Hears of a key press only when no key binding and no view took it.
     cx.observe_keystrokes(|event, window, cx| {
-        if event.action.is_none() && !is_for_the_focus(&event.keystroke) {
+        if event.action.is_some() {
+            return;
+        }
+        if let Some(mode) = mode(window, cx) {
+            mode.is_open.set(false);
+        }
+        if !is_for_the_focus(&event.keystroke) {
             undo_reaction(window, cx);
-        } else if event.action.is_some() {
-            // With Ctrl or Cmd, the window is not used with the keyboard for GPUI.
-            tooltip::dismiss(window, cx);
         }
     })
     .detach();
@@ -91,9 +97,13 @@ pub(crate) fn is_used_with_keyboard(window: &Window, cx: &App) -> bool {
 /// Makes the window look as it did before the key press that is being handled.
 /// The press goes on afterwards, unless the caller stops it.
 pub(crate) fn undo_reaction(window: &mut Window, cx: &mut App) {
-    let Some(mode) = mode(window, cx).filter(|mode| mode.is_reaction.replace(false)) else {
+    let Some(mode) = mode(window, cx) else {
         return;
     };
+    mode.is_open.set(false);
+    if !mode.is_reaction.replace(false) {
+        return;
+    }
     let here = PlatformInput::MouseMove(MouseMoveEvent {
         position: window.mouse_position(),
         pressed_button: mode.button.get(),
@@ -121,6 +131,8 @@ struct InputMode {
     was_keyboard: Rc<Cell<bool>>,
     /// Whether the key press that is being handled changed it.
     is_reaction: Rc<Cell<bool>>,
+    /// Whether nobody has said yet that the key press that is being handled is of no use.
+    is_open: Rc<Cell<bool>>,
     /// The mouse button that is held.
     button: Rc<Cell<Option<MouseButton>>>,
     /// Whether the mouse event on its way is the one of [`undo_reaction`].
@@ -129,6 +141,7 @@ struct InputMode {
 
 impl InputMode {
     fn key_pressed(&self, window: &mut Window) {
+        self.is_open.set(true);
         let is_keyboard = window.last_input_was_keyboard();
         let was_keyboard = self.was_keyboard.replace(is_keyboard);
         let is_reaction = is_keyboard && !was_keyboard;
