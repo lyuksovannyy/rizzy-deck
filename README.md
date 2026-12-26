@@ -55,14 +55,14 @@ it on those systems yet.** [Status](#status) has the details.
 |---|---|---|---|
 | Palette, calculator, application search | Works | Not run | Not run |
 | Emoji picker: the window, finding, copying | Partly: the window works in a nested KDE session (Wayland) [6]; keys and copying are tested without a display | Not run | Not run |
-| Emoji picker: pasting into the app you were in | Partly: tested with a pretended keyboard and clipboard; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
+| Emoji picker: pasting into the app you were in | Partly: the paste itself works on KDE (Wayland), run once into Kate with an emoji and a styled text; picking in the window with Enter is tested with a pretended keyboard only; needs access to `/dev/uinput`, else it copies | Not run | Not run, needs Accessibility |
 | Keyboard shortcuts | Works on KDE (Wayland) [1] | Not run | Not run |
 | Mouse buttons as shortcuts | Works, needs the `input` group | Not run | Not run, needs Input Monitoring |
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
 | Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
-| Clipboard history: pasting into the app in front | Partly: tested over a pretended keyboard, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
+| Clipboard history: pasting into the app in front | Works on KDE (Wayland), run once into Kate through the command, with Copy, Paste and Copy and paste; needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundboard | Works on PipeWire | Not run | Not run |
 | Being the system microphone: calls hear effects and sounds with nothing to choose [5] | Works on PipeWire, tested in a session of its own | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
