@@ -5,6 +5,8 @@
 //!
 //! - [`model`] and [`library`]: menus, pages and items, their file and the operations of an editor.
 //! - [`geometry`]: where the slots are, and which one the pointer means.
+//! - [`cursor`]: the shape that shows what is pointed at, and how it moves.
+//! - [`clip`]: what that shape covers, for texts that need another color on it.
 //! - [`session`]: one opened menu as a state machine, without a clock or a device.
 //! - [`capture`]: takes the pointer from the application underneath while a menu is open.
 //! - [`controller`]: ties those together, and never forgets to give the pointer back.
@@ -21,7 +23,9 @@
 #![warn(missing_docs)]
 
 pub mod capture;
+pub mod clip;
 pub mod controller;
+pub mod cursor;
 pub mod geometry;
 pub mod library;
 pub mod model;
@@ -33,6 +37,7 @@ pub use capture::{
     CaptureError, CaptureLevel, CaptureOptions, CaptureReport, PointerCapture, PointerEvent,
 };
 pub use controller::RadialController;
+pub use cursor::Cursor;
 pub use geometry::{Point, Rect, Ring, SlotLayout};
 pub use library::{EditError, ItemPlace, LibraryChange, LibraryError, RadialLibrary, RadialStore};
 pub use model::{

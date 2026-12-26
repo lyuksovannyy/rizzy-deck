@@ -22,18 +22,19 @@ use choices::Action;
 use deck_core::color::Rgb;
 use deck_core::command::Invocation;
 use deck_core::serde_json::{self, Value};
+use deck_radial::cursor::Shape;
 use deck_radial::{
-    Appearance, EditError, Icon, ItemId, LibraryChange, MAX_SLOTS, MenuId, PageId, RadialItem,
-    RadialLibrary, RadialMenu, RadialPage as MenuPage, Slots,
+    Appearance, Cursor, EditError, Icon, ItemId, LibraryChange, MAX_SLOTS, MenuId, PageId, Point,
+    RadialItem, RadialLibrary, RadialMenu, RadialPage as MenuPage, Slots,
 };
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long typing must pause before a text is saved. Enter and leaving the field do it at once.
 const TYPING_PAUSE: Duration = Duration::from_millis(400);
@@ -77,7 +78,7 @@ impl Global for LastPlace {}
 
 /// What is where on the page. The ring and what is beside it move when this changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Shape {
+struct Arrangement {
     is_open: bool,
     panel: Panel,
     is_sheet: bool,
@@ -135,6 +136,12 @@ pub struct RadialPage {
     /// The middle of the ring is selected, and no slot.
     is_center: bool,
     hovered: Option<usize>,
+    /// Where the mouse is on the ring, from its middle.
+    pointer: Option<Point>,
+    /// The highlight, on its way to what is pointed at or selected.
+    cursor: RefCell<Option<Cursor>>,
+    /// The texts on the ring.
+    face: RefCell<Option<Arc<ring::Face>>>,
     /// The slot that the mouse went down on, for a drag that starts there.
     pressed: Rc<Cell<Option<usize>>>,
     /// Where the ring is in the window.
@@ -178,7 +185,7 @@ pub struct RadialPage {
     wants_row: Rc<Cell<bool>>,
     /// How the page was at the first click. The second of a double click is not for something that
     /// has come there since.
-    clicked: Shape,
+    clicked: Arrangement,
     menus_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     stage_scroll: ScrollHandle,
@@ -296,6 +303,9 @@ impl Page for RadialPage {
             slot: None,
             is_center: false,
             hovered: None,
+            pointer: None,
+            cursor: RefCell::default(),
+            face: RefCell::default(),
             pressed: Rc::default(),
             ring_bounds: Rc::default(),
             panel: Panel::Closed,
@@ -319,7 +329,7 @@ impl Page for RadialPage {
             settings_focus: cx.focus_handle(),
             wants_list: false,
             wants_row: Rc::default(),
-            clicked: Shape {
+            clicked: Arrangement {
                 is_open: false,
                 panel: Panel::Closed,
                 is_sheet: false,
@@ -447,12 +457,18 @@ impl RadialPage {
         self.is_open
     }
 
-    fn shape(&self) -> Shape {
-        Shape {
+    fn arrangement(&self) -> Arrangement {
+        Arrangement {
             is_open: self.is_open,
             panel: self.panel,
             is_sheet: self.is_sheet,
         }
+    }
+
+    /// The moving highlight of the ring at this time, if there is one to see.
+    pub fn highlight(&self, now: Instant) -> Option<Shape> {
+        let cursor = self.cursor.borrow();
+        cursor.as_ref()?.frame(now).shapes().next().copied()
     }
 
     /// What the panel shows.
@@ -531,7 +547,7 @@ impl RadialPage {
             self.select_menu(id, cx);
         }
         self.is_open = true;
-        self.settings_scroll.set_offset(Point::default());
+        self.settings_scroll.set_offset(gpui_kit::Point::default());
         self.settings_focus.focus(window, cx);
         self.reveal_settings(window, cx);
         cx.notify();
@@ -660,7 +676,7 @@ impl RadialPage {
         self.flush(cx);
         self.panel = panel;
         self.is_sheet = panel != Panel::Closed;
-        self.panel_scroll.set_offset(Point::default());
+        self.panel_scroll.set_offset(gpui_kit::Point::default());
         if matches!(panel, Panel::Actions | Panel::Icons) {
             let placeholder = match panel {
                 Panel::Icons => "Search icons\u{2026}",

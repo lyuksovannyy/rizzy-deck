@@ -1,7 +1,7 @@
 //! How the page looks.
 
 use super::choices;
-use super::ring::{self, Look, Motion, Part, symbol};
+use super::ring::{self, Face, Look, Motion, Part, symbol};
 use super::{
     COLUMNS, Colored, Field, Panel, RadialPage, arguments_form, next_choice, page_name, size_of,
 };
@@ -17,6 +17,7 @@ use crate::ui::{
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
 use deck_core::settings::Appearance as Looks;
+use deck_radial::cursor::{Aim as Pointed, Feel};
 use deck_radial::{
     Activation, Appearance, Icon, MAX_SLOTS, OpenAt, PageId, Paging, RadialItem, RadialMenu,
     RadialSettings,
@@ -110,10 +111,19 @@ struct Aim {
 }
 
 impl Aim {
-    fn part(&self, at: gpui_kit::Point<Pixels>) -> Option<Part> {
+    /// From the middle of the ring.
+    fn offset(&self, at: gpui_kit::Point<Pixels>) -> deck_radial::Point {
         let from = at - self.bounds.get().center();
-        let offset = deck_radial::Point::new(from.x.into(), from.y.into());
-        ring::part_at(&self.appearance, self.slots, offset)
+        deck_radial::Point::new(from.x.into(), from.y.into())
+    }
+
+    fn part(&self, at: gpui_kit::Point<Pixels>) -> Option<Part> {
+        ring::part_at(&self.appearance, self.slots, self.offset(at))
+    }
+
+    /// Where the pointer is on the ring, if it is on it.
+    fn pointer(&self, at: gpui_kit::Point<Pixels>) -> Option<deck_radial::Point> {
+        self.part(at).map(|_| self.offset(at))
     }
 
     fn slot(&self, at: gpui_kit::Point<Pixels>) -> Option<usize> {
@@ -551,7 +561,7 @@ impl RadialPage {
         Arc::new(plain.prepare(&menu, settings.get::<Looks>().ui_scale))
     }
 
-    fn stage(&self, menu: &RadialMenu, cx: &mut Context<Self>) -> Div {
+    fn stage(&self, menu: &RadialMenu, window: &Window, cx: &mut Context<Self>) -> Div {
         let shown = self.shown_menu(menu, cx);
         let index = (self.page.as_ref())
             .and_then(|page| menu.page_index(page))
@@ -561,7 +571,7 @@ impl RadialPage {
             .flex_col()
             .items_center()
             .gap(u(16.0))
-            .child(self.picture(shown, index, cx))
+            .child(self.picture(shown, index, window, cx))
             .child(
                 div()
                     .flex()
@@ -579,22 +589,53 @@ impl RadialPage {
         &self,
         shown: Arc<RadialMenu>,
         index: usize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let appearance = shown.appearance;
         let page = &shown.pages[index];
         let slots = page.slots.len();
         // A slot that an item is held over is marked like the selected one.
-        let target = self.hovered.filter(|_| cx.has_active_drag());
-        let look = Look {
-            page: index,
-            highlighted: self.slot.filter(|_| target.is_none()),
-            selected: target.or(self.slot.filter(|_| self.item().is_none())),
+        let is_dragging = cx.has_active_drag();
+        let target = self.hovered.filter(|_| is_dragging);
+        // The highlight is under the mouse, as in an open menu. Without a mouse it is on what is
+        // selected, which has an outline otherwise.
+        let is_usable = |slot: &usize| page.slots.get(*slot).is_some_and(|item| item.enabled);
+        let highlighted = if is_dragging {
+            None
+        } else if self.pointer.is_some() {
+            self.hovered.filter(is_usable)
+        } else {
+            // The highlight of an open menu is never on what cannot be picked.
+            self.slot.filter(is_usable)
+        };
+        let pointed = Pointed {
+            slot: highlighted,
+            pointer: self.pointer.filter(|_| !is_dragging),
+            is_blocked: self.hovered.is_some_and(|slot| !is_usable(&slot)),
+        };
+        let settings = Services::global(cx).settings.get::<RadialSettings>();
+        let feel = Feel {
+            shows_dot: settings.show_cursor,
+            reduce_motion: cx.reduce_motion(),
+        };
+        let shapes = ring::follow(
+            &mut self.cursor.borrow_mut(),
+            ring::stage(&appearance, page, cx),
+            pointed,
+            feel,
+            window,
+            cx,
+        );
+        let face = Face::of(&mut self.face.borrow_mut(), &shown, index, cx);
+        let look = face.map(|face| Look {
+            face,
+            highlighted,
+            selected: target.or(self.slot.filter(|_| self.slot != highlighted)),
             hovered: self.hovered,
             is_center_selected: self.is_center,
             is_editor: true,
-            menu: shown.clone(),
-        };
+        });
         let gap = RING_GAP * appearance.item_size / Appearance::default().item_size;
         let half = ring::disc(&appearance) + gap;
         let accent = cx.tokens().accent;
@@ -662,16 +703,18 @@ impl RadialPage {
                 this.ring_key(event, slots, window, cx);
             }))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                this.hover(on_move.slot(event.position), cx);
+                let at = event.position;
+                this.hover(on_move.slot(at), on_move.pointer(at), cx);
             }))
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<DraggedItem>, _, cx| {
-                    this.hover(on_drag.slot(event.event.position), cx);
+                    let at = event.event.position;
+                    this.hover(on_drag.slot(at), on_drag.pointer(at), cx);
                 }),
             )
             .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
                 if !is_over {
-                    this.hover(None, cx);
+                    this.hover(None, None, cx);
                 }
             }))
             .on_mouse_down(MouseButton::Left, move |event, _, _| {
@@ -703,22 +746,29 @@ impl RadialPage {
                     this.drop_on_slot(&item.id, slot, cx);
                 }
             }))
-            .child({
+            .children(look.map(|look| {
                 // With its shadow the ring is larger than what is laid out.
                 let out = px((ring::reach(&appearance) - half + 1.0) as f32);
                 div().absolute().left(-out).top(-out).child(ring::ring(
                     &look,
                     Motion::default(),
+                    shapes,
                     cx,
                 ))
-            })
+            }))
             .children(options)
             .reveal_on_tab()
     }
 
-    fn hover(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
-        if self.hovered != slot {
+    fn hover(
+        &mut self,
+        slot: Option<usize>,
+        pointer: Option<deck_radial::Point>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hovered != slot || self.pointer != pointer {
             self.hovered = slot;
+            self.pointer = pointer;
             cx.notify();
         }
     }
@@ -777,6 +827,8 @@ impl RadialPage {
                 self.flush(cx);
                 self.slot = Some(slot);
                 self.is_center = false;
+                // The highlight shows what the keys do until the mouse moves again.
+                self.hover(None, None, cx);
                 // An empty slot only asks what to do on Enter, so that the arrows can pass it.
                 self.panel = Panel::Item;
                 self.is_stale = true;
@@ -941,7 +993,7 @@ impl RadialPage {
                     } else {
                         this.select_page(&id, cx);
                         // The pages stay where they are, so the second click is for this one.
-                        this.clicked = this.shape();
+                        this.clicked = this.arrangement();
                     }
                 }))
                 .drag_over::<DraggedItem>(move |style, _, _, _| style.bg(fill).border_color(edge))
@@ -1936,8 +1988,8 @@ impl Render for RadialPage {
             .size_full()
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 if event.click_count < 2 {
-                    this.clicked = this.shape();
-                } else if this.clicked != this.shape() {
+                    this.clicked = this.arrangement();
+                } else if this.clicked != this.arrangement() {
                     // The first click moved something else under the pointer.
                     cx.stop_propagation();
                 }
@@ -1971,7 +2023,7 @@ impl Render for RadialPage {
             .flex_col()
             .gap(u(16.0))
             .p(u(MARGIN));
-        let ring = self.stage(&menu, cx);
+        let ring = self.stage(&menu, window, cx);
         let with_undo = |stage: AnyElement, bar: Option<UndoBar>| {
             div()
                 .relative()
