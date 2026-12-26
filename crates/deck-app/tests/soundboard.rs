@@ -1673,7 +1673,15 @@ fn a_right_click_selects_the_pad_that_it_is_about(cx: &mut TestAppContext) {
     let mut test = Test::with(cx, &["Applause", "Drum", "Horn"]);
     let menus = Menus(test.window);
     let pads = ["Applause", "Drum", "Horn"].map(|name| test.pad_of(name));
-    let of_pad = ["Play", "Edit", "Duplicate", "Delete"];
+    let of_pad = [
+        "Play",
+        "Edit",
+        "Rename",
+        "Duplicate",
+        "Move left",
+        "Move right",
+        "Delete",
+    ];
     menus.check(test.cx, pads[1].clone(), &of_pad);
     menus.check_keys(test.cx, &of_pad);
     // It is selected.
@@ -1687,9 +1695,27 @@ fn a_right_click_selects_the_pad_that_it_is_about(cx: &mut TestAppContext) {
     assert_eq!(menus.items(test.cx)[0], "Stop");
     menus.choose(test.cx, "Stop");
     test.wait("silence", |pad| pad.player().voices().is_empty());
+    menus.take(test.cx, pads[0].clone(), "Move right");
+    test.wait_for_names(&["Drum", "Applause", "Horn"]);
+    menus.take(test.cx, pads[2].clone(), "Move left");
+    test.wait_for_names(&["Drum", "Horn", "Applause"]);
+    // The last one goes no further.
+    menus.right_click(test.cx, pads[0].clone());
+    menus.choose(test.cx, "Move right");
+    test.press(&["escape"]);
+    test.wait_for_names(&["Drum", "Horn", "Applause"]);
+
     menus.take(test.cx, pads[0].clone(), "Edit");
     test.wait_for_page("the panel", |page| page.details().is_some());
     assert_eq!(test.edited(), "Applause");
+    test.press(&["escape"]);
+    menus.take(test.cx, pads[1].clone(), "Rename");
+    test.wait_for_page("the panel", |page| page.details().is_some());
+    // The name has the keyboard.
+    test.press(&["secondary-a"]);
+    test.type_text("Snare");
+    test.press(&["enter"]);
+    test.wait_for_names(&["Snare", "Horn", "Applause"]);
 }
 
 #[gpui_kit::test]
