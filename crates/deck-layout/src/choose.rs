@@ -77,11 +77,12 @@ pub(crate) struct Limits {
     pub(crate) short_quality: f32,
 }
 
-/// `lead` is measured: see `measure.rs`.
+/// `lead` is measured, see `measure.rs`: below 2 more texts are changed to a wrong one, above it hardly
+/// fewer are, but fewer are fixed. No limit from 0 to 5 changed a text that was right.
 pub(crate) const LIMITS: Limits = Limits {
     margin: 4.0,
     same_script: 12.0,
-    lead: 3.0,
+    lead: 2.0,
     quality: -5.0,
     short_quality: -3.5,
 };
