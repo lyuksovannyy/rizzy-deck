@@ -867,6 +867,28 @@ fn search_finds_settings_of_every_section(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn search_finds_how_sound_is_recorded(cx: &mut TestAppContext) {
+    setup(cx);
+    let page = pages::find("settings").unwrap();
+    let (_view, window) = open(cx, |window, cx| MainWindow::new(page, window, cx));
+    for (text, setting) in [
+        ("sound in videos", "recorder.audio_codec"),
+        ("sound files", "recorder.audio_files"),
+        ("bitrate of sound", "recorder.audio_bitrate"),
+        ("sample rate", "recorder.audio_rate"),
+        ("bit depth in videos", "recorder.audio_bits"),
+        ("bit depth of sound files", "recorder.audio_file_bits"),
+    ] {
+        press(cx, window, &[mod_key!("f"), mod_key!("a")]);
+        type_text(cx, window, text);
+        act(cx, window, |window, _| {
+            let row = format!("setting-{setting}");
+            assert!(window.try_find(row).is_some(), "{text}");
+        });
+    }
+}
+
 fn palette_settings(services: &Services) -> deck_palette::PaletteSettings {
     services.settings.get()
 }

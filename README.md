@@ -44,6 +44,8 @@ it on those systems yet.** [Status](#status) has the details.
 - **Recorder**: scenes of displays, windows, cameras and images. It records the scene, each
   source in a file of its own, or both. Split mode needs no scene: every display, window, camera and sound
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
+  Videos are MKV or MP4, in H.264, HEVC or AV1, with sound in AAC, Opus or FLAC. Files with only sound are FLAC,
+  WAV, MP3, M4A or Opus (`.ogg` or `.opus`). The bitrate, the bit depth and the sample rate can be chosen.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
@@ -141,7 +143,7 @@ rest keeps working.
 | Starting at all | the libraries of PipeWire, ALSA, xkbcommon (with its X11 part) and xcb, and a graphics driver with Vulkan or OpenGL |
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
-| Recording | `ffmpeg` 5.1 or later in the `PATH` |
+| Recording | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |

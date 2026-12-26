@@ -2,7 +2,7 @@
 
 use crate::commands::Bindings;
 use crate::disk;
-use crate::encoder::{Encoder, EncoderCatalog, VideoCodec};
+use crate::encoder::{AudioSupport, Encoder, EncoderCatalog, VideoCodec};
 use crate::error::RecorderError;
 use crate::events::{Events, Phase, RecorderEvent, RecorderState, ReplayState, TrackState};
 use crate::feed::Feed;
@@ -125,6 +125,7 @@ enum Request {
     Matched(Vec<IsoSource>),
     SaveScenes,
     Encoders(VideoCodec, ReplyTo<Vec<Encoder>>),
+    AudioSupport(ReplyTo<AudioSupport>),
     /// The thread with this number has done its work.
     Finished(u64),
     #[cfg(test)]
@@ -505,6 +506,12 @@ impl RecorderHandle {
         self.ask(|reply| Request::Encoders(codec, reply))
     }
 
+    /// Which kinds of sound the ffmpeg in use can make. A recording uses another one in place of what
+    /// it cannot: see [`AudioSupport::codec`] and [`AudioSupport::format`].
+    pub fn audio_support(&self) -> Reply<AudioSupport> {
+        self.ask(Request::AudioSupport)
+    }
+
     /// The settings in use.
     pub fn settings(&self) -> RecorderSettings {
         self.shared.settings.lock().clone()
@@ -878,6 +885,15 @@ impl Control {
                     .name("deck-encoders".into())
                     .spawn(find);
             }
+            Request::AudioSupport(reply) => {
+                let catalog = self.catalog();
+                let find = move || {
+                    let _ = reply.send(catalog.and_then(|catalog| catalog.audio()));
+                };
+                let _ = thread::Builder::new()
+                    .name("deck-encoders".into())
+                    .spawn(find);
+            }
             #[cfg(test)]
             Request::Try(run) => run(self),
             Request::Finished(number) => {
@@ -983,11 +999,18 @@ impl Control {
         sources: bool,
     ) -> Result<SessionPlan, RecorderError> {
         let mode = self.setup.mode;
+        let catalog = self.catalog()?;
+        let support = catalog.audio().unwrap_or_else(|error| {
+            // The recording may work all the same.
+            log::warn!("cannot tell which sound ffmpeg can make: {error}");
+            AudioSupport::default()
+        });
         Ok(SessionPlan {
             mode,
             destination,
-            settings: self.settings.clone(),
-            catalog: self.catalog()?,
+            settings: self.settings.adapted_to(&support),
+            lossless: support.lossless(),
+            catalog,
             hub: self.hub.clone(),
             events: self.shared.events.clone(),
             call: self.call.clone(),
@@ -1491,6 +1514,7 @@ fn concerns_replay(old: &RecorderSettings, new: &RecorderSettings) -> bool {
                 s.quality,
                 s.audio_codec,
                 s.audio_bitrate,
+                (s.audio_bits, s.audio_file_bits, s.audio_rate),
             ),
             (s.replay_storage, s.replay_sources, s.record_program),
             (s.audio_files, s.container, s.source_fps),

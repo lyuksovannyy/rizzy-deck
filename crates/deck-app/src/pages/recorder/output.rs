@@ -18,8 +18,8 @@ use deck_capture::{CaptureError, PickTarget};
 use deck_core::media::SourceKind;
 use deck_palette::open::Opener;
 use deck_recorder::{
-    CallRule, Container, Encoder, EncoderPreference, IsoMedia, IsoSource, Quality, ReplayStorage,
-    SceneId, SourceSpec, VideoCodec,
+    AudioSupport, CallRule, Container, Encoder, EncoderPreference, IsoMedia, IsoSource, Quality,
+    ReplayStorage, SceneId, SourceSpec, VideoCodec,
 };
 use deck_sunbird::protocol::parse_source_id;
 use deck_vcam::{Availability, BackendInfo, BackendKind, Setup};
@@ -42,6 +42,9 @@ pub struct OutputPanel {
     /// The encoders that work, by codec, as soon as they were tried.
     encoders: HashMap<VideoCodec, Result<Vec<Encoder>, String>>,
     is_trying: Option<VideoCodec>,
+    /// Which kinds of sound ffmpeg can make, as soon as that is known.
+    pub(super) sounds: Option<AudioSupport>,
+    pub(super) is_asking_sounds: bool,
     cameras: Vec<BackendInfo>,
     /// The virtual camera is being turned on or off.
     is_switching: bool,
@@ -141,6 +144,8 @@ impl OutputPanel {
         Self {
             encoders: HashMap::new(),
             is_trying: None,
+            sounds: None,
+            is_asking_sounds: false,
             cameras: Vec::new(),
             is_registering: false,
             is_switching: false,
@@ -188,8 +193,9 @@ impl RecorderPage {
                         "If it was installed a moment ago, restart Rizzy Deck.",
                     );
                 } else {
-                    this.output.encoders.clear();
+                    this.forget_ffmpeg();
                     this.look_for_encoders(cx);
+                    this.look_for_sounds(cx);
                 }
             });
         })
@@ -223,6 +229,12 @@ impl RecorderPage {
             });
         })
         .detach();
+    }
+
+    /// Forgets what the ffmpeg can do that was used until now.
+    pub(super) fn forget_ffmpeg(&mut self) {
+        self.output.encoders.clear();
+        self.output.sounds = None;
     }
 
     /// Tries the encoders of the codec in the background, once.
@@ -938,8 +950,9 @@ impl RecorderPage {
             }
         };
         let folder = settings.output_folder();
-        let mut rows = vec![
-            SectionHeader::new("Files").into_any_element(),
+        let mut rows = vec![SectionHeader::new("Files").into_any_element()];
+        rows.extend(self.render_counts_later(cx));
+        rows.extend([
             field(
                 "Video format",
                 div()
@@ -979,7 +992,7 @@ impl RecorderPage {
                     cx,
                 ),
             ),
-        ];
+        ]);
         rows.extend(note.map(|note| hint(note, cx)));
         rows.push(field(
             "Quality",
@@ -996,6 +1009,7 @@ impl RecorderPage {
                 cx,
             ),
         ));
+        rows.extend(self.render_sound_format(cx));
         if let Some(free) = self.state.disk_free {
             rows.push(hint(format!("{} free", bytes(free)), cx));
         }
