@@ -387,7 +387,12 @@ fn several_macros_at_once_give_everything_back() {
         };
         let macros = (keys.iter().zip(traces).enumerate())
             .map(|(index, (key, trace))| {
-                makro(&format!("m{index}"), &key.to_string(), trace, press(*key))
+                let id = format!("m{index}");
+                let mut makro = makro(&id, &key.to_string(), trace, press(*key));
+                // Until the user has tapped all three: a tap at the very moment at which the deck presses
+                // a key that may be the same can be lost, and that is not what this is about.
+                makro.press.insert(0, wait(300));
+                makro
             })
             .collect();
         let stage = Stage::new(profile, macros);
