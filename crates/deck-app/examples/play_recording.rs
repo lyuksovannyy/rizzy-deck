@@ -3,18 +3,20 @@
 //!
 //! ```sh
 //! crates/deck-routing/tests/private-pipewire.sh sh -c \
-//!     'PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native exec crates/deck-input/tests/nested.sh "$@"' - \
+//!     'PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native ALSA_CONFIG_PATH=/dev/null \
+//!     exec crates/deck-input/tests/nested.sh "$@"' - \
 //!     target/debug/examples/play_recording <a copy of a recording> [images|textures] [seconds]
 //! ```
 //!
 //! It is meant for a compositor and an audio session of its own, as above. It has no sound unless
-//! `PULSE_SERVER` is the server of a private session: the compositor has a runtime folder of its own, in which
-//! that would not be found, and then the sound would go to ALSA. The folder of the recording is only read.
+//! `PULSE_SERVER` is the server of a private session and ALSA has no devices: the compositor has a runtime
+//! folder of its own, in which the server would not be found, and then the sound would go to ALSA. The folder
+//! of the recording is only read.
 //!
 //! `images` makes a `RenderImage` of every picture, as the page does; `textures` writes them into a
-//! `DynamicTexture`. `nothing` in their place only measures the player, and `empty` how many frames per second an
-//! empty window gets here at best. `flashes` says at which time of the day the first video turns from dark to bright,
-//! to compare that with a recording of the private sound output.
+//! `DynamicTexture`. `nothing` in their place only measures the player, and `empty` how many frames per second
+//! an empty window gets here at best. `flashes` says at which time of the day the first video turns from dark to
+//! bright, to compare that with a recording of the private sound output.
 
 use deck_core::flume;
 use deck_core::media::{PixelFormat, VideoFrame};
@@ -317,15 +319,18 @@ async fn measure(
         "loading {loading} times, reduced to {:?}, problems {:?}",
         state.reduced_fps, state.problems
     );
-    let handed = log.lock().unwrap();
-    let moments = handed.iter().filter(|seen| seen.0 >= start).count();
-    let pictures: usize = handed.iter().map(|seen| seen.2.len()).sum();
+    let (moments, pictures) = {
+        let handed = log.lock().unwrap();
+        let playing = handed.iter().filter(|seen| seen.0 >= start);
+        playing.fold((0_usize, 0), |(moments, pictures), seen| {
+            (moments + 1, pictures + seen.2.len())
+        })
+    };
     println!(
         "handed over: {:.1} moments with {:.1} new pictures per second",
         moments as f64 / passed,
         pictures as f64 / passed
     );
-    drop(handed);
     let share = |now: Duration, before: Duration| (now - before).as_secs_f64() / passed * 100.0;
     let per_moment = |now: Duration, before: Duration| {
         (now - before).as_secs_f64() * 1000.0 / moments.max(1) as f64
@@ -442,6 +447,7 @@ fn has_private_sound() -> bool {
     let server = std::env::var("PULSE_SERVER").unwrap_or_default();
     let socket = server.strip_prefix("unix:").unwrap_or_default();
     std::env::var_os("RIZZY_PRIVATE_PIPEWIRE").is_some()
+        && std::env::var_os("ALSA_CONFIG_PATH").is_some_and(|path| path == "/dev/null")
         && !private.is_empty()
         && Path::new(socket).starts_with(&private)
         && Path::new(socket).exists()

@@ -1120,13 +1120,13 @@ impl Worker {
         let waited = self
             .waiting
             .map(|since| now.saturating_duration_since(since));
-        if waited.is_some_and(|waited| waited >= PATIENCE) && !is_waiting {
+        let has_no_patience = waited.is_some_and(|waited| waited >= PATIENCE);
+        if has_no_patience && !is_waiting {
             log::debug!("waited for {:?}", waited.unwrap_or_default());
-        } else if is_waiting && waited.is_some_and(|waited| waited >= PATIENCE) && !self.is_loading
-        {
+        } else if has_no_patience && !self.is_loading {
             self.explain(at);
         }
-        self.is_loading = is_waiting && waited.is_some_and(|waited| waited >= PATIENCE);
+        self.is_loading = is_waiting && has_no_patience;
         self.waiting = is_waiting.then(|| self.waiting.unwrap_or(now));
         self.make_keys();
         self.tell(now);
