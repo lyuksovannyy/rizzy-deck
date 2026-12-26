@@ -1,0 +1,832 @@
+# Written by generate.py
+# 790280 sentences of Tatoeba, 2026-12-26, CC BY 2.0 FR, see LICENSE-TATOEBA.txt
+words
+35 ich
+38 ist
+39 die
+40 nicht sie tom
+41 das
+42 der
+43 du zu
+44 es
+45 er in
+46 und ein
+48 hat
+50 den wir sich dass eine
+51 mit auf was
+52 habe mir ihr wie
+53 sind
+54 von war mich haben an
+55 maria als dem einen so für kann
+56 im wenn man noch
+57 aus
+58 sein um wird bin
+59 hast nach dich dir uns
+60 sehr nur aber
+61 meine schon hier immer werden mehr
+62 etwas des mein auch vor
+63 keine ihn einem warum diese am
+64 weiß bei zum will nichts bist gut seine über viel ihm heute einer
+65 alles oder tun hatte können muss alle wurde da gibt ihre leben euch wo
+66 daß machen dieses zeit jetzt sagen wer werde bitte gehen viele nie
+67 mal kein doch dieser ihnen menschen
+68 gesagt würde deine
+69 wieder sagte möchte geld morgen einmal zur
+70 geht hätte kannst müssen sehen wirklich tag macht habt wissen ohne
+71 kommt dann zwei drei hause selbst bis waren frau seinen kommen essen haus glaube gesehen sei durch mary
+72 wäre wollte gerade arbeit denn gerne dein mann buch besser welt helfen sprechen mag soll keinen ins gemacht lange lassen
+73 meinen kinder toms wollen ob ganz auto ja oft diesem gestern anderen willst weg liebe
+74 einfach eines seiner vater wann ab ihren boston französisch diesen dort weil konnte meiner niemand
+75 mutter sollte sagt schule damit leute seinem könnte lernen gehört uhr unter unsere kam seit ging
+76 andere getan jeden vom hund frage mensch jeder jahre wasser meinem sicher vielleicht sprache sondern jemand geben
+77 sah tut abend beim jahr zimmer stadt gar freund zurück allein sieht davon gute wirst ihrer seid schnell sollen fragen recht mädchen jahren angst
+78 bleiben gab schön wahrheit denke gern wohl vergessen finden glauben steht musst fast fehler kaufen nacht gegen kind warten fahren woche wahr paar eltern augen weißt problem
+79 neue zusammen lass spricht alt tür englisch gekauft deinen land johannes genug passiert welche hilfe freunde erst sollten ganze reden darüber daran hören bekommen lesen darf dies unser schwer ganzen wort
+80 bruder große gekommen dachte ihrem gleich glücklich dafür je darauf zwischen scheint braucht ende spielen gewesen liegt bald während dazu wusste lieber gehe nein früher kaffee einige nehmen gefällt gegangen arbeiten gefallen
+81 hoffe brauchen heißt schwester gefunden australien solltest meinung geschichte verstehen lang überhaupt einzige katze spät denken bett bücher verloren familie gott worden letzte deiner zug dinge brief wegen glück hand
+82 dabei satz hatten junge letzten genau leicht neuen lehrer wurden namen wenig zehn groß allen großen schreiben finde fenster fertig sohn kaum gegessen kenne geschrieben kennt brauche eigentlich bringen danke sag richtig tage trinken fünf hin
+83 bevor guten straße kopf beide früh halten ersten treffen geworden ziemlich sofort weiter komme leid wichtig erste schlafen müde manchmal hätten sonst weit mache nun bus stunden
+84 bisschen tisch arzt nahm lebt sorgen guter frauen machte eure beiden hinter freundin glaubt lässt sonne sehe später krank mach musste würden alte beste stehen bereits gegeben hättest sprachen antwort meisten nächsten gib schlecht könnten arbeitet deinem tochter los könnt schwimmen tat minuten neues
+85 liebt also alter beschäftigt niemals fragte vielen warst draußen musik film verlassen garten unserer kleine besteht wagen wohnt herr kennen grund stelle versucht keiner möglich besten würdest erde isst tod sache vier marias spaß bleibt möchtest spielt himmel jungen anders deutschland glaubst endlich verstehe stunde gelesen weniger idee könntest gelernt kalt spiel jede geboren
+86 versuchen licht schöne reich brot gesprochen alten stand wahrscheinlich lieben herz kleinen machst denen hörte her brauchst getroffen ließ eigenen anderes japan seite wünschte jemanden tee worte komm sage kurz bestimmt außer stellen meines sami polizei wetter fährt mögen baum deutsch gedacht männer erzählt
+87 jedes stimme siehst fahrrad gesicht langsam kommst probleme schuhe platz gutes denkt schüler art muß krieg falsch fand monat zukunft zeigen sterben sommer stimmt schlüssel sagten bier denkst völlig bringt bereit fall esperanto erfolg hält bedeutet leider milch lust egal wem jung hört menge besuchen
+88 tragen teil plan wert seines wollt erinnern welches gehst telefon wein zwar findet etwa klar nachricht interessiert wohin gedanken geh fuß versuchte nächste sätze trägt bild suchen lasst lebens bat blumen hielt weise gewöhnlich fest fällt darin darum fühle ändern sinn sechs bahnhof hände frei vorbei feuer schuld spreche woher obwohl büro halte möchten
+89 arm gewinnen fluss neben nachdem jedem meer wohnen versteht wohnung computer erklären hör natürlich rauchen name montag hoch aller regen reise verstanden allem all lachen haare sprach lage länger stolz sieben gestorben unterschied kuchen erfahren großer natur fiel statt stark dorthin heiraten klein gebeten besonders dollar singen zog moment gegenüber kindern gefragt selten schwierig esse rede geschehen gleiche plötzlich unfall voller winter krankenhaus überall boden nähe wieviel überrascht lernt
+90 alleine freude erwartet seien warte sogar verlieren dürfen solche tot nimmt luft manche welcher schien schaffen größer erzählen kennst nimm saß eher abendessen dank nachmittag sachen genommen weder wochenende übersetzen hab starb laufen bezahlen gefahren unseren magst zufrieden park wald stellte laut größte rat begann wen genauso pferd tagen acht elke froh geholfen geschenk tatoeba deutschen höre könig person befindet küche ruhe hilft tiere sitzt vertrauen ziehen ziel traum geburtstag lied niemanden bitten glas trinkt kostet wind
+91 fisch liest nehme zuerst damals unserem trug ahnung lösen mund verdient ständig hunger kleid wütend setzen gebracht preis heiß böse fleisch ordnung verheiratet ort kunst voll chef entscheidung paris verliebt halb schnee gesundheit hut heraus mama bezahlt wochen schreibt herum euer situation brachte hunde weinen angekommen suche fing arbeite erreichen benutzen dessen dumm passieren älter blieb werdet prüfung gebe tasche dreißig staaten sagst großes hotel bekannt aufgabe desto dorf stück antworten hausaufgaben verrückt ernst freue lerne wären unbedingt hoffnung ihres gestohlen kamen läuft raum aufhören laden
+92 herzen irgendwo fuhr danach sitzen regnet restaurant niemandem katzen tages fernsehen ruhig fliegen schwierigkeiten gefühl thema ach eins versprochen entschuldigen firma leisten klasse versuche wahl mehrere nett gingen sonntag zeitung teuer verkauft verstand blick kochen letzter anderer fehlt führen party ehe farbe gewonnen hasse seele fahre freunden körper weh verletzt geschafft wollten angefangen gefährlich schiff wartet bescheid deshalb leiden politiker welchen sprichst sucht freiheit schau urlaub frankreich schmeckt frühstück führt miteinander auge hauptstadt interessant anfang rot setzte verkaufen schneller schönes anfangen jedoch tanzen eier schloss ausland getrunken ehrlich gleichen nachbarn funktioniert schlechte solltet vereinigten anrufen erinnere lehrerin regierung echt gehabt konnten kleiner tasse bank liegen kirche lächeln oben
+93 eigene nennen reisen strand tue kaufte lebe richtige deutsche erfahrung geheimnis geist jemandem passt unmöglich gebäude morgens letztes dagegen offen welchem wörterbuch besucht gesellschaft selber onkel gefängnis legte chance schönen traurig bloß neu wünsche eingeladen mühe haar schläft studenten öffnen lustig tust zahlen beginnt darfst john benutzt aufs geschlossen sobald wörter flugzeug folgen angerufen gefühle see brille fallen gearbeitet einander europa hierher vogel wolle apfel frieden lösung beantworten solange weihnachten lügen bekam geschäft kino schrieb
+94 versprechen kleines nase ans gefahr jemals na thomas teufel mond raus eis schlaf vorstellen geschlafen amerika mut spazieren verhalten hängt mittagessen rief studieren zucker politik mittag trinke vögel bibliothek enttäuscht wenige finger still kennengelernt regnen erkennen übersetzung messer bäume trotzdem beispiel äpfel regeln ruf entfernt kraft könne gelegenheit papa lief wußte stellt erhalten tennis geblieben geschickt geheiratet lag traf angelegenheit süß fühlte großvater rufen leuten foto hättet erledigen nachts hundert schließlich sollst übersetzt autos findest kosten schönheit unternehmen augenblick rücken
+95 china gilt krankheit tief gespielt großmutter indem ohren bekommt deren schlug klug schöner zeigt zwanzig wohne zuhause öffnete kleidung vergiss deswegen nächstes ungefähr wieso zweiten küssen vorsichtig kümmern schlief allzu eindruck stein feier schweigen tränen eben erwarten gelassen träume vergangenheit aufgrund entscheiden insel liste normalerweise sahen wirklichkeit gesetz langweilig stets warm schlechter suppe flughafen hemd oktober zweimal herrn nennt tu französische hälfte studiert mantel schließen gemüse unterhalten dame erinnert feind lüge wand gesund pass daher erreicht zähne armen hallo schreibtisch verändert baby fürchte oh roman freundlich kaputt brücke form las sowohl langen rein klavier entschuldigung gewartet wählen entschieden reichen hart trotz
+96 leihen gewohnt zieht fängt schauen unterricht betrunken flasche heißen tatsächlich berg dunkel volk fühlen gestellt leer geöffnet redet stuhl besitzt london solchen aß bedeutung fangen koffer verbringen fort schreibe ideen klingt verwendet brauchte eichhörnchen geduld irgendwie schwarz sieh fernseher tier versuch vorschlag warf zeigte blut euro hasst schicksal zweifel legen millionen taxi frühling liebsten gebaut hältst unrecht ziri hattest beschlossen fische anna fern spiele artikel bemerkt jünger nötig arme gruppe waschen brach zufällig bericht geliebt mußt möglichkeit solle dach glaubte papier übrig konzert gesucht job müsst schritt universität wart ball mindestens monate zahl brüder lese sterne lärm internet spielte absicht wach wenigstens zeiten
+97 überzeugt fühlt erklärt getötet handelt japanisch reparieren gehören pünktlich rechtzeitig einigen fußball genannt hungrig bilder ganzes gewusst blau meinst sorge dran ergebnis geschieht gezogen nervös planeten kühlschrank offensichtlich worum wüsste halt lasse sicherheit beine gehalten glaubten muttersprache müßt punkt freundschaft leichter mannschaft erzählte behalten geändert gitarre handeln schaute worten hinaus jugend reicht karte rolle vergnügen bleibe falls freuen neun pause wisst entlassen erlaubt sprich verlor witz derjenige dick lebte aufgehört half nahe schaut weitere zweite geschlagen gespräch händen unten zuvor amerikaner scheinen unterscheiden willkommen monaten möglicherweise nutzen dahin kaufe rufe wachsen beginnen bein meint personen angebot bauen menschheit pflicht wissenschaft wunder russland schlechten sport länder soweit stieg berlin gemeinsam größten käse pro spanisch wiedersehen einzigen heiße projekt euren gewissen herbst meinte nachrichten verstehst jener reis interesse täglich verdienen verließ
+98 einkaufen links retten abends davor regel seiten eigenes gold gäste holen pizza besuch dennoch radio schatten irgendwelche o reihe schokolade schwarze wahre dankbar england erster bewusst bring gebraucht grün kamera verbracht wünschen dauert ertragen italien new sofa zählen bestehen richtigen vaters fleißig gelebt japanische pflanzen text rote schade bisher holz verboten führte könntet schicken trank dreimal frag geraten richtung unseres äußerst adresse drüben ebenso erklärung müsste nummer verpasst wunsch hoffen kiste taten wartete irgendwann perfekt präsident schmerz seltsam anwalt aussehen erlauben fragt haut wolltest aufmerksamkeit singt eurer häufig wozu englische gewählt kannte layla russisch vorher füße heutzutage hübsch schach verschiedene ähnlich alkohol roten schaden würdet briefe stehe informationen kauft salz tante behandelt spiegel worüber wovon lauter dauern gebrochen landes loch ländern schlimmer schwestern
+99 deines fressen obst einsam geküsst meter schmerzen teilen typ entweder französischen geschenkt schönste soviel ohr schluss usa wesen irgendetwas mitgebracht religion versteckt streiten besorgt fotos schrecklich stärker trat beeindruckt rechts mathematik wolken ansehen einverstanden gefangen wichtiger willen gegend rechten telefonnummer überzeugen bemerkte bleib falschen prozent schirm stimmen tor rest beziehung möge neuer york beschloss marie freut liebst sauber ums hingehen häuser mussten wichtige freitag male vollkommen englischen marys minute setzt wolf museum per schwarzen algerien jahres maus zwölf anscheinend folge gottes nachdenken notwendig schlechtes zeichen gesetzt hassen leise soldaten erfolgreich oma verliert blume dummheit halbe feinde gäbe herein medizin sitzung tokio weisheit chinesisch fehlen grad rom wissenschaftler gebt kämpfen lieb schlagen schätzen zufall gewalt behauptet eifersüchtig rechner streit weiße
+100 bringe gezeigt jene laune opfer schuldig sturm vermutlich falsche kilometer liebte medikament verbrechen befreundet bekomme tausend begegnet beruf direkt kultur ruft wächst zerstört intelligenz unterwegs arbeitete brasilien geschah stell umgebracht gedächtnis hinein kindheit letztemal markt unglück wichtigste ankommen berühmt gegenteil hochzeit kümmert möchtet berge bessere gewöhnt handy antwortete drin entdeckt wirkt yen jahrhundert total wussten näher passen regenschirm ecke enthält stock wofür dasselbe fährst gelogen gleichzeitig steigen theorie verraten aufgewachsen blöd fließend hinten hörst aufstehen rechte straßen butter hölle interessieren kanadier künstler pläne satt verantwortlich verbessern vertraut ziehe beinahe dichter ewig lügt mittel wege blind post fürchten fürs gehirn wessen gelang zustand ärztin übel bewegen danken demokratie helfe kleider maschine supermarkt teller verwenden weile witze hauses irgendwas menschliche polizist spanien träumen zunge iss müsse samstag suchte erledigt hose begonnen beigebracht erklärte rannte geht's rechnung sprang
+101 ei grenzen mochte pferde rosen werfen drinnen einziges frisch keinem merken student dingen gerettet gras heimat beliebt folgt gedicht möglichkeiten sand schafft schlange treppe charakter daraus hals laufe lächelte voraus elefanten gericht inzwischen jacke ken längst staat kocht kanada schenken streng angeln angesehen dadurch dunkelheit fürchtet menschlichen prinzessin stirbt wißt bißchen geschichten herrscht lautet mauer theater arbeiter farben größe kartoffeln lieder machten saßen trauen aufmerksam gefiel ausdruck bad rennen schatz gibst karten patienten tatsache ausgehen europäischen faul japaner sprecht unschuldig legt schulden steckt trifft unterrichtet altes annehmen dieb hohen seht toll töten vermeiden kampf königin bezeichnet boot ehemann gelegt gewinnt küsste liisa anzug filme lachte laß not strom unglaublich zieh feiern mitten vermisst vorbereitet sauer vertrag bleistift gegenwart kekse kopfschmerzen lernte schlage tode türen beweisen blätter durst einfacher erinnerst ferien versprach fünfzig unglücklich üben
+102 betrachtet ding energie gezwungen mitte schachtel spieler stört worauf autor bereitet geschenke höchste schneiden sparen verschwinden zoo ferne fähigkeit hohe aussieht blaue genießen sieg verärgert aufgeben aufgestanden entlang entschuldige entwicklung geräusch mannes befinden einst krawatte nimmst pullover verantwortung erdbeben honig kunden lohnt standen termin ansicht bart erlaubnis gekostet geschmack kälte schüchtern sicherlich waffe überraschung a eingeschlafen erzähl humor kerl starken wirtschaft überlegen absolut beibringen fahrt geglaubt höflich normal starke täte geführt gewaschen publikum schließt teile wärst allmählich bestraft lacht schmutzig stimmte universum vieles decke diejenigen geliehen weiterhin angenommen begriff betreten deutlich doktor ehre hervor hilf kennenlernen stift verschwunden verursacht vorne bewegt bildung gelaufen hitze schulter stille verzeihen womit ärger erkannte japanischen keller kollegen laßt partei verwirrt weißen ärzte abgeschlossen achten dauerte gelöst markku schauspieler schlimmste wechseln früchte gebacken genie methode reichtum riet verstecken aufhalten aufpassen erkältung erscheint persönlich rate test trage verändern bären kuh magen preise schlafe studium vermögen wohnzimmer betrachten buchstaben esel hinterlassen nochmal rad rund setz verspreche allgemeinen erschöpft fremden hob schenkte trinkst bestanden einfache fahrer flug innerhalb nachbar opa repariert spaziergang wärest
+103 bevölkerung engel nachgedacht professor schriftsteller talent vernunft vierzig wusstest zählt arbeitest c erneut existiert kuss langsamer präsidenten schwerer schützen socken waffen weinte woran erkannt langer nämlich angenehm band lernst riecht vermissen aufgegeben beeilen bob denk entscheidungen kauf praktisch schwimmt stern besseres eilig einziger entschlossen schätze vertraue überleben käme peter fassen gepäck heutigen kriegen union unterstützung zurückkommen zweck besitzen bestellt erfunden erkennt gemeint geredet lippen meistens müll nützlich polizisten stecken zeig öffnet anziehen diskussion erhielt nerven erwarte gelb gelungen hieß interessante irgend kriege schneit vorstellung dringend erinnerung gründe nass schwere steigt anderem bestes bösen ehefrau eurem fuchs langem schwanger umsonst ältere ausmachen betrat golf mars verbindung verbrachte wiederholen armut bestand freundinnen sagtest schlimm zunächst ändert getrennt kritik neugierig risiko verhindern wäsche zuviel öfter beenden ergibt kurze hingegen hügel intelligent kehrte ofen schlafzimmer schrie bauch besuchte buches erscheinen kaninchen lügner realität schwierige söhne bilden geruch gesetze steckte akzent ausgegangen benehmen dieselbe dritten insekten komisch mitternacht männern netz respekt sonntags verfügung vergisst ziele
+104 bedeckt behandeln geträumt gewicht kompliziert meist scheinst verlangt drauf freizeit fremde irren jenem knopf leidet mitglied mitnehmen unhöflich yanni deutscher fünfzehn gemein grunde hinzu lies mai nebel russischen schlägt schreien türkisch zeug afrika erzähle fieber führerschein grab heiratete löwen mode programm schwach ukraine werk anzurufen beendet gerufen hof italienisch kennenzulernen linken stimmt's tugend besprechen blauen flog halben hergestellt müller russische schafe schwert verletzen wut beantwortet bewegung blatt fliege freien geantwortet team umgehen verständlich begleiten dumme dürfte falle gegenseitig hängen miete rasch stärke umbringen vermisse zahnarzt akzeptieren angezogen erlebt garage gibt's griff hole nahmen regnete salat sänger toilette unterstützen verschiedenen einladung erfreut erfüllt karl nieder solch vollständig anzusehen bar entgegen feld furcht höher klang vorsicht drücken leiter meister ring titel video viertel weigerte wette wünscht baseball benötigen benötigt besonderes brechen frische grenze wunderschön april arbeitsplatz empfehlen geburt gewarnt grünen hielten hässlich jahrhunderts kilo töchter zurückkehren affen bedarf begangen besseren ergebnisse gedanke lediglich moderne reifen scharf selben tritt zaun bietet bot diskutieren einiges fremdsprache gemälde hell hörten klüger nehmt paket schönsten seitdem verbergen zeitungen ähnelt dienstag funktionieren fähigkeiten fühlst höhe motorrad tiefe türe vergeben aufgaben ausländer hilfst jungs koch mitarbeiter teilnehmen vergeht zuhören überlegt begeistert beschreiben brunnen bürger einladen fabrik fliegt geheimnisse haltet leg schweiz vorteil
+105 amerikanische dreht fortschritt geirrt geregnet gerücht mutig temperatur verlangen wohnte aufgefallen b erwischt frosch km kurzem schrank steuern system teppich verspätung wonach zumindest amerikanischen aufzuhören ausleihen bewahren brennt endet flügel herunter hierbleiben hobby junger motor null unterscheidet weint zeitschrift beleidigt elf gebiet gerechtigkeit getragen klima kurs lebensmittel probieren schwieriger spielten arten aufzug beobachtet billig doppelt erden gesamte gestrichen größere kontakt mangel runter schaffe toten treten zeige angelogen aufzustehen benutze bleibst diesmal frisst geworfen huhn indien knie lebten schickte städte wahren weitem zurückgekommen absichtlich eile gerät hans jane köstlich lege leidenschaft lächerlich muttersprachler raucht schmecken strafe touristen trägst zurückgekehrt öffentlichkeit aussicht behaupten beträgt ratschläge regal regelmäßig rätsel satzes steuer stören zeitpunkt enden medikamente meins scheiden stammt teurer verkehr atem bauern betrogen bewusstsein erfahrungen hass juni keinerlei rasen schutz sorgfältig verdammt verliebte bill enthalten erreichte fuhren gaben gelingt knapp lande latein nackt neuigkeiten parken schwein suchst abgenommen atmen auswendig bauer bekommst bord derzeit hoffentlich hol jederzeit neulich portemonnaie qualität selbstverständlich vergangenen zustimmen zwingen ausgezeichnet beweis entschuldigt erschien fahrkarte mußte phantasie rock sammeln tagebuch furchtbar januar löffel märchen paul schaue schlau weshalb übermorgen bergen bester fähig gesungen glücklicher jenes korrekt reist süßigkeiten taub treffe türkei vergangen wäscht aufgeregt ausgegeben bienen durchs fortschritte füßen gebissen gedichte großartig irgendeine konzentrieren lehren leichte umgebung versteckte wohnst zuletzt
+106 anblick appetit blieben dachten dokument entwickelt gast geschaffen großeltern literatur ursache verlust wenigen wiederzusehen zufolge öl blitz chinesische einfluss entkommen frucht griechenland gründen konntest mitkommen namens nirgends spitze anne armee außerhalb bäumen café erlernen füttern mobiltelefon nahrung reicher tausende vergaß wecken westen badezimmer betrifft büchern du's dusche geduldig gekocht gewöhnen kontrolle nation seltsame teich wüste bieten gebrauchen gestiegen letztlich ließen möbel mögt reiche rima sack sicht süden algier beschützen europäische ewigkeit kalte redest streichen bereiten bestellen dienst erfordert frühstücken hofft internationale juli mehrheit schreib tiger verbessert verbunden wußten älteste e-mail gipfel kater milliarden mist politische probiert quelle schauspielerin stehlen trink wichtiges beherrschen dan erdbeeren erstes facebook heim lehnte narren rauch spinnen strich toki vernünftig verspäten aufgenommen bibel fanden folgte geschäfte geweint mehreren okay pona schnitt staub steine summe zigarette abnehmen anfangs bedeuten beherrscht bär erwachsene fragst geschirr irrtum jesus knochen kommentar kräfte lauf osten ozean treiben ungarn wirken öffne übernehmen begehen bemühen durchaus echte einschlafen erwachsen götter kühe langes philosophie schwanz schweren wiegt zumute bricht erinnerungen fremdsprachen gebrauch höhle ich's idiot lebst pflanze schlag spielst spielzeug verspätet verzeihung weiteren werke wunde bezug dr einsamkeit entschied grammatik herren manchen million politischen putzen scheitern ufer österreich dummkopf fröhlich geschwister handschuhe handtuch hattet information irgendein paradies planet umgeben verständnis weihnachtsmann weisen wichtigsten achte armbanduhr august daten festgenommen gerecht gewohnheit kneipe krebs leere mancher nachzudenken ski sowieso stefan traue verurteilt voran vorgestellt zugleich
+107 drachen duft entsteht gewann lehrt leiser melden märz region sinne unsinn wandern andern anzahl ausstehen beginn beweise dienen fakten folgenden gegner gehalt generation geschossen he lecker maß musiker richter romane rose sang stundenlang ton verbringt verirrt verpassen wuchs älteren übersetze daheim dar dritte ernsthaft ernähren hinauf horizont krankenschwester rosa teilte umständen vergleichen worin abholen ankam bau begreifen geldes gerechnet heimlich herausfinden irrt jim kurzen raten rezept stahl taschen wellen überlassen angelegenheiten genügend grüne inhalt irgendwohin kapitän krise kätzchen netter passierte peinlich produkt sekunden stimmung tatsachen verfügt verhaftet vermag verschwand vorgeschlagen wahnsinn abschied besitz brust dicht drehte dreizehn dummen dunkeln ergeben existieren gucken hinunter smith verbrannt verdacht verlaufen veröffentlicht zugeben atmosphäre befolgen bittet extrem interessantes klassenzimmer korrigieren nah scherz schülern sowie stirn tempel weggehen wirkung achtung arbeitslos aufhört beobachten derselben erfährt franzosen getränk geweckt gewiss küste moskau nebenan norden puppe september stürzte treibt träumte übrigens arabisch bananen beeindrucken betrachtete erleben erstaunt freie gefasst gekleidet hahn hierhergekommen kerzen medien merkt stoff unwahrscheinlich vorhaben abwesenheit anstatt ausnahme aussprache dicke drückte echter flucht fuji fällen geeignet gelingen möglichst revolution selbstmord springen stil versehen ausruhen breit bürgermeister einfachen entwickeln erkältet ermordet erwähnt existenz flagge genügt klingelte patient schritte vergleich wirkte zeichnen angeboten ausgesprochen bedanken beides bereuen chinesischen druck entfernen fließt hab's hansen herzens jäger keines montags portugiesisch stehst wunderbar wußtest backen beziehungen chicago donnerstag endete geschnitten löschen schmetterling sitze sternen turm verteidigen blickte dünn engländer gang gewisse holte interessiere kaiser nachtisch nirgendwo schaffst unterschreiben voneinander woanders öffentlichen
+108 angegriffen arsch ausdrücken bemühungen beschwert denselben dient dunklen europas familien gekannt gewachsen hühner kommenden löwe mitzuteilen nannte pistole schulde sorgt tanzt träumt u-bahn bedingungen berühmter de fange gesamten gleicht jenen kellner mäuse prinz reichte trocken ungewöhnlich wenden abgelehnt bedroht berliner berühmte dunkle erfuhr geriet inneren komma lachten riss setze trennen verlässt wecker weltkrieg wichtigen zerbrochen zwillinge überein überqueren abschluss abstand angewohnheit außerdem befand bekannte braun dezember eisen fett führe grau herausforderung hunden jackson kommentare lagen ne problemen redete schublade sätzen unendlich wahnsinnig wußtet ersetzen erwiderte fußboden gehofft gepflanzt mörder panik universums verabschieden vorgestern zahn übersetzungen ampel anruf aufgewacht bemerken erforderlich esst freundes gefühlt ginge holt ignorieren komplett konferenz kümmere lampe last leeren lektion november ruhestand todes urteil vase verwandt zubereitet anspruch bushaltestelle diejenige erfüllen hafen mehrmals mike mittwoch naiv narr roboter starben tieren unterrichten unterstützt werkzeug wisse abgesagt bewundere bühne cousin februar flusses orange rechnen scheiße stücke sängerin verbreitet verzweifelt wolltet zahlreiche abgeben affe aktiv allerdings ankunft baut begegnen betrachte derart details dokumente entspricht fehlern frühen geflogen gefreut gelacht genossen harte helft heran jüngste karriere landschaft mehl ordentlich rotwein schild soldat verfolgt verwechselt wirf wände wärme überwinden besitzer beten botschaft einzig eng handtasche hübsche hütte kalten kostenlos krankheiten meinungen momentan möglichen mütze niederlage problems schneien schultern solcher tafel tolle volkes öffentliche achtzehn billiger böses fass gegründet italiener kyoto künstliche lastwagen pflegte seil spinne typen verzichten weißes zurecht überlebt angetan aussage dürft einiger erziehung geldbeutel hauptsächlich held kluge korb linie läßt mathe offenbar operation pleite schaf sonderlich umwelt ungarisch wirft zelt
+109 aufsatz begannen beinen blicken eingestellt einzelnen entschluss erschossen gelten katastrophe kerze malen pommes praxis saft solches tomaten unschuld weiteres beispiele beißen benzin besondere großbritannien kindes kleinste krieges maske natürliche papst parlament polen rechtsanwalt regens riesige schande schickt schreckliche tokyo untersuchen verwandten vorüber zentrum übersehen anfänger anweisungen anwesend bezweifle flaschen gestritten gift hammer heiligen heutige ist's lächelt maße mitteilen noten pech sekunde tätest vergesse versammlung weitermachen wortes zusammenhang züge bequem bestimmten bringst drogen einzelheiten fingen finnland geige geleistet gemeinsame geplant glaub gänzlich güte heilige hingegangen irgendeinem jüngere partner pilze richtiger schulen verfassung zigaretten abenteuer alphabet amt aufrichtig besprechung elend felsen gas gefressen gerüchte irre islam kreis liter logik mieten sanft speisen süßes unerträglich verpflichtet waschmaschine weine wiederholt überprüfen baden begraben besorgen entfernung französischlehrer gläser glückliche herrschte jupiter kommunikation meiste optimistisch packte pfund schalte schießen spuren spüren stich stieß unterhaltung vegetarier weht wille zogen ärgern übung bahn diät erinnerte hexe innen kenntnis leiche meilen schockiert sessel sex tassen tiefen vorsichtiger wenigsten zeitlang zwang zwiebeln abwasch briefmarken entdecken gefolgt gelöscht gestochen getränke großem hinterher ißt jagen klassenkameraden liefen lohn mahlzeit moschee rache schließe schrei schreibst sollt sommerferien sonnenbrille sünde technik tote treu website werbung wiese ägypten älterer überlege anzunehmen ausreichend begleitet bereue beruht blühen fischen guck internationalen kissen kugel m nachmittags parkplatz schmerzt veränderung wandte wettbewerb wilhelm abhalten david durcheinander ehrlichkeit eimer einig einstellen entstehen fehlte geschmeckt grundlage herzlichen klappe kontrollieren laster leistung linda linke lud löst nenne nützt orangen planen produkte reiste schicke schlangen sendung süße umgang warteten wasche wörtern gefeuert gesessen herzlich jedesmal kapitel klimaanlage mitglieder mord natürlichen original plant rotes schadet schlacht schweden sämtliche trugen zahlt ablehnen aufzugeben daneben geschwindigkeit idioten lehre marika sonnenuntergang spur teilt versuchst versuchten warnen wär's wärmer übersetzer
+110 aßen balkon befehl braut eigener elefant empfangen entstanden erkläre erwartungen forderte gefehlt gegensatz geklaut gewechselt h jack klaren kürzlich leser mitleid passwort tropfen umstände vorfall zulassen zuzuhören überaus allergisch außen bach bellen bemüht brand damen dasein enkel fantasie gehorchen geparkt goldene haaren herausgefunden hinzufügen hoffte koche kritisiert lkw müssten nachbarin reagieren reiten schlimmes schmidt schoss sechzig stress studiere tal vermute zurzeit überreden antworte ausreden belogen drehen freute gelangen gemeldet heiratet hintern ignoriert interessanter kranken langweilen mögliche neid perfekte schaltete vorteile völker wiederkommen ärgert angeht armer berühren chancen deutschlands durstig eh erschaffen geister gelaunt genauer geraucht getreten gewinn glücklichen gründlich hingelegt klopfte monats neigt posten respektieren riechen rucksack ruhm schwäche sekretärin studentin t-shirt themen verwandelt vieler ward widerstehen abhängig antwortet behandlung behilflich beurteilen erfindung fotografieren heimweg helden hinsicht hübsches n nagel schaust scheidung schreit schwul sehnsucht senden täten verletzte vorfahren wurdest öffentlich anschauen behauptete bereich bildet endes felder figur fremder gemerkt genießt handschrift höchsten innenstadt japans jedermann kaufst kunde reine sandwich sonnenschein stiefel stinkt stühle verkauf verschieben zerstören änderungen überraschte ankommt beeil benötige ebenfalls eingang ereignisse gestanden gewollt irgendjemand kilogramm konto kriegt material minister nationen organisation persönlichkeit schenkt schweigend trafen unterhielten vergeblich vortrag wölfe zorn zweifellos anhalten auskommen banane beißt bescheiden bestellte besucher ca drittel duschen einkommen einstellung fotoapparat grüßen hawaii irgendeinen kaltes lebewesen modernen nest priester ungeduldig unwissenheit weich wunderschöne aufenthalt auszudrücken benimmt berührt brachten chaos dutzend einsatz entgehen erfüllung ernte erwartete füller grausam klassische königs lob löste mahlzeiten mexiko mitgeteilt punkte robert schaffte schere schwarzes schützt spätestens texte traut unabhängig unterschiedliche virus weltweit wies wähle zugenommen übers angenehme antun argumente autobahn besetzt bestätigen bitter brötchen erbaut erhält ermöglicht erwägung figuren gemocht haltestelle heben hoffnungen höchst merkwürdig mitbringen orte physik reif schätzt sklaven symbol untersuchung unzufrieden vergesst verglichen verkehrt verschwindet warme
+111 badewanne beschweren betrieb bäcker einwohner erholt experiment flammen gelegen gestalt haufen hüte imstande kanadierin kämpft lebensunterhalt mitgenommen moral mücken neugier schwierigen schwimmbecken spaghetti starker stoppen tanz verbrecher verderben wachte wange überfahren attraktiv bellt brett diener drückt fach geheim gelbe gelehrt gesichtsausdruck grüße insgesamt jeans jugendliche kaputtgemacht klagen korrigiert manches messen münzen osaka plus schnelle stattfinden tatarisch ticket umgekehrt umzubringen verkäufer zeitverschwendung übergeben achtet adler aussuchen begeisterung berühmten cool darunter erleichtert füllte gegenstand gelangt helm husten maler maßnahmen merkte münze olympischen relativ schenke schrecken sohnes straßenseite tapfer verschlossen verschwenden wahlen weitergehen zweifeln aufgeräumt ausrede auszugehen bauernhof bedenken cousine eintritt ente entspannen gewehr griechisch innere monster nochmals plätze rente riesigen schweizer sichtbar sozialen sterbe verkehrsunfall vorhänge weggegangen widerstand wolke zugehört anlass ausgeben bezeichnen blass bruders bücherei dachboden ereignis freiwillig gutem hasen himmels interessen jedenfalls kummer kurzer kündigen lebendig melodie münchen neuigkeit position schal schock schämen stur traurige tüte verschoben versuchung verziehen vierzehn vorurteile warmen warnung wider zivilisation zugang überraschen ah basketball beachten demselben dummes eindeutig fahr fräulein gewußt hinweg klettern lichter oberfläche rennt schläfst schäme segen tauben tiefer treue verzweiflung wangen ware x angeschaut angriff behalte besuche dauer erhob freier freuden freundlichkeit friseur geistes gemalt genieße geschneit glückwunsch hinzugefügt häufiger kostete reichlich richten runde seife sonnenlicht ungerecht verlangte versagen verschlafen weib überraschend asche aufgegessen ausschließlich beruhigt d drang empfohlen ersetzt faust gekonnt george glatt heimweh jahreszeit ki quatsch rasiert rettete schuldet türkischen umso wunderbare zehntausend abgefahren abzuschließen bedienen bezüglich brauch coronavirus enttäuschung erstaunlich erzählst europäer ewige fielen formen gefeiert heilen hey hing ingenieur lest länge maul michael mächtig orangensaft poesie schief schwimme soeben sozusagen unheimlich verhältnis versetzt vorschläge zurückkommt
+112 absichten achtzig ansichten ausgerechnet begeben bemerkung decken detail erschienen fleißiger flur gabel gereist geringsten größeren günstig heulen hotels johann jüngeren kannten liebhaber nahezu nutzt silber standpunkt starrte taschentuch topf typisch venus verschieden wurzeln zurückgeben zögern ameisen angestellten aufräumen datum dauernd erkenne erwachsenen eröffnet fang fleck friedlich gedauert gescheitert hase hereinkommen kritisieren kühl letztendlich liefern meinten nüsse obgleich ohnmächtig packen picknick produziert schlicht stellst streben täuschen tötet untersucht verwendung veränderungen wartest aushalten bereut betrügen bezahle entdeckte funktion füllen handelte hohes hosen illusion kasse klimawandel klingen lieh masse nachnamen nächte passagiere prozess reisepass ruhen schottland schrift schwamm schweine siegen such umschlag unbekannt vaterland verbrachten wahrer wunden wär adoptiert amüsiert autounfall beitrag biene dreihundert empfehle erhöht erwiesen feigling forschung gefrühstückt gelangweilt getanzt hamburger höchstens höflichkeit lebenden lisa nette norwegen pfeffer rechnungen republik saal schlips sechzehn seltsames stellten stärken süßen taschenlampe vergebens verlobt verwirklichen zusammenarbeit abendbrot angestellt anzufangen ausbildung ausgang bargeld begriffen diamanten drum dummheiten feste gebildet gehandelt hinzugehen jugendlichen kindergarten löcher ohnehin rand redner regiert schuss skura soziale stadtzentrum starten volle vorhin weizen zahle zurückgegeben übertragen ausgeschaltet ausgeschlossen ausweg automatisch bekannten bereitete beschäftigen besiegen besoffen bestimmen datei diebe einfallen einzelne explosion fahrstuhl fasziniert gehöre geschlecht gesperrt glücklicherweise hunderte irrst jenseits kluger kreuz maschinen misstrauisch peking premierminister rauche scheibe statue tanzte verlieben versehentlich verstorben verwandte vorgenommen vorwärts wahres welch zueinander zusammenarbeiten alters angewiesen ausgezogen aussah befördert beruhigen bewegte bogen erkenntnis faden fahrzeug gesammelt gutaussehend heftig instrument israel italienische keks kletterte kümmerte kürzer mordes müsstest nutzlos offenen regieren ritter schob strategie trost täter umher ungern verwandelte wild wissens übernachten allgemein autoschlüssel beschädigt brieftasche dahinter eigenschaften fingern freundschaften führer geliebten gesunden glückliches graben hasste hilfreich jahrelang kehren kehrt keineswegs keins kongress kälter nachgesehen nachsehen neigen niveau objekt partie schlauer schmetterlinge schmuck schuh temperaturen unangenehm urteilen verdienst verliere verursachte vorzustellen wählt zweihundert zähle übt beeinflussen bekannter brannte dänemark echten eifersucht enge erzählung fleiß fremd frischen führten gelben genaue geringste gesteckt gestört großartige halbes herauszufinden hindurch journalisten kopie mark meeres mittelpunkt niederländisch niedrig oper persönliche pfeil positiv reservieren restaurants risiken rückkehr schneide setzten sinnlos sitz stammen tinte verhält verlasse vielmehr weiser wien wohlstand wurst wusch z zauberer zelten
+113 ali besiegt bestimmte beteiligt burg eingehen entdeckung entsprechend erraten etage großzügig gruppen istanbul leib log mitzunehmen palast philosophen schuf schwachen selbstvertrauen skandal sprichwort tagsüber tanaka tauchte tony verbringe verfügen vergangene vollen weite welpen wesentlich wälder zentimeter zuhörer zuschauer ärmel überzeugung alptraum architektur bedient besen bettler bislang blutdruck blöde bombe daumen dieselben empfinden erzeugt faulheit fliehen flut gehörte gesunde gezeichnet goss konflikt kugelschreiber käfig lateinischen laute läufer missverstanden schliefen schwieg steh störe verfahren verreisen vertragen weltraum wenn's äußern anerkennung anwesenheit anzuschauen auseinander befehle befolgt bemühte betrug briefkasten chemie chinesen diskutiert droht e eintreten ergriff fahne fälle gelobt gemeinschaft gewohnheiten griechischen handlung hinterließ jagd joggen kern kolumbus liege liegenlassen mittelalter mittlerweile nachfrage nachher nickerchen papagei postamt reagiert rum sieger sogenannten sonnenaufgang spenden strecke tabletten teig tätigkeit tötete türkische unterschrieben verdanken vergehen vergiftet versprich verursachen zeugen angesichts annahme befreien begab besessen braten britische dreck durfte einbrecher eintrittskarte entschuldigte erholen erwischen finnisch flüsse flüsterte gekriegt gelegentlich gemütlich gerichte gewünscht gleichgewicht greifen gymnasium handel haustür informiert kenntnisse klausur kleinigkeiten klo knoblauch langeweile laufenden lauten lösungen lügst missverständnis mittels polnisch prüfungen römer sag's sammelt sauerstoff schwiegermutter singe spürte ungeheuer unterschiede ursprung zeitschriften zurückzukehren zuzugeben überprüft übrigen aufmachen aufzupassen ausflug ausgesetzt ausziehen bedauere bedauern beerdigung derer ehrliche erwerben films fraß fürchtete gemeinsamen herab ideale juden konsequenzen kontaktieren krach kreditkarte laptop loben loswerden manager mitmachen nervt nettes neuesten pflegt ratte schick schnurrbart shakespeare stau tradition tätig unverzüglich verkaufte vorhanden weiten wobei zeilen ärgere alternative anfängt aussteigen auswahl bedacht beunruhigt blüte dachtest direktor drohte errichtet erzogen fell frost fügen gefüllt gekümmert gekündigt gemäß geradezu gering gewinne gewitter heller journalist julia klare kragen kranke mücke notwendigkeit rausgehen rußland schluck schüttelte stecke steinen studierte taube trainer uni v verb vorkommen wilden wissenschaftliche wundern zwingt üblich anstelle anstrengung apotheke aufzuhalten ausgabe ausgaben ausgesucht beschwerden bezeichnung deins dichten dose erklärungen erschreckt erwachte experte feucht feuerwehr frisur futter gehaltserhöhung gehör gespannt gießen grauen grippe haustier hierherkommen informieren intelligenter jeweils juan kofferraum krankenwagen kredit lager liebten marmelade notizen positive rückwärts schale schildkröte schneidet schrecklichen schülerin seltsamen serviert sie's situationen spinat szene tastatur teilgenommen unternommen verbinden verdächtig verknallt verlorene vorhat wale wiege zerbrach zugestimmt zuneigung
+114 abbiegen abgrund abkürzung abwarten amüsieren aufnehmen aussprechen baute bewältigen brauchten buchstabe ecken eiche erlaube folgende friede geachtet gesang geschaut gestattet heirate heizung heißer ideal klopfen kompliment längste millionär mutti nachbarschaft näherte prinzipien ratten regenbogen sammlung sklave springt telefonieren verfügbar verräter vorn wahrlich werte wovor wählte ausgedrückt ausprobieren außergewöhnlich besuchten chefin deprimiert dreckig endgültig früheren gepackt gerissen gestalten glatze hintergrund island jungfrau kalifornien kette kulturen melde metall motiviert nahrungsmittel niedergeschlagen pfarrer poker rahmen respektiert schieben schläfrig schwedisch schüssel somit sowjetunion stillen super sushi taugt teure umzugehen uniform ursprünglich verabschiedet verirren verletzten washington widerspruch witzig wodurch zweit üblicherweise abzuholen alibi alice alpen arbeitsstelle aufbrechen ausgeführt auswirkungen autofahren banken beachtung benannt beobachtete besprochen biss blicke bohnen dürfe einbruch erwies festen firmen flamme floh französischer garantiert gezählt goldenen heirat hervorragend kandidaten kohle königreich körpers landen leichtigkeit leihe letztens leuchtet manieren mineralwasser müßte nancy notfall nägel ohnmacht online optimist parteien reaktion russen schwächen segeln spüre städten süßer trieb tugenden unbekannten unsicher verbreitete viertelstunde vollem vorbereiten vorlesung wechselte wilde übersetzte abwesend ausgewählt barfuß belügen bildschirm champagner ereignete fasste federn feiertag feststellen fordert franzose gabe gebet gefangenen geputzt geschlossenen gratis hiervon iran italienischen kochte krone lade parks philosoph prinzip religionen reparatur reserviert s schwöre teilweise unkraut unterbrochen verein verlass versagt verschwinde versteck vorhang zeuge zugrunde alltag angeblich anhören argument ast außerirdische beginne bekamen benutzte berberisch berges berührte besitze bewohner birne blödsinn börse dreh eigentum einkaufszentrum einstein entscheidet feiert fischer gefährlicher gelandet gestand gestimmt hau hauptsache hübscher illegal intelligente kasten klamotten klugheit leide leitung merke minus pfad pilot probe puppen putzt ruiniert sahne schauten schiffe schnarchen station trottel umarmen umgehend umziehen unabhängigkeit verabredung verbindet verdirbt verhungern verwechseln verwickelt warnte widersprechen wodka wüsstest zeitig zweiter überlasse album allgemeine anschließen antrag arztes aufgefordert auftrag befassen behörden bemühe beraten betracht bewunderung blaues bluse donner durchgeführt emily entspannt erfolge fair genutzt größter johanna karton küken litt materie mauern miene mitunter muslime operiert regt richtete scherze schwimmer siebzig skeptisch spanische sympathisch telefoniert triffst ununterbrochen verfolgen verwundet vokabeln vorbeigekommen vorbeikommen vormittag wagt weigert zeichnete ziege zustande zweitausend abzunehmen anfing anhänger ausschalten außerordentlich befanden beschreibung betty bewundern bloßen brennen christen debatte ehren eigenschaft einfaches entstand erblickte erkennst erlitt erteilen fordern gedrückt gefährliche glocke hebt henne kamin kate lotto menschenmenge neigung oberschule ostern pfanne pflichten romans scheck schlich seelen siebzehn skifahren sowas spanischen speisekarte sähe testament trauben trösten uhrzeit umgezogen unerwartet verdiente verfasst verwandeln vornamen vorwurf warmes wasch wegwerfen wetters wärt wörtlich ziehst zwecke überquert
+115 anführer anrufe astronomie ausländische backt besagt besaß betten bewahrt bisweilen braune breite doof eilte entschloss enttäuschen ernste errötete fahrräder frösche gefüttert gespräche google griechen kleinigkeit kommunizieren kontinent könige landete luxus meeting organisiert passte rasieren ruht schachspieler schienen schlechteste schneider sitzungszimmer sonnensystems spion teilzunehmen tranken trauer umarmte verbirgt verhandlungen verläuft wache war's wertvoll wischte zugestoßen zustimmung zweier ähneln übergewichtig angenehmen anruft asien aussterben begabt beschuldigt bewölkt bezahlte bäckerei daniel definitiv dicker empor ernstes eventuell fee gerichtet getrieben glücks großteil grundstück grundsätzlich hebräisch heu kalender klingelt köpfe küsse küssten leichten locker milchstraße ok pfeife rande rathaus ratschlag rechtschreibung richte russlands römischen schlimmsten schnürsenkel schreckliches schuhen schüsse sicheren sprecher stiegen studie torte trick verband verbraucht verdiene verkaufe verlegen vertieft vorstellungen wahrscheinlichkeit wassers werkzeuge windig winkel wir's zutaten änderte ärgerte abgebrochen abgelaufen abgesehen anstellen anstrengungen aufgemacht augenblicklich autorität begrüßt bemerkungen cent einheit eitelkeit erreichten erwachsener erwartest flogen fläche flüssigkeit formular frisches gebirge gefühlen geräusche getäuscht griechische halloween hausarbeit heilig heißes herrlich infolge kontext logisch mangelt mission misst narbe presse quellen rauchte riesig sangen sank straßenbahn tauschen truppen tänzer töricht veranstaltung verbieten verließen verschwendet version verwende weichen weltall wurzel wählerisch zurückgehen überflüssig aggressiv angehen angesicht anlügen antike ausgeliehen ausgestattet beleidigung besonderen besserer beständig blies christoph dankbarkeit daraufhin empfang experten fahrgäste fantastisch fotografiert fünften ganzem geburtstagsfeier gehorcht geschwommen gießt graue handlungen haustiere hemden holmes häufigsten ineinander insbesondere interessanten irgendeiner karotten küsst laila lehrers leichtes leuchten ließe modell neuem neuseeland notiz offiziell opfern politikern roch runden scheinbar scheune schlimme schwindlig senken sklaverei spart streifen strenge sünden taifun taler tanzten teures traurigkeit traute unterbrechen unterschrift verbrennen verdorben wagens wünschst zeichnet zweites überquerte überredet basiert beeinflusst begrüßte beklagen beneide berichten bewundert bewusstlos britischen cd chinas dicken dorfbewohner eintrittskarten empfinde ernährt erstenmal feierabend fluß frohe fußballspiel geholt geistige geliebte gerührt geschäftsführer gleichgültig hauen inmitten inne inseln kirchen langweile leiten leitet liebste madrid mathematiker menschlich methoden mr neidisch neunzig nutze nutzte papiere pfannkuchen scheiben schwimmbad sitten sogenannte taxifahrer trinkwasser tödlich unfähig unfälle verben werkstatt wertvolle wüssten zusehen zuverlässig ärgerlich abgereist adam akzeptiert angemessen ann arrogant aufgestellt aufregung auszukommen batterie begabung begegnete begrenzt begrüßen bereite bremsen dialekt drache ehemaligen eingebrochen empfindet entführt erfinden erfüllte ernten ernährung forderungen französischlehrerin frühjahr general guckt gärtner gürtel hiermit hinab hinsetzen kamel kaputtgegangen kollege kontrolliert koreanisch mach's musstest notizbuch nähen persönlichen portugal quer reduzieren reinigen richtet samen schein schoß sicherer single software stall stattdessen strahlen unwohl verletzungen verpasste vladimir vorzubereiten whisky zittern zutiefst zwanzigsten zähnen zündete
+116 anstrengend aufstand aufwachen ausgesehen auszusprechen babys baten bedürfnis befahl bevorzugt bewaffnet binnen brasilianer couch dinosaurier dolmetscher echtes einschalten elegant erbe erheben erlangen erschlagen eröffnen eule forscher frischer gebäudes gefangene geistig gemessen gentleman genuss geteilt hamburg henker hergekommen hervorragende historischen kräftig la malt misstrauen mittags nickte nähert oberste parkstraße quadrat rabatt romantisch schwarzer sinnvoll sodass sonderbar spielsachen streckte stufen süchtig telefonisch tragödie tuch ungarische vereinten verlierer versichert verspricht vertreten vorsitzenden weckte weitaus weißer wichtigkeit widmete witwe wohlhabend yumi zeitalter zuweilen ängstlich überzeugend abgeschafft alexander anfassen angefahren angeklagt ausgebrochen ausgedacht beabsichtige beabsichtigt beizubringen bestritt bestätigt beweist blüht christus deutsches egoistisch eigentliche erhoben ertrunken eßt feder feigen fein fülle galt gegenstände gehasst gestoßen größeres göttin haken herkommen hoffnungslos interessierte joghurt kommunismus kreuzung krokodil kürze langweilt laub lehrbuch läden mischung muskeln nadel napoleon nächster nützliche orten pfeifen prüfen puls reiches scharfe schließ schraube schuppen sonnensystem speck stumm talentiert tankstelle toller unfalls unmittelbar unterkunft unterschiedlich verachtet verriet wage wesentlichen wortschatz zubereiten zurücktreten ähnliche abgeschnitten absolute anwenden astronauten ausgelacht auszuführen autofahrer beachtet beiseite beleidigen bestellung bezaubernd binden breitete dankte deckel denjenigen dorfes eingesetzt einschreiben einzigartig erlaubte erwähnen f filmen finanziellen fortgehen friedhof frites gegenwärtig geklingelt identität klappt kleinere kumpel kündigte lauschte lebende matthias mochten mütter nebeneinander offizielle pflegen reißt riskieren räume salzig schlamm schrecklicher schweinefleisch schämt sees sitzplatz sogleich sonnabend säugetiere unterlassen verständigen verteilt vorbereitung vorwürfe weswegen wiegen wusstet ziegen zurückrufen ändere übertrieben abgeholt angesprochen anschein auffassung aufgebracht ausführen ausstellung außerirdischen bedeutete bedürfnisse belgien brown chinesisches denkweise dergleichen drüber dummköpfe durchgefallen ebendas ehrlicher einnehmen enkelkinder ergreifen erhöhen extra flach flüchtlinge gefalle geistigen generationen gerannt geschätzt gestürzt gutgeht harten hundes hängte hüten i jahrhunderte krähe kämen legten lieblingsfarbe liegst lustige offene phänomen postkarte regionen rings rollen ruhigen räuber samis schalten schweiß schwierigste teilnehmer teilten trainiert umfasst vermutung widmen abgerissen abwechslung anbieten anschließend anwendung anwesenden arbeitsplätze aufgegangen aufgehoben auftreten aufwachte ausdrücke bauten begeht behauptung beute birnen blüten brücken böser denkens doppelte eigen emotionen enten erworben erwähnte fahrkarten finanziell freiwillige führung gedenken geradeaus geschäftlich geübt giftig greift handwerk heilt heiratsantrag hinweis hubschrauber igel insekt kennenlernte komplizierter kompromiss lache meldete metern nachteile nudeln nützen privatleben psychologie reichste reiner sammelte schnellsten schädlich sing struktur technologie toleranz trennung umhin verborgen verfallen verkleidet verreist versäumt vertraust verzeih vielzahl vorgefallen wohnten wunderschönen zamenhof zauber örtlichen absagen ahnte anderthalb anerkannt angehalten aufregend beantwortete begleitete berichte betrügt bewußt bildern blinde busse demnächst dornen dunkler eingefallen einzuschlafen entfernte epoche erscheinung examen fasst flugzeuge füge genial gespenst gesundheitszustand gewisser gezahlt großvaters grüß halle haltung hebe herausforderungen herd herkunft kathedrale klingeln kriegst lektüre lojban malte mennad menschliches nebenwirkungen niedrigen normale plane ran römische sagtet schiffes schinken schlugen schwierigkeit seide spülen starkes stiehlt streich streitet traditionen trinkgeld ursachen verhindert verlegt verlierst verrückte versprechungen vertrauenswürdig villa visum webseite weinst weintrauben winde winkte zigarre äußeren
+117 angelegt anteil anzeichen arabischen aufgehalten aufzuräumen betrag blinden cousins deinetwegen diesbezüglich eifrig eingeschlagen eingeschlossen englischer erben fit französischunterricht füchse ganzer gefährlichste gekämpft geschäftsmann gesprungen gestehen gewidmet heilmittel historische jagt jahrzehnten jegliche jones jährlich kg lebend leine lobt losgehen menschenverstand menschlicher mitmenschen negativ neige nennst niedlich oberen probier provinz reihenfolge reue rüber samstags schmutzigen schwache schweigt schwerste sprung symptome unfreundlich unsichtbar venedig vergleiche vollmond vulkan zahlte zirkus ähnliches ahnen alkoholiker allerlei anzuziehen apfelbaum apfelsinen aufgebaut aufgeschrieben aussagen auszuschalten ballon bedaure beeren beklagt belegt beliebter benommen bescheidenheit beschrieben brei dazwischen diktatur eingeführt eiskalt ergriffen ertrinken faule formulieren frustriert fügte gefärbt georg gesichter gnade grundschule heirateten herrschaft hineingehen hirn häusern inspiration japanischer kilometern klopft kreativität köchin ledig lincoln mußten nachthimmel nannten paarmal perspektive pflanzte picasso pilz reines riete räumte schmeckte schmutz schnellen schreibmaschine selbständig serie sinkt sonnig stäbchen stärkste suchten tolles tore trennt ungewöhnliches unmögliche unruhig verbringst vermißt verrichten verzeihe vierten vorschlagen vorschriften wagte wahrheiten weggelaufen weggenommen zelle zellen zimmermann zimmers zitrone übernommen übungen abgegeben aktuelle alpträume ananas andauernd anstellung anton arbeiteten ausfüllen ausländischen ausprobiert ausweis axt befreit beging betet bezahlung brachen buchladen busfahrer cola demut dienste diktator eingerichtet element entwickelte erlitten erstaunen erzielt fauler finanzielle fluch flöte fragten füreinander gemeinde gestrigen geärgert gleicher gratulieren grünes gästen handwerker hierhin härter jagte japanisches kairo lachst lamm lateinische medizinische mitgefühl munde obama probiere rutschte räumen schnaps schneemann schnellste schädel seltener staates steak tanze teilnahme trump ungarischen unterrichte unzählige verbesserung verpaßt vorgehen vorhersagen welle wissenschaftlichen zahnbürste zehen überwunden angezündet anhand ankamen anstrengen anvertrauen auftritt ausgezeichnete ausrichten baumes beantworte bedingung benahm bewiesen blödmann buchhandlung clown donald donau dummer ebene einlegen einsamen empfahl ewigen fassung fernbedienung ferngesehen festgestellt festhalten frech freundliche gebunden gedenkt geimpft gemietet geschieden gramm gänse gültig haushalt heimatland ignorierte immerzu jazz kauften konkurrenz konntet lehnt leidenschaftlich leistet liebesbrief loszuwerden lucy lügnerin mitzubringen perlen prinzen reinen reisende resultat richtiges rio ruhiger san saturn schlafanzug schmilzt schneite sichere sportler stürzt teleskop terrasse terroristen trockenen trocknen unentschieden unterlagen verlange versetzen versichern videos vielfalt vorm väter weist weitergeht weißwein wendet wesentliche woraus wurm wäret zerriss zwerg zögerte zügen ältesten amerikanischer athen auszusetzen bakterien batterien bayern belohnung berichtet biegen blei braunen briten charme eingepackt engen entsetzt erschrecken faszinierend faulen feldern flüssig freundlichen g gehorsam gelächter geräte gärten halfen halskette hauch herde hindern jahreszeiten jüngerer kabel ketchup klagte kratzen kräften kämpfe labor leiht marathon mengen mithalten modern nähern nüchtern ochsen platten rechne rettung rindfleisch ringe rufst sau scharfen schnappte sexy spanier spiels ständige toilettenpapier tonnen unbeeindruckt unerwartete verdächtigen verhältnisse verletzung verschiedener verspürte vertraute wachstum warfen weckt weide wertvoller wirklichen zugegeben zunehmend überfüllt überstunden
+118 abreisen absurd angaben aufbewahrt aufrichtigkeit aussichten bedankt bedenke bekleidet beseitigen bestrafen bevorzuge bleistifte blöden celsius darstellen diebstahl durchgehen erdgeschoss ertrage eures feige fließen friedens gehängt gepflückt gleichsam hai handle haupt hingezogen hoher höhepunkt inflation irland junges kapitalismus kindisch klage kochst kreativ kreide kämpfte leder legende liebes liebling list menschlichkeit misserfolg mitbewohner mädchens möhren nachdenklich nassen neffe neueste nichte objektiv optionen programmierer radfahren reizend reißen ruhige schicksals schiedsrichter schlank schlechtem schmutzige seither selig seltene senf silbe smartphone stamm steige stimmten stritt todesstrafe torheit tunnel tätet ufo unklar unnötig verbarg verbreiten verdammte vergiß verstorbenen vorgesetzten wachen wal waldes weibliche wiener wimmelt wäldern zugezogen abreise abschließen affäre albert alex ansteckend astronomen ausgenutzt auswählen bedrohung beeilt beneidet besserung bete betete beugte bewerben bilde bittest bleich chefs christ christentum circa dampf disko drink durchgemacht dänisch ehrgeiz einhundert einwohnerzahl elektrizität emotional ergebnissen erzeugen folglich füllt fünfhundert gans geburtstagsgeschenk geldbörse genervt gesprächig gleichermaßen grenzt grillen großartiger habest handtücher helfer hässliche illusionen impfen inspiriert korea korruption kostüm kritiker köpfen laurie laylas leber legal leidenschaften lieblingslied lächelnd mayuko mitteln momente mondes motivation natürlicher organismus pack plastik predigt produktion russe sehnt seist senkte seufzte singst sprachlos stellung stufe tempo teufels uhren unterschätzt verbrennt vergeßt versorgen verängstigt viermal vorlesen weiche weigere weihnachtsbaum weinend wichtigeres willigte wörterbücher würfel zufriedenheit änderung äußerungen apfelkuchen apfelsine arbeitgeber architekt arroganz arznei aufnahme ausfindig autors beendete befinde begreift beifall berücksichtigen besteigen betrübt bevorzugen club cm diamant dreitausend drucker durchgelesen durchschnitt dünne eifer eingebildet einsicht eintopf einzustellen empfehlung erhebt ermöglichen ernsthafte erobern erspart erteilt feinden feindes fände fünfundzwanzig füttert gebadet gegenwärtigen gehörst gelegenheiten gestatten gestrickt gesunken gewinner grade heft hindert hobbys hörer jammern kartoffel kellnerin kirschen klugen konzept krähen leistungen liefert läufst mischen mittleren mächtiger nachkommen nirgendwohin nordamerika note opposition organisieren pessimist prima putze rhein rührt schnappen schriftzeichen schuldest schütze seltsamer sibirien sinken spüle st stiefmutter stoßen tabak tennisspieler teuren the tim tische toast tomate toni untergang unterlaufen unwichtig unzuverlässig valentinstag verdoppelt versorgt vorübergehend wahrhaft weges weihnachtsgeschenk wende werd wich wird's wurdet zettel zutritt übernimmt abteilung angebracht aufgezogen aufhörst aufsuchen augenblicke ausgeht befehlen berechnen beutel beängstigend budapest chr cookie defekt demonstranten depressionen dom durchschnittlich dörfer einklang einkäufe elemente ern erreichbar erstmals fernzusehen fester flitterwochen fröhliche fürchterlich gedenkst gen gerede gewaltig gewöhnliche harmonie harvard heiliger herrschen herrscher herzinfarkt händler hühnchen immerhin industrie kanal kessel kleiderschrank kleingeld komitee komplimente koran korn leugnen meisterwerk mitbekommen monde munter museen niederlande obdachlos pool portion produzieren rechtfertigen renoviert reservierung respektiere richtungen rächen rührte scham schnarcht schnecken schreck schwager sehenswürdigkeiten semester sich's soße sparsam späten stabil stadion stechen strebt studierst training ungesund urgroßvater verachtung verliehen vernichtet vernünftige versprichst vertreter vorausgesetzt wechsel widerspricht wirt wohnungen wundert wüßte zeigst zeitplan zugänglich zuhört überschritten abwechselnd albern altmodisch anzeige arbeitstag bahnsteig beförderung behandle beitragen beklagte beobachtung bereute beschuldigte besichtigen bestürzt bloßem bürgersteig chor city dämon e-mail-adresse e-mails eignet empfand erfasst erholung erschrocken eu eva funktionierte gattin geringer geritten gesellschaftlichen gesünder gierig hänge interessierst irgendwer jakob jeglicher kameras kapital klempner klicken letztem liebevoll muster müßten niesen norwegisch pferden pluto präzise respektvoll ruinen rücktritt schilde schwören spatzen stadtteil steig sturz säugling theorien tierarzt toren tourist traditionelle unsterblich unterm unterstütze unterzeichnet veranda verblüfft verbrannte verrät vertrieben vorbild waage wacht wandel warteschlange wechselt weiterer wenngleich wetterbericht wirkliche zeichne zumachen überraschungen überzeugungen
+119 amerikanerin apparat arschloch aufzunehmen ausverkauft badet bankrott beeindruckend befasst befürchten begriffe bekämpfen benötigte bescheuert beschrieb bestreiten betrüger bewogen bewunderte billigen biologie blond brüste chirurg dima ehrgeizig eingegangen eingenommen eingeschaltet englischlehrer erdnüsse ereignet ergab erweisen falten familiennamen fingerabdrücke formel französin frühzeitig fußballspieler gegossen geheimen gemüt gewissheit gewähren gewährt giraffen glücklichste glücklichsten halbinsel heimatstadt heiter herausbekommen hinausgehen hingefallen hingetan hinters häuschen interessanteste k knast kohlendioxid kurve landwirtschaft marilla markus mähen netten packt quittung rassismus regenzeit reichtums rücksicht sandte sarg scharfes schlafengehen schlimmeres stifte stolperte streiche strengen strömen stürzen südamerika tauchen theaterstück traurigen trockene verabschiedete vereint vergeuden verkleidete verliebten vermutet vernichten verschwende vierte vorerst wartezimmer wehte weiterleben wiedergefunden wirtschaftliche zeremonie zufälle überlegte übertreibt abwaschen aktien allzusehr angerichtet angestellte aspirin aufgetaucht aufgetragen ausmacht befürchte beschäftigung betreiben bliebe blumenstrauß dachtet darstellt donnerwetter drücke dürre eiffelturm eingesperrt elektrische empfindlich entscheidend erachtens erfreuen erregen erwachen erzielen falsches familienname fertiggestellt feuerwerk fortsetzen freust frühstückt fängst gefiele geküßt gemeinsamkeiten gestehe goethe großstadt grüßt hat's hauptfach hausfrau hierzubleiben hindernis hinnehmen hokkaido höheren innerlich james jude jugendlicher kleinsten klippe klub knien konzentriert korrektur kräht kulturellen käfer kämpften landkarte leichtgläubig lernten längsten mager man's meiden meldet nagoya nährt ohrfeige optimismus pandemie postleitzahl raben raumschiff rühren schalter schicht schwierigsten seen singapur spazierengehen spruch stier strauß syrien tatort tippen toiletten tollen truthahn tu's typische unannehmlichkeiten unheil unternehmens verdanke verkündete verleiht verlief verlängern vernünftiger versammelten verschaffen verschluckt verteidigt vorhergesagt vorkommt wecke zehnmal zurückhalten zuversichtlich zählte überließ übernachtet acker andererseits andermal angeklagten angenehmer anprobieren anständig anwältin app aufeinander aufführung aufgelegt aufgelöst aufgeschlossen aufnahmeprüfung ausdauer ausgemacht ausgeraubt auszugeben auszumachen auszuruhen auszusehen bedienung beschreibt betragen brav breiten breitet brote buk bunt definiert derselbe eingezogen einheimischen einzuladen eisenbahn entkam erdboden erhältlich etliche fledermäuse frankreichs fördern fördert genoss giraffe gratuliere grönland gurken hanako haßt hereingekommen hilflos ii indianer intuition irak kalter kamm kamst kanadische kartoffelsalat klarheit kohl komplexe kopfhörer kühlen kühler künstlerin lachend lauschen limonade locken ludwig läuten menschenleben mikrowelle mitteilung nationalität nenn nervig normalen nützliches ober orgel palme pfeift pfennig physiker pianist picknicken postbote redeten reiter repariere riefen roter rutschig schweres schwächer sehnen star strafen stünde traten unaufhörlich ungeduld unterhält unterschiedlichen unterwäsche unverschämt verführen vergebung verging verkäuferin verrückten verrückter vertreiben wanderung welten wespen white widerlich wiederhole wiederkommt willens wunderschönes zehnten zitat zitronen zugegen zugelegt zurückzukommen zweierlei überlegung übertreiben adoptieren albtraum amtssprache andre anführungszeichen angeklagte ankommst antiken anzupassen anzusprechen astronaut atme ausgelassen ausnahmen bedeutungen beethoven beinhaltet ben benimm beschaffen beschränkt beschwerte bestimmtes betont betrachteten bewahre beziehen blockiert bloße borgen butterbrot clowns covid diana elektrischen entscheide entsprechen erfand erfolgreichen erfolgs erfolgt erschießen erschrak erschüttert erstmal essig fachmann fans fehl feuerwehrmann gedemütigt geduldiger gefährlichen geladen gelehrte geprägt geschützt geäußert göttliche hang heinrich helen hellen herauskommen herbei hypothese infiziert interlingua junggeselle kartons kleidungsstücke komplizierte kopieren kritisch kurzes leitungswasser lineal lippenstift losgegangen lädt längere magie mario martin meinetwegen merkur mikroskop mitarbeitern mühle mülleimer neptun newton nichtsnutz nichtstun nötige polnische poppins probierte punkten r red regierungen reh russischer samt schaltet scheiß schießt schildkröten schnauze schnecke schnees schöneres selbstständig service sms sofern spannend sportwagen sprit start stehende streicheln stroh studiums ständigen stückchen t tatarische therapie tiefsten töne umarmt unangenehme ungerechtigkeit universitäten unvermeidlich veraltet vergeudet vergewissern vergib verlegenheit verleihen vermitteln versichere verspätete verteidigung vielerlei vorgesehen vorige völkern wahrhaftig weigern weltmeisterschaft wetten wiederhaben wiederholung winzigen wirksam wirkst währt wänden wäschst wöchentlich zeichnung zitterte zugemacht zurechtkommen zweig zwerge überblick überfallen
+120 abfall aktuellen analyse anderswo angela ansieht ansprechen anzuhören apotheker atmete au aufzubrechen auswärts autoren bade beeile begegnung begleiter behielt beliebige benimmst beruflich bestiegen beteiligen bewegungen botschafter bundesstaat bunte dulden dünner edle eingetreten einholen einkaufswagen empfunden erdoberfläche erfahrener erfolgreiche erforscht ersparen eulen ewigkeiten fasse flecken flehte forderung francisco freitags friedrich fächer füttere garantieren gebraten gebrauchtwagen gedruckt gefroren getreide haft hereinlassen hohem ingenieure jetzigen jährige kaugummi knoten knöchel kroch leonid linien löschte mischt missfällt nahen notwendigen ohrringe olivenöl pfirsiche projekte rakete realistisch rieb rinder rollte sam schiefgehen schritten schöpfer seiest song stach streichholz studien stürmte trauriger u ukrainisch unbekannte untereinander uranus vermeide vermisste versteh vertreibt vierundzwanzig vollkommenheit vorstellungskraft wasserfall wasserhahn wasserstoff womöglich youtube zeile zunichte zuständig zweifle überlebte abgelenkt allemal allzuviel angehört anlegen applaus argentinien atemberaubend atheist aufgepasst ausgelöst basis baue becher bedrückt bemerkenswert bergsteigen beschützt bestens betroffen beworben billige bittere bzw chinese dargestellt delphine demokratischen denkmal dichtung disziplin dritter dschungel durchmesser dümmer ehering er's erfolgreicher erfordern erstellen erwartung erweitern fadil farm fasten feinen fernhalten finsternis folter fremdes frist fußballmannschaft fußgänger fänden gange garantie gebot geduscht gegeneinander gelitten gelächelt genügen gier größtenteils hamster hindernisse hinlegen hinsichtlich hirsch hm hochzeitstag hongkong höhere ironie jahrzehnte kandidat kirschbäume klingonisch komische kommission krokodile krumm köln künstlichen küss lachs lebenslauf magenschmerzen mailand maßen meerjungfrau messe mikrophon mittagsschlaf mozart nachhauseweg nachteil nacken neunzehnten nähme obersten personal pessimistisch pfiff pflanzt pinguine planung qual rabe rechtschreibfehler reisenden religiösen romeo ruinieren sanfte schlucken schwieriges schöpfung sehne seltenen sichern siehe socke sorgte stande strahlt stumpf säugetier taiwan tickets tja tänzerin umwerfend unterbrach unterdrücken unternahm unverständlich vergingen verhandeln verirrte verlobte verschlechtert verstoßen veränderte volleyball vorname wahrnehmung warschau weltreise wettkampf wladimir wundervoll wölfen würstchen zerstörte zuallererst zufriedenzustellen zukünftige zusätzliche zwillingsbruder äste übe übernahm absatz aktivitäten alarm angekündigt angeles apfelsaft arbeitslosigkeit atomwaffen bankkonto becken beheben behindert beliebteste besorgnis bestandteil bestelle betreibt betrieben bezogen blinder computern curry drehe dreieck eichen eignen einsteigen einzugestehen enkelin erlebnis erleichterung ersparnisse erstreckt erwecken erziehen fabriken faktoren festung fledermaus flicken frühstücke färben fünfte fütterte geheilt geheimnisvolle geiseln geklappt geneigt genesen genesung gepflegt geschweige gespenster gestank glanz glühbirne go griffen grundlegende gunst hamlet handschellen hauptbahnhof heil helle heut hierherzukommen hiersein hinweise hundefutter innern interview kanne kehre kisten klassenarbeit klinik kloster kombination kometen komödie konservativ königstochter libanon lobte margarine meg mild morgengrauen mächtige männliche möwen nachhause p polizistin popcorn populär privatsphäre propheten putin putz putzte real regnerisch reife reisten relativitätstheorie religiös religiöse rieche russin saubere scheiterte scherzen schliefe schlittschuh schlösser schriftstellerin schulzeit schwalben schwerkraft schämte seins sitte slowakisch sonnen sprachenlernen staatsbürger startete steck steckst städtchen störung stößt technischen terminkalender tragt trainieren twitter tätigen umsteigen umzug unablässig unglaubliche unwetter verabredet verdächtigt verlorenen verrate versager verschicken verschickt verstopft versunken videospiele vorbereitungen voreingenommen vorhatte wachsam wehe wehtun werken wettervorhersage winzig wähler zielen zufriedenstellend zukommen zurückkomme zusammenzuarbeiten zusätzlich zwitschern überallhin überarbeitet überdenken üblichen abstellen amüsant angreifer annähernd antwortest arabische arbeitszeit ausbrechen ausgestorben austern beeindruckte begehrt behandelte behält behälter beiträge bekanntesten berühmtesten besatzung bläst bosheit charmant definition denker depression detektiv deutete diskussionen echo einschließlich empfiehlt entworfen erdbeere ertrank erwischte essbar fallenlassen flieger folgten freundliches friert fähre gasthaus gebete gebieten geiz geklopft gereicht gerieten gesorgt geständnis gewaltige gewissermaßen glänzt grundsätze göttern ha hartnäckig heftigen hierbei holst hörner interpretation janni kanntest kehle klarinette klassischen klügste koma kopfweh kopien korrupt kostbar kreditkarten kriminellen körperlich lagerfeuer legst liedes link losfahren meere mindestlohn mittagspause nationalen neffen nen niederlanden normales notwendige nuss option ordnen ordner orkan pflege politisch privaten profil pub pyramiden rannten rauchst rausgeschmissen reichsten rentner reporter riesen riesiger rind rohe ruh rät räum schimpfte schlosses schläger schlägst schnelles schwammen schweige schwiegervater schwindelig schütteln seh sicherste silvester sommers spontan springer statistik statistiken staunen strömung sturms talente taninna tausendmal teenager thailand trockenes trocknete tschechisch ungeachtet unglückliche unteren untersagt unterziehen ureinwohner verabscheue verbot verfolgte vergesslich verrat versteckst verstünde verwöhnt vitamin vorwand wahrgenommen wassermelone weck weilchen wertlos wiedergutmachen wiesen wikipedia wirkten wissenschaften wählten yokohama zeigten zeitraum zerbrechen zerrissen zinsen zugelassen zwecklos überwiegend
+121 abgebrannt afghanistan akt allzulange angestrengt anpassen assistenten atombombe aufbewahren aufgebrochen aufkommen aufrecht augenbrauen auseinandersetzung ausgezeichneter ausnutzen ausrufezeichen ausrüstung auszuprobieren balken begleite begreife beherrschung belohnt bereichen bergab besonderer betonung blonde boten college dateien derartiges diagnose dichte dosen drein einfällt einzugehen enger erheblich erhielten erledige errichten essens fangt faulpelz fernen funktionen führst gedenke geerbt geheißen genehmigung genäht gerechte gesandt gesegnet gespart gesundes gleichgültigkeit gleis grabe grob guttun günstige günstiger hartes hastig hausaufgabe hecke hervorragender hinstellen hotelzimmer hülfe instrumente jerusalem juckt juri kantine kaufmann klagt kobe kotzen kratzte krieger kräftigen körperliche l laubbläser lehrern machtlos missbraucht mühen nachname nationalhymne negative niedriger nikolaus pandas parallel petersburg phase pinocchio preußen psychiater qualifiziert quälen raucher rechnet rohen rumänien sahst sattel schlachten schlitten schloß schmelzen schmerzhaft schornstein schurken shanghai sonnenstrahlen spülmaschine strafzettel streite taktik tapferkeit taro tippfehler traust trompete träne töte umdrehen umzuziehen undenkbar unruhe untersuchte unterzeichnen verachten verbrechens verlangst vernommen verschwiegen versuch's verteidiger verträgt vetter vieh weiblich weitgehend west windschutzscheibe winzige wunderschöner yamada zehenspitzen zerstörung zeus zuflucht zurückgelassen zurücklassen zuzusehen zweitgrößte zögere übertreibung abneigung afrikas amerikanern aneinander anrief anstieg apfelbäume arbeitssuche astrologie aufgeführt aufschreiben bearbeiten bedecken bedeckte begleitung beharrlichkeit beispielsweise beispielsätze beliebigen berührung beseitigt bestehe bestätigte bezeichnete bildeten bin's binde blasen blickt blutgruppe brasilianische briefmarke bruno charles comics deckt diebstahls dir's direkte drama dunkles durchschnittliche einführung eingefangen einsame einzigartige einzuholen empört enthielt entmutigt entsetzen erfinder erstens eröffnete esperantisten ex explodierte falscher fan fandest fehlten feine festzustellen franz früchten gebucht gefährdet gegrüßt gehauen geheime geizig geniale geringe geschmückt geschrien gesunder gewöhnlichen grundsatz grüner güter hereinkam hingestellt hinterlässt höflicher idealen isoliert jiddisch johns jüngsten kamele ketten klappen klarer kleidern klären kreisen krümel lampen langweilte leih lustiger ländlichen läutete machbar majestät manchem maulwurf mithilfe moralische morgendämmerung mächtigen nachsicht nebels nö oberflächlich ochse offenem oftmals piraten planst rasse regime reinkommen rezession riese riesiges ringsum ritt roh schachspiel scheine schraubenzieher schwarm schäden seemann selbstwertgefühl shampoo sichtweise spannung spezies staubsauger stirbst streichhölzer summen susan südkorea technische titanic toter umfang umgibt unbequem untersuchungen unverheiratet vegetarierin verkaufst verschmutzt verschüttet versprecht verstarb verteilen verzehr verzweifeln vorgang voriges vornehmen waschbecken weggeworfen wehgetan weltbevölkerung wiedererkannt wiederum wunderbaren yoga zahnpasta zahnschmerzen zwischenzeit ärmer ärzten überholt überredete abfahrt abgewaschen abzuhalten abzuschicken akten aktion aktuell ameise angemeldet angespannt angewendet anleitung anmachen anmerken ansonsten architekten armenien aufgebraucht aufgehen auftauchen auseinanderhalten ausgetrunken bande baseballspiel beamten begeistern beitreten belästigen bemerkenswerte benachrichtigen berechtigt beschämt beurteilt bewerkstelligen bewirken blondine blutet briefumschlag brüdern bunten ddr definieren drängte duscht ehepaar ehrt eigenartig einfachheit einfachste eintreffen einzumischen endlos englischlehrerin entgegnete entschlossenheit erforschen erleichtern erobert esszimmer everest fahrschein feiertage fesseln festplatte fette feuern fitnessstudio freiwilligen freundlicher fuße galaxie gassi gefertigt geguckt geraden geschwätz geschähe gesetzen gewinnst gleichheit großbuchstaben harter hege herausgegeben herstellen hingen hinzuzufügen internetverbindung investieren japanerin jean joe kabylei klavierspielen knall kniete kram kriminelle kämest küchentisch lebensweise lenken lästig mail manne marke masken maßstab medaille mehrfach menschenrechte merkel mittelmeer mondlicht moslem mädels mängel männlich nara nimmer nächstesmal passende passenden patriotismus perfektion perücke pflaster profilbild radfahrer rang raumes rechenschaft renaissance ressourcen rohr ruhte schlafend schlossen schmal schokoladenkuchen schälen segel sende slowakei sorte spare spiegelbild spürt sterblich taschengeld telegramm thron traditionellen tricks umgekommen ungeschickt ungewöhnliche urteile usw veganer verbreitung verdächtige verdächtiges verfiel vergrößern verhielt vermuten verwirrend vielem voraussetzung vorenthalten vorhabe vorhast völliger walde weglaufen wehren westlichen wunderbares währung zart zaum zukünftigen zulegen zurückkam zustände zuzustimmen äußere überprüfte
+122 ablegen achtgeben aha akte altstadt analysieren angehörigen angewohnheiten antarktis aquarium archäologen ausging badeanzug bauchschmerzen baustelle beachte bedürfen begleichen beigetragen bekanntschaft beleidigungen beliebtesten berggipfel berufen beschert beschluss betritt betrunkenen boris brennenden briefes broschüre busen bügeln carlos centauri deutlicher duldet dürften ebensowenig effektiv eilt einfachsten einfall einhalten einigermaßen einsetzen endgültige entgangen erfolges erkälten ernannt ersatz erstellt erwacht expedition experimente fahrzeuge faltete feen fehlende feuchte fluchen flügeln flüstern fordere französisches frühe funken geeignete gehn gereizt gescheit geschäftsreise gesellschaften getestet gewöhnlicher grammatisch groben gähnen harmlos hiergewesen händchen initiative instinkt irrtümer jahrhunderten kanadischen kommas kopfkissen korrigiere kraut kreise kreises kulturelle lebensjahr leichtesten lichtschalter liebend liebenden liisas löhne malerei meckern mehrzahl melanie merkwürdige milliardär mir's monatlich motto männchen nachtigall normaler offenbart offengelassen onkels paare panne partys pazifik pflücken pressekonferenz professoren präsentation pulver raupe reform reinigung romantische ruderboot sammle sandra schiebt schimmer schlussfolgerungen schluß schnitzel schnur schrieben schwitzen schwor schwung segne selbstgespräche slowenisch sonnenbrand sozialismus sprachliche staatsbürgerschaft stange stillstand säen tagelang thermometer tipp traktor tulpen umarmung umsetzen untergehen unvernünftig variante verdammten vergraben verlässlich vernahm versetzte verwendest verwirren verübt vietnam vitamine vorigen vornherein vorstellungsgespräch wang warmer weggehst weibchen wiederholte wirtschaftlichen wortlos zoll zornig änderst äußerung übereinstimmung übergewicht überstanden übertroffen abgehalten abgelegt abkommen abscheulich abschnitt abstreiten abzulenken aktentasche aktualisiert akzeptiere altar amen ansah arbeitern arbeitszimmer atlantik aufgehängt aufheben ausgefallen bedankte bedrohte begabter beglückt beharrlich beieinander belegen bessern betrachtung bettdecke blättern bock cds chile chips code depressiv dermaßen dialekte diente direkten drück dutzende dämmerung eiern eigentümer einspruch einverständnis einwände ellenbogen engagiert erkrankung erlernt erläutern erweitert extreme feiner felix feuers freud furchtbare galgen galileo geboten gefälligst gefälscht gelehrter geliefert gelähmt geschadet gewand gieße glied greis großgezogen gruß gänsehaut gönnen herrliche heruntergefallen heruntergeladen heuchler hochwasser hundehütte hungrigen hülle johnson jüngling kalb kann's kinn klauen kleben kluges koalas kommentieren kontaktlinsen konzentriere kunstwerk launisch lebensmitteln leeres leibe leistete lindern lächle meerwasser meisterschaft merkst merkwürdiges motiv männlichen mönch müdigkeit müllers neunzehn oliven optimisten orchester papageien parfum passe pizzen pizzeria plaudern polnischen pralinen preisen prioritäten psychologe regenmantel reichweite reinste reißverschluss resultate rimas riskant ruder rückt saison satelliten schlaft schlagt schlechtesten schlimmen schreie schreitet schwaben schwangerschaft schweben schwebt selbstbewusstsein selbstsicher siebten spendet spendete spiegelt spielplatz spräche stank startet stießen stockwerk stritten strümpfe stütze südlichen tadel tango tank tatarstan textes typischer unabhängiger unbemerkt unentwegt unordnung ursprungs verachte veranlasst vernehmen versammelt verse verständigung verzehrt veröffentlichte viren vision vollendet vorräte vorzüglich weiblichen widerwillig wiedererkennen windows wörtliche zeitvertreib äpfeln äußerste überfluss überfordert überglücklich abgeschickt abgestürzt abheben ablenken altern alternativen angreifen anstand aufhängen aufstieg aufzuregen ausgetauscht außergewöhnliche außerstande beeilst beherrsche belegte beliebtes beliebtheit bereitwillig berücksichtigt beschwerde betrunkene bezirk blauer bog bonbons buchen buddhismus dableiben dagewesen darstellung date deck demokratische diplom diplomat draus dringt drittes eingelassen einigung einwandfrei einzukaufen ekelhaft elektronische entgeht erblickt erhofft erklärst ermüdet erneuern ertappt fels florida flugzeugs flussufer fragezeichen freiem freigelassen fühlten geahnt gedeckt gefoltert gegenwärtige geistern gelehrten genauen genauigkeit gerste geschmolzen geschäften gespürt gestartet gewaltigen gewissenhaft glühwürmchen göttlichen handgelenk heilung herausgekommen hummeln hungern hälften hübschen hündchen individuum installiert intensiv international interpretieren jahrzehnt jemandes kasan katholische keinesfalls kirschbaum kleiden kleidet kroatien käsekuchen laura leerer lokal lokale lungenkrebs lächelten marine mayonnaise meile meistern milde misch mitgehen mutigen nacheinander nachttisch neujahr nordkorea nr offener okinawa pedro personalausweis pillen platzt plätzen portugiesische programmieren propaganda provozieren präsidentin pudding pärchen quadratwurzel radiergummi ratsam rechter regenschirme reparierte ruhiges rumänisch röcke schaufenster schlagzeug schnabel schüttete siegt skorpion speise spezialisten status sternschnuppe storch strahlung summte tolerant totale tresor täglichen untergegangen unterhielt unterrichts unterrichtsstunde unwiderstehlich unzufriedenheit unzureichend verabscheut verbietet vereinbaren verheimlicht verlernt verlobung vermieden verständnisvoll vertrau verweilen verwendete verwiesen vollständige voraussetzungen vorgeht wahn wandelte wechselgeld weiss weiterzumachen werft wespe weste würdig zeh zwiebel zwing ähnlichen ähnlichkeit übersteigt
+123 absetzen ankomme ansprüche arg arktis asteroiden atemzug auffrischen ausdrucksweise ausspricht austauschen außergewöhnliches bauarbeiten beachtete bedauert befragt beobachte berechnet berichtete beruhige berühmteste beschloß besteck betteln bewege bissen brasilianischen briefmarkensammlung brüssel buchstabieren bürokratie dannen davonkommen dienstmädchen drastisch dritt durchzuführen dämonen ebbe ehen ehrfurcht eifriger eingestiegen eingetroffen einigkeit einkauf einrichten einwanderer einzeln eiscreme eitel emilie englisches entfernten entscheidest entsetzlich entsinnen erkenntnisse erlangte ermöglichte ernster erwärmt esstisch evolution fehlschlag feigheit fertigzustellen finnen flüssen formuliert freundeskreis frieren frühaufsteher frühmorgens fügt galaxien gartens gastfreundschaft gebrochenes gefesselt geflohen gefriert geliebter gemeine georgien geringen geschriebene gläschen gnädig grube größen gucke hauptstraße heiser heizen heißem hennen herausgestellt herrschenden herstellung hieltest hintereinander hintertür hiroshima historiker hummer hässlichen ihretwegen inbegriffen ironisch joseph judy kategorie katrin klebte klettert klingel knacken knöpfe komet kommende konversation koreanische krim krug kämpfer langweilige lebhafte lehnten lehrbücher liebeskummer lockt loslassen magische mechaniker meeresspiegel milder mitarbeit muttertag nachvollziehen nackten nasse naturwissenschaften nächstemal nördlich obdachlosen objekte offenstehen offiziellen omas parade parkte paßt phantastisch privat private protestieren rausgegangen reellen regisseur reiz rendezvous rhythmus riechst romantik rückenschmerzen rückgängig rückseite sammelten sauberes schauspiel schieße schimpft schminken schmücken schneeflocken schwang schwersten schäferhund schülerinnen sekretär shoppen siedlung sir slowenien spezielle spitzen spukt stadtviertel sternbild stinksauer strecken streicht stärksten störte substanz sympathie taste tataren teams tests theoretisch treibstoff täuschung türken ungenießbar unterschätzen unterteilt verbannt verfasser vergangenes vergnügt verklagen verlängert verpflichtungen versicherte vollbringen vorurteil wandeln weihnachtsgeschenke weltkriegs werfe widerfahren wiedergeboren willi zeigefinger zentrale zielt zittert zudem zuwider ängste überlebenden übernehme abgestellt achtete alaska allerliebsten amtssprachen and anfertigen angeben angepasst antibiotika arbeitslosenquote asyl aufbleiben aufgetreten aufgeweckt aufzuwecken auszuhalten befragen befunden belastet belästigt bemerkten bereden berühmtheit bewerbung bewohnt bezahlst bitteren bremse bräutigam bucht bursche busch bürgerkrieg datenbank davongekommen derartige dreien drohung durchnässt ehrlichen eilen eingeliefert eingestehen einmischen elite entbehren entscheidende entspringt enttäuschend entzückt erhalte erholte erregt erschoss ersticken exakt fahrplan finster flehe fliegende folgendes freuten fromme frühlings gedulden geklärt genies geregelt gereinigt geschwiegen gestaltet geste getraut gewöhnte gleichung gruselig gutgehe günstigen halber herrliches heuchelei hochmut höhenangst irgendwelchen iwan j janeiro julius jura kabylisch kaffeemaschine kakao kapiert kaputten kasachstan kauen klassen klingst komponist komponisten kopenhagen krallen kräuter kuli käufer köstliches künftig lach lebendige leerte lehrerinnen lehrte leihst leipzig logische lungen löse mahl massen maßnahme meeresfrüchte melken mitbewohnerin mitfahren mythologie nachgeben nix nötigen operieren oslo parkbank pflückte plural prophet rasenmäher reduziert reihen rollstuhl schall schamlos schneesturm schrauben schuljahr sehnte show sieb skelett sorgsam späteren steif stinken stipendium stolpern street streik stricken strände stürbe suzuki südlich tablette tagesanbruch takt taschenmesser taschenrechner telefoniere tischler transportieren transportiert trocknet tägliche umstand unbeaufsichtigt ungestört unnatürlich unterhalte unweigerlich verehrt verfasste verfehlt verkehrsmittel verkneifen vermehrt vermieten vermittelt vernachlässigt verringern verschwörung verwirklicht verwundert verärgern violine visitenkarte voraussichtlich vorliebe vorschrift vorsitzende vorwiegend vögeln w wahrnehmen wanderer warne watson weiber weiches weiterarbeiten weißrussland weltweiten wertschätzung wickelte widmet wortwörtlich wundervolle wähnte zahlreichen zufälligerweise zurückbekommen zurückzahlen zusammenleben zweigen ära
+trigrams
+'s $305
+-a m8 d7 r4
+-b a15 o4
+-c o5
+-d o3 e3
+-e m5
+-f r7 a5 i4
+-h o3
+-k a3
+-m a30
+-s h14 t3 p3
+-u p4
+-w e3
+-z u4
+-ü b5
+^^ s19052 g13941 b13040 a12197 e11489 w10463 v8833 d8758 m8738 k8736 h8372 f7873 l6234 t5670 r4830 n4780 z4680 p4346 i4236 u4131 j2227 o1618 ü1475 c872 ä602 ö239 q205 y109 x10
+^a u3882 n3043 b1454 l1410 r813 m360 k213 s168 c168 t168 p165 d100 f71 h68 ß31 g21 $15 a12 i8 v8 x7 q6 o3 e3
+^b e7493 r1319 i1108 a943 l929 u446 o323 ü246 ä120 ö82 $13 z6 h4 m4 b3
+^c h443 o199 a80 l38 e31 i21 d17 $15 r11 m7 u6 ä4
+^d e2240 a2192 i1826 u978 r768 o488 ü138 ä74 ö18 $9 n7 s6 d6 j4 m3
+^e r3970 i3329 n1605 s498 u349 l309 h267 m238 x226 t180 b109 c106 w61 g52 d51 v33 f28 -26 p19 k16 $9 ß8
+^f r2035 e1191 a1125 ü843 l797 i667 o529 u358 ä269 ö37 $8 b5 y4 j4
+^g e9619 r1419 l922 a640 i431 u421 o210 ä107 ü69 ö59 n21 y12 $7 m3
+^h a2637 e2021 i1386 o703 ä550 ö445 u380 ü198 y31 $10 m9
+^i n1369 h775 s502 c454 r381 m379 d148 t81 g51 l42 ß16 p9 $7 i6 w5 v4 q3 k3
+^j e774 a683 u374 o223 ü90 ä46 i32 $5
+^k o1822 a1666 l1091 e899 r851 ö538 i504 ü473 u447 ä208 n196 y14 m13 g7 $7
+^l e2224 a1463 i1217 ä424 o352 u233 ö178 ü109 k19 y8 $6
+^m a2298 e1870 i1845 o784 u727 ü460 ö423 ä281 y20 $11 r8 c5 p5 m3
+^n a1409 i1073 e1055 o524 u287 ä286 ü80 ö51 $10 r5
+^o b320 r288 f242 h195 p155 d101 s78 k51 n38 l34 m30 z22 c21 $19 a4 x4 g4 t4 j4 u3
+^p r1088 a911 o555 f380 e372 l358 u202 i197 h140 s66 ü25 y21 ä14 $6 c5 k3 ö3
+^q u205
+^r e2167 a763 i573 u513 o448 ü193 ä102 ö42 h24 $6
+^s c6191 t3470 e2066 p1682 o1652 i1610 a1338 u292 ü186 ä182 k123 y102 h51 l34 m29 ö18 z13 $8 r4
+^t r1335 a1087 o953 e861 i352 u324 ä179 h179 ü166 ö104 y71 s27 -14 $6 j6 w6
+^u n3069 m663 r178 h81 k41 s36 -19 f19 t7 $6 d5 i4 l4
+^v e6029 o1860 i636 a157 ö107 u16 ä11 $9 l8
+^w e3109 i2426 a1985 o1332 u580 ä450 ü423 ö112 h26 l6 $5 r5 c4
+^x $10
+^y o48 a23 u17 e17 $4
+^z u2075 e923 w610 i508 a257 ä99 o84 ü63 ö32 y21 $9
+^ä r150 n104 l91 h90 u86 p28 g28 s10 ß5 q4 t4 b3
+^ö f157 s28 k20 l19 r12 d4
+^ü b1475
+a- c5
+aa r162 t104 l26 n10 c7 g7
+ab e1216 s396 g313 $215 t148 h106 z103 l102 w83 r71 i61 y60 b48 f41 o23 a21 u20 n18 d17 '15 k14 m4
+ac h3926 k372 e12 $12 q4 o4 u3
+ad e590 i185 t159 $143 r67 a51 u42 o41 f16 l13 j9 v7 s4 d3 y3
+ae l22 s5 n3
+af t839 f385 e304 $84 ü46 i45 r44 z27 é16 m8 s7 a7 g6 u4 l4 b3
+ag e1466 $700 t585 s211 i97 n50 g37 a34 o30 d22 ö11 z10 h10 '9 m8 l8 w7 u7 r6 b4
+ah r1328 l511 n370 m211 $127 e119 i45 a18 t13 s6
+ai l103 n81 s53 $38 e25 r24 f19 d17 v15 i10 t8 k7 w6 b5
+aj e6
+ak t362 e107 z60 a48 $31 o19 i18 k15 u8 r3
+al l1607 t1430 $784 e507 i500 s469 b270 d170 a113 k68 g64 p63 z54 f30 y28 o22 m22 w8 ä8 r7 h6 u4 v4
+am e710 m617 $539 i270 a154 p153 t125 k66 s58 ü38 b33 o11 l11 u8 y3
+an d2819 g2562 n1524 z1014 t958 $926 k842 s538 i448 e292 a231 f218 c187 w133 l87 r85 h70 b67 m39 u39 o36 p24 j13 v12 '6 ä3 ç3
+ao s13 $10 k8 t4 i3
+ap p204 a187 i110 f101 u70 o37 e28 r26 h24 s18 t9 ü4
+aq u6
+ar t1172 $879 b667 i568 k386 e385 a362 m339 r208 z197 f193 s164 u153 n115 d107 c93 g89 y87 l73 ü48 o34 v10 '8 w7 h6 x5 p5
+as s1942 $991 t579 c497 e197 i179 k61 z32 a32 p19 h19 m12 y5 j4 u3
+at e925 i771 $646 t594 z422 s217 u186 h170 o101 a74 ü72 m61 l55 r37 k12 w9 d8 '6 g5 c4 p3 j3
+au s3019 f2365 e751 b732 t684 c650 $360 m301 p224 g207 ß197 n157 r152 l124 d23 i23 w18 u10 z10 a5 k4 ä3
+av o106 i74 e37 a15 $15
+aw a57 i11 k4 o4 $3
+ax i74 $9 t7 o5 e4
+ay l25 $20 e7 u7 o5 s4 a3
+az i80 u55 o8 w7 e7 z7
+aß $265 e201 t49 n15 s6 w5 i4 l4
+b' s19
+ba r593 u322 l279 n216 h134 c122 d108 s88 t72 $32 b32 k17 m12 y11 g7 i6 f3
+bb e31 y23 i21 r12 l9 c3 t3
+bc h13 $3
+bd a23 r10 i4
+be n3189 r3128 s1783 i1239 $940 t706 g588 l569 w525 d458 k357 h349 f322 z297 e240 a185 m167 v116 u115 o58 c36 q33 b27 ä7
+bf a17 l8 ä8 e6 i5 u3
+bg e299 r12 l9 i4 a3
+bh ä63 a61 o12 $7 e5 u4
+bi l371 s360 e334 n255 t184 r68 g57 b43 o36 $17 ß16 a7 d5 k4
+bj e34
+bk ü8 u7 o6 a5
+bl i651 e451 a185 u156 o113 ü90 ö62 ä55
+bm a12 w4
+bn i82 e18
+bo t169 r130 s88 d59 o51 n44 g41 m27 l22 h20 b15 x13 c10 y4 e4 w3
+br a875 i682 e411 o221 u190 ü103 ä49 ö10
+bs t502 c233 i80 o46 e43 $33 a27 u11 ä8 s4 f3 p3
+bt $828 e318 i37 r14 '14 h10
+bu c275 n207 r150 s115 t31 d29 l25 m16 k10 b8 ß7 $4 e4
+bw e55 o30 a29 ü12 ä11
+by $42 l24 s18 e5 r5
+bz u96 i18 e16 w6
+bä u100 r66 c30 t12 n8 l5
+bö s70 r15 t3
+bü r146 c120 h27 g23 n16 s11 ß9 f4 b3
+c- k3
+ca r37 $22 f20 m16 g12 s10 d8 e5 -5 n3 p3
+cc h6 i3 o3
+cd $8 s6 o5 -3
+ce $62 n37 l15 b12 r7 d5 -4
+ch e9774 t6969 $6780 l2282 a1671 w1510 i1375 r1179 s1157 u943 n940 m689 ä458 o404 ö331 ü271 k253 b167 g157 h144 z129 d82 f47 '36 v13 q11 p11 c4
+ci s10 a7 e7 r7 t7 c3 n3 $3
+ck e1262 t923 $754 l269 s207 g127 k75 i61 n61 z51 u43 w41 f32 h28 c21 d13 b9 r8 m7 v7 a7 o5
+cl o13 u11 a6 e4 i3
+cm $7
+co m65 u48 l36 $28 r20 o20 c8 t7 v6 d6 w4 a3 g3 n3
+cq u4
+cr e13 o7 è4
+cs $6
+ct i7 o4
+cu r6 s5 a3 l3
+cy $15
+cä s4
+d' s15
+d- s3
+da s592 r414 n399 c228 m227 u181 $160 t109 v105 ß93 h78 z62 f56 b48 g38 l29 d20 i11 k10 p10
+db e62 a22 r16 ö7 o6 u4 ü3
+dc h101 a3
+dd r21 i15 h13 e9 y8 ä4
+de n3790 r3665 $2144 t959 s846 m512 l392 i381 u357 c190 e59 f50 o48 a44 z41 p37 w26 h13 b12 g11 k7 d3 v3
+df a19 i12 l10 r5 e4
+dg e34 ü14 r4
+dh e89 a25 i9 o8 ä3
+di e1458 g953 c289 s279 n275 r199 o99 a90 t85 k59 u39 p36 z33 m29 l28 v24 d18 ä11 -4 $3
+dj e29 $4
+dk a19 r18 o11 l3
+dl i424 e76 u54 o19 a19
+dm e38 a17 ü12 ö5 i3
+dn e57 i56 u45 a7 ü7 s3
+do r181 c113 n108 p61 k59 l55 s46 $40 m23 w9 o8 t7 b6 x4
+dp o12 u9 r4
+dr e402 u202 i200 a184 ü175 o92 ä45 $18
+ds c148 $87 t36 p30 ä17 a13 i12 r11 e10 s8 o6 k5 l3 f3 u3 v3
+dt $168 e89 u12 a11 z9 i8 ü7 t7 c6 v5 p5 m4 r4 l4 o4 s4
+du n433 r397 $298 m123 l90 s60 k48 z34 f25 t16 e15 '13 h12 d8 a7 u5 b3
+dv o12 i11 e7
+dw i62 o60 e54 a41
+dy $38 b8 s8
+dz w44 e4
+dä c62 m39 n32 r10
+dö r15 l5 s3
+dü r107 n39 m14 s8
+e' s14
+e- m26 e5 ü5 u4 f4
+ea n156 l94 t60 r55 c55 m40 g31 u30 b27 k20 $18 h9 s7 p5
+eb e1927 t464 r381 l170 $162 o156 u150 a148 s132 i122 n62 ä52 ü37 h31 z23 b5
+ec h1644 k936 $3 u3 -3
+ed e1572 i416 a263 r164 $154 u112 l90 ü30 o28 s24 ä17 w12 n9 d8 h8 y4 c3
+ee r255 $234 i168 n123 l68 t38 s27 m18 f14 h9 k9 b8 w4 g3
+ef a434 e298 ü229 o228 ä223 r215 $207 f157 i147 u101 t62 l51 s29 m29 ö24 g19 k15 v5 p4
+eg e1992 t432 a412 $294 i240 r209 n193 l131 s104 g69 o61 u59 z13 w13 b9 f8 ü5 k4 ä3
+eh e2171 r1065 t581 m484 a358 l348 n323 ö189 $185 s161 o119 i80 u70 ä40 g11 ü10 b8 p7 v4 w4 k4
+ei n6783 t4217 c1605 s1576 l1114 d1000 g963 $743 b737 ß614 m436 f417 e395 h317 r185 z162 k42 w37 p24 u24 i8 j3 v3
+ej e26 a9
+ek t521 o374 a241 l148 e76 ü60 r53 u39 s33 ä27 $26 i9 n7 d7
+el $2012 l1764 e1404 t1380 n663 a427 b374 i351 d340 s328 c210 f169 o122 k90 m86 z58 ä57 h51 p50 ö50 g28 ü23 u21 v18 r11 é3 w3
+em $1309 a661 e479 p266 o132 i126 ü125 d113 s62 ä54 b49 m49 l44 u11 n7 z5 t4 j3
+en $39573 d2752 t2547 s1854 e1251 n1004 k698 g536 i418 h331 a316 z287 o234 u211 b210 l205 w105 ü90 m87 f81 ö70 p35 r34 j20 v19 c15 ä6 q5 '3
+eo r109 b58 $25 n25 s21 l21 p16 m8 g7 u4 a3
+ep a123 t104 p62 r59 u36 l32 f27 o24 ä18 h13 i8 s4
+eq u62
+er $11924 s4130 e3693 t3363 n3011 l1725 i1358 g1259 k1248 b1113 w1071 z998 a996 f977 h970 r924 d884 u782 m708 v264 ü214 ä208 p185 o82 ö68 j50 q40 c33 '10
+es $3490 t2777 c1753 e1439 s1282 p452 i407 u362 a250 o206 h46 w42 k36 m34 b31 z24 f18 r12 g10 ü10 l8 d8 ä8 j4
+et $2576 e1622 z1106 t735 r662 a221 w192 i95 h67 s64 ä48 o35 ö24 b17 u15 n13 l10 v9 c7 f5
+eu t795 e586 n470 g342 r330 c211 d92 l78 $75 f57 s36 z34 m29 i23 ß14 u6 j5 -3 h3 k3 a3
+ev o119 i44 ö29 e25 a24
+ew e417 i388 a315 o243 u160 ö154 ä87 $34 ü29 t10
+ex i93 t86 p80 e43 $36 a30 u24 -11 f9 y7 o4 m4 z3
+ey $29 l8 b6 e5 s3
+ez e199 a136 i134 o125 w47 u35 ü24 ä8 v5 ö4 t3
+eß e233 $118 t77 l38 b5 s4 u4 p3
+eä n26 r7 u6
+eö f31 l4
+eü b11
+fa h659 l627 n446 s289 c234 m98 r93 u81 d34 k31 b23 $19 i13 x8 ß8
+fb e29 a25 r19 l5 i5
+fc h19
+fd r4
+fe n1893 r934 $602 l486 i321 h277 s256 u145 e81 k79 t53 d16 g11 b11 f9 c7 z6 m4
+ff e979 n224 t175 $162 i45 s23 ä15 a14 u12 o12 ü10 r9 l7 m4 b4 p4
+fg e394 a101 r22 i8 h6
+fh ö65 a20 i12 ä10 e9 u7 o3
+fi n646 e157 l118 s102 g96 z67 r59 t41 k13 a12 c10 f6 x5 $4
+fj o4 ä3
+fk l12 o9 a9 i6 ü3 u3
+fl i357 u295 e232 a202 ü158 o122 ä57 ö20
+fm a51 e44 u11 ü4
+fn e167 u66 i23 a22
+fo r586 l382 n151 t116 h17 $7 o4 s4 y4 x3
+fp a25 u7
+fr e1015 a733 i462 ü269 o129 ö45 u45 ä19
+fs t196 c51 $39 a20 z16 e12 b8 p7 u7 w6 i5 l4 m4 ä4
+ft $1491 e587 i235 l140 s78 r37 a31 w15 u11 z11 b7 m6 '5 v5 p5 f4
+fu n338 ß141 r75 h58 c18 t18 j12 m11 g8 $4 s4 i4 k3 z3
+fv a5
+fw a27 e10 ä9 ö4
+fy o4
+fz u171 i42 e39 t7 ü5 w3
+fä l278 h258 n113 r34 u11 c10 d5 ß5
+fé $13 s3
+fö r48 d5 n4 h4
+fü h572 r391 n140 l132 g124 t51 ß34 c11 m8 b4
+g' s12
+ga n809 r325 b308 l155 s93 t53 $21 ß16 u16 g14 z12 m12 p6 w4 c3
+gb a25 l4 e4 r4 y4
+gd $13 a9
+ge n7426 s3574 $2434 r2297 l1864 b1533 h1503 w1129 f1103 g840 m544 k512 t502 d393 z259 i245 p152 o77 a75 e53 ö36 ä33 u24 ü11 j9 ß7 q4
+gf r22 ä17 a13 e3
+gg e122 r19 i9 o8 a5 t4 l4
+gh a41 e29 u8 $7 s3 ä3
+gi e436 n285 b213 s154 g103 t54 o50 f49 ö22 l22 p21 r13 ß12 k11 m9 a3
+gj ä4
+gk e410 o10 a4 i3
+gl i673 e441 a440 ü297 ä95 o42 u11 ö6 $4 y3
+gm o8 a8 b3
+gn e319 i78 o59 ü33 a29 u10 ä10 $5
+go l95 t72 $40 n30 r27 s20 i17 o13 e10 y6 u5 g4 ß4
+gp l8
+gr a447 o433 u266 e261 ü253 i246 ö188 ä34
+gs t633 $220 a83 l63 s59 k34 g34 f33 b28 z26 v23 p21 w19 c14 e14 r12 m12 ü9 u6 h4 ä3
+gt $1881 e665 o8 u7 ä4 i4 a3
+gu t363 n357 c55 r49 m45 i23 s16 a10 l4 e4
+gv ö4
+gw e107 o7 ü4 ö3
+gy p28 m12
+gz e55 u22
+gä n80 s39 r18 b17 h13
+gö t49 n14 d11
+gü n43 l42 t21 r8
+h' s36
+ha l1180 u1034 f968 n682 b661 t493 s287 r257 c97 m88 a87 d63 h53 i42 $36 g31 k24 ß17 w14 o14 p11 e9
+hb a102 e17 ä15 u12 r12 i10 o10 l8
+hc h4
+hd e74 a8
+he n6264 $3241 r2717 i2269 s461 l427 u299 m242 b132 f111 k62 o54 h54 c42 t36 e30 a29 g28 x19 z13 p13 y9 d7 w5
+hf a26 r12 o8 ü5
+hg e146 ü14 r4 i4 a3
+hh e55 a52 ö30 o6 i5
+hi n1207 e918 c292 l270 g220 r164 m156 s129 t69 f61 $22 a13 o13 k12 p10 d7 b4 v4
+hj a8
+hk e231 o15 a4 ü4 r4 u3
+hl e1058 a721 i635 $437 t416 o260 u246 ä132 ü105 s95 z24 r24 h18 b18 k8 ö6 w4 f4 m4 c3 g3 l3
+hm e809 $221 a183 i133 u111 t98 ü22 o19 ä8 s7 l6 b3 m3
+hn e1150 $467 t334 u210 a206 l153 i135 s97 h91 m24 z15 ä13 c12 ü12 o11 b7 p6 d4 -3 f3 n3
+ho l464 f292 n189 c145 s118 r105 b101 t64 h61 k35 m31 d23 p21 $14 ß11 v10 o7 w5 a4
+hp r15 a3
+hq u11
+hr e2039 $890 i584 t547 l183 u148 s143 h143 a102 r70 z61 ä47 g30 m29 o25 k24 f21 b18 d13 p12 n11 w7 '5 -4
+hs t793 e290 $123 c71 p36 i23 a22 u20 l17 v9 s5 w3
+ht $3468 e2645 i659 s370 u163 l132 b72 z51 f29 '29 g23 w21 n17 h14 r11 k9 t9 j5 ü4 a4
+hu n688 l469 h104 t75 s75 b44 m39 r33 f32 p15 c5 ß3 a3
+hv e8 o5 i3
+hw e619 i426 a260 ä81 o44 u43 ö40 ü10
+hy s34 p17 m9 t5 d4 ä3
+hz e76 u42 i13 t4
+hä n286 t277 l204 f189 u87 r60 m56 d56 s38 h16 o14 ß5 $4
+hö r607 n271 h127 c62 p60 f52 l31 s5
+hü t172 l94 b58 c39 h29 s25 g22 p16 r13 n10 f9 ß4
+i- a4
+ia $238 l137 n84 s62 t33 r32 m28 g18 u14 b8
+ib e420 t284 $103 s65 l60 i42 u33 r26 a10 w8 m7 f6 c6 y5 g5 '4 ä4
+ic h9296 k673 a32 e18 $13 t11 s6 i4 o3
+id e1024 $230 i128 u109 m32 a27 o15 t10 g7 s7 b7 l6 d6 h3
+ie r3519 $1688 l1382 n1215 b1175 d971 s879 g787 h573 f480 ß455 t260 m206 c137 v37 w28 j26 u16 '14 i11 q7 -5 z3
+if t284 e284 f248 l38 a33 i31 $27 o25 u16 r13 s4
+ig e2936 $2204 t698 k410 u222 s209 n150 i129 a87 l43 g20 r20 h13 z9 m4 j4 '3
+ih r480 n271 e162 m99 u30 t26 $13 s5 l4
+ii s26 $16 e3 g3
+ij ä3
+ik a318 $282 e250 o67 t47 r31 u27 i17 l14 g9 s7 h4 f3 ö3
+il l769 e404 d377 i373 $362 t243 f147 m105 o104 c68 s65 z50 a50 b49 n35 u34 h21 y15 g12 p9 w8 ä8 -7 v6
+im m1107 $306 a185 i150 e131 p105 n56 l43 o26 g22 w20 z15 s13 b9 t9 u8 d8 k7 h4 ü3
+in e2858 $2714 g2141 d1647 t974 s849 n756 k557 i502 z496 a451 f355 u183 l152 h116 w112 m95 b88 r52 v52 o51 c29 j10 p8 '6 ü5 q4 ä4 x3
+io n1055 t84 $80 l42 g15 s11 r9 x7 d5 p4
+ip p79 l46 s30 e27 f22 i16 $12 z5 h5 t5 u5 o3
+iq u8 $3
+ir $556 g296 k291 r211 a204 d173 s113 t108 m96 e78 n76 i70 c51 b46 o40 u30 f26 '19 l10 p4
+is c2955 t1702 s1060 e740 $689 i145 m128 k122 a81 p55 l50 h48 u36 o30 v24 r13 w12 z10 b8 n7 ö4 d4 g3
+it $2261 e1706 t1139 z521 i511 s324 a319 ä253 u188 g140 r61 l52 h45 k35 b33 n31 m21 p20 w17 d17 v15 o15 f8 y7 ü5
+iu m91 s24 n24
+iv e249 $176 i99 a61 s4
+iw i34 a16 e5
+ix $20 e3
+iz i232 e125 $47 u31 z30 o16 b12 t11 h5 a3 k3
+iß e202 $197 t170 i88 c16 v14 w7 r5 b5 g3 k3
+iä t11
+iö s26
+ja h327 p140 $85 c58 g53 n46 m38 z7 k7 w4 v4
+jb a7
+je d290 m165 n152 t118 k82 $50 s31 g23 r17 a16 w12 f7 h4
+ji $24 m20 d6 l3 r3
+jo h108 u25 b25 g21 n16 s14 r8 e6 $5 d4 t3
+ju n190 g55 l33 d32 r24 s13 p11 a9 w8 b7 c6 k4
+jä h56 g15 t5 m3
+jü n78 d12
+ka n786 u459 m331 r310 t220 l198 $126 p125 s92 f68 b52 i44 d24 k22 y12 h9 v8 o5
+kb a54 e5 r4
+kc h24
+kd o12 r4 u4
+ke n2046 i1128 $757 r550 l379 h207 t103 s59 k33 p16 y8 u7 m5 -4 v4
+kf e16 a11 u9 l8 i5
+kg e113 r13 a12 $7 ä5
+kh e33 a23 o4 ö4
+ki n335 s95 e93 r74 l58 $48 g29 o26 t21 c11 m10 p9 f8 w7 k4
+kk o53 e31 u30 a12 ö3
+kl i550 e531 a514 ä156 u106 o85 ü23
+km a15 $13 u4 e3
+kn a80 e71 o48 i48 u19 ö16 ü12
+ko m1416 n560 r218 s173 p162 c125 l112 h95 $83 f45 t19 b16 d14 a13 k11 o7 j3
+kp l11
+kr a482 i315 e257 ä96 o80 u36 ö27 ü20
+ks t160 a101 $96 i34 e30 o16 w12 p8 h5 s5 c5 v3 d3
+kt $1278 e709 i389 o91 u85 r72 l41 a31 ü14 h7 v7 s5 p5 z4 '4 w4
+ku n335 r185 s91 l87 c78 m78 t36 g31 $27 h18 p12 b5 ß5 i4
+kv o4 e3
+kw ü33 e22 $14 u10 ä9 a8 -5 i4 s3
+ky o22 $8 p4 r3
+kz e92 u37 i8 a5
+kä m133 l70 u40 s32 f19 t12 n7 p5
+kö n397 r78 p30 s28 c10 l9 d5 t4
+kü n178 s108 h94 r86 m77 c44 ß13 k8 b4 l4
+l' s9
+l- a7 w3
+la n1451 u1076 s900 g575 t347 d248 f246 r187 c183 m145 $113 v72 p60 ß34 y32 l25 k24 b22 i17 x15 w15 h8 o3
+lb e283 s168 $144 a58 i18 u16 r15 t11 k7 ä6 o5 l4 z4 b4 w3
+lc h370
+ld $506 e468 i232 u51 a37 s26 b25 k18 m17 f8 g8 n7 '5 t4 p4 h4 v3
+le n2223 i2171 $1829 r1325 g701 b689 t455 s448 h336 c245 m240 u224 f164 k126 d103 e100 x60 o34 y21 v11 l10 p7 -5 z4
+lf e224 $100 t68 s25 r20 l17 a15 i13 ü7 g4 ä3
+lg e293 t89 $42 r40 i27 a16 l11 s10 ä7 u5 o3
+lh e49 a47 i9 y6 o4
+li c4307 e2138 n659 g584 s440 t373 m181 z137 a81 k81 o80 $58 p49 b36 f25 l25 i25 v20 d16 u16 r10 x6
+lj a5 ä3
+lk e162 o133 i23 $21 a20 w19 t16 u11 ü9 s4 l3
+ll e2543 $1000 t921 i504 s334 u142 o108 a93 z81 k79 g54 m36 b28 n18 w15 y9 '9 ä7 p6 h6 d3 f3 j3 r3 -3 v3
+lm e84 $84 ä47 a42 o12 s9 i7 t4 ö4
+ln $612 e70 d28 i24 a10 s8 ü4
+lo s727 g288 r122 c121 n108 b104 h83 $72 m71 ß60 p53 w48 t42 d29 k20 v15 u8 j7 y4 o3
+lp e57 h46 t23 u13 l12 f9 r8 s7 o4 a3
+lr e32 o7 i4 u3
+ls $569 t338 c201 o44 a35 p32 i31 e28 k18 ä13 b13 w10 s5 u4
+lt e2344 $2016 i163 s141 u125 a66 m32 r31 n27 b25 w20 o19 k17 ä17 g13 f8 l6 t5 v5 h3 j3
+lu n390 s340 g231 t171 m104 c102 f56 ß26 d21 r18 b17 x17 k8 p8 i3 z3
+lv e32 o7 a4 i3
+lw e19 a17 u6 o4 i4 ü3
+ly s28 $16 m14 o5 w4 p3 n3 r3
+lz e125 $114 u68 i27 t11 h10 k8 a7 o7 w4 f4
+lä n318 s208 r183 c172 u144 g77 t66 f45 d17 ß16 h6 p4 m3
+lé $3
+lö s200 d59 t56 w29 f28 c16 h10 k3
+lü c340 g180 s152 h60 t35 f22 m16 p12 n4
+m' s4
+ma n1112 l756 c692 r658 t396 $218 s214 g198 u94 ß94 i60 h46 m41 d28 x15 w14 y12 z12 a10 k7 j6 p5 f4 b3
+mb e82 u44 a31 o29 i26 r21 h3
+mc h22 d5
+md e53 $30 s26 r10 i8 l4 u4
+me n2929 r1508 i1093 $812 l394 s243 t242 h237 d119 e119 c82 x17 p6 o6 g6 m4
+mf a25 o11 e5 r5 l3 ü3
+mg e156 a26 i6
+mh e39 a11 i7
+mi t1097 s482 n340 l309 e255 r210 c192 $91 k60 g35 ß26 d20 a17 b7 m3 o3 x3
+mj e3
+mk e77 o20 r13 ö7
+ml i132 u29 o16 e15 a14
+mm e2442 t514 $245 s126 u110 a78 i63 l46 h26 k20 b18 o7 y5 '4 z4
+mn i56 a12 e9 ä7
+mo n345 r294 t121 d95 s90 m56 k47 c42 b24 l18 u12 o9 z6 h4 $4 p4 j4 g4
+mp f394 e168 l101 u56 o51 a51 i35 r19 $15 t15 h12 ö10 n7 c3
+mr $8 i4 e4 u4
+ms t259 $192 e48 c29 o27 i4 w3 l3
+mt $614 e266 l22 '18 s15 h14 a4
+mu s521 t433 n203 ß91 l42 m16 r14 c9 h7 i5 e4
+mw e58 a6 o5 $4
+my t10 $8 s7 a3
+mz u55 a12 i12 e8
+mä n115 d90 ß82 c56 h39 u33 r32 l25
+mö g303 c161 b25 r15 w10 n10 d10 h7
+mü s225 h117 d77 t77 l55 ß50 n49 c37 r4
+n' s30
+n- s3 h3
+na c974 n431 t384 h292 l269 u238 m188 $171 r148 s125 d112 b87 p69 g49 i39 k19 v13 w5 o4 z4
+nb e220 a107 l88 r77 o36 i28 u17 ü11
+nc h217 e60 i10 y8 o7 r4
+nd e5315 $2816 i633 l412 s273 u210 w192 r128 t125 a107 h96 o57 n56 z48 b37 y30 g26 d24 f21 j20 v20 c19 k14 p13 m10 ä6
+ne n3083 $2385 r1602 t719 s582 h487 u404 i397 m336 l240 b104 e78 c36 w25 g22 f20 p17 a14 d11 k11 y9 z4 v4 ß4
+nf a400 t214 o90 ä82 l73 $50 e45 ü38 r38 i35 z33 u30 h7 m5 j3
+ng e4618 $3825 s722 t385 l364 a112 r93 w91 u75 i62 n39 o27 f25 g18 h14 ü11 b8 k6 p4
+nh e352 a204 o80 ö37 ä16 i12 u11 y4
+ni s1138 e873 g645 c568 m139 t136 k74 v73 n57 $52 r35 o28 a24 f23 l22 z11 p10 d6 x5 u4 b4
+nj a18 u10 i9 e8 o5
+nk e1087 t499 $350 o119 a104 s104 l87 r84 u72 b45 h33 i23 w15 ä14 f13 ü12 g7 m6 k6 z5 n3 c3
+nl i386 a191 e110 o54 ä13 ü8 ö4
+nm a131 e52 ö44 i40 ä28 u13 o7
+nn e1540 t1043 $960 s195 i186 a117 u69 l53 o23 ö21 '14 z13 ü12 v11 ä9 b9 k8 y7 g7 c6 h5 w4
+no m255 r247 c209 t178 s76 $52 n32 v26 p18 b17 l11 i3
+np a43 f12 r10 o7 u5 l3
+nq u9
+nr u105 e82 i36 a23 o6 $5 y5 ä3
+ns t1375 c1008 $889 e638 i225 a187 p143 w90 o64 u52 m29 l24 y23 g23 s16 z16 r16 ä15 b13 k12 v8 j6 h5 ü4 f4 q4 d4 n3
+nt e3095 $1470 s512 w346 l327 i322 a321 r282 f116 o102 h89 n72 u68 d68 g65 z56 t55 k19 b13 ä13 m10 ü9 ö4 p4
+nu n583 t256 r156 s55 g52 m49 a19 p18 l17 $8 d7 e5 x5 i3 f3
+nv e181 o36 a9
+nw e145 a118 i68 ä58 o49 u4
+nx $3
+ny $21 m19
+nz e572 u470 i391 $257 ö168 t119 l25 a23 o20 w16 ü10 ä7 y5 k4 m4 f4 r3
+nä c170 h155 r34 g22 m15 d10 p7 s5 l3
+nç o3
+nö t109 r13 p10 c6 l6 $6 f4 s4
+nü t81 g73 b45 n40 s29 r12 p12 c7 $4
+oa n19 l17 s15 p10 t10 u8 c3
+ob e313 $159 l126 i117 a115 t52 s40 b33 w30 j25 d20 o18 u13 g9 h4
+oc h1096 k322 a12 c9
+od e314 u73 i57 $46 k8 o8 a8 m4 y4 c3
+oe b37 t18 $13 s9
+of f576 $113 t85 e74 o47 a39 i37 ü17 s5 u4
+og e441 r132 i111 $106 a56 l24 g17 u8 h8 n8
+oh n599 l298 e130 r84 a80 $72 i57 o44 t39 u17 m5 h4 s3
+oi l31 s24 d13 $11 n4 t3
+oj e43 b7 a4 i4 o3
+ok o73 a62 r53 i49 t49 u36 $25 k15 e12 y11
+ol l1291 g367 i306 e214 o136 d108 t104 z98 u95 c89 a85 $85 k83 f78 n32 m24 p24 y14 s10 v6
+om m1483 $451 a237 p216 e176 i130 s69 b47 ö16 o11 f8 w6 k4 r4 u3
+on $1384 n526 e437 a343 d295 t233 i216 s197 z82 k62 f62 g61 o52 y33 ä23 l17 b15 r11 u9 v9 c6 j6 -3
+oo t38 $29 k27 l23 g16 s12 f12 p7 d7
+op f261 h95 p90 a82 e67 t64 i55 ä50 $25 o14 u14 c6 l4 m3
+or t1044 g689 d549 $463 s341 m297 i296 e293 b244 a216 r173 h171 f142 n124 z98 w77 k54 l52 u47 ü44 c41 o34 p13
+os $445 t424 s365 e239 i97 c65 a44 o41 p33 k33 g29 l29 m15 h15 n15 z10 w9 f6 b4 é4
+ot e357 $268 t195 o173 i134 z64 w62 h59 a50 s29 f15 k9 ü8 l7 b4 c3 r3
+ou r63 s49 t21 n17 v11 c8 i5 l4
+ov i65 e48 o45
+ow e57 i39 o21 n21 a20 j16 s9 $9 b4 l3
+ox $12 i10 e9 f4
+oy a10 o4 e4 $4
+oz e57 i50 u28 a6 o3
+oß e237 $110 v39 a37 m29 z28 b20 s17 t8 g6
+pa r478 s368 n360 p111 t97 c88 a75 $72 z68 ß67 u55 l49 g42 k25 b3 v3
+pc h16 o6 $5
+pd $3
+pe r601 n295 $218 l147 k98 i81 t80 z43 s38 d24 c22 a13 u4 e3
+pf e557 l219 t165 $157 i98 a82 u46 s33 o30 ü12 w10 ä10 k9 c7 h6
+ph i107 a87 e51 ä36 o30 y27 $26 r7 n3
+pi e716 t113 n109 s70 l57 c49 r45 z30 o21 a16 d5 u4 $3 g3
+pk w3
+pl a386 i64 o61 e57 ä54 ö45 u25 ü4
+pm u3
+pn e11 o7
+po l283 r193 s153 t55 n49 p29 c18 e18 $17 o13 m11 k8 d6
+pp e362 t71 $37 i29 l21 a20 c13 o11 s7 f6 y4 n4 r4 u3
+pr o756 e484 a466 i407 ä196 ü168 u77 ö3
+ps y52 $40 t25 e8 i4 c4
+pt i135 $131 e124 s53 u30 r21 o20 a11 f10 m8 b6 g4 t3
+pu t178 n111 l59 b42 r40 p24 c19 k13 s12 d9 z4 e3 m3
+py r10 t7 j4 $4
+pz i5
+pä t171 i32 c23 e13 r5 d5 s4
+pö r10 b3
+pü r70 l45 n25 k4
+qu e156 a138 i29 ä19 o8 é3
+r' s57
+r- z4
+ra u1778 n1260 c832 t816 g669 d364 s332 f263 l243 b223 m176 ß132 k130 $103 h102 r93 i76 p34 v25 w24 x14 e13 o8
+rb e1076 r351 i127 a115 l101 $98 u74 o60 t55 s54 ü31 ä5
+rc h761 e15 a7 u5 k4 o4
+rd e1228 $300 i263 a102 n91 b51 o46 r43 ä43 l13 '10 s8 f7 w7 g7 k5 ö5 p5 d4 h4 u3
+re n3354 i3197 $1578 c1095 s922 r744 u715 g517 t371 d347 m294 a175 h135 f132 p122 l115 k103 b64 z27 v26 e19 x8 ß8 o3 w3
+rf e352 a243 o232 $169 ü145 l80 t79 r67 i62 u53 ä32 s28 n20 b8 c4
+rg e1587 a255 i207 $106 l94 r87 t85 u46 n35 ä32 s31 f22 w11 g6 o4 p4 h3 m3 ö3
+rh e439 a433 o130 i109 ä88 u69 ö50 y5 ü4
+ri e1558 n1409 c955 s674 g557 t494 f276 a259 k246 m119 l107 r58 $57 v55 o48 u30 d27 z22 p18 ß7 x4 ö3 b3
+rj e24 ä12 a8 u6
+rk e567 l301 t252 a202 $178 s123 o121 u119 ä60 r53 i44 w29 z27 n27 ü23 k18 p11 b9 m9 ö5
+rl i813 e572 a461 o157 ä128 $40 u21 ö8 s8 d3
+rm e420 a339 $282 i237 u156 o77 t54 ö46 ä32 ü25 s23 b16 l15 c5 h4 f3
+rn $1738 e628 t243 s228 a185 i105 u53 d42 ü40 h39 ä36 c29 b23 o22 z16 g12 w5 f4
+ro ß396 c350 t318 b302 m206 p178 s174 n158 h145 f140 g123 $121 l115 r86 d64 j43 v43 z39 k28 i21 w17 a17 u12 o7 x3 e3
+rp r82 e78 a62 f33 i14 u12 l9
+rq u40
+rr e457 i244 a242 t180 s145 $64 ü62 u48 o46 ä42 l42 n21 y19 ö17 b9 c5 g4 h4
+rs t1749 c1458 p438 e394 $368 u292 a227 i221 o99 ö63 ä20 ü17 d7 w6 b6 m5 n5 r4 h4 s4
+rt $3118 e2386 r423 i374 s268 u99 a99 l97 o73 h45 g39 v36 y34 n34 ü29 w19 p14 t9 z8 m8 ä7 f4 ö4 c4 b3 j3
+ru n1094 c343 m336 f296 h257 s186 r92 p90 d85 g70 t50 i45 k22 b20 ß14 a11 $8
+rv o99 i68 e41 a26 t22 ö20 $4 s4
+rw e412 a332 i212 ä107 u59 o34 ü19 ö6
+rx $5
+ry $97 s17
+rz e680 t221 u182 $156 ä140 i136 l47 w40 o31 a28 ü22 n11 g9 h9 m9 ö8 s8 f5
+rä u269 n243 g141 c129 t121 s84 f58 r31 d26 h21 b20 i15 z10 m3
+rè m4
+rö ß182 f61 m53 t52 h37 s32 n15 c5 r4 d3
+rü c805 h408 n199 b174 f109 ß76 g57 s50 d37 l19 m18 p3
+s- a8 d3
+sa m856 g648 n331 c253 t233 u226 h124 l115 $92 r73 ß55 f51 a25 k20 s20 b17 i14 p9 d8 x5
+sb r66 e59 a35 i22 ü19 u19 l8 ä5 o3
+sc h16245 o25 r9 a8 i7
+sd r64 a22 e15 i12 o3
+se n3177 $1702 i1081 r1074 l882 h832 t619 s209 e123 k91 m84 u71 c69 g53 b44 x42 p26 f17 w14 q13 o4 z4 v3 y3
+sf a59 ü43 o33 i27 r26 e22 ä13 l9
+sg e648 a40 i18 l14 r8 u4
+sh a114 e76 i61 o21 $5 ä5 ü4
+si e1129 c919 n585 s411 t393 g182 k153 o142 l89 d49 v41 a29 m22 u19 $14 r13 b11 z5
+sj a6 e4 ä4
+sk a103 u100 e80 o80 r67 i51 l26 y12 $11 ö4 ü4
+sl a163 i116 o109 e55 ä51 ö18 u14
+sm u119 a101 i65 e16 o12 s6 ä5
+sn a28 u16 o8 i8 e4 ü3
+so n580 l552 $290 r287 f98 w94 m79 h68 g60 z50 p42 v30 b24 c21 s12 d11 e9 u9 ß7 k5 o3 t3
+sp r1225 i739 a432 e388 ä171 ü115 o99 u65 h28 l26 d3
+sq u4
+sr e95 a28 i25 u18 ü6 $5 o3
+ss e3125 t1068 $942 i633 a175 c152 l122 p83 u75 o43 v33 b31 f24 h14 w10 r8 y8 s6 z6 g4
+st e5321 $5132 a1772 i1261 r1225 o548 u546 ä495 ü404 l199 ö147 s97 h72 g59 b43 w35 m33 k31 v29 f12 '11 c10 z9 n9 p6
+su c588 n317 m95 p73 s42 r42 b24 l21 f5 z5 $5 e4 i3
+sv e70 o47 i3
+sw e215 a33 ü28 i20 o17 ä13 $6
+sy s56 m52 c52 n15 r6 l5 d4
+sz u191 e97 i71 a8 ä4 ü3
+sä t122 u72 c44 n28 m18 h16 g15 e6 b3 s3
+sé $4
+sö n55 h26 r4
+sü ß89 d55 n45 c33 b16
+t' s90
+t- s14
+ta n850 g748 t487 u437 r411 l318 s260 d181 b109 a100 m82 k70 i58 p48 $46 x33 h28 c16 f15 v8
+tb a130 e78 o10 r10 ä5 l4 i4 ü4
+tc h55
+td e103 r12 o3
+te $8850 n7129 r5284 t1903 l1581 s1171 i964 h568 c269 m248 u207 e63 x59 k35 g29 a26 p26 d20 z18 f16 o14 b5 q4 v4
+tf e100 a58 i22 r21 ü20 l11 ä3
+tg e313 l46 r24 a17 i11
+th e389 a155 o107 i93 $33 u18 ä17 m13 r6 ü4 l4 n3
+ti g1951 e878 o752 s621 m366 v337 k279 n244 l100 t91 f89 c70 z46 r43 p34 a28 $27 b9 q8
+tj a17 ä3
+tk a48 o39 r28 i11 e8 ä5 ü3 u3
+tl i892 e192 a119 o65 u9 ü3
+tm e71 a62 o41 u10 ä5 i4 ö3 ü3
+tn i110 e73 a17 ä9
+to m490 r352 $239 n217 l152 f147 t115 c104 d80 p71 s64 g54 ß54 b53 k45 u42 h39 i38 e27 a25 w16 y4 o4
+tp l22 u17 r8 h7 f6 o5
+tr a1479 e973 i700 o492 ä324 u253 ü71 ö45
+ts c868 $412 t333 a218 p159 e128 s48 k39 ä39 l37 z36 b34 o25 g25 m24 i24 f18 d17 r13 v8 u7 w7 h7 n6 ü3
+tt e2263 $529 a135 l108 ä60 i50 g41 u41 s41 r29 w22 o22 b20 h20 d17 f15 c11 k9 y8 m4 n3
+tu n830 r335 d195 m118 e90 t84 g59 a48 s42 h35 c32 l27 $21 f18 b18 i13 '6 u4
+tv e64 o46 i5
+tw o262 a206 e187 i83 u18 ä7 ö5
+ty p55 $44 r12 s6 c4
+tz e1116 t948 $427 u274 l159 i89 ü35 p30 d23 a21 w18 s17 c17 g12 b11 n10 z5 o5 k4 f3
+tä t392 n347 r122 u101 g46 d43 b11 m5 l4 s3
+tö r132 t63 c22 n18 d17 ß15 h8 s4 p4
+tü r356 c186 t100 m41 n26 h14
+u' s19
+u- b19 d3
+ua l78 r61 t53 n31 d27 $13 k7 h4 y4 s3
+ub e473 t159 $114 l97 s82 r56 i38 a17 n15 w12 b9 j8 k5 h4 ü3
+uc h2085 k365 y7 e4 c3 i3
+ud e338 i156 d18 r17 $16 o11 a7 w6 y5 s5 g4
+ue r735 n440 $258 l127 s79 m41 i9 c7 t4
+uf e669 g501 $464 t376 s214 z208 r156 h112 i72 b63 m62 f61 l52 ü49 w40 ä36 n33 a33 o25 p25 k18 u5 d4
+ug e764 $416 t103 i65 u52 z45 h33 a29 n27 l26 s20 r17 b8 k7 ä7 v4 g3
+uh r158 e156 i121 a81 ö64 $43 l35 t29 o18 m13 n13 g4 k4 f4 ä3
+ui n44 s37 g32 e29 t24 l8 r5 $4 z3
+uj i12 a5
+uk t76 o75 u43 r37 e31 ü16 a14 $6 i5 l4 ä3
+ul d376 e296 t134 i128 a91 $65 l50 p22 k15 ä14 w13 h13 g12 s11 v9 o8 u7 z6 j5 b4 m4 ü3 ö3
+um $975 e344 m302 s187 g166 t89 a82 z62 p55 i46 w43 f41 b39 h23 k21 u19 o19 l18 d14 ä11 r8 c5
+un g4521 d2029 t1081 s598 k400 e291 $236 i222 f212 b167 a128 v123 w83 r78 z76 m71 n58 h42 l37 o27 u19 ä14 p8 ü7
+uo t5 f3 l3
+up t238 p137 e57 f21 a18 $14 i11 r6
+ur $483 c420 ü331 e326 t207 s188 z170 d169 i140 o122 m95 g75 a74 f52 r49 n45 l37 u31 k24 w14 h11 v11 ä7 y3
+us s1066 $914 t631 g605 e526 c429 a308 z185 i170 l127 f122 w99 r86 p82 d75 b61 h54 k53 o36 m33 n31 ä19 u13 -12 v10 ü8
+ut e981 $727 z391 t286 o247 s232 i209 u60 a58 r50 l49 g22 h21 m13 d9 f8 '4 v4
+uu n21 m5
+uv e37 o26 i20 r3
+uw e69 a20 ä8 i5
+ux e8 u8 $5
+uz u66 i60 e18 $13 z4 w4 t3 f3
+uß e302 t135 $124 b70 l14 g10 s9 w4 a3 i3
+uä l19 u3
+ué b3
+uü b3
+va t210 n27 l23 s20 $17 r17 m10 g5 d4 k4
+ve r6507 n127 $107 s38 g33 m11 a9 t6 i3 l3
+vi e751 d75 t54 s34 r32 l29 n18 o10 c10 a8 g6 k4
+vl a8
+vo r1511 l466 n289 m56 g30 k30 z10 $8 c8 u5 s4
+vr e3
+vs t8
+vt $19 e3
+vu l16
+vä t15
+vö l99 g41 s20
+w- f5
+wa r1076 s623 n584 h451 c314 l209 g148 f66 $41 t36 i22 m15 k12 b10 p7 a7
+wb o4
+wc $4
+we i2151 r1071 n669 g545 l493 s369 c247 h156 t129 d93 b53 m45 $23 e11 f4
+wh i19 a4 o4
+wi e935 r821 s527 n458 l405 c286 d188 m129 t112 g68 ß20 k6 p4 $4
+wj e16
+wk i4
+wl a6 e3
+wn $15 s6
+wo r693 h596 l341 c146 $138 n42 m32 v27 g26 z18 f17 d17 a11 b9 o7 w4
+wr a5
+ws $9 e4
+wt o6 $3
+wu n340 r239 s178 ß81 c26 t18 l14
+wä r290 h266 s66 l64 c57 n44 g33 t16 b7
+wö h155 r139 l42 c6
+wü r320 n134 s61 t30 ß10 l5
+x- f7 m4
+xa k10 n8 m7 s5
+xe m18 n18 $17 r11 s3
+xf r9 o4
+xi s70 k21 $20 b15 m14 e11 f8 t7 d7 l4
+xm a4
+xo p9
+xp e44 l25 o11
+xt $38 r32 e19 n3
+xu e20 s8 a4
+xy $7
+xz e3
+ya n17 $10 m6 l4 c3
+yb ä8 a6
+yc h56
+yd n4 r4
+ye n27 r11
+yj a4
+yk l5
+yl a33 i17 e10 $5
+ym p47 n22 b19 $12 e7
+yn i13 o7 a4 c3 $3
+yo r21 t15 k11 $11 n11 u6 g6 d4 s3
+yp t28 i26 e19 $18 o10 n7 h3
+yr a22 i18
+ys t71 i47 $42 e14 s4 c3
+yt h22
+yu m8 k7 r5 a4
+yw o4
+yä n3
+za h355 u90 r24 $19 n16 m11 b7 c4
+zb u8 r7 ü5 a3
+zc h17
+zd e23
+ze n1175 i1165 $582 r387 u260 h215 l173 s105 p70 m41 a22 t20 b8 w4 d3
+zf r8 l4 ä4 a3
+zg e21
+zh a20 e4
+zi e772 g432 m215 n104 t76 s63 a58 r49 c36 p30 f22 v13 l5 o4 u3 $3 d3
+zk r12 a4 o4
+zl i202 e21 o13
+zm i9 a4
+zn e11 a10
+zo g207 n31 s20 r16 o15 l6 m4
+zp l16 o9 r4
+zr a3
+zs c21 i4
+zt $783 e478 i27 l21 a7 ü5 p3 t3
+zu s616 g543 r495 $418 n349 f225 m188 h172 k148 l147 b123 t92 z78 v76 w75 e48 d38 c28 p24 a16 o3 ü3
+zv o5
+zw e446 i180 a127 ö17 u15 $6 o4 ä3
+zy n13 k5 p4 l3
+zz a19 e16 $7 l4
+zä h249 r9
+zö s168 g44
+zü g105 n48 c25 r8
+ßa r37 b3
+ßb a64 r19 o11 u6
+ßc h19
+ße n602 r359 $314 s72 m31 l13 g4
+ßg e9 ä6 l3
+ßi g186 s3
+ßk e3
+ßl i52 a9 o4
+ßm u26 e3
+ßn a15
+ßp u3
+ßr u5
+ßs t31 p4
+ßt $410 e228 r5 l3 s3
+ßu n8
+ßv a36 e14 ä3
+ßw e11 o5 a3
+ßz ü25 u3
+äb e32 t8 c7 i7 n4 l4
+äc h688 k64
+äd c79 e62 t49 i38 l19 s3
+äe r13 n6
+äf t250 e27 s10 i9 r8 c8
+äg e156 t85 l68 y28 s19 u10 h5 $4
+äh r385 l349 n181 e147 i66 t26 m20 $11
+äi s47
+äl t401 l242 d44 f27 e24 s17 b5 z4
+äm p79 e58 t52 m46 l20 o12 s7 i3
+än d750 g556 n90 k88 e81 z79 s35 i31 $16 o15 t11 f3
+äo l14
+äp f31 p13
+äq u4
+är e254 t148 m134 g104 k91 z68 $67 u35 f28 b27 s24 c22 i22 '10 d8 a5 r4
+äs s203 t93 e80 c67 i49 a4
+ät $301 z272 e247 t224 i91 s53 u13 o12 k4 h4
+äu m255 s211 f173 ß95 b50 t42 d40 g27 l26 c16 e11 r7
+äz i10
+äß i70 $17 t11 l10 e5
+ço i3
+èm e4
+éb e3
+és $3
+öb e25 l3
+öc h273 k16
+öd e41 i21 l17 $17 s8 m7 h3
+öf f258 l52 t24
+ög l215 e160 t13
+öh n199 e81 l53 t18 u17 r7
+ök o20 e3
+öl l70 k58 f34 $24 z11 n9 t4 g3 s3
+öm e23 i19 u6 t5
+ön n321 e159 i93 $73 l62 s31 h22 t13 c10
+öp f103
+ör t423 e266 d80 p70 s62 $50 n42 i29 u29 f15 b7 l6 c5 g4 m4
+ös i168 e136 t135 c65 u40 $30 s10 a4
+öt e124 i104 z48 t46 c10 u3
+öw e39
+öß e106 t91
+üb e1585 s58 r54 l40 t37 u21 $4
+üc k1257 h390
+üd e117 l18 i18 a15 k6 p4 h3
+üf u55 t44 e32 f14
+üg e348 t95 l31 i29 s22 n21 u18 b12 $8
+üh r458 l342 e182 m80 s77 n53 $44 t34 u11 b10 w9 j8 z7 a5
+ük e8 $4
+ül l217 e89 t56 m13 $9 p7 f6
+üm m97 e33 $18 c11 p11 l3
+ün d343 s257 f206 g105 e42 k36 n30 z23 $22 c10
+üp f36 p7
+ür $314 d262 z152 c126 f119 e84 l81 s78 g72 k59 o52 t47 m32 b18 r11 i5 '4 w4 n3
+üs s471 t116 e32 i32 c7 a6 l5
+üt z250 t138 e127 i32 l9 $7 s3
+üß e110 t107 $34 i25 u4 w3 c3

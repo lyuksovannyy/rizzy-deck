@@ -1,0 +1,502 @@
+# Written by generate.py: not counted in the table, for the tests. Id, author and text.
+# 2044078 sentences of Tatoeba, 2026-12-26, CC BY 2.0 FR, see LICENSE-TATOEBA.txt
+21244	CK	Don't buy things on credit.
+22244	CK	I'd like a room facing the ocean instead.
+23452	shekitten	Our meeting rarely starts on time.
+41697	CK	I'm afraid I have to go now.
+48559	CM	I'm dead against the plan.
+53278	CN	Jim will not come today.
+57514	CK	There's nothing in this box.
+60147	CK	This house is mine.
+65565	CK	My cat and dog get along.
+70017	CK	You'll soon get used to eating Japanese food.
+248467	CK	We must have something to live for.
+255802	CC	I have already finished dinner.
+260609	CM	I took him at his word.
+262481	papabear	We're going to the movies. Are you game?
+269926	CK	It isn't polite to stare at people.
+284088	CK	Did you notice him coming in?
+294386	CK	He was seen going out of the house.
+297421	CK	He has coached us for half a year.
+299836	CM	He is kind at heart.
+301242	CK	I wish he had gone on to university.
+308573	CK	She gave us lots to eat.
+314014	CK	She is not scared of taking big risks.
+314412	CK	She left me standing there for two hours.
+316535	CK	She calls her sister Mina-chan.
+326262	Objectivesea	Inferiority complex - what exactly does that mean?
+397904	aeriph	The teacher said: "Of course."
+405519	CK	You may use this car.
+453140	CM	Spring follows winter.
+476374	FeuDRenais	I am spent.
+488205	saasmath	I hear you, but I don't see you.
+496545	CM	I got a letter from a friend.
+553951	CK	How about another beer?
+660442	CK	My clock is five minutes fast.
+681144	Source_VOA	What do you love? What do you hate?
+681693	Source_VOA	Which parent does the child resemble?
+682037	Source_VOA	The economic situation isn't good right now.
+687708	lukaszpp	Which one do you prefer?
+749157	modelqueen13	I don't eat the apple core.
+890502	Scott	I am working hard trying to learn English.
+1016265	Narda	I hoped you would understand what I meant.
+1025732	CK	Tom forgot to turn off the gas.
+1126363	AlanF_US	His son is his bitterest disappointment.
+1580252	fanty	Bring your cup to the kitchen.
+1599051	Spamster	Tom has never done anything like this before.
+1669907	Spamster	The man set himself on fire.
+1682356	Amastan	I cannot fish on the lake. It's forbidden.
+1729599	naXa	Gingerbread Man hanged himself.
+1740128	Djef_Messaoudi	Sekkura is a qualified chef.
+1796892	Amastan	Nobody wanted to criticize my country.
+1841523	CK	Who said I had a gun?
+1868274	CK	Tom has information that we need.
+1872479	CK	Tom is on the phone talking to Mary.
+1898264	CK	Please introduce me to your new friends.
+1931996	Spamster	He's going to cross the river.
+1951401	CK	We can't choose who our parents are.
+1956294	Spamster	She's on her way home.
+1998212	CK	I know you don't like me.
+2007547	CK	Let's hope that's enough.
+2011564	CK	I want to be noticed.
+2015174	CK	I don't want Tom to lose his job.
+2019223	CK	You didn't want to be there, did you?
+2033204	CK	I want you to handle this.
+2033486	CK	We wouldn't want to risk that.
+2064875	CK	I think I figured something out.
+2092648	CK	I haven't told anyone.
+2123882	esso	Silently, she looked out the window.
+2203041	CK	Tom is irreplaceable.
+2235733	CK	I respect Tom.
+2241466	CK	We usually win.
+2253694	CK	Things are changing.
+2253710	CK	This changes things.
+2315268	CK	I don't have any ideas at this time.
+2361385	CK	I don't have a telephone.
+2361435	CK	I don't think I like you.
+2361543	CK	I don't want to be chosen.
+2387141	CK	I met Tom just after Mary left.
+2389500	CK	I noticed that, too.
+2406360	CK	I should probably take that.
+2475605	Keith	I love Canadian public radio.
+2541849	CK	I'm not going to do it anymore.
+2543415	CK	Tom asked if you'd be there.
+2544934	CK	I wish Tom had known that.
+2546814	CK	I told you I loved you.
+2617250	Prophete	Water is the essence of life.
+2643266	CK	Tom doesn't look happy to me.
+2644164	CK	You're not in danger here.
+2711603	sharptoothed	Tom's daughter is growing up rapidly.
+2713524	CK	We'll be together soon.
+2719867	Amastan	They chop wood every day.
+2753231	Hybrid	Don't tell her I'm here.
+2840725	CK	That's not the worst-case scenario.
+2851529	Amastan	I know guns.
+2852203	CK	Let's go in my office.
+2868303	Amastan	He explained it.
+2956362	CK	Tom couldn't find a job.
+2958166	CK	Tom speaks with a southern accent.
+3024486	CK	Boston must be cold now.
+3041867	CK	Tom's loud snoring kept me awake all night.
+3079133	niceguydave	No, the sky won't fall on our heads.
+3092447	CK	Are you certain you've made the right decision?
+3098971	CK	Let's not worry about that anymore.
+3130109	CK	There's no one named Tom here.
+3138059	CK	That sounds weird, but it's true.
+3148359	CK	Please be careful in Boston, OK?
+3166222	CK	Is Tom the one who told you that?
+3183263	CK	I shouldn't have given Tom my phone number.
+3202443	CK	I don't need Tom to tell me anything.
+3257186	CK	Tom wanted to learn how to defend himself.
+3264681	CK	Tom needs new shoes.
+3371256	CK	Recently, Tom has been worrying about his future.
+3392740	CK	I'm worried about your health.
+3410832	CK	Tom wants a book to read.
+3434259	CK	Tom held the ice pack against his head.
+3448751	CK	Tom will try to stop me for sure.
+3454516	corvard	Read instructions before use.
+3567227	CK	I'm not really mad at Tom.
+3619871	CK	I don't know what to do about that.
+3722704	CM	Don't expect any mercy from me.
+3724666	CM	Tom ran on the treadmill.
+3728973	CM	You will do what is required of you.
+3732905	CK	I was uncomfortable.
+3733775	CK	Tom couldn't say anything.
+3734629	CK	I suppose I should go talk to Tom.
+3818143	CK	I hope your new boss likes you.
+3822482	CK	What's this medicine?
+3826125	CK	It happens only in Boston.
+3910053	CH	I need to see them now.
+3913542	CH	I'll let him tell you.
+3916281	CH	Please don't get him excited.
+3918783	CH	I heard they caught him.
+3927935	Amastan	Tom has just left the store.
+3945079	CK	Is your car new?
+3949460	CK	We should probably ask Tom first.
+4009148	Amastan	The kids got noisy again.
+4014384	CK	Will you please just wait a minute?
+4015143	CK	Have you gone completely insane?
+4024998	Amastan	Dan attended Oxford University.
+4356312	JNQ	Which do you like more: tea or coffee?
+4502707	CK	Try this instead.
+4529928	CK	I guess I'm easily amused.
+4664939	CK	Tom promised to do that for us.
+4680025	Hybrid	Her mouth dropped open.
+4786304	Muelisto	When are we going to start eating?
+4826259	Hybrid	It's good to hear your voice again.
+4918946	CK	Let's go have some fun.
+4927776	Hybrid	I know what she's capable of.
+4980198	CK	I was very, very happy.
+4996958	Hybrid	Ice is cool.
+5011711	CK	It's strange that no one knows the victim.
+5110644	CK	Tom drove by Mary's house.
+5110649	CK	Tom was murdered in 2013.
+5143947	Airvian	My big brother likes music.
+5166603	CK	I had to leave my job.
+5282219	CK	I think you're going to be OK.
+5288236	CK	Why is Tom still on this team?
+5401497	CK	We pitched our tent and built a campfire.
+5504556	mailohilohi	He's not afraid of political correctness.
+5521469	CK	Tom took his children to Boston.
+5647173	mailohilohi	I forgot the password to my account.
+5667847	zumley	The town is badly signposted.
+5673185	VirtuOZ	Journalistic spin heavily affects everyday discourse.
+5688073	CK	I don't remember that guy's name.
+5726268	CM	Report to the captain's quarters.
+5730888	CM	I ventured off the beaten path.
+5734960	CM	The project is still ongoing.
+5735693	CM	It wasn't a happy experience.
+5737336	CM	Tom has more ambitious plans.
+5738094	CM	It happened at Harvard.
+5745118	CM	I never felt intimidated.
+5746161	CM	The check never cleared.
+5747265	CM	That's as clear as mud.
+5748419	CM	Tom kept plugging away.
+5811768	CK	Tom told us not to swim here.
+5817678	OsoHombre	I think you can keep it.
+5879449	OsoHombre	Fadil was bedridden.
+5937057	CK	I've never lived anywhere but Boston.
+5961619	mailohilohi	I think aliens exist.
+5998629	vo_gne	The man is reading a book.
+6008201	CannedBread	It was his last words.
+6035805	mailohilohi	Travelling causes a significant amount of pollution.
+6038103	mailohilohi	I'm addicted to the internet.
+6040524	mailohilohi	I need to get new glasses.
+6048289	CK	I don't respect Tom.
+6048655	CK	Do you still have all your teeth?
+6049142	CK	Tom has to change his plans.
+6069632	OsoHombre	Layla needed to go back to her house.
+6107432	OsoHombre	Layla mutilated and killed small animals.
+6125606	CK	Tom was definitely not in a hurry.
+6126357	CK	What do you want to do after this?
+6165291	carlosalberto	I use this expression very rarely.
+6173517	OsoHombre	Sami had contact with his family.
+6210016	Hybrid	I missed him a lot.
+6221292	CK	Tom and I both aren't hungry.
+6252534	CK	Tom and I always seem to be fighting.
+6252661	CK	We might be in Boston next spring.
+6258296	CK	Someone's doing that right now.
+6260358	CK	Tom skimmed through the magazine.
+6260560	CK	Tom said the event was a success.
+6263734	CK	You like to draw, don't you?
+6266130	CK	I want to pay off my debts.
+6272384	CK	Tom and I switched seats.
+6272618	CK	Tom seemed to be hungry.
+6274154	CK	You're a bad loser.
+6274337	CK	I'll check into it.
+6334593	CK	You were planning on doing that, weren't you?
+6342219	CK	Tom probably didn't go to Boston last month.
+6345413	CK	That doesn't seem to make much sense.
+6345606	CK	Tom will probably win again tomorrow.
+6348118	CK	I didn't think you'd go to Boston.
+6357422	CK	Tom knew that Mary wanted to win.
+6378888	OsoHombre	Sami remembers nothing else.
+6406587	CF	Mary said she's not planning on going.
+6421416	CF	Mary told me that she'd been careless.
+6422450	CF	Mary said she regrets not doing that.
+6423067	CF	Mary should tell Tom she'll do that.
+6428549	CF	Mary said she was confused.
+6429443	CF	Mary said she isn't mad.
+6436423	CK	I want you to start studying French.
+6437106	CK	Neither Tom nor Mary has resigned.
+6516193	CT	I don't think Tom and Mary understand.
+6524197	CK	I wonder whether Tom is jealous or not.
+6524981	CK	Both Tom and Mary stared at John.
+6567140	OsoHombre	Sami was a once promising medical student.
+6616788	Hybrid	Tom lives down the street.
+6665423	CK	You don't look very relaxed.
+6666898	CK	I don't know why Tom left.
+6676080	CK	I suspect Tom has spent time in prison.
+6678354	CK	I would've failed without Tom's help.
+6699196	CK	Tom asked me where he should park.
+6710751	CK	I have a discount coupon.
+6711064	OsoHombre	Sami drank even heavier.
+6713073	OsoHombre	Sami and Layla have separated.
+6716277	CK	Tom hasn't yet been apprehended.
+6722148	CK	Tom was my violin teacher.
+6785840	CK	Do you think this will work?
+6861538	kaiperkins271	Thomas is sensitive, intelligent and cultured.
+6885044	CK	I had fish for dinner last night.
+6898122	CK	You're not the only Canadian here, are you?
+7063067	DostKaplan	Many of them were Americans.
+7070751	OsoHombre	This is the other Arabic teacher.
+7112297	CM	I had a very difficult childhood.
+7113646	CM	Tom didn't touch Mary.
+7116990	CM	Tom could be displeased.
+7126625	CM	Mary is a lovely girl, isn't she?
+7132055	CM	Tom and I never spoke again.
+7149641	CK	Why should I visit Australia?
+7152844	CK	Tom wanted to buy a house in Australia.
+7156277	OsoHombre	Layla wears makeup.
+7190253	OsoHombre	Sami ate dinner.
+7190730	CK	I think Tom used to live in Australia.
+7191028	OsoHombre	Sami had to do another assignment.
+7205380	OsoHombre	Sami looked around my ass.
+7222495	CK	I really hope that Tom comes back.
+7223115	CK	I can't let you read that.
+7227677	CK	I don't think that you understand me.
+7265405	OsoHombre	Sami's gate was locked.
+7270076	OsoHombre	Sami and Layla had a very heated conversation.
+7279814	OsoHombre	Sami found all of the letters.
+7281265	Hybrid	Mary has a huge collection of dolls.
+7317420	OsoHombre	Sami started getting the answers for those questions.
+7363286	OsoHombre	Sami recited Al-Fatiha for the soul of Fadil.
+7376596	CF	Mary is next on the list, isn't she?
+7376673	CF	Mary is frequently wrong, isn't she?
+7382660	CH	She wanted to kill herself.
+7389324	CH	She's updating her website.
+7395200	CH	He called to tell me he'd be late.
+7396872	CH	She told everyone she was pleased.
+7397810	CH	He hasn't said what he might do.
+7398781	CH	She said she wasn't going to win.
+7400573	CH	He told me he'd also do that.
+7400975	CH	He said that he felt nervous.
+7405586	CH	He told me he'd lied.
+7408465	CH	They seem very sure of themselves.
+7439330	CH	They said that they'll do that later.
+7442093	CH	They wished they were dead.
+7442175	CH	They weren't sure how they could help.
+7443234	CH	They trust their doctors.
+7444161	CH	They told me that they needed more money.
+7449813	Amastan	Why does she want to go to Russia?
+7473874	CH	They may do that anywhere they choose.
+7474569	CH	They just can't make up their minds.
+7475134	CH	They locked their keys in the car.
+7493283	CK	That isn't what Tom promised to do.
+7517713	CK	I know that Tom is thirty years old.
+7521965	CK	I know Tom is famous.
+7544409	CK	Tom can't help how he feels.
+7633158	CK	Tom went to Australia to find a job.
+7732141	CK	Tom is unlikely to follow our advice.
+7733394	CK	Tom is planting a tree.
+7735244	CK	This kind of thing always happens to me.
+7735920	CK	I'm not drunk. I'm just really tired.
+7738924	OsoHombre	Sami was very Muslim.
+7767454	CK	Tom's dog is very well behaved.
+7810684	shekitten	He had no idea what to do.
+7841577	MisterBrown	Sarah is an Afghanistani citizen.
+7861932	Amastan	She's fluent in Berber.
+7874544	Amastan	Life is so short.
+7953971	Hybrid	Tom's house has a leaky roof.
+8007320	OsoHombre	Mennad's mind is different.
+8007904	OsoHombre	Mennad was a member of an Islamist party.
+8015748	OsoHombre	Mennad can't talk to anyone.
+8098852	iT4LL	Get your finger out of your nose.
+8127578	OsoHombre	Mennad hid the gun in the barn.
+8149794	Amastan	Some Algerians have some Turkish ancestry.
+8166381	Amastan	He's coming to Bejaia by taxi.
+8190185	Amastan	She's obsessed with Kabyle dresses.
+8235253	Amastan	It's OK to grieve.
+8249016	Amastan	Our mosque is so beautiful.
+8251537	Amastan	The doctor wasn't listening to me.
+8282351	CM	We have no future.
+8288962	sundown	He's studying metaphysics.
+8340462	CK	I don't want to clean the toilets.
+8348662	CK	Why is this boycott necessary?
+8349419	CK	At least thirty people died in the riots.
+8400886	Amastan	He's running for city council.
+8419397	Ergulis	I had to remain on the spot.
+8420812	Amastan	He got closer to God.
+8451914	ET	He seems to be preparing for tomorrow's lessons.
+8477760	CH	He fought back.
+8527013	CH	She's very untidy, isn't she?
+8527699	CH	She's a slow walker, isn't she?
+8528725	CH	He's likely to do that, isn't he?
+8528833	CH	He's third on the list, isn't he?
+8533271	sundown	Has your kitten been house-trained yet?
+8544556	CK	I won't be spending Christmas with my family.
+8547382	CK	Tom walked over to Mary and introduced himself.
+8548112	CK	Give yourself a pat on the back.
+8552839	CK	You don't look so bad yourself.
+8581529	Ergulis	Tom's behavior worries me.
+8610296	Amastan	He runs his own business.
+8695069	shekitten	That guy is going places.
+8755412	2001	Emily built a treehouse in her garden.
+8761616	Amastan	I love you so much, Dad.
+8766088	carlosalberto	You don't understand anything at all.
+8779934	Hybrid	Churches across Italy reopened Monday.
+8788828	sundown	She doesn't know how she should answer.
+8788903	sundown	She loves this game.
+8819219	CK	I wrote Tom back.
+8827309	CK	I found that helpful.
+8839918	CK	Driving on ice is dangerous.
+8882753	Alairis	I fastened my seatbelt.
+8910399	sundown	He prefers walking.
+8920332	sundown	He's just found him.
+8924994	CK	I didn't hear the phone.
+8930818	CK	I was finished, but Tom wasn't.
+8946767	sundown	When does the doctor hold his surgery?
+8961720	CK	How good a chess player are you?
+9006829	Nylez	I'm crazy in love with him.
+9032324	CK	Tom was happy with what he saw.
+9040907	AlanF_US	His humor is too trite to be edgy.
+9149705	sundown	You didn't look too good yesterday.
+9152968	CK	We found human bones in this cave.
+9194961	CK	I can't get that in my car.
+9209643	CK	Are you newcomers?
+9211710	Ergulis	We are going to try a different tactic.
+9248455	CK	Tom is unlikely to be there.
+9281011	Amastan	Yanni started to make his way through.
+9323540	CK	Have you found someone to replace Tom?
+9362096	CK	I'm tired today.
+9373211	CK	Why don't people stutter when they sing?
+9389686	CK	Of course, you're right.
+9409465	Nylez	Her birthday is coming up.
+9414834	CK	Tom complimented his guests.
+9439219	CK	Tom expects to win a prize.
+9483673	DJ_Saidez	Once I was alone, I felt afraid.
+9493030	sundown	It's snowing persistently.
+9503623	CK	Did you tell anybody that I'm here?
+9678235	moxy	I thought you didn't have many problems.
+9699498	Amastan	Yanni left town quickly and quietly.
+9765519	CK	I guess we should leave.
+9786345	Amastan	Yanni came to Algeria with some baggage.
+9787585	CK	Whose sleeping bag is this?
+9788104	Amastan	The fig jam is still warm.
+9819197	Amastan	Would you like to share your contact info?
+9835887	CK	Tom opened the patio door and went outside.
+9940038	CM	How much does that come to?
+9954983	Ricardo14	I heard about what happened to him.
+9956089	Amastan	Yanni didn't call 911.
+9970511	Amastan	That windshield fracture is hardly visible.
+9974581	CK	Both of those options stink.
+10005340	arthurhh	You're broke. I can't relate.
+10068285	CK	The lecture started on time.
+10075758	sundown	Tom's visiting his brother.
+10104973	CK	I know the chairman of the committee.
+10107758	Amastan	Yanni bought an outfit for Rima's baby.
+10113402	sundown	He thinks it's unproved.
+10180502	tsp_2	It looks like the child is finally asleep.
+10181138	DJ_Saidez	Everything is hard. I'm throwing in the towel.
+10210809	terrywallwork	Do you come from Finland?
+10221940	Amastan	Ziri attended Rima's conference.
+10229194	Amastan	Ziri is so old.
+10261335	DiffEquation	She lost her only son to war.
+10348159	Ergulis	I won't make it easier for Tom.
+10470349	terrywallwork	My friend lets his pet dog eat raspberries.
+10528353	sundown	We sell clothes in our shop.
+10552161	CK	She's not to blame.
+10652425	felidad	There's little doubt about this.
+10705057	AlanF_US	I lost a briefcase.
+10741951	Amghar	Mr Johnson says that Palestinians aren't blue-eyed.
+10773605	CK	You may call me whatever you want.
+10819420	Amastan	Ziri is our new art teacher.
+10839329	ella695	The tax is burdensome for the companies.
+10862149	Amastan	Ziri is at the main entrance.
+10932630	sabretou	Isha's got a lot of fans in England.
+10948466	Amastan	Ziri climbed into Rima's room through the window.
+11009646	CK	Tom had a black bike.
+11035571	sundown	The tide comes in roughly every thirteen hours.
+11044719	Ergulis	Is Tom free?
+11052463	CK	Tom can't come now.
+11137848	sundown	He was completely flabbergasted.
+11160473	CK	We'd better start before it begins to rain.
+11174185	Amastan	Ziri needs to internalize Berber grammar rules.
+11175899	CK	I walk my dog every morning.
+11210615	CK	Tom isn't good at bowling.
+11217109	ToxicFriu	It snuck up on people.
+11223432	carlosalberto	How many museums are there in the city?
+11241352	Amastan	Windigos can mimic human voices.
+11272755	Aphima	Take a better look at yourself.
+11382632	Amastan	Ziri nervously told Rima about the new girl.
+11386474	Agestur	Rima and Skura almost drowned.
+11425542	Agestur	She understood everything.
+11441303	Amastan	Ziri can't own guns in Algeria.
+11497989	CK	I just wish Tom could've been there.
+11522958	Nuel	You're completely immersed in your own work.
+11592082	Amastan	Michael doesn't care for anyone's feelings.
+11595006	Amastan	Michael was seemingly trying to open the window.
+11619422	shekitten	My body belongs to me.
+11631081	Amastan	Gunter was pretty confused.
+11650283	ddnktr	You have the patience of a saint.
+11673321	Amastan	Tobias came rushing downstairs.
+11681245	Nuel	I assure you there's nothing between us.
+11689147	Amastan	The dancing started to make Claudio sweat.
+11693886	Amastan	The car flew overhead.
+11702817	Amastan	The Internet isn't really working.
+11736287	Amastan	Benedito filled the bucket with water.
+11758937	CK	Many villagers were killed by soldiers.
+11785722	Amastan	Rodrigo just stood there like an idiot.
+11786195	Amastan	Santiago slit Rima's throat.
+11793846	Amastan	Boris doesn't understand what those visions are about.
+11823552	Amastan	Igor was walking circles outside Anna's tent.
+11823607	hecko2	It just works.
+11829910	Amastan	Ivan was unable to locate Rima.
+11880538	Amastan	He checked the link.
+11917726	Atversch	Are you guys talking about work?
+11927047	CK	Are you buddies?
+11952007	shekitten	Hitler wasn't defeated in a debate.
+11962591	CK	Tom, I think Mary likes you.
+11970221	sundown	It looks as if it's brand new.
+12015586	shekitten	Why do pigs oink?
+12018792	rul	This water smells good.
+12028536	Amastan	Janos hesitated before knocking on the door.
+12060382	ddnktr	She likes listening to music while she cooks.
+12091532	CK	I went to Chuck's Diner.
+12094414	ddnktr	She's pretty young.
+12109908	CK	Who was that old lady?
+12127044	sundown	If you need her, phone her.
+12222627	Miktsoanit	I like the sound of the word "coyote."
+12240919	CK	Have you been OK?
+12245391	CK	Tom helped me get the gig.
+12386095	menaud	I don't feel like eating this stale bread.
+12387119	LatinSmallLettrAlpha	I do not speak Armenian.
+12394890	panglossa	Flocks of birds migrate to Africa.
+12531714	always	They don't remember.
+12573536	CK	Did you have any dinner?
+12672797	anzart	He went to forget.
+12677299	anzart	They act according to their will.
+12702024	trusti	Can you tell briefly about the book?
+12777207	Igider	Does music calm your mind?
+12777299	Igider	Do you enjoy expressing yourself creatively?
+12778553	Igider	Is the universe aware of our existence?
+12820573	rul	My father always said time was money.
+12822955	GustaBR	Just lead me into your world.
+12851104	Ussis	She has to move to a group home.
+12903422	Conjuice	He's graduating in a couple of weeks.
+12915447	Conjuice	He could have been arrested.
+12941763	Conjuice	He ran away from the hospital.
+12948421	LoverofEnglish	Scorpio's bad reputation is so rightfully deserved.
+12981317	LoverofEnglish	Either go big or go home, son.
+12986925	Nuel	Perhaps I'm putting too much pressure on you.
+13013062	Nuel	I'm going to find something to munch on.
+13058287	rul	What is Buddhism, and what do Buddhists believe?
+13115444	rul	Today, like yesterday, it's raining.
+13195043	maaster	My son lives in a parallel world.
+13306440	Tom9358	I am ashamed of the both of us.
+13358188	rul	I've never had any problems with the law.
+13441384	MAC	I don't understand the Ainu language.
+13461688	rul	Earth looks like a globe.
+13532448	Ergulis	Tom mustn't see it.
+13556549	LeviHighway	She wiped the washstand clean after using it.
+13583493	Native77	I will stand my ground.
+13698660	Ergulis	Tom earned nothing this time.
+13714899	Babelball	How do I protect myself?
+13760696	Tom9358	It is closed off.
+13804777	araneo	You're better at that than I am.
+13806229	tieguy	Could it be that he saw the lawyer?
+13824624	Just_Balls	He recommended the scary book to me.
+13849286	JK_Summerlin	Oh, I should have agreed back then.
+13885667	tieguy	Haven't they left yet?
+13895209	kylewii	Everyone knows fascism is bad except the stupid.
+14004389	rul	It's all in the public domain.

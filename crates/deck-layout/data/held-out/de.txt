@@ -1,0 +1,502 @@
+# Written by generate.py: not counted in the table, for the tests. Id, author and text.
+# 790280 sentences of Tatoeba, 2026-12-26, CC BY 2.0 FR, see LICENSE-TATOEBA.txt
+286	MUIRIEL	Niemand versteht mich.
+886	MUIRIEL	Sie fordert das Unmögliche.
+1039	MUIRIEL	Ich schlage vor, dass wir am Freitag ausgehen.
+341595	MUIRIEL	Vögel haben scharfe Augen.
+341982	lilygilder	Sehen Sie den Unterschied zwischen diesen beiden Bildern?
+360869	Wolf	Er weiß nicht, wie man Gitarre spielt.
+361394	Wolf	Jane war zornig.
+368655	xtofu80	Der Baum hat einen Umfang von 4 Fuß.
+391521	MUIRIEL	Ich kenne den Jungen.
+396614	MikeMolto	Wie lange kann ich dieses Buch behalten?
+410762	MUIRIEL	Magst du Tee oder Kaffee?
+524509	Espi	Sie ist in der Badewanne.
+526334	MUIRIEL	Leg keine Bücher auf den Tisch.
+560099	cost	Der König legte seinem Volk hohe Steuern auf.
+593095	MUIRIEL	Das ist unfair.
+596138	jakov	Ihr seid Ärzte.
+604638	juwu	Halten Sie das Fenster geschlossen.
+642166	samueldora	Gestern war einfach nicht mein Tag.
+659809	Esperantostern	Herr Johnsons Zimmer war großzügig.
+674968	samueldora	Die Gefangenen wurden freigelassen.
+683756	Esperantostern	Es ist Frost auf der Straße.
+688419	Manfredo	Ich fürchte, ich muss jetzt gehen.
+762283	xtofu80	Der Deckel lässt sich nicht öffnen.
+776236	Manfredo	Ich kann meine Schuhe nicht finden.
+782016	Hans_Adler	Sie hatte gute Gründe, die Scheidung einzureichen.
+783121	al_ex_an_der	Ich fliege morgen nach Hanoi.
+784062	Hans_Adler	Der letzte Flug nach Osaka wurde annulliert.
+799150	MUIRIEL	Ich wohne seit zwei Jahren in diesem Haus.
+801861	Esperantostern	Ich schenkte meinem Papa ein Tamburin.
+825769	User4473	Elektrostal ist deutlich größer als Asbest.
+842003	MUIRIEL	Das kommt mir spanisch vor.
+863908	Esperantostern	Die Äpfel sind ausverkauft.
+874506	MUIRIEL	Haben Sie ein Auto?
+880093	Pfirsichbaeumchen	Leiden Sie an Sodbrennen?
+887985	Grobian	Mir tropft der Schweiß herunter.
+890423	jakov	Sie hält ihr Zimmer immer sauber.
+907823	Sudajaengi	Ich wusste darüber Bescheid.
+910997	Esperantostern	Sie gab ihm etwas zu trinken.
+926318	Esperantostern	Zigaretten bekommt man billig auf dem Schwarzmarkt.
+943101	Miyako	Ihr könnt jetzt schwimmen gehen.
+947981	Sudajaengi	Es stimmt, er hat diesen Job angenommen.
+963203	Sudajaengi	Er sagte, du hättest lieber gehen sollen.
+1013921	Sudajaengi	Halt die Vase mit beiden Händen fest.
+1014723	Pfirsichbaeumchen	Sie war wütend. Darum schwieg sie.
+1030907	al_ex_an_der	Sie ist ziemlich kokett.
+1083682	Espi	Heute ist Valentinstag.
+1103256	Haehnchenpaella	Der Smog umhüllte Tokio.
+1173520	Vortarulo	Wir sind hier nicht im Urwald.
+1179211	Sudajaengi	Die Landung war perfekt.
+1198471	Esperantostern	Er kommt gegen Mittag.
+1205863	samueldora	Ihre Familie hält Selbstmord für unehrenhaft und selbstsüchtig.
+1217666	Espi	Tom weiß nicht, wann Mary kommen soll.
+1218691	samueldora	Die Katze begann, am Teppich zu kratzen.
+1218796	Esperantostern	Wer Pech anfasst, besudelt sich.
+1274704	Esperantostern	Das ist etwas weiter weg.
+1287792	enteka	Gestern hat er die ganze Nacht durch studiert.
+1300082	al_ex_an_der	Der Absatz dieser Waren war zufriedenstellend.
+1311029	al_ex_an_der	Ich war ein gesundes Kind.
+1328486	samueldora	Wo zahle ich das Benzin?
+1331884	Vortarulo	Ich komme heute Abend auf deine Party.
+1348273	al_ex_an_der	Ist jetzt alles ok?
+1358873	al_ex_an_der	Wer wohnt in diesem Haus?
+1362139	Esperantostern	Genauigkeit ist noch lange nicht die Wahrheit.
+1367763	JayNo	Dieser Hund mag mich nicht.
+1372202	Esperantostern	Ich werde heute Nachmittag Englisch lernen.
+1409852	Zaghawa	Das hast du jetzt davon!
+1410340	Eldad	Tom will ein neues Shampoo testen.
+1411441	al_ex_an_der	Du hast sehr attraktive Beine.
+1414735	al_ex_an_der	An Deck sind 48 Seeleute.
+1432226	Esperantostern	Auch ein einzelner Mann kann eine Großmacht sein.
+1459909	Vortarulo	Ich hab's dir ja gesagt!
+1473643	Pfirsichbaeumchen	Ich kann keine Schokolade essen!
+1525144	Esperantostern	Ich bin im Netz erreichbar.
+1541589	Pfirsichbaeumchen	Der Toner muss ausgetauscht werden.
+1542954	al_ex_an_der	Unser Auto ist gestern Abend liegen geblieben.
+1632987	Sudajaengi	Dieser Schüler da rennt ganz schön schnell, was?
+1636511	Sudajaengi	Heute ist ein Arbeitstag zum Vergessen!
+1652007	al_ex_an_der	Können Sie es für den Postversand einpacken?
+1657709	Pfirsichbaeumchen	Das war die glücklichste Zeit meines Lebens.
+1703069	al_ex_an_der	Es ist keine gute Zeit.
+1709494	Pfirsichbaeumchen	Das ist meine Schwester Aynur.
+1714587	Pfirsichbaeumchen	Ich folge dem Wagen dort.
+1716086	Pfirsichbaeumchen	Wir karden die Wolle.
+1722060	al_ex_an_der	Um Geld einzunehmen, würde er alles tun.
+1729728	Pfirsichbaeumchen	Das hat mir keiner gesagt.
+1768662	Pfirsichbaeumchen	Ich meine es ernst.
+1771453	Pfirsichbaeumchen	Was ihn betraf, so verlief alles günstig.
+1774046	Pfirsichbaeumchen	Er trug nichts außer seiner Unterwäsche.
+1789500	Esperantostern	Kann ich dieses Haus kaufen?
+1805799	Pfirsichbaeumchen	Ich beobachte ihn schon seit vielen Monaten.
+1839406	Tamy	Üblicherweise treffe ich ihn an der Kaffeebar.
+1841929	Pfirsichbaeumchen	Bist du von Sinnen?
+1842212	BraveSentry	Er will dich unbedingt sehen.
+1898796	Pfirsichbaeumchen	Ich wollte Boston nie verlassen.
+1907040	Pfirsichbaeumchen	Das ist nicht Toms Schuld.
+1907271	Pfirsichbaeumchen	Du meckerst immer über das Wetter.
+1925067	Pfirsichbaeumchen	Tom gab seinem Hund etwas zu essen.
+1931840	Pfirsichbaeumchen	Tom isst zum Frühstück gewöhnlich nur Haferflocken.
+1934208	Esperantostern	Tom soll leben!
+1946687	Pfirsichbaeumchen	Tom hat ein starkes Verantwortungsbewusstsein.
+1992743	Manfredo	Eine alte Frau humpelte die Straße lang.
+2015798	Tamy	Machen Sie sich keine Sorgen wegen der Ergebnisse.
+2038734	Sirio60	Dieser Gebrauchtwagen steht zum Verkauf.
+2053415	Pfirsichbaeumchen	Wie entscheidest du gewöhnlich, was du isst?
+2057249	al_ex_an_der	Mein Ehemann sitzt im Gefängnis.
+2082897	Pfirsichbaeumchen	Der Ausschuss hat zehn Mitglieder.
+2107785	Pfirsichbaeumchen	Tom reichte Maria ein Glas mit Rotwein.
+2112659	al_ex_an_der	Die Interpretation dieser Daten ist jedoch sehr umstritten.
+2146578	al_ex_an_der	Maria hat Tom eine Lektion erteilt.
+2150459	Lars224	Er hörte der Geschichte mit leuchtenden Augen zu.
+2169781	Vortarulo	Der sechste passt mir sehr gut.
+2209289	Esperantostern	Schulden lassen die Lügen hinter sich aufsitzen.
+2213555	Espi	Es wird in ein, zwei Tagen fertig sein.
+2223260	Pfirsichbaeumchen	Wie lange blieben Sie auf der Feier?
+2227747	al_ex_an_der	Ich weiß, dass das meine Pflicht ist.
+2319079	al_ex_an_der	Sie bewunderten ihre Schönheit.
+2328170	Pfirsichbaeumchen	Sie sind älter als Tom.
+2340336	Pfirsichbaeumchen	Das haben die absichtlich gemacht.
+2345675	Pfirsichbaeumchen	Dieser Wein schmeckt gut.
+2349889	Pfirsichbaeumchen	Hat sie den nötigen Mumm?
+2357674	Pfirsichbaeumchen	Sie schenkte ihm eine Schachtel Havanna-Zigarren.
+2388940	al_ex_an_der	Sie gingen langsam den Weg entlang.
+2412565	Esperantostern	Traue niemandem in Angelegenheiten, die seine Leidenschaften sind.
+2429097	freddy1	Glaubst du an meine Geschäftsidee?
+2485989	Esperantostern	Halte mich nicht für selbstverständlich!
+2491378	Zaghawa	Sobald du zur Ampel kommst, biege rechts ab.
+2561283	mrtaistoi	Ich brauche etwas Wasser.
+2591899	al_ex_an_der	Fremder Schmerz trifft mich tief ins Herz.
+2602154	al_ex_an_der	Die Liebesfähigkeit ist ungleich verteilt in der Welt.
+2671194	Pfirsichbaeumchen	Denke nicht, dass ich's nicht versucht hätte!
+2672366	Pfirsichbaeumchen	Ich arbeite nicht für sie, sondern für dich.
+2719114	Pfirsichbaeumchen	Vielen Dank! Da habe ich wieder etwas dazugelernt!
+2726851	Esperantostern	Meine Liebe zu dir ist schwer zu erklären.
+2740812	raggione	Sie könnten unsere Hilfe gebrauchen.
+2745891	Pfirsichbaeumchen	Tom bat Maria, die Tür zuzulassen.
+2747940	Pfirsichbaeumchen	Der Mensch ist ein geselliges Wesen.
+2750769	Zaghawa	Sie sahen ihn nicht.
+2763262	al_ex_an_der	Sie kamen, um uns alles Kostbare zu rauben.
+2771032	Tamy	Dieses Schiff ist nicht geeignet für eine Ozeanreise.
+2809628	Tamy	Dieser Mantel sieht an mir zu weit aus.
+2857994	Tamy	Ich kann keine Ersatzteile für dieses Auto kaufen.
+2902074	al_ex_an_der	Ich werde in große Schwierigkeiten geraten.
+2915932	Zaghawa	Letztes Jahr schrieben wir rote Zahlen.
+2947477	al_ex_an_der	Ich habe ein Doppelbettzimmer reserviert.
+2959689	brauchinet	Wir schwammen, bis es finster wurde.
+2962817	al_ex_an_der	Eine gefechtsbereite Armee wartet auf Ihren Befehl.
+2991438	Manfredo	Ich habe in Boston gearbeitet.
+2992774	Pfirsichbaeumchen	Was hätten Sie an seiner Stelle getan?
+2999559	pne	Ich würde sehr gerne Ihre Meinung darüber hören.
+3031947	Pfirsichbaeumchen	Du weißt genug.
+3062980	Pfirsichbaeumchen	Das Schloss ist wiedererrichtet worden und öffentlich zugänglich.
+3062993	Pfirsichbaeumchen	Das Schloss wurde nach Kriegsende originalgetreu wiederaufgebaut.
+3066236	freddy1	Ich bin nicht blind.
+3101608	Pfirsichbaeumchen	Tom setzte sich auf die Sofalehne.
+3109070	Pfirsichbaeumchen	Ich schlug vor, den Plan zurückzustellen.
+3138260	Esperantostern	Der dicke Stoff hat meine Nähmaschinennadel krumm gemacht.
+3169902	dinkel_girl	Tom hat Heuschnupfen. Deshalb muss er drinnen bleiben.
+3186371	brauchinet	Wie viel Abfertigung hast du bekommen?
+3256004	Pfirsichbaeumchen	Ich muss bis morgen noch viel schaffen.
+3269114	freddy1	Das ist doch jetzt Haarspalterei.
+3312290	Pfirsichbaeumchen	Mit Menschen umzugehen strengt an.
+3321352	Pfirsichbaeumchen	Ich hatte zwei Hunde.
+3332767	Pfirsichbaeumchen	Tom war betrunken.
+3390335	Manfredo	Mein Bein ist noch eingeschlafen.
+3402872	Pfirsichbaeumchen	Tom hat seinen Fehler noch nicht eingesehen.
+3495059	Esperantostern	Sind das alles deine Freunde?
+3521412	mrtaistoi	Es schien, er wusste, was er tat.
+3532217	al_ex_an_der	Regnet es in deinem Land viel?
+3536367	Pfirsichbaeumchen	Ich wusste nicht, was ich tat.
+3655168	Pfirsichbaeumchen	Das ist kein Salz.
+3695345	Esperantostern	Es gibt unglaublich viele Lieder in Esperanto.
+3702348	Pfirsichbaeumchen	Wo ist meine Tasche?
+3711098	brauchinet	Deutschlands einzige weibliche Billardmeisterin ist eine Türkin.
+3749115	Jens_Odo	Ich stimme Ihnen nicht zu.
+3780688	Esperantostern	Ich habe gestern Abend meinen Mantel hier liegengelassen.
+3790813	Tlustulimu	Wenn du müde bist, gehe schlafen.
+3925212	mouseburglar	Bitte sag mir, dass das ein Witz war.
+3949746	Kuraimegami	Es ergibt alles Sinn.
+3973856	Pfirsichbaeumchen	Nichts hätte Tom auf das Bevorstehende vorbereiten können.
+4007214	pullnosemans	Tom und John sind Zwillinge.
+4007471	pullnosemans	Tom schwörte sich, das nie wieder zu tun.
+4049341	Pfirsichbaeumchen	Esst ihr jeden Tag Reis?
+4066634	studybrick_samuel	Dort ist es sogar im Sommer kalt.
+4115464	Pfirsichbaeumchen	Wie komme ich schnellstens von hier zur Post?
+4187720	Wuzzy	Hilft dir niemand?
+4337332	Esperantostern	Jedes Kind kann das machen.
+4375074	brauchinet	Mich hat eine Wespe in die Zunge gestochen!
+4480667	Esperantostern	Ich wollte, sie gäbe mir eine Erklärung.
+4571533	al_ex_an_der	Ich würde den zweiten Satz vorziehen.
+4720608	Manfredo	Wer hat ihm das gesagt?
+4723747	bonny37	Er will ein iPad mini.
+4762480	Esperantostern	Es ist alles Jacke wie Hose.
+4886892	Pfirsichbaeumchen	Alle sprechen darüber.
+4917622	Esperantostern	Geist ist gut, aber Verstand besser.
+4939096	brauchinet	Jetzt könnte ich wirklich ein Brathendl vertragen.
+4941681	Hans_Adler	Tom entschuldigte sich.
+4951679	maaster	Tom dreht die Zigaretten immer selber.
+4986525	Pfirsichbaeumchen	Ich halte Tom für sehr klug.
+5030474	Jens_Odo	Die Wurst ist lecker.
+5167329	Pfirsichbaeumchen	Bitte zögere nicht, mich zu kontaktieren!
+5175316	Pfirsichbaeumchen	Habt ihr euch geküsst?
+5238311	Zurich899	Er versucht, zwei Jobs zu machen.
+5297976	Sudajaengi	Wir sind in Dorchester geblieben.
+5327593	raggione	Ich habe leider keine Erfahrung.
+5379062	Pfirsichbaeumchen	Meinst du, sie ginge mit mir aus?
+5551936	Pfirsichbaeumchen	Hunde apportieren gerne Bälle.
+5590405	raggione	Du kannst das Leitungswasser hier ruhig trinken.
+5592712	list	Nichts ist im Behälter.
+5608911	Pfirsichbaeumchen	Ihr seid schon wieder zu spät.
+5730055	Esperantostern	Tom öffnete den Kleiderschrank, um seinen Mantel aufzuhängen.
+5825983	dasbeispielholz	Nicht jeder ist wie du.
+5853642	raggione	Wir müssen auf Zucker verzichten.
+5862550	Pfirsichbaeumchen	Sie ist gut gelaunt.
+5889550	Pfirsichbaeumchen	Er kommt hierher, um den Kirchenchor zu hören.
+5956459	list	Was für eine Farbe?
+5990104	list	Der Alte lutscht seinen Reisbrei.
+6027838	list	Ich bin gerne aktiv.
+6029900	list	Lass uns zusammen Sex haben!
+6115086	Espi	Die Straßen erstrahlen unter der Frühlingssonne.
+6321620	Pfirsichbaeumchen	Wie hängen diese Ereignisse zusammen?
+6322911	Pfirsichbaeumchen	Mama ist vom Einkaufen zurück.
+6363421	Pfirsichbaeumchen	Kannst du mir nicht verzeihen?
+6378261	KonstantinLukas	Tom kann nicht einmal laufen.
+6392083	Pfirsichbaeumchen	Maria liebt mich nicht mehr.
+6402231	Hannivar	Was heißt das für Tom?
+6460936	Pfirsichbaeumchen	Verdächtigt ihr mich?
+6470122	wolfgangth	Tom erbte ein großes Vermögen.
+6534122	fromBerlin	Niemand sah zu.
+6582206	felix63	Wann sind Sie auf diese Idee gekommen?
+6615072	Felixjp	Tom sah blass aus.
+6615340	Felixjp	Tom ist ausgehungert.
+6624835	Felixjp	Wir gehen nicht, oder?
+6642088	Felixjp	Tom wird großartig sein.
+6642970	Felixjp	Sie werden nach Tom suchen.
+6643359	Felixjp	Keiner weiß, dass Tom hier ist.
+6644820	Felixjp	Hey, wo bist du?
+6644948	Felixjp	Französisch lernen wir nicht.
+6645223	Felixjp	Du kennst Tom, denke ich.
+6790417	manese	Du fehlst uns hier.
+6834993	Esperantostern	Und außerdem, um wieviel Uhr werden wir essen?
+6904108	raggione	Er hat einen schlechten Ruf.
+6929284	Pfirsichbaeumchen	Ich klopfte an die Haustür, aber niemand öffnete.
+6986379	raggione	Hier kennt jeder jeden.
+7013372	list	Ich kann sehr schlecht andere Menschen akzeptieren.
+7100486	manese	Welche Telefonnummer hat das Taxiunternehmen Dazhong?
+7219085	Pfirsichbaeumchen	Maria vermisst ihren Ehemann.
+7319109	MarijnKp	Aubergine, Karotte, Tomate.
+7335480	Yorwba	Ich denk', ich werd' verrückt.
+7373582	Pfirsichbaeumchen	Ich fand Tom nicht schüchtern.
+7374105	Yorwba	Ich würde gehen.
+7374129	Yorwba	Du bist arrogant.
+7431531	Pfirsichbaeumchen	Tom tut das schon seit drei Jahren.
+7441816	Pfirsichbaeumchen	Ich besuche Boston einmal im Monat.
+7458804	Pfirsichbaeumchen	Frische Spuren sind im Schnee.
+7459494	Pfirsichbaeumchen	Wie viele Tage kommt man ohne Essen aus?
+7464259	Pfirsichbaeumchen	Hat Tom keinen Verdacht geschöpft?
+7466931	Pfirsichbaeumchen	Wer wohnt in dem Haus gegenüber?
+7481919	Yorwba	Was ist in der Datei?
+7545997	list	Alle Menschen in Deutschland sollen eine Arbeit haben.
+7552258	Pfirsichbaeumchen	Maria hat ihr Kennwort vergessen.
+7590340	Pfirsichbaeumchen	Tun Sie nichts!
+7592625	wolfgangth	Tom kam zu früh an.
+7635663	wolfgangth	Tom weiß, wie man mit Stäbchen isst.
+7636019	wolfgangth	Tom scheint mich nicht zu mögen.
+7712132	wolfgangth	Sie spricht sehr gut Englisch.
+7712158	wolfgangth	Sie öffnete ihre Proviantbüchse.
+7716703	Pfirsichbaeumchen	Brettspiele sind in Deutschland beliebt.
+7716977	brauchinet	Dieses Vorgehen ist mit deiner Funktion nicht vereinbar.
+7783661	felix63	Hat sie Tom wiedergesehen?
+7813974	tiuwiu	Ich will nicht reich sein.
+7816621	raggione	Sagst du die Wahrheit?
+7840184	Pfirsichbaeumchen	Stell diese Koffer irgendwo anders hin!
+7843067	list	Sie halten uns für dumm.
+7856998	list	Maria steht unter Gruppenzwang.
+8080004	Luiaard	Du musst mit jemandem reden.
+8144736	Pfirsichbaeumchen	Ich bin dann im Wartezimmer.
+8173281	Pfirsichbaeumchen	Ich könnte um 2.30 Uhr da sein.
+8174663	Pfirsichbaeumchen	Wem gehört das Haus?
+8191833	driini	Dinge können sich ändern.
+8227462	MisterTrouser	Schließ es auf.
+8250937	Pfirsichbaeumchen	Verstehst du die Frage?
+8294430	landano	Welcher Tag ist morgen?
+8294970	Luiaard	Daran muss ich noch arbeiten.
+8298414	Pfirsichbaeumchen	Sie sagte mir, seine Mutter sei Ärztin.
+8307054	dasbeispielholz	Wo hat Tom das Dokument her?
+8353999	Adelpa	Deine Mutter ist hier.
+8376857	felix63	Wie viel wiegen sie?
+8434547	felix63	Dieser Wein ist dreiundzwanzig oder vierundzwanzig Jahre alt.
+8447708	Luiaard	Das ist super!
+8490544	felix63	Das ist ein sehr gebirgiges Land.
+8497713	mraz	Tom bleibt nur bei Ja und Neun.
+8501212	restcoser	Ich glaube, du hast andere Sachen im Kopf.
+8589081	Pfirsichbaeumchen	Tom hat schon seit langem nicht mehr gebadet.
+8594664	Pfirsichbaeumchen	Ich kann dich nicht beschützen.
+8656336	Melang	Tom ist manchmal so.
+8760449	Pfirsichbaeumchen	Waren Sie letzten Montag hier?
+8768141	Pfirsichbaeumchen	Habt ihr Angst vor Hunden?
+8792879	shekitten	Tom führt nur Befehle aus.
+8812505	Pfirsichbaeumchen	Dich hat sie nicht verdient.
+8819680	felix63	Wir gehen regelmäßig ins Kino.
+8837914	Pfirsichbaeumchen	Lass uns das nächsten Montag machen!
+8861652	mramosch	Hört auf zu fluchen!
+8887313	wolfgangth	Tom war sehr schüchtern.
+8888036	mramosch	Tom ließ mich sein Büro verwenden.
+8889306	wolfgangth	Tom ist ein sehr guter Trainer.
+8890512	mramosch	Ich besuche Thomas nicht mehr.
+8933500	Pfirsichbaeumchen	Ich versteckte mich im hohen Gras.
+8983497	mramosch	Ich spiele gern Schach.
+8985116	mramosch	Tom schwänzte die Schule.
+8993612	Pfirsichbaeumchen	Tom schläft noch nicht.
+9004651	wolfgangth	Tom ist kein Schlagzeuger.
+9014608	Pfirsichbaeumchen	Tom fand es köstlich.
+9020940	Pfirsichbaeumchen	Tom arbeitet jetzt als Kardiologe.
+9086499	Adelpa	Es ist lediglich eine Frage der Zeit.
+9144216	maaster	Es warten noch viele Aufgaben auf uns.
+9202938	maaster	Du musstest mich sehen.
+9207391	jast	Sie hat heute frei, oder?
+9254706	felix63	Maria ist nett.
+9316280	Pfirsichbaeumchen	Wer hat die ganze Pizza gegessen?
+9333779	driini	Es ist schwer, ein Haus zu bauen.
+9463479	Pfirsichbaeumchen	Tom geht manchmal früher.
+9472766	Pfirsichbaeumchen	Ich hoffe, es regnet am Montag nicht.
+9485759	Yorwba	Wähle von diesen einen aus.
+9496051	Pfirsichbaeumchen	Bring Teller aus der Küche mit!
+9546972	maaster	Ich sehe, was du vorhast.
+9591652	Yorwba	Mach keine Änderungen, bevor du eine Bestätigung hast!
+9628335	maaster	Es ist kein Muss.
+9630488	Pfirsichbaeumchen	Schreibst du noch Briefe mit der Hand?
+9704823	Adelpa	Dieses Jahr ist der Winter sehr kalt gewesen.
+9865345	manese	Er hat ein neues Fleece gekauft.
+9969354	wolfgangth	Salz nach Geschmack hinzufügen.
+9984460	wolfgangth	Er ist größer als seine Mutter.
+9984483	wolfgangth	Er sagte, er sei sehr beschäftigt.
+9986817	Pfirsichbaeumchen	Maria war völlig verwöhnt.
+10001703	sakslane	Ihre Freunde respektieren sie.
+10029710	wolfgangth	Gib mir auch ein bisschen Milch.
+10055792	wolfgangth	Tom fährt gerade mit seinem Fahrrad.
+10060288	wolfgangth	Diese Blume ist orange.
+10063135	wolfgangth	Wir gehen jetzt nirgendwo hin.
+10063834	Pfirsichbaeumchen	Hast du Eisenbarren übrig?
+10069798	wolfgangth	Was machen du und Tom hier?
+10078874	wolfgangth	Du willst ihn doch nicht warten lassen.
+10084749	sakslane	Tom ruhte sich im Schatten eines Baumes aus.
+10085172	Yorwba	Dazu ist keine Zeit mehr!
+10103541	wolfgangth	Ich bin hier Lehrer.
+10123178	Pfirsichbaeumchen	Maria ist ein sehr sozialer Mensch.
+10130516	Pfirsichbaeumchen	Ich weiß nicht, wie man das ausspricht.
+10142214	Yorwba	Das Stück endet mit dem Tod des Protagonisten.
+10145050	Pfirsichbaeumchen	Ich möchte Tom sagen, dass ich ihn liebe.
+10152018	Pfirsichbaeumchen	Tom bemerkte den Unterschied nicht.
+10157331	sakslane	Ich weiß, dass ich ein bisschen übergewichtig bin.
+10477429	Rovo	Mein Vater will nachts nicht arbeiten.
+10495254	Pfirsichbaeumchen	Maria blickte in die Ferne.
+10588354	manese	Diese Nachricht hat ihn umgehauen.
+10623113	baumstumpf	Tom und Mary verlieren ihre Schlüssel oft.
+10623205	baumstumpf	Unser Hund ist so lustig.
+10652013	carlosalberto	Wir hoffen, dass wir das nicht tun müssen.
+10675379	felix63	Hast du etwas zu trinken?
+10683298	mraz	Ist alles klargegangen?
+10684629	carlosalberto	Also, was hast du ihm gesagt?
+10774951	toivo	Die Mundharmonika ist ein gutes Geschenk.
+10793013	megamanenm	Ich weiß, dass du auch sehr beschäftigt bist.
+10793052	megamanenm	Der alte Mann hatte mir den Rücken zugewandt.
+11040316	Pfirsichbaeumchen	Maria schien sich zu freuen, mich zu sehen.
+11053988	Amghar	Ist es immer heiß in Algier?
+11054009	Amghar	Sie sprechen Deutsch, aber ich spreche Arabisch.
+11071376	Pfirsichbaeumchen	Tom sitzt nie neben Maria.
+11078919	carlosalberto	Der Baum wird für seinen Schatten verehrt.
+11150228	mutskt	Tom wohnt bei seinen Verwandten.
+11185748	Boshnjanin	Im Allgemeinen sind Japaner entgegenkommend.
+11276492	Pfirsichbaeumchen	Ich kann im Fenster Toms Spiegelbild sehen.
+11456313	Pfirsichbaeumchen	Tom tanzte unbeholfen.
+11481124	Pfirsichbaeumchen	Tom hat wie ein Löwe gekämpft.
+11481135	Pfirsichbaeumchen	Tom war zutiefst neidisch auf Marias Können.
+11549737	Grmpy	Das sieht ein bisschen schwer aus.
+11595784	Adelpa	Darf ich mir deinen Hammer ausborgen?
+11619190	Pfirsichbaeumchen	Was versuchst du vor mir zu verbergen?
+11737386	Pfirsichbaeumchen	Warum ist die Wahrheit wichtig?
+11772713	mhr	Die Hauptstadt Sloweniens ist Ljubljana.
+11778011	Pfirsichbaeumchen	Ich bin wirklich stolz, Kanadierin zu sein.
+11808619	Pfirsichbaeumchen	Als der Gong ertönte, lief Johannes ins Klassenzimmer.
+11812942	Pfirsichbaeumchen	Ich beneide dich für die Kraft deiner Phantasie.
+11823157	Pfirsichbaeumchen	Wer hat euch denn das Segeln beigebracht?
+11830904	Pfirsichbaeumchen	Ihr seid älter als sie.
+11831632	Pfirsichbaeumchen	Ich kann keinen Wein trinken.
+11854605	brauchinet	Rasiert bist du hübscher.
+11862132	maaster	Woher weißt du, dass es wirklich wahr ist?
+11871470	Naina	Ich versuchte, Tom zu bestechen.
+11910488	Pfirsichbaeumchen	Der Film hatte einen Riesenerfolg.
+11938342	Naina	Nichts entgeht uns.
+11979028	Pfirsichbaeumchen	Danke, dass ihr mich darauf hingewiesen habt!
+11979539	Naina	Jemand schaut zu mir her.
+11987339	Pfirsichbaeumchen	Ein Onkel ist der Bruder eines Elternteils.
+12050143	mayabe	Soweit ich weiß, ist Tom verreist.
+12074097	GMK	Rima kontaktierte erneut die Polizei.
+12120943	Pfirsichbaeumchen	Diese Fotos hat Tom gemacht.
+12127616	felix63	Hat er eigene Spielzeuge?
+12134870	felix63	Maria lächelte ganz kurz.
+12159876	mhr	Sie ist im Stadion.
+12170298	Pfirsichbaeumchen	Seien Sie bitte höflich!
+12173468	Augustus	Das ist mein Lieblingscocktail.
+12187675	mhr	Geh da alleine hin!
+12188134	Pfirsichbaeumchen	Es gibt einen neuen Mann in seinem Leben.
+12189812	mhr	Tom ist dein jüngerer Bruder.
+12282081	mhr	Tanz mit ihr!
+12293466	Pfirsichbaeumchen	Bei uns brennt das Haus!
+12340488	felix63	Ich werde bei der Bank Geld wechseln.
+12354311	mayabe	Tom war mit uns zusammen.
+12364249	Pfirsichbaeumchen	Ich sage euch, wenn ich soweit bin.
+12372343	Pfirsichbaeumchen	Folge deinem Herzen und nicht deinen Ängsten!
+12392755	mhr	Tom hat sich einen Computer gekauft.
+12403969	Pfirsichbaeumchen	Ich fragte eine Passantin nach dem Weg.
+12405944	Waldelfe	Tom ist Professor für chinesische Literatur.
+12409355	Adelpa	Schlangen sind mit chemischen Waffen ausgestattet.
+12409500	Rovo	Meine Katze macht nichts.
+12412652	Yorwba	Das wird sicher ein Lächeln hervorlocken.
+12418536	mayabe	Viele Amerikaner mögen Sushi.
+12442885	Waldelfe	In diesem Zimmer will ich nicht schlafen.
+12447875	Waldelfe	Er ist kein Muselmann.
+12455007	Waldelfe	Habt ihr das jemandem geklaut?
+12455682	Waldelfe	Sie haben eine kranke Leber.
+12484965	mhr	Sie ging gerade die Straße entlang.
+12488024	Waldelfe	Wir haben drei Männer gesehen.
+12500882	Waldelfe	Hatten Sie noch Fragen?
+12501027	Waldelfe	Tom hat gedacht, daß das Maria gehöre.
+12547971	Waldelfe	Niemand von uns will den Krieg.
+12569324	Waldelfe	Bist du die ganze Nacht geblieben?
+12570744	Waldelfe	Allein wirst du das wahrscheinlich nicht hinkriegen.
+12570788	Waldelfe	Spenden Sie regelmäßig Blut?
+12572443	Waldelfe	Ich wünschte, du hättest nicht so viele Probleme.
+12582120	Waldelfe	Für mich ist das eine große Sache.
+12609559	mhr	Ihr denkt manchmal zu viel nach.
+12611850	Waldelfe	Ich hoffe, daß Sie dafür Verständnis haben.
+12614780	Waldelfe	Tom hat nicht das getan, was er vorhatte.
+12618819	Waldelfe	Wußten Sie, was passieren würde?
+12647142	Waldelfe	Ihr wäret fast gefallen.
+12649863	Waldelfe	Wußtest du, daß Tom krank ist?
+12653145	Waldelfe	Sind Sie Künstlerin?
+12653299	Waldelfe	Wann habt ihr das letztemal selbstgemachte Berliner gegessen?
+12659449	Waldelfe	Laß uns doch doch ohne Tom anfangen!
+12661421	Waldelfe	Warum glaubt ihr, daß jemand im Keller ist?
+12667260	Waldelfe	Was, glaubt ihr, ist Astrologie?
+12671526	Waldelfe	Du solltest dich wirklich an die Arbeit machen.
+12673995	Waldelfe	Möchtest du bei uns wohnen?
+12710281	mraz	Das könntest du wissen.
+12716205	Waldelfe	Es ging ihr gut.
+12726476	maaster	Tom hat seinen ersten Lohn gekriegt und gekündigt.
+12804520	mhr	Seine Geduld geht zu Ende.
+12819688	Pfirsichbaeumchen	Ein Bier habe ich getrunken!
+12876832	Waldelfe	Maria kann besser Französisch, als ihr denkt.
+12887167	maaster	Die Schminke verbirgt sie.
+12887396	Waldelfe	Wir freuen uns so, daß Sie hier sind!
+12909984	mhr	Wollt ihr, dass ich das Licht einschalte?
+12914754	Waldelfe	Biete Tom doch an, ihm dabei zu helfen!
+12927864	Waldelfe	Sagt einfach jederzeit Bescheid, wenn ihr etwas braucht!
+12937720	Tom9358	Sein Enkel ist zu schwer.
+12970287	maaster	Er ist arrogant und respektlos.
+13052748	mhr	Gefällt euch Tiflis?
+13115405	Biderl	Eine Person blieb da.
+13120893	Vortarulo	Ich bin sehr patriotisch.
+13240674	Waldelfe	Da hilft auch alles Weinen nicht.
+13281218	Waldelfe	Er stiehlt Honig.
+13296883	frpzzd	Tom vermisst ihn.
+13307006	Waldelfe	David arbeitete in einer preiswerten kleinen Imbißstube.
+13322612	Waldelfe	Wie spät ist es in Edinburgh?
+13372781	Biderl	Tom hat gesagt, du willst im Ausland lernen.
+13374232	Rovo	Der Schüler hat elf Bleistifte.
+13405104	Vortarulo	Er ist stolz auf sich.
+13412075	ninefi	Wir hören zu.
+13449185	Naina	Ich konnte mich mit Zurückweisungen nicht abfinden.
+13462839	Biderl	Ich weiß nicht, was ich jetzt machen soll.
+13467418	mhr	Durch Ozeanien verläuft die internationale Datumsgrenze.
+13484430	mhr	Alle freuen sich über seinen Erfolg.
+13486740	mhr	Mir gefiel nicht, was ich sah.
+13490012	mhr	Kann ich es nochmal versuchen?
+13565727	Waldelfe	Ich habe mich völlig geirrt.
+13601339	Biderl	Ich denke, wir sollen das jetzt machen.
+13667567	Babelball	Herbst ist kühl.
+13732704	Waldelfe	Ich durfte nicht das tragen, was ich wollte.
+13745217	Vortarulo	Die können mit dem Zug fahren.
+13747409	mhr	Tom plant umzuziehen.
+13751393	kumakyoo	Ich denke, dass es ihm gefällt.
+13751470	kumakyoo	Ich muss Ihnen etwas sagen.
+13751737	kumakyoo	Thomas macht das schnell.
+13757120	scaui0	Geh dort hin, Johann!
+13775543	mhr	Manchmal benutze ich es.
+13780515	haciahmet	Ich habe dir ein Gedicht geschrieben.
+13787722	felix63	Welche Leute kommen zur Party?
+13916295	Rovo	Ich lebe im Weltraum.
+13925437	IAlexI	Ich werde meine Arbeitszeiten flexibler gestalten.
+13927897	rul	Sie hat einen Linsensalat gemacht.
+13939298	Waldelfe	Sie ist nicht nur klug, sondern auch schön.
+13954810	Ioan_Cristian	Eines Tages wurde die Großmutter krank.
+13972782	AaronAardvark	Du hilfst überhaupt nicht.
+14002175	mhr	Ein Online-Übersetzer übersetzt nicht immer korrekt.
+14007518	Rovo	Ich mag den Geruch alter, aufgeschlagener Bücher.
+14029267	Ioan_Cristian	Warum probierst du dieses Kleid nicht?
+14037582	Biderl	Mary spricht mit ihrer verstorbenen Mutter.
+14135344	mhr	Speichere es auf einer externen Festplatte!
+14145774	maaster	Das ist nicht nur mein Interesse.

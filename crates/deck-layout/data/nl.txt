@@ -1,0 +1,880 @@
+# Written by generate.py
+# 201954 sentences of Tatoeba, 2026-12-26, CC BY 2.0 FR, see LICENSE-TATOEBA.txt
+words
+33 ik
+34 de
+36 het is
+37 een
+38 je
+39 tom
+40 niet dat
+43 van in zijn
+44 hij te
+47 ze
+48 heb op heeft
+49 mijn we
+50 en was wat er met
+51 voor
+52 om aan me ben
+53 naar u
+54 kan
+55 dit geen als hebben haar
+56 die
+57 jullie wil
+58 maar uit deze hem nog zal zou doen moet
+59 weet
+60 mij dan veel hoe had waar zo
+61 hier gaan over waarom
+62 meer goed mary maria zij al
+63 ons bent
+64 bij wie of ga kunnen moeten
+65 nu zich nooit jij nodig hebt laat gaat door iets
+66 erg denk uw worden tijd huis werd ook heel
+67 zei laten jaar altijd zien mensen niets sami alleen daar hou
+68 graag eten wordt twee vandaag leven alles echt geld
+69 dag tot wel wij waren tegen ging
+70 eens wanneer auto komen boek drie niemand komt onze hun maken willen af morgen weg iedereen
+71 iemand kinderen toen werk houdt kon zeggen man hoeveel uur helpen vader kom gedaan
+72 jouw kunt jou frans weten gezien staat terug ge doe boston nieuwe water wist vroeg doet beter school zullen wilde
+73 mag zonder kwam leuk weer zit hond spreken vrouw alle men leren geef gisteren elkaar goede vraag kamer moeder australië vind
+74 keer mee snel thuis steeds zeker alsjeblieft land hele toms deed praten na ooit
+75 engels toch dacht andere zegt alstublieft zin elke taal vrienden zag ziet misschien kopen houden vaak lang allemaal eerste eet net geweest spreekt vinden genoeg lijkt gekocht toe
+76 maakt wilt één grote helemaal onder gewoon vriend welke blijven wereld bang omdat gaf gemaakt woont werken vragen
+77 hen stad geven bijna broer oud wachten beetje kerstmis naam week moest lezen gezegd probleem groot kun moeilijk gelukkig dood koffie zeg hoop plan zitten
+78 neem even anders nemen ken klaar deur werkt ouders ligt buiten vertellen kat mooi maak ogen
+79 open boeken paar kind kijk spelen dagen oude vond laatste per spreek hadden samen zeer hulp beste geleden vergeten
+80 wou dingen meisje enige volgende staan zouden gevonden wonen binnen tien s waarheid plaats zie gebeurd bed zorgen tussen slapen blij idee vijf eigen talen zoals drinken tafel moe muziek trein wees woord
+81 heet zoon denkt krijgen brief jongen waarschijnlijk zat zelf denken pijn familie ja bus achter begon geloof vindt ziek kent hoofdstad verteld leraar zwemmen spijt blijf gehad horen woon kijken stond
+82 druk liefde klein gegaan schrijven hand maakte haat liever mooie nee fiets gekomen vrij fout heen zus enkele japan nacht gelijk zelfs film
+83 geloven hard ervan gegeten wacht voel koud dokter gek tijdens god geboren gebruiken dus alsof antwoord vriendin wakker vroeger woorden geworden layla zinnen slecht honger probeer probeerde verloren geschreven problemen brood gebruikt manier vertel gehoord kleine verhaal vol
+84 praat bloemen zult studeren bedankt mens melk vertelde wijn nam esperanto maand vanavond zoveel slaap vast vier boos liet viel mogelijk telefoon tuin belangrijk gebruik rijk tatoeba eerst lopen best zichzelf thee brengen keek
+85 proberen schoenen woordenboek zingen geeft gegeven soms hoelang roken werden volgens begrijp minuten gebeuren ziekenhuis vergeet zoek keuken ontmoet lange foto hoofd winnen bestaat begint politie sinds stop iedere jong bel hield rood terwijl zon begrijpen getrouwd kennen hetzelfde rivier voelde dicht john beginnen hoeft vrouwen handen ongeveer later zes leer
+86 hoorde persoon speelt licht eerder kocht gesproken moment betalen dezelfde gingen reis straat deel gebeurt kans langer zo'n baan precies geleerd station draagt gelezen halen boom bellen rond stoppen yanni bleef computer grootste oorlog buurt dochter kost voordat duidelijk weinig kreeg nieuws lekker allebei hart tv zomer katten sommige
+87 drink houd minder vertrouwen veranderen vis raam favoriete gemakkelijk park pas honden ziri huilen lucht nou vallen fouten mis duitsland genoemd restaurant aarde duits gekregen rijden word jaren mannen sterven ver niks soort maandag nietwaar winkel bier dollar duur gezicht nieuw vertrekken vlees boven drinkt liep ongeluk sneeuw welk zet geluk rode vergadering ter vorige afgelopen half huiswerk kijkt liggen
+88 elk gevaarlijk leek verenigde verwacht anderen betekent hotel begonnen droeg jezelf zeven eigenlijk feest lachen landen loopt meest verlaten voorbij eieren hoor want blijft echte frankrijk verschillende bezoeken dertig gevraagd lees bank dieren meeste begin eindelijk naast staten stierf allergisch interessant paard waard zee reden woonde arm mond stil trouwen vakantie ergens luister opnieuw at breng stellen studenten groter les besloten dragen makkelijk acht eerlijk
+89 dank genomen koken pizza regen verkeerd ouder slechte droom jurk luisteren meestal prijs toekomst vissen bezig enkel erop hoed kwaad zeiden glas einde maanden tweede appel dansen foto's gestolen japans neemt regenen warm gij schuld slechts bezocht europa zondag gebroken kleren normaal verliefd verder vliegtuig geweldig jongens aangekomen appels kwamen trots aardig gisteravond vanaf kantoor lenen regent ten uiteindelijk onmiddellijk ontbijt wit moeite sprak baas koop witte
+90 betaald donker juist oom sta sterk buitenland mening geïnteresseerd schrijf verschil geholpen gezondheid overal paraplu plek student krijg vertalen bekend bestaan gewonnen piano meneer prachtig verjaardag broers degene eruit herinneren kleur naartoe vorig meteen ontmoeten slaapt amerika blauwe gezond strand vele veranderd zaak dom kant klas maan recht spel valt vliegen koning tevreden nergens spaans televisie grond krant gebeld help winter
+91 konden langs meisjes voelt aantal stel bibliotheek ieder ijs leert situatie zoiets baby blauw doos klopt leeg sleutel stuk chinees lag raad hemel klinkt veilig bomen horloge kwijt leest algerije groen kort parijs speel voorzichtig wind gelooft leeftijd mogen sorry vreemd zoeken dronk eraan hoog pak stem daarom helpt natuurlijk onmogelijk skiën zwart bracht herinner indruk kerk tennis vogel weken gevallen leeft muur schreef bedrijf gevaar geval jas vreemde
+92 doel tokio vogels zetten gesloten gewoonlijk schoon dikwijls raakte verliezen geprobeerd krijgt vandaan beslissing gebouw kapot mes nederlands planeet verkopen dronken langzaam schip zijt zwarte ander dorp nerveus succes berg bos reizen suiker voet bril haal lijken noch schrijft besloot bioscoop dik leerlingen rust schuldig stoel bezoek cadeau china eentje geheim gewond gratis tas verdient wiskunde fles gevangenis italiaans mennad beide daarna gebeurde gestopt japanse ontvangen regels verkocht
+93 bad begrijpt dromen mezelf overleden probeert speelde vriendelijk bloem wet zout auto's belde ervoor goud lichaam liegen nauwelijks punt brengt geschiedenis rustig stopte zette nadat tanden voetbal vuur werkte advocaat feestje hielp jonge new plezier gewerkt loop radio taxi universiteit begrepen gevoel gezin ochtend team vanwege vrede wassen advies avond fruit negen potlood rekening sneller zaken bleek gestorven mijne neus avondeten brazilië ermee examen kop taart vertrokken voorstellen ziekte zorg gelieve hangt hè neer oog president rug twintig wandelen zak zenuwachtig
+94 concert erin franse gedronken hallo maria's rende rennen serieus beroemd chocolade hoewel sleutels voelen beneden londen nederland rijdt bloed lawaai nogal pen sloeg verboden verrast brug contact dorst geel gemist italië kaart keuze kosten reed vermoord beantwoorden draag las leg nachts weekend zwaar beschermen gedacht moedertaal oplossing zodra antwoorden erover islam zowel bureau gebouwd kende kerst papier redden schelen soep zulke bevindt doden geslapen juiste klok oké ruzie york zaten haast hoge kaas mary's zodat
+95 binnenkort diep gewend gewoond kunst nummer tandarts zagen zelden behalve beloofd ervaring europese gedachten geraakt oren russisch uitgenodigd volledig wens a allen eenvoudig gestuurd gitaar los prachtige stap wedstrijd appartement fabriek perfect sokken volk wiens angst arts duurt geluid brand kopje kussen ontslagen spanje stelde studeer verkeerde vertrekt hekel hoef internet koelkast lente rijst slim sterren trok verstaan welkom amerikaanse daarmee deden eiland gehouden grootvader heerlijk hoogte ideeën lerares let liedje lijst lunch miljoen trekken twijfel uitleggen adem adres avonds bal ding duren grappig last oktober opende sport steen vechten beiden engeland gebracht slot verliet vrije zingt
+96 bereid brak mist plannen rij smaakt trap vanmiddag zussen gebleven geslaagd groene informatie liegt missen noemen openen rusland verkoopt vertrouw waarop laatst lied marie orde steek twaalf wilden aanwezig bergen duitse gras helaas honderd ondanks overtuigd stonden volgen beurt hoefde hoofdpijn jonger leggen moesten oma planten rook schijnt vanuit aandacht aardappelen engelse gesprek huizen koningin luistert mocht namen onderzoek sami's storm studeert b belangrijkste gedood kasteel legde meter onlangs saai trek vergeven vlag voorstel gelogen huwelijk ontslag politiek roman ruikt vannacht verschrikkelijk vreselijk zoekt akkoord bericht bezorgd derde hout koran leerde momenteel papa pensioen spiegel verlegen vertaling voedsel
+97 hoeven kennis latijn regering stuur tante vanmorgen vlug voeten vraagt vrees korte muis onderwerp plotseling teleurgesteld verleden begreep gele gered koffer moeilijke ongeval sliep wetenschap zaterdag afspraak bevat doorbrengen e-mail ene euro gedrag gelaten grap hoort kiezen lief m'n midden onschuldig sinaasappels spaghetti telefoonnummer vijand vooral yen aankomen been hopen moed morgens opgegeten raar verloor vertrok warme armen canada delen fietsen groenten jane mooiste ophouden past slagen vertelt aardbeving dol eén ruimte sinaasappelsap t teken tranen vrijheid benen bereiken dak dier groep mama minstens natuur persoonlijk populair sluit sluiten sturen verandert zover
+98 bezit boerderij buren facebook fijn gebied haalde jammer museum resultaat toestemming zwembad bord gevangen gewacht grijs hé knap leerling oudere portugees project rome schattig schiet vliegveld wachtte bewijs bewust duurde erger moslim sla tegenwoordig thomas verantwoordelijk verdienen verdrietig verstopt werkelijk zelfmoord betere boter geduld honkbal interesseert jaloers kast ontmoette paarden rest spinnen stak taak vergat wisten algemeen antwoordde beer behoorlijk bill camera daarover dief ernaar gekozen geslagen goedkoop grootmoeder kerstman opa repareren snap vertaald vertrek volg waarin biertje dierentuin dima doorgebracht gat geweldige huilde kip paspoort rusten schoonheid vlucht vrijdag vrolijk wegens arabisch beloofde broek gaten gemeen gezet glimlach internationale koopt lid moskee professor tijdje volgt voorkomen z'n zwanger
+99 buurman canadees geleend geschenk gestudeerd handschoenen heer idioot kerel medicijn oh oplossen personen raken toevallig verbaasd voorbereid afrika arme beloof lach lift meerdere ongelukkig ontbreekt raak shirt stof verhuizen vervelend website weigerde belangrijke beslist geloofde groeien hobby jeugd kilometer middelbare oranje portemonnee steden vorm absoluut geest helft keren koe leef opgegroeid oudste passen pauze schilderij sneeuwt sprong supermarkt verbeteren volgend vriendschap zoet zuster bob eenzaam gebruikte kookt mijnheer moslims opgelost publiek rekenen schrijver stuurde tong weggaan zul blind dichter dikke droog eind enig enorm gevoelens interesse kerstboom links prijzen soldaten toespraak veroorloven vies vloer vloog voortdurend winkelen alcohol bedekt bekijken beschikbaar bespreken besteld bladeren excuses gearresteerd gewassen gooide gouden harder herfst kerstcadeau kies klagen nadenken o ontsnappen schaken schrik soorten straten theorie vanochtend verdieping
+100 bevolking bewijzen films gaven gebakken kleding koude lachte macht ochtends pistool redelijk regelmatig schat smaak spullen stropdas telt voeg wijs zocht bouwen brieven direct energie enorme gasten geopend glimlachte koeien lessen markt motor olie onzin politieagent procent slaapkamer stapte tekst val vingers waarmee waarvan zware betekenis betreft dieet dienst echtgenoot griekenland india koekjes lamp lossen mevrouw prinses ramen rookt rozen vijanden voeren bedanken betaal blik daarvoor ernstig kleiner nat oceaan overleven pinda's raakt rechts respect richting slaan sneeuwen totaal vervangen wijze ziel zong artikel beslissen duizend garage gewoonte gooi haten hoek interessante kalm leger leiden luisterde maaltijd machine mars overtuigen regel ring rol schoonmaken stemmen sterke stilte totdat vermoorden veroorzaakt vijftig volgde waarover zwemt betaalt chinese echtgenote feit geniet kuste kwestie lijden loog lot lui moord neef plaatsen sterker temperatuur vieren vlak vooruit won zolang
+101 afwas bananen bevalt bleven cultuur dankbaar domme gang gebrek gedragen gespeeld huilt koorts kracht kus medicijnen minuut onderweg patiënt platteland prima tijden toestand uitgeput versta verstand wandeling war wenen behandeld bijzonder elf fantastisch gedicht gehaald gezocht grieks groeit kleuren lacht lukt middag regende rijbewijs sinaasappel stinkt tomaten trui via vriendje wachtwoord aardbeien ambassade band bekende cake ei geheugen gepraat gewicht grapje hemd hoger intelligent kerstcadeaus kranten luchthaven lunchen mensheid neen rijke rima roze turks unie vonden voorbeeld vork vrachtwagen zanger zomaar zoudt bagage begraven belachelijk bruiloft daarvan docent flauw gelukt golf herstellen kerstdag maakten mike nieuwsgierig ogenblik omhoog ontdekt rare slaperig studeerde vertaal ware beleefd berbers correct dachten douche druiven echter harde hoogste huidige italiaanse jongere liefst menselijke postkantoor riep schoot schulden stom streng tegenover tellen ufo vals volle waarde zakken zekerheid
+102 aten beroemde bewegen boer computers dagboek donderdag geduldig herhalen heuvel huid huur invloed kust lelijk leugen leuke liepen merkte nederlandse nuttig oefenen resultaten schaatsen ster studie veranderde verbergen verdragen verdwenen verhuisd verlies verslag vertrouwt vinger vreugde waarvoor wint aangenaam afstand badkamer belangrijker cent erbij excuseer gay gekust geschikt gestraft herinnert insecten jongste kaarten kou noodzakelijk onbeleefd opschieten overhemd reactie sloot spoedig toeval uzelf video vloeiend vormen zand zuiden bestelde betrokken blijkbaar boot deuren dochters erachter fijne geur groeide hamer inderdaad inwoners kostte meegenomen moderne schreeuwen skura speelgoed terugkomen tonen uitgegeven veertig werkelijkheid zachter april auteur bereikt dame dertien eeuw fadil geverfd hersenen hongaars kilo klimaat omgeving opgestaan staart stelen traag turkije uitgevonden uitstekend vent verborgen verdwaald verliest vijftien vs wijzen aanbod aangezien amerikanen centrum e geweld jongeren kanker keel klassieke lastig leugenaar maag mogelijkheid natuurlijke reist rok slag stelt tenminste tijdschrift toevoegen venster verhalen verwachten verzoek
+103 afwezig bedoeling belang contract dringend eenmaal fototoestel gelopen genieten hartelijk juni komende lust manieren morgenochtend noemt oekraïne officiële praatte schaduw slaat spraken stappen steken tekenen tennissen teruggekomen toon uitnodiging verdween vlieg vooruitgang wapen weggegaan zicht zorgt zweden zwitserland alweer belt bijbel donkere doof dwaas eindigt gesteld hangen jim kerstfeest knop leraren medelijden middernacht nationale nul opstaan pad roep snoep sommigen stoelen stukje terugkomt toegestaan toilet toren vaker vangen verkiezingen verlaat zing aandoen aanvaarden acteur bedenken bron des dinsdag drugs economie gauw gekleed genoten glazen hierheen kaal laarzen langste liedjes lukken menselijk minste misdaad onderzoeken ongelijk overmorgen overwinning pakken plots postzegels rechten redenen risico schaap stopt systeem uren vegetariër verkouden winkels zojuist zwak achtergelaten bepaalde beweert bezet bruine details egypte gestemd geweten goedemorgen handdoek hel hielden ingewikkeld kleed laptop meegebracht menigte oor pakte papieren pop prins snelle stukken uiterlijk vaas verbonden verbrand verklaring verschrikkelijke vertalingen vlakbij wensen wolken zwijgen
+104 afscheid banaan bedoel belofte blond controleer cool daarheen gekeken gescheiden graden herkennen hing hoopte keken knoop kwaliteit lieten maat mexico namiddag onthouden pasta plicht praktisch relatie roos russische schapen top universum veiligheid ving vlinder vriendinnen wapens wast woedend wolf batterijen berlijn beschouwd bruin draaide eeuwig feiten gedurende helder hopelijk januari japanners langzamer leefde levend onderwijs ontsnapt oorzaak opdagen osaka parkeren peter sap slechter sneed spin streek uitgelegd verplicht verrassing verzamelen voort wellicht zomervakantie zonen autorijden controleren der draait drankje drukken durf ernstige gedraagt genezen groeten houten ijzer kunstenaar mobiele mooier muren naakt ontspannen opgeven pagina persoonlijke post potloden schouder schreeuwde seizoen t-shirt toegang toeristen trouwde uitleg uitstekende uitzicht verdiend vermijden verstaat volwassen warmer woede zacht zakdoek accent armoede beantwoord belgië bieden cadeautje chicago gebeten gemak geregend haren hitte huil intelligentie jan kameel kleinkinderen leeuw luid omgaan overkant planeten product ruiken seconden slang software start toets tweeling verkoop versie verstoppen verte vos vroegen wereldoorlog wezen zangeres
+105 amsterdam bijvoorbeeld eergisteren ergste glimlachen haalt haasten halve held honing jezus kook kyoto letters makkelijker meegaan minister minst noemde noten omstandigheden ontstaan producten programma rent schaar scheiden slangen tegenhouden verkeer verkoudheid vermoed verscheen voorkeur woestijn woning überhaupt aangevallen accepteren bepaald besefte bijen bushalte cijfers constant december duivel eer friet gast gerecht gerucht gesneden gestoord gevaarlijke grens ie kaartje klaslokaal knippen knuffel koos kwalijk ladder middel mogelijke nagedacht noem noorwegen ofwel onafhankelijk punten roepen schotland slimmer spaanse speelden tegelijk verre vers verwijderd vliegt weegt westen zestig zusje aangenomen aankwam aantrekkelijk aap alfabet azië bedoelde behoort benzine bidden buitenlanders burgemeester c dichtstbijzijnde dient ertoe ervaren frisse gedwongen geparkeerd geregeld gewaarschuwd grotere gsm haatte hebreeuws hete hoi huren jack jongetje kerstavond keus kikker knie laag lijdt mobieltje olifant opgewonden politici schieten speciale stenen tenzij theater toegevoegd verandering verdedigen verhuisde verontschuldigen verpleegster verraden vertelden vrijwel wegen wetenschappers zuurstof aangedaan actief alice baard bakken bestellen betaalde betwijfel bijeenkomst cd controle dagelijks dichterbij gekost gelegd gestoken gevolg goedkoper hierover honderden journalist keerde kleurenblind layla's levende lijn mei middags miste muizen naaien onderscheiden online ontbijten opeten ophalen paniek pardon partij plegen rijd seks speciaal spijtig stal tel thuisgekomen touw verantwoordelijkheid verblijf verdien verschuldigd verstandig verward voldoende volledige vooraleer wijsheid zeep zilver zondags
+106 aannemen aanraken achttien afhankelijk bekeken bevinden bewaren boord breken canadese doelpunt eigenaar eindigde eng geheel genoegen gerust gewone hiervan homo jean jouwe juli kelder kerstinkopen klasgenoten lege lijk medische ontzettend opnemen opzet overkomen overleed paars pot regenboog rot schilderen steun straks sushi symbool thuiskwam uitgaan uitstaan vergeef verspillen verwachtte vierde vuil vul waait wonder wortels zieke zijde achterlaten amerikaans beheersen besluit bitter boodschap borden buik club collega danken degenen elektrische engel februari getal gevoelig google groente heelal hek herkende hoeveelheid humeur ijsje ingang jagen jupiter klopte koninkrijk kregen leider leidt leugens lieg linda medaille meubels opdracht opruimen passagiers plant recept romans ruim schilder schilderijen slaagde springen sterft stierven stoort tandenborstel tony toonde turkse vaderland vecht verdwijnen veroordeeld verslagen viool virus voegen vulde wang zwaard aanvaard algiers beet begrafenis beroep betty bewustzijn binnenkomen brandt café chauffeur compleet datum depressief dichtbij diner doorgaan duizenden duurder eilanden extreem gelegenheid geschilderd gevierd gevolgen hongarije israël kamers kioto klanten kok konijn lagen lokale m maal modder moedig naïef nek nicht ongelooflijk openbaar opgenomen optimistisch pakje patat plank plus raden ren schade scherp spoor straf tand toegeven type varken verband verf verse waardoor
+107 aangeboden afgewezen behoren beren beschuldigd bevroren bezwaar bijt broertje buitenlandse concentreren dames dankzij dienen discussie discussiëren draak duizelig eenheid egoïstisch fins geschoten graf groot-brittannië handig hersteld kate leden lippen methode mode moeilijker noorden ontbeten oostenrijk opgemerkt overleefd oversteken perfecte rapport religie romeinen schoongemaakt sigaretten sociale stroom tevergeefs trekt tv-kijken urenlang vermogen veronderstel veroorzaken vertraging verwijderen vleugels vrijgezel vrucht woensdag aankomt achternaam achteruit apotheek augustus begrip beledigd bevallen bloedt boodschappen britse buurvrouw cadeautjes cursus das dergelijke document doodsbang dure eenvoudige eindigen emmer extra gas gedachte gegevens gekookt genaamd geplant getroffen gevecht gevolgd gezelschap grenzen grot humor kapper klonk miljoenen nancy neergeschoten nest nieuw-zeeland nodigde oefening oesters olifanten onszelf ontkende operatie opzij plafond politicus put schouders smith soldaat telkens tenen terugkeren veld velen veranderingen verdachte verdriet verenigd verkozen verstopte vielen vijver voeden waarschuwing wezens wolven yidir zenuwen zorgvuldig actie afvallen ah basis bedacht bedoeld bedoelt bedreigd beleid bescheiden bevel bloeddruk bom borst breekt commentaar daarbij dapper democratie directeur dode droevig droge dun dutje elektriciteit examens flessen getallen geweer godsnaam grootouders haven heilige hoopt huisdier interesseren irritant jackson kaarsen kaartjes klaagt kleinste kritiek kunstmatige la landschap lepel letten logisch maatschappij mijl moeders moeilijkheden moge moordenaar nood onderzocht ontslaan opzoeken pond proef scheren scholen schonk simpel snijden spelers strijd test vergist voordeel voorzichtiger warmte zekere zorgde zuur zwem
+108 ademen agressief al-sayib amper beweegt blaffen bliksem bood borsten boterham buitenlander christendom coronavirus daden denemarken e-mailadres financiële finland gebaseerd geboorte geliefde gemakkelijker gepakt gereden gerepareerd geroepen glad goden grijze helm hongerig indrukwekkend inspanningen interesseer job kerstkaarten klik kwijtgeraakt metro middelen moedertaalspreker munten nogmaals ok ongemakkelijk oosten opgegeven plat polen praktijk slachtoffer spijkerbroek spoken staarde storen tegenovergestelde trouw uiterst uitgevoerd vastgesteld verveelt volkomen vruchten waarschuwen wc weggaat woonkamer ziens zonsopgang actrice baby's berber bewezen contant enthousiast expres ezel file gedichten gefeliciteerd gehuild geliefd geneigd geoefend gepleegd geraken gezonde giftig gister graven greep heleboel islamitische kanten kater kippen kleinzoon knoflook kopie landde latijnse milieu negeren nut ondertekenen onwaarschijnlijk paul paus peren ploeg poging produceert regio republiek rijkdom roept salade schreeuw sigaret sindsdien sjaal sparen spinazie starten sterf succesvol tegelijkertijd terecht tijdelijk treinstation tweeduizend uitdrukking uitspraak uitzondering vak veganist verander verbergt verdomme vergelijk verslaafd veters vleermuizen voetballen voornaam voorzien vóór waste watermeloen wegging weldra wenst werknemers winkelcentrum wreed zonnebril zwom aandachtig achtertuin as barstte bedrogen beeld behoefte bestelling betrouwbaar bevatten blote brachten danst detail dikker drank duwde emily evenwicht fantasie geheimen gehoorzamen genie gooien gordijnen hiervoor illegaal indien kapitein karakter kathedraal klant klimmen kloppen konijnen lachten levens lukte mand negeerde neven ongeduldig ongetwijfeld ontwikkeling opgelucht opmerking overweg parfum portugal race respecteren roemeens rondom samenleving schaak slager slechtste sneeuwpop speler sportschool stemde stortte tempel ticket tijdstip tomaat triest uurwerk vanzelf verbannen vermaakt verpest verstop volwassenen voren wagen washington wekker wierp zonsondergang
+109 aanval aarzelde ach afmaken afspreken ananas apen automatisch behandelen beperkt bereikte beschadigd beschuldigde besproken bestand beweerde blut boog bovendien burgers chocolademelk danste den diepe draaien eerlijkheid ellende falen favoriet gedroomd geheime gekwetst gemiddeld generatie george gepland gevoeld gevuld grapjes grappen handelen handtas hawaï hemelsnaam hoorden horizon instagram jacht kamperen klaarmaken kochten leiding leuker literatuur maart meegemaakt meenemen n nationaliteit nutteloos onderschat ontdekken pech peer periode politieke raadde reisde restaurants roemenië ruik schaam seconde september smelten snelheid steeg stroomt teen teruggaan tevoorschijn twijfelen uitdaging uitspreken velden vereist vertrouwde vervelen verven vlinders voorstelling voorwaarde voorzitter weigeren wetenschapper wond woordenboeken zweer aanbieden aanwezigheid bekijk bereiden berichten beschrijven besteed bestuurder beu beweging bijten burger collega's communicatie daaraan daarop deken deugd dieven dineren duitsers dwingen experiment firma gegoogeld geldig geldt gelukkige gestegen glimlacht grenst gunst haastte handschrift hang heerst hiermee jarig kaars klaagde koffers lichten lig luider maaltijden misverstand munt nagels ondertekend ontsnapte opties oven overheid pennen poetsen poëzie prettig proces rand remmen rijp salaris smaken sprake stemming stevig stijgen talent telefoontje thailand tijger toneelstuk treinen twitter uien uitgang uitgesteld vaste vat venetië verbeterd verdronken vergeleken verlangen vernietigd verschenen verschillen vreemdeling vuile zonnestelsel zweeds
+110 aanbevelen aanvraag aardbevingen alvorens appelsap arbeiders bakker basketbal batterij bescherming beschouw beweren bonen bot broodje buitengewoon crisis daarnaartoe doodde dubbele gefaald gekend gemeenschap gemerkt georganiseerd halte heimwee herinneringen hokkaido hondje ijsland ketchup kobe komst leed leve liefhebben liefste lijf meiden miljard muzikant naties netjes nieuwjaar ober ontdekte openbare opgericht paarse passie pindakaas poolse poort postbode raakten rookte smelt sofa spion spring stijgt tamelijk tapijt tekent terroristen tijdschriften timmerman tokyo tweemaal vaardigheden verklaren verloofd vertaalde vertaler voer voorheen wasmachine wetten wisselen zaden zeldzaam zonde zongen zweet aangeraden aangereden aard afbeelding afgemaakt afgevallen anna belastingen benieuwd beschaamd beschouwen besmettelijk betekenen betrapt bewolkt bewusteloos bezoekt biedt blaft bloeien bodem branden brandweer buikpijn buur canadezen champagne comfortabel creditcard dans doelpunten doorgaans douchen driehonderd droomde economische eekhoorn eerlijke erheen eruitziet flat fluisterde fransen gaande geantwoord gedag gedraag geduurd geplaatst gerechtigheid gleed griekse halsketting hardlopen heden herinnerde hopeloos iers inbegrepen inhoud inkt jongeman kerstkaart klap klinken kookte koppig leende leerkracht lol merken min mislukt monster nature negentig omgekomen omringd ontving ontvoerd oorsprong overdag overeen pijnlijk pleegde plekken pona populaire positief rekenmachine rio ruimen schepen scherpe slimme sneeuwde spook sporten staren steunen straffen toki tolk trouwens tweeën uitgesproken updaten verbeter verslaan vertaalt verveel voorbeelden voordelen vormt waardeer wachtten wanhopig wetenschappelijke wijk zachtjes zaklamp zoete zombies zusters aangeven aanvallen apparaat begaan behulpzaam bepalen beschermt bestond biefstuk bijzonders biologie bloeden draai eekhoorns eender envelop erom geadopteerd gegooid geleerde geneesmiddel geschokt gestapt grondig hamburger hielpen hoest instructies japanner kamelen ketting kletsen knappe knopen krachten kwetsen lafaard leken lekkere lisa manager marokko materiaal meekomen meerderheid menu messen metaal moskou nabij nachten nachtmerrie nachtmerries onbekende onwetendheid oordeel opbellen partner pasen paste peper plastic politieman probeerden raadsel ratten romantisch scheen stand stille tak tarwe thuiskomt toepassing uiteraard uitgelachen uitzien uwe vanzelfsprekend varkens verdacht vergissing verlopen vermijd verminderen vervolgens verwachtingen verwant verwoest verzameling vluchten vredesnaam vullen waaraan wangen wereldwijd werkwoorden wraak zachte zichtbaar zwaaide zwaarder zwommen
+111 aangename aantrekken achtergrond afgestudeerd algerijnse balkon bedrijven beroofd beslag bevestigen bevriend bevrijd bijdragen bijwonen bladzijde boeit brandstof briefje buitenlands centimeter communiceren defect diefstal draken eeuwigheid ervandoor eventjes explosie failliet feestjes frietjes fuji gerookt gezakt geïrriteerd goedenacht grammatica halloween heette heren herken hoofdletters iemands ingenieur intelligente jazz kalkoen kerstcadeautjes komkommers korting kouder lage lasagne lieve loper lucy magie mantel meen meid merk mijzelf mogelijkheden nederlanders neiging normale november onderhandelen onderneming ongelofelijk onschuld oorspronkelijk opeens organisatie ouderen pan pannenkoeken patiënten pianist plaatselijke pools praatten prettige qua rauwe rechter red reeds risico's romeinse rugzak schaamde schande scheidsrechter schrikken schudden secretaresse snelste snij spellen spookt tassen tekende thuisblijven titel toegegeven trump uitdoen uitdrukken uitziet valse vel verbleef verdeeld veroorzaakte versieren verspil vervuild vooraf voorgesteld voorjaar voorouders voorwaarden vroege vrouwelijke waardevol walgelijk woonden youtube zeldzame zombie zoons zulk zwakke zwijg aangeraakt aantekeningen aardappel aardige agent alsjeblief artsen baya bekeerde bekennen beklimmen belgische bescherm besef besparen besturen bijzondere binnenstebuiten blijkt bloosde breek brits bronnen cd's chagrijnig conclusie conferentie continent daadwerkelijk daarin date diamant diploma documenten dodelijk dozijn driemaal drieën drijft drukte durft eeuwige egel eiwitten evenveel fabrieken feestdag flink functie gebouwen geesten gelukkiger gemeenschappelijke genade gereisd gespannen getekend getuigen geweigerd gezellig goeie heten hol huisdieren ijskoud inclusief inkomen kieskeurig klom knieën kruispunt lef lichte link lopend mayuko medicament meester mochten momenten mug natte nesten noemden noors olympische onbekend onderbreek ongeacht ongerust opletten palestijnen parkeerplaats plaatsvinden plein poets politieagenten priester productie pruik puinhoop ramp rat reageren realiteit reken robot schildpadden schillen schone schrok sexy sfeer som speciaals staken stuurt technologie teruggekeerd toont uitgelezen uitweg vaatwasser vaders verdere vergelijking vergiftigd verloofde vlogen voormalige voorspellen vreselijke vrijgelaten vuurwapen wandel weeg weerstaan weggelopen wennen werkwoord winst wortel zestien zinloos zonlicht zweeg
+112 aangetrokken adviseerde afgesproken algemene allergische allerlei app architect atmosfeer auto-ongeluk bakkerij balpen bedankte behandeling beluisteren beoordelen besteden bestuderen beters bewoog binnengaan blad boeren bossen bouw bovenop braziliaanse breed broodjes brown carrière caïro chocola corrigeer deens droegen drogen duwen eisen fier formulier fris gebruikelijk geleefd geluisterd geneeskunde gepubliceerd getalenteerd getuige gevangenisstraf gezeten gezinnen glaasje goederen golven griep groei grootte heerlijke heks herkent herstel hongaarse illusie incident inkopen insect inspanning investering italianen jarige juffrouw kindertijd klus kwart leeuwen legaal leidde lengte lievelingskleur litteken maling mam mark masker meent melodie middageten misselijk morgenavond nauw nieuwste niezen niveau oekraïens ondergaan ontkennen ontmoetten ontworpen onzeker oorspronkelijke opgeruimd opgevallen opzettelijk origineel overdreven palestina partijen peru plassen positie poten puur raapte recente rechte redde regelen renden respecteer rijken rotzooi scheiding schuur serie show slaaf sliepen sociaal spannend springt stadscentrum stoor super susan syrië tachtig tegengekomen telefoneren terugkeer testen tevoren toetsenbord tsjechisch uitmaken uitslag vaart varkensvlees verbijsterd verborg verdelen verdorie vergelijken verkleed vernietigen verricht verschijnen verschillend verstaanbaar verveeld verwend verwijder verwond verzonden viert vijfde vlaamse vochtig voegde voornamelijk vossen waardevolle weiger werkten wijdde wonde woordenschat zaal zeuren zilveren zoogdieren
+113 aanbevolen aardappels aarzel achterkant alpen ambitieus arabische arriveerde athene baden bak banden barst behandelt bek bekeek beloven beslissingen bevelen bewaar bezitten binnenkwam bruid cadeaus caesar californië cellen ceremonie charmant chef chirurg conflict d deelde dna dook dozen draad drama dranken drankjes drukke eenzaamheid enigszins essentieel faalde families feite filosofie fluiten fooi fortuin gebarentaal gebieden geboekt gefrustreerd gehoorzaam gelijke gemakkelijke gepast geruchten geschenken getest gevangenen gezorgd gordijn groenland groepen gul hierna houding ideale ierland imam immers ingepakt jones kabels kalmeren kandidaat kauwgom keizer kiest kinderachtig kindje klachten klootzak koel kousen laurie letterlijk lint luxemburg mager malta meten michael minderjarig musea naald naaste nader nara nep nuttige obama onbeschoft onderbreken onderhouden oneerlijk ongelukken oprecht overeenkomst paardrijden parlement persoonlijkheid picasso piloot podium produceren religieus ronde samenwerken san schakel scheert schema schreeuwt schudde sloveens sok standpunt sterkste stijl stomme studies taro tegenstander tegenstelling tentoonstelling traditie tunnel tweehonderd tyfoon uitgehongerd uitstellen uitvoeren uniek uurtje veilige verbetert verdiende verdronk verklaard verkoper vermist verpleegkundige verraste verspreid verzamelt verzekerd vet vochten voorbereiden voorraad voortzetten vreemds vuilnis vuurwerk waarderen weggooien weigert werkloos wiskundeleraar wisselgeld zelfstandig zijden zochten zoenen zolder zuid-amerika zuiver zwemmer aanpassen afstandsbediening afval ambulance amerikaan apart appelbomen argument astronomie bakt ballon behandelde bekwaam belangrijks beschaving beschikking beschikt bewaard bezochten bezoekers bid biologische blies brede brein bui buschauffeur columbus condoom creatief crimineel dadelijk david debat dessert diegenen diensten doelen dokters duiken duiven e-mails efficiënt fantastische farid fotograferen garantie gecontroleerd gedeeld gehele geleid geloofden geluncht gereserveerd gericht geslacht gesmolten gevangene gevormd gewapend gezongen gids gods grijp gênant haan haas herinnering hiv hoede hoesten identiteit ijsberen ijslands instrument interview ironisch jasje johan judy julia kalender kam kansen kerstvakantie kikkers klacht kopjes korter kouds lager leefden leen leent leid lezing lijnen lincoln luidruchtig meebrengen meedoen meende meervoud melanie melkweg microfoon middagmaal middeleeuwen misdaden moeilijkste morste mysterie natie nieuwsgierigheid omlaag onmisbaar ontwikkelen oorlogen opdat opent opgebeld opgeschreven opvoeding overdosis overgewicht paddenstoelen pakket paleis papegaai plaatsgevonden proeven pyjama raadplegen razend reageerde rekeningen relatief revolutie richtte rots saus schadelijk scheelt scheenbeen schoten schrift scoorde slakken snelweg snurkt sowieso spek spelletje spreekwoord stadion stapten stervende stress studente tekort telefonisch thema tijdperk toestaan totale training twijfels typisch uitgegaan uitverkocht uitvinding uitzoeken veertien verbeelding verderop verfde verkeersongeval vermaken verrassend verschijnt versturen verwarming vlam voorwerpen vriendelijkheid waardeloos waaronder waarschuw walnoten wandelt wed wier windows wolk wortelen zevende zeventien zitplaats zoo zuchtte zwitserse
+114 aanhouden adopteren afdeling afwezigheid alibi antwoordt assistent automatische avondmaal azijn ballen bedrag beklommen belasting bereikbaar betekende betrekking bewoners bied blafte brievenbus cafetaria christus commissie complexe conclusies contactlenzen covid daad daten deelt deksel diamanten drong droomt druppel elementen evenement exact excuus familieleden feestdagen figuur gearriveerd gedaald gedroeg gedrukt gehaast geit gelachen gemiddelde geproduceerd geraden gevaren gewild gewoontes gisterenavond gordel hamburgers handel handelt hardop hartaanval harte herder hevig hey idioten indienen ineens internationaal irak jiddisch joden kabylië kamergenoot kaviaar kelner kennelijk klaargemaakt kleedde klimaatverandering klop kluis kolonie kool koreaans koste kraan lesgeven leunde levendig leveren linkerhand loodgieter luie magische muggen münchen namelijk onaangenaam onafhankelijke onderbroek ontdekking onthoud ontkent ontmoeting ontspan onverwachte opendoen opera opinie orkaan overdrijven overduidelijk overgegeven overkomt overnachten overvloed paraplu's personeel pet pillen printer promotie rauw realiseerde rede reserveren rivieren roemeense route rugpijn samenwerking saturnus sceptisch schaal scheikunde schil schilderde schildpad schrijftafel single site slank slavernij struisvogel symptomen teleur the tienduizend tientallen trainen trof uitkomen uitnodigen uitstappen uitzag vegetariërs venus veranda verbaast verbazingwekkend verblijft verdwijnt verjaardagsfeestje verlegenheid vermaak vermoeid verplaatsen verscheidene versierd verstuurd video's vieze vijfhonderd volgden voordeur voorgeschreven voorlopig vrezen waanzin waaruit wedden weduwe winters zakenman zinken zoogdier aangehouden aangetroffen aarzelen achterin afgelast afkomst afkomstig afschuwelijk agenda alarm allah ann arrogant barcelona beest belangstelling beledigen beloftes benijd bereikten beschouwt beseft besliste bestanden besteedt bestemming bevonden beweeg bewonder biseksueel bloei boel boete boterhammen bouwde boze celsius chemische circus citroen complete conservatief context daartoe dialect dierenarts dinosaurussen dolfijnen donder dorpje dr duif duisternis eend eenvoudiger eetbaar eetlust effectief eigendom emoties europees expert filosoof gaaf geacht gebeurtenis gefascineerd gehuwd gekke geladen gelegen geleverd geloofd genoot gereedschap gerespecteerd gescheurd geschil gestreken gestrest getoond getrokken gevoerd gezonden geïsoleerd gierig giet gigantische gisternacht goedenavond goedendag grijpen grof harvard heldere helikopter hevige hoestte hoezo interessanter iran jaarlijks joggen katholiek kerstcadeautje kijkje klokken koper krokodillen legt leiders lette letter longkanker loon lost maagd machines make-up mango massa mengen mercurius militaire miljonair minimumloon mosterd naamwoord napoleon natuurkunde negeer object objectief oceanen omkleden onderdeel onderscheid onhandig onjuist onvermijdelijk oogst opleiding opmerkingen oppervlakte oprechte optreden oversteekt parken paulo perziken picknick poetst portret puppy raket ramadan realiseren rechterhand reclame reservering respecteert ridder rijkste robots rolde romaanse rommel schandaal schoorsteen schop schopte slachtoffers slagroom smaakte smal smartphone smerig spelletjes spot strak strijken tatoeage tempo teveel tim troost uitgemaakt uitgeven update vaarwel vaat vanbuiten vandoor vasthouden vegen verbinding verjaardagscadeau verklaarde verklaart verkleedde verlof vermoordde verrader verspreidt vertrouwd verwijt verzamelde verzen vloeistof vocht voorkomende voorwerp vreest vriendelijke vrijwillig vrolijke waarbij waarschuwde walvis wandelde wauw weende wegkomt werelds werpen wetenschappelijk wijd wijzer wodka wonderen worst wouden yoghurt zake zalm ziekten zijne zweten
+115 aangekleed aangekondigd aangemeld aankondiging aanraden aardrijkskunde absurd aderen alternatief antarctica avontuurlijk badpak bankje bedek bediende bedorven bedriegen beleven bemoei bepaalt besluiten besmet besta betreden beviel bezeerd beïnvloed bijeen bijnaam binnengekomen bloedgroep bovenste catalaans communisme compromis controleerde dagelijkse dek dekens domheid doodgaan doordat doorheen driehoek dunne eeuwen eikel element esperantisten estland evenmin fluisteren fransman geannuleerd gebak gedeeltelijk gehoor gehuurd genegeerd georgië gevlogen giraffen grappige grotendeels hadt ham handdoeken handelde handje heftig heilig helden herkend historische hoeden hoeken huishouden huisje huurde ijverig innemen iphone irriteert jarenlang journalisten k kakkerlakken kanaal kilogram kist klote knipte koekje kwal langskomen legende lening lever linux logica loste loterij maatregelen madrid manen mannelijke maten medewerkers media melden merendeel mieren milaan minuutje modern moedertaalsprekers mop mozart nabije neergelegd noord-amerika nummers oei oever officieel onaanvaardbaar onderste onderwijzer oneindig ongewoon onkruid ontbrak ontmoedigd ontwerp onverwacht onzichtbaar ooms opengelaten opgemaakt opgevoed opmerkelijk originele overgeven paella pagina's penis planning plantte poetin pogingen pols profeet provincie pure reeks reisden restjes richt rijen riskeren room russen sam sammy sandwich sauna schildert schoen schok schorpioenen schot schurk shampoo slaven slavische slok sneeuwman snoepjes snor spanning speet sportwagen spreker startte ste steekt stilletjes stoffen stok stoplicht structuur stukjes sympathiek taiwan term terrein terugkom tieners tijdverspilling tiziri transgender trilt troep tsjechië tuinieren tulpen uil uitgaven uitgevallen uitgezet uitrusten vatten veelvoorkomende verbieden verbleven verhuis verkoopster vermoeden vermoeiend verraadde verrassingen verschilt versterkt verveelde verzamel verzonnen visum vliegtuigen vluchtte voeding voert volgorde voltooid vooroordelen voorruit vrijgevig vrijwilliger vrijwilligers vroegere vuist waart wales walvissen wei wekken werking werkloosheid wikipedia wild win wiskundetoets wol yokohama zakte zalig zetel zeventig ziekenwagen zielig zonk zonnig
+116 aanklagen aanmerking aansluiten aanzienlijk accepteer accepteerde adelaar adembenemend afgesloten afgezegd afleggen aflopen afschuwelijke allesbehalve ambtenaar anderhalf andermans anne antieke applaus arbeid artiest artikelen avontuur baat babbelen beantwoordde bedelaar begeleiden behulp bekendste bekijkt bereik beroemdste beschermde betreur beven bewering bewondert beëindigen bloedde bol bond botste botten bouwt braaf brandweerman braziliaans briljant brussel brutaal cel cirkel cola colombia countrymuziek creëren criminelen cuba daalt daardoor dakloos danser dansten dappere deadline deal destijds dichters dichtgedaan diegene disneyland diverse docenten doorgeven dreigt drieduizend drinkwater durfde durven elders elegant ellendig engelsman enkelen erkennen ex factuur fan fascinerend fbi festival financieel fluit fornuis fotograaf gapen gebeurtenissen gebreken gedoopt gedownload geeuwde geleidelijk gelijkt gemotiveerd gerealiseerd geschapen geskied gewisseld gezonder geëindigd heengegaan heerste heterdaad hiernaast hoogtevrees immuun indonesië inhouden inmiddels j jaagt jager kappen kenden kleedt koppijn kredietkaart krokodil kweekt laboratorium lampen langzamerhand leerden lekke lelijke levert lieverd lood luisterden mango's marika mario meel meermaals missie mok morgenmiddag narita negatief objecten oefende omhelsde ondertussen onderwerpen onderwijzen onderzoekers ondraaglijk onpartijdig onsterfelijk oogsten opgelet opgelopen oppassen opschrijven opslag opstand os overbodig overeenstemming overleefde overnemen overstuur overwinnen paal paddenstoel pakt parkeerde pers pijl pluto polshorloge populariteit postzegel postzegelverzameling principe publieke rechtdoor rechtsaf rechtvaardigheid regenseizoen rekent riem roeien roem rolstoel romantische rundvlees ruziën scheer schept schoonmoeder schots-gaelisch schroevendraaier schud seizoenen seksueel semester skaten slaapkamers smeek smeergeld snurk snurken sporen spraakzaam stier stinken stokjes streven strikt struikelde taarten tanaka tandpasta tandpijn tekens tiener tonijn trager tuinen tv-programma tweelingbroer twintigste uilen uitgekozen uitgeschakeld uitmaakt uniform vallende vegetarisch verbazing verblijven verdomde verdwalen vergaderingen vergif verleiding vermoedde verspilt versteld verstond vervoer vervullen verzeker verzet vitamine voertuig vogeltje voorhoofd voorkomt voorrang vreemdelingen waardeert weegschaal weekeinde wegwezen welsh winderig zelfvertrouwen zoen zonnige zuid-afrika zwaaien zwager zwijgt
+117 aanbieding aanbouw aanpakken aanstaande aanwijzingen achteraf acteurs afgebrand afgezet afgrond afleiden afwassen aktetas alex aller ambitie appelen appeltaart argentinië arrogante atlantische autosleutels banken bar baseball baskisch bedden bedraagt beelden behaald beker bekeren bemanning bemoeien bereidt beschreven besmettelijke bestuur bevestigd bevooroordeeld bewakers bezorgen bidt boekenwinkel boekhandel borstvoeding bruggen btw carlos christen christenen cinema concentreer corrigeren culturen deeg dinosauriërs doek dollars doms doodstraf dorpen downloaden duim editie eekhoorntje eindeloos elkaars enthousiasme eraf ernaast evenals excursie f fenomeen flinke frank fries galicisch garnalen gastvrijheid gebaren gebonden gebruikersnaam geconfronteerd gedeelte gegroeid gegroet gekookte geldautomaat gelukkigste geneesmiddelen gepensioneerde gerechten gereed gescoord geslepen gesprekken getrapt gevaarlijkste gewandeld gewekt gewonde geüpdatet glimlachten gluten godsdienst haatten hakken harten helsinki heroïne heus hobby's hoefden homohuwelijk hoogst huwelijksreis illegale inflatie inhalen inkomsten inspiratie intelligenter invullen jaag jeruzalem jeukt juan kalf karen kauwen kazachstan keelpijn keerden kerken ketel kleden kleindochter kleuterschool knapper knuffelde komma koppel korea kozen kraai krachtige kroop landbouw lawaaierig lelies lesje lezers lievelingseten linkerarm liter litouwen lobby logeren loonsverhoging maandags maanlicht magisch makkelijke maleisië malen marathon meubilair mild misbruik mislukking momentje monaco mongolië moogt motivatie naamwoorden naarmate naoko nauwkeurig nichten nijlpaarden oefen oefent offerte omgevallen onafhankelijkheid onderbrak onderteken onderzoekt ondeugend onduidelijk oneven ongezond ontbreken ontvang ontwikkeld onvolwassen onvoorzichtig opgehouden ophoudt oplichter organisme ouderdom overgeslagen overhandigde overlijden overstroming overwegen overwogen paradijs pijp politiebureau posten potje projecten puin puntje rechtstreeks rechtvaardig rem ricardo richten robert roekeloos roest rustige satelliet scandinavië schaamt schamen schattige schatting schepper scherm schijn schitterend schooltijd schoonzus secretaris serieuze shakespeare singapore sleep sluw snapt snurkte specialist sprookje stabiel stalen stapel steelt stofzuigen stofzuiger stonk stopcontact stopten strategie strijkijzer stripboeken tegendeel telde telefoontjes telescoop terechtgekomen teruggeven toerist tovenaar trachtte traditioneel trapte treffen treurig trokken uitdrukkingen uitgekomen uitgeleend uitgestorven uitmaakte uitspraken vaag valentijnsdag vang vangt veiliger ventilator verbaasde verbindt verdrag verdrinken vergis verjaardagen verlagen verlangt verliep verlieten verloopt vernietiging verrassen versleten vervallen verwarrend verwarring verwondingen verzetten verzwegen vlek vloek voerde voetbalwedstrijd volhouden volstaat vorken vreemden vulkaan waag walg webstek wedstrijden wee weerbericht wenste werker werknemer willekeurige winnaar wonden zesde ziri's zonnepanelen
+118 aandelen aangebroken aangesloten aangestoken aanhoudende aankomst aankwamen aansteker aanvoerder aanzien achtergehouden achtste ademde ademt advocaten affaire afgelegen afgeleid afhandelen afsluiten afwachten afzeggen alaska alert alternatieven ambassadeur ana appelboom applicatie argumenten armband arrest aspirine autistisch bedoelingen beesten beginner beginners behalen behandel bejaarde bekentenis beledigend belediging belogen beloning berberse berichtje berispt beroerte bescheidenheid beschrijf beschuldigden bestrijden bestudeerd bestudeert beurs bewonderen bezem bezeten beïnvloeden bijdrage bijhouden binnenstad bizar blikken boeddhisme bouwden broeken budget camera's cheque chips city coach compliment concept creativiteit daagde daalde dader dalen deelnemers dekken depressie dergelijk dertigste detective diabetes dieper digitale donald doodt doorgang doorstaan downloadde duitser duurste dwong ebola echtpaar effect effecten eiffeltoren eikels eis eiste elektricien elektrisch elizabeth elleboog enz ernaartoe ervaringen essentie europeanen eva experimenten fanta feesten flirten frieten fysiek gebeden gebruikmaken gediagnosticeerd geeuwen geiten gemeente gemeten geneest geschonken geserveerd gesneeuwd gespeld gesticht gevestigd gevochten gewelddadige gewenst gewijzigd gezwommen geërfd giechelde gif gigantisch giraffe glimlachend goedkope golfen googelde grieken groette gronings groots haag haai haarkleur halverwege hamlet hans hechtingen herhaalt hetgeen hindi hoofdstuk horens huisarts idealen ijdelheid ingebroken ingenomen ingewikkelde inpakken instemmen interessants james jeans jodendom jood journalistiek julius jungle kapotte kapsel kassa kastelen katoen keert kern kerstliedjes keukentafel keulen kiespijn klasgenoot kleurrijke klingon kloof knikte knipoogde knipt knul koek kogel koloniale kompas kostuum kruiden kwade kwallen kwartier laad langst lek levensgevaarlijk levenslang levensonderhoud liggend lijd linksaf linkshandig longontsteking luxemburgs machtig madagaskar maltees mamma mat mate materie maximaal mayonaise medisch melken menen meng metalen middellandse ministerie misdadiger model morgenvroeg mouw muiriel mysterieuze naaide naderde nakijken nederlander netwerk noobs noodgeval noord-korea okinawa oma's omgebracht omslag omstreden omver onaangename onderaan onderbroken onderzeeër ongebruikelijk onleesbaar onschuldige ontmoedigen ontroerd ontstaat ontvangst ontvangt onverklaarbare onvoldoende opgave opgedragen opgehangen opgesloten opladen opmerkelijke oproep optie opwarmen opzichten ouderwets overdrijf overdrijft overgenomen overhemden overlevenden overreden overstappen overtreden overweeg overwint pandemie paprika's peking perfectie pesten pianospelen pijpenstelen pikant pittig pizzeria plotselinge plukken poesje poot popcorn populairste positieve presentatie queen racisme reacties realistisch receptie rechterkant regeert regenjas rijker robin ruit sahara sarah sarcastisch schaakmat schaamte schatje schenk schommel schoolboeken schots schuiven servisch servië shanghai sigaar simpelweg situaties ski's slimste sloten slowaaks smeekte smoorverliefd snelst spaar speech sprakeloos sproeten spuit staatsburger steenkool stiefvader stikken stoute strakker taken taninna tantes tape tatoeba-corpus taxichauffeur teheran teksten termijn teruggegeven testament tippen toegelaten toekomstige toernooi toeschouwers tolerant trainer trappen trekker troepen trouwden tweedehands typen uiterste uitlenen vaccin vasten veeg veegde veracht verantwoordelijkheden verberg verbruikt verdergaan verdomd vereniging verfrissend verheugd verhogen verkeerds verkeerslicht verlicht vermoedelijk vernederd vernederen vernoemd verontschuldig verpesten verrot versnelde versterking vertalers vervuld vervulling verwijderde verzocht virussen voetballer volkeren volleybal volstrekt volwassene voorgoed vreesde vriendinnetje vrouwelijk waarnaar wandelden wasmiddel waterstof wederzijds welterusten wespen whatsapp whisky wiel wifi wijzigingen wonnen yamada yumi zaaien zamenhof zeevruchten zeewater zegen zegene zelfstandige zogenaamde zondagochtend zonnebrand zuid-korea
+119 aait aangebracht aangebrand aanhoren aankleden aanpak aansteller aanvankelijk aanzetten abortus achterdeur achterdochtig achterste achtervolgde achtervolgen activiteiten adam afgenomen afspraakje afwijking albanees album algerijns alhoewel ali alsmaar american annuleren antwerpen appelsienen applaudisseren arbeider asbak assortiment astma astma-aanval atheïst atoombom aubergine auteurs baasje bacteriën banen banketbakker barman bedekte bedwingen beefde beek begeleidde begraafplaats begroette behoud bekwaamheid bekwame belangen belden beloofden belooft bemind beperken bergtop beschamend beseffen bespaar bespelen bestek bevond bevorderen bevroor bewonderenswaardig bezorgt bibliotheken bijl binnengaat binnenkomt biologisch bittere blinde blouse blozen boedapest boeien bonnetje bovenaan brandde buigen cambodja chanteert christelijke code combinatie componist conditie congres contacteren cookie corpus corrigeert cyprus datgene democratische dergelijks deugt diana dichtdoen dick dictator discipline discreet domkop doorzocht dorpelingen download drang dreef dreigde drinkbaar drukt dubbel duidelijker duister dusver duw dwars dwazen ecuador edison eerdere egyptische ehbo-doos einstein engelen eu exacte exemplaar experts factor flikken fotoapparaat francisco geaccepteerd geamuseerd geblokkeerd gebogen gedekt gedeprimeerd gedoucht gehaat gehaktballen geklaagd geklopt gekruist gelanceerd geland gemorst generaties genoodzaakt gereageerd gerend germaanse geschikte geschopt geschorst geschrokken gesprongen geteld gevat gevlucht gewaardeerd geïnspireerd giraf glutenvrij gooiden gooit griezelig groet haard haastig halfrond hamburg handtekening hare hebzucht herrie herten herzien hierop hilarisch hogere holle hooikoorts hotelkamer humeurig i ijskoude inbreker indonesisch industrie ingehuurd ingeslagen initiatief integendeel interlingua istanboel joe johnson jongedame juwelen kamde kapotgemaakt katje keiko kerstliederen kietelen klavertjevier kleermaker klim klinkers knip knuffelen knuppel koala's koerdisch kolommen komaan koningen koor koreaanse kortom kraanwater kroon kuisen kunstwerk kussens kusten kwadraat kweken kwijtraken laagste lagere laken lampje landden leerkrachten legden lekkerder lekt lelijkste leugenaars leuks leukst liefdesbrief loont luide luiheid machteloos magazine mannetje medicatie meegaat meewerken meg mengt meningen meningsuiting merkwaardig metrostation miljarden minister-president misdrijf misverstanden modderig moeras moois morele muts nachtelijke nadeel nadelen nadert negatieve negentien neptunus nijl nijlpaard noedels notitieboekje nucleaire observeren occitaans olijfolie omhelsden omtrent ondervroeg oneens onmogelijke onnozel ontdekten ontplofte openlijk opgepakt oplopen oppas oppervlak opvolgen orgel overblijft overtuigde overvallen overwonnen pa pakketje pap paraguay pedro pellen perron picknicken piraat piraten plaatse plaatste plaatsvond plezant poker poppen populairder portugese premier principes prioriteiten professioneel prooi proper pruimen raadt rap reageert rechtop regelmatige religieuze reputatie rit ritje rock romeo rotsen routine rund rustte ruw schatten scheelde scheppen schijf schoonvader schriften schuilplaats se shirts simpele sketch skischoenen slaag slaagt slapende smakelijk smalle sms snapte snoepje somber spaargeld spaart spanjaard spijker spul spuugde stadhuis stam stammen standbeeld stapt stelden stempel stijf stijve stoer stoorde stootte stormen stralen strijden strikken tafels tagalog talenten tandartsen tandvlees techniek teddybeer tegenkwam tegenstanders telefoneer telegram teleurstelling tennisspeler tequila terugbellen terugbetalen teruggevonden terugzien tijgers toiletten tolereren traditionele tram treden tuberculose tuinier tweelingen tweetalig twijfelde uiten uitgave uitgedaan uitgerust uitlachen uitlaten uitslapen uitsluitend uitzonderlijk universele universiteiten uurtjes vagina vakken vanop varen vee verbetering verbod verbranden verdiepingen vergeetachtig vergelijkbaar vergt vergunning verhaaltje verkeert verondersteld verontschuldigde verontschuldigingen verplaatst verreweg versloeg vervolgen verwelkomen verwerken verwezenlijken vestigen visser vleermuis vlieger vloeken vlot voelden volkslied voorhand voortdurende vorderingen vreedzaam vulpen waarden wanhoop warms wazig wederzijdse weerhouden wegkomen weglopen weliswaar wenkbrauwen werkers west westerse wonderbaarlijk zeilen ziekenhuizen zinkt zintuigen zitplaatsen zone zooitje zorgwekkend zowat zure zweedse
+120 aaien aankopen aanslag aanvaardbaar aanvaardde aanvaardt abraham absolute absurde achterna achterover achterstevoren administratie afgelegd afgeschaft aflevering afnemen afrikaanse aftreden afzetten ai airconditioning analyse antibiotica antiek architectuur armenië artikels asperges augurken australische aziatische badkuip bakte bali basisschool bedekken bedreiging bedroog beethoven begroeten behouden beijing bekomen belfast belgen beloften beperkingen beschikken beschouwde beschrijving bestudeer bestuurt beval bewapend bezittingen biden bijzijn blaas blank bloeit blog blonde blussen bocht boeiend boekarest bommen bondgenoten boodschapper boontje bowlen brandstoffen breekbaar britten browser bruidegom buitenaardse buitengesloten bukte bulgaars bult busje bussen calorieën catalonië cement centrale chaos checken chocolade-ijs chris cijfer cliché complex concentratie condooms coole corrupt corruptie criminaliteit crème cultureel culturele daag daarentegen daarginds dageraad deelgenomen dekking demonstratie diarree dichte dichtst diego diepste diepte dijk doei doelwit dolfijn doodgegaan doodmoe doorvertellen drijven dring drukker druppels eenvoud eetkamer eigenaardig eigenschappen eindeloze emotie emotioneel esther etnische faculteit familielid fase fel filipijns filmen floot frambozen frisdrank fronste functioneert fysieke g gaap gaapte gaar ganse garanderen gazon geboorteland gebruiker gecorrigeerd gedoemd geeuw geloofwaardig gemogen genen generaal genot genoteerd gespaard getogen getraind geveld gevoetbald gewezen gewonden gewoonten gewurgd gezag gezichtsvermogen gezind geïntrigeerd gijzelaars gitaren glühwein godin goeds gok gokken goocheltrucs graaf groetjes grondgebied grondwet h hak hap haring harp hashimoto hecht hedendaagse heengaan herhaal herhaaldelijk herhaling herschreven hetero heupen hiervandaan high hik hiroshima hoezeer hof holland honkballen hooi hotels huilden huilend hut huurden ii ijzeren illusies individuen indië ingenieurs inhaalverbod interne introvert intussen istanbul jaloezie jazeker jemen jeuk juwelier kaak karaoke kastanjes kauwt kers kersen keurde keuzes khan klarinet kleinkind kluisje kneep koers kofferbak kogels komkommer kondigde kont koord kostbaarder kraken krijt kring kroeg kruis kudde kwaadaardig l labjas lade lakens leidinggevende letland levensgevaar lichamen liefheeft lievelingssport lievelingsvak linkerbeen lippenstift lojban loslaten luchtvervuiling luidruchtige luik luncht maagpijn magere mail makker mandarijnen marker marokkaans maïs medewerker meesterwerk meet meloen miauwen minachting moederdag moedigde moer mokken mondeling monsters moppen moskeeën motief motorfiets mouwen muntstuk mussen nachtkastje naderen nagel nagerecht nerd neuriën nier nierfalen nietsnut nodige noordpool ogenblikje omdraaien omgekeerd omheen omhelzen onderhandelingen onderschatten onderwijst ongepast onthou ontploffen ontroerend ontvingen onverantwoordelijk onvergetelijk onvoorstelbaar oogwenk oostelijke opengedaan opgeleverd opgeslagen opklaren oplossingen oproepen opsta opstel opsturen optocht opzetten organen overgehaald overgestoken overstromingen overval paranoïde parels parkeer patroon pil pinguïn pinguïns plak plakband plekje porno portefeuille praag productief profielfoto programma's proost propaganda protesteerde protesteren psychiater psycholoog puzzel raars racistische reageer realiseer recessie rechercheur rechterarm rechterlijke regenachtig regenachtige reisbureau rekende religies remedie repareer richtingen roer romanschrijver rotterdam saaie sandwiches sara sato schaadt schaakspel schedel scheidt schiep schiereiland schilt schold schommelen schrijfmachine sciencefiction scott scène server sicilië signaal sinterklaas slaagden smid sneeuwstorm snowboard socialist sollicitatiegesprek spannende speld spelling spijbelen sprookjes st staal staking stank stedelijke stelletje sterfelijk sterrenbeeld stiekem stoep stoom stoot strekte strenge strijk strikte strooien studeerden suggesties surfen tabak tatoeba-project tattoo technisch tekening teleurstellen temperaturen tennist tenslotte tent tentamen terugbrengen terugkwam texas tillen toast toegankelijk toentertijd toiletpapier tracht tragedie traint transformatie treedt trouwt trut tsunami tunesië tv-gekeken uitdagingen uitgaat uitgebreid uithalen uitproberen uitzonderingen uruguay vacht vakanties vakbond vallei vanwaar vatbaar veganisten vensters verbeterde verbinden verbroken verdampt veren vergelijkt vergemakkelijken vergezeld vergezellen vergiftigen vergroten verhuist verkeersongeluk verkeersopstopping verkies verkrijgen vermeld vermindert verontschuldigd versperd verspilling verstandige verstoppertje verstreken verstuurt vertragen vervelende verwachting verwelkt verwijten verwonderd verzameld verzekeren verzinnen verzoeken vest vierentwintig vierkant vierkante vingerafdrukken vlammen vloeit vloekte voorbereiding voordracht voorkant voorlezen voornaamste voorraden voorspeld voortaan voorziet vormde vorst vouwde vraagstuk vreet vuilnisbak vult vuurtje waaide waarheden warmste weddenschap weggegooid weinigen wekt welvaart welzijn wenden werpt white wijst winnende wiskundige wisselden wk z zakdoeken zakje zangers zebra's zeerste zielen zodanig zoekmachine zoende zomers zonnebaden zonnen zozeer zuidelijk zuidelijke zuivere zwaartekracht zweren én
+121 aanbidden aanbrengen aandoening aangaat aangeklaagd aangepast aangetoond aanhanger aankan aankom aanrecht aantonen aanwezigen aardoppervlak account accu achtervolgd achtervolgt acties activiteit afbeeldingen afbetalen afgebroken afgekeurd afgeleverd afgereisd afgevraagd afgezien afghanistan afloop afronden afspraken aids albanië albert alexander allereerst allergieën amandelen amazone ambtenaren amen amuseren analfabeet andersom angeles aparte apparatuur appeltje applaudisseerde aquarium arnold arresteerde astronaut atleet atomen attentie autisme baantje badhanddoek bah balans bankier barbecueën basketballen beantwoordt bedelen bedolven bedriegt bedroefd beeldschoon beginneling behaalde beheers beheerst behoorde bekeerd beklom belazerd beoordeel bepaal berekenen berlijnse beroemdheid berouw beschermd beschrijft beschuldig beschuldiging beslis bessen bestaande bestemd bestraft bestudeerde betreuren beugel bevindingen bevoorrechten bewaker bewegingen bewonderde bezeerde bezorgdheid biertjes bijenkorf bijgedragen bijgewerkt bijgewoond bijvoeglijk bijwerkingen biljoen blijdschap blikje bloedneus bloedvaten bloes bloost boekje boerde boft bont boodschappenlijstje boomgaard bovenkant briljante brillen broccoli brochure broncode buis buitenspel bureaulampen burgeroorlog bush buurlanden campagne carol cathy check chili chinezen chocoladetaart chopin christoffel citroenen clown college column com combineren communistische competitie concurrentie couscous curry daarbinnen daarnet daaruit daken daniel dankbaarheid darm data definitie definiëren denkbeeldige deurbel dienaar dierbaar directe diversiteit documentaire doelloos dommelen dommerik doodgeschoten doorzichtig douchte doven drastisch dringen drinkgeld dromedaris dronkaard droogt duidelijke duistere dunner duurzame dwergen dwing dwingt echtgenoten echtscheiding economisch eekhoorntjes eenden eersten eist eitje energiebronnen engelsen engelstalige enigen enquête erbuiten ere erf erfgenaam erkend eroverheen essay estisch excuseren experimenteren exporteren fans farao federale feliciteren fiji flesje fluitje fontein football fossiele fotogeniek foutje fundamentele gans gave gebed geboorteplaats geboortestad gebraden gebruikten gedanst gediend gedoe gedumpt gehakt gehangen geheugenverlies gehoorzaamt gekoloniseerd gekraakt gekund geliefden gelijkenis geluiden gemaaid gember gemeenschappelijk geopereerd gepest gepoetst geraadpleegd gerookte geruïneerd getalenteerde getwijfeld gevoelige gewelddadig gezegend gezondheidsproblemen geïdentificeerd geïnformeerd giftige gloeilamp go goedgekeurd goedgelovig goedkeuren goedkeuring goedkopere goeiedag goot gram granaatappel groeiende groener groentes groningen grove gum gunnen haaien haalbaar hal hamster harmonie hee helen helium herhaald hidjab hierbij hierin hiërogliefen hm ho hoffelijk holocaust hong honk honkbalknuppel honkbalspeler honkbalteam hoofdsteden hoogstens hoogtepunt huisarrest hulpeloos huwelijkspartner hypocriet ideaal identiek ijzig impulsief indiase indrukwekkende industriële ingetrokken ingevoerd ingewikkelder inschatten installatie instellingen intens inzicht inzien jam jimmy joeg johannes joods juichte justitie kabel kale kalium kamp kampioen kanarie kandidaten kano karel katholieke kenji kerkhof kerstdiner kerstverlichting kier kilometers kippenvel kirgizië klaag klaarblijkelijk klappen klapte klauwen kledingstuk kleinere kleingeld kleinigheden klif km kolen kong koopje koplampen kostbaar kraaien krabben krachtig krankzinnig krap kroatisch kroatië kruipt kurk lading landbouwers landgoed langere langskomt laos lastigvallen lawine leerzaam lepels leraars lesbisch lets levendige levensdoel levenslange levensstijl libanon lichter lievelingsgerecht lip literaire litouws lokaal long longen lucifer luiden lunchtijd luxe macedonisch mandje mannelijk marc marina marine massage masseerde medewerking meedogenloos meertalig meesten mensenrechten meren merkt middagdutje midden-oosten milieuproblemen millie minuutjes mirakel misleiden mohammed moldavië monato monteur monument moordenaars morgennamiddag mosselen musicus naamvallen nadenkt nagekeken nagenoeg nagoya nahuatl namibië natuurkundige navo nederlaag neefjes netflix neuken nichtjes niemands niesde niest niksen nobelprijs noord-afrika noot nuchter nuja oefeningen omgaat omgeven omschrijven omsingeld omvat omzet onbeweeglijk ondergrondse onderop ondersteboven ondersteunen ondertekende ondervonden ondervraagd oneindige ongedeerd ongelooflijke ongemak ongezellig onnodig onnodige onoverwinnelijk onrechte onredelijk ontgoocheld onthield ontploffing ontstond ontwijk ontzettende onvergeeflijk onvervangbaar onverwachts onvoorspelbaar onweerstaanbaar oogje oorbellen oordelen oorverdovend oorzaken opdringerig opeenvolgende opendoe opgeblazen opgebleven opgebouwd opgedaan opgesteld opgevolgd opgezet opgroeien oplader oplettend opmerken oppositie opstarten opwinding opzichte orchideeën organiseren oudheid overeind overhalen overjas overleef overslaan overtuigend overtuiging overtuigingen p pakistan papegaaien papoea-nieuw-guinea paprika parfums partners pc pension percent piep pier pikken pion piramides pitloze pizza's plaat plaatsje pleister poes poetste pokémon pollen pool portie postcode praktische preek priemgetallen privacy probleempje proefde proefwerk programmeren programmeur prullenbak psychologische publicatie quarantaine raadpleeg raketten ramses rapper rechtbank rechtszaak rechtvaardige rechtvaardigen reet regeerde regisseur relaties relaxen relevant remde rente repareerde reptielen respectloos ringen rinkelen roddelen ronden ronduit rooie rotte rozijnen ruimde ruimtevaarder rups samengesteld samenvatten samenvatting saoedi-arabië schaker scheet schijnen schilde scholieren schooldag schooluniform schoonzoon schorpioen schort schrijvers seksuele series serveerster sierlijk sinaasappelen sjahada slaatje slijpen slokje smeer snappen snaterde speeltje spelfouten spelregels spits spoel spoelde spontaan spoorloos spuwen staande staar stadsleven standaard stekker stemden stemmingswisselingen stemt sterrenstelsels steward stikstof stipt straling stranden strooide stropdassen sukkel swahili systemen taai taalgebruik tafeltje talloze tamazight tank tast teams technische teef tegenzin telefoons teleurstellend teruggebracht terugweg tevens tijdelijke tikkertje tikt tin titanic tja tocht toegenomen toegepast toetje toevoegt tolerantie ton tractor trad tradities trakteer tralies trang trombone tuinman tulband tweepersoonskamer ui uitgetrokken uitkijken uitkomt uitmuntend uitsluiten uitvinder uitvoerig uitzetten uranus urdu valies vastbesloten vastgelopen vaststellen veganistisch veiligheidsgordel verafschuw verbazen verbeteringen verbouwen verbrandde verbrandt verdedig verdedigt verdenk verdenking verdwijn vereisen verenigen vergaat vergissen verhoging verhongeren verjaardagstaart verkiezing verklaar verlengen verloop verloving vermakelijk vermeden vermenigvuldigen vermoedt vernielen vernietig verontrust verontrustend verontschuldiging verontwaardigd verraders verslapen versnellen verspild verspreidde verspreiden verspreiding verstuikt vertoont vertraagd veruit vervalst vervloekt vervuiling verwar verwijst verzenden verzorgen vetten vietnam vijandelijke vijfentwintig vijfenveertig vijgen vitamines vlekken vleugel vlieghaven vlooien voedingsmiddelen voedzaam voertuigen voetgangers volapük voldoet volmaakt voorbeeldzinnen voornemens voorop voorover voorstelde vruchtensap waarheen wachtkamer wachtwoorden wafel wagons warschau waterdicht watermeloenen weduwnaar weent weerstand wegga weggelaten weggerend wegrennen weigerden wendde werelden wiet willekeurig william wow x zaait zadel zaklantaarn zeehonden zelfverzekerd zenden zonden zonne-energie zonnebrandcrème zuigt zuinig zuivelproducten zweefde zwitser
+123 aangaan aangegeven aangelegenheid aangeschoten aangifte aanleiding aanleren aanspreken aantrekkelijke aanvangen aanwijzing aardappelsalade aarzelt acceptabel accepteert achterbank achterkleinkinderen activist adviseren afhalen afkorting agressie airco aires alcoholische alcoholist aldus aliens alleenstaand allerbeste alsnog alternatieve alvast andorra angela angstig apple arabieren archeoloog arriveert arrogantie artritis astrologie astronomen atoom auto-ongeval autoriteiten avonden baai baart bach bamboe barsten basilicum bedenk bedienen bedoelen bedrog bedwang beefden begaf begroting beha behoeften bekeuring bekritiseerde beland beledigde bell bemerkte bende benoemen benzinestation bereidde berispte besten besturingssysteem bestuurd betrapte bevatte bevolen bevredigend bevriest bevrijden bewaakt bewaart bewonderd bewonderden bezigheden bezigheid bind binnenplaats binnenvallen bladzijden blikjes blondines bloot boekwinkel bordje bowl brandend brandende brandhout brian broden broeders buenos buitenbeentje buitenkant bureaulamp buskruit cactussen carthago catastrofe charismatisch charles charmante chatten check-up chique chirurgie citaat claude coma communicatiemiddel concerten confituur conservatieve criminele curaçao cv cynisch daarnaast dagdromen daklozen damascus dankjewel danseres dassen deelname deelnemen definitief definitieve dekt dertigduizend dezer dhr diagnose dialecten dictatuur dien dienblad diplomatie diplomatieke discussies djibouti dna-test documentaires doeleinden doorbreken doornen doorzoeken doosje dorstig douch doucht dramatische driekwart droogde droogste drummer duimen duizeligheid e-mailen economen edward eenendertig egels eik eiken eisten elektronische ellen erfgenamen erfgoed erkende ernst eronder eronderdoor erven etenstijd etentje etiket etui eventuele evolutie extreme ezels faalden familienaam fascineert fascineren fataal fee fietspad fietstocht flauwekul flauwgevallen flikker florence florida fluistert formeel formule foute fraude fuck fulltime gastheer gaza geboeid gebruikers gedetailleerd gedoneerd gedreven geduwd geestelijke gefietst gefocust gehandeld gehecht gehoopt gehuld gekeerd gekken geklaag gekleurde geknipt gekoppeld gemeenschappen geneesheer geniaal geobsedeerd geoogst gepikt geplaveid geraak gerenoveerd gerst geschoren gestart getelefoneerd getikt getrouwde getuigde gevangenissen gewoonweg gezang gezellige gezondheidstoestand gezondigd gezwegen gil gillen gisterochtend gletsjer godzijdank goedkoopste gootsteen grafiek grammaticaal grammaticale grandioos grazen greene gretig griezelfilms grijnsde groentesoep guarani gummiberen gunstig gymleraar haarzelf hagedis handboeien hartstikke hartstochtelijk haïti hebberig hebzuchtig hechten heere hees heksen henry herberg hert hiernaartoe hijaab hilton hingen historisch hockey hoeveelheden homoseksueel hondenhok hongerige hoofddoek hoofdzakelijk horloges horrorfilms hotdogs huisvrouwen hulpmiddel huwelijksleven identificeer identiteitskaart ido ieders ierse ietsje imiteren immigranten immoreel imponeren importeert importeren infectie informeren ingaan ingeschreven ingeslikt ingesteld ingrediënten inleveren instappen insuline interessantste interesseerde interpretatie introduceerde investeren inwoner ipod islamitisch italiaan ivan janeiro jeetje joodse jorge journaal juichten jurken kabyle kabylisch kameraden kamernummer kampvuur kangoeroe kannibaal kapitaal kapseisde karl kas keltische kenmerk kernenergie kerstfeestje kerstkaartjes kerstversieringen kin kinderdagverblijf klapten klasse klassen klei klimop kliniek knopje kokend koloniseren komend koninklijke kooi kooien kopeke koppen kortere kosovo kozijn kraait kreta krijger krijtje kruik kruising kuil kunstenaars kwantummechanica kwetsbaar laars laden lady landkaart langzaamaan lastpak laura lava leerboek lelie lesbienne lesboek lettergreep letterlijke leukste levensduur levering lezer libië lichamelijke lichtjaar liefje lijfwacht lijm likt limonade linkerkant live locatie logen luiaard luidt lusten ma maagzuur maaien maandagen maansverduistering maatschappelijk machten mammoeten maniak manuscript map marco marihuana materialen mededeling melkwegstelsel mest methadon mexicaanse mi microscoop microsoft mier mina minderheden mineraalwater minnaar mislukken mississippi molen molenaar molk mona monniken montenegro moraal mos munitie munteenheid muntjes muzikale myanmar naaimachine naakte nabijgelegen nachtje neergestoken neergestort neergezet negeert negende negentiende neuk neuriet nijmegen nina nintendo nodigen nonsens noodzaak noordelijk noordzee noorse normen nuttiger oeps oevers oke oliver omgang omgehakt omgekeerde omheining omwille onbekenden onbetrouwbaar onbewoond onderdrukking onderdrukt ondergoed ondersteuning ondersteunt ondertitels onderworpen ongeduld ongehuwd ongeneeslijke onjuiste ontbijtgranen ontevreden onthuld ontkend ontwikkelde onweer openhartig openmaken opgedronken opgehaald opgekomen opgelegd opgepast opgetreden opgevat opgezocht ophangen opluchting opschiet opslaan opstijgen opstond optimist opvattingen opwarming opzeggen orders organismen oslo outfit ouwe overboord overdraagbare overdreef overeenkomsten overgebracht overgelaten overigens overstak overtreding overtreft overwerken paardenbloemen pand pandora panne pappa paren parkstraat parlementaire passend peperoni percentage perioden persconferentie persen personages perzisch pest peuter pianiste piepen pijnlijke pilav piron plaag plaatjes planken plas plastisch plato plattegrond plotse plukt poosje potentiële praatje precieze prestatie priemgetal prijskaartje professionele proviand provincies puerto punctueel racket radio's radioactieve ras ratelt rationeel record referendum regelt regenscherm regionale registreren rendieren reuk reusachtig reusachtige reuzenrad rico rietje rijexamen rijn rinkelde rockmuziek rokers rondje rotzak rotzooien rustiger sadako safari saint sally samenwonen samenzwering satan schaaldieren schaars schadelijke schaffen schakelaar scharen scheidde scheurde schild schoenenwinkel scholier schoolkinderen schraapte schrap schuif schuilen schuim schuin schuldgevoel schuldige seine semitische sevilla shoppen sieraden skiet skileraar slaakte slagerij slagers slapeloze slapengaan slenteren slikken sloop slotenmaker slowakije smeden smolt smurfen snavel snijdt snikte snowboarden sollicitatie sovjet-unie spaarde specifieke speels spektakel spier spieren spirituele spitsuur spoelen spons spotify spreidde sprekers staarden stadje stegosaurus steil stephen stevige stewardess stiefbroer stilstand stomverbaasd stormde stort stotteren stout streef street streken stromen stront stroomde stuiver succesvolle suggereerde suzuki symptoom taalkundige taalschool tafelkleed takken talrijke tankstation tataars tegengestelde tegenkomt telefoonnummers televisietoestel temmen ternauwernood terugkeert terugtrekken theorieën thermometer thuiskomen tickets tiende tijde tikken tikte tilt toegekend toegewijd toepassen toevlucht toonden traan trachten treft triestig trillen trip troosten trouwdag turk tutoyeren tuurlijk tweelingzus typemachine typische uitbrak uitbrengen uitbundig uiteen uitgehuwelijkt uitgever uitkeek uitnodigt uitsterven uitstoot uittrekken uitvinden universitair valstrik vampier variëren vastberaden vastgebonden veeleisend veeltalig verbeeldingskracht verbied verblijfplaats verbreken verdachten verdediging verdeelde verdraaid verduidelijken vergaan vergeefs vergeeft vergeleek vergrootglas verheugt verhouding verhuisden verjaardagsfeest verkiest verklaringen verkregen verkrijgbaar verliezer vermagerd vermeed vermijdt vernam veronderstelde veronderstelling verplaats verpleger verplichting verraad verscheidenheid verslaggever versnelling vervolg verwaarloosd verwarmd verwarren verwoestte verzaken verzekering verzonken verzorgde vicepresident victoria videospelletjes villa violet viraal visie vissers vleugje vliegeren vloeibaar vloekt vn voedt voetganger vogeltjes voldeed voldoen voltijds volume voorbije voorstander voortuin voorzieningen vraagteken vrachtwagenchauffeur vredesverdrag vriendjes vriezen vrijgesproken vuilnisbakken vulkanen waardeerde waardevoller waardig waardigheid waartoe wachtzaal wafels warenhuis wasbeer wc-papier ween weerman weerzien wegdek weleens wereldberoemde wereldbevolking wereldreis werkgever west-europa wieg wijziging windmolens windsurfen wis wonderbaarlijke woonplaats woordje world woud wurgen yanni's zaag zakkenrollers zaterdags zegde zenuwinzinking zeus zielsveel zoektocht zoetigheden zond zondagmorgen zondebok zonneschijn zusjes zwaarste zwaluw zwangerschap zweette zwemmend zwerm zwijgend zwijnen zó
+125 aalmoes aanbid aanblik aandringen aangeduid aangevraagd aanmelden aanmoedigen aanzienlijke aardgas aardigste aardolie aaron abonnement achteren achterom achterstand adviseur advokaat afgaat afgehaald afgesneden afgeven afgunst afrikaans afschaffen afwachting afwasmachine afweet afwijzen afwisseling aken alberto alfabetische algerijnen alien alleseter alleseters allicht alpaca's alpha alsook althans aluminium amhaars amoebe amuseert andrea angola angstaanjagend angsten ankara anker ansichtkaart anton antonius aoi assistente atlantis auw avondjurk bakstenen ballonnen barack baseert batman bederven bedreigde bedreven bedroeg bedroevend begane begrijpelijk begroet beige bekendheid bekritiseren bekvechten beledig belemmert belgisch belgrado bemachtigen benaderde benaderen benadrukken benjamin benoemd berbertaal berekening berk beroofde bes beschuldigen beschuldigt bess besteedde bestel bestelden betaling betekenissen betrekkingen beveiliging bewaarde beweerden beweringen bewerken bewogen bewondering bezaaid bezat bezoeker bezweek biechten bijgekomen bijgeloof bijgelovig bin binnengevallen binnenin binnenlaten binnenweg bisschop blaast bladen blaften blaren blazen bleekjes blijken blinden blinkt bloedheet bloedtransfusie bloeiende blokken blootgesteld bluf bochten boden boekenkast boekenwurm boeket boekhouder boerderijen boerka boksen bollen bon bonbons boomstam boordevol borrel borstel borstelde borstelt borstkanker bosnisch bosnië boten bovenal braken brandweermannen brave brazilianen breedte breien breit broekzak bruidsschat bruikbaar bruno buideldieren buig buitengewone bukken bulgarije bulten bureaublad busstation cactus capaciteit categorie cd-speler certificaat champignons chaotisch charlie chauffeurs chemie chihuahua chronische cilinder citroenboom clichés clowns cocaïne cologne comité communist competitief computerspelletjes constante consumptie contratiempo copernicus countryzanger crack creatieve critici da's daags daarboven daarzo dagenlang dakloze dam daniël darwin dateert day debuut deelden deeltijds defecte deinsde delict democratisch deskundigen desondanks deugden deuropening dichteres dierenrijk diggelen diplomaat discussieerden doctor dommelde domoor domste donau doodgaat doodse doodskist doodsoorzaak doorgaat doorpraten doorsnee doorweekt douane downloadt draadje dreiging dringende dringt droogte drop drummen duinen duinkerken dunk duurzaam dwaasheid dwongen eau echo ecosysteem eczeem eenvoudigste eenzame eettafel eeuwenlang egyptenaren egyptisch eigenschap eigenwijs eilandstaat eindje eindjes elektronicawinkel elite energiebron enzovoort erfenis erft ergerde ergs ernstigs ertegen esperantosprekers ests etage eter ethiopië evenementen evolueert explodeerde explosies externe extravert farsi fascinerende fatsoenlijk feliciteer felle fietst filipijnen filmpje flauwvallen flevoland folder forel fort forum foutloos franstalige fred frons fruitsap frustratie functioneren gaatje game garant geadviseerd geamputeerd geautomatiseerd gebarsten gebombardeerd gecheckt gecreëerd gedeelde gedineerd gediscussieerd gedroogde geduldige gefotografeerd gefrituurde gehandicapt geheimhouding gehoorzaamde gehumeurd geklaard gekrompen gekropen gelden gelijkheid gelijkspel gelijktijdig gelukwensen gemanipuleerd gemeentehuis gemene gemolken genaaid genees genegenheid genezing genieën georges georgia georgisch geplukt geproefd gereedschapskist geregistreerde geringste geroken geruime geschillen geschoold geslaagde gesloopt gesneuveld gespierd gespijbeld gestaan gestelde getennist getraumatiseerd geveegd gevolge gewaad gewapende gewogen gewrichten gezichten gezuiverd geïnterviewd gibraltar gilde gist gistermiddag gitarist glans gletsjers glorie glutenvrije goddelijke godverdomme gold golft goor gouverneur graan gracht grinnikte groef grondstoffen grotten gun ha haalden halfbroer halt handbal handelaar handeling handgranaat handschoen hapje harry hartkwaal hazen heerser heil heiligt helderste heldin helmen hemelen hepatitis herhaalde herinnerd herkenden herschrijven herstelde hieronder hiertoe hijzelf hint hit hmm hoefijzer hoekje hoer holte homo's hongersnood honkbalwedstrijd hoofden hoofdverdachte horus houtje huistaak identiteitsbewijs igor ijsberg ijslandse inbeelden indenken individu individuele indo-arische indringer ineen infectieziekten informatica ingebouwd ingediend ingegooid ingeleverd ingelicht ingestapt injectie inschrijven inspecteur instaan instinctief instrumenten intelligentste intensieve interpunctie intolerantie invloedrijk isolatietape jackie jagers jakarta jamal jassen jegens jiro jochie joh jongelui journalistiekstudent judo juf juridische jury kaarsjes kabinet kabylische kakkerlak kangoeroes kanoën kapitalisme kartonnen kathedralen katholieken katjes kato kennissen kerels kerngezond kernwapens kersenboom kerstdagen kerstkaartje kerstlied kerstochtend keukenmes kiertje kietelt kikkererwten kinderarts kipnuggets kiribati kittens klaren kledingkast kleinigheid kleintje kleintjes kletsnat kleven klink klinkende klonen klontje knielde knijp knipperde koekoek koelkasten koestert koeweit kokkin kolonialisme konijntje koolstof kopiëren koptelefoon kortste kostbare kot kousenbroek kraakte kreeft krim kristal kromp kruimel krullen kuitspier kunstmatig kwiek kyushu laan label landt langdurige lastige latex latijns-amerika lavendel leegte leermeester leiderschap lekkers leonardo lesbische levenden levensverhaal levensverwachting leveranciers leverde lichtgelovig lichtjes lichtzinnige lievelingsseizoen liften lijdend limburgs loenst lof logeer logische look louter loze lucifers luizen maagdeneilanden macedonië machtige maffia mahjong majesteit manga manifest manipuleren mank mankeert maori margarine marionet martelde martin masao massaal massamedia matras matthew maximale mazzel mcdonald's mededelen medicamenten meegegaan meesters meeuw meisjesnaam melkboer meloenen mengsel messi miami miauw miauwt middaguur migraine milder minderheid minderwaardigheidscomplex mineralen misbruikt miskraam misleidend mislukte mistig mobiel moedervlek moeilijkst moestuin mol molecuul mollig mompelde monden mondje mondt monnik moordwapen moslimmeisje moslimvrouw mp muggenbeten mum mumbai mus nadoen nagasaki nare nauwgezet nederige nederigheid neefje neerschieten nepal neutraal news nick niet-rokers nietmachine nieuwer niger nippertje niue nonkel noordelijke noordpoolgebied noords normaliter noteer notities ochtendmens ochtendroutine oeigoers oezbeeks oezbekistan offers officier offline ogenblikken ohio omhels omkwam omringt omvang onbelangrijk onbevreesd oncomfortabel onderging onderhandeld onderhoud ondernemen ondernemingen onderwijssysteem onderzochten ondrinkbaar onervaren ongelegen ongeorganiseerd ongeschikt ongevaarlijk ongewone onlogisch onregelmatige onschadelijk ontcijferen onthult ontkiemen ontwaken ontwierp ontwijkt ontwikkel ontwikkelingen onuitstaanbaar onverschillig oogcontact oorpijn oorvijg oost-europa oostenrijks opa's opbrengen opening opgediend opgeeft opgegraven opgeofferd opgeroepen opgestapeld opgewekt opgezwollen opgroeide ophield opmaken opnoemen oprechtheid opscheppen opstaat optimisme opvatten opwindend orale org orgaan overbodige overbrengen overgebleven overhandigd overhoop overleeft overleg overrompeld overuren overvloedig oxford parade parasieten parttime paskamer passende passief pastoor patrick's paula pauzeren pelé penicilline pensionering periodiek permitteren personage perzië petitie pijlen pik pink pint plaagde plantten plast plastieken plattelandsjongen plichten plukte plunderden pony poorten porselein port pracht prei pret prioriteit privézaak problematisch professoren proficiat profiel profiteerde prostituees protesteerden protesten psychische psychologie publiceerde python quechua r raadsels raaf raast rammel randje recent recentelijk rechtsgang redding regelrechte regime regio's retourticket retourtje reus reïncarnatie rib rijtje rijzen rima's riskant roeren roger rokerig rokken rollen rondkijken roofdieren rosa rouw rozengeur
+trigrams
+'e r3 n2
+'j e4
+'n $33
+'o r1
+'r $2
+'s $245
+'t e2 $2 j1
+-a m18 f8 c7 r6 a4 z3 l3 t3 n2 $1 v1
+-b r6 e5 i2 o2 l1
+-c o5
+-d o5 u3 e3 j2
+-e u12 n6 -3 q1
+-g e6 u4 a3
+-h e2 o1
+-i j8 n3 c3 e2 s1
+-j u2
+-k o8 i6 l2
+-l e2 i1
+-m a32 o5
+-n i6 e3 u1
+-o n7 e3 u3 o3 p2 r2 v1
+-p r16 a5 e3 o3 i1
+-r o9 u7 e3
+-s p7 a7 h6 t5 e3 m2 c1
+-t i3 e2
+-u p8 i3 n2
+-v r5 o2 u2
+-w i4 a2
+-z e7
+^^ v6370 b6242 g6065 s5666 o4271 d4137 h4123 m4061 k4044 a3936 w3442 t3203 z2880 p2878 l2862 e2507 r2244 n2116 i1894 c1305 j1145 f1098 u896 y71 é29 q26 x9 ü6 à2 ó2 í2
+^a a883 l705 f504 c298 n292 r234 u184 p140 d135 m134 s83 t72 v61 b57 g30 z26 i25 k24 h10 $10 q7 e7 j5 o4 x3 '1 ç1
+^b e3189 o629 r530 i529 l522 a486 u328 $9 y4 h3 t3 b2 j2 m2 n2 è1
+^c o558 h238 a194 r71 i67 e60 u46 l34 d14 y13 $6 v2 n1
+^d o855 e855 a780 i671 r557 u330 w52 n8 j6 $4 '3 y3 h2 v2 z2 -1 s1 á1 é1
+^e e529 r463 n335 i229 l187 x157 c114 v90 t75 s74 u55 m46 g35 -25 d21 f21 é9 z8 p7 $7 h7 b5 q3 a2 k2 w1 y1
+^f a213 i203 r185 o183 l130 e120 u45 y10 b3 $3 c2 ö2
+^g e4229 r642 o385 a369 i232 l127 u53 s7 y6 ê5 d3 $3 n3 h1
+^h e1418 o1060 a844 i402 u351 y19 è11 é9 m5 $3 t2
+^i n877 s232 k225 e171 j99 d79 m70 r39 t37 l22 v8 p8 g4 $3 a3 b3 c3 i3 o3 z3 f1 q1
+^j a322 o308 e250 u189 i68 $3 á2 n1 r1
+^k o913 a706 l578 e566 i335 r330 u240 w184 n168 y10 h4 $4 m3 g1 á1
+^l e913 a711 i690 o268 u265 g4 y3 $3 v2 s2 h1
+^m a1102 e1074 o929 i736 u170 y21 '9 ü6 $6 m3 c2 p2 r2
+^n a661 i470 e432 o431 u110 $5 î2 -2 s2 y2
+^o n1577 p943 v536 m306 o253 u129 r102 f81 e77 c59 l43 b41 g38 k37 s16 h11 $8 x4 -3 z3 a2 t2 '1
+^p r684 a660 o417 l403 e310 i257 u99 s21 h8 y8 c4 t3 f3 $3
+^q u22 a2 $2
+^r e899 o480 a311 i305 u240 ö3 y3 $2
+^s t1642 c1154 p761 l515 n283 a280 o211 i175 e164 m134 u121 k65 y57 h49 $21 j16 f6 w6 q3 r2
+^t e871 o748 a440 r360 i263 w166 h138 u119 v33 y29 s16 $9 -6 j3 b1
+^u i606 $81 n49 w47 u45 r24 p17 f9 z7 t4 l2 -2 b2 m2
+^v e3187 o1146 a667 r576 i411 l277 u87 s7 ó5 n2 $2 k2
+^w e1215 a1061 i662 o449 r23 h11 c9 u4 k3 $2 w2 é2
+^x $3 x2 a2 y2
+^y o28 a21 e9 i7 u3 $2
+^z o721 i671 e645 a319 w301 u206 '8 $3 ó2 h2 ü2
+^à $2
+^é é26 n3
+^í k2
+^ó f2
+^ü b6
+a' s101
+a- a7 c5 p3 n3 t2 b1
+aa r2182 n1611 l745 t724 k487 g401 m282 s226 i180 d151 p92 f49 b2 $1 a1 h1
+ab e55 i45 y40 r35 o30 s26 b22 a20 $10 l10 c3 d3 t3 j3 w2 n1
+ac h1134 t162 c64 k40 e38 i19 a19 u16 o9 r5 y4 $3 n2 q2
+ad e523 $336 i103 d70 a52 v48 o46 r39 s22 p15 u13 k13 j12 t12 z11 h7 m6 w6 g6 l3 y2
+ae l16 r7 s4 n2 x2 $1 u1
+af $170 g158 s96 e81 w56 f44 t39 r38 h36 d36 l26 k22 b20 v19 z16 i13 a10 o10 m8 é7 n5 p5 j1 y1
+ag $581 e501 d98 i64 t63 s57 a44 r31 o29 n27 b17 m16 g13 h12 l7 z7 u7 j5 k5 v4 p3 f2
+ah $22 a22 u5 o3 i3 j2 m2 r1
+ai r101 l70 $66 e56 n53 d49 t27 s15 w6 m4 k3 c2 b2 p2 a1
+aj a7 e4 o3 i3 u3 ö1
+ak $408 t380 e353 k233 a61 s35 i28 j22 l21 b18 o17 d9 z7 r5 h5 g4 m3 u3 p1
+al $830 l483 e423 i365 s271 d178 t173 f73 g64 a62 v52 m40 o37 b34 k33 c24 p18 w16 y14 -12 u11 r10 n9 h6 z3 j2
+am e525 $394 i149 p130 m95 a94 b69 s38 d34 o19 t17 u16 h12 w11 v6 l3 f3 -2 y2 g1 n1
+an d1692 $1280 g907 t773 s429 k368 n245 a173 i159 e141 b89 o74 v74 c69 w44 j39 z39 m39 h30 u24 r20 l13 p12 ç2 y1 í1
+ao $14 k6 s5 e3 i2 r2 t2 l2 '1 b1 m1 w1
+ap p389 $237 e171 t119 a82 i56 o47 j27 l20 r18 s16 k13 u3 v3 ü3 c2 w2
+aq u7
+ar $952 d655 t542 e361 i343 m217 s202 a198 k136 o127 r77 l75 y68 b58 c57 n57 g47 v45 h40 z35 w20 u14 f9 p6 x1 í1
+as t478 $402 s256 a54 e45 i41 h34 k30 p28 c27 j26 m23 d16 g14 o10 b7 l6 f3 -1 r1 v1 y1
+at $948 i567 e557 s219 t163 o100 u87 a54 h44 j42 r41 l21 v8 b8 m8 g8 z5 w4 c3 -3 n2 d1 k1 p1 y1
+au t162 w153 s75 $61 r44 d28 f22 l21 z15 g11 n8 b8 p6 c6 m2
+av o138 e104 i55 a14 $4 r3 y1
+aw a34 i7 e2 k1
+ax i33 $7 o5 e4 t1
+ay $26 l24 a14 i7 o5 u4 s3
+az i69 e58 a18 z10 o9 t3 u3
+aä n2 k1
+aç a4
+aë l6
+aí $1
+aî c1
+aï e14 n9 $5 s4 r4 t2 v1
+ba a289 n174 l159 r134 k81 d63 s62 b40 t34 $24 c14 z13 g12 y8 m7 h6 -6 i4 '2 v2 e1 j1
+bb e145 y15 c2 l1 o1
+bc $3 e2
+bd e2 o2 i1
+be s615 l493 r438 t333 n308 d291 e278 g246 w219 v218 z179 k173 h142 u113 i86 p47 a32 m28 o18 $15 ï12 c11 ë10 j6 b3 f1 y1
+bh $2 u2
+bi j332 e167 n142 l43 o42 s36 d33 t30 b23 ë11 $11 a7 z5 c3 r3 k3 g2 q1 y1
+bj e16 a3 ö2
+bl i348 o232 a144 e143 u22
+bm w2
+bn p2 o1
+bo e276 o191 r125 u105 n77 s67 t58 d56 v50 m41 l28 a10 w10 y9 f8 k8 b8 z8 c7 g4 -3 x3 $2 '2
+br a266 o227 u206 e203 i136 y3 r2
+bs e19 o14 i12 t8 u8 $6
+bt $50 e8 w3 i2 '1 -1
+bu i159 r97 s72 u46 l23 n8 m8 k5 b5 d5 f3 e2 t2 y1
+bw e2
+by $26 l16 '10 s5 b1 d1 r1 t1
+bz u5
+bè è1
+c' s2
+c- p2
+ca d67 r58 t49 $47 n42 a35 m34 s24 l21 f15 k12 p9 c8 ï6 g6 b5 '4 e4 i3 -3 u3 w2 o1 v1
+cc e54 o17 i12 u6 a1 r1
+cd $6 '4 -4 o2
+ce n132 e63 p51 r47 s45 $41 l29 a14 m12 b12 d7 f3 t3 u1
+ch t2346 e765 a562 i532 o514 $458 r334 u242 n22 z17 w6 l5 é5 s5 m3 j3 p2 b1
+ci t74 e62 a61 s32 j32 n29 ë28 f16 r15 p14 $14 d11 l11 u5 c1 o1
+cj e2
+ck $41 e39 s8 t8 n7 -4 h4 p3 m2 '2 i2 b2 y2 d1 g1 l1
+cl u30 e17 a14 i11 o9
+cn e2 n1
+co n307 m181 l92 r70 o50 $40 u38 h22 d15 t13 '9 p9 s9 c7 a6 w6 v4 -2 g2 ö2
+cp $1
+cq u2
+cr e53 i45 a27 o21 è7 u4 ê3
+cs $7
+ct i178 e131 $122 u36 o22 a12 l8 r7 t3 v2 g1 h1 p1
+cu s79 l37 r36 m19 e8 u6 t6 b5 a3 p3 $3 ü2 '1 i1 n1 z1
+cv $2
+cy $14 c13 n4 p3 r2 a1 b1
+cz e2 $1
+cè n5
+cé $1
+d' s7 r2 o1
+d- a17 k6 s4 d3 i2 o2 e2 p1
+da a380 g374 t297 n228 c111 m63 $63 r51 p41 d37 k33 s20 l20 i15 '15 v8 u6 y2 z1
+db e47 a22 o15 u2 l1
+dc r3 a1 o1
+dd e379 a66 i24 o22 r8 h7 y3 u3
+de $2651 n2435 r1934 l660 e329 m111 k93 u87 z86 s82 a79 t44 d38 g28 o27 f25 p25 v22 c20 w19 b15 h10 i8 x6 -4 j2 q1
+df l1
+dg e65 a10 r9 i6 o4 l3
+dh e80 a17 o10 i7 u4 r2 y2 d2
+di g753 e455 n319 c143 t127 s98 a73 o72 k42 r35 j25 v19 l19 p16 d14 m14 ë12 u9 $5 -3 x2 f1
+dj e115 a10 $4 i2 u2
+dk o33 a28 e5 l5 u5 i2 r1 w1
+dl o18 e12 a7 i5 u1
+dm a12 i11 o9 e4 u2
+dn a10 e7 i2
+do o383 e329 m109 n93 c74 r66 l55 $43 p34 k29 u29 w23 d23 g13 v9 z8 s8 b5 -4 '4 f4 x3
+dp a22 i13 l11 e7 o7 u6 r5
+dr a289 i281 o232 u179 e95 $4
+ds $177 t119 c84 e68 d15 b14 p12 o11 l10 k9 r9 n7 g7 w6 u4 a4 i3 j2 s2 f2 m2 z2
+dt $292 e12 a10 r5 i2 o2
+du i212 u60 c58 r56 w35 s32 l32 b19 n18 e9 t8 m8 $7 a5 p3 o2 d1
+dv i33 e25 o22 l10 a10 r7 d2
+dw a62 e48 i45 o19
+dy $12 b4 n4 g2 s2 m1
+dz a37 i17 j7 o6 e2 u2
+dá t1
+dé j1
+e' s3
+e- m27 i11 e8 s6 u4 b1 o1 p1 r1 t1
+ea u105 n66 l44 g43 t27 m27 $26 c26 a23 d21 r18 s8 k5 i4 -3 b2 p1
+eb r254 o164 e152 $112 b89 a87 l80 t44 i32 s14 u13 z5 d2
+ec h492 t243 o77 i67 e41 r21 u20 k19 y10 l5 a5 $3 z2
+ed e941 $388 i332 a202 r180 o105 s99 d84 u70 t48 k37 j24 w21 g13 z9 h7 b7 v6 m5 n4 l4 p1 y1
+ee r1846 n891 l747 s435 f369 k317 t292 d242 $242 u174 m162 g155 p59 ë39 h15 b7 v7 w6 c3
+ef $325 t291 d158 o79 e66 f53 s46 i31 j15 h15 l14 a13 r12 w6 z4 v3 g3 b2 -2 k2 m2
+eg e958 $340 a181 r156 g130 d119 i114 t104 o84 s22 l19 y14 k11 v9 h5 w3 n3 j3 u2
+eh o170 a148 e92 u39 b5 y3 $2 i1
+ei d841 n348 t214 l171 s165 g152 $130 e130 k70 z60 m40 w10 b6 f3 j3 r2 h2 i1 p1
+ej a19 e3 l2 u2 z2 $1 t1
+ek e960 $682 t256 o211 k193 s108 l67 r66 i53 j43 w38 h27 a21 u14 n13 b9 p6 v4 m3 z2
+el $1591 i1347 e1170 d1041 s427 l392 a349 o333 t264 k222 f221 u158 p106 b60 g59 v34 h33 m30 n26 w18 z13 r9 c7 j4 é2 y1
+em e424 a337 $241 d159 i118 m104 o99 p52 b52 t48 s16 l6 h5 g5 k2 r2 f1
+en $15831 d1353 t995 s893 e589 i366 k315 g297 o258 a207 n182 b139 l139 h100 v89 w86 z74 m60 u41 r41 c21 p15 j14 f10 -6 q3 è2
+eo r41 o20 n20 p16 $15 l12 e8 g5 t5 b4 f4 '4 s2 d1 u1
+ep $183 e165 a124 t94 r69 l43 i30 u29 s20 p19 o9 j8 v3 w3 h2 k2 b1
+eq u21
+er $3676 e1807 s1791 d1665 t976 k822 i699 g632 l553 a468 v465 b403 w380 m349 h315 o289 n252 z239 u221 r182 p159 f126 j55 c29 ö3 -3
+es t1210 $1152 c400 s245 p225 l200 e119 i46 n38 m36 o28 k27 b26 j22 u20 d19 v14 h13 a10 g7 w3 y1 z1
+et $1221 e746 t295 s273 a219 r159 j122 i104 b51 w44 o44 h39 u27 z20 -18 c13 g13 n11 k10 m10 l9 p6 v3 f3 d2 é1
+eu r526 w309 g124 k112 s88 t60 n50 z39 m22 v18 $18 b14 p9 l7 i6 c5 d3
+ev e961 a263 o258 i148 r93 l14 u13 $2
+ew e253 o209 i102 a90 u25 $17 r4 t3 d2 s2
+ex p50 a41 c34 t29 i21 $19 e17 -7 y4 o3
+ey $19 l5 b5 o3 c1 j1 k1 m1 w1
+ez e474 i207 o172 a29 w29 u10 b4 $3 k1
+eé n9
+eë n75 i14 r13 e10 x3 l3 v3 d2
+eï n57 s14 r4 d4 m3 l2 e1
+eü p5 n1
+f- k2
+fa n42 m41 b37 s28 a24 c24 v23 r16 t16 l11 i11 d8 $7 e3 u3 k2 x1
+fb e11 r7 i5 l3 a3
+fc $2 l1
+fd e202 $129 s29 p15 r13 i10 l9 a6 k5 d4 z4 o4 v4 b3 h3 u2 g2 t1
+fe l182 n166 e96 r91 c56 s30 u25 i21 $12 b6 d5 t5 m5 ï3
+ff e216 i79 r6 $3 a3 l2 o1
+fg e150 a8 r5 h3 o2 u2
+fh a33 e16 o9
+fi e134 l99 n61 c47 j29 t17 g13 r13 a6 $5 b3 s3 -2 d1 k1
+fj e23 a1
+fk o18 e5 n2 l1 r1
+fl e59 i53 a34 u32 o30
+fm o10 a8 e5
+fn e5 a1
+fo r97 t81 o75 u56 n40 b10 $9 s8 l7 e5 c4 k4 x4 '2 p2 v1
+fp l5 o3 a2 r2 e1
+fr a108 i77 o31 u26 e23
+fs t73 c38 $33 p29 l8 e5 m1 o1
+ft $431 e73 i66 a10 w8 r5 h1
+fu n28 m9 r5 j4 c4 s4 l2 $1 k1 t1
+fv a17 e9 o6 r2
+fw a33 e30 i17 o2
+fy s15 $2
+fz u19 e11 o5
+fé $7
+fö h2
+g- o1
+ga a380 n192 $70 r63 t56 s53 l40 f32 v29 d27 z11 g9 m9 p8 y7 u7 e7 w6 '5 b5 c3 i2
+gb a18 e15 r9 o7 t4 y4 l3
+gc o2
+gd $320 e229 i11 u9 h7 r6 a5 j1 v1 y1
+ge n2744 l1181 r823 s680 $638 v603 b547 w399 d393 k348 z325 e296 m278 t272 h260 g191 p150 a65 ï57 o57 c46 f37 ë23 i16 u13 j8 -7 ü5 '1
+gf o2 r1
+gg e214 a24 i11 o4 l1 y1
+gh e132 a17 t5 u5 $5 o4 r1
+gi n305 s173 e144 f36 t34 j16 ë15 o14 r11 l11 a8 g7 d5 m4 c4 z3 b2 v2 $1 p1
+gj e18 a2 o2
+gk o27 e14 a13 l5 u4 w3 r2
+gl i73 a45 e38 o28 u10 ü3 y1
+gm a15 o6 e4 i2
+gn e31 o11 a8 i4 $1 p1
+go e210 o73 n58 d55 r45 $39 l38 u29 ï9 m8 k7 c7 t6 s5 '5 g3 -3 a3 y3 h1 i1 p1 v1 z1
+gp i7 a5 u2 l1
+gr o425 a310 i222 e118 u3
+gs t154 $83 s23 k21 g19 e18 m17 v17 p14 l13 c13 f13 d11 b8 w8 z6 a5 r4 u3 h3 -2 j1
+gt $338 e42 u29 o12 a4 r2 i2
+gu n26 a18 m17 l16 u11 i10 r7 s7 ï6 j2 e1 y1
+gv e13 u10 a5 o5 i1 r1
+gw e19 a6 i2
+gy p14 m6 $1
+gz a40 u5 i5 h1 w1
+gê n5
+h- u1
+ha a432 n396 r204 l183 p172 d158 m95 t77 k72 v37 u34 $21 g18 i17 f14 s10 z7 c7 w6 h6 e6 o5 b3 ï2
+hb o5 a1 t1
+hd $2
+he i603 e440 r350 l280 $273 b252 t251 n143 m140 d78 u68 c40 k32 p32 f25 o23 s14 v12 ï8 q7 a6 y4 w2 -1 x1
+hh $1
+hi e284 j223 l143 n128 k42 r42 t41 s33 p28 m20 $15 o10 a8 c8 v7 d7 ë6 g3 q2 h2 z2 f2 b1
+hj e3 o2
+hl a3 o2 e1
+hm e3 i3 $3 m2 a2
+hn $18 o10 i10 s5 n2 '2 e2
+ho o571 u359 e352 n253 l111 r101 t70 p54 m49 c42 g35 k26 f26 b15 d12 $11 v8 i7 w4 s2 q2 a1
+hp $2 a2
+hr i216 e86 o26 a9 $2 ö1
+hs t3 $1
+ht $904 e786 i235 s105 t64 g35 b34 h31 w27 j26 v24 m14 o12 k11 d10 z9 p8 l7 r7 a6 c3 u3
+hu i373 l169 w81 n35 u34 r26 t21 m19 d19 a15 p11 c5 $4 s3 b1 f1 h1
+hw e7 a2
+hy p13 d5 g3 $3 s2 o2 b1 e1
+hz e17
+hè $11
+hé $11 s2
+i' s27
+i- a5 w2 b2 i1
+ia $142 a83 l61 n60 t28 s23 m17 '14 g8 u7 b6 k4 d3 r3 z2 c2 o2 i1 p1
+ib e24 l21 a20 i16 $9 r8 u6 b5 o2
+ic h610 a129 i112 e61 k38 o32 u28 t22 r12 $9 s2
+id $640 e437 d229 i87 s57 t32 a21 o14 -12 u9 r8 z5 g5 w5 h4 j3 m2 n2 y1
+ie $1232 n755 r736 t649 f366 k363 s306 d220 u203 v200 l195 g156 p133 m129 z88 e48 ë37 b36 c18 a15 h12 w9 j2 '1 -1 o1
+if t85 i30 $23 o16 a13 f9 e9 s3 y2 m2 j2 u1
+ig $1118 e810 d221 h130 i109 t79 s40 a36 g26 n16 u13 o13 r12 v7 j3 k2 l1 m1
+ih a5 u5 e3 o2
+ii $3 s2 e1 g1
+ij k1751 n721 $608 d561 f284 s258 g167 v160 z158 t141 e115 p94 l82 b34 w30 a27 m20 h19 i5 u2
+ik $372 k171 e164 t145 a115 s40 o30 b23 u12 w12 j9 i9 p5 z3 m3 d2 g1 l1 v1
+il i254 l246 $219 d179 e97 t78 a70 m61 o50 j48 s19 v15 n11 y10 g6 k5 p5 z4 c2 u2 h2 b1
+im e79 m74 a74 $69 i63 p56 l38 t30 s22 o20 u18 d10 b7 w5 k4 z4 v4 g3 h2
+in g2250 d698 $528 e377 t342 k338 n322 s246 a161 i129 c46 u44 v32 f32 h28 z28 o23 b22 l20 w16 m6 j5 r5 p5
+io n162 $66 t45 e29 l25 s19 o18 d11 g9 r7 p5 '5 -4 a4 m3 x3 v3 c3 z3 b1 w1
+ip p57 $52 t36 e27 l23 s13 a10 o9 i8 u6 b5 h4 n2 j2 z1
+iq u4 $1
+ir e85 a62 $59 i45 o34 t31 u25 r18 c14 k10 s9 m8 w3 d3 g3 l2 p1
+is t704 $659 c597 s256 e140 i81 d77 j67 k60 l57 m55 b39 a35 v33 p28 w21 g21 h19 o9 r9 n6 u5 z1
+it $592 e517 i241 g201 s195 a141 t140 z59 u35 l33 d30 r28 v27 j22 m20 k19 o18 b17 n17 h16 p14 c12 w10 -6 y5 é2
+iu m40 s18 e2
+iv e144 i67 a23 é18 $9 o7 -3 r1 y1
+iw i13 a8 e2
+ix $11 p1
+iy a3 y1
+iz e117 o36 z24 i22 a13 u5 $1
+iè r12
+ië $180 n61 r51 l29 e3 s2 t1
+ja a146 r67 n61 p58 $39 c36 s34 m28 g17 l16 k10 z9 b5 v5 f3 t3 h3 w2 u2 x2 d1 i1
+jb e28 a8 r1
+jc h1
+jd $210 e193 s46 t32 i22 r13 a11 j8 v8 d6 p4 b3 l3 m2
+je $1033 s350 c43 n41 b34 u27 z21 r20 e16 t12 a12 v6 m3 w2 x2 g2 f2 k2 -1 j1 l1
+jf $106 t72 e69 d8 h5 w5 p4 s3 o3 m3 k2 f1 r1 v1
+jg e108 t23 $20 a4 s3 b2 d2 z2 i2 j2
+jh e14 o3 i1
+ji j47 m14 $12 d5 n4 l3 b2 r2 h2 '1 i1 k1
+jk $941 e496 s108 h73 t71 b18 i14 a5 d5 m5 j4 w3 c2 f2 g1 o1 p1 v1
+jl $42 s12 e7 p6 a6 d3 t3 v2 f1 k1
+jm $6 e4 p4 v3 a2 t1
+jn $443 e92 s50 l37 a28 t23 h11 i8 d8 w5 b5 z3 p3 f2 g1 m1
+jo n136 u88 h37 e33 o10 r9 d8 g8 b7 v6 $4 c4 k3 s3 a2
+jp e43 $35 t14 l2
+jr $1
+js $118 t54 k14 l14 b12 j10 h7 p6 s5 v4 m3 e3 a1 d1 g1 n1 w1
+jt $78 e27 i11 j10 g8 a5 s4 r3 o1
+ju l82 i53 r29 n16 f8 w8 d6 p6 s4 b3 a3 t2
+jv e137 i11 o10 $2
+jw i13 e9 o8
+jz e99 i41 o18 a1
+jà $1
+já n2
+jö r2 k1
+k' s2
+k- u2 a2 o1
+ka n328 a234 m155 t102 s74 p72 $70 l56 r54 b30 u17 k14 z8 d7 f5 i5 v4 y3 '3 c2 g1 j1
+kb a92 o18 e15 i8 r6 l2
+kc i2 h1
+kd o18 a5
+ke n2112 r875 $539 l522 e227 u108 t89 k29 i25 s12 y5 -5 f4 p3 v3 b3 m3 j2 d1 g1 o1
+kf i2 o1
+kg e17 r2 $1 a1
+kh e77 o27 a16 u5 m1
+ki n291 j121 e104 g62 p31 l30 s30 o21 k19 $17 ë16 m7 r7 t6 '3 c2 b2 d2 w2
+kj e140 a1
+kk e730 i111 o16 a10 u3 $2 l2 r1
+kl e289 a258 o127 i109 u15
+km a17 e6 $3 u2
+kn i72 o51 a41 u31 e22
+ko m470 p183 o176 n135 r130 e118 u81 s79 c66 f60 k47 $43 l29 z29 g11 d9 b7 t5 h4 a3 v2
+kp l9 i6 a5 e3 o3 u1
+kr a176 i129 e68 o58 u58 y1
+ks $139 t94 e66 u24 p16 h10 o8 a7 l5 g5 k5 r3 i3 f2 w2 c2 d2 j2 m2 v1
+kt $847 e350 r33 i20 o19 b5 a4 h3 s3 p3 -2 f2 v1
+ku n240 s66 i23 r15 m5 l4 t3 $3 b3 d3 w2 g1 y1
+kv e10 o3 l1
+kw a191 e58 i49 o16
+ky o11 $6 p2 u2 '1 i1
+kz a15 i14
+ká n1
+ké $10 m3
+l- s5 a2 e2 g1 m1
+la n872 a607 t260 g211 s178 c166 d141 p110 m92 u89 $85 r84 k74 f44 i33 v32 y29 z25 w20 b12 '11 l10 x7 o4 h4 j1
+lb a51 o23 e23 u8 r4 l3 i1
+lc o25 e5 i2 h1
+ld $687 e605 i180 a31 o28 t18 z14 p12 b12 r11 d10 k10 w9 g8 h7 s6 u2 '2 v2 l2 f1 j1
+le n1413 e643 $433 r306 i274 v269 u233 g225 t177 s163 d139 m135 k131 c103 z94 f73 l27 b27 p24 x23 o17 a17 y10 -4 j3 h1
+lf $149 d40 s30 a25 i15 t13 m9 o8 r8 v8 e6 z6 b4 j4 p3 c1 l1 n1
+lg e167 d27 $25 i20 a17 o16 r13 t13 b4
+lh e33 o14 a8 i2 y2 b1
+li j1665 e821 n646 g277 c259 s181 t167 m154 k99 ë69 a55 p39 f37 d29 $27 o24 b19 r11 v10 u8 z6 x4 l4 i2
+lj o25 a23 e7
+lk e98 $91 a61 o36 t21 i19 s15 u12 w8 v6 l4 n3 b2 c1 r1
+ll e979 i288 a58 o40 $27 u19 y6 t2
+lm $52 a34 s20 e19 o5 p5 d5 t2 i2
+ln e18 i13 o9 $5 a4
+lo o441 e315 g177 p156 t124 s117 n103 k76 v67 m58 f56 r45 $36 z32 d25 a19 w15 c10 u8 b8 l5 j3 '2 i1 y1
+lp e80 $53 t13 u12 l12 a9 r7 m6 z5 i3 b3 v3 h2 d2 j2 g1
+lr e9 i6 o3 u3 a1
+ls $452 t112 e49 j33 o25 a20 i16 p13 d11 c10 m8 n7 h7 k7 l5 b3 v2 g2 y2 u1
+lt $342 i78 e77 j42 a38 u18 o17 r13 h6
+lu i255 k169 c111 s74 n41 t37 m16 $13 w11 g11 x11 b10 u10 f9 e7 l7 d5 '4
+lv e71 i14 o13 a12 r9 l8
+lw a27 e23 i5 o1
+ly $12 s12 m9 c3 n2 g2 p2 a1 b1 w1
+lz i10 e6 u3 a2 h2 w2 o1
+lâ n2
+lé $2
+lü h3
+m' n9
+m- p3 a2 n1
+ma a618 n397 r296 k199 t174 $145 c99 g77 l63 s52 i42 m24 '20 d20 z12 x11 f10 y10 j6 -6 ï4 o4 h4 u3 p2 b2 e2
+mb i36 a36 o35 e34 u34 r8 t8 $1 l1
+mc d2 i2 h1
+md $123 e119 a25 s8 r5 h4 g2 o1
+me n1318 r515 e456 $310 l268 t231 d124 i78 s55 u26 x15 z11 v9 c8 g7 k4 p3 o3 m3
+mf o15 i4 e1 y1
+mg e52 a14
+mh e38 o10 a9 y1
+mi n327 s284 j227 d198 l127 $59 e50 g39 t34 c19 k14 a12 '11 r10 b8 h3 o3 x2 è2 y1
+mj o1
+mk o19 e7 l4 w2 a1
+ml a45 o13 e7 i2
+mm e327 i71 a51 u34 o13 y8 $4 -1 p1
+mn e3 $3 a2 u2 i1 s1
+mo e503 n139 o138 r138 g93 s70 t65 d50 m44 l40 c26 b21 p17 u15 z8 k8 h7 $7 f6 w4 '4 v2 i1 j1
+mp e123 l53 $51 o40 u40 i31 a29 j26 t23 r11 v4 z3 s1 è1
+mq i2
+mr i10 o3 $2 e2
+ms t118 $113 '10 c10 e10 l3 v3 i3 b2 n2 a1 k1 o1 p1
+mt $167 e41 r4 o2 a1
+mu z61 n57 s43 i34 l27 u15 m15 r14 g12 t6 e3 $2 f2 d1 h1
+mv a11 e10 r4 l3
+mw o13 e6 i6 $2 a2
+my s12 $8 t3 a2 d2 c1 k1
+mz e4 i4 a1
+má s2
+mü n4 l2
+n' s2
+n- o4 b2 s2 k2 r2 a1 e1
+na a481 $188 t140 c134 d124 l105 m94 p81 v59 n57 r54 g49 u49 f38 s27 i18 k17 b17 ï9 z8 '7 o5 h4 -4 w3 ä2 j1
+nb e139 o84 l36 a34 i27 r19 u12
+nc e83 h51 i47 t33 o17 l14 a8 y7 u7 r3 $1 é1
+nd e2310 $1585 i343 a254 s194 o114 t74 r68 h61 j54 d42 u26 g25 w24 b23 p19 m17 v16 k8 l6 y4 c3 -2 n1 z1
+ne n1029 e466 $381 r303 l141 t119 m118 s98 d92 g70 u59 i34 p18 b18 v16 w16 z14 y11 a11 k10 c5 f5 o4 -3
+nf o26 e18 l11 r8 i7 a5 u1
+ng $1703 e1578 s259 r78 t75 a71 o40 z33 i22 b18 l18 d14 u12 k11 h10 w9 v6 p5 g4 m3 j2 -1 f1
+nh e72 o55 a38 u29
+ni e628 s326 n254 g163 c71 j70 k48 $45 ë45 p42 v42 t30 a30 f13 u10 m10 r9 b7 l5 o3 '2 w1 x1 z1
+nj e29 a25 u8 i5 o2
+nk e464 $228 o115 t107 b60 r37 a36 s36 i31 w27 j20 l14 z10 h6 u4 g3 d1 k1 m1
+nl i138 a86 o32 e25 u7 y1
+nm i51 a48 o34 e24
+nn e688 i184 a62 u21 o20 $9 y3
+no o199 e140 m101 d92 t87 g82 r73 $45 p45 v34 n30 c30 s26 u18 l13 z9 b9 w7 f7 k5 ï3 ë2 i2 '1 -1 x1
+np a23 l11 r8 $3 e2 i1 o1
+nq u3
+nr e31 i23 a21 o8 u7 y2
+ns $686 t476 e309 c126 p72 i44 l35 d33 o27 v23 u17 a16 h14 g13 w11 k10 f9 -9 s7 z7 j6 m5 b1
+nt $872 e637 i290 a189 w181 r176 s165 j110 o87 m57 b56 v51 h43 u41 k36 d33 -13 z13 g12 p12 t7 l6 c4 n1 y1
+nu t57 $55 m44 i29 f24 s24 l22 w20 r16 u15 a10 c8 p6 x5 j3 g2 e1
+nv e110 a71 o65 l28 r18 u7 i2
+nw e68 i47 o45 a22 u2 r1
+ny $15 n2 m1
+nz e89 i64 o19 a19 u7 $6 w4 y1
+nç a2
+nè v2
+ní $1
+nî m2
+o' s73 n16 e2
+o- o8 a8 d5 s3 u3 e2 b1 n1 p1 r1
+oa l31 d20 r12 c7 t5 s5 n3 p3 $1
+ob e115 l66 i42 b23 s23 $19 o17 j14 a12
+oc h336 e58 o40 a35 i23 k21 u21 r20 c8 t7
+od e174 $151 i132 s62 u52 d27 g27 z19 a16 j15 r14 l8 k7 t6 o5 y5 v4 h3 m3 b1 c1
+oe d597 k488 n425 t396 l323 r311 g288 i277 $220 s190 m181 p155 f128 v121 b37 z23 w19 a13 ï4 h4 ë1
+of $189 d184 f147 t70 e37 i25 o23 l13 w13 a11 z9 k3 v3 y3 p2 s1
+og e340 $216 i78 r71 s40 a36 t33 d23 g19 l15 o9 h7 m7 w6 n5 j4 v3 c2 p2 b1
+oh n25 o22 a18 $15 u3 i2
+oi t83 e80 $70 d30 s21 l16 r10 k3 b2 n1 w1
+oj e16 u7 a3 b3 $2 i1
+ok $203 e171 k127 t95 o31 a26 j26 i24 é13 s8 p7 y5 h5 b4 -2 d2 m1 u1
+ol $213 i178 g161 l144 e138 o104 k97 d72 a69 s49 u44 f37 t36 v21 w21 p21 h17 b16 m15 y8 z5 n4 r3 j2
+om $582 e484 m181 s149 p148 a139 t97 i65 g57 d55 o42 b41 h36 k27 v16 f14 r13 l11 w9 n5 z4 u3 c2 á2 j1
+on d1387 t741 $514 g506 e278 s215 i199 k176 n168 a137 b95 v89 c75 o66 l65 z64 m50 f31 w30 r26 h22 u18 y11 p11 j9 -5
+oo r1731 n447 f270 i257 s253 d252 t248 g238 p217 l191 m172 k163 $12 c10 b6 h1
+op e411 $406 g244 t199 p134 s89 l76 i52 a45 d40 z37 r35 h33 v32 u31 n29 m27 j26 b23 k19 w18 o13 c8 -2
+oq u2
+or d762 t441 $374 g344 e233 s213 i184 m182 z114 b107 l102 r90 n83 a77 k74 p55 v41 w37 o33 u24 f21 h20 j6 c6 y1
+os t265 $222 s58 l44 i42 e27 a23 k22 c19 h18 o18 d10 n10 p10 j8 m7 f6 w6 g5 é3 b3 y2 z1
+ot e299 $283 o135 s108 t65 i62 h45 a27 l25 v17 z16 m16 j16 d15 g13 -6 b4 r3 u3 w3 n1 y1
+ou d539 w449 $189 t134 r30 s29 n24 c24 v9 l6 p5 i4 a4 e3 g2 f1 z1
+ov e783 i44 a13 o8 $7 j4 s1
+ow n30 e18 b13 a11 $10 s7 l7 i5 o4
+ox $10 i5 f2 a1 y1
+oy a4 c3 e2 o2 $1 f1 h1 l1
+oz e109 i11 a8 o4 u3
+oë z5 n2 e2
+oï s9 d8 n3
+oö p2 n1
+p- m2 h1
+pa r283 n188 a173 s160 k90 p68 t64 $50 d37 u36 l36 g35 c26 e4 '2 b2 f2 o2
+pb e10 r7 o6 a3 l3 i2
+pc o8 $3 h2 a1 p1
+pd a39 r17 i2 o1
+pe n929 r524 l468 e118 c92 s51 $48 t42 d18 k13 u12 p10 g9 i8 a6 f4 m2 y1
+pf o2 f1 i1
+pg e228 a10 r6
+ph o29 a12 e6 i5 p2
+pi j172 e120 n112 t46 l45 g44 r42 s40 a34 o32 z22 k19 c12 ë6 d3 $2 '1 -1
+pj e95
+pk a16 l7 o6 n2 i1 r1
+pl a407 e162 o112 i78 u52
+pm e23 i6 a2 u2
+pn i14 e10 o4 a3 u2
+po r144 l107 t99 o95 e80 s77 p54 n33 k18 m13 g9 d8 ë7 $6 f6 c5 i2 v1
+pp e463 i61 a41 l23 o16 $7 r6 y5 s2 u2
+pr o513 e325 a214 i190 u35
+ps t61 $27 c23 y19 l15 e10 v3 k2 a2 f2 p2 b1 i1 n1 r1 s1 w1
+pt $264 e188 i53 o21 a10 r7 u5 s3 h1
+pu n63 t53 l52 b39 i20 u14 r11 s11 p5 a5 z5 w4 e2 g2 d2
+pv o17 a13 e6 u4 r3 l2
+pw a13 i8 e2
+py j4 $4 t2 '1 r1
+pz i18 e17 a8 o5
+pè r1
+pü k3
+qa t2
+qi $2
+qu e29 a21 i9 ê3 o1 é1
+r- p3 g1
+ra a782 n585 c260 t205 k174 g156 d131 p128 m123 f118 l109 s95 $92 r46 v45 b40 z35 i34 u25 ï13 h8 '7 o7 ë6 y4 ç2 j1 î1
+rb e185 i92 r89 a79 o73 l47 u7
+rc h33 o17 u15 e14 a11 i7 t5 r3 $3
+rd e1250 $1134 i225 a166 r108 o87 w55 t50 b36 u27 s26 d23 -18 v13 l8 j6 p5 z4 g4 c1 h1 n1
+re n1881 e511 s390 $375 k367 c331 i312 g249 d214 l164 a130 t91 v69 p68 u59 f46 m46 r45 ë10 z9 x5 b3 y3 w3 ï2 q2 o1 ü1
+rf e50 $47 d21 t17 i12 u11 g9 s8 o3 r3 a3 h2 l2
+rg e606 a128 i112 $111 d34 r34 t26 s15 u15 o10 w6 v5 b3 k3 l3 z2 p1
+rh a134 e134 o60 u40 i11
+ri j960 e609 n546 g227 s206 k183 c132 t120 a112 m70 l69 v64 $49 ë45 o44 f41 p25 d23 u22 z13 b12 è9 '3 h2 x1 y1
+rj a56 u3 e1 o1
+rk e357 $205 t140 o131 l68 i64 a46 r26 s25 n22 w15 u13 g7 p4 z4 k3 m3 h3 b2 d2 j1
+rl i331 o155 a145 e128 $4 d2 u2 â2
+rm e202 a171 $118 o110 i84 d23 u23 t18 s9 b3 l3 -1 h1 w1 z1
+rn a153 e80 i71 s34 $28 o19 u13 t6 w4 g2 -2 c2 p1 v1
+ro e626 o445 n398 u261 m235 k217 b174 t154 p136 l106 v80 g80 d77 f75 $50 c42 s37 z29 r27 j16 w8 ï8 a7 -5 i4 '3 x1
+rp e59 $49 l46 o16 r15 i11 u10 t8 a6 s6 j4 z2
+rr e131 i99 a76 o42 y26 u18 $2
+rs $804 t709 c239 e122 p115 o92 l69 i61 n23 u17 a8 j6 b5 r5 s5 v4 k4 z3 h3 w2 f1 m1
+rt $741 e388 i187 r161 a142 s106 j103 u80 o67 t18 h11 n11 d11 g10 z10 k9 w8 v7 p5 -5 b5 y3 m1
+ru i446 g180 s180 k135 c75 m51 p29 n22 z21 t19 r12 l11 a9 ï8 b8 w8 $6 u1
+rv e195 a162 o98 i30 l30 u27 r19
+rw e159 a120 i114 o61 t7
+rx $1
+ry $85 '10 o8 m5 z2 a2 c1 p1 v1
+rz a105 i105 e95 o80 w10 u3
+rè m5 c2
+rê p3
+rí a1
+rö n3 e3 d1
+s' j4 t4 e2
+s- a4 g3 d3 o2 e1 i1 r1 s1
+sa m131 p79 n72 t40 l38 $30 r30 u27 a24 d19 k18 g17 c16 f16 y13 s9 o7 b5 x4 i4 h3 '2 v2
+sb e45 a41 r22 l12 u12 i9 o7
+sc h2690 o59 u25 i24 r20 a19 e15 è5
+sd e57 $46 a41 i28 o17 r12 u2
+se n657 $430 r227 l221 e164 c42 i37 k33 s25 m25 t21 f21 u19 a9 p8 x6 v4 d4 q4 b3 j3 -2 o1 y1
+sf e23 o11 i5 u2 l1 r1
+sg e84 i18 a12 r8 o7
+sh i57 a44 e39 o28 $21 u15 t7 m2 -1 h1
+si e255 n163 t87 s81 g40 o36 c28 d26 m21 ë18 a12 l10 r9 $6 u5 k3 p2 b2 v2 è2 f1 x1
+sj e199 a15 o11 $7 t5 i5 u3 k2 c1
+sk i59 e56 u49 a45 o42 r14 l13 $9 y8 w8
+sl a513 i177 o160 e156 u77
+sm e135 a89 i36 o21 s13 u7 $6 -1
+sn e201 a90 o58 i33 u30
+so o87 n74 m61 l56 r45 f41 e38 c23 k14 $13 p10 u8 v8 w4 t4 d3 j3 a3 i3 s2
+sp e416 r386 i200 a168 o151 u43 l28 t7 $3
+sq u3
+sr e24 a7 i7 o3
+ss e548 i221 a98 c43 o29 t27 $17 p11 u5 y5 l5 v3 k1
+st e2251 $1216 a893 o592 r576 i541 u369 m64 b54 j53 t42 k34 c29 v28 g24 d22 z19 l18 s17 h16 -12 f11 w11 p8
+su e27 i26 l26 r24 p21 m21 c19 s19 g12 b7 n6 u5 a5 k4 z4 f2 ï2 $1 d1
+sv e65 o34 a11 r11 i10 l6
+sw e30 a23 i13 o6 r1
+sy m29 s23 c19 n7 r6 f2 d1
+sz i10 e5 a5 o3 c1 u1
+sé $3
+t' e1
+t- r13 a7 e6 s6 p6 b6 m4 v4 w4 n3 u2 j2 h2 t2 g1 i1 l1
+ta a558 n333 l331 t169 r114 p100 $95 d84 s71 i56 f56 c54 m51 k45 b38 g26 u23 x22 v6 h3 j1 y1
+tb a97 i39 r36 e31 o19 u9 l5
+tc a35 h18 o4 i4 $2 l1
+td a38 e33 o19 r14 u14 i6
+te n2635 r1973 $1778 l931 e383 k223 g176 i171 m159 s106 u87 v65 c37 d35 a25 t19 b13 x9 p8 w7 h5 f5 o5 -4 j3 q3
+tf e9 i4 l3 o2
+tg e260 a48 o8 r6 l2 i2
+th e162 o88 u71 a48 i27 $11 y3 r2 l1
+ti e971 g573 j377 s282 n248 o112 c85 l73 m62 v56 t53 k44 ë29 f21 $21 p18 a13 r7 b7 z5 -3 d1
+tj e587 a14 o1
+tk a49 e25 o24 i8 u6 l3 r3 w2
+tl e45 a33 o33 i13 u7 $3
+tm o70 a61 i27 e26 u8
+tn o17 e14 a10 i3
+to e444 m268 r193 n170 o150 p145 $132 f89 t78 k67 c61 l43 g35 u32 '30 i22 b15 v15 s12 -10 a8 w5 y5 d4 j2 h1 z1
+tp l21 a18 h5 u5 r4 o4 i2 $2
+tr o482 a425 e404 i186 u117 y9
+ts $414 t269 e164 l66 c56 p49 n33 j28 v23 a20 b20 g17 h12 u10 o10 k8 -6 i5 w5 z5 s4 m4 d3 r1
+tt e658 i116 a17 o15 $7 y7 r7 l5 h2 p2
+tu u177 i164 d146 r87 k67 s66 b38 e22 a17 g17 m16 n15 l11 t4 $2 o2 c2 w1 ï1
+tv a64 e36 o34 i22 -16 $15 l8 r7 '2
+tw e151 i131 o118 a63 $3 r1
+ty p26 $16 f6
+tz e60 i37 o25 a23 u3 h2 w1
+té $4
+u' s5
+u- b2
+ua r29 t23 $21 n13 l6 d6 y6 h2 c2 s2 '2 a1
+ub l69 e29 b23 i10 $9 a8 s5 u3 t2 j1 o1 r1
+uc h187 t53 e24 c19 i17 k11 l7 $5 s5 y4 j2 a2 o2 r1
+ud e449 $116 i75 t50 d17 s16 h9 g5 y4 o4 v3 w3 a3 b2 k2 m1 z1
+ue e35 l27 $19 n12 r8 s7 t3 ë3 c2 b2 u1 z1
+uf f56 o9 $8 t5 j2 l1
+ug e82 $75 g62 d48 k36 b14 t13 u13 s12 z9 a5 p4 i3 n3 w3 j2 h2
+uh $1 a1
+ui t983 s459 k217 d166 l155 g121 n100 z98 m82 v57 $33 p27 f16 e13 c12 a4 w3 r3 h3
+uj i4 a4
+uk $166 k147 t70 e48 j16 s15 w10 o6 a5 m3 g3 b3 i2 v2 z2 f1 r1 u1
+ul d184 l151 t74 p57 $57 a50 i40 e36 k21 g8 o7 s6 u5 b3 z2 h1 v1
+um $129 e65 m51 p15 o15 s11 b9 i7 a5 n4 l4 q2 u2 c1 d1 h1
+un t151 d128 i102 $87 s70 n68 c54 e15 a13 g9 k5 o4 u3 b1 h1 z1
+uo k2 l2 z2 r1
+up e27 p26 t18 $16 d15 s6 i6 l6 r3 -1 c1 o1 u1
+ur $370 e237 d162 k99 t99 g86 i84 s66 o61 a49 l38 f28 n25 r21 w20 u14 m12 z11 v10 p10 b5 h3 y2 -1 c1 j1
+us $369 t255 s150 e59 i42 h21 j21 c15 a14 l11 k11 r5 v4 g3 d3 b1 p1 w1
+ut e183 $129 o117 j44 t40 i34 s18 a14 u6 h6 r6 f2 l2 v2 k1 m1 w1
+uu r443 t29 g10 m6 s5 n3 l2 k1
+uv e24 r3 u2
+uw e361 $360 d156 s60 t52 i31 k16 g15 v13 b12 -11 a11 w7 p7 m6 j5 n3 l2 r2
+ux e10 $4 d2 u1
+uy a4
+uz i77 e64 z5 a5 u2 c1 o1
+ué b1
+uê t3
+uï n13 c2 s1 t1
+uü m2
+v' s2
+v- p7 k6 g3 n2 s2
+va n483 l292 a182 t83 r72 k70 d66 s66 c19 $10 g9 m4 j2 p2
+vd $2
+ve r4077 n983 e274 l213 $136 s49 i40 g34 c30 t23 u13 a11 m4 h4 z2 b1 w1
+vi n243 e158 s146 j105 g47 d35 t32 a22 r20 ë11 o10 c7 l7 v5 k5
+vj e4
+vk $2
+vl o108 i100 e75 a62 u45
+vn $2
+vo o611 l404 e371 n188 r136 g48 u43 c36 s12 $10 k2 d2 i1
+vr i284 o184 e144 a132 u19 $1
+vs $7 k1
+vu l73 i42 u32 r2 v2 z2
+vy $3
+vé -5 l3 z2 $2 b1 d1 p1 v1
+vó ó5
+w- z7 g3 a1
+wa a626 r223 t197 s193 n171 c159 m84 l77 k59 g45 p40 $13 d9 z8 f5 ï5 u4 h3 v2
+wb o13 a12
+wc $5 -2 '2
+wd $84 e69 a4 r1
+we r546 e525 l309 n271 g241 $181 t137 k69 z68 i68 d66 m61 s39 b18 v5 a2
+wg e6 r5 o4
+wh i6 a3 o2
+wi j438 n253 l211 s127 e100 t81 k53 c27 g21 f5 '2 m2 b1
+wj a5
+wk e13 $3 i1 l1 o1
+wl e5 $2 i1
+wm a6
+wn l15 $11 a3 s2 i1
+wo o413 n215 r183 l50 e46 u35 m15 g11 d4 w3
+wp o5 e2
+wr i12 e11 a8 o2
+ws $34 g13 t12 e5 b4 p2
+wt $44 j9 e6 o3
+wu s22 r9
+wv a7 l2 e1 i1 r1
+ww i4 e3 $2 w2
+wé l2
+x- v5 m2
+xa m25 c7 n5 a3 s3 v2
+xc u28 e3 l3 o2
+xd i2
+xe m12 $7 n5 c3 l2 -1 e1 r1
+xf o2
+xi c21 $11 m9 d5 b3 s3 '2 a2 o2 t2
+xo f4 t2 n1 p1
+xp e21 l16 o7 r5 a1
+xt r20 $5 e4 a1
+xu e1
+xx $2 x2
+xy $4 l2 c1
+y' s22 t1
+ya n23 $15 m5 '4 h3 r2 a1 z1
+yb e6 a5 o1 r1 u1
+yc h21 l13 o6 e3 k1
+yd r5 i2 g1 n1
+ye n10 r2
+yf o6 i3
+yg i3 l2 u2
+yh o1
+yi d5 b5 t2 n1 v1
+yj a5
+yk j1 o1
+yl a31 i10 e4 o4
+ym p19 b11 u7 f3 e3 l2 n2 $1 a1 m1 o1 t1
+yn i5 o5 a3 t3 $2 c1
+yo t13 r10 k9 g8 $7 u6 n5 '1
+yp t17 e17 o11 i8 r3 $2 f2 n1
+yr i8 $1 e1
+ys t37 i14 e14 k2 l2 $1 c1 h1 p1
+yt h6 e1
+yu k4 m3 s2
+yv i1
+yw e1 o1
+yy a1
+yz a2
+z' n8
+za a164 k121 l83 m78 g49 t48 n46 c31 $20 d11 r10 w4 b3 '3 ä1
+zb e4
+zc o1 z1
+ze n474 l325 $316 t179 g161 e110 k77 r77 i65 s45 v30 u12 m10 b7 d3 p2
+zh a2 e2 u2 o1
+zi e399 j290 n234 c165 g90 t89 l38 k24 r22 ë16 a8 $5 s4 -2 m2 f1
+zj a3 e2 i1
+zk a1
+zl y1
+zm u2
+zo n320 e198 u109 r98 $67 o65 c55 m46 v30 d25 a21 '16 w13 i12 l12 g8 j7 z3 t2 p1 ö1
+zt e3
+zu i76 l71 s67 u29 c23 r4 k2 o2 e2 $1
+zw a140 e140 i46 o23
+zy m1
+zz a19 e10 $4 m2 i1 l1
+zó $2
+zü r2
+án o2 $1
+ás $2
+át $1
+ân $2
+äk $1
+än i2
+ça o2 i2 í1
+èc h2
+èm e5
+èn e5
+èr e14
+èv e2
+èè $1
+é- l2 d1 s1
+éb e3
+éd e1
+éj à1
+él e3 $2
+ém o3
+én $38
+ép r1
+és $2
+év l1
+éz a2
+éé n26
+ên a5
+êp e3
+êt e3
+ëd i2
+ëe r10 l3 t2
+ëi n12 s2
+ël e27 $10 i1
+ën $97 t32 d3 i2 v2 e1
+ër e20 s19 $16 g4 f3 o3
+ës $2
+ët i1
+ëv a1 e1
+ëx c2 e2
+ëz i5
+ía $1
+ík $2
+îc h1
+îm e2
+ïc i2
+ïd e12
+ïe n8 f6 v2
+ïl l2
+ïm p3
+ïn t26 e23 v13 s8 d4 $3 f3 c2
+ïr r4 o4
+ïs t15 m8 o4 $3
+ït i4
+ïv i1
+óf $2
+ór $5
+óó r5
+öd e1
+öe r3
+öh n2
+ök u1
+ön t3 $1
+öp e2
+ör k2
+üb e6
+üh w3
+ük $3
+ül l2
+üm $2
+ün c4 i1
+üp d3 l2
+ür i2

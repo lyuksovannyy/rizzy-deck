@@ -11,3 +11,5 @@ testing = []
 
 [dependencies]
 deck-core = { path = "../deck-core" }
+unicode-normalization = "0.1"
+zeroize = "1"

@@ -1,0 +1,11 @@
+The tables de.txt, en.txt, nl.txt, ru.txt and uk.txt hold how often words and groups of three letters
+occur in the sentences of Tatoeba (https://tatoeba.org), counted by generate.py from the export that is
+named at the start of each file. They contain no sentences.
+
+The files in held-out/ are sentences of Tatoeba, unchanged except for the kind of apostrophe and
+repeated spaces. Each line has the number of the sentence, the name of its author and the text; the
+sentence itself is at https://tatoeba.org/sentences/show/{number}. They are used by the tests only and
+are not part of the program.
+
+Both are used under the Creative Commons Attribution 2.0 France licence (CC BY 2.0 FR):
+https://creativecommons.org/licenses/by/2.0/fr/
