@@ -12,6 +12,7 @@ use deck_core::flume::Receiver;
 use deck_core::fs::{FsError, load_json, save_json};
 use deck_core::paths::PathsError;
 use deck_core::prelude::{Paths, Shortcut};
+use deck_core::renamed;
 use deck_core::serde_json;
 use deck_core::shortcut::InvalidGlobalShortcut;
 use parking_lot::Mutex;
@@ -551,7 +552,7 @@ impl RadialStore {
     pub fn open(paths: &Paths) -> Result<Self, LibraryError> {
         let path = paths.data_subdir("radial")?.join("menus.json");
         let library = match load_json::<serde_json::Value>(&path) {
-            Ok(value) => {
+            Ok(mut value) => {
                 // Looked at first, because a newer format may not parse as this one.
                 let found = value.get("version").and_then(|version| version.as_u64());
                 if let Some(found) = found.filter(|found| *found > VERSION) {
@@ -559,6 +560,9 @@ impl RadialStore {
                 }
                 let mut library: RadialLibrary = load_json(&path)?;
                 library.repair();
+                if let Err(error) = renamed::update_commands(&path, &mut value) {
+                    log::warn!("radial menus keep the former ids of their commands: {error}");
+                }
                 library
             }
             Err(error) if error.is_not_found() => RadialLibrary::default(),
@@ -879,6 +883,30 @@ mod tests {
             assert!(RadialStore::open(&paths).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn former_ids_of_commands_leave_the_file() {
+        let (_directory, paths, store) = store();
+        let play = Invocation::with_args("soundboard.play", "Air horn");
+        store
+            .edit(|library| {
+                let menu = RadialMenu::new("Sounds");
+                let page = menu.initial_page.clone();
+                library.add_menu(menu)?;
+                library.add_item(&page, None, RadialItem::new("Horn", play))
+            })
+            .unwrap();
+        let new = std::fs::read_to_string(store.path()).unwrap();
+        let old = new.replace("soundboard.", "soundpad.");
+        assert_ne!(old, new);
+        std::fs::write(store.path(), old).unwrap();
+        let again = RadialStore::open(&paths).unwrap();
+        assert_eq!(again.snapshot(), store.snapshot());
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!text.contains("soundpad"), "{text}");
+        let again = RadialStore::open(&paths).unwrap();
+        assert_eq!(again.snapshot(), store.snapshot());
     }
 
     #[test]

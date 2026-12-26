@@ -4,8 +4,15 @@
 //! `soundboard`. Whatever reads a stored name passes it through [`current`], so that the rest of the
 //! program only knows the new ones. This is the one place that has the old name; what moves a file
 //! or a table takes it from [`SOUNDPAD`].
+//!
+//! Files are rewritten with the new names when the application starts or, at the latest, when they
+//! are saved next. The former ids still have to be understood for good: extensions of other people
+//! use them, the desktop knows shortcuts by them, and a file may come back from a backup.
 
+use crate::fs::{FsError, save_json};
+use serde_json::Value;
 use std::borrow::Cow;
+use std::path::Path;
 
 /// What the soundboard was called: its page, its section of the settings, its folder, and the first
 /// segment of its commands and mixer channels.
@@ -37,6 +44,48 @@ pub fn former(name: &str) -> Option<String> {
     replace(name, SOUNDBOARD, SOUNDPAD)
 }
 
+/// Gives the commands that a stored file runs the ids they have now, and saves the file if one had
+/// a former id. `content` is what was read from it. Nothing else in the file changes. If it cannot
+/// be saved it stays as it was, which is worth a log message and no more: the ids are also
+/// understood as they are read, and the next start tries again.
+///
+/// A command is the text at the key `command` of an object, as in an
+/// [`Invocation`](crate::command::Invocation). Its `args` belong to the command and stay.
+pub fn update_commands(path: &Path, content: &mut Value) -> Result<bool, FsError> {
+    let changed = replace_commands(content);
+    if changed {
+        save_json(path, content)?;
+    }
+    Ok(changed)
+}
+
+fn replace_commands(value: &mut Value) -> bool {
+    let mut changed = false;
+    match value {
+        Value::Array(list) => {
+            for value in list {
+                changed |= replace_commands(value);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match (key.as_str(), value) {
+                    ("args", _) => {}
+                    ("command", Value::String(id)) => {
+                        if let Cow::Owned(new) = current(id) {
+                            *id = new;
+                            changed = true;
+                        }
+                    }
+                    (_, value) => changed |= replace_commands(value),
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
 /// What the application calls something now that it has named itself, such as the channel
 /// "Soundboard (Stream)". A name that the user gave is returned as it is.
 pub fn current_title(title: &str) -> &str {
@@ -65,6 +114,31 @@ mod tests {
         assert_eq!(current_title("Soundpad (Stream)"), "Soundboard (Stream)");
         assert_eq!(current_title("My Soundpad"), "My Soundpad");
         assert_eq!(current_title("Desktop"), "Desktop");
+    }
+
+    #[test]
+    fn a_file_gets_the_new_ids_of_its_commands_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.json");
+        let mut content = serde_json::json!({
+            "from the future": [1.5],
+            "name": "soundpad.play",
+            "press": [{ "count": 2, "actions": [
+                { "command": "soundpad.play", "args": { "command": "soundpad.sh" } },
+                { "command": "recorder.toggle" }
+            ] }]
+        });
+        let mut expected = content.clone();
+        expected["press"][0]["actions"][0]["command"] = "soundboard.play".into();
+        assert!(update_commands(&path, &mut content).unwrap());
+        assert_eq!(content, expected);
+        let saved: Value = crate::fs::load_json(&path).unwrap();
+        assert_eq!(saved, expected);
+
+        // Nothing is written when there is nothing to change.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!update_commands(&path, &mut content).unwrap());
+        assert!(!path.exists());
     }
 
     #[test]

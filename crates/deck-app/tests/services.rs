@@ -570,6 +570,16 @@ fn everything_from_before_the_soundboard_had_its_name_still_works() {
         assert!(!text.to_lowercase().contains("soundpad"), "{file}: {text}");
         assert!(text.contains("soundboard"), "{file}: {text}");
     }
+    // Macros and menus have them since they were read.
+    let macros = std::fs::read_dir(data.join("macros")).unwrap();
+    let macros = macros.map(|entry| entry.unwrap().path());
+    let mut checked = 0;
+    for file in macros.chain([data.join("radial/menus.json")]) {
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("soundpad"), "{file:?}: {text}");
+        checked += usize::from(text.contains("soundboard."));
+    }
+    assert_eq!(checked, 2);
     assert!(!data.join("soundpad").exists());
     assert!(all.diagnostics.of(ServiceId::Soundboard).is_empty());
 }
