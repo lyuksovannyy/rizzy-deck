@@ -4,6 +4,7 @@
 //! holds the [`history`] and saves it. Everything else is a part of that:
 //!
 //! - [`content`]: the formats of something that was copied, and which of them are read
+//! - [`role`]: which formats are notes between programs, and not content
 //! - [`Kind`]: telling links, colors, images and files apart
 //! - [`history`]: entries, pins, tabs and limits
 //! - [`Search`]: finding entries as the user types
@@ -24,6 +25,7 @@ mod error;
 pub mod history;
 pub mod ignore;
 mod kind;
+pub mod role;
 mod search;
 mod store;
 mod transform;

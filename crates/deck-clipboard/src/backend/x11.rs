@@ -9,9 +9,11 @@
 
 use super::pipes::{self, Waker, Woken};
 use super::{Backend, Current, MAX_SAVED, Offer, PutId, Received, Selection, Sink, Unread};
-use crate::content::{Content, KDE_SECRET, is_transfer};
+use super::{is_content, offer_of};
+use crate::content::{Content, KDE_SECRET};
 use crate::error::{ClipboardError, Result};
 use crate::ignore::Focus;
+use crate::role::Role;
 use deck_core::platform::PlatformError;
 use flume::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
@@ -415,10 +417,7 @@ impl Backend for X11 {
     }
 
     fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
-        let mut content = content.offered();
-        if passing {
-            content.set(KDE_SECRET, *b"secret");
-        }
+        let content = offer_of(content, passing);
         let (done, set) = flume::bounded(1);
         self.puts
             .send((Arc::new(content), done))
@@ -434,7 +433,7 @@ impl Backend for X11 {
     fn current(&self) -> Result<Current> {
         if let Some(content) = self.shared.clipboard.lock().ours.clone() {
             let sensitive = content.get(KDE_SECRET).is_some();
-            let content = Content::clone(&content);
+            let content = Content::clone(&content).without_notes();
             return Ok(Current {
                 content,
                 sensitive,
@@ -457,7 +456,7 @@ impl Backend for X11 {
             current.unread.push("TARGETS".to_owned());
         }
         for (atom, name) in targets {
-            if is_transfer(&name) {
+            if !is_content(&name) {
                 continue;
             }
             let left = MAX_SAVED - current.content.size();
@@ -547,10 +546,11 @@ impl Watcher {
         let atom = self.client.selection(selection);
         let before = self.client.owner(atom)?;
         let targets = self.client.targets(atom, until)?;
-        let content = targets.iter().filter(|(_, name)| !is_transfer(name));
+        let is_said = |name: &str| Role::of(name) != Role::Bookkeeping;
+        let types = targets.iter().map(|(_, name)| name.clone());
         let offer = Offer {
             selection,
-            types: content.map(|(_, name)| name.clone()).collect(),
+            types: types.filter(|name| is_said(name)).collect(),
             sensitive: Client::is_sensitive(&targets),
             source,
         };
@@ -676,7 +676,7 @@ impl Owner {
         let reply = connection.get_selection_owner(clipboard).map_err(error)?;
         let is_owner = reply.reply().map_err(error)?.owner == self.client.window;
         if !content.is_empty() && !is_owner {
-            return Err(error("another program holds the clipboard"));
+            return Err(ClipboardError::NotTaken);
         }
         self.since = now;
         let mut shared = self.shared.clipboard.lock();

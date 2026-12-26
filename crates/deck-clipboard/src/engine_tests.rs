@@ -648,6 +648,55 @@ fn a_plain_copy_does_not_take_the_formatting_away() {
     assert_eq!(setup.engine.content(id).unwrap(), newer);
 }
 
+const REOFFER: &str = "application/x-kde-onlyReplaceEmpty";
+
+#[test]
+fn what_a_clipboard_manager_offers_again_is_no_copy() {
+    let setup = Setup::new(Config::default());
+    setup.copy("one");
+    setup.copy("two");
+    let (before, asked) = (setup.list(), setup.fake.asked().len());
+    for note in [REOFFER, "application/x-kde-syncselection"] {
+        // Something from the history, and something that was removed from it or never kept.
+        for text in ["one", "two", "gone"] {
+            setup.fake.copy(Content::text(text).with(note, *b"1"));
+        }
+    }
+    assert_eq!(setup.list(), before);
+    assert_eq!(setup.fake.asked().len(), asked, "it is not even read");
+    assert_eq!(setup.engine.status().skipped, None);
+}
+
+#[test]
+fn notes_are_neither_kept_nor_offered() {
+    let setup = Setup::new(Config::default());
+    setup.copy("text");
+    let id = setup.list()[0].id;
+    let noted = Content::text("text")
+        .with(REOFFER, *b"1")
+        .with("application/x-kde-source-id", *b":1.7")
+        .with("TIMESTAMP", *b"0000");
+    // From the user, from a file, or pinned while it is on the clipboard: the same entry.
+    assert_eq!(setup.engine.add(noted.clone(), None).unwrap(), id);
+    setup.fake.copy(noted.clone());
+    assert_eq!(setup.engine.capture().unwrap(), id);
+    assert_eq!(setup.texts(), ["text"]);
+    assert_eq!(setup.engine.content(id).unwrap(), Content::text("text"));
+
+    setup.fake.set(&noted, false).unwrap();
+    assert_eq!(setup.fake.paste(), Content::text("text"));
+    assert_eq!(setup.fake.current().unwrap().content, Content::text("text"));
+}
+
+#[test]
+fn a_secret_that_is_put_back_stays_one() {
+    let fake = Fake::new();
+    let secret = Content::text("x").with(content::KDE_SECRET, *b"secret");
+    fake.set(&secret, false).unwrap();
+    assert!(fake.puts()[0].passing);
+    assert!(fake.current().unwrap().sensitive);
+}
+
 /// Whether the text is in any file of the history.
 fn is_on_disk(dir: &Path, text: &str) -> bool {
     dir.read_dir().unwrap().flatten().any(|file| {

@@ -13,15 +13,18 @@
 
 use super::pipes::{self, Waker, Woken};
 use super::{Backend, Current, MAX_SAVED, Offer, PutId, Received, Selection, Sink, Unread};
-use crate::content::{Content, KDE_SECRET, is_transfer};
+use super::{is_content, offer_of};
+use crate::content::{Content, KDE_SECRET};
 use crate::error::{ClipboardError, Result};
 use crate::ignore::Focus;
+use crate::role::OURS;
 use deck_core::platform::PlatformError;
 use flume::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{BindError, GlobalList, GlobalListContents, registry_queue_init};
@@ -32,9 +35,9 @@ use wayland_client::{
 use wayland_protocols::ext::data_control::v1::client as ext;
 use wayland_protocols_wlr::data_control::v1::client as wlr;
 
-/// A type that nobody asks for. It tells that the clipboard has something of this process, whose
-/// number is in its name.
-const OURS: &str = "application/x-rizzy-deck-clipboard-";
+/// Counts what this process put on the clipboard, over all connections: one that is opened after
+/// another was lost may still see what that one put there.
+static PUTS: AtomicU64 = AtomicU64::new(0);
 
 /// How long an application may take to hand over everything that was asked for.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,6 +46,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const QUICK_READ_TIMEOUT: Duration = Duration::from_millis(500);
 /// The same for all types together.
 const CURRENT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long the compositor may take to announce what was put on the clipboard here, or to refuse it.
+/// It does either in a millisecond unless the computer is very busy.
+const TAKE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The primary selection changes with every letter while text is being selected. It is read when it
 /// has been the same for this long.
@@ -59,7 +66,8 @@ type Served = Arc<Content>;
 #[derive(Default)]
 struct Shared {
     clipboard: Mutex<Clipboard>,
-    read: Condvar,
+    /// What was put there was read, announced, refused or replaced.
+    news: Condvar,
 }
 
 struct Clipboard {
@@ -69,6 +77,10 @@ struct Clipboard {
     ours: Option<(ObjectId, Served)>,
     /// Which one that is.
     put: PutId,
+    /// The last one that the compositor announced as the content of the clipboard.
+    taken: PutId,
+    /// The last one that it cancelled without that.
+    refused: PutId,
     /// When an application last read it.
     read_at: Option<Instant>,
 }
@@ -79,6 +91,8 @@ impl Default for Clipboard {
             offers: [None, None],
             ours: None,
             put: PutId(0),
+            taken: PutId(0),
+            refused: PutId(0),
             read_at: None,
         }
     }
@@ -143,6 +157,13 @@ impl Announced {
         })
     }
 
+    /// Which put of this process it is, if it is one.
+    fn own_put(&self) -> Option<PutId> {
+        let own = own_prefix();
+        let mut names = self.types.iter().filter_map(|mime| mime.strip_prefix(&own));
+        names.find_map(|number| number.parse().ok()).map(PutId)
+    }
+
     fn is_sensitive(&self) -> bool {
         self.types.iter().any(|mime| mime == KDE_SECRET)
     }
@@ -197,19 +218,25 @@ impl State {
                 .map(|sink| sink.focus())
                 .unwrap_or_default(),
         });
-        self.shared.clipboard.lock().offers[selection.index()] = announced.clone();
-        let is_ours = |announced: &Announced| {
-            let mine = own_type();
-            announced.types.contains(&mine)
-        };
+        let put = announced.as_ref().and_then(Announced::own_put);
+        {
+            let mut clipboard = self.shared.clipboard.lock();
+            clipboard.offers[selection.index()] = announced.clone();
+            if let Some(put) = put
+                && selection == Selection::Clipboard
+            {
+                clipboard.taken = put;
+                self.shared.news.notify_all();
+            }
+        }
         // The reader has to know that the last one is gone, whoever replaced it.
-        let _ = (self.reader).send((selection, announced.filter(|offer| !is_ours(offer))));
+        let _ = (self.reader).send((selection, announced.filter(|_| put.is_none())));
     }
 
     fn send(&mut self, content: &Served, mime: &str, fd: OwnedFd) {
         if mime != KDE_SECRET {
             self.shared.clipboard.lock().read_at = Some(Instant::now());
-            self.shared.read.notify_all();
+            self.shared.news.notify_all();
         }
         let Some(data) = content.get(mime).cloned() else {
             return;
@@ -230,13 +257,17 @@ impl State {
         let mut clipboard = self.shared.clipboard.lock();
         if clipboard.ours.as_ref().is_some_and(|(id, _)| id == source) {
             clipboard.ours = None;
-            self.shared.read.notify_all();
+            if clipboard.taken != clipboard.put {
+                clipboard.refused = clipboard.put;
+            }
+            self.shared.news.notify_all();
         }
     }
 }
 
-fn own_type() -> String {
-    format!("{OURS}{}", std::process::id())
+/// In front of the number of a put, in a type that tells what this process put there.
+fn own_prefix() -> String {
+    format!("{OURS}{}-", std::process::id())
 }
 
 /// The two protocols are the same but for the names.
@@ -367,7 +398,7 @@ fn bind(globals: &GlobalList, qh: &QueueHandle<State>) -> Result<(Device, &'stat
 
 /// What the callers want from the thread at the compositor.
 enum Order {
-    Set(Served, Sender<PutId>),
+    Set(Content, Sender<PutId>),
     Watch(Arc<dyn Sink>),
     Stop,
 }
@@ -428,6 +459,40 @@ impl Wayland {
         })
     }
 
+    /// Puts exactly these formats there, and waits until the compositor has taken or refused them.
+    ///
+    /// Setting a selection has no answer. A compositor that takes it announces it to every client,
+    /// the one that set it included. One that does not cancels the source, or says nothing.
+    fn offer(&self, content: Content) -> Result<PutId> {
+        let is_empty = content.is_empty();
+        let (done, set) = flume::bounded(1);
+        self.order(Order::Set(content, done))?;
+        let put = set
+            .recv_timeout(QUICK_READ_TIMEOUT * 4)
+            .map_err(|_| ClipboardError::Service("the Wayland compositor did not answer".into()))?;
+        // An empty clipboard cannot be told from one that was empty before.
+        if is_empty {
+            return Ok(put);
+        }
+        let mut clipboard = self.shared.clipboard.lock();
+        let is_open =
+            |clipboard: &mut Clipboard| clipboard.taken.0 < put.0 && clipboard.refused.0 < put.0;
+        let until = Instant::now() + TAKE_TIMEOUT;
+        (self.shared.news).wait_while_until(&mut clipboard, is_open, until);
+        // It may have been replaced since, which is a copy like any other.
+        if clipboard.refused != put && clipboard.taken.0 >= put.0 {
+            return Ok(put);
+        }
+        log::debug!(
+            "the compositor {} what was put on the clipboard",
+            match clipboard.refused == put {
+                true => "refused",
+                false => "did not announce",
+            }
+        );
+        Err(ClipboardError::NotTaken)
+    }
+
     fn order(&self, order: Order) -> Result<()> {
         self.orders
             .send(order)
@@ -451,17 +516,7 @@ impl Backend for Wayland {
     }
 
     fn set(&self, content: &Content, passing: bool) -> Result<PutId> {
-        let mut content = content.offered();
-        if passing {
-            content.set(KDE_SECRET, *b"secret");
-        }
-        if !content.is_empty() {
-            content.set(own_type(), *b"");
-        }
-        let (done, set) = flume::bounded(1);
-        self.order(Order::Set(Arc::new(content), done))?;
-        set.recv_timeout(QUICK_READ_TIMEOUT * 4)
-            .map_err(|_| ClipboardError::Service("the Wayland compositor did not answer".into()))
+        self.offer(offer_of(content, passing))
     }
 
     fn current(&self) -> Result<Current> {
@@ -471,9 +526,8 @@ impl Backend for Wayland {
             (ours, clipboard.offers[0].clone())
         };
         if let Some(content) = ours {
-            let mut content = Content::clone(&content);
-            content.remove(&own_type());
             let sensitive = content.get(KDE_SECRET).is_some();
+            let content = Content::clone(&content).without_notes();
             return Ok(Current {
                 content,
                 sensitive,
@@ -488,7 +542,7 @@ impl Backend for Wayland {
             ..Current::default()
         };
         let end = Instant::now() + CURRENT_TIMEOUT;
-        for mime in offer.types.iter().filter(|mime| !is_transfer(mime)) {
+        for mime in offer.types.iter().filter(|mime| is_content(mime)) {
             let left = MAX_SAVED - current.content.size();
             let until = end.min(Instant::now() + QUICK_READ_TIMEOUT);
             match offer.read(&self.connection, mime, left, until) {
@@ -510,7 +564,7 @@ impl Backend for Wayland {
         let not_read = |clipboard: &mut Clipboard| {
             clipboard.ours.is_some() && clipboard.read_at.is_none_or(|at| at < since)
         };
-        (self.shared.read).wait_while_until(&mut clipboard, not_read, until);
+        (self.shared.news).wait_while_until(&mut clipboard, not_read, until);
         clipboard.read_at.is_some_and(|at| at >= since)
     }
 
@@ -603,7 +657,12 @@ impl Compositor {
         }
     }
 
-    fn set(&mut self, content: Served) -> PutId {
+    fn set(&mut self, mut content: Content) -> PutId {
+        let put = PutId(PUTS.fetch_add(1, Ordering::Relaxed) + 1);
+        if !content.is_empty() {
+            content.set(format!("{}{}", own_prefix(), put.0), *b"");
+        }
+        let content = Arc::new(content);
         let qh = self.queue.handle();
         let types = content.formats().iter().map(|format| format.mime.clone());
         // The source that was there is cancelled after this one is on the clipboard.
@@ -630,8 +689,8 @@ impl Compositor {
         let mut clipboard = self.state.shared.clipboard.lock();
         clipboard.ours = id.map(|id| (id, content));
         clipboard.read_at = None;
-        clipboard.put.0 += 1;
-        clipboard.put
+        clipboard.put = put;
+        put
     }
 }
 
@@ -698,5 +757,63 @@ impl Reader {
         if self.is_current(selection, announced) {
             self.sink.received(&offer, received);
         }
+    }
+}
+
+/// These need a KWin of their own: `scripts/clipboard-session.sh` starts one without a screen, and
+/// sets the variable without which they refuse to run. They replace what is on the clipboard.
+///
+/// `cargo test -p deck-clipboard --no-run`, then
+/// `scripts/clipboard-session.sh <the test binary> --ignored --test-threads=1 private_session`
+#[cfg(test)]
+mod private_session {
+    use super::*;
+
+    fn open() -> Wayland {
+        let is_private = std::env::var_os("RIZZY_DECK_CLIPBOARD_TEST").is_some_and(|on| on == "1");
+        assert!(
+            is_private,
+            "this replaces the clipboard; use scripts/clipboard-session.sh"
+        );
+        Wayland::open().unwrap()
+    }
+
+    fn reoffer(text: &str) -> Content {
+        Content::text(text).with("application/x-kde-onlyReplaceEmpty", *b"1")
+    }
+
+    fn text_on(clipboard: &Wayland) -> Option<String> {
+        clipboard.current().unwrap().content.plain_text()
+    }
+
+    #[test]
+    #[ignore = "replaces the clipboard: run it with scripts/clipboard-session.sh"]
+    fn an_offer_for_an_empty_clipboard_is_refused_while_there_is_a_selection() {
+        let (owner, other) = (open(), open());
+        let put = owner.set(&Content::text("there"), false).unwrap();
+        // With the note, exactly as it was read: this is what lost the clipboard.
+        let refused = other.offer(reoffer("saved"));
+        assert!(matches!(refused, Err(ClipboardError::NotTaken)));
+        assert!(owner.has(put));
+        assert_eq!(text_on(&other).as_deref(), Some("there"));
+        // The way that content is put back.
+        let back = other.set(&reoffer("saved"), false).unwrap();
+        assert!(other.has(back) && !owner.has(put));
+        assert_eq!(text_on(&owner).as_deref(), Some("saved"));
+        let formats = owner.current().unwrap().content;
+        assert_eq!(formats, Content::text("saved").offered());
+    }
+
+    #[test]
+    #[ignore = "replaces the clipboard: run it with scripts/clipboard-session.sh"]
+    fn the_program_that_pasted_cannot_offer_it_either() {
+        let clipboard = open();
+        clipboard.set(&Content::text("passing"), true).unwrap();
+        let refused = clipboard.offer(reoffer("saved"));
+        assert!(matches!(refused, Err(ClipboardError::NotTaken)));
+        clipboard.set(&Content::text("passing"), true).unwrap();
+        let back = clipboard.set(&reoffer("saved"), false).unwrap();
+        assert!(clipboard.has(back));
+        assert_eq!(text_on(&open()).as_deref(), Some("saved"));
     }
 }

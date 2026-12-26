@@ -100,7 +100,8 @@ pub trait Sink: Send + Sync {
 /// What is on the clipboard now, with all its formats.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Current {
-    /// The formats, in the application's own spelling.
+    /// The formats, in the application's own spelling, without the ones that are not
+    /// [content](crate::role::Role).
     pub content: Content,
     /// The application marked it as a secret.
     pub sensitive: bool,
@@ -141,7 +142,13 @@ pub trait Backend: Send + Sync {
 
     /// Puts content on the clipboard. It stays until something else is copied or the backend is
     /// stopped. Content that is `passing`, because it is about to be replaced again, is marked so
-    /// that clipboard managers do not keep it.
+    /// that clipboard managers do not keep it. Content that has [`KDE_SECRET`] is marked, too.
+    /// Other notes in it are not offered; see [`Role`](crate::role::Role).
+    ///
+    /// Returns when the content is there. If the system drops it, that is
+    /// [`ClipboardError::NotTaken`], and the clipboard may have anything then, also nothing.
+    ///
+    /// [`KDE_SECRET`]: crate::content::KDE_SECRET
     fn set(&self, content: &Content, passing: bool) -> Result<PutId>;
 
     /// Reads what is on the clipboard.
@@ -206,6 +213,23 @@ fn open_linux() -> Result<Box<dyn Backend>> {
         "neither WAYLAND_DISPLAY nor DISPLAY is set, so there is no desktop session",
     )
     .into())
+}
+
+/// The formats to offer on Linux, with the mark of a secret if it is one or is `passing`.
+#[cfg(target_os = "linux")]
+fn offer_of(content: &Content, passing: bool) -> Content {
+    use crate::content::KDE_SECRET;
+    let mut offered = content.offered();
+    if passing || content.get(KDE_SECRET).is_some() {
+        offered.set(KDE_SECRET, *b"secret");
+    }
+    offered
+}
+
+/// What was read of the clipboard is all of it but the notes.
+#[cfg(target_os = "linux")]
+fn is_content(name: &str) -> bool {
+    crate::role::Role::of(name) == crate::role::Role::Content
 }
 
 impl From<Unread> for Skipped {
