@@ -8,15 +8,15 @@ use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SERVICE: &str = "Sway or i3";
 const MAGIC: &[u8; 6] = b"i3-ipc";
-const SUBSCRIBE: u32 = 2;
+pub(crate) const SUBSCRIBE: u32 = 2;
 const GET_TREE: u32 = 4;
 /// Set in the types of events.
-const EVENT: u32 = 1 << 31;
+pub(crate) const EVENT: u32 = 1 << 31;
 /// Longer messages mean that something is broken.
 const MAX_MESSAGE: u32 = 256 * 1024 * 1024;
 
@@ -76,13 +76,8 @@ impl I3Watcher {
 
     /// Every container there is, as JSON.
     fn tree(&self) -> Result<Vec<u8>> {
-        let mut socket = self.connect()?;
-        let (_, tree) = socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .and_then(|()| send(&mut socket, GET_TREE, b""))
-            .and_then(|()| receive(&mut socket))
-            .map_err(|error| InputError::os("asking Sway or i3 for its windows", error))?;
-        Ok(tree)
+        request(&self.socket, GET_TREE, b"")
+            .map_err(|error| InputError::os("asking Sway or i3 for its windows", error))
     }
 }
 
@@ -147,7 +142,15 @@ impl WindowWatcher for I3Watcher {
     }
 }
 
-fn send(socket: &mut impl Write, kind: u32, payload: &[u8]) -> std::io::Result<()> {
+/// Asks one question on a connection of its own.
+pub(crate) fn request(socket: &Path, kind: u32, payload: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut socket = UnixStream::connect(socket)?;
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    send(&mut socket, kind, payload)?;
+    Ok(receive(&mut socket)?.1)
+}
+
+pub(crate) fn send(socket: &mut impl Write, kind: u32, payload: &[u8]) -> std::io::Result<()> {
     let mut message = MAGIC.to_vec();
     message.extend((payload.len() as u32).to_ne_bytes());
     message.extend(kind.to_ne_bytes());
@@ -155,7 +158,7 @@ fn send(socket: &mut impl Write, kind: u32, payload: &[u8]) -> std::io::Result<(
     socket.write_all(&message)
 }
 
-fn receive(socket: &mut impl Read) -> std::io::Result<(u32, Vec<u8>)> {
+pub(crate) fn receive(socket: &mut impl Read) -> std::io::Result<(u32, Vec<u8>)> {
     let mut magic = [0; 6];
     let mut length = [0; 4];
     let mut kind = [0; 4];

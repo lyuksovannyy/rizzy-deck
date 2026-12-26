@@ -2,7 +2,7 @@
 
 mod gnome;
 mod hyprland;
-mod i3;
+pub(crate) mod i3;
 mod kde;
 
 pub(crate) use hyprland::pointer as hyprland_pointer;

@@ -41,7 +41,8 @@
 //! # Keyboard layouts
 //!
 //! [`layouts::open`] returns a [`LayoutBackend`], which lists the keyboard layouts that are set up,
-//! with what their keys give, tells the active one and switches. No system has one yet.
+//! with what their keys give, tells the active one and switches. See [`layouts`] for what each system
+//! can do.
 //!
 //! # Platforms
 //!

@@ -64,13 +64,14 @@ impl HyprlandWatcher {
         Ok(watcher)
     }
 
-    fn connect(&self, socket: &str) -> Result<UnixStream> {
+    pub(crate) fn connect(&self, socket: &str) -> Result<UnixStream> {
         let path = self.directory.join(socket);
         UnixStream::connect(&path)
             .map_err(|error| InputError::os(format!("connecting to {}", path.display()), error))
     }
 
-    fn ask(&self, question: &str) -> Result<String> {
+    /// The answer to one question, or to one command.
+    pub(crate) fn ask(&self, question: &str) -> Result<String> {
         let mut socket = self.connect(".socket.sock")?;
         let mut answer = String::new();
         socket
