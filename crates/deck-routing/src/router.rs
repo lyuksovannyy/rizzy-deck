@@ -463,6 +463,12 @@ impl Router {
         self.inner.mute_user(muted)
     }
 
+    /// Ends the mute of the deck's microphone, for [`MicrophoneMute::blocks_sounds`]. While it is the
+    /// microphone of the system, that unmutes the user; otherwise the real microphone stays as it is.
+    pub fn unmute_sounds(&self) -> Result<()> {
+        self.inner.unmute_sounds()
+    }
+
     /// The virtual devices that exist.
     pub fn devices(&self) -> BTreeMap<DeckDevice, VirtualDevice> {
         self.inner.state.lock().devices.clone()

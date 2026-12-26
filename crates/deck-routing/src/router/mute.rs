@@ -88,6 +88,12 @@ impl Inner {
             && state.devices.contains_key(&DeckDevice::Microphone)
     }
 
+    /// Whether a mute of the application is on the real microphone alone, because the deck's would
+    /// silence the sounds as well.
+    pub(super) fn mutes_apart(&self, config: &RoutingConfig, state: &State) -> bool {
+        config.sounds_while_muted && !self.lets_sounds_through(config, state)
+    }
+
     fn microphone_mute(
         &self,
         graph: &Graph,
@@ -107,7 +113,7 @@ impl Inner {
         let real = real.and_then(|id| graph.node(id)).is_some_and(is_muted);
         let passes = self.lets_sounds_through(config, state) && !state.failed.contains_key(KEY);
         MicrophoneMute {
-            is_muted: ours || real,
+            is_muted: ours || real || state.takeover.is_silenced(),
             blocks_sounds: ours && !passes,
         }
     }
@@ -223,32 +229,73 @@ impl Inner {
     /// See [`Router::mute_microphone`](super::Router::mute_microphone).
     pub(super) fn mute_user(&self, muted: Option<bool>) -> Result<bool> {
         let default = MicControl::new(self.backend.as_ref());
-        let sides = {
+        let (ours, real, is_silenced) = {
             let config = self.config.lock().clone();
             let state = self.state.lock();
             let graph = self.backend.graph();
-            let is_apart = config.sounds_while_muted && !self.lets_sounds_through(&config, &state);
             let direction = Direction::Recording;
             let ours = resolve(&graph, &config, &state, &DeviceRef::Microphone, direction);
-            let real = self.inherited_node(&graph, &config, &state).flatten();
-            ours.zip(real).filter(|_| is_apart)
+            let real = self.inherited_node(&graph, &config, &state);
+            let real = real.filter(|_| self.mutes_apart(&config, &state));
+            (ours, real, state.takeover.is_silenced())
         };
-        let Some((ours, real)) = sides else {
-            return match muted {
-                Some(muted) => default.set_muted(muted).map(|()| muted),
-                None => default.toggle(),
-            };
+        let ours = ours.map(|ours| default.with_device(ours));
+        let is_ours_muted = match &ours {
+            Some(ours) => ours.is_muted()?,
+            None => false,
         };
-        let (ours, real) = (default.with_device(ours), default.with_device(real));
-        let is_silent = ours.is_muted()?;
-        let muted = match muted {
-            Some(muted) => muted,
-            None => !(is_silent || real.is_muted()?),
+        let is_apart = real.is_some();
+        // Whom it is for: the real microphone, unless that is unplugged, or the default one.
+        let target = match real {
+            Some(real) => real.map(|real| default.with_device(real)),
+            None => Some(default),
         };
-        real.set_muted(muted)?;
-        if !muted && is_silent {
-            ours.set_muted(false)?;
+        let muted = match (muted, &target) {
+            (Some(muted), _) => muted,
+            (None, _) if is_silenced || is_apart && is_ours_muted => false,
+            (None, Some(target)) => !target.is_muted()?,
+            (None, None) => true,
+        };
+        let silence = |muted| self.state.lock().takeover.silence(muted);
+        if !muted {
+            // Before the devices, which would be muted again otherwise.
+            silence(false);
         }
+        if let Some(target) = &target {
+            target.set_muted(muted)?;
+        }
+        if muted && is_apart {
+            silence(true);
+        }
+        // The voice would stay out of it, or everything if it is not the default one now.
+        if let Some(ours) = ours.filter(|_| !muted && is_ours_muted) {
+            let ours_id = ours.node()?.id;
+            let target = target.map(|target| target.node()).transpose()?;
+            if target.is_none_or(|target| target.id != ours_id) {
+                ours.set_muted(false)?;
+            }
+        }
+        self.wake();
         Ok(muted)
+    }
+
+    /// See [`Router::unmute_sounds`](super::Router::unmute_sounds).
+    pub(super) fn unmute_sounds(&self) -> Result<()> {
+        let ours = {
+            let config = self.config.lock().clone();
+            let state = self.state.lock();
+            let graph = self.backend.graph();
+            let stands_for_real = self.inherited_node(&graph, &config, &state).is_some();
+            let direction = Direction::Recording;
+            let ours = resolve(&graph, &config, &state, &DeviceRef::Microphone, direction);
+            ours.filter(|_| !stands_for_real)
+        };
+        match ours {
+            Some(ours) => {
+                let control = MicControl::new(self.backend.as_ref());
+                control.with_device(ours).set_muted(false)
+            }
+            None => self.mute_user(Some(false)).map(|_| ()),
+        }
     }
 }

@@ -450,10 +450,18 @@ impl Section for RoutingConfig {
                 "sounds_while_muted",
                 "Sounds and routes stay on when the microphone is muted",
             )
-            .with_description(
-                "Muting your microphone in the system mutes only your voice. Off silences sounds and \
-                 routes with it. The mute button of a call always silences everything.",
-            )
+            .with_description(match cfg!(target_os = "linux") {
+                true => {
+                    "Muting your microphone in the system mutes only your voice. Off silences sounds \
+                     and routes with it. The mute button of a call always silences everything."
+                }
+                // A driver's device is silent while it is muted.
+                false => {
+                    "The microphone mute of Rizzy Deck mutes only your voice. Off silences sounds and \
+                     routes with it. Muting the virtual microphone in the system, or yourself in a \
+                     call, always silences everything."
+                }
+            })
             .with_keywords(["mute", "soundboard", "pads", "call", "push to talk", "audio links"]),
             new("stream_endpoint", "Stream device", SettingKind::Text)
                 .with_description("An existing output to use as the stream output."),

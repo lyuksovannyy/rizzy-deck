@@ -265,3 +265,165 @@ fn routes_go_on_while_the_user_is_muted() {
             .all(|name| test.passes(name).is_none())
     });
 }
+
+/// Longer than an answer to a mute of the router takes.
+fn wait_for_answers() {
+    std::thread::sleep(Duration::from_millis(2_100));
+}
+
+/// A cable is unplugged, a headset connects again, or the session manager makes its devices anew. The
+/// device starts unmuted, and nobody has asked for that.
+#[test]
+fn a_microphone_that_comes_back_does_not_unmute_the_user() {
+    for (can_pass, follow) in [(true, true), (true, false), (false, true), (false, false)] {
+        let config = RoutingConfig {
+            follow_system_microphone: follow,
+            ..RoutingConfig::default()
+        };
+        let test = Test::with(can_pass, config);
+        assert_eq!(test.router.mute_microphone(None), Ok(true));
+        eventually(|| test.is_muted("mic") && test.user() == (true, false));
+        test.settle();
+        wait_for_answers();
+        let events = test.router.subscribe();
+        for stays_away in [true, false] {
+            test.fake.change(|g| {
+                let id = g.node_by_name("mic").unwrap().id;
+                remove_node(g, id);
+            });
+            if stays_away {
+                test.settle();
+                assert_eq!(test.user(), (true, false));
+            }
+            test.fake.add("mic", NodeClass::Source);
+            eventually(|| test.is_muted("mic"));
+            test.settle();
+            assert_eq!(test.is_muted(OURS), can_pass);
+            assert_eq!(test.user(), (true, false));
+        }
+        // The session manager remembers something else, and says so a moment later.
+        test.mute("mic", false);
+        test.settle();
+        assert_eq!(test.user(), (true, false));
+        let is_told = |event| matches!(event, RouterEvent::MicrophoneMute(_));
+        assert!(!events.try_iter().any(is_told), "not even for a moment");
+
+        assert_eq!(test.router.mute_microphone(None), Ok(false));
+        eventually(|| test.user() == (false, false));
+        test.settle();
+        assert!(!test.is_muted("mic") && !test.is_muted(OURS));
+    }
+}
+
+#[test]
+fn a_mute_can_be_ended_while_the_microphone_is_away() {
+    for can_pass in [true, false] {
+        let test = Test::with(can_pass, RoutingConfig::default());
+        assert_eq!(test.router.mute_microphone(Some(true)), Ok(true));
+        eventually(|| test.is_muted("mic") && test.user() == (true, false));
+        test.fake.change(|g| {
+            let id = g.node_by_name("mic").unwrap().id;
+            remove_node(g, id);
+        });
+        test.settle();
+        match can_pass {
+            // By the desktop.
+            true => test.mute(OURS, false),
+            false => assert_eq!(test.router.mute_microphone(None), Ok(false)),
+        }
+        eventually(|| test.user() == (false, false));
+        test.fake.add("mic", NodeClass::Source);
+        test.settle();
+        assert!(!test.is_muted("mic") && !test.is_muted(OURS));
+        assert_eq!(test.user(), (false, false));
+    }
+}
+
+/// Where only the real microphone is muted, the mute goes with the user and not with the device.
+#[test]
+fn a_mute_goes_over_to_another_microphone() {
+    let test = Test::with(false, RoutingConfig::default());
+    test.fake.add("webcam", NodeClass::Source);
+    assert_eq!(test.router.mute_microphone(None), Ok(true));
+    eventually(|| test.is_muted("mic") && test.user() == (true, false));
+    let events = test.router.subscribe();
+    let choose = |name: &str| {
+        let backend: &dyn RoutingBackend = test.fake.as_ref();
+        backend
+            .set_default(Direction::Recording, Some(name))
+            .unwrap();
+        let inherited = || test.router.system_microphone().inherited;
+        eventually(|| inherited().is_some_and(|it| it.name == name && it.is_muted));
+    };
+    choose("webcam");
+    test.settle();
+    // It is gone, and another one takes its place.
+    test.fake.change(|g| {
+        let id = g.node_by_name("webcam").unwrap().id;
+        remove_node(g, id);
+    });
+    test.mute("mic", false);
+    eventually(|| test.is_muted("mic"));
+    test.settle();
+    assert_eq!(test.user(), (true, false));
+    assert!(!test.is_muted(OURS), "sounds go through it");
+    let is_told = |event| matches!(event, RouterEvent::MicrophoneMute(_));
+    assert!(!events.try_iter().any(is_told), "not even for a moment");
+    assert_eq!(test.router.mute_microphone(None), Ok(false));
+    eventually(|| !test.is_muted("mic") && test.user() == (false, false));
+}
+
+/// The application starts, or takes the microphone over again, while the user is muted.
+#[test]
+fn a_cable_stays_open_when_the_microphone_was_muted_before() {
+    let fake = Fake::new();
+    let id = fake.live.get().node_by_name("mic").unwrap().id;
+    fake.set_mute(id, true).unwrap();
+    let router = start(&fake, RoutingConfig::default());
+    let test = Test { fake, router };
+    test.settle();
+    let is_right = || test.is_muted("mic") && !test.is_muted(OURS) && test.user() == (true, false);
+    eventually(is_right);
+    for takes in [false, true] {
+        reconfigure(&test.router, |config| config.system_microphone = takes);
+        test.settle();
+    }
+    eventually(is_right);
+    // Without the option a mute is for everything, also when that changes meanwhile.
+    reconfigure(&test.router, |config| config.sounds_while_muted = false);
+    eventually(|| test.are_muted(&[OURS, "mic"]) && test.user() == (true, true));
+    assert_eq!(test.router.mute_microphone(None), Ok(false));
+    eventually(|| test.user() == (false, false) && !test.is_muted("mic"));
+}
+
+/// The deck's microphone may be muted without being the one of the system.
+#[test]
+fn the_deck_s_microphone_is_unmuted_by_itself_when_it_stands_for_no_other() {
+    for (can_pass, sounds_while_muted) in [(true, true), (true, false), (false, true)] {
+        let fake = Fake::with(Capabilities {
+            sounds_through_mute: can_pass,
+            ..Fake::new().capabilities.clone()
+        });
+        let config = RoutingConfig {
+            system_microphone: false,
+            sounds_while_muted,
+            ..RoutingConfig::default()
+        };
+        let router = start(&fake, config);
+        let test = Test { fake, router };
+        let blocks = !(can_pass && sounds_while_muted);
+        test.mute("mic", true);
+        test.mute(OURS, true);
+        eventually(|| test.user() == (true, blocks));
+        test.router.unmute_sounds().unwrap();
+        eventually(|| test.user() == (false, false));
+        assert!(!test.is_muted(OURS) && test.is_muted("mic"), "nobody asked");
+
+        // To unmute the user, neither may be muted.
+        test.mute(OURS, true);
+        eventually(|| test.user() == (true, blocks));
+        assert_eq!(test.router.mute_microphone(None), Ok(false));
+        eventually(|| test.user() == (false, false));
+        assert!(!test.is_muted(OURS) && !test.is_muted("mic"));
+    }
+}

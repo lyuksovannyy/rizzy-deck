@@ -33,7 +33,11 @@
 //!
 //! While a mute silences only the voice (see [`super::mute`]), the deck's follows the real one as well,
 //! which may have a mute button, and the desktop shows the truth. Otherwise that would silence the
-//! sounds, too.
+//! sounds, too. Where the deck's device cannot let sounds through a mute, that is on the real one alone
+//! ([`Inner::mutes_apart`]).
+//!
+//! Only the user ends a mute. A microphone that is plugged in again, or takes the place of another one,
+//! starts unmuted, and is muted then.
 
 use super::failure::is_timeout;
 use super::resolve::own_node;
@@ -148,6 +152,9 @@ pub(super) struct Takeover {
     /// Whether there is an echo is seen at this time, and the deck's microphone is silent until then.
     trial: Option<Instant>,
     mute: Option<Mute>,
+    /// The user is muted, as far as is known. What the devices show may be less than that for a while:
+    /// one that is plugged in again is not muted any more.
+    is_silenced: bool,
     /// The streams that were moved only because of the option, with the microphone they had.
     moved: HashMap<StreamKey, String>,
 }
@@ -159,14 +166,18 @@ struct Stop {
     recorded: Option<Vec<DeviceRef>>,
 }
 
-/// The deck's microphone and the inherited one are both muted, or both not.
+/// How the mutes of the deck's microphone and the inherited one stood at the last look. Both are the same,
+/// except where only the real one [is for the voice](Inner::mutes_apart).
 struct Mute {
     /// The serial of the deck's.
     ours: u64,
     /// The name of the inherited one.
     real: String,
+    /// Its serial, unless it was away since.
+    real_serial: Option<u64>,
+    /// Whether the deck's is muted.
     muted: bool,
-    /// The graph shows it.
+    /// The graph shows that.
     is_shown: bool,
     set_at: Instant,
     /// Whether the inherited one was muted at the last look.
@@ -176,7 +187,7 @@ struct Mute {
 }
 
 impl Takeover {
-    /// The audio system is gone, and its answers with it.
+    /// The audio system is gone, and its answers with it. Whether the user is muted is not.
     pub fn lose(&mut self) {
         self.holds = false;
         self.candidate = None;
@@ -185,6 +196,22 @@ impl Takeover {
         self.mute = None;
         self.known.clear();
         self.moved.clear();
+    }
+
+    /// Whether the user is muted, whatever the devices show at this moment.
+    pub fn is_silenced(&self) -> bool {
+        self.is_silenced
+    }
+
+    /// The user is muted or unmuted by the router itself. A device that says the same right after that
+    /// does not mean anything else.
+    pub fn silence(&mut self, muted: bool) {
+        self.is_silenced = muted;
+        if let Some(mute) = &mut self.mute
+            && !muted
+        {
+            mute.forced = None;
+        }
     }
 
     /// When to look again without a change of the graph.
@@ -432,7 +459,7 @@ impl Inner {
             // First of all, so that nobody hears it for longer than that.
             self.link_microphone(config, state);
             state.takeover.holds = false;
-            self.stop(error, Some(config.recorded.clone()), state);
+            self.stop(error, Some(config.recorded.clone()), config, state);
             self.give_back(state);
             return true;
         }
@@ -466,7 +493,7 @@ impl Inner {
                 "another program keeps making {label} the default, so that one stays. Close that \
                  program or change its settings, then switch this off and on again"
             ));
-            self.leave(error, state);
+            self.leave(error, config, state);
             return true;
         }
         match real(&graph, ours, other) {
@@ -487,7 +514,7 @@ impl Inner {
                     "the default input of the system is {label} now, which {what}. Choose a \
                      microphone there, then switch this off and on again"
                 ));
-                self.leave(error, state);
+                self.leave(error, config, state);
                 return true;
             }
         }
@@ -575,14 +602,24 @@ impl Inner {
     }
 
     /// Leaves the default to somebody else who has it now.
-    fn leave(&self, error: RoutingError, state: &mut State) {
+    fn leave(&self, error: RoutingError, config: &RoutingConfig, state: &mut State) {
         state.defaults.source = None;
         self.save_defaults(&state.defaults);
-        self.stop(error, None, state);
+        self.stop(error, None, config, state);
     }
 
-    fn stop(&self, error: RoutingError, recorded: Option<Vec<DeviceRef>>, state: &mut State) {
+    fn stop(
+        &self,
+        error: RoutingError,
+        recorded: Option<Vec<DeviceRef>>,
+        config: &RoutingConfig,
+        state: &mut State,
+    ) {
         state.takeover.lose();
+        if !self.mutes_apart(config, state) {
+            // From now on the deck's own device alone says it.
+            state.takeover.is_silenced = false;
+        }
         self.note(&mut state.failed, KEY, ACTION, error.clone());
         state.takeover.stopped = Some(Stop { error, recorded });
     }
@@ -673,39 +710,105 @@ impl Inner {
         config: &RoutingConfig,
         state: &mut State,
     ) -> bool {
+        let muted = |node: &Node| node.volume.map(|volume| volume.muted);
+        let Some(now) = muted(ours) else {
+            return true;
+        };
         let may_replace = config.follow_system_microphone;
         let inherited = state.takeover.inherited(graph, ours, may_replace);
         let real = inherited.and_then(|m| real(graph, ours, &m.name));
-        let (Some(real), Some(now)) = (real, ours.volume.map(|volume| volume.muted)) else {
-            return true;
-        };
-        let Some(theirs) = real.volume.map(|volume| volume.muted) else {
-            return true;
-        };
+        let real = real.and_then(|real| Some((real, muted(real)?)));
         let mirrors = self.lets_sounds_through(config, state);
-        let known = state.takeover.mute.as_mut();
-        let known = known.filter(|mute| mute.ours == ours.serial && mute.real == real.name);
-        let muted = match known {
+        let is_apart = self.mutes_apart(config, state);
+        let Takeover {
+            mute, is_silenced, ..
+        } = &mut state.takeover;
+        // Another device in its place says nothing about the user.
+        let mut known = mute.as_mut().filter(|mute| mute.ours == ours.serial);
+        let is_pending = |mute: &Mute| !mute.is_shown && mute.set_at.elapsed() < SHOWN;
+
+        let Some((real, theirs)) = real else {
+            if let Some(mute) = known {
+                // It is another one when it comes back, even with the same serial.
+                mute.real_serial = None;
+                if mute.muted == now {
+                    mute.is_shown = true;
+                } else if !is_pending(mute) {
+                    (mute.muted, mute.is_shown) = (now, true);
+                    *is_silenced = now;
+                }
+            }
+            return true;
+        };
+
+        let same = known
+            .as_mut()
+            .filter(|mute| mute.real == real.name && mute.real_serial == Some(real.serial));
+        // What becomes of the deck's and of the real one.
+        let wanted = match same {
             Some(mute) if mute.muted == now => {
                 mute.is_shown = true;
                 // A microphone that does not stay muted has not been unmuted by the user.
                 let is_answer = !theirs && mute.forced.is_some_and(|at| at.elapsed() < SHOWN);
-                if !mirrors || mute.theirs == theirs || is_answer {
+                let is_changed = mute.theirs != theirs && !is_answer;
+                if is_changed && mirrors {
+                    (theirs, theirs)
+                } else if !is_apart && *is_silenced && !now {
+                    // The settings are different now, and a mute is for everything.
+                    (true, true)
+                } else {
                     // The real one may be muted by itself, with a switch it has. That stays.
                     mute.theirs = theirs;
+                    if !is_apart {
+                        *is_silenced = now;
+                    } else if theirs || is_changed {
+                        *is_silenced = theirs;
+                    }
                     return true;
                 }
-                theirs
             }
-            Some(mute) if !mute.is_shown && mute.set_at.elapsed() < SHOWN => return true,
-            // Whoever is muted at the same time stays so.
-            Some(mute) => now || (mirrors && theirs && !mute.theirs),
-            None => now || theirs,
+            Some(mute) if is_pending(mute) => return true,
+            Some(mute) => {
+                // Whoever is muted at the same time stays so.
+                let is_new = theirs && !mute.theirs;
+                match is_apart {
+                    true => (now, now || is_new),
+                    false => {
+                        let muted = now || (mirrors && is_new);
+                        (muted, muted)
+                    }
+                }
+            }
+            // A device that is new to the router is as the system has made it, and not as the user
+            // wants it. So it can mute the user, and never the opposite.
+            None => {
+                let now = match &known {
+                    Some(mute) if is_pending(mute) => mute.muted,
+                    Some(mute) if mute.muted != now => {
+                        // The deck's is the same one, so this was the user.
+                        *is_silenced = now;
+                        now
+                    }
+                    _ => now,
+                };
+                let is_back = known.is_some_and(|mute| mute.real == real.name);
+                let theirs_counts = theirs && (mirrors || !is_back);
+                let muted = now || *is_silenced || theirs_counts;
+                match is_apart {
+                    true => (now, muted || theirs),
+                    false => (muted, muted || theirs),
+                }
+            }
+        };
+        // Also if the system does not do it: then the mixer has to.
+        *is_silenced = match is_apart {
+            true => wanted.0 || wanted.1,
+            false => wanted.0,
         };
         if state.failed.get(MUTE).is_some_and(Failure::blocks) {
             return true;
         }
-        for (node, is_muted) in [(ours, now), (real, theirs)] {
+        for (node, is_muted, muted) in [(ours, now, wanted.0), (real, theirs, wanted.1)] {
             if is_muted == muted {
                 continue;
             }
@@ -718,14 +821,15 @@ impl Inner {
             }
         }
         state.failed.remove(MUTE);
-        let forced = (muted && !theirs).then(Instant::now);
+        let forced = (wanted.1 && !theirs).then(Instant::now);
         state.takeover.mute = Some(Mute {
             ours: ours.serial,
             real: real.name.clone(),
-            muted,
-            is_shown: now == muted,
+            real_serial: Some(real.serial),
+            muted: wanted.0,
+            is_shown: now == wanted.0,
             set_at: Instant::now(),
-            theirs: muted,
+            theirs: wanted.1,
             forced,
         });
         true
