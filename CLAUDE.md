@@ -1,9 +1,10 @@
 # rizzy-deck
 
 A desktop deck for Windows, macOS and Linux: a universal command palette (math, settings search, web search,
-AI), global shortcuts, a macro builder, a clipboard history, a soundboard, an audio mixer with effects and
-voice changing, and a scene recorder with per-source recording, a virtual camera and Discord sources through
-a Sunbird plugin.
+AI), global shortcuts, a macro builder, a clipboard history, an emoji picker, a soundboard, an audio mixer
+with effects, voice changing and routes to several devices, and a scene recorder with per-source recording
+and a virtual camera. Discord sources through a Sunbird plugin are for later: they are off and hidden unless
+`[experimental] discord = true` is in the settings.
 
 ## Stack
 
@@ -43,7 +44,7 @@ GPUI. Every other crate is UI-free, so it builds and tests in seconds.
 | `deck-recorder` | Scenes, compositor, encoders, per-source recording, instant replay |
 | `deck-vcam` | Virtual camera output |
 | `deck-sunbird` | Protocol and receiver for Discord sources; the Sunbird plugin is in `sunbird-plugin/` |
-| `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. Release builds of `deck-app` build and include it (`crates/deck-app/build.rs`; `RIZZY_DECK_BUNDLE_PLUGIN=0` turns that off, `=1` turns it on for debug builds), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
+| `deck-sunbird-native` | The plugin's native library, loaded into Discord: taps the decoded media and serves `deck-sunbird`. It must never panic, block or write outside its own folders there; see its crate documentation. `deck-app` builds and includes it only with `RIZZY_DECK_BUNDLE_PLUGIN=1` (`crates/deck-app/build.rs`), and `sunbird-plugin/scripts/install.sh` builds and installs it alone |
 | `deck-ext` | Native Shell extension host |
 | `deck-app` | The GPUI Kit application |
 
@@ -89,6 +90,10 @@ never a literal in a view.
   screen. Tests and examples of that kind are written, marked `#[ignore = "creates input devices: run only
   when asked by the user"]`, and not run. Test the logic through a fake device layer instead. When running the
   real app, set `RIZZY_DECK_NO_INPUT_DEVICES=1`.
+- **Nor the clipboard, the sound or the shortcuts.** Do not read or change the user's clipboard, change the
+  default devices, nodes or links of the audio session, or register global shortcuts in the user's session.
+  Run the real app only in a nested or headless compositor with its own D-Bus session and PipeWire and a
+  temporary `RIZZY_DECK_HOME`.
 - Feature work happens in its own git worktree on a `feat/<name>` branch, is committed in small commits and
   pushed to `origin`. `main` only receives merges.
 - Check before you commit: `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`,
@@ -106,35 +111,21 @@ never a literal in a view.
 
 ## Building on this machine
 
-Never link a macOS build from a target directory that was used with stand-ins for the C compiler; the
-shared one was, so run `cargo clean --target aarch64-apple-darwin` before a real one there.
-
-The repo is on a slow USB disk and memory is tight. Always build with the shared target directory on the
-NVMe drive, and a job cap, in every shell that runs cargo (worktrees included):
+The repository is in `~/Projects/Rust/rizzy-deck`, and worktrees are in `~/ai-worktrees/rizzy-deck/<branch>`,
+with dashes for slashes. In every shell that runs cargo, from inside the checkout:
 
 ```sh
-export CARGO_TARGET_DIR="$HOME/.cache/rizzy-deck/target" CARGO_BUILD_JOBS=8
+. ~/ai-worktrees/rizzy-deck/env.sh
 ```
 
-Cargo serializes builds that share a target directory, so a command may wait on "Blocking waiting for file
-lock"; that is expected, let it wait. Build one crate at a time (`-p <crate>`); do not build the whole
-workspace from a feature branch. Never create a `target/` inside the repo or a worktree.
+It gives every checkout a build directory of its own, `/mnt/windows/ai-builds/rizzy-deck/<worktree>` (`main`
+for the main checkout), and sets the job cap and the paths of `libclang`, which bindgen needs for PipeWire and
+QuickJS and which is not installed system-wide. The cargo script in `~/.local/bin` removes the previous build
+after each successful one. Never share a build directory between checkouts, and never create a `target/` inside
+one. Run one cargo command at a time.
 
-The shared directory is for checks of single crates. Builds from other worktrees can replace files in it while
-yours runs; doctests in particular have failed with "can't find crate" or "extern location ... does not exist"
-and passed when repeated alone. A full `cargo test --workspace` that has to give a trustworthy answer, such as
-on `main` after merges, gets a directory of its own, which is large and is deleted after:
+`scripts/check-macos.sh` uses stand-ins for the C compiler and has a build directory of its own. Never link a
+real macOS build from it.
 
-```sh
-CARGO_TARGET_DIR="$HOME/.cache/rizzy-deck/target-full" cargo test --workspace
-```
-
-`libclang` is not installed system-wide. Crates that run bindgen (PipeWire for `deck-capture` and `deck-vcam`,
-QuickJS for `deck-ext/tsx`) need these two variables as well, pointing at an unpacked copy of Arch's clang:
-
-```sh
-export LIBCLANG_PATH=/mnt/windows/rizzy-deck-build/clang/usr/lib
-export BINDGEN_EXTRA_CLANG_ARGS="-I/mnt/windows/rizzy-deck-build/clang/usr/lib/clang/23/include"
-```
-
-`sudo pacman -S clang` makes them unnecessary.
+`main` is merged into only at the last stage. Several branches are first put together on a copy of `main` in a
+worktree of its own, and checked there.
