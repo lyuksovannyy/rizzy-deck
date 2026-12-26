@@ -162,7 +162,7 @@ impl Questions {
             match property(connection, interface, name) {
                 Err(error) if is_lost(&error) => {
                     log::debug!("portal: connecting again: {error}");
-                    slot.take().map(close);
+                    *slot = None;
                 }
                 answer => return answer.map_err(no_answer),
             }
@@ -187,7 +187,9 @@ fn is_lost(error: &zbus::Error) -> bool {
 
 impl Drop for Questions {
     fn drop(&mut self) {
-        self.connection.get_mut().take().map(close);
+        if let Some(connection) = self.connection.get_mut().take() {
+            close(connection);
+        }
     }
 }
 
