@@ -18,14 +18,15 @@ One script installs what the build needs, builds the program and installs it. Fr
 | Linux, macOS | `scripts/setup.sh` |
 | Windows | `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1` |
 
-It knows Arch, Debian 12, Ubuntu 24.04, Fedora, openSUSE and what is based on them; on others it lists what to
-install and stops. **So far it was only run as a dry run**, and the Windows one not at all.
+It knows Arch, Debian 12, Ubuntu 24.04, Fedora, openSUSE (Leap 16 or Tumbleweed) and what is based on them; on
+others it lists what to install and stops. **So far it was only run as a dry run**, and the Windows one not at all.
 
 It prints a plan, shows every command before it runs, and asks before it uses root or an administrator:
 
 1. **Packages and Rust**: compilers and libraries from your package manager, and Rust through rustup.
 2. **Build**: several minutes and several GB of disk.
-3. **Install**: for your user, with an entry in the application menu.
+3. **Install**: for your user, with an entry in the application menu. On macOS into Applications, or into the
+   Applications folder of your home if you are not an administrator.
 4. **Optional steps**, one question each: ffmpeg, PipeWire and the portal, tesseract for a coming feature,
    access to `/dev/uinput`, the group `input`, the virtual camera, a virtual audio device, and the permissions of
    macOS. Just Enter means no for everything that touches groups, device rules, kernel modules or drivers. The
