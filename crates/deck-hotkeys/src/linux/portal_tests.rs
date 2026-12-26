@@ -657,3 +657,43 @@ fn says_that_there_is_no_portal() {
     );
     assert!(!status.backends[0].available);
 }
+
+fn entry_config(exec: &str) -> HotkeyConfig {
+    HotkeyConfig::new(APP, "Test").with_desktop_entry(crate::DesktopEntry {
+        exec: exec.to_owned(),
+        icon: "test".to_owned(),
+        hidden: true,
+    })
+}
+
+#[test]
+fn the_entry_follows_the_program_to_another_place() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(format!("applications/{APP}.desktop"));
+    let read = || std::fs::read_to_string(&file).unwrap();
+
+    assert!(install_entry_in(home.path(), &[], &entry_config("/old/build/app")).unwrap());
+    assert!(read().contains("Exec=/old/build/app\n"));
+    // Nothing to do while it is right.
+    assert!(!install_entry_in(home.path(), &[], &entry_config("/old/build/app")).unwrap());
+    // The build moved: the desktop would not know an entry whose program is gone.
+    assert!(install_entry_in(home.path(), &[], &entry_config("/new/build/app")).unwrap());
+    assert!(read().contains("Exec=/new/build/app\n") && !read().contains("/old/"));
+}
+
+#[test]
+fn an_entry_of_somebody_else_stays() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(format!("applications/{APP}.desktop"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let theirs = "[Desktop Entry]\nType=Application\nName=Test\nExec=/usr/bin/app\nIcon=test\nCategories=Utility;\n";
+    std::fs::write(&file, theirs).unwrap();
+    assert!(!install_entry_in(home.path(), &[], &entry_config("/new/build/app")).unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+
+    // Nor is one written beside an entry that the system has.
+    let ours = tempfile::tempdir().unwrap();
+    let places = [home.path().to_owned()];
+    assert!(!install_entry_in(ours.path(), &places, &entry_config("/new/build/app")).unwrap());
+    assert!(!ours.path().join("applications").exists());
+}
