@@ -1474,14 +1474,20 @@ fn a_muted_cable_is_opened_without_unmuting_the_user(cx: &mut TestAppContext) {
     assert!(!sound.is_muted(VIRTUAL) && sound.is_muted("test.microphone"));
 }
 
-/// A shortcut says that the soundboard is on, so it is.
+/// A shortcut ends the mute of the soundboard, but lets nobody hear it who did not before.
 #[gpui_kit::test]
-fn the_command_brings_the_soundboard_back_into_calls(cx: &mut TestAppContext) {
+fn the_command_brings_the_soundboard_back_as_it_was(cx: &mut TestAppContext) {
     let mut test = Test::with_mixer(cx, &FakeSound::default(), None);
     test.wait_for_status(FINE);
     let mixer = test.app.services.audio.mixer().unwrap();
     let before = test.channel(SPLIT_KEY);
     for command in ["unmute", "toggle_mute"] {
+        let command = Invocation::new(format!("mixer.channel.soundboard.{command}"));
+        mixer.set_muted(before.id, true).unwrap();
+        test.app.services.commands.invoke(&command).unwrap();
+        test.wait_for_status(FINE);
+        assert_eq!(test.channel(SPLIT_KEY), before);
+
         for mix in MixId::ALL {
             mixer.set_send_muted(before.id, mix, true).unwrap();
         }
@@ -1489,10 +1495,17 @@ fn the_command_brings_the_soundboard_back_into_calls(cx: &mut TestAppContext) {
             "Nobody hears sounds: Sounds are not sent to the virtual microphone, so calls do not \
              hear them. The soundboard is muted for you in the mixer.",
         );
-        let command = Invocation::new(format!("mixer.channel.{}.{command}", before.id));
         test.app.services.commands.invoke(&command).unwrap();
+        test.wait_for_status(
+            "Only you hear sounds: Sounds are not sent to the virtual microphone, so calls do not \
+             hear them.",
+        );
+        let channel = test.channel(SPLIT_KEY);
+        assert!(!channel.monitor.muted && channel.stream.muted && !channel.to_microphone);
+        for mix in MixId::ALL {
+            mixer.set_send_muted(before.id, mix, false).unwrap();
+        }
         test.wait_for_status(FINE);
-        assert_eq!(test.channel(SPLIT_KEY), before);
     }
 }
 

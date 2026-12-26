@@ -348,8 +348,16 @@ impl Audio {
         let is_renamed = layout::rename_channels(&mut config);
         let joined = layout::join_soundboard(&mut config);
         if let Some(joined) = &joined {
-            self.keep_effects(joined, &mut extras, notifier);
+            self.0.dirty.store(true, Ordering::Release);
+            if let Some(name) = &joined.dropped_name {
+                let new = config.channel(joined.channel).map(|channel| &channel.name);
+                notifier.info(
+                    format!("\"{name}\" is a part of \"{}\" now", new.unwrap_or(name)),
+                    "Shortcuts and macros with the old name change only what you hear.",
+                );
+            }
         }
+        self.keep_effects(&mut config, joined.is_some(), &mut extras, notifier);
         for channel in &config.channels {
             if channel.source.is_split() && !channel.to_microphone {
                 log::info!(
@@ -402,34 +410,66 @@ impl Audio {
     }
 
     /// Puts away the effects that only the user heard on the soundboard, after its two channels became
-    /// one. That has the effects that others heard: what a call gets does not change by itself.
-    fn keep_effects(&self, joined: &layout::Joined, extras: &mut Extras, notifier: &Notifier) {
-        self.0.dirty.store(true, Ordering::Release);
-        let Some(user) = joined.user else {
+    /// one. That has the effects that others heard: what a call gets does not change by itself. Where
+    /// the user would hear something else because of that, which may be louder, it is muted for them,
+    /// which the Soundboard page says, too.
+    ///
+    /// The effects are in the file until they are in a preset: call it at every start. `is_new` is for the
+    /// start at which the channels became one.
+    fn keep_effects(
+        &self,
+        config: &mut MixerConfig,
+        is_new: bool,
+        extras: &mut Extras,
+        notifier: &Notifier,
+    ) {
+        let mut channels = config.channels.iter_mut();
+        let Some((channel, user)) = channels.find_map(|channel| {
+            let user = channel.joined?;
+            Some((channel, user))
+        }) else {
             return;
         };
-        let lost = extras.channels.remove(&user.0).unwrap_or_default();
-        let kept = extras.chain(ChainTarget::Channel(joined.channel));
-        const TITLE: &str = "The soundboard has one channel now";
-        if lost.effects == kept.effects {
+        let lost = extras.channels.get(&user.0).cloned();
+        if !is_new && lost.is_none() {
             return;
         }
-        if lost.effects.is_empty() {
-            if kept.enabled {
-                notifier.info(TITLE, "You hear its effects as well, as others did before.");
+        self.0.dirty.store(true, Ordering::Release);
+        let lost = lost.unwrap_or_default();
+        let kept = extras.chain(ChainTarget::Channel(channel.id));
+        let mut news = String::new();
+        if is_new && !lost.sounds_like(&kept) {
+            let back = channel.muted_sides.get_mut(&Side::User);
+            let was_in = back.as_ref().is_some_and(|back| !back.is_empty());
+            if !channel.monitor.muted || was_in {
+                back.into_iter().for_each(Vec::clear);
+                channel.monitor.muted = true;
+                news.push_str(
+                    "It has the effects that others heard, which may be louder, so it is muted for \
+                     you. Unmute it in the Mixer.",
+                );
             }
-            return;
         }
         const NAME: &str = "Soundboard, for me";
-        match ChainPreset::new(NAME, lost.effects).save(&self.0.presets) {
-            Ok(_) => notifier.info(
-                TITLE,
-                format!(
-                    "It has the effects that others heard. Those that only you heard are the preset \
-                     \"{NAME}\"."
-                ),
-            ),
-            Err(error) => notifier.error("The effects of Soundboard (Me) were not kept", error),
+        if !lost.effects.is_empty() && lost.effects != kept.effects {
+            if let Err(error) = ChainPreset::new(NAME, lost.effects).save(&self.0.presets) {
+                let problem = "Your own effects of the soundboard are not a preset yet";
+                let next = "The next start tries again.";
+                notifier.error(problem, format!("{error}. {next}"));
+            } else {
+                extras.channels.remove(&user.0);
+                if !news.is_empty() {
+                    news.push(' ');
+                }
+                news.push_str(&format!(
+                    "The effects that only you heard are the preset \"{NAME}\"."
+                ));
+            }
+        } else {
+            extras.channels.remove(&user.0);
+        }
+        if !news.is_empty() {
+            notifier.info("The soundboard has one channel now", news);
         }
     }
 
@@ -623,15 +663,40 @@ impl Audio {
         Ok((self.mixer()?).select_output(MixId::Microphone, device)?)
     }
 
-    /// Ends the mute of a channel as a whole. One that is in no mix goes into those with a fader.
-    /// Whether others hear it in a call is a decision of its own, except for the soundboard, which is
-    /// there for them.
+    /// Ends the mute of a channel as a whole. One that is in no mix goes into those with a fader:
+    /// whether others hear it in a call is a decision of its own. The soundboard comes back only for the
+    /// user then, who may have it for nobody else.
     pub fn unmute_channel(mixer: &MixerHandle, id: ChannelId) -> Result<(), AudioError> {
         let channel = mixer.channel(id).ok_or(AudioError::UnknownChannel(id))?;
         if MixId::ALL.into_iter().all(|mix| channel.send(mix).muted) {
-            for mix in MixId::ALL {
-                let is_in = mix != MixId::Microphone || channel.source.is_split();
-                mixer.set_send_muted(id, mix, !is_in)?;
+            mixer.set_send_muted(id, MixId::Monitor, false)?;
+            if !channel.source.is_split() {
+                mixer.set_send_muted(id, MixId::Stream, false)?;
+            }
+        }
+        mixer.set_muted(id, false)
+    }
+
+    /// Mutes one side of the soundboard, or ends that. It comes back as it was, or into all of its mixes
+    /// if it was in none. The other side stays as it is.
+    fn mute_side(
+        mixer: &MixerHandle,
+        id: ChannelId,
+        side: Side,
+        muted: bool,
+    ) -> Result<(), AudioError> {
+        if muted {
+            return mixer.set_side_muted(id, side, true);
+        }
+        let channel = mixer.channel(id).ok_or(AudioError::UnknownChannel(id))?;
+        if channel.muted {
+            mixer.set_side_muted(id, side.other(), true)?;
+        }
+        mixer.set_side_muted(id, side, false)?;
+        let channel = mixer.channel(id).ok_or(AudioError::UnknownChannel(id))?;
+        if side.mixes().all(|mix| channel.send(mix).muted) {
+            for mix in side.mixes() {
+                mixer.set_send_muted(id, mix, false)?;
             }
         }
         mixer.set_muted(id, false)
@@ -1192,7 +1257,11 @@ impl Audio {
             }
             extras
                 .channels
-                .retain(|id, _| config.channel(ChannelId(*id)).is_some());
+                // The other ones wait for `keep_effects`.
+                .retain(|id, _| {
+                    let id = ChannelId(*id);
+                    config.channel(id).is_some() || joined_into(config, id).is_some()
+                });
             extras.clone()
         };
         let extras = save_json(&self.0.extras_file, &extras).map_err(AudioError::File);

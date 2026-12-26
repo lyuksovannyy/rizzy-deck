@@ -60,6 +60,15 @@ impl StoredChain {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Whether the two do the same to a sound: what is switched off does nothing.
+    pub fn sounds_like(&self, other: &Self) -> bool {
+        let active = |chain: &Self| -> Vec<ChainSlot> {
+            let slots = chain.effects.iter().filter(|slot| !slot.bypassed);
+            slots.filter(|_| chain.enabled).cloned().collect()
+        };
+        active(self) == active(other)
+    }
 }
 
 /// The analyzer of a chain, lent to whoever draws it.

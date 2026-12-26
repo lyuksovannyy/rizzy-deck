@@ -2,7 +2,7 @@
 
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceId, DeviceList, DeviceSelection, Direction, MixId,
-    MixerConfig, MixerHandle, SPLIT_KEY, SendConfig, SoloScope, SourceConfig,
+    MixerConfig, MixerHandle, SPLIT_KEY, SendConfig, Side, SoloScope, SourceConfig,
 };
 use deck_core::color::Rgb;
 use deck_core::renamed;
@@ -357,11 +357,10 @@ pub(super) fn rename_channels(config: &mut MixerConfig) -> bool {
 /// What [`join_soundboard`] did.
 #[derive(Debug, PartialEq)]
 pub(super) struct Joined {
-    /// The channel that had what the user hears, unless there was only one. Its effects are not in the
-    /// new channel.
-    pub user: Option<ChannelId>,
     /// The channel that is left.
     pub channel: ChannelId,
+    /// The name that the user gave to the one with what they heard, if the new channel has another one.
+    pub dropped_name: Option<String>,
 }
 
 /// Makes one channel of the two that the soundboard had, one for the user and one for the others. Call
@@ -370,17 +369,32 @@ pub(super) struct Joined {
 /// What the user hears stays as the first one says, and what the others hear as the second one says.
 /// Where that was in more mixes, it is not any more: with the second one in the monitor mix, the user
 /// heard sounds that were turned off for them. Wherever the two leave a doubt, the sound stays out of a
-/// mix rather than coming into it. The new channel is at the place of the first one of the two, and has
-/// the id of the second one, whose effects stay with it.
+/// mix rather than coming into it. One that was muted as a whole is a side that is, so that recordings
+/// and routes of it stay silent, too. The new channel is at the place of the first one of the two, and
+/// has the id of the second one, whose effects stay with it.
+///
+/// A version from before this one does not know what a channel was made of. If one writes the file in
+/// between, the new channel stays, but shortcuts, macros and recordings that name the first of the two
+/// do not find it any more, and names from before mean both sides.
 pub(super) fn join_soundboard(config: &mut MixerConfig) -> Option<Joined> {
     let is = |channel: &ChannelConfig, name: &str| matches!(&channel.source, SourceConfig::Push { key } if key == name);
     let is_old = |channel: &ChannelConfig| is(channel, FOR_USER) || is(channel, FOR_OTHERS);
     let find = |name| config.channels.iter().find(|c| is(c, name)).cloned();
     let (user, others) = (find(FOR_USER), find(FOR_OTHERS));
-    let new = joined(user.as_ref(), others.as_ref(), config.solo_scope)?;
+    let mut new = joined(user.as_ref(), others.as_ref(), config.solo_scope)?;
+    let is_first =
+        |channel: &ChannelConfig| config.channels.iter().find(|c| is_old(c)) == Some(channel);
+    if new.former_names.get(&Side::User) == new.former_names.get(&Side::Others) {
+        // Such a name meant the first one.
+        let second = match user.as_ref().is_some_and(is_first) {
+            true => Side::Others,
+            false => Side::User,
+        };
+        new.former_names.remove(&second);
+    }
     let result = Joined {
-        user: user.filter(|_| others.is_some()).map(|user| user.id),
         channel: new.id,
+        dropped_name: (new.former_names.get(&Side::User).cloned()).filter(|name| *name != new.name),
     };
     // There already if an older version ran since, and made its own besides the one of the user.
     let has_new = config.channels.iter().any(|c| c.source.is_split());
@@ -392,8 +406,8 @@ pub(super) fn join_soundboard(config: &mut MixerConfig) -> Option<Joined> {
         let mut channels = config.channels.iter();
         let channel = channels.find(|channel| channel.source.is_split())?.id;
         Some(Joined {
-            user: None,
             channel,
+            dropped_name: None,
         })
     })
 }
@@ -409,28 +423,47 @@ fn joined(
     let all = |is: fn(&ChannelConfig) -> bool| both.into_iter().flatten().all(is);
     // Muted as a whole, it comes back as it was.
     let muted = all(|channel| channel.muted);
-    // Whether a channel was not in a mix, which the solo of the other one is a reason for, too.
-    let is_out = |channel: Option<&ChannelConfig>, other: Option<&ChannelConfig>, mix: MixId| {
-        let Some(channel) = channel else {
-            return true;
-        };
-        let solo_counts = scope == SoloScope::Both || mix == MixId::Monitor;
-        channel.muted && !muted
-            || channel.send(mix).muted
-            || solo_counts && !channel.solo && other.is_some_and(|other| other.solo)
+    let side_of = |side| match side {
+        Side::User => (user, others),
+        Side::Others => (others, user),
     };
-    let send = |channel: Option<&ChannelConfig>, other, mix| SendConfig {
-        gain_db: channel.map_or(0.0, |channel| channel.send(mix).gain_db),
-        muted: is_out(channel, other, mix),
+    // Whether a channel was not in a mix but for its own mute, which the solo of the other one is a
+    // reason for, too.
+    let is_out = |mix: MixId| {
+        let (channel, other) = side_of(mix.side());
+        let solo_counts = scope == SoloScope::Both || mix == MixId::Monitor;
+        channel.is_none_or(|channel| {
+            channel.send(mix).muted
+                || solo_counts && !channel.solo && other.is_some_and(|other| other.solo)
+        })
+    };
+    let muted_sides: BTreeMap<Side, Vec<MixId>> = (Side::ALL.into_iter())
+        .filter(|side| {
+            side_of(*side)
+                .0
+                .is_none_or(|channel| channel.muted && !muted)
+        })
+        .map(|side| (side, side.mixes().filter(|mix| !is_out(*mix)).collect()))
+        .collect();
+    let is_muted = |mix: MixId| is_out(mix) || muted_sides.contains_key(&mix.side());
+    let send = |mix: MixId| SendConfig {
+        gain_db: (side_of(mix.side()).0).map_or(0.0, |channel| channel.send(mix).gain_db),
+        muted: is_muted(mix),
     };
     let own_names = ["Soundboard (Me)", "Soundboard (Microphone)", SOUNDBOARD];
-    let names = both.into_iter().flatten().map(|channel| &channel.name);
-    let mut given = names.filter(|name| !own_names.contains(&renamed::current_title(name)));
+    let given = |side| {
+        let name = &side_of(side).0?.name;
+        let is_own = name.trim().is_empty() || own_names.contains(&renamed::current_title(name));
+        (!is_own).then(|| (side, name.clone()))
+    };
+    let former_names: BTreeMap<Side, String> = Side::ALL.into_iter().filter_map(given).collect();
+    let mut names = [Side::Others, Side::User].into_iter();
+    let name = names.find_map(|side| former_names.get(&side).cloned());
     let icons = both.into_iter().flatten().filter_map(|c| c.icon.as_deref());
     let mut chosen = icons.filter(|icon| *icon != SOUNDBOARD_ICON);
     Some(ChannelConfig {
         id: first.id,
-        name: given.next().map_or(SOUNDBOARD.to_owned(), Clone::clone),
+        name: name.unwrap_or_else(|| SOUNDBOARD.to_owned()),
         color: both.into_iter().flatten().find_map(|channel| channel.color),
         icon: Some(chosen.next().unwrap_or(SOUNDBOARD_ICON).to_owned()),
         source: SourceConfig::push(SPLIT_KEY),
@@ -441,10 +474,12 @@ fn joined(
         solo: both.into_iter().flatten().any(|channel| channel.solo),
         // Moving one side must not make the other one louder unless both were meant to.
         linked: all(|channel| channel.linked),
-        monitor: send(user, others, MixId::Monitor),
-        stream: send(others, user, MixId::Stream),
-        to_microphone: !is_out(others, user, MixId::Microphone),
+        monitor: send(MixId::Monitor),
+        stream: send(MixId::Stream),
+        to_microphone: !is_muted(MixId::Microphone),
         joined: others.and(user).map(|user| user.id),
+        former_names,
+        muted_sides,
     })
 }
 
@@ -1034,8 +1069,8 @@ mod tests {
             assert_eq!(ids, [1, 3, 5], "in the place of the first");
             assert_eq!(config.channels[1], expected(sent), "{names:?}");
             let expected = Joined {
-                user: Some(ChannelId(2)),
                 channel: ChannelId(3),
+                dropped_name: None,
             };
             assert_eq!(joined, Some(expected));
         }
@@ -1065,10 +1100,45 @@ mod tests {
             },
             to_microphone: true,
             joined: Some(ChannelId(2)),
+            former_names: BTreeMap::from([(Side::User, "Horns".into())]),
             ..ChannelConfig::new("Horns", SourceConfig::push(SPLIT_KEY))
         };
         assert_eq!(config.channels[0], expected);
         assert_eq!(config.channels.len(), 2);
+    }
+
+    #[test]
+    fn both_names_of_the_soundboard_are_kept() {
+        let one = |id: u64, name: &str, key: &str| {
+            let source = format!(r#"{{ "type": "push", "key": "{key}" }}"#);
+            format!(r#"{{ "id": {id}, "name": "{name}", "source": {source} }}"#)
+        };
+        let names = |user: &str, others: &str| {
+            let user = one(2, user, FOR_USER);
+            let (config, joined) = join(&[user, one(3, others, FOR_OTHERS)].join(","));
+            let ChannelConfig {
+                name, former_names, ..
+            } = config.channels[0].clone();
+            let former = Side::ALL.map(|side| former_names.get(&side).cloned());
+            let former = former.map(Option::unwrap_or_default);
+            (name, former, joined.unwrap().dropped_name)
+        };
+        let of = |name: &str, [user, others]: [&str; 2], dropped: Option<&str>| {
+            let former = [user.to_owned(), others.to_owned()];
+            (name.to_owned(), former, dropped.map(str::to_owned))
+        };
+        let calls = "Soundboard (Microphone)";
+        assert_eq!(
+            names("Horns", "For calls"),
+            of("For calls", ["Horns", "For calls"], Some("Horns"))
+        );
+        assert_eq!(names("Horns", calls), of("Horns", ["Horns", ""], None));
+        assert_eq!(
+            names("Soundpad (Monitor)", calls),
+            of("Soundboard", ["", ""], None)
+        );
+        // It meant the first one that has it.
+        assert_eq!(names("Pads", "Pads"), of("Pads", ["Pads", ""], None));
     }
 
     #[test]
@@ -1083,10 +1153,15 @@ mod tests {
         let (config, joined) = join(&one(2, FOR_USER));
         let channel = &config.channels[0];
         assert!(!channel.monitor.muted && channel.stream.muted && !channel.to_microphone);
-        assert_eq!((channel.joined, joined.unwrap().user), (None, None));
+        assert_eq!(
+            (channel.joined, joined.unwrap().channel),
+            (None, channel.id)
+        );
+        assert!(channel.muted_sides.contains_key(&Side::Others));
         let (config, _) = join(&one(3, FOR_OTHERS));
         let channel = &config.channels[0];
         assert!(channel.monitor.muted && !channel.stream.muted && channel.to_microphone);
+        assert!(channel.muted_sides.contains_key(&Side::User));
 
         // An older version ran since and added its own.
         let (config, joined) = join(&[one(4, SPLIT_KEY), one(6, FOR_USER)].join(","));
@@ -1140,6 +1215,14 @@ mod tests {
             };
             let mut new = old.clone();
             join_soundboard(&mut new).unwrap();
+            let channel = new.channel(ChannelId(3)).unwrap();
+            assert_eq!(new.clone().sanitized().channel(ChannelId(3)), Some(channel));
+            for (side, id) in [(Side::User, 2), (Side::Others, 3)] {
+                // What recordings and routes have, before the faders.
+                let was_silent = old.channel(ChannelId(id)).unwrap().muted;
+                let is_silent = channel.muted || channel.muted_sides.contains_key(&side);
+                assert_eq!(is_silent, was_silent, "{side:?}: {old:?}");
+            }
             for mix in MixId::ALL {
                 let before = match mix {
                     MixId::Monitor => is_heard(&old, ChannelId(2), mix),

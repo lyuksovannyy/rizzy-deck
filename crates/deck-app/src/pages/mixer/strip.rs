@@ -76,11 +76,17 @@ const fn calls_icon(sent: bool) -> &'static str {
     }
 }
 
-/// Its tooltip: how it stands, and what a click does.
-const fn calls_tip(sent: bool) -> &'static str {
-    match sent {
-        true => "Calls hear this channel. Click to keep it out",
-        false => "Calls do not hear this channel. Click to let them",
+/// Its tooltip: how it stands, and what a click does. The icon is about the switch alone, so this says
+/// what else keeps the channel out of calls.
+fn calls_tip(state: &StripState) -> &'static str {
+    if state.is_muted(MixId::Microphone) {
+        "Calls do not hear this channel. Click to let them"
+    } else if state.silenced[MixId::Microphone as usize] {
+        "On, but calls hear only the channel on solo. Click to keep this one out"
+    } else if state.volumes.is_some_and(|[_, others]| others <= 0.0) {
+        "On, but Others is at 0 % on the Soundboard page. Click to keep it out"
+    } else {
+        "Calls hear this channel. Click to keep it out"
     }
 }
 
@@ -187,6 +193,21 @@ impl StripState {
     /// Whether the user keeps it out of every mix, in whatever way.
     pub fn is_muted_everywhere(&self) -> bool {
         MixId::ALL.into_iter().all(|mix| self.is_muted(mix))
+    }
+
+    /// Whether the end of its mute brings it back for the user and nobody else, see
+    /// [`Audio::unmute_channel`].
+    fn is_back_for_user_alone(&self) -> bool {
+        let is_out = |mix| self.config.send(mix).muted;
+        self.is_soundboard() && [MixId::Stream, MixId::Microphone].into_iter().all(is_out)
+    }
+
+    /// What a click on "Muted" does.
+    fn unmute_label(&self) -> &'static str {
+        match self.is_back_for_user_alone() {
+            true => "Unmute for you. The stream and calls have their own buttons",
+            false => "Unmute",
+        }
     }
 
     /// Whether it is in this mix now.
@@ -610,7 +631,7 @@ impl Strip {
     /// Whether others hear the channel through the deck's microphone.
     fn microphone_button(&self, cx: &Context<Self>) -> IconToggle {
         let sent = !self.state.is_muted(MixId::Microphone);
-        IconToggle::new("to-microphone", calls_icon(sent), calls_tip(sent))
+        IconToggle::new("to-microphone", calls_icon(sent), calls_tip(&self.state))
             .name(format!("{}, heard in calls", self.state.config.name))
             .builtin_key(&builtin_keys::TOGGLE_MICROPHONE, cx)
             .on(sent)
@@ -871,7 +892,8 @@ impl Strip {
         let tokens = cx.tokens();
         let muted = self.state.is_muted_everywhere();
         let (text, detail, color) = if muted {
-            ("Muted".into(), "Unmute".into(), tokens.danger)
+            let detail = SharedString::from(self.state.unmute_label());
+            ("Muted".into(), detail, tokens.danger)
         } else if let StreamState::Waiting(reason) = &self.state.stream {
             let reason = SharedString::from(reason.clone());
             ("No signal".into(), reason, tokens.danger)
@@ -892,7 +914,10 @@ impl Strip {
             let text = self.state.before().map_or(source, Into::into);
             (text, detail, tokens.text_tertiary)
         };
-        let name = self.state.config.name.clone();
+        let label = match self.state.is_back_for_user_alone() {
+            true => format!("Unmute {} for you", self.state.config.name),
+            false => format!("Unmute {}", self.state.config.name),
+        };
         div()
             .id(match muted {
                 true => "unmute",
@@ -900,7 +925,7 @@ impl Strip {
             })
             .when(muted, |this| {
                 this.role(Role::Button)
-                    .aria_label(format!("Unmute {name}"))
+                    .aria_label(label)
                     .tab_index(3)
                     .cursor_pointer()
                     .hover(|style| style.text_color(tokens.text))
@@ -1335,12 +1360,54 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
+    fn state(name: &str, key: &str) -> StripState {
+        let config = ChannelConfig::new(name, SourceConfig::push(key));
+        StripState {
+            source: source_name(&config, None, None),
+            config,
+            index: 0,
+            count: 1,
+            route: None,
+            effects: 0,
+            stream: StreamState::Idle,
+            silenced: [false; MixId::COUNT],
+            solo_scope: SoloScope::Monitor,
+            volumes: None,
+        }
+    }
+
     /// The state is there without the color.
     #[test]
     fn the_microphone_shows_and_says_whether_calls_hear_the_channel() {
         assert_eq!([true, false].map(calls_icon), ["mic", "mic-off"]);
-        assert!(calls_tip(true).starts_with("Calls hear this channel."));
-        assert!(calls_tip(false).starts_with("Calls do not hear this channel."));
+        let mut state = state("Soundboard", deck_audio::SPLIT_KEY);
+        state.volumes = Some([0.0, 1.0]);
+        state.config.to_microphone = true;
+        assert!(calls_tip(&state).starts_with("Calls hear this channel."));
+        // The switch is on, and there is something else.
+        state.volumes = Some([1.0, 0.0]);
+        assert!(calls_tip(&state).starts_with("On, but Others is at 0 %"));
+        state.silenced = [true, false, false];
+        assert!(calls_tip(&state).starts_with("On, but Others is at 0 %"));
+        state.silenced = [true; MixId::COUNT];
+        assert!(calls_tip(&state).starts_with("On, but calls hear only the channel on solo."));
+        state.config.to_microphone = false;
+        assert!(calls_tip(&state).starts_with("Calls do not hear this channel."));
+    }
+
+    #[test]
+    fn unmute_says_for_whom() {
+        let mut own = state("Soundboard", deck_audio::SPLIT_KEY);
+        own.config.muted = true;
+        own.config.to_microphone = true;
+        assert_eq!(own.unmute_label(), "Unmute");
+        own.config.to_microphone = false;
+        assert_eq!(own.unmute_label(), "Unmute");
+        own.config.stream.muted = true;
+        assert!(own.unmute_label().starts_with("Unmute for you."));
+        let mut other = state("Discord call", "discord.call");
+        other.config.stream.muted = true;
+        assert_eq!(other.unmute_label(), "Unmute");
     }
 
     #[test]
@@ -1368,21 +1435,6 @@ mod tests {
 
     #[test]
     fn the_source_is_left_out_where_the_name_says_it() {
-        let state = |name: &str, key: &str| {
-            let config = ChannelConfig::new(name, SourceConfig::push(key));
-            StripState {
-                source: source_name(&config, None, None),
-                config,
-                index: 0,
-                count: 1,
-                route: None,
-                effects: 0,
-                stream: StreamState::Idle,
-                silenced: [false; MixId::COUNT],
-                solo_scope: SoloScope::Monitor,
-                volumes: None,
-            }
-        };
         let own = state("Soundboard", deck_audio::SPLIT_KEY);
         assert!(own.is_named_after_source());
         assert!(!state("Horns", deck_audio::SPLIT_KEY).is_named_after_source());
