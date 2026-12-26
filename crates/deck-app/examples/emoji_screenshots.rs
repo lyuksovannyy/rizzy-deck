@@ -65,7 +65,7 @@ fn main() -> Outcome {
         measure_meanwhile(&mut cx)?;
     }
     let began = Instant::now();
-    cx.update(|cx| Coverage::find(cx));
+    cx.update(Coverage::find);
     while !cx.update(|cx| Coverage::is_known(cx)) {
         std::thread::sleep(Duration::from_millis(2));
         cx.run_until_parked();
