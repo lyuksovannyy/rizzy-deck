@@ -215,7 +215,7 @@ desktop yet.
 | System | How it works |
 |---|---|
 | KDE (Wayland) | All combinations are keys of the one entry in KDE's shortcut settings, which lists them. Nothing is asked. One that you remove there stays away until you switch the option off and on |
-| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 8 for F13. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold |
+| GNOME (Wayland) | Each combination is a shortcut of its own, which GNOME lists and asks about: 8 for F13. If you press or let go of a modifier while you hold the key, GNOME may not report that you let go of the key; press it again to end the hold. If the shortcut does something once, that next press may do nothing |
 | Hyprland | Only its own configuration can do it. The switch is replaced by a line to copy |
 | Sway and other wlroots desktops | Not offered: they have no shortcuts of ours |
 | X11, Windows, macOS | Each combination is registered. On X11 the app in front gets no other key while you hold a shortcut, as without the option |

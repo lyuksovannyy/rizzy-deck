@@ -147,10 +147,14 @@ fn about(
         add(format!(
             "GNOME lists and asks for each combination on its own: {count} for {keys}."
         ));
-        if is_on && hold.is_some() {
+        if is_on {
+            let then = match hold {
+                Some(_) => format!("let go. Press {keys} again to end it."),
+                None => "let go, and the next press may do nothing.".to_owned(),
+            };
             add(format!(
                 "If you press or let go of {more} while holding {keys}, GNOME may not report that you \
-                 let go. Press {keys} again to end it."
+                 {then}"
             ));
         }
     }
@@ -269,6 +273,13 @@ mod tests {
         let (text, _) = say(true, How::Listed, Some(None), &fine);
         assert!(text.contains("on its own: 8 for F13."), "{text}");
         assert!(text.ends_with("Press F13 again to end it."), "{text}");
+        // What runs once, too: the press after it is taken for a part of the one before.
+        let (text, _) = say(true, How::Listed, None, &fine);
+        assert!(text.ends_with("the next press may do nothing."), "{text}");
+        let (text, _) = say(false, How::Listed, None, &fine);
+        assert!(!text.contains("may not report"), "{text}");
+        let (text, _) = say(true, How::Quiet, None, &fine);
+        assert!(!text.contains("GNOME"), "{text}");
         let grabbed = Combinations {
             backend: Some(BackendKind::X11),
             ..Combinations::default()
