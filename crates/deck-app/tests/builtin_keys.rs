@@ -9,11 +9,13 @@ use deck_macros::{Action, Macro, MacroId};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent, PlatformInput, Render, SharedString,
-    Styled as _, TestAppContext, Window, div, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Entity,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent,
+    PlatformInput, Render, ScaledPixels, SharedString, Styled as _, TestAppContext, Window, div,
+    point, px, size,
 };
 use rizzy_deck::clipboard::HistoryView;
+use rizzy_deck::emoji::EmojiPicker;
 use rizzy_deck::pages::Page;
 use rizzy_deck::pages::ai::AiPage;
 use rizzy_deck::pages::macros::MacrosPage;
@@ -24,8 +26,10 @@ use rizzy_deck::pages::soundboard::SoundboardPage;
 use rizzy_deck::palette::PaletteView;
 use rizzy_deck::services::headless::{Headless, settle};
 use rizzy_deck::services::{OnConflict, Request, ShortcutOwner};
+use rizzy_deck::theme::ActiveTokens as _;
 use rizzy_deck::{builtin_keys, keys, mod_key};
 use std::sync::Arc;
+use std::time::Duration;
 
 struct Stage<'a> {
     cx: &'a mut TestAppContext,
@@ -75,14 +79,27 @@ impl<'a> Stage<'a> {
         stage.click(format!("sound-{id}"));
         pad.stop_all();
         settle(stage.cx, "silence", |_| pad.player().voices().is_empty());
+        // The page hears of it a little later.
+        let window = stage.window;
+        settle(stage.cx, "the page falling silent", |cx| {
+            in_window(cx, window, |window, _| {
+                window.find("stop-all").disabled() == Some(true)
+            })
+        });
         stage.act(|_, _| {});
         (stage, page)
     }
 
     /// The AI page with one conversation, whose list was clicked.
     fn ai(cx: &'a mut TestAppContext) -> (Self, Entity<AiPage>) {
+        let (stage, page, _) = Self::ai_with(cx, "Apples");
+        (stage, page)
+    }
+
+    /// The same with this title, and the id of its row.
+    fn ai_with(cx: &'a mut TestAppContext, title: &str) -> (Self, Entity<AiPage>, SharedString) {
         let mut chat = deck_ai::Conversation::new();
-        chat.title = "Apples".into();
+        chat.title = title.into();
         chat.push_user("What about apples?");
         let (mut stage, page) = Self::with::<AiPage>(cx, |app| {
             app.services.ai.conversations().save(&chat).unwrap();
@@ -92,12 +109,13 @@ impl<'a> Stage<'a> {
             hub.read_with(cx, |hub, _| hub.list().len() == 1)
         });
         stage.act(|_, _| {});
-        stage.click(format!("ai-{}", chat.id));
+        let row = SharedString::from(format!("ai-{}", chat.id));
+        stage.click(row.clone());
         settle(stage.cx, "reading it", |cx| {
             hub.read_with(cx, |hub, cx| !hub.current().read(cx).is_loading())
         });
         stage.act(|_, _| {});
-        (stage, page)
+        (stage, page, row)
     }
 
     fn act<T>(&mut self, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
@@ -226,13 +244,83 @@ fn elements(stage: &mut Stage) -> Vec<ElementSnapshot> {
     stage.act(|window, _| ids.iter().flat_map(|id| window.find_all(*id)).collect())
 }
 
+/// Every surface and border that is painted, with its place and color. A focus ring is one.
+fn painted(stage: &mut Stage) -> Vec<String> {
+    stage.act(|window, _| {
+        let quads = window.painted_quads().into_iter();
+        let seen = quads.filter(|quad| !quad.bounds.is_empty());
+        seen.map(|quad| {
+            format!(
+                "{:?} {:?} {:?} {:?}",
+                quad.bounds, quad.background, quad.border_color, quad.border_widths
+            )
+        })
+        .collect()
+    })
+}
+
+#[track_caller]
+fn same_picture(stage: &mut Stage, before: &[String], why: &str) {
+    let now = painted(stage);
+    let news: Vec<_> = now.iter().filter(|quad| !before.contains(quad)).collect();
+    let gone: Vec<_> = before.iter().filter(|quad| !now.contains(quad)).collect();
+    assert!(now == before, "{why}: new {news:#?}, gone {gone:#?}");
+}
+
+/// Moves the pointer to the corner of the window, where nothing is.
+fn move_away(stage: &mut Stage) {
+    stage.act(|window, cx| {
+        let to = PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(1.0), window.viewport_size().height - px(1.0)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        window.dispatch_event(to, cx);
+    });
+}
+
+fn wait(stage: &mut Stage, time: Duration) {
+    stage.cx.executor().advance_clock(time);
+    stage.cx.run_until_parked();
+    stage.act(|_, _| {});
+}
+
+/// Rests the pointer on something until its tooltip shows, and presses keys that nothing uses.
+fn a_tooltip_stays(stage: &mut Stage, id: impl Into<ElementId>) {
+    let id = id.into();
+    stage.act(|window, cx| window.hover(id.clone(), cx));
+    let without = painted(stage).len();
+    wait(stage, Duration::from_millis(700));
+    // The Kit's come with an animation.
+    wait(stage, Duration::from_millis(700));
+    let with = painted(stage);
+    assert!(with.len() > without, "{id:?} has a tooltip");
+    for key in UNUSED {
+        // As the system does it: the next frame comes when all of it was handled.
+        let window = stage.window;
+        (stage.cx)
+            .update_window(window, |_, window, cx| press_unused(window, key, cx))
+            .unwrap();
+        stage.act(|_, _| {});
+        same_picture(stage, &with, &format!("{id:?}: {key}"));
+        // Nothing takes it away later, either.
+        wait(stage, Duration::from_millis(700));
+        same_picture(stage, &with, &format!("{id:?}: {key}"));
+    }
+    move_away(stage);
+    wait(stage, Duration::from_millis(400));
+    assert!(painted(stage).len() < with.len(), "{id:?}: it is gone");
+}
+
 fn unused_keys_change_nothing(stage: &mut Stage) {
     assert!(!stage.is_keyboard(), "it was used with the mouse last");
     let before = format!("{:?}", elements(stage));
+    let picture = painted(stage);
     for key in UNUSED {
         stage.act(|window, cx| press_unused(window, key, cx));
         assert!(!stage.is_keyboard(), "{key} shows the focus");
         assert_eq!(format!("{:?}", elements(stage)), before, "{key}");
+        same_picture(stage, &picture, key);
     }
     // Without a frame between the click and the key, and with the key held down.
     stage.act(|window, cx| {
@@ -251,10 +339,12 @@ fn unused_keys_change_nothing(stage: &mut Stage) {
     });
     stage.press("tab");
     assert!(stage.is_keyboard(), "Tab shows the focus");
+    let picture = painted(stage);
     // What shows by now stays.
     for key in UNUSED {
         stage.act(|window, cx| press_unused(window, key, cx));
         assert!(stage.is_keyboard(), "{key} hides the focus");
+        same_picture(stage, &picture, key);
     }
 }
 
@@ -270,7 +360,119 @@ fn unused_keys_change_nothing_on_the_ai_page(cx: &mut TestAppContext) {
     let (mut stage, _page) = Stage::ai(cx);
     let focused = stage.act(|window, _| window.find("ai-list").focused());
     assert_eq!(focused, Some(true), "it has a ring that could show");
+    // The ring is a border in the color of the accent around the whole list.
+    let ring = |stage: &mut Stage| {
+        stage.act(|window, cx| {
+            let list = window.find("ai-list").bounds().scale(window.scale_factor());
+            let accent = cx.tokens().accent;
+            let mut quads = window.painted_quads().into_iter();
+            // Painted on whole pixels.
+            let is_around = |quad: Bounds<ScaledPixels>| {
+                let apart = [
+                    quad.left() - list.left(),
+                    quad.top() - list.top(),
+                    quad.right() - list.right(),
+                    quad.bottom() - list.bottom(),
+                ];
+                apart.iter().all(|by| by.as_f32().abs() < 2.0)
+            };
+            quads.any(|quad| is_around(quad.bounds) && quad.border_color == accent)
+        })
+    };
+    assert!(!ring(&mut stage));
+    for key in UNUSED {
+        stage.act(|window, cx| press_unused(window, key, cx));
+        assert!(!ring(&mut stage), "{key}");
+    }
     unused_keys_change_nothing(&mut stage);
+    let mut presses = 0;
+    while !ring(&mut stage) {
+        presses += 1;
+        assert!(presses < 100, "Tab shows the ring");
+        stage.press("tab");
+    }
+    stage.press("f3");
+    assert!(ring(&mut stage), "and it stays");
+}
+
+#[gpui_kit::test]
+fn unused_keys_leave_a_tooltip_on_the_ai_page(cx: &mut TestAppContext) {
+    let title = "Which apples are the best for a pie, and which for a cider";
+    let (mut stage, _page, row) = Stage::ai_with(cx, title);
+    a_tooltip_stays(&mut stage, row.clone());
+    a_tooltip_stays(&mut stage, "ai-providers-button");
+
+    // A key with a use takes it away, as the Kit does with the others.
+    stage.act(|window, cx| window.hover(row, cx));
+    let without = painted(&mut stage);
+    wait(&mut stage, Duration::from_millis(700));
+    let mut tooltip = painted(&mut stage);
+    tooltip.retain(|quad| !without.contains(quad));
+    assert!(!tooltip.is_empty());
+    stage.press("tab");
+    let now = painted(&mut stage);
+    assert!(!tooltip.iter().any(|quad| now.contains(quad)), "it is gone");
+}
+
+#[gpui_kit::test]
+fn unused_keys_leave_a_tooltip_on_the_soundboard(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::soundboard(cx);
+    stage.press("e");
+    move_away(&mut stage);
+    for id in ["trim-start", "trim-end"] {
+        a_tooltip_stays(&mut stage, id);
+    }
+}
+
+/// The words about a key go together with it.
+#[gpui_kit::test]
+fn a_tooltip_of_the_emoji_picker_leaves_out_a_replaced_key(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    stage
+        .app
+        .services
+        .request(Request::ToggleEmoji(Default::default()));
+    settle(stage.cx, "opening the picker", |cx| {
+        popup::<EmojiPicker>(cx).is_some()
+    });
+    let (_, window) = popup::<EmojiPicker>(stage.cx).unwrap();
+    let keys = |stage: &mut Stage| {
+        in_window(stage.cx, window, |window, cx| {
+            window.hover("emoji-pick", cx);
+        });
+        stage
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(700));
+        stage.cx.run_until_parked();
+        in_window(stage.cx, window, |window, _| {
+            window.try_find("tooltip-keys").is_some()
+        })
+    };
+    assert!(keys(&mut stage));
+    let owner = stage.bind("Mod+C");
+    assert!(!keys(&mut stage), "the shortcut has the keys");
+    owner.unregister("one");
+    stage.wait_for_keys(keys::parse("Mod+C").unwrap(), false);
+    assert!(keys(&mut stage));
+}
+
+/// The hint is about the palette, which the command opens as well.
+#[gpui_kit::test]
+fn a_hint_stays_for_a_command_that_does_the_same(cx: &mut TestAppContext) {
+    let (mut stage, _page) = Stage::new::<AiPage>(cx);
+    let keys = keys::parse("Mod+K").unwrap();
+    let before = painted(&mut stage).len();
+    let shortcuts = stage.app.services.shortcuts.clone();
+    let palette = "palette.toggle".into();
+    let bind = |keys| shortcuts.bind(&palette, keys, OnConflict::Refuse).unwrap();
+    bind(Some(keys));
+    stage.wait_for_keys(keys, true);
+    assert_eq!(painted(&mut stage).len(), before);
+    bind(None);
+    stage.wait_for_keys(keys, false);
+    let _owner = stage.bind("Mod+K");
+    assert!(painted(&mut stage).len() < before, "without its caps");
 }
 
 #[gpui_kit::test]

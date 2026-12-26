@@ -14,7 +14,7 @@ use crate::services::{BindingHealth, BindingId, Services, Trial, sentence};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
     ActionTooltip as _, DISABLED, Keycaps, ROW_INSET, SectionHeader, Segmented, ShortcutField,
-    ShortcutFieldEvent, Switch, icon,
+    ShortcutFieldEvent, SteadyTooltip as _, Switch, icon,
 };
 use deck_hotkeys::BindingState;
 use deck_macros::{
@@ -1136,7 +1136,9 @@ impl MacroEditor {
                         .min_w_0()
                         .truncate()
                         .child(text)
-                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)),
+                        .steady_tooltip(move |window, cx| {
+                            Tooltip::new(full.clone()).build(window, cx)
+                        }),
                 )
                 .when(is_over, |this| {
                     this.child(

@@ -12,7 +12,9 @@ use crate::builtin_keys;
 use crate::services::{Media, ServiceId, ffmpeg_command};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, design_height, design_width, radius, text, u};
-use crate::ui::{ActionTooltip as _, Keycaps, Segmented, Weight, icon, page_action};
+use crate::ui::{
+    ActionTooltip as _, Keycaps, Segmented, SteadyTooltip as _, Weight, icon, page_action,
+};
 use deck_recorder::{
     CallRule, IsoSource, Phase, RecorderMode, SceneId, Shortfall, SourceError, SourceSpec,
 };
@@ -443,7 +445,7 @@ impl RecorderPage {
             .text_size(u(text::SMALL))
             .line_height(u(20.0))
             .when(state.phase != Phase::Idle, |this| {
-                this.tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
+                this.steady_tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
             })
             .children(dot.map(|color| div().size(u(8.0)).flex_none().rounded_full().bg(color)))
             .children(parts)

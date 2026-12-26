@@ -5,7 +5,7 @@ use super::look::{length, pad_paint, picture, stop_mark};
 use super::{Playing, SoundboardPage};
 use crate::builtin_keys;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, Keycaps, confirm, icon};
+use crate::ui::{DISABLED, Keycaps, SteadyTooltip as _, confirm, icon};
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
 use deck_soundboard::{BoardId, PlayMode, Sound, SoundId, Soundboard, SoundboardError};
@@ -555,6 +555,12 @@ impl SoundboardPage {
             .bg(paint.fill)
             .when(is_dragged, |this| this.opacity(DISABLED))
             .children(playing.map(|playing| sweep(playing, paint.sweep)))
+            // Before the sign of a failure, which has a tooltip of its own.
+            .when_some(hidden, |this, hidden| {
+                this.steady_tooltip(move |window, cx| {
+                    Tooltip::new(hidden.clone()).build(window, cx)
+                })
+            })
             // Over the fill, whatever color that has.
             .child(
                 div()
@@ -593,7 +599,7 @@ impl SoundboardPage {
                             .test_support()
                             .flex_none()
                             .child(icon("circle-alert", 14.0, tokens.danger))
-                            .tooltip(move |window, cx| {
+                            .steady_tooltip(move |window, cx| {
                                 Tooltip::new(failure.clone()).build(window, cx)
                             })
                     }))
@@ -610,9 +616,6 @@ impl SoundboardPage {
                         )
                     }),
             )
-            .when_some(hidden, |this, hidden| {
-                this.tooltip(move |window, cx| Tooltip::new(hidden.clone()).build(window, cx))
-            })
             .on_drag(dragged, move |dragged, _, _, cx| {
                 // Fails when the page is gone.
                 let _ =

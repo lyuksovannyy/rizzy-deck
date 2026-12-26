@@ -1,6 +1,7 @@
 use super::icon;
 use crate::builtin_keys::Replaced;
 use crate::theme::{ActiveTokens as _, text, u};
+use crate::ui::SteadyTooltip as _;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
@@ -30,5 +31,5 @@ pub fn replaced_note(replaced: Replaced, cx: &App) -> impl IntoElement + use<> {
                 .child(icon("triangle-alert", 14.0, tokens.warning)),
         )
         .child(div().min_w_0().child(text))
-        .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+        .steady_tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
 }

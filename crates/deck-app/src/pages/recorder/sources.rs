@@ -9,7 +9,7 @@ use super::widgets::{Lead, Row, Titled as _, hint, reveal, toggle_button};
 use crate::builtin_keys;
 use crate::services::Media;
 use crate::theme::{ActiveTokens as _, u};
-use crate::ui::{ROW_INSET, icon};
+use crate::ui::{ROW_INSET, SteadyTooltip as _, icon};
 use deck_capture::PickTarget;
 use deck_recorder::{IsoMedia, ItemId, SceneItem, SourceSpec};
 use deck_sunbird::protocol::{SourceType, parse_source_id};
@@ -82,7 +82,7 @@ impl RecorderPage {
                 div()
                     .id("sources-title")
                     .text_color(cx.tokens().text_secondary)
-                    .tooltip(|window, cx| {
+                    .steady_tooltip(|window, cx| {
                         Tooltip::new("The top one covers the ones below").build(window, cx)
                     })
                     .child("Sources"),
@@ -228,7 +228,9 @@ impl RecorderPage {
                     .test_support()
                     .pr(u(4.0))
                     .child(icon("triangle-alert", 14.0, tokens.danger))
-                    .tooltip(move |window, cx| Tooltip::new(warning.clone()).build(window, cx))
+                    .steady_tooltip(move |window, cx| {
+                        Tooltip::new(warning.clone()).build(window, cx)
+                    })
             }))
             .child(toggle(
                 "lock",

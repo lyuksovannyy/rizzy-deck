@@ -5,15 +5,15 @@ use super::ring::{self, Face, Look, Motion, Part, symbol};
 use super::{
     COLUMNS, Colored, Field, Panel, RadialPage, arguments_form, next_choice, page_name, size_of,
 };
-use crate::builtin_keys;
+use crate::builtin_keys::{self, BuiltinKey};
 use crate::pages::Page as _;
 use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
     DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, RevealOnTab as _,
-    SearchField, SectionHeader, Segmented, Swatches, Switch, Unavailable, UndoBar, Weight,
-    color_button, confirm, icon, page_action, percent,
+    SearchField, SectionHeader, Segmented, SteadyTooltip as _, Swatches, Switch, Unavailable,
+    UndoBar, Weight, color_button, confirm, icon, page_action, percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -61,6 +61,32 @@ const MOVE_KEY: &str = if cfg!(target_os = "macos") {
 } else {
     "Alt"
 };
+
+/// What can be done with the item that is selected, with the keys that no shortcut of the user has.
+fn item_hints(has_pages: bool, works: impl Fn(&BuiltinKey) -> bool) -> Vec<SharedString> {
+    use builtin_keys::{MOVE_ITEM_LEFT, MOVE_ITEM_RIGHT, MOVE_ITEM_TO_NEXT, MOVE_ITEM_TO_PREVIOUS};
+    let beside = match (works(&MOVE_ITEM_LEFT), works(&MOVE_ITEM_RIGHT)) {
+        (true, true) => Some("Left or Right swaps it with the next item"),
+        (true, false) => Some("Left swaps it with the previous item"),
+        (false, true) => Some("Right swaps it with the next item"),
+        (false, false) => None,
+    };
+    let page = match (works(&MOVE_ITEM_TO_PREVIOUS), works(&MOVE_ITEM_TO_NEXT)) {
+        (true, true) => Some("Page Up or Down moves it to another page"),
+        (true, false) => Some("Page Up moves it to the previous page"),
+        (false, true) => Some("Page Down moves it to the next page"),
+        (false, false) => None,
+    };
+    let lines = [beside, page.filter(|_| has_pages)].into_iter().flatten();
+    let lines: Vec<SharedString> = lines
+        .map(|does| format!("{MOVE_KEY}+{does}").into())
+        .collect();
+    match (lines.is_empty(), has_pages) {
+        (false, _) => lines,
+        (true, true) => vec!["Drag to swap, or drop on a page to move.".into()],
+        (true, false) => vec!["Drag to swap.".into()],
+    }
+}
 
 /// What fits next to each other. The ring is always as large as in an open menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -835,10 +861,8 @@ impl RadialPage {
         if menu.pages[index].slots.items().next().is_none() {
             lines.push("Click a slot to add an action.".into());
         } else if self.item().is_some() {
-            lines.push(format!("{MOVE_KEY}+Left or Right swaps it with the next item").into());
-            if has_pages {
-                lines.push(format!("{MOVE_KEY}+Page Up or Down moves it to another page").into());
-            }
+            let works = |key: &BuiltinKey| !builtin_keys::are_replaced(key.keys, cx);
+            lines = item_hints(has_pages, works);
         } else if has_pages {
             lines.push("Click a slot to edit it. Drag to swap, or drop on a page to move.".into());
         } else {
@@ -974,7 +998,7 @@ impl RadialPage {
                 .focus_visible(|style| style.border_color(edge))
                 .when(is_initial && count > 1, |this| {
                     this.child(icon("flag", 11.0, tokens.accent_text))
-                        .tooltip(|window, cx| Tooltip::new("Opens first").build(window, cx))
+                        .steady_tooltip(|window, cx| Tooltip::new("Opens first").build(window, cx))
                 })
                 .child(div().min_w_0().truncate().child(name))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1761,7 +1785,9 @@ impl RadialPage {
                             .hover(|style| style.bg(hovered))
                             .active(|style| style.bg(pressed))
                             .child(picture)
-                            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                            .steady_tooltip(move |window, cx| {
+                                Tooltip::new(name.clone()).build(window, cx)
+                            })
                             .on_click(move |_, window, cx| {
                                 this.update(cx, |this, cx| this.choose(index, window, cx));
                             })
@@ -2101,7 +2127,8 @@ impl RenderOnce for SwatchRow {
 
 #[cfg(test)]
 mod tests {
-    use super::Room;
+    use super::{MOVE_KEY, Room, item_hints};
+    use crate::builtin_keys::{MOVE_ITEM_LEFT, MOVE_ITEM_RIGHT, MOVE_ITEM_TO_NEXT};
     // GPUI has a `test` of its own.
     use core::prelude::v1::test;
 
@@ -2115,5 +2142,34 @@ mod tests {
         // The window as it opens at first, and the smallest one, without the sidebar.
         assert_eq!(Room::of(880.0), Room::Panel);
         assert_eq!(Room::of(620.0), Room::Column);
+    }
+
+    #[test]
+    fn the_hints_name_only_keys_that_work() {
+        let all = item_hints(true, |_| true);
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all[0],
+            format!("{MOVE_KEY}+Left or Right swaps it with the next item")
+        );
+        assert_eq!(item_hints(false, |_| true), all[..1]);
+        let without_left = item_hints(true, |key| *key != MOVE_ITEM_LEFT);
+        assert_eq!(
+            without_left[0],
+            format!("{MOVE_KEY}+Right swaps it with the next item")
+        );
+        assert_eq!(without_left[1], all[1]);
+        let only_next = item_hints(true, |key| *key == MOVE_ITEM_TO_NEXT);
+        assert_eq!(
+            only_next,
+            [format!("{MOVE_KEY}+Page Down moves it to the next page")]
+        );
+        let only_right = item_hints(false, |key| *key == MOVE_ITEM_RIGHT);
+        assert_eq!(only_right, without_left[..1]);
+        assert_eq!(item_hints(false, |_| false), ["Drag to swap."]);
+        assert_eq!(
+            item_hints(true, |_| false),
+            ["Drag to swap, or drop on a page to move."]
+        );
     }
 }

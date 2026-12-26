@@ -8,7 +8,7 @@ use super::reduction::{has_reading, legend};
 use super::values;
 use super::widgets::{IconToggle, note, picker, text_button, value_button};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ROW_INSET, SectionHeader, Segmented};
+use crate::ui::{ROW_INSET, SectionHeader, Segmented, SteadyTooltip as _};
 use deck_dsp::effects::convolver::MAX_IMPULSE_SECONDS;
 use deck_dsp::{EffectConfig, ImpulseResponse, MAX_BANDS, NodeId, ParamKind, ParamSpec};
 use deck_soundboard::SoundReader;
@@ -75,7 +75,7 @@ impl RenderOnce for Labeled {
             .truncate()
             .text_color(self.color)
             // For a language or a text size that needs more room than there is.
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .child(self.label);
         let controls = |this: Div| this.min_h(u(32.0)).flex().items_center().gap(u(12.0));
         match self.stacked {

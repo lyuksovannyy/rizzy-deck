@@ -8,6 +8,7 @@ use crate::pages;
 use crate::services::{Delivery, deliver};
 use crate::services::{EmojiSettings, Services, StyleRows};
 use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
+use crate::ui::SteadyTooltip as _;
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SEARCH_HEIGHT, SectionHeader, icon,
 };
@@ -1566,7 +1567,7 @@ impl EmojiPicker {
                         .bg(rest)
                         .hover(|style| style.bg(hovered))
                         .active(|style| style.bg(pressed))
-                        .tooltip(move |window, cx| {
+                        .steady_tooltip(move |window, cx| {
                             let title = title.clone();
                             Tooltip::element(move |_, cx| {
                                 hint(
@@ -1805,7 +1806,7 @@ impl EmojiPicker {
                 .when(!label.is_empty(), |this| this.child(label))
                 .child(Keycaps::parse(keys))
                 .when_some(tip(id), |this, (what, keys, does)| {
-                    this.tooltip(move |window, cx| {
+                    this.steady_tooltip(move |window, cx| {
                         Tooltip::element(move |_, cx| hint(what.into(), keys, does, cx))
                             .build(window, cx)
                     })
@@ -1885,7 +1886,7 @@ impl EmojiPicker {
                             .rounded(px(radius::CONTROL))
                             .hover(|style| style.bg(hovered))
                             .active(|style| style.bg(pressed))
-                            .tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
+                            .steady_tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
                             .child(icon("settings-2", 16.0, tokens.text_secondary))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 pages::emoji::open_settings(cx);
@@ -2049,15 +2050,21 @@ fn tip(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
 
 /// A tooltip with a title, and below it keys with what they do.
 fn hint(title: SharedString, keys: &str, does: &'static str, cx: &App) -> Div {
-    div().flex().flex_col().gap(u(4.0)).child(title).child(
+    let is_taken = builtin_keys::are_replaced(keys, cx);
+    let line = (!is_taken).then(|| {
         div()
+            .id("tooltip-keys")
+            .test_support()
             .flex()
             .items_center()
             .gap(u(8.0))
             .text_color(cx.tokens().text_secondary)
             .child(Keycaps::parse(keys))
-            .child(does),
-    )
+            .child(does)
+    });
+    (div().flex().flex_col().gap(u(4.0)))
+        .child(title)
+        .children(line)
 }
 
 fn placeholder(narrow: bool) -> &'static str {

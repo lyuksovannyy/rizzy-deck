@@ -9,8 +9,13 @@
 //!
 //! There is no way to tell GPUI beforehand which keys count, and none to set what it noted. A mouse
 //! event does set it back. So [`undo_reaction`] hands the window a mouse move to where the pointer is
-//! already, and stops it before any view hears of it. All of this happens before the next frame, so
-//! nothing is seen of it. Nothing is sent to the system.
+//! already, and stops it before any view hears of it. All of this happens before the next frame that
+//! is shown. Nothing is sent to the system.
+//!
+//! GPUI also draws a frame, which is never shown, between the switch and the first one to be asked
+//! about the key. A tooltip of GPUI's own hides in it and does not come back. That is why the views
+//! use [`SteadyTooltip`](crate::ui::SteadyTooltip), which asks [`is_used_with_keyboard`] instead. The
+//! tooltips of the Kit's controls only begin to hide in that frame, and stay.
 
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::prelude::*;
@@ -66,6 +71,12 @@ fn is_for_the_focus(keystroke: &Keystroke) -> bool {
         )
 }
 
+/// Whether the window is used with the keyboard. Not yet in the frame that GPUI draws before anybody
+/// could say what the key press was for.
+pub(crate) fn is_used_with_keyboard(window: &Window, cx: &App) -> bool {
+    window.last_input_was_keyboard() && mode(window, cx).is_none_or(|mode| mode.was_keyboard.get())
+}
+
 /// Makes the window look as it did before the key press that is being handled.
 /// The press goes on afterwards, unless the caller stops it.
 pub(crate) fn undo_reaction(window: &mut Window, cx: &mut App) {
@@ -106,10 +117,15 @@ struct InputMode {
 }
 
 impl InputMode {
-    fn key_pressed(&self, window: &Window) {
+    fn key_pressed(&self, window: &mut Window) {
         let is_keyboard = window.last_input_was_keyboard();
         let was_keyboard = self.was_keyboard.replace(is_keyboard);
-        self.is_reaction.set(is_keyboard && !was_keyboard);
+        let is_reaction = is_keyboard && !was_keyboard;
+        self.is_reaction.set(is_reaction);
+        if is_reaction {
+            // From here on `is_used_with_keyboard` says so, too.
+            window.refresh();
+        }
     }
 }
 

@@ -7,6 +7,7 @@ use super::picker::{Picker, PickerEvent};
 use super::session::{Session, SessionEvent};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
+use crate::ui::SteadyTooltip as _;
 use crate::ui::icon;
 use gpui_kit::base::{ElementExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -312,7 +313,7 @@ impl Composer {
                     .child(div().min_w_0().truncate().child(label))
                     .child(icon("chevron-down", 12.0, tokens.text_tertiary).flex_none())
                     .when(cut, |this| {
-                        this.tooltip(move |window, cx| {
+                        this.steady_tooltip(move |window, cx| {
                             Tooltip::new(whole.clone()).build(window, cx)
                         })
                     })

@@ -7,7 +7,9 @@ use crate::builtin_keys::{self, Replaced};
 use crate::pages::{self, PageEntry};
 use crate::services::{BindError, BindingId, OnConflict, Request, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, icon, replaced_note};
+use crate::ui::{
+    ListRow, ROW_INSET, ShortcutField, ShortcutFieldEvent, SteadyTooltip as _, icon, replaced_note,
+};
 use deck_core::command::CommandId;
 use deck_core::platform::Platform;
 use deck_core::shortcut::Shortcut;
@@ -502,7 +504,7 @@ pub(super) fn line(
                         })
                         .when(is_long, |this| {
                             let title = title.clone();
-                            this.tooltip(move |window, cx| {
+                            this.steady_tooltip(move |window, cx| {
                                 Tooltip::new(title.clone()).build(window, cx)
                             })
                         })
@@ -570,7 +572,7 @@ fn said(note: Note, cx: &App) -> impl Styled + IntoElement + use<> {
         })
         .child(div().min_w_0().child(SharedString::from(note.text)))
         .when(has_more, |this| {
-            this.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            this.steady_tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
         })
 }
 

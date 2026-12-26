@@ -3,6 +3,7 @@
 use super::details::SoundDetails;
 use super::look::moment;
 use crate::theme::{ActiveTokens as _, radius, u};
+use crate::ui::SteadyTooltip as _;
 use deck_soundboard::{MAX_FADE, Sound, Waveform};
 use gpui_kit::accesskit::ActionData;
 use gpui_kit::base::TestSupportExt as _;
@@ -326,7 +327,7 @@ impl SoundDetails {
             .focus_visible(|style| style.border_color(ring))
             .cursor(CursorStyle::ResizeLeftRight)
             .when(is_dragged, |this| this.border_color(accent.opacity(0.5)))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {

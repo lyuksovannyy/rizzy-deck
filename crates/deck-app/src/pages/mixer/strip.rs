@@ -6,6 +6,7 @@ use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
 use crate::builtin_keys;
 use crate::services::{ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
+use crate::ui::SteadyTooltip as _;
 use crate::ui::{confirm, icon};
 use deck_audio::{
     AudioError, ChannelConfig, ChannelId, DeviceInfo, DeviceSelection, Direction, Endpoint, MixId,
@@ -806,7 +807,7 @@ impl Strip {
                     this.rename(window, cx);
                 }
             }))
-            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
     }
 
     fn title(&self, cx: &App) -> Div {
@@ -864,7 +865,7 @@ impl Strip {
             .text_size(u(text::SMALL))
             .line_height(u(16.0))
             .text_color(color)
-            .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
             .child(text)
     }
 

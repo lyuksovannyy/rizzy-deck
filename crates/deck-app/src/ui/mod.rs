@@ -37,7 +37,7 @@ pub use setting_row::{SettingRow, setting_group};
 pub use shortcut_field::{ShortcutField, ShortcutFieldEvent};
 pub use swatches::{Swatches, color_button};
 pub use switch::Switch;
-pub use tooltip::ActionTooltip;
+pub use tooltip::{ActionTooltip, SteadyTooltip};
 pub use unavailable::Unavailable;
 pub use undo_bar::{Removed, UndoBar};
 

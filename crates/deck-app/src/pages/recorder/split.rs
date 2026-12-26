@@ -19,7 +19,7 @@ use super::{RecorderPage, View};
 use crate::builtin_keys;
 use crate::services::{Audio, Media, MediaSource, is_matched, split_source};
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{DISABLED, ROW_INSET, SearchField, SectionHeader, icon};
+use crate::ui::{DISABLED, ROW_INSET, SearchField, SectionHeader, SteadyTooltip as _, icon};
 use deck_capture::PickTarget;
 use deck_core::media::{SourceId, SourceKind};
 use deck_recorder::{
@@ -1286,7 +1286,7 @@ impl RecorderPage {
             .border_2()
             .border_color(tokens.accent.opacity(if has_ring { 1.0 } else { 0.0 }))
             .child(card)
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .steady_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_pick(&clicked, cx)))
             .into_any_element()
     }
@@ -1324,7 +1324,7 @@ impl RecorderPage {
                         .opacity(DISABLED),
                 )
                 .when(!pick.is_missing, |this| {
-                    this.tooltip(|window, cx| {
+                    this.steady_tooltip(|window, cx| {
                         Tooltip::new("Tick it to see its level").build(window, cx)
                     })
                 })
@@ -1424,7 +1424,9 @@ impl RecorderPage {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis_start()
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .steady_tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
                             .child(place),
                     ),
             )
@@ -1660,9 +1662,7 @@ impl RecorderPage {
             cx.notify();
         }))
         .when(can_rename, |this| {
-            this.tooltip(|window, cx| {
-                Tooltip::new("Double-click or F2 to rename").build(window, cx)
-            })
+            this.steady_tooltip(|window, cx| Tooltip::new(how_to_rename(cx)).build(window, cx))
         })
         .into_any_element()
     }
@@ -1898,13 +1898,23 @@ fn group_title(title: &'static str, control: Option<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
+/// How the name of something in the list is edited, with the key unless a shortcut of the user has it.
+fn how_to_rename(cx: &App) -> &'static str {
+    match builtin_keys::are_replaced(builtin_keys::RENAME_FILE.keys, cx) {
+        true => "Double-click to rename",
+        false => "Double-click or F2 to rename",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // GPUI has a `test` of its own.
+    use crate::services::headless::{Headless, settle};
     use core::prelude::v1::test;
     use deck_core::media::SourceInfo;
     use deck_recorder::SourceSpec;
+    use gpui_kit::TestAppContext;
 
     fn listed(id: &str, kind: SourceKind, name: &str, detail: &str) -> MediaSource {
         MediaSource {
@@ -1975,5 +1985,21 @@ mod tests {
             ("Nothing is ticked yet".to_owned(), true)
         );
         assert!(!plan(0, 0, true).1);
+    }
+
+    #[gpui_kit::test]
+    fn the_tooltip_leaves_out_a_replaced_key(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let app = Headless::start(folder.path()).unwrap();
+        app.install(cx);
+        let text = |cx: &mut TestAppContext| cx.update(|cx| how_to_rename(cx));
+        assert_eq!(text(cx), "Double-click or F2 to rename");
+        let owner = app.services.shortcuts.owner("test");
+        let keys = "F2".parse().unwrap();
+        owner.register("one", keys, "Something else").unwrap();
+        settle(cx, "the shortcut", |_| {
+            app.services.shortcuts.is_in_force(keys)
+        });
+        assert_eq!(text(cx), "Double-click to rename");
     }
 }

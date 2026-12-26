@@ -6,7 +6,9 @@ use super::parts::{icon_button, is_cut, menu_item};
 use crate::builtin_keys;
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, radius, text, u};
-use crate::ui::{EmptyState, ICON_GAP, ListRow, ROW_INSET, SearchField, confirm};
+use crate::ui::{
+    EmptyState, ICON_GAP, ListRow, ROW_INSET, SearchField, SteadyTooltip as _, confirm,
+};
 use deck_ai::{ConversationId, ConversationSummary};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -322,7 +324,7 @@ impl ConversationList {
             .id(("conversation", index))
             .h(u(ROW))
             .when(cut, |this| {
-                this.tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+                this.steady_tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
             })
             .child(
                 ListRow::new(SharedString::from(format!("ai-{}", known.id)), title)
