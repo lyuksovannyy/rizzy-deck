@@ -196,15 +196,30 @@ fn register(services: &Services) {
     );
     for (id, title) in Catalog::category_titles() {
         add(
-            Command::new(category_command(id), format!("Emoji Picker: {title}"))
-                .with_icon(crate::emoji::category_icon(id))
-                .with_keywords(["emoji", "symbols", "characters"]),
+            Command::new(
+                category_command(id),
+                format!("Emoji Picker: {}", title_case(title)),
+            )
+            .with_icon(crate::emoji::category_icon(id))
+            .with_keywords(["emoji", "symbols", "characters"]),
             EmojiStart {
                 category: Some(id.to_owned()),
                 ..EmojiStart::default()
             },
         );
     }
+}
+
+/// The title of a category as the titles of commands are written: "Lines, Boxes and Blocks".
+fn title_case(title: &str) -> String {
+    let words = title.split(' ').map(|word| {
+        let mut letters = word.chars();
+        match letters.next() {
+            Some(first) if word != "and" => first.to_uppercase().chain(letters).collect(),
+            _ => word.to_owned(),
+        }
+    });
+    words.collect::<Vec<String>>().join(" ")
 }
 
 /// The command that opens the picker at a category.
@@ -223,6 +238,15 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
+    fn titles_of_commands_have_capitals() {
+        assert_eq!(
+            title_case("Lines, boxes and blocks"),
+            "Lines, Boxes and Blocks"
+        );
+        assert_eq!(title_case("Arrows"), "Arrows");
+    }
+
+    #[test]
     fn every_category_has_a_command() {
         let (services, requests) =
             Services::new(Paths::with_root("/nowhere"), SettingsStore::in_memory());
@@ -231,7 +255,8 @@ mod tests {
             let id = category_command(category.id);
             let command = services.commands.get(id.as_str()).unwrap();
             assert!(id.is_well_formed(), "{id}");
-            assert!(command.title.ends_with(category.title));
+            let title = title_case(category.title);
+            assert_eq!(command.title, format!("Emoji Picker: {title}"));
             let icon = icon_path(command.icon.as_deref().unwrap());
             assert!(Assets.load(&icon).unwrap().is_some(), "{icon}");
             services.commands.invoke(&Invocation::new(id)).unwrap();
