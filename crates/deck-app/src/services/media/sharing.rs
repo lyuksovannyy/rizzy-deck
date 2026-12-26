@@ -63,8 +63,10 @@ impl Refusal {
 #[derive(Default)]
 struct State {
     refused: HashMap<String, Refusal>,
-    /// What the user has asked for and nobody has opened yet.
-    permits: HashSet<String>,
+    /// What the user has asked for and nobody has opened yet, each with the number of its asking.
+    permits: HashMap<String, u64>,
+    /// The number of the last asking.
+    asked: u64,
     /// What is being opened with a permit.
     asking: HashSet<String>,
     /// The pickers that are being opened without one. Their remembered choice may be used up already.
@@ -189,14 +191,19 @@ impl Media {
             return Ok((self.0.capture.get()?.open(spec, options)?, None));
         };
         let shares = &self.0.shares;
-        // Nobody waits for the answer to another question only to hear a no.
-        if !lock(&shares.state).permits.contains(&key) {
+        // Nobody waits for the answer to another question only to hear a no. But while the user is being
+        // asked for this very source, the old refusal says nothing: wait for the answer.
+        let is_being_asked = {
+            let state = lock(&shares.state);
+            state.permits.contains_key(&key) || state.asking.contains(&key)
+        };
+        if !is_being_asked {
             self.look(spec, &key)?;
         }
         let _turn = may_ask(spec).then(|| lock(&shares.question));
         let has_permit = {
             let mut state = lock(&shares.state);
-            let has_permit = state.permits.remove(&key);
+            let has_permit = state.permits.remove(&key).is_some();
             if has_permit {
                 state.asking.insert(key.clone());
             }
@@ -338,7 +345,7 @@ impl Media {
                 let state = lock(&self.0.shares.state);
                 key != refused
                     && !state.open.contains(&key)
-                    && !state.permits.contains(&key)
+                    && !state.permits.contains_key(&key)
                     && !state.refused.contains_key(&key)
             };
             if is_free {
@@ -436,7 +443,7 @@ impl Media {
     pub fn is_asking(&self, source: &SourceSpec) -> bool {
         self.share_of(source).is_some_and(|key| {
             let state = lock(&self.0.shares.state);
-            state.asking.contains(&key) || state.permits.contains(&key)
+            state.asking.contains(&key) || state.permits.contains_key(&key)
         })
     }
 
@@ -457,7 +464,10 @@ impl Media {
         let Some(spec) = self.capture_of(source) else {
             return;
         };
-        let Some(key) = key_of(&spec).filter(|key| self.permit(key)) else {
+        let Some(key) = key_of(&spec) else {
+            return;
+        };
+        let Some(permit) = self.permit(&key) else {
             return;
         };
         let this = self.clone();
@@ -465,8 +475,9 @@ impl Media {
             .name("ask to share".into())
             .spawn(move || {
                 let opened = this.open_video_source(VideoSource::Capture(spec));
-                // It is still there if somebody else was opening the source already.
-                this.take_back(&key);
+                // It is still there if somebody else was opening the source already. A later asking for
+                // the same source is not ours to take back.
+                this.take_back(&key, permit);
                 match opened {
                     Ok(stream) => this.hand_over(&stream),
                     Err(error) => log::info!("{key} was asked for: {error}"),
@@ -488,28 +499,43 @@ impl Media {
     /// Asks for what [`Media::new_picker_id`] has made and nobody has yet, and says whether the user chose something. A refusal is
     /// forgotten with the source. Blocks until the answer.
     pub fn open_chosen(&self, id: &SourceId) -> Result<(), MediaError> {
-        self.permit(id.as_str());
+        let permit = self.permit(id.as_str());
         let opened = self.open_video(id).map(drop);
-        self.take_back(id.as_str());
+        if let Some(permit) = permit {
+            self.take_back(id.as_str(), permit);
+        }
         if opened.is_err() {
             self.forget_refusal(id);
         }
         opened
     }
 
-    fn permit(&self, key: &str) -> bool {
-        let is_new = {
+    /// Lets the next opening of this source ask the user. None if it is being asked for already.
+    fn permit(&self, key: &str) -> Option<u64> {
+        let permit = {
             let mut state = lock(&self.0.shares.state);
-            !state.asking.contains(key) && state.permits.insert(key.to_owned())
+            if state.asking.contains(key) || state.permits.contains_key(key) {
+                None
+            } else {
+                state.asked += 1;
+                let number = state.asked;
+                state.permits.insert(key.to_owned(), number);
+                Some(number)
+            }
         };
-        if is_new {
+        if permit.is_some() {
             self.0.changes.publish(());
         }
-        is_new
+        permit
     }
 
-    fn take_back(&self, key: &str) {
-        let had = lock(&self.0.shares.state).permits.remove(key);
+    /// Takes back the permit of one asking, if nobody has used it. A newer one for the same source stays.
+    fn take_back(&self, key: &str, permit: u64) {
+        let had = {
+            let mut state = lock(&self.0.shares.state);
+            let is_ours = state.permits.get(key) == Some(&permit);
+            is_ours && state.permits.remove(key).is_some()
+        };
         if had {
             self.0.changes.publish(());
         }
