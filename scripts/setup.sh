@@ -1002,7 +1002,7 @@ desktop_packages() {
 }
 
 step_desktop() {
-  local packages answer=y
+  local packages answer=y units="pipewire.socket pipewire-pulse.socket wireplumber.service"
   STEP="installing PipeWire and the portals"
   title "PipeWire, the desktop portal and an emoji font"
   say "  PipeWire with WirePlumber is for the mixer, routes and the virtual microphone; the portal for"
@@ -1031,14 +1031,23 @@ step_desktop() {
       return
     fi
   fi
-  if command -v systemctl >/dev/null &&
-    ! systemctl --user is-active --quiet pipewire.socket pipewire.service; then
+  command -v systemctl >/dev/null || return 0
+  if ! systemctl --user is-active --quiet pipewire.socket pipewire.service 2>/dev/null; then
+    # Such as in a container, after "su", or in WSL without systemd.
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+      say "  PipeWire does not run for your user, and systemd cannot be asked to start it from here."
+      skipped "starting PipeWire. If the mixer lacks it after the next login: systemctl --user enable --now $units"
+      return
+    fi
     say "  PipeWire does not run for your user. This starts it now and at every login."
-    if ask "Start PipeWire?" y; then
-      run systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service
-      undo "PipeWire at login:" "systemctl --user disable --now pipewire.socket pipewire-pulse.socket wireplumber.service"
-    else
+    # shellcheck disable=SC2086 # a list of names
+    if ! ask "Start PipeWire?" y; then
       skipped "starting PipeWire: the mixer has no virtual devices without it"
+    elif try systemctl --user enable --now $units; then
+      undo "PipeWire at login:" "systemctl --user disable --now $units"
+    else
+      say "  That did not work; see the message above. The other steps go on."
+      skipped "starting PipeWire: systemd could not do it"
     fi
   fi
 }

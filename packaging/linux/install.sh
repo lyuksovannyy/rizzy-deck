@@ -51,8 +51,13 @@ case "${1:-}" in
     rm -f "$NOTICES/emoji-unicode.txt" "$NOTICES/emoji-aliases.txt"
     # Of an installation that was cut off.
     rm -f "$BINARY.new" "$ENTRY.new" "$ICON.new" "$NOTICES/emoji-unicode.txt.new" "$NOTICES/emoji-aliases.txt.new"
-    rmdir "$NOTICES" 2>/dev/null || true
+    # Only if they are empty. The other folders are ordinary ones that programs share.
+    rmdir "$NOTICES" "$DEST/share/licenses" 2>/dev/null || true
     refresh
+    # What refresh makes is of no use without any launcher entry.
+    if ! compgen -G "$DEST/share/applications/*.desktop" >/dev/null; then
+      rm -f "$DEST/share/applications/mimeinfo.cache"
+    fi
     echo "Removed rizzy-deck from $DEST. Settings and content are still there."
     exit 0
     ;;
