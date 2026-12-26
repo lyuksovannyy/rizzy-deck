@@ -1507,3 +1507,79 @@ fn the_speed_is_one_when_nothing_is_behind() {
     assert!(start.iter().chain(&later).all(|speed| *speed > 0.9));
     handle.stop().wait().unwrap();
 }
+
+/// Two choices of sound that differ in everything, in a recording and a replay at the same time.
+#[test]
+#[ignore = "runs ffmpeg"]
+fn all_files_have_the_sound_that_is_set() {
+    let kinds = [
+        (
+            (AudioCodec::Opus, AudioFileFormat::Wav, BitDepth::Bits24),
+            ("opus", "48000"),
+            ("wav", "pcm_s24le", "44100"),
+        ),
+        (
+            (AudioCodec::Flac, AudioFileFormat::M4a, BitDepth::Bits16),
+            ("flac", "44100"),
+            ("m4a", "aac", "44100"),
+        ),
+    ];
+    for ((codec, format, depth), video, (extension, coded, rate)) in kinds {
+        let studio = studio(
+            RecordingSetup {
+                call: CallRule::NOBODY,
+                audio: vec![beep()],
+                sources: vec![
+                    IsoSource::video("Screen", flash()).with_audio("test:beep"),
+                    IsoSource::audio("Beep", "test:beep", SourceKind::AppAudio),
+                    IsoSource::audio("Voice", "test:beep", SourceKind::Microphone),
+                ],
+                ..RecordingSetup::default()
+            },
+            |settings| {
+                settings.container = Container::Mp4;
+                settings.encoder = EncoderPreference::Software;
+                settings.audio_codec = codec;
+                settings.audio_files = format;
+                settings.audio_bits = depth;
+                settings.audio_file_bits = depth;
+                settings.audio_rate = SampleRate::Hz44100;
+                settings.record_sources = true;
+                settings.replay_sources = true;
+            },
+        );
+        let handle = studio.recorder.handle();
+        handle.start_replay().wait().unwrap();
+        sleep(ms(2500));
+        handle.start(StartOptions::default()).wait().unwrap();
+        sleep(ms(3500));
+        let replay = handle.save_replay(None).wait().unwrap();
+        let recording = handle.stop().wait().unwrap();
+        for saved in [replay, recording] {
+            let sound_of = |file: &Path| {
+                let info = probe(file);
+                let streams = info["streams"].as_array().unwrap().clone();
+                let sound = streams.into_iter().find(|s| s["codec_type"] == "audio");
+                let sound = sound.unwrap();
+                let text = |key: &str| sound[key].as_str().unwrap().to_owned();
+                (text("codec_name"), text("sample_rate"))
+            };
+            let own = |(codec, rate): (&str, &str)| (codec.to_owned(), rate.to_owned());
+            let program = saved.program.unwrap();
+            assert_eq!(program.extension().unwrap(), "mp4");
+            assert_eq!(sound_of(&program), own(video));
+            let screen = saved.folder.join("Screen/stream.mkv");
+            assert_eq!(sound_of(&screen), own(video));
+            let seen = flashes(&program);
+            assert_in_sync(&seen, &beeps(&program, 0), 2);
+            assert_in_sync(&seen, &beeps(&screen, 0), 2);
+            let manifest = Manifest::load(&saved.folder).unwrap();
+            let files: Vec<_> = manifest.tracks.iter().map(|track| &track.file).collect();
+            let alone = format!("Beep/stream audio.{extension}");
+            assert!(files.contains(&&alone), "{files:?}");
+            let alone = saved.folder.join(alone);
+            assert_eq!(sound_of(&alone), own((coded, rate)));
+            assert_in_sync(&seen, &beeps(&alone, 0), 2);
+        }
+    }
+}

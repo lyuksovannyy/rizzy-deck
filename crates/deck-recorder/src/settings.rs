@@ -1,6 +1,9 @@
 //! The recorder's part of the settings file.
 
-use crate::encoder::{AudioCodec, AudioFileFormat, EncoderPreference, Quality, VideoCodec};
+use crate::encoder::{
+    AudioCodec, AudioFileFormat, AudioSupport, BitDepth, EncoderPreference, Quality, SampleRate,
+    VideoCodec,
+};
 use crate::pacing::FrameRate;
 use deck_core::settings::{Section, SettingDescriptor, SettingKind};
 use serde::{Deserialize, Serialize};
@@ -53,6 +56,12 @@ pub struct RecorderSettings {
     pub audio_bitrate: u32,
     /// The format of files with only sound.
     pub audio_files: AudioFileFormat,
+    /// How exactly the sound in video files is stored, if that is without loss.
+    pub audio_bits: BitDepth,
+    /// The same for files with only sound.
+    pub audio_file_bits: BitDepth,
+    /// The sample rate of all files, except for Opus.
+    pub audio_rate: SampleRate,
     /// Record the program, the picture of the active scene.
     pub record_program: bool,
     /// Record the selected sources, each into its own file.
@@ -88,6 +97,10 @@ impl Default for RecorderSettings {
             audio_codec: AudioCodec::Aac,
             audio_bitrate: 192,
             audio_files: AudioFileFormat::Flac,
+            // Both as they were before there was a choice.
+            audio_bits: BitDepth::Bits24,
+            audio_file_bits: BitDepth::Bits16,
+            audio_rate: SampleRate::Hz48000,
             record_program: true,
             record_sources: false,
             source_fps: 0,
@@ -156,6 +169,41 @@ impl RecorderSettings {
         (megabits * codec * part * 125_000.0 * seconds) as u64
     }
 
+    /// The same with other kinds of sound in place of those that ffmpeg cannot make.
+    pub(crate) fn adapted_to(&self, support: &AudioSupport) -> Self {
+        let codec = support.codec(self.audio_codec);
+        let format = support.format(self.audio_files);
+        if codec != self.audio_codec {
+            let set = self.audio_codec.name();
+            log::warn!("ffmpeg cannot make {set}: videos have {}", codec.name());
+        }
+        if format != self.audio_files {
+            let set = self.audio_files.name();
+            log::warn!(
+                "ffmpeg cannot make {set}: sound files are {}",
+                format.name()
+            );
+        }
+        Self {
+            audio_codec: codec,
+            audio_files: format,
+            ..self.clone()
+        }
+    }
+
+    /// How the sound of video files is encoded, and the sample rate it has to have before.
+    pub(crate) fn video_sound(&self) -> (Vec<String>, SampleRate) {
+        let args = self.audio_codec.args(self.audio_bitrate, self.audio_bits);
+        (args, self.audio_codec.rate(self.audio_rate))
+    }
+
+    /// The same for files with only sound.
+    pub(crate) fn file_sound(&self) -> (Vec<String>, SampleRate) {
+        let format = self.audio_files;
+        let args = format.codec_args(self.audio_bitrate, self.audio_file_bits);
+        (args, format.rate(self.audio_rate))
+    }
+
     pub(crate) fn source_rate(&self, scene: FrameRate) -> FrameRate {
         match self.source_fps {
             0 => scene,
@@ -171,6 +219,7 @@ impl Section for RecorderSettings {
         let new = |key, title, kind| SettingDescriptor::new(Self::NAME, key, title, kind);
         let choice =
             |options: &[(&'static str, &'static str)]| SettingKind::choice(options.iter().copied());
+        let bits = || SettingKind::choice([(16, "16 bit"), (24, "24 bit")]);
         vec![
             new(
                 "output_dir",
@@ -235,28 +284,52 @@ impl Section for RecorderSettings {
                 "audio_codec",
                 "Sound in videos",
                 choice(&[
-                    ("aac", "AAC"),
-                    ("opus", "Opus"),
-                    ("flac", "FLAC (lossless)"),
+                    ("aac", "AAC (plays everywhere)"),
+                    ("opus", "Opus (better at the same size)"),
+                    ("flac", "FLAC (no loss)"),
                 ]),
-            ),
-            new(
-                "audio_bitrate",
-                "Sound quality",
-                SettingKind::number_in(64.0, 320.0, 32.0, "kbit/s"),
             )
-            .with_description("For compressed formats."),
+            .with_description("Not every player reads Opus and FLAC, in MP4 fewer than in MKV.")
+            .with_keywords(["audio", "codec", "format", "lossless"]),
             new(
                 "audio_files",
                 "Sound files",
                 choice(&[
-                    ("flac", "FLAC (lossless)"),
-                    ("wav", "WAV"),
+                    ("flac", "FLAC (no loss)"),
+                    ("wav", "WAV (no loss, large)"),
                     ("mp3", "MP3"),
-                    ("ogg", "Opus"),
+                    ("m4a", "M4A (AAC)"),
+                    ("ogg", "Ogg Opus"),
+                    ("opus", "Opus"),
                 ]),
             )
-            .with_description("The format of files with a single source of sound."),
+            .with_description(
+                "The format of files with a single source of sound. M4A is only complete at the end: \
+                 if the computer crashes while recording, the file is lost.",
+            )
+            .with_keywords(["audio", "save", "format", "lossless", "aac"]),
+            new(
+                "audio_bitrate",
+                "Bitrate of sound",
+                SettingKind::number_in(64.0, 320.0, 32.0, "kbit/s"),
+            )
+            .with_description("For AAC, Opus, MP3 and M4A. More is better and larger.")
+            .with_keywords(["audio", "quality", "kbps"]),
+            new("audio_bits", "Bit depth in videos", bits())
+                .with_description("For FLAC. 24 bit leaves room for editing, 16 bit is smaller.")
+                .with_keywords(["audio", "sound", "quality"]),
+            new("audio_file_bits", "Bit depth of sound files", bits())
+                .with_description(
+                    "For FLAC and WAV. 24 bit leaves room for editing, 16 bit is smaller.",
+                )
+                .with_keywords(["audio", "quality"]),
+            new(
+                "audio_rate",
+                "Sample rate",
+                SettingKind::choice([(48_000, "48 kHz"), (44_100, "44.1 kHz")]),
+            )
+            .with_description("48 kHz is usual for videos, 44.1 kHz for music. Opus always has 48 kHz.")
+            .with_keywords(["audio", "sound", "hz"]),
             new("record_program", "Record the scene", SettingKind::Toggle)
                 .with_description("The picture of the active scene with the mixed sound."),
             new(
@@ -346,6 +419,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn read(text: &str) -> SettingsStore {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = deck_core::paths::Paths::with_root(dir.path());
+        paths.create_all().unwrap();
+        std::fs::write(paths.settings_file(), text).unwrap();
+        let store = SettingsStore::open(&paths).unwrap();
+        store.register::<RecorderSettings>();
+        store
+    }
+
+    #[test]
+    fn an_old_file_loads_as_it_was() {
+        // All there was of sound before the sample rate and the bit depth.
+        let old = "[recorder]\ncodec = \"hevc\"\naudio_codec = \"flac\"\naudio_bitrate = 224\n\
+                   audio_files = \"ogg\"\nreplay_seconds = 60\n";
+        let settings: RecorderSettings = read(old).get();
+        let wanted = RecorderSettings {
+            codec: VideoCodec::Hevc,
+            audio_codec: AudioCodec::Flac,
+            audio_bitrate: 224,
+            audio_files: AudioFileFormat::Ogg,
+            replay_seconds: 60,
+            ..RecorderSettings::default()
+        };
+        assert_eq!(settings, wanted);
+        // FLAC in videos had 24 bit and sound files 16, all with 48 kHz.
+        assert_eq!(settings.audio_bits, BitDepth::Bits24);
+        assert_eq!(settings.audio_file_bits, BitDepth::Bits16);
+        assert_eq!(settings.audio_rate, SampleRate::Hz48000);
+    }
+
+    #[test]
+    fn what_nobody_knows_costs_only_itself() {
+        let strange = "[recorder]\naudio_codec = \"vorbis\"\naudio_files = \"aiff\"\n\
+                       audio_bits = 20\naudio_file_bits = 24\naudio_rate = 96000\n\
+                       audio_bitrate = 128\nquality = \"best\"\n";
+        let store = read(strange);
+        let wanted = RecorderSettings {
+            audio_file_bits: BitDepth::Bits24,
+            audio_bitrate: 128,
+            quality: Quality::Best,
+            ..RecorderSettings::default()
+        };
+        assert_eq!(store.get::<RecorderSettings>(), wanted);
+        // And it can still be changed.
+        store.set_value("recorder.audio_rate", 44_100).unwrap();
+        let settings: RecorderSettings = store.get();
+        assert_eq!(settings.audio_rate, SampleRate::Hz44100);
+        assert_eq!(settings.audio_bitrate, 128);
+        assert!(store.set_value("recorder.audio_rate", 96_000).is_err());
+    }
+
+    #[test]
+    fn sound_that_ffmpeg_cannot_make_is_replaced() {
+        let settings = RecorderSettings {
+            audio_codec: AudioCodec::Opus,
+            audio_files: AudioFileFormat::Mp3,
+            audio_rate: SampleRate::Hz44100,
+            ..RecorderSettings::default()
+        };
+        assert_eq!(settings.adapted_to(&AudioSupport::default()), settings);
+        let (args, rate) = settings.video_sound();
+        assert_eq!((&*args[1], rate), ("libopus", SampleRate::Hz48000));
+        let support = AudioSupport::with_encoders(|name| !name.starts_with("lib"));
+        let settings = settings.adapted_to(&support);
+        let (args, rate) = settings.video_sound();
+        assert_eq!((&*args[1], rate), ("aac", SampleRate::Hz44100));
+        let (args, rate) = settings.file_sound();
+        assert_eq!((&*args[1], rate), ("flac", SampleRate::Hz44100));
     }
 
     #[test]

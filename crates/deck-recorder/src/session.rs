@@ -11,7 +11,9 @@ use crate::audio::{Limiter, SpeechLog, Stereo};
 use crate::compositor::{BufferPool, Compositor, Purpose, bgra_to_nv12};
 use crate::disk;
 use crate::early::EarlySound;
-use crate::encoder::{AudioFileFormat, Backend, Encoder, EncoderCatalog, Room, VideoCodec};
+use crate::encoder::{
+    AudioFileFormat, Backend, Encoder, EncoderCatalog, Room, SampleRate, VideoCodec,
+};
 use crate::error::RecorderError;
 use crate::events::{Events, RecorderEvent, TrackHealth, TrackState};
 use crate::ffmpeg::Ffmpeg;
@@ -563,16 +565,15 @@ impl Core {
                 Target::Ring(ring)
             }
         };
-        let codec_args = match (&self.plan.destination, is_video) {
-            (_, true) => settings.audio_codec.args(settings.audio_bitrate),
-            (Destination::Folder(_), false) => {
-                settings.audio_files.codec_args(settings.audio_bitrate)
-            }
-            // Encoded once more when it is saved, to begin at exactly the right sample.
+        let (codec_args, rate) = match (&self.plan.destination, is_video) {
+            (_, true) => settings.video_sound(),
+            (Destination::Folder(_), false) => settings.file_sound(),
+            // Encoded once more when it is saved, to begin at exactly the right sample, and only
+            // then in the format that is set. It has to be as exact as that.
             (Destination::Rings { .. }, false) => {
-                let mut args = AudioFileFormat::Flac.codec_args(0);
+                let mut args = AudioFileFormat::Flac.codec_args(0, settings.audio_file_bits);
                 args.extend(["-frame_size", "1024"].map(str::to_owned));
-                args
+                (args, SampleRate::default())
             }
         };
         let has_early = is_video && entry.track.lock().is_some();
@@ -598,6 +599,7 @@ impl Core {
             AudioPart {
                 titles: entry.streams.clone(),
                 codec_args,
+                rate,
             },
             at,
             Before {
@@ -1809,8 +1811,8 @@ impl Session {
         let is_program = entry.id == PROGRAM_STEM;
         let (extension, args) = if entry.size.lock().is_none() {
             let format = settings.audio_files;
-            let mut args = format.codec_args(settings.audio_bitrate);
-            args.extend(["-af".to_owned(), replay_padding(first_ms)]);
+            let (mut args, rate) = settings.file_sound();
+            args.extend(["-af".to_owned(), replay_padding(first_ms, rate)]);
             args.extend(format.container_args().iter().map(|arg| (*arg).to_owned()));
             (format.extension(), args)
         } else if is_program && settings.container == Container::Mp4 {
@@ -1877,10 +1879,11 @@ fn part_span(
 
 /// The filter that puts silence before the sound of a replay that begins this late. `aresample` can
 /// do that as well, but makes all of it at once in memory.
-fn replay_padding(first_ms: u64) -> String {
+fn replay_padding(first_ms: u64, rate: SampleRate) -> String {
     let samples = first_ms * u64::from(SAMPLE_RATE) / 1000;
     format!(
-        "aresample=async=1:min_hard_comp=0.01,adelay=delays={samples}S:all=1,asetpts=N,{}",
+        "aresample=async=1:min_hard_comp=0.01,adelay=delays={samples}S:all=1,asetpts=N{},{}",
+        rate.filter(),
         crate::pipeline::even_blocks(4096)
     )
 }
@@ -1894,7 +1897,9 @@ pub(crate) fn separate_streams(audio: &[AudioTrackSpec]) -> Vec<(SourceId, Strin
         .collect()
 }
 
-/// How to copy media into a file of this kind.
+/// How to copy media into a file of this kind. Both take every [`AudioCodec`](crate::AudioCodec);
+/// older versions of ffmpeg call Opus and FLAC in MP4 an experiment, and want to be told that it is
+/// meant.
 fn container_args(container: Container, codec: Option<VideoCodec>) -> Vec<String> {
     let args: &[&str] = match (container, codec) {
         (Container::Mkv, _) => &["-c", "copy", "-f", "matroska"],
@@ -1904,12 +1909,23 @@ fn container_args(container: Container, codec: Option<VideoCodec>) -> Vec<String
             "copy",
             "-tag:v",
             "hvc1",
+            "-strict",
+            "experimental",
             "-f",
             "mp4",
             "-movflags",
             "+faststart",
         ],
-        (Container::Mp4, _) => &["-c", "copy", "-f", "mp4", "-movflags", "+faststart"],
+        (Container::Mp4, _) => &[
+            "-c",
+            "copy",
+            "-strict",
+            "experimental",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+faststart",
+        ],
     };
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
@@ -2280,5 +2296,173 @@ mod tests {
         assert_eq!(picture[..16], data[..16], "the brightness is not touched");
         let woven: Vec<u8> = (0..4).flat_map(|n| [data[16 + n], data[20 + n]]).collect();
         assert_eq!(picture[16..], woven[..]);
+    }
+
+    /// What ffprobe says about the sound of a file: codec, sample rate, bits and length.
+    fn sound_of(file: &Path) -> (String, u32, u32, f64) {
+        let entries = "stream=codec_name,sample_rate,bits_per_raw_sample:format=duration";
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0", "-of", "json"])
+            .args(["-show_entries", entries])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", file.display());
+        assert!(output.stderr.is_empty(), "{}", file.display());
+        let found: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let stream = &found["streams"][0];
+        let number = |value: &serde_json::Value| value.as_str().and_then(|v| v.parse::<f64>().ok());
+        (
+            stream["codec_name"].as_str().unwrap_or_default().to_owned(),
+            number(&stream["sample_rate"]).unwrap_or_default() as u32,
+            number(&stream["bits_per_raw_sample"]).unwrap_or_default() as u32,
+            number(&found["format"]["duration"]).unwrap_or_default(),
+        )
+    }
+
+    /// Reads a file to its end, as a player does.
+    fn plays(ffmpeg: &Ffmpeg, file: &Path) {
+        let args = ["-xerror", "-i", &file_argument(file), "-f", "null", "-"];
+        let limit = Duration::from_secs(20);
+        ffmpeg.run("playing", args, &[], limit).unwrap();
+    }
+
+    /// Every combination of the settings for sound, with the arguments a recording has. It needs
+    /// nothing but ffmpeg and ffprobe, and leaves nothing outside of its temporary folder.
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn every_kind_of_sound_is_written_and_opens() {
+        use crate::encoder::{AudioCodec, BitDepth, Quality};
+        use crate::pipeline::{Output, Pipeline, SoundStart, VideoPart};
+        let ffmpeg = Ffmpeg::locate(None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let picture = Bytes::from(vec![100; 64 * 64 * 3 / 2]);
+        let video = VideoPart {
+            raw: RawVideo {
+                width: 64,
+                height: 64,
+                rate: FrameRate::FPS_30,
+            },
+            encoder: Encoder {
+                backend: Backend::Software,
+                codec: VideoCodec::H264,
+                device: None,
+            },
+            quality: Quality::Small,
+            share: 1,
+        };
+        // A second of a tone.
+        let record = |video: Option<&VideoPart>, output, (codec_args, rate)| {
+            let part = AudioPart {
+                titles: vec!["Tone".into()],
+                codec_args,
+                rate,
+            };
+            let start = SoundStart {
+                from: Some(0),
+                earlier: None,
+            };
+            let pipeline = Pipeline::start(&ffmpeg, video, &part, output, start).unwrap();
+            for n in 0..30 {
+                if video.is_some() {
+                    pipeline.push_video(FrameRate::FPS_30.time_of(n), picture.clone());
+                }
+                let tone = |i: u64| [((n * 1600 + i) as f32 * 0.0576).sin() * 0.3; 2];
+                let tone: Vec<_> = (0..1600).map(tone).collect();
+                pipeline.push_audio(0, n * 1600, &tone);
+            }
+            pipeline.finish().unwrap();
+        };
+        let check = |what: &str, file: &Path, codec: &str, rate: u32, bits: Option<u32>| {
+            let found = sound_of(file);
+            plays(&ffmpeg, file);
+            println!(
+                "{what:<36} {} {} {} {:.3} s",
+                found.0, found.1, found.2, found.3
+            );
+            assert_eq!((&*found.0, found.1), (codec, rate), "{what}");
+            assert!(bits.is_none_or(|bits| bits == found.2), "{what}: {found:?}");
+            assert!((found.3 - 1.0).abs() < 0.08, "{what}: {found:?}");
+        };
+        let mut settings = RecorderSettings::default();
+        for (depth, rate) in BitDepth::ALL
+            .into_iter()
+            .flat_map(|depth| SampleRate::ALL.map(|rate| (depth, rate)))
+        {
+            settings.audio_bits = depth;
+            settings.audio_file_bits = depth;
+            settings.audio_rate = rate;
+            let about = format!("{} bit {} Hz", depth.bits(), rate.hertz());
+            for codec in AudioCodec::ALL {
+                settings.audio_codec = codec;
+                let mkv = dir.path().join("a.mkv");
+                let sound = settings.video_sound();
+                let hertz = sound.1.hertz();
+                record(Some(&video), Output::Matroska(mkv.clone()), sound);
+                let bits = codec.is_lossless().then_some(depth.bits());
+                let name = codec.name().to_lowercase();
+                check(
+                    &format!("MKV {} {about}", codec.name()),
+                    &mkv,
+                    &name,
+                    hertz,
+                    bits,
+                );
+                let args = container_args(Container::Mp4, Some(VideoCodec::H264));
+                let mp4 = replace_file(&ffmpeg, &mkv, None, "mp4", &args).unwrap();
+                check(
+                    &format!("MP4 {} {about}", codec.name()),
+                    &mp4,
+                    &name,
+                    hertz,
+                    bits,
+                );
+            }
+            for format in AudioFileFormat::ALL {
+                settings.audio_files = format;
+                let end = format.extension();
+                let file = dir.path().join(format!("a.{end}"));
+                let sound = settings.file_sound();
+                let hertz = sound.1.hertz();
+                record(None, Output::AudioFile(file.clone(), format), sound);
+                let codec = match (format, depth) {
+                    (AudioFileFormat::Flac, _) => "flac",
+                    (AudioFileFormat::Wav, BitDepth::Bits16) => "pcm_s16le",
+                    (AudioFileFormat::Wav, BitDepth::Bits24) => "pcm_s24le",
+                    (AudioFileFormat::Mp3, _) => "mp3",
+                    (AudioFileFormat::M4a, _) => "aac",
+                    (AudioFileFormat::Ogg | AudioFileFormat::Opus, _) => "opus",
+                };
+                // ffprobe has no raw bits for WAV with 16.
+                let bits = (format == AudioFileFormat::Flac).then_some(depth.bits());
+                check(
+                    &format!("{} {about}", format.name()),
+                    &file,
+                    codec,
+                    hertz,
+                    bits,
+                );
+                // As a replay is saved.
+                let raw = dir.path().join("raw.mkv");
+                let (mut args, rate) = settings.file_sound();
+                let ring = AudioFileFormat::Flac.codec_args(0, settings.audio_file_bits);
+                record(
+                    None,
+                    Output::Matroska(raw.clone()),
+                    (ring, SampleRate::default()),
+                );
+                args.extend(["-af".to_owned(), replay_padding(0, rate)]);
+                args.extend(format.container_args().iter().map(|arg| (*arg).to_owned()));
+                let saved = dir.path().join(format!("replay.{end}"));
+                remux(&ffmpeg, &raw, None, &args, &saved).unwrap();
+                check(
+                    &format!("replay {} {about}", format.name()),
+                    &saved,
+                    codec,
+                    hertz,
+                    bits,
+                );
+            }
+        }
     }
 }
