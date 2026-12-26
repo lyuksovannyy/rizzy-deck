@@ -28,6 +28,8 @@ struct Fake {
     /// There is always a chosen default, and it exists.
     is_strict: Mutex<bool>,
     call_microphone: Mutex<Option<String>>,
+    /// How many of the next removals of a device do not work.
+    refused_removals: Mutex<usize>,
     /// How many of the next changes of a default do not work.
     refused_defaults: Mutex<usize>,
     /// What the mixer records for the deck's microphone.
@@ -73,6 +75,7 @@ impl Fake {
             is_unconfirmed: Mutex::default(),
             is_strict: Mutex::default(),
             call_microphone: Mutex::default(),
+            refused_removals: Mutex::default(),
             refused_defaults: Mutex::default(),
             recorded: Mutex::default(),
             echoes: Mutex::default(),
@@ -336,6 +339,11 @@ impl RoutingBackend for Fake {
         let gate = self.gate.lock().clone();
         if let Some(gate) = gate {
             let _ = gate.recv_timeout(Duration::from_secs(20));
+        }
+        let refused = &mut *self.refused_removals.lock();
+        if *refused > 0 {
+            *refused -= 1;
+            return Err(RoutingError::NotApplied("it stays".into()));
         }
         let graph = self.live.get();
         let into = graph.links.iter().filter(|l| l.input_node == device.node);

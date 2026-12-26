@@ -616,7 +616,7 @@ impl Inner {
         state: &mut State,
     ) {
         state.takeover.lose();
-        if !self.mutes_apart(config, state) {
+        if !self.mutes_apart(config, &state.devices) {
             // From now on the deck's own device alone says it.
             state.takeover.is_silenced = false;
         }
@@ -718,8 +718,8 @@ impl Inner {
         let inherited = state.takeover.inherited(graph, ours, may_replace);
         let real = inherited.and_then(|m| real(graph, ours, &m.name));
         let real = real.and_then(|real| Some((real, muted(real)?)));
-        let mirrors = self.lets_sounds_through(config, state);
-        let is_apart = self.mutes_apart(config, state);
+        let mirrors = self.lets_sounds_through(config, &state.devices);
+        let is_apart = self.mutes_apart(config, &state.devices);
         let Takeover {
             mute, is_silenced, ..
         } = &mut state.takeover;
@@ -835,6 +835,47 @@ impl Inner {
         true
     }
 
+    /// Carries over what the user did to the mute just now, before the deck's microphone goes: later nobody
+    /// could tell. The router may have been busy with something else meanwhile.
+    pub(super) fn carry_last_mute(&self, config: &RoutingConfig, state: &mut State) {
+        let direction = Direction::Recording;
+        let graph = self.backend.graph();
+        let saved = state
+            .defaults
+            .source
+            .as_ref()
+            .map(|saved| saved.set.clone());
+        let is_default = |name: &String| graph.configured_defaults.get(direction) == Some(name);
+        let saved = saved.filter(|name| state.takeover.holds && is_default(name));
+        if let Some(ours) = saved.and_then(|name| graph.device(direction, &name)) {
+            state.failed.remove(MUTE);
+            self.carry_mute(&graph, ours, config, state);
+        }
+    }
+
+    /// Mutes the microphone that takes the place of the deck's if that one is muted: whoever has muted the
+    /// microphone in the system does not expect to be heard then.
+    pub(super) fn keep_muted(&self, saved: &SavedDefault) {
+        let graph = self.backend.graph();
+        let devices = || graph.devices(Direction::Recording);
+        let is_muted = |node: &Node| node.volume.is_some_and(|volume| volume.muted);
+        if graph.configured_defaults.get(Direction::Recording) != Some(&saved.set) {
+            // The user has chosen another one meanwhile.
+            return;
+        }
+        let ours = devices().find(|n| n.name == saved.set);
+        let previous = saved.previous.as_ref();
+        let next = previous.and_then(|name| devices().find(|n| n.name == *name));
+        let next = next.or_else(|| best(&graph, Direction::Recording, &saved.set));
+        if let Some(next) = next
+            && ours.is_some_and(is_muted)
+            && !is_muted(next)
+            && let Err(error) = self.backend.set_mute(next.id, true)
+        {
+            log::warn!("cannot mute {}: {error}", next.label());
+        }
+    }
+
     /// The system goes over to the microphone that the user has chosen when that is plugged in, and
     /// to a better one while the user has chosen none. It does not with the deck's as the default, so
     /// this does.
@@ -893,17 +934,7 @@ impl Inner {
         let previous = saved.previous.as_deref();
         let node = previous.and_then(|name| devices().find(|n| n.name == name));
         if direction == Direction::Recording {
-            // Whoever has muted the microphone in the system does not expect to be heard now.
-            let is_muted = |node: &Node| node.volume.is_some_and(|volume| volume.muted);
-            let ours = devices().find(|n| n.name == saved.set);
-            let next = node.or_else(|| best(&graph, direction, &saved.set));
-            if let Some(next) = next
-                && ours.is_some_and(is_muted)
-                && !is_muted(next)
-                && let Err(error) = self.backend.set_mute(next.id, true)
-            {
-                log::warn!("cannot mute {}: {error}", next.label());
-            }
+            self.keep_muted(saved);
         }
         let result = self.backend.set_default(direction, previous);
         match result {

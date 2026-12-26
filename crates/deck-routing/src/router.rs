@@ -22,7 +22,7 @@ use deck_core::fs::Loaded;
 use deck_core::paths::Paths;
 use failure::{Failure, is_temporary, is_timeout};
 use microphone::Takeover;
-use mute::Passing;
+use mute::{Passing, Standing};
 use parking_lot::Mutex;
 use resolve::{device_key, own_node, resolve, resolve_among, unresolved, with_setting};
 use routes::{Seen, Work, has_device, route_moves};
@@ -174,6 +174,10 @@ struct Inner {
     microphone: Mutex<SystemMicrophone>,
     /// The same.
     mute: Mutex<MicrophoneMute>,
+    /// The same, for whoever mutes the user.
+    standing: Mutex<Standing>,
+    /// Held by whoever does that. Taken before the state.
+    muting: Mutex<()>,
     /// Since when the voice is out of the microphone mix.
     held: Mutex<Option<Instant>>,
 }
@@ -418,6 +422,8 @@ impl Router {
             retry: AtomicBool::new(false),
             microphone: Mutex::default(),
             mute: Mutex::default(),
+            standing: Mutex::default(),
+            muting: Mutex::default(),
             held: Mutex::default(),
         });
         let worker = {
@@ -449,7 +455,7 @@ impl Router {
 
     /// The configuration in effect. Returns at once.
     pub fn config(&self) -> RoutingConfig {
-        self.inner.config.lock().clone()
+        self.inner.config()
     }
 
     /// Changes the configuration. The worker creates and removes devices and applies the rules
@@ -539,7 +545,8 @@ impl Router {
 
     /// Mutes or unmutes the user, or switches that with `None`, and returns whether the user is muted
     /// now. This is the mute of the default microphone. Where that would silence the sounds as well,
-    /// although [`RoutingConfig::sounds_while_muted`] is on, it is the one of the real microphone.
+    /// although [`RoutingConfig::sounds_while_muted`] is on, it is the one of the real microphone. The user
+    /// is silent at once, but the call may return later, and to unmute may take a while.
     pub fn mute_microphone(&self, muted: Option<bool>) -> Result<bool> {
         self.inner.mute_user(muted)
     }
@@ -617,6 +624,11 @@ impl Drop for Router {
 }
 
 impl Inner {
+    /// The configuration in effect.
+    fn config(&self) -> RoutingConfig {
+        self.config.lock().clone()
+    }
+
     fn wake(&self) {
         let _ = self.wake.try_send(());
     }
@@ -761,6 +773,7 @@ impl Inner {
             let action = action.clone();
             self.events.publish(RouterEvent::Resolved { action });
         }
+        self.show_standing(&self.config(), state);
         self.tell_microphone(state);
     }
 
@@ -845,6 +858,14 @@ impl Inner {
             .map(|(device, existing)| (device.clone(), existing.clone()))
             .collect();
         unwanted.sort_by_key(|(device, _)| *device == DeckDevice::Silence);
+        if (unwanted.iter()).any(|(device, _)| *device == DeckDevice::Microphone) {
+            self.carry_last_mute(config, state);
+            let is_replaced = (specs.iter()).any(|(device, _)| *device == DeckDevice::Microphone);
+            if let Some(saved) = state.defaults.source.as_ref().filter(|_| !is_replaced) {
+                // The default goes back only after the device is gone.
+                self.keep_muted(saved);
+            }
+        }
         for (kind, device) in unwanted {
             state.devices.remove(&kind);
             let linger = match kind {
@@ -1795,10 +1816,7 @@ impl Inner {
     /// `halfway`, which is the deadline of the backend now. Only what was done to devices that are not
     /// the deck's is undone even later: that would outlast this program.
     fn teardown(&self, halfway: Instant, until: Instant) -> Vec<RoutingError> {
-        let (restore, takes_microphone) = {
-            let config = self.config.lock();
-            (config.restore_defaults, config.takes_microphone())
-        };
+        let config = self.config();
         let state = &mut *self.state.lock();
         let mut errors = Vec::new();
         if std::mem::replace(&mut state.closed, true) {
@@ -1809,6 +1827,10 @@ impl Inner {
         if graph.nodes.is_empty() {
             // The server is gone, and so is everything in it.
             return errors;
+        }
+        if graph.has_session_manager {
+            // Before anything that takes time.
+            self.carry_last_mute(&config, state);
         }
         let is_late = || Instant::now() >= halfway;
         // The backend does not wait any more by then, so each of these takes a moment only.
@@ -1840,9 +1862,12 @@ impl Inner {
         if graph.has_session_manager {
             // First the defaults, so that streams have somewhere to go.
             // The deck's microphone goes with this program, so nobody can be left with it.
-            if !restore {
+            if !config.restore_defaults {
                 state.defaults.sink = None;
-                state.defaults.source.take_if(|_| !takes_microphone);
+                state
+                    .defaults
+                    .source
+                    .take_if(|_| !config.takes_microphone());
             }
             for direction in DIRECTIONS {
                 // Whenever it was tried last, this is the last time.

@@ -56,7 +56,8 @@ pub trait RoutingBackend: Send + Sync {
     fn subscribe(&self) -> flume::Receiver<GraphEvent>;
 
     /// Creates a virtual device and waits for it to appear. Returns the existing one if this
-    /// process has already created it.
+    /// process has already created it. A microphone is silent while it is muted, whatever was said to
+    /// [`set_sounds_through_mute`](Self::set_sounds_through_mute) before.
     fn create_device(&self, spec: &DeviceSpec) -> Result<VirtualDevice>;
 
     /// Combines devices into one.

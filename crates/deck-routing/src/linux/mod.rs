@@ -455,7 +455,13 @@ impl RoutingBackend for PipeWire {
         }
         if let Some(existing) = self.snapshot()?.node_by_name(&spec.name) {
             match &existing.owner {
-                Some(owner) if *owner == self.owner => return Ok(device(existing)),
+                Some(owner) if *owner == self.owner => {
+                    if existing.is_source() {
+                        // The router may have lost sight of it while it let sound through a mute.
+                        self.set_sounds_through_mute(existing.id, None)?;
+                    }
+                    return Ok(device(existing));
+                }
                 Some(owner) if owner.namespace == self.owner.namespace && !owner.is_alive() => {
                     self.destroy_one(existing)?;
                 }

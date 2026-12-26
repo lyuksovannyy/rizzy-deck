@@ -27,13 +27,19 @@
 //! lets sound through. On the way back the device is as usual again before the voice comes in. Nothing
 //! that fails on the way can make a muted user heard.
 //!
+//! # Without waiting for the router
+//!
+//! The router may be busy for seconds, because an output has to be empty before it goes. Whoever is muted
+//! by the application is so at once all the same ([`Inner::mute_user`]), and how the mute stands is told
+//! apart from the state. A mute by the desktop silences the device at once by itself.
+//!
 //! Where a device cannot do that (Windows, macOS, an installed cable), a mute of the device silences
 //! everything that goes through it, and [`MicrophoneMute::blocks_sounds`] tells. The mute of the
 //! application mutes the real microphone alone there, so sounds go on.
 
 use super::failure::is_timeout;
-use super::resolve::{own_node, resolve};
-use super::{Failure, Inner, RouterEvent, State};
+use super::resolve::{own_node, resolve, resolve_among};
+use super::{DeviceMap, Failure, Inner, RouterEvent, State};
 use crate::config::{DeckDevice, RoutingConfig};
 use crate::error::Result;
 use crate::graph::{Direction, Graph, Node, NodeId};
@@ -61,6 +67,14 @@ pub struct MicrophoneMute {
     pub blocks_sounds: bool,
 }
 
+/// What whoever mutes the user has to know of the takeover, for those who do not wait for the state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct Standing {
+    /// The deck's microphone stands for a real one: for that of this name, if there is one.
+    real: Option<Option<String>>,
+    is_silenced: bool,
+}
+
 /// The devices that let sound through although they are muted.
 #[derive(Default)]
 pub(super) struct Passing {
@@ -82,16 +96,16 @@ fn is_muted(node: &Node) -> bool {
 
 impl Inner {
     /// Whether the deck's own microphone is to let sound through while it is muted.
-    pub(super) fn lets_sounds_through(&self, config: &RoutingConfig, state: &State) -> bool {
+    pub(super) fn lets_sounds_through(&self, config: &RoutingConfig, devices: &DeviceMap) -> bool {
         config.sounds_while_muted
             && self.backend.capabilities().sounds_through_mute
-            && state.devices.contains_key(&DeckDevice::Microphone)
+            && devices.contains_key(&DeckDevice::Microphone)
     }
 
     /// Whether a mute of the application is on the real microphone alone, because the deck's would
     /// silence the sounds as well.
-    pub(super) fn mutes_apart(&self, config: &RoutingConfig, state: &State) -> bool {
-        config.sounds_while_muted && !self.lets_sounds_through(config, state)
+    pub(super) fn mutes_apart(&self, config: &RoutingConfig, devices: &DeviceMap) -> bool {
+        config.sounds_while_muted && !self.lets_sounds_through(config, devices)
     }
 
     fn microphone_mute(
@@ -111,15 +125,28 @@ impl Inner {
         // Without the takeover, a muted microphone is silent by itself, and need not be the user's.
         let real = self.inherited_node(graph, config, state).flatten();
         let real = real.and_then(|id| graph.node(id)).is_some_and(is_muted);
-        let passes = self.lets_sounds_through(config, state) && !state.failed.contains_key(KEY);
+        let passes =
+            self.lets_sounds_through(config, &state.devices) && !state.failed.contains_key(KEY);
         MicrophoneMute {
             is_muted: ours || real || state.takeover.is_silenced(),
             blocks_sounds: ours && !passes,
         }
     }
 
+    /// Shows how the takeover stands to whoever mutes the user next.
+    pub(super) fn show_standing(&self, config: &RoutingConfig, state: &State) {
+        let graph = self.backend.graph();
+        let real = self.inherited_node(&graph, config, state);
+        let name = |id| graph.node(id).map(|node| node.name.clone());
+        *self.standing.lock() = Standing {
+            real: real.map(|real| real.and_then(name)),
+            is_silenced: state.takeover.is_silenced(),
+        };
+    }
+
     /// Reports how the mute stands, if that is different now.
     pub(super) fn tell_mute(&self, config: &RoutingConfig, state: &State) {
+        self.show_standing(config, state);
         let now = self.microphone_mute(&self.backend.graph(), config, state);
         let mut told = self.mute.lock();
         if *told == now {
@@ -144,7 +171,7 @@ impl Inner {
             self.tell_mute(config, state);
         }
         let held = *self.held.lock();
-        let may_open = user.is_muted && self.lets_sounds_through(config, state);
+        let may_open = user.is_muted && self.lets_sounds_through(config, &state.devices);
         let opens_at = held.map(|since| since + DRAINED);
         let is_open = may_open && opens_at.is_some_and(|at| at <= Instant::now());
         state.passing.at = opens_at.filter(|_| may_open && !is_open);
@@ -162,6 +189,13 @@ impl Inner {
             let level = node.volume.filter(|volume| volume.muted);
             let level = level.filter(|_| is_open && is_voiceless);
             wanted.insert(node.serial, (node.id, level.map(|volume| volume.level)));
+        }
+        // One that could not be removed may still be recorded, and come back into use.
+        let retired = state.retired.iter().map(|retired| &retired.device);
+        for node in retired.filter_map(|device| own_node(&graph, device)) {
+            if state.passing.open.contains_key(&node.serial) {
+                wanted.insert(node.serial, (node.id, None));
+            }
         }
         (state.passing.open).retain(|serial, _| wanted.contains_key(serial));
         let mut is_done = true;
@@ -226,19 +260,31 @@ impl Inner {
         })
     }
 
-    /// See [`Router::mute_microphone`](super::Router::mute_microphone).
+    /// The deck's microphone, and the real one if it stands for one: what
+    /// [`inherited_node`](Self::inherited_node) says, as of the last look of the router. Does not wait.
+    fn microphones(&self, config: &RoutingConfig) -> (Option<NodeId>, Option<Option<NodeId>>) {
+        let graph = self.backend.graph();
+        let (devices, direction) = (self.shown_devices(), Direction::Recording);
+        let ours = resolve_among(&graph, config, &devices, &DeviceRef::Microphone, direction);
+        let real = self.standing.lock().real.clone();
+        let real = real.filter(|_| ours.is_some() && config.takes_microphone());
+        let find = |name: String| graph.device(direction, &name).map(|node| node.id);
+        (ours, real.map(|name| name.and_then(find)))
+    }
+
+    /// See [`Router::mute_microphone`](super::Router::mute_microphone). To mute, this does not wait for the
+    /// state before the devices are silent. To unmute it does, and nobody is heard until then.
     pub(super) fn mute_user(&self, muted: Option<bool>) -> Result<bool> {
+        // One after the other: who is muted last stays so.
+        let _turn = self.muting.lock();
         let default = MicControl::new(self.backend.as_ref());
-        let (ours, real, is_silenced) = {
+        let (ours, real) = {
             let config = self.config.lock().clone();
-            let state = self.state.lock();
-            let graph = self.backend.graph();
-            let direction = Direction::Recording;
-            let ours = resolve(&graph, &config, &state, &DeviceRef::Microphone, direction);
-            let real = self.inherited_node(&graph, &config, &state);
-            let real = real.filter(|_| self.mutes_apart(&config, &state));
-            (ours, real, state.takeover.is_silenced())
+            let (ours, real) = self.microphones(&config);
+            let is_apart = self.mutes_apart(&config, &self.shown_devices());
+            (ours, real.filter(|_| is_apart))
         };
+        let is_silenced = self.standing.lock().is_silenced;
         let ours = ours.map(|ours| default.with_device(ours));
         let is_ours_muted = match &ours {
             Some(ours) => ours.is_muted()?,
@@ -256,7 +302,11 @@ impl Inner {
             (None, Some(target)) => !target.is_muted()?,
             (None, None) => true,
         };
-        let silence = |muted| self.state.lock().takeover.silence(muted);
+        let silence = |muted| {
+            let mut state = self.state.lock();
+            state.takeover.silence(muted);
+            self.standing.lock().is_silenced = muted;
+        };
         if !muted {
             // Before the devices, which would be muted again otherwise.
             silence(false);
@@ -283,12 +333,8 @@ impl Inner {
     pub(super) fn unmute_sounds(&self) -> Result<()> {
         let ours = {
             let config = self.config.lock().clone();
-            let state = self.state.lock();
-            let graph = self.backend.graph();
-            let stands_for_real = self.inherited_node(&graph, &config, &state).is_some();
-            let direction = Direction::Recording;
-            let ours = resolve(&graph, &config, &state, &DeviceRef::Microphone, direction);
-            ours.filter(|_| !stands_for_real)
+            let (ours, real) = self.microphones(&config);
+            ours.filter(|_| real.is_none())
         };
         match ours {
             Some(ours) => {
