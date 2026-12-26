@@ -76,6 +76,14 @@ const fn calls_icon(sent: bool) -> &'static str {
     }
 }
 
+/// Its tooltip: how it stands, and what a click does.
+const fn calls_tip(sent: bool) -> &'static str {
+    match sent {
+        true => "Calls hear this channel. Click to keep it out",
+        false => "Calls do not hear this channel. Click to let them",
+    }
+}
+
 /// The accent that a stored color was chosen from. The file has the color for one theme, and each
 /// accent has another for a dark and a light one.
 fn accent_of(stored: Rgb) -> Accent {
@@ -191,14 +199,16 @@ impl StripState {
         self.config.source.is_split()
     }
 
-    /// What the volumes of the soundboard take away or add before the sound gets here.
+    /// What the volumes of the soundboard take away or add before the sound gets here. Both of them
+    /// are in the order of the faders, as there is no room for their names.
     fn before(&self) -> Option<String> {
-        let parts = self.volumes?.into_iter().zip(["Me", "Others"]);
-        let parts = parts.filter(|(volume, _)| *volume != 1.0);
-        let parts: Vec<_> = parts
-            .map(|(volume, who)| format!("{who} {}", percent(volume)))
-            .collect();
-        (!parts.is_empty()).then(|| parts.join(", "))
+        let [me, others] = self.volumes?;
+        match (me != 1.0, others != 1.0) {
+            (false, false) => None,
+            (true, false) => Some(format!("Me {}", percent(me))),
+            (false, true) => Some(format!("Others {}", percent(others))),
+            (true, true) => Some(format!("{} / {}", percent(me), percent(others))),
+        }
     }
 
     /// Whether all there is to say about its source is what its name says already, as with
@@ -600,11 +610,7 @@ impl Strip {
     /// Whether others hear the channel through the deck's microphone.
     fn microphone_button(&self, cx: &Context<Self>) -> IconToggle {
         let sent = !self.state.is_muted(MixId::Microphone);
-        let label = match sent {
-            true => "Calls hear this channel. Click to keep it out",
-            false => "Calls do not hear this channel. Click to let them",
-        };
-        IconToggle::new("to-microphone", calls_icon(sent), label)
+        IconToggle::new("to-microphone", calls_icon(sent), calls_tip(sent))
             .name(format!("{}, heard in calls", self.state.config.name))
             .builtin_key(&builtin_keys::TOGGLE_MICROPHONE, cx)
             .on(sent)
@@ -1329,6 +1335,14 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
+    /// The state is there without the color.
+    #[test]
+    fn the_microphone_shows_and_says_whether_calls_hear_the_channel() {
+        assert_eq!([true, false].map(calls_icon), ["mic", "mic-off"]);
+        assert!(calls_tip(true).starts_with("Calls hear this channel."));
+        assert!(calls_tip(false).starts_with("Calls do not hear this channel."));
+    }
+
     #[test]
     fn what_the_computer_plays_is_offered_where_it_is_the_only_way() {
         let device = |id: &str, is_loopback| DeviceInfo {
@@ -1379,6 +1393,8 @@ mod tests {
         assert!(other.is_named_after_source());
         other.volumes = Some([0.0, 1.0]);
         assert_eq!(other.before().as_deref(), Some("Me 0 %"));
+        other.volumes = Some([0.0, 0.6]);
+        assert_eq!(other.before().as_deref(), Some("0 % / 60 %"));
         assert!(!other.is_named_after_source());
         // What is wrong with it has to be said.
         let mut other = own.clone();
