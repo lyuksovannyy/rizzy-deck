@@ -27,12 +27,15 @@ fn pictures_are_asked_from_the_key_frame_before() {
     let mut ask = ask("/a b/x.mkv", 3 * SECOND + SECOND / 60);
     assert_eq!(
         text(picture_args(&ask, ask.at, false)),
-        "-noaccurate_seek -seek_timestamp 1 -ss 3.016666 -copyts -i file:/a b/x.mkv \
+        "-threads 4 -noaccurate_seek -seek_timestamp 1 -ss 3.016666 -copyts -i file:/a b/x.mkv \
          -map 0:V:0 -an -sn -vf settb=AVTB,setpts='max(PTS-1000,3016166)',\
          tpad=stop=1:stop_mode=clone,fps=60:start_time=3.016666:round=up,\
          scale=64:48:out_color_matrix=bt709:out_range=tv,format=nv12 -f rawvideo pipe:1"
     );
+    ask.use_hardware = true;
     assert!(text(picture_args(&ask, ask.at, true)).starts_with("-hwaccel auto -noaccurate"));
+    // It failed before.
+    assert!(text(picture_args(&ask, ask.at, false)).starts_with("-noaccurate"));
     // Nothing is looked for at the start of a file.
     ask.rate = FrameRate::new(30_000, 1001).unwrap();
     let start = text(picture_args(&ask, Duration::ZERO, false));

@@ -20,8 +20,9 @@ use std::time::Duration;
 /// Tells the player that there is something new.
 pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// Pictures that wait to be shown.
-const PICTURES_AHEAD: usize = 4;
+/// Pictures that wait to be shown: a fifth of a second. A busy computer lets ffmpeg wait for longer than the
+/// four that would be enough otherwise.
+const PICTURES_AHEAD: usize = 12;
 /// Pictures that were shown and are kept for going back.
 pub(super) const PICTURES_BEHIND: usize = 30;
 /// The next file of a video is opened this long before it is its turn.
@@ -102,9 +103,8 @@ impl PictureFeed {
         }
     }
 
-    /// Moves on to this time. Returns for how many pictures it has come.
-    pub fn advance(&mut self, at: Duration) -> usize {
-        let mut count = 0;
+    /// Moves on to this time.
+    pub fn advance(&mut self, at: Duration) {
         loop {
             if self.ahead.is_empty() {
                 match self.items.try_recv() {
@@ -113,21 +113,20 @@ impl PictureFeed {
                         self.problem = Some(error.to_string());
                         continue;
                     }
-                    Err(TryRecvError::Empty) => return count,
+                    Err(TryRecvError::Empty) => return,
                     Err(TryRecvError::Disconnected) => {
                         self.has_ended = true;
-                        return count;
+                        return;
                     }
                 }
             }
             let Some(picture) = self.ahead.pop_front_if(|picture| picture.pts() <= at) else {
-                return count;
+                return;
             };
             if self.behind.len() > PICTURES_BEHIND {
                 self.behind.pop_front();
             }
             self.behind.push_back(picture);
-            count += 1;
         }
     }
 

@@ -39,6 +39,10 @@ use std::time::{Duration, SystemTime};
 
 /// How much later than its turn a picture may be, in microseconds.
 const TOLERANCE: u32 = 1000;
+/// How many threads decode a video. By default ffmpeg takes one per core, each of which needs a picture before
+/// the first one comes out. On 16 cores, going to a time took 230 ms instead of 310 ms with four, which still
+/// decode 3440x1440 five times as fast as it is played.
+const THREADS: &str = "4";
 /// How long looking into a file may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(20);
 /// The same for a file that was cut off, all of which has to be read.
@@ -57,8 +61,8 @@ const WORDS: usize = 20;
 
 /// Reads files with ffmpeg, one process per stream. Clones share what is known about files.
 ///
-/// Decoding is done by the processor unless [`PictureAsk::use_hardware`] is set, and also if the hardware
-/// fails before the first picture.
+/// Decoding is done by the processor unless [`PictureAsk::use_hardware`] is set. If the hardware fails before
+/// the first picture, the processor does it with as many threads as it likes.
 #[derive(Clone)]
 pub struct FfmpegMedia {
     ffmpeg: Ffmpeg,
@@ -237,6 +241,8 @@ fn picture_args(ask: &PictureAsk, at: Duration, is_hardware: bool) -> Vec<OsStri
     let mut args = Vec::new();
     if is_hardware {
         args.extend(strings(["-hwaccel", "auto"]));
+    } else if !ask.use_hardware {
+        args.extend(strings(["-threads", THREADS]));
     }
     args.extend(seek_args(at, ask.file_start));
     args.extend(strings(["-copyts", "-i"]));

@@ -386,23 +386,24 @@ fn a_sound_is_turned_on_while_it_plays() {
     rig.hear(SECOND / 5);
     rig.player.set_view(PlayView::default());
     until("the second stream", || rig.asked(is_sounds) == 2);
-    rig.hear(SECOND);
-    let heard = rig.sound.heard();
-    let at = |frame: usize| heard[2 * frame] / sample_at(frame as u64);
-    assert!((at(5000) - 1.0).abs() < 1e-3);
-    assert!((at(47_000) - 2.0).abs() < 1e-3);
-    // Nothing is missing or twice where one took over from the other.
-    let steps = heard
-        .chunks(2)
-        .skip(1000)
-        .take(45_000)
-        .map(|frame| frame[0]);
-    assert!(
-        steps
-            .collect::<Vec<_>>()
-            .windows(2)
-            .all(|two| two[1] - two[0] < 0.002)
-    );
+    // How loud it is at the end, in terms of one sound.
+    let ratio = |heard: &[f32]| {
+        let frame = heard.len() / 2 - 1;
+        heard[2 * frame] / sample_at(frame as u64)
+    };
+    let mut heard = rig.sound.heard();
+    assert!((ratio(&heard) - 1.0).abs() < 1e-3);
+    until("the second sound", || {
+        rig.hear(SECOND / 20);
+        heard = rig.sound.heard();
+        (ratio(&heard) - 2.0).abs() < 1e-3
+    });
+    // Nothing is missing or twice where one took over from the other. Every second it starts from zero.
+    let left: Vec<f32> = heard.chunks(2).skip(1000).map(|frame| frame[0]).collect();
+    let jumps = left
+        .windows(2)
+        .filter(|two| (two[1] - two[0]).abs() > 0.002);
+    assert!(jumps.count() <= heard.len() / 96_000);
     assert_eq!(rig.sound.restarts(), 1);
     rig.close();
 }
@@ -508,7 +509,7 @@ fn a_slow_computer_gets_fewer_pictures_and_says_so() {
     assert_eq!(setups[..2], [(false, whole), (true, whole)]);
     assert!(setups[2].0 && setups[2].1.as_f64() == half);
     // Until the next time it is looked for.
-    rig.player.seek(SECOND, Seek::Exact);
+    rig.player.seek(9 * SECOND, Seek::Exact);
     until("all pictures", || rig.player.state().reduced_fps.is_none());
     rig.close();
 }

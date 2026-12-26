@@ -181,7 +181,8 @@ impl Screen {
     }
 }
 
-/// Pictures that were due, and those that did not come in time.
+/// Pictures that were due, and those that were not there in time. One that the player itself was too late for
+/// does not count: opening the files again would only make that worse.
 struct Count {
     since: Instant,
     due: u64,
@@ -248,7 +249,9 @@ pub(super) struct Worker {
     /// Everything waits for a video.
     is_held: bool,
 
+    /// Since when media are missing, and whether that is long enough to say so.
     waiting: Option<Instant>,
+    is_loading: bool,
     problems: Vec<PlayerProblem>,
     told: Instant,
     told_position: Duration,
@@ -302,6 +305,7 @@ impl Worker {
             clock: None,
             is_held: false,
             waiting: None,
+            is_loading: false,
             problems: Vec::new(),
             told: now,
             told_position: Duration::ZERO,
@@ -552,9 +556,7 @@ impl Worker {
     fn step(&mut self, pictures: i32) {
         self.dragging = None;
         self.pause();
-        if self.slowness > 1 {
-            self.slowness = 1;
-        }
+        self.slowness = 0;
         let rate = self.rate();
         let now = rate.index_at(self.shown_time());
         let index = now.saturating_add_signed(pictures.into());
@@ -578,8 +580,12 @@ impl Worker {
     fn go_from(&mut self, at: Duration, from: Duration) {
         self.stop_sound();
         self.position = at;
-        // The computer may have less to do than before.
-        self.slowness = self.slowness.min(1);
+        // The computer may have less to do than before. The graphics card takes longer for the first picture,
+        // so for a single one it is not asked.
+        self.slowness = match self.is_playing {
+            true => self.slowness.min(1),
+            false => 0,
+        };
         let (at, from) = (self.shown_time(), from.min(self.last_picture()));
         for index in 0..self.screens.len() {
             let next = self.screens[index].next.take();
@@ -673,14 +679,16 @@ impl Worker {
     /// Gives up something, as this computer is too slow: first the processor leaves the decoding to the
     /// graphics card, then there are half as many pictures, then a quarter.
     fn fall_behind(&mut self, now: Instant) {
-        self.count = Count::new(now);
+        let Count { due, missing, .. } = std::mem::replace(&mut self.count, Count::new(now));
         let can_halve = self.rate().as_f64() / 2.0 >= 14.0;
         if self.slowness > 0 && !can_halve {
             return;
         }
         self.slowness += 1;
         log::info!(
-            "pictures are missing, going on with {} per second{}",
+            "{} of {} pictures were missing, going on with {} per second{}",
+            missing,
+            due,
             self.rate(),
             if self.slowness == 1 {
                 " and hardware"
@@ -688,7 +696,13 @@ impl Worker {
                 ""
             }
         );
-        let at = self.present(true);
+        // The graphics card needs some time to start.
+        let ahead = if self.is_held {
+            Duration::ZERO
+        } else {
+            TAKE_OVER
+        };
+        let at = (self.present(true) + ahead).min(self.last_picture());
         for index in 0..self.screens.len() {
             let (tile, size) = (self.screens[index].tile, self.screens[index].size);
             let next = self.open_pictures(tile, size, at);
@@ -716,14 +730,16 @@ impl Worker {
             let Some(feed) = &mut screen.feed else {
                 continue;
             };
-            let came = feed.advance(at);
-            let due = feed.setup.rate.index_at(at);
-            if is_running && at >= feed.start && !feed.has_ended() {
-                let steps = due.saturating_sub(screen.due);
-                self.count.due += steps;
-                self.count.missing += steps.saturating_sub(u64::from(came > 0));
+            feed.advance(at);
+            // While another stream is about to take over, this one is known to be too slow.
+            if is_running && screen.next.is_none() && at >= feed.start && !feed.has_ended() {
+                let due = feed.setup.rate.index_at(at);
+                if due != screen.due {
+                    screen.due = due;
+                    self.count.due += 1;
+                    self.count.missing += u64::from(!feed.is_ready(at));
+                }
             }
-            screen.due = due;
             let problem = feed.problem().map(ToOwned::to_owned);
             // While something is looked for, only that is shown and nothing on the way to it.
             let picture = feed
@@ -1037,8 +1053,7 @@ impl Worker {
         let state = PlayerState {
             position: self.position,
             is_playing: self.is_playing,
-            is_loading: (self.waiting)
-                .is_some_and(|since| now.saturating_duration_since(since) >= PATIENCE),
+            is_loading: self.is_loading,
             reduced_fps: (self.slowness > 1).then(|| self.rate().as_f64().round() as u32),
             problems: self.problems.clone(),
         };
@@ -1071,6 +1086,7 @@ impl Worker {
         if let Some(until) = self.dragging {
             if now < until {
                 self.waiting = None;
+                self.is_loading = false;
                 self.tell(now);
                 return Some(until - now);
             }
@@ -1101,10 +1117,35 @@ impl Worker {
             true => is_stopped,
             false => is_missing,
         };
+        let waited = self
+            .waiting
+            .map(|since| now.saturating_duration_since(since));
+        if waited.is_some_and(|waited| waited >= PATIENCE) && !is_waiting {
+            log::debug!("waited for {:?}", waited.unwrap_or_default());
+        } else if is_waiting && waited.is_some_and(|waited| waited >= PATIENCE) && !self.is_loading
+        {
+            self.explain(at);
+        }
+        self.is_loading = is_waiting && waited.is_some_and(|waited| waited >= PATIENCE);
         self.waiting = is_waiting.then(|| self.waiting.unwrap_or(now));
         self.make_keys();
         self.tell(now);
         self.wait(now)
+    }
+
+    /// Writes down what everything waits for.
+    fn explain(&self, at: Duration) {
+        let sound = self.sound.as_ref().map(SoundFeed::available);
+        let videos = self.screens.iter().map(|screen| {
+            let feed = screen.feed.as_ref();
+            let now = feed.and_then(|feed| feed.now().map(VideoFrame::pts));
+            (screen.tile, now, screen.next.is_some())
+        });
+        log::debug!(
+            "waiting at {at:?}, held: {}, frames of sound: {sound:?}, videos: {:?}",
+            self.is_held,
+            videos.collect::<Vec<_>>()
+        );
     }
 
     fn wait(&mut self, now: Instant) -> Option<Duration> {
