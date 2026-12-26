@@ -1066,4 +1066,153 @@ mod with_routes {
         eventually(|| why(&router).contains("what an audio route plays"));
         assert_eq!(session.default(), "test.input.radio");
     }
+
+    fn to_call(id: &str, source: RouteSource) -> AudioRoute {
+        let app = AppRef {
+            name: "Call".into(),
+            ..AppRef::default()
+        };
+        let destination = RouteDestination::App {
+            app,
+            keep_microphone: true,
+        };
+        AudioRoute::new(id, source, destination)
+    }
+
+    fn sound(sound: DeckSound) -> RouteSource {
+        RouteSource::Deck { sound }
+    }
+
+    fn channel(id: &str) -> DeckSound {
+        DeckSound::Channel(id.into())
+    }
+
+    /// A mixer that sends the soundboard and the music to the microphone, but not the game.
+    fn mixed(feed: &str) -> RoutingConfig {
+        let path = |from: MixerEnd, to: MixerEnd| MixerPath { from, to };
+        let of = MixerEnd::Sound;
+        let microphone = || of(DeckSound::Microphone);
+        let stream = || of(DeckSound::Stream);
+        RoutingConfig {
+            mixer_paths: vec![
+                path(of(DeckSound::Soundboard), microphone()),
+                path(of(DeckSound::Soundboard), stream()),
+                path(of(channel("music")), microphone()),
+                path(of(channel("music")), stream()),
+                path(of(channel("game")), stream()),
+                path(
+                    microphone(),
+                    MixerEnd::Device(feed.into(), Direction::Playback),
+                ),
+            ],
+            ..RoutingConfig::default()
+        }
+    }
+
+    /// The application keeps its microphone, which is the deck's by now.
+    #[test]
+    fn a_sound_that_the_microphone_has_already_is_heard_twice() {
+        let session = Session::new();
+        session.choose("mic");
+        let router = session.start_with(mixed("test.microphone_feed"));
+        eventually(|| is_active(&router));
+        session.fake.add("Call", NodeClass::RecordingStream);
+        router.reconcile();
+        let warning = |source| {
+            let checked = router.check_route(&to_call("1", source)).unwrap();
+            checked.warning
+        };
+        let label = {
+            let graph = session.fake.live.get();
+            graph.node_by_name(OURS).unwrap().label().to_owned()
+        };
+        let twice = format!("Call hears this already, through {label}: Soundboard would");
+        let text = warning(sound(DeckSound::Soundboard)).unwrap();
+        assert!(text.starts_with(&twice), "{text}");
+        let text = warning(sound(channel("music"))).unwrap();
+        assert!(text.contains("Music channel would sound twice"), "{text}");
+        let text = warning(sound(DeckSound::Stream)).unwrap();
+        assert!(text.contains("a part of this already"), "{text}");
+        assert!(text.contains("twice: Music channel, Soundboard."), "{text}");
+        assert_eq!(warning(sound(channel("game"))), None);
+
+        // Nor does its own way count when the route is there.
+        let config = RoutingConfig {
+            routes: vec![
+                to_call("1", sound(channel("game"))),
+                to_call("2", sound(DeckSound::Soundboard)),
+            ],
+            ..router.config()
+        };
+        router.set_config(config);
+        for _ in 0..2 {
+            assert_eq!(router.reconcile(), []);
+            let status = router.route_statuses();
+            assert_eq!(status["1"].state, RouteState::Active);
+            assert_eq!(status["1"].warning, None);
+            assert!(status["2"].warning.is_some());
+        }
+        // A part of this one comes with the first route.
+        let text = router.check_route(&to_call("3", sound(DeckSound::Stream)));
+        let text = text.unwrap().warning.unwrap();
+        assert!(text.contains("a part of this already. This"), "{text}");
+        assert!(text.contains("twice: Game channel, Music"), "{text}");
+        let without_microphone = RoutingConfig {
+            routes: vec![to_call("1", sound(channel("game")))],
+            mixer_paths: (router.config().mixer_paths.into_iter())
+                .filter(|path| path.to != MixerEnd::Sound(DeckSound::Microphone))
+                .collect(),
+            ..router.config()
+        };
+        router.set_config(without_microphone);
+        router.reconcile();
+        let text = router.check_route(&to_call("3", sound(DeckSound::Stream)));
+        let text = text.unwrap().warning.unwrap();
+        assert!(text.contains("already, through the route “"), "{text}");
+
+        // It hears the real microphone, or the route instead of one.
+        let call = |g: &Graph| g.node_by_name("Call").unwrap().id;
+        let graph = session.fake.live.get();
+        let mic = graph.node_by_name("mic").map(|n| n.id);
+        session.fake.move_stream(call(&graph), mic).unwrap();
+        router.set_config(mixed("test.microphone_feed"));
+        router.reconcile();
+        assert_eq!(warning(sound(DeckSound::Soundboard)), None);
+    }
+
+    /// Windows: the route records the default input, a cable that the mixer plays into.
+    #[test]
+    fn a_carried_sound_is_not_heard_twice_either() {
+        let fake = Fake::with(Capabilities {
+            move_playback: true,
+            move_recording: true,
+            ..Capabilities::none()
+        });
+        for name in ["", " A"] {
+            let (input, output) = (format!("CABLE{name} Input"), format!("CABLE{name} Output"));
+            let cable = "(VB-Audio Virtual Cable)";
+            fake.add(&format!("{input} {cable}"), NodeClass::Sink);
+            fake.add(&format!("{output} {cable}"), NodeClass::Source);
+        }
+        fake.add("Call", NodeClass::RecordingStream);
+        let mut config = RoutingConfig {
+            system_microphone: false,
+            stream_device: false,
+            ..mixed("CABLE Input (VB-Audio Virtual Cable)")
+        };
+        config.channels.clear();
+        let deck = "CABLE Output (VB-Audio Virtual Cable)";
+        fake.set_default(Direction::Recording, Some(deck)).unwrap();
+        let router = Router::start(fake.clone(), config, options()).unwrap();
+        router.reconcile();
+        let warning = || {
+            let route = to_call("1", sound(DeckSound::Soundboard));
+            router.check_route(&route).unwrap().warning
+        };
+        let text = warning().unwrap();
+        assert!(text.contains(&format!("through {deck}")), "{text}");
+        fake.set_default(Direction::Recording, Some("mic")).unwrap();
+        router.reconcile();
+        assert_eq!(warning(), None);
+    }
 }

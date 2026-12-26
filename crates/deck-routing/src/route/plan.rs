@@ -231,6 +231,26 @@ impl Ways {
         None
     }
 
+    /// These places and everything that is heard at them.
+    fn leading_to(&self, to: &[Place]) -> BTreeSet<Place> {
+        let mut before: BTreeMap<&Place, Vec<&Place>> = BTreeMap::new();
+        for (from, next) in &self.next {
+            for to in next {
+                before.entry(to).or_default().push(from);
+            }
+        }
+        let mut seen: BTreeSet<Place> = to.iter().cloned().collect();
+        let mut queue: Vec<&Place> = to.iter().collect();
+        while let Some(place) = queue.pop() {
+            for from in before.get(place).into_iter().flatten() {
+                if seen.insert((*from).clone()) {
+                    queue.push(from);
+                }
+            }
+        }
+        seen
+    }
+
     /// Everything that hears one of these places.
     fn heard_at(&self, from: &[Place]) -> BTreeSet<Place> {
         let mut seen: BTreeSet<Place> = from.iter().cloned().collect();
@@ -512,6 +532,77 @@ impl Planner<'_> {
         Ok(warning)
     }
 
+    /// A warning if the source, or something that is mixed into it, is heard at `ends` without this
+    /// route as well: people would hear it twice, one a little after the other.
+    fn twice(&self, app: &AppRef, source: &End, ends: &[Place]) -> Option<String> {
+        let ways = &self.ways;
+        let parts = ways.leading_to(&source.places);
+        let heard = ways.leading_to(ends);
+        let both: BTreeSet<&Place> = parts.intersection(&heard).collect();
+        // Not the channel and what plays into it, but only the channel.
+        let last = both.iter().filter(|place| {
+            let mut next = ways.next.get(*place).into_iter().flatten();
+            !next.any(|next| both.contains(next))
+        });
+        let last: Vec<Place> = last.map(|place| (*place).clone()).collect();
+        if last.is_empty() {
+            return None;
+        }
+        let through = last.iter().map(|place| {
+            let way = ways.find(std::slice::from_ref(place), ends)?;
+            let [.., before, end] = &way[..] else {
+                return None;
+            };
+            if let Some(title) = ways.routes.get(&(before.clone(), end.clone())) {
+                return Some(format!("the route “{title}”"));
+            }
+            // An application hears what is before it.
+            let is_app = |id: &NodeId| self.node(*id)?.stream_direction();
+            match end {
+                Place::Node(id) if is_app(id).is_some() => {
+                    (way.len() > 2).then(|| self.device_name(before))
+                }
+                end => Some(self.device_name(end)),
+            }
+        });
+        let through: BTreeSet<Option<String>> = through.collect();
+        let through = match through.first() {
+            Some(Some(name)) if through.len() == 1 => format!(", through {name}"),
+            _ => String::new(),
+        };
+        let app = app.label();
+        let is_whole = last.iter().any(|place| source.places.contains(place));
+        if is_whole {
+            let what = self.name(source.places.first()?);
+            return Some(format!(
+                "{app} hears this already{through}: {what} would sound twice."
+            ));
+        }
+        let mut names: Vec<String> = last.iter().map(|place| self.name(place)).collect();
+        names.sort();
+        names.dedup();
+        let more = names.len().saturating_sub(3);
+        names.truncate(3);
+        let mut names = names.join(", ");
+        if more > 0 {
+            names.push_str(&format!(" and {more} more"));
+        }
+        Some(format!(
+            "{app} hears a part of this already{through}. This would sound twice: {names}."
+        ))
+    }
+
+    /// What applications call a device, rather than what it has the sound of.
+    fn device_name(&self, place: &Place) -> String {
+        match place {
+            Place::Node(id) | Place::Input(id) => match self.node(*id) {
+                Some(node) => node.label().to_owned(),
+                None => self.name(place),
+            },
+            Place::Sound(_) => self.name(place),
+        }
+    }
+
     /// Says how a sound would come back to where it is taken from, and what to do about it. `way`
     /// leads from the destination to the source.
     fn circle(&self, route: &AudioRoute, way: &[Place]) -> String {
@@ -634,7 +725,17 @@ impl Planner<'_> {
         let made = made.filter_map(|device| (self.world.node_of)(device));
         let heard = made.chain(destinations.iter().copied());
         let heard: Vec<Place> = heard.map(Place::Node).collect();
-        let warning = self.connect(route, source, &heard)?;
+        let twice = match &route.destination {
+            RouteDestination::App {
+                app,
+                keep_microphone: true,
+            } => {
+                let ends = destinations.iter().copied().map(Place::Node);
+                self.twice(app, source, &ends.collect::<Vec<_>>())
+            }
+            _ => None,
+        };
+        let warning = both(self.connect(route, source, &heard)?, twice);
         if self.world.is_trial {
             return Ok(Need {
                 destinations,
@@ -777,6 +878,7 @@ impl Planner<'_> {
         let mut inputs = Vec::new();
         let mut besides = Vec::new();
         let mut voiced = None;
+        let mut twice = None;
         let output = match &route.destination {
             RouteDestination::Output { device } => {
                 let device = self.device(device, Direction::Playback)?;
@@ -838,6 +940,11 @@ impl Planner<'_> {
                         side: Direction::Recording,
                     });
                     voiced = Some(user);
+                }
+                // What the microphone has in it is heard with it, whichever route brings that.
+                if *keep_microphone && let Some(own) = own.filter(|own| own.id != microphone) {
+                    let ends = [recorded(graph, own.id), Place::Node(sink)];
+                    twice = self.twice(app, source, &ends);
                 }
                 need.destinations = listeners;
                 sink
@@ -901,7 +1008,7 @@ impl Planner<'_> {
         }
         let mut heard = vec![Place::Node(output)];
         heard.extend(need.destinations.iter().copied().map(Place::Node));
-        need.warning = self.connect(route, source, &heard)?;
+        need.warning = both(self.connect(route, source, &heard)?, twice);
         self.voiced.extend(voiced);
         need.job = Some(CarryJob {
             route: route.id.clone(),
@@ -913,6 +1020,14 @@ impl Planner<'_> {
             mono: route.mono,
         });
         Ok(need)
+    }
+}
+
+/// Two warnings as one text.
+fn both(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+        (first, second) => first.or(second),
     }
 }
 
