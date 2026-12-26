@@ -9,10 +9,14 @@ checked at run time.
 
 ## Building
 
+`scripts/setup.sh` does everything on a Mac: Apple's command line tools, Rust, the build, the copy into
+Applications, and offers ffmpeg, BlackHole, OBS Studio and the pages for the permissions.
+[README.md](../README.md#setup) has its flags. The parts:
+
 | What | How |
 |---|---|
 | Type check, on Linux or Windows | `scripts/check-macos.sh`, or `scripts/check-macos.sh clippy -p <crate>` |
-| The application, on a Mac with Xcode | `scripts/bundle-macos.sh` |
+| The application, on a Mac | `scripts/bundle-macos.sh`. The shaders are compiled at start (`runtime_shaders`), so the command line tools should do without Xcode: to be tried |
 | Linking and tests | The workflow `macOS` on GitHub. It never runs by itself: start it under Actions, macOS, Run workflow |
 
 The type check uses stand-ins for the C compiler that make empty files, in a target directory of its own.
