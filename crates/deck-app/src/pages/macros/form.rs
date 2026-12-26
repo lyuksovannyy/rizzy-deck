@@ -460,6 +460,16 @@ impl ActionForm {
             }
             return;
         }
+        // A window cannot tell whose keyboard a key is from.
+        if Services::global(cx).shortcuts.are_keys_ours() {
+            self.errors.insert(
+                "key",
+                "A macro is pressing keys. Stop it to record a key.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.errors.remove("key");
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
             self.stop_capture(cx);
         } else if let Some(shortcut) = keys::shortcut_of(keystroke)

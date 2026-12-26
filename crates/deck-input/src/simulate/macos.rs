@@ -7,7 +7,7 @@
 use super::{Backend, Remainder};
 use crate::display::{Point, Rect};
 use crate::error::{InputError, Result};
-use deck_core::injected;
+use deck_core::injected::{MARKER, Out, OwnInput};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
@@ -42,6 +42,7 @@ pub(super) struct CgEventBackend {
     buttons: Vec<MouseButton>,
     last_click: Option<Click>,
     wheel: (Remainder, Remainder),
+    own: OwnInput,
 }
 
 struct Click {
@@ -54,7 +55,7 @@ struct Click {
 impl CgEventBackend {
     /// Fails until the user has given the permission. Does not ask for it, because this runs when
     /// the application starts, and there is no telling then what it is for.
-    pub fn new() -> Result<Self> {
+    pub fn new(own: OwnInput) -> Result<Self> {
         if !CGPreflightPostEventAccess() {
             return Err(InputError::Permission {
                 what: "pressing keys and buttons in other applications, which macros do".into(),
@@ -68,6 +69,7 @@ impl CgEventBackend {
             buttons: Vec::new(),
             last_click: None,
             wheel: Default::default(),
+            own,
         })
     }
 
@@ -125,6 +127,20 @@ impl CgEventBackend {
         self.mouse_event(kind, place, button)
     }
 
+    /// Posts a key that has a code.
+    fn post_key(&mut self, key: Key, code: u16, down: bool) -> Result<()> {
+        let event = key_event(code, down)?;
+        if key.as_modifier().is_some() {
+            // The event of a modifier has the state after it.
+            self.modifiers.retain(|held| *held != key);
+            if down {
+                self.modifiers.push(key);
+            }
+        }
+        self.post(&event);
+        Ok(())
+    }
+
     fn media_key(&self, code: u8, down: bool) -> Result<()> {
         autoreleasepool(|_| {
             let state = if down { 0xa } else { 0xb };
@@ -147,6 +163,20 @@ impl CgEventBackend {
     }
 }
 
+/// A key on its way. Posting returns before anybody has handled the event, so a lifted shortcut stays
+/// away from Carbon for good and moves to the event tap, which skips what has our mark.
+struct Press<'a>(&'a mut CgEventBackend, Key, u16);
+
+impl Out<InputError> for Press<'_> {
+    fn write(&mut self, down: bool) -> Result<()> {
+        self.0.post_key(self.1, self.2, down)
+    }
+
+    fn has_exact(&mut self) -> bool {
+        true
+    }
+}
+
 type Event = CFRetained<CGEvent>;
 
 /// Posts an event with the mark by which our own shortcuts tell it from the user's input.
@@ -156,7 +186,7 @@ fn send(event: &CGEvent) {
 }
 
 fn mark(event: &CGEvent) {
-    let marker = injected::MARKER as i64;
+    let marker = MARKER as i64;
     CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, marker);
 }
 
@@ -212,18 +242,14 @@ impl Backend for CgEventBackend {
             backend: "cgevent",
             key,
         })?;
-        let event = key_event(code, down)?;
         // A registered shortcut arrives without the mark.
-        injected::note_key(key, down);
-        if key.as_modifier().is_some() {
-            // The event of a modifier has the state after it.
-            self.modifiers.retain(|held| *held != key);
-            if down {
-                self.modifiers.push(key);
-            }
+        let own = self.own.clone();
+        let mut out = Press(self, key, code);
+        if down {
+            own.press(key, &mut out)
+        } else {
+            own.release(key, &mut out)
         }
-        self.post(&event);
-        Ok(())
     }
 
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
@@ -348,7 +374,7 @@ mod tests {
         mark(&event);
         let field = CGEventField::EventSourceUserData;
         let marked = CGEvent::integer_value_field(Some(&event), field);
-        assert_eq!(usize::try_from(marked), Ok(injected::MARKER));
+        assert_eq!(usize::try_from(marked), Ok(MARKER));
     }
 
     #[test]

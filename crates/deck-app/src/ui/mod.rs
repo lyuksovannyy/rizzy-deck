@@ -5,6 +5,7 @@
 
 mod confirm;
 mod empty_state;
+mod entry_menu;
 mod fade;
 mod keycap;
 mod list_row;
@@ -18,12 +19,14 @@ mod setting_row;
 mod shortcut_field;
 mod swatches;
 mod switch;
-mod tooltip;
+pub(crate) mod tooltip;
 mod unavailable;
 mod undo_bar;
 
 pub use confirm::confirm;
 pub use empty_state::EmptyState;
+pub(crate) use entry_menu::bind_keys;
+pub use entry_menu::{EntryMenu, EntryMenus};
 pub use fade::edge_fades;
 pub use keycap::Keycaps;
 pub use list_row::{ListRow, row_frame};

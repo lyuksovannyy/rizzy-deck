@@ -7,9 +7,9 @@ use crate::services::{Audio, AudioServiceError, Request, ServiceError, ServiceId
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::SteadyTooltip as _;
 use crate::ui::{icon, percent};
-use deck_audio::{ChannelConfig, DeviceSelection, Endpoint, MixId, SoloScope, StreamState};
+use deck_audio::{DeviceSelection, Endpoint, MixId, SoloScope, StreamState};
 use deck_routing::{DeckDevice, RoutingConfig};
-use deck_soundboard::{SoundboardSettings, Target};
+use deck_soundboard::SoundboardSettings;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -105,11 +105,7 @@ impl Way {
         let mixer = audio.mixer()?;
         match self {
             Self::Send(mix) => {
-                let target = match mix {
-                    MixId::Monitor => Target::Monitor,
-                    MixId::Stream | MixId::Microphone => Target::Microphone,
-                };
-                let Some(id) = audio.soundboard_channel(target) else {
+                let Some(id) = audio.soundboard_channel() else {
                     return Ok(());
                 };
                 if let Some(channel) = mixer.channel(id)
@@ -232,56 +228,35 @@ impl Outputs {
         };
         let config = mixer.config();
         let levels = services.settings.get::<SoundboardSettings>();
-        let channel_of = |target| {
-            let id = services.audio.soundboard_channel(target)?;
-            config.channel(id)
-        };
-        let is_in = |channel: &ChannelConfig, mix| {
-            let send = channel.send(mix);
-            !channel.muted && !send.muted && !is_silent(send.gain_db)
-        };
+        let mut channels = config.channels.iter();
+        let channel = channels.find(|channel| channel.source.is_split());
         let has_solo = config.channels.iter().any(|channel| channel.solo);
-        let is_shut_out = |channel: &ChannelConfig, mix| {
-            let counts = config.solo_scope == SoloScope::Both || mix == MixId::Monitor;
-            has_solo && counts && !channel.solo
-        };
-        // Why the soundboard is not heard in a mix. Either channel will do: the one that is there for this
-        // side, or the other one if the user has let it in.
+        // Why the soundboard is not heard in a mix. Each has its volume on this page, and the one channel
+        // in the mixer comes after both.
         let silence_in = |mix| {
-            let (targets, text) = match mix {
-                MixId::Monitor => (
-                    [Target::Monitor, Target::Microphone],
-                    "The soundboard is muted for you in the mixer.",
-                ),
-                MixId::Stream | MixId::Microphone => (
-                    [Target::Microphone, Target::Monitor],
-                    "Sounds are not sent to the virtual microphone, so calls do not hear them.",
-                ),
+            let Some(channel) = channel else {
+                let text = "The soundboard has no channel in the mixer.";
+                return Some(Problem::new(text, Way::MIXER));
             };
-            let mut heard: Vec<_> = (targets.into_iter())
-                .filter_map(|target| Some((target, channel_of(target)?)))
-                .filter(|(_, channel)| is_in(channel, mix))
-                .collect();
-            if heard.is_empty() {
-                return Some(match channel_of(targets[0]) {
-                    Some(_) => Problem::new(text, Way::Send(mix)),
-                    None => Problem::new("The soundboard has no channel in the mixer.", Way::MIXER),
-                });
+            let send = channel.send(mix);
+            if channel.muted || send.muted || is_silent(send.gain_db) {
+                let text = match mix {
+                    MixId::Monitor => "The soundboard is muted for you in the mixer.",
+                    MixId::Stream | MixId::Microphone => {
+                        "Sounds are not sent to the virtual microphone, so calls do not hear them."
+                    }
+                };
+                return Some(Problem::new(text, Way::Send(mix)));
             }
-            heard.retain(|(_, channel)| !is_shut_out(channel, mix));
-            if heard.is_empty() {
+            let solo_counts = config.solo_scope == SoloScope::Both || mix == MixId::Monitor;
+            if has_solo && solo_counts && !channel.solo {
                 return Some(Problem::new(SOLO, Way::EndSolo));
             }
-            let mut quiet = heard.iter().map(|(target, _)| {
-                let side = match target {
-                    Target::Monitor => Volume::Me,
-                    Target::Microphone => Volume::Others,
-                };
-                turned_down(&levels, side)
-            });
-            // The first is what the user turned down; one that is heard is enough.
-            let first = quiet.next().flatten()?;
-            quiet.all(|other| other.is_some()).then_some(first)
+            let side = match mix {
+                MixId::Monitor => Volume::Me,
+                MixId::Stream | MixId::Microphone => Volume::Others,
+            };
+            turned_down(&levels, side)
         };
         let microphone = (|| {
             let routing: RoutingConfig = services.settings.get();
@@ -571,7 +546,8 @@ impl Volumes {
         let quiet = cx.tokens().text_secondary;
         let percent = percent(volume.read(cx));
         let tooltip = format!(
-            "Volume of {}: {percent}. Double-click for 100 %.",
+            "Volume of {}: {percent}, before the Soundboard channel in the mixer. Double-click for \
+             100 %.",
             volume.name()
         );
         div()
