@@ -8,7 +8,7 @@
 //!
 //! Each style converts the characters it has and keeps the rest.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization as _;
 use unicode_normalization::char::is_combining_mark;
@@ -125,12 +125,18 @@ pub const STYLES: [Style; 30] = [
 
 /// Turned by half a circle. The other direction is read from the same pairs.
 const TURNED: &str = "aɐbqcɔdpeǝfɟgƃhɥiᴉjɾkʞlꞁmɯnurɹtʇvʌwʍyʎ\
-    A∀BꓭCƆDᗡEƎFℲG⅁JſKꓘLꓶMWPԀQꝹRꓤTꓕU∩VΛY⅄2↊3↋4߈5ဌ697ㄥ\
-    .˙,'?¿!¡\"„&⅋_‾;؛([)]{}<>";
+    A∀BꓭCƆDᗡEƎFℲG⅁JſKꓘLꓶMWPԀQꝹRꓤTꓕU∩VΛY⅄2↊3↋4ㄣ5ဌ697ㄥ\
+    .˙,'?¿!¡\"„&⅋_‾;⸵()[]{}<>";
+
+/// The letters and digits that look the same turned.
+const SAME_TURNED: &str = "HINOSXZosxz018";
 
 /// As a mirror shows it.
 const MIRRORED: &str = "aɒbdcɔeɘfʇgǫhʜjꞁkʞnᴎpqrɿsƨtƚyʏzƹ\
-    BᙠCƆDᗡEƎFꟻGᎮJႱKꓘL⅃NИPꟼQỌRЯSƧZƸ2ς3Ɛ([)]{}<>?⸮/\\";
+    BᙠCƆDᗡEƎFꟻGᎮJႱKꓘL⅃NИPꟼQỌRЯSƧZƸ2ς3Ɛ()[]{}<>?⸮/\\";
+
+/// The letters and digits that look the same in a mirror.
+const SAME_MIRRORED: &str = "AHIMOTUVWXYilmovwx018";
 
 type Letters = HashMap<char, char>;
 
@@ -167,6 +173,18 @@ impl Style {
         STYLES.iter().find(|style| style.id == id)
     }
 
+    /// Whether the name of the style is true for this text. Letters that cannot be turned, such as
+    /// Cyrillic ones, would only change their order.
+    fn is_for(&self, text: &str) -> bool {
+        let (table, same) = match self.make {
+            Make::UpsideDown => (&TURNS, SAME_TURNED),
+            Make::Mirrored => (&MIRRORS, SAME_MIRRORED),
+            _ => return true,
+        };
+        let mut letters = text.nfd().filter(|c| c.is_alphanumeric());
+        letters.any(|c| table.contains_key(&c) || same.contains(c))
+    }
+
     /// The text in this style. What the style has no character for stays as it is.
     pub fn apply(&self, text: &str) -> String {
         match self.make {
@@ -193,12 +211,15 @@ impl Style {
     }
 }
 
-/// The text in every style that changes it, in the order of [`STYLES`].
+/// The text in every style that says something new about it, in the order of [`STYLES`]: not the
+/// ones that leave it as it is, nor the ones that make the same of it as an earlier one.
 pub fn styled(text: &str) -> impl Iterator<Item = Styled> + use<> {
     let text: String = text.trim().chars().take(MAX_CHARS).collect();
+    let mut seen = HashSet::from([text.clone()]);
     STYLES.iter().filter_map(move |style| {
-        let made = style.apply(&text);
-        (made != text).then_some(Styled { style, text: made })
+        let made = style.is_for(&text).then(|| style.apply(&text))?;
+        seen.insert(made.clone())
+            .then_some(Styled { style, text: made })
     })
 }
 
@@ -234,19 +255,19 @@ fn letters(text: &str, of: impl Fn(char) -> Option<char>) -> String {
 
 fn regional(text: &str) -> String {
     let table = LETTERS.get("regional");
+    let is_letter = |c: &char| ('\u{1f1e6}'..='\u{1f1ff}').contains(c);
     let mut out = String::new();
-    let mut after_letter = false;
+    // Whether the last character was made here.
+    let mut was_made = false;
     for c in text.chars() {
-        let letter = table.and_then(|table| table.get(&c.to_ascii_uppercase()));
-        if let Some(letter) = letter {
-            if after_letter {
-                out.push(APART);
-            }
-            out.push(*letter);
-        } else {
-            out.push(c);
+        let made = table.and_then(|table| table.get(&c.to_ascii_uppercase()));
+        let letter = made.copied().unwrap_or(c);
+        // Flags that are in the text stay: only what was made here is kept apart.
+        if (made.is_some() || was_made) && is_letter(&letter) && out.ends_with(|c| is_letter(&c)) {
+            out.push(APART);
         }
-        after_letter = letter.is_some();
+        out.push(letter);
+        was_made = made.is_some();
     }
     out
 }
@@ -461,7 +482,7 @@ mod tests {
                 "upside-down",
                 "zʎxʍʌnʇsɹbdouɯꞁʞɾᴉɥƃɟǝpɔqɐ",
                 "Z⅄XMΛ∩ꓕSꓤꝹԀONWꓶꓘſIH⅁ℲƎᗡƆꓭ∀",
-                "68ㄥ9ဌ߈↋↊10",
+                "68ㄥ9ဌㄣ↋↊10",
             ),
             (
                 "mirrored",
@@ -568,6 +589,58 @@ mod tests {
         for text in [LOWER, UPPER, "hello, world? (yes!)"] {
             let twice = apply("upside-down", &apply("upside-down", text));
             assert_eq!(twice, text);
+        }
+    }
+
+    #[test]
+    fn brackets_stay_brackets_of_their_kind() {
+        assert_eq!(apply("upside-down", "(yes!) [a] {b}"), "{q} [ɐ] (¡sǝʎ)");
+        assert_eq!(apply("mirrored", "(yes!) [a] {b}"), "{d} [ɒ] (!ƨɘʏ)");
+        assert_eq!(apply("upside-down", "<4;"), "⸵ㄣ>");
+    }
+
+    #[test]
+    fn no_style_turns_a_line_from_right_to_left() {
+        // The blocks of characters that are written that way, and the mark for it.
+        let is_right_to_left = |c: char| {
+            matches!(c, '\u{590}'..='\u{8ff}' | '\u{200f}' | '\u{202b}' | '\u{202e}' | '\u{2067}'
+                | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}' | '\u{10800}'..='\u{10fff}'
+                | '\u{1e800}'..='\u{1efff}')
+        };
+        let ascii: String = (' '..='~').collect();
+        for style in &STYLES {
+            let made = style.apply(&ascii);
+            let wrong: Vec<char> = made.chars().filter(|c| is_right_to_left(*c)).collect();
+            assert!(wrong.is_empty(), "{}: {wrong:?}", style.id);
+        }
+    }
+
+    #[test]
+    fn regional_letters_never_join_into_a_flag() {
+        let apart = "🇺\u{200b}🇸";
+        for text in ["us", "🇺s", "U🇸"] {
+            assert_eq!(apply("regional", text), apart, "{text}");
+        }
+        // A flag that is in the text stays one.
+        assert_eq!(apply("regional", "🇺🇸a"), "🇺🇸\u{200b}🇦");
+        assert_eq!(apply("regional", "a🇺🇸"), "🇦\u{200b}🇺🇸");
+    }
+
+    #[test]
+    fn letters_that_cannot_be_turned_are_not_only_reversed() {
+        let ids = |text: &str| styled(text).map(|it| it.style.id).collect::<Vec<_>>();
+        for text in ["привет", "(привет!)", "语"] {
+            let ids = ids(text);
+            assert!(!ids.contains(&"upside-down"), "{text}: {ids:?}");
+            assert!(!ids.contains(&"mirrored"), "{text}: {ids:?}");
+        }
+        for text in ["hello", "HI SOX", "é"] {
+            assert!(ids(text).contains(&"upside-down"), "{text}");
+        }
+        for text in ["hello", "HI SOX", "1234", "xo xo ox"] {
+            let made: Vec<_> = styled(text).map(|it| it.text).collect();
+            let different: HashSet<_> = made.iter().collect();
+            assert_eq!(different.len(), made.len(), "{made:?}");
         }
     }
 
