@@ -976,41 +976,195 @@ mod tests {
         assert_eq!(config.channels, expected);
     }
 
-    /// The file of somebody who had both channels in both mixes, and none in the microphone.
+    /// Reads a file with these channels as the application does, and joins them.
+    fn join(channels: &str) -> (MixerConfig, Option<Joined>) {
+        let json =
+            format!(r#"{{ "version": 2, "next_channel_id": 20, "channels": [{channels}] }}"#);
+        let mut config: MixerConfig = deck_core::serde_json::from_str(&json).unwrap();
+        rename_channels(&mut config);
+        let joined = join_soundboard(&mut config);
+        // Once is enough, also after a restart.
+        let text = deck_core::serde_json::to_string(&config).unwrap();
+        let mut again: MixerConfig = deck_core::serde_json::from_str(&text).unwrap();
+        assert_eq!(again, config);
+        assert!(!rename_channels(&mut again));
+        assert_eq!(join_soundboard(&mut again), None);
+        assert_eq!(again, config);
+        (config, joined)
+    }
+
+    const VOICE: &str = r#"{ "id": 1, "name": "Microphone", "source":
+        { "type": "device", "device": "default" }, "to_microphone": true }"#;
+    const MUSIC: &str = r#"{ "id": 5, "name": "Music", "source": { "type": "none" } }"#;
+
+    /// What the version before wrote for somebody who let the channel for calls into every mix.
     #[test]
-    fn the_channels_of_the_soundboard_say_who_hears_them() {
-        let json = r#"{ "version": 2, "next_channel_id": 9, "channels": [
-            { "id": 2, "name": "Soundboard (Monitor)", "source":
-                { "type": "push", "key": "soundboard.monitor" }, "stream": { "gain_db": -4.0 } },
-            { "id": 3, "name": "Soundboard (Stream)", "source":
-                { "type": "push", "key": "soundboard.stream" }, "to_microphone": false },
-            { "id": 4, "name": "Horns", "source":
-                { "type": "push", "key": "soundboard.other" } },
-            { "id": 5, "name": "Soundboard (Stream)", "source": { "type": "none" } }] }"#;
-        let old: MixerConfig = deck_core::serde_json::from_str(json).unwrap();
-        let mut config = old.clone();
-        assert!(rename_channels(&mut config));
-        let mut expected = old;
-        expected.channels[0].name = "Soundboard (Me)".into();
-        expected.channels[1].name = "Soundboard (Microphone)".into();
-        assert_eq!(config, expected, "nothing but the names");
-        assert!(!rename_channels(&mut config));
-        config.channels[1].name = "Horns".into();
-        assert!(!rename_channels(&mut config));
-        assert_eq!(config.channels[1].name, "Horns");
+    fn the_two_channels_of_the_soundboard_become_one() {
+        let side = |id: u64, name: &str, key: &str, sent: bool| {
+            format!(
+                r#"{{ "id": {id}, "name": "{name}", "color": null, "icon": "music",
+                    "source": {{ "type": "push", "key": "{key}" }}, "input_gain_db": 0.0,
+                    "muted": false, "solo": false, "linked": false,
+                    "monitor": {{ "gain_db": 0.0, "muted": false }},
+                    "stream": {{ "gain_db": 0.0, "muted": false }}, "to_microphone": {sent} }}"#
+            )
+        };
+        let expected = |sent| ChannelConfig {
+            id: ChannelId(3),
+            icon: Some("music".into()),
+            to_microphone: sent,
+            joined: Some(ChannelId(2)),
+            ..ChannelConfig::new("Soundboard", SourceConfig::push(SPLIT_KEY))
+        };
+        for (names, keys, sent) in [
+            (["(Me)", "(Microphone)"], "soundboard", true),
+            // It was left out of calls: nobody is let into one here.
+            (["(Me)", "(Microphone)"], "soundboard", false),
+            (["(Monitor)", "(Stream)"], "soundboard", false),
+            (["(Monitor)", "(Stream)"], "soundpad", true),
+        ] {
+            let title = |end: &str| match keys {
+                "soundpad" => format!("Soundpad {end}"),
+                _ => format!("Soundboard {end}"),
+            };
+            let user = side(2, &title(names[0]), &format!("{keys}.monitor"), false);
+            let others = side(3, &title(names[1]), &format!("{keys}.stream"), sent);
+            let (config, joined) = join(&[VOICE, &user, &others, MUSIC].join(","));
+            let ids: Vec<u64> = config.channels.iter().map(|channel| channel.id.0).collect();
+            assert_eq!(ids, [1, 3, 5], "in the place of the first");
+            assert_eq!(config.channels[1], expected(sent), "{names:?}");
+            let expected = Joined {
+                user: Some(ChannelId(2)),
+                channel: ChannelId(3),
+            };
+            assert_eq!(joined, Some(expected));
+        }
     }
 
     #[test]
-    fn the_soundboard_plays_into_one_mix_per_channel() {
+    fn nothing_that_was_chosen_for_the_soundboard_is_lost() {
+        let user = r##"{ "id": 2, "name": "Horns", "icon": "bell", "input_gain_db": 3.0,
+            "color": "#010203", "linked": true,
+            "source": { "type": "push", "key": "soundboard.monitor" },
+            "monitor": { "gain_db": -7.0 }, "stream": { "gain_db": 5.0 } }"##;
+        let others = r#"{ "id": 3, "name": "Soundboard (Microphone)", "icon": "music",
+            "source": { "type": "push", "key": "soundboard.stream" }, "to_microphone": true,
+            "monitor": { "gain_db": 9.0 }, "stream": { "gain_db": -12.0, "muted": true } }"#;
+        let (config, _) = join(&[others, MUSIC, user].join(","));
+        let expected = ChannelConfig {
+            id: ChannelId(3),
+            icon: Some("bell".into()),
+            color: Some(Rgb::new(1, 2, 3)),
+            monitor: SendConfig {
+                gain_db: -7.0,
+                muted: false,
+            },
+            stream: SendConfig {
+                gain_db: -12.0,
+                muted: true,
+            },
+            to_microphone: true,
+            joined: Some(ChannelId(2)),
+            ..ChannelConfig::new("Horns", SourceConfig::push(SPLIT_KEY))
+        };
+        assert_eq!(config.channels[0], expected);
+        assert_eq!(config.channels.len(), 2);
+    }
+
+    #[test]
+    fn half_a_soundboard_is_joined_as_well() {
+        let one = |id: u64, name: &str| {
+            format!(
+                r#"{{ "id": {id}, "name": "", "to_microphone": true,
+                    "source": {{ "type": "push", "key": "{name}" }} }}"#
+            )
+        };
+        // Nobody hears what had no channel.
+        let (config, joined) = join(&one(2, FOR_USER));
+        let channel = &config.channels[0];
+        assert!(!channel.monitor.muted && channel.stream.muted && !channel.to_microphone);
+        assert_eq!((channel.joined, joined.unwrap().user), (None, None));
+        let (config, _) = join(&one(3, FOR_OTHERS));
+        let channel = &config.channels[0];
+        assert!(channel.monitor.muted && !channel.stream.muted && channel.to_microphone);
+
+        // An older version ran since and added its own.
+        let (config, joined) = join(&[one(4, SPLIT_KEY), one(6, FOR_USER)].join(","));
+        assert_eq!(config.channels.len(), 1);
+        assert_eq!(config.channels[0].id, ChannelId(4));
+        assert_eq!(joined.unwrap().channel, ChannelId(4));
+
+        assert_eq!(join(MUSIC).1, None);
+        assert_eq!(join(&one(4, SPLIT_KEY)).1, None);
+    }
+
+    /// For everything that can be switched: each side is heard in its mixes exactly where it was.
+    #[test]
+    fn joining_lets_nobody_hear_more() {
+        let is_heard = |config: &MixerConfig, id: ChannelId, mix: MixId| {
+            let channel = config.channel(id).unwrap();
+            let counts = config.solo_scope == SoloScope::Both || mix == MixId::Monitor;
+            let has_solo = counts && config.channels.iter().any(|channel| channel.solo);
+            !channel.muted && !channel.send(mix).muted && (channel.solo || !has_solo)
+        };
+        for bits in 0..1_u32 << 12 {
+            let is = |bit: u32| bits >> bit & 1 == 1;
+            let side = |id: u64, key: &str, first: u32| ChannelConfig {
+                id: ChannelId(id),
+                muted: is(first),
+                solo: is(first + 1),
+                monitor: SendConfig {
+                    gain_db: 0.0,
+                    muted: is(first + 2),
+                },
+                stream: SendConfig {
+                    gain_db: 0.0,
+                    muted: is(first + 3),
+                },
+                to_microphone: is(first + 4),
+                ..ChannelConfig::new("", SourceConfig::push(key))
+            };
+            let music = ChannelConfig {
+                id: ChannelId(5),
+                solo: is(10),
+                ..ChannelConfig::default()
+            };
+            let old = MixerConfig {
+                channels: vec![side(2, FOR_USER, 0), side(3, FOR_OTHERS, 5), music],
+                solo_scope: if is(11) {
+                    SoloScope::Both
+                } else {
+                    SoloScope::Monitor
+                },
+                ..MixerConfig::default()
+            };
+            let mut new = old.clone();
+            join_soundboard(&mut new).unwrap();
+            for mix in MixId::ALL {
+                let before = match mix {
+                    MixId::Monitor => is_heard(&old, ChannelId(2), mix),
+                    MixId::Stream | MixId::Microphone => is_heard(&old, ChannelId(3), mix),
+                };
+                assert_eq!(
+                    is_heard(&new, ChannelId(3), mix),
+                    before,
+                    "{mix:?}: {old:?}"
+                );
+                let music = [&old, &new].map(|config| is_heard(config, ChannelId(5), mix));
+                assert_eq!(music[0], music[1], "{mix:?}: {old:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_soundboard_is_for_everybody() {
         let offline = offline();
         let mixer = offline.handle();
         furnish(&mixer, true).unwrap();
-        let id = mixer.channel_for_key("soundboard.stream").unwrap();
+        let id = mixer.channel_for_key(SPLIT_KEY).unwrap();
         let channel = mixer.channel(id).unwrap();
-        assert!(channel.monitor.muted && !channel.stream.muted);
-        let id = mixer.channel_for_key("soundboard.monitor").unwrap();
-        let channel = mixer.channel(id).unwrap();
-        assert!(!channel.monitor.muted && channel.stream.muted);
+        assert!(MixId::ALL.iter().all(|mix| !channel.send(*mix).muted));
+        assert_eq!(channel.name, "Soundboard");
     }
 
     #[test]

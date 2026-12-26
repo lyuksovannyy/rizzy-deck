@@ -44,7 +44,8 @@
 //! [`ChannelConfig::to_microphone`] says so; the call itself must stay out, or the others would hear
 //! themselves. The stream and the microphone mix usually go to virtual devices that `deck-routing`
 //! creates. A [split](SourceConfig::is_split) channel, the one of the soundboard, has one sound for the
-//! monitor mix and another one for the two others. Solo affects the monitor mix only, unless [`SoloScope::Both`] is chosen.
+//! monitor mix and another one for the two others. Solo affects the monitor mix only, unless
+//! [`SoloScope::Both`] is chosen.
 //!
 //! # What is open when
 //!

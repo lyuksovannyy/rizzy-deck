@@ -1,6 +1,7 @@
 //! The soundboard: its library, its player, its shortcuts and commands.
 //!
-//! The sounds come out of two channels of the mixer; see [`super::Audio`].
+//! The sounds come out of one channel of the mixer, with one version for the user and one
+//! for others; see [`super::Audio`].
 
 use super::diagnostics::Diagnostics;
 use super::shortcuts::OwnedShortcut;

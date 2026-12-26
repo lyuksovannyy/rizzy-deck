@@ -410,13 +410,20 @@ impl Audio {
         };
         let lost = extras.channels.remove(&user.0).unwrap_or_default();
         let kept = extras.chain(ChainTarget::Channel(joined.channel));
-        if lost.effects.is_empty() || lost.effects == kept.effects {
+        const TITLE: &str = "The soundboard has one channel now";
+        if lost.effects == kept.effects {
+            return;
+        }
+        if lost.effects.is_empty() {
+            if kept.enabled {
+                notifier.info(TITLE, "You hear its effects as well, as others did before.");
+            }
             return;
         }
         const NAME: &str = "Soundboard, for me";
         match ChainPreset::new(NAME, lost.effects).save(&self.0.presets) {
             Ok(_) => notifier.info(
-                "The soundboard has one channel now",
+                TITLE,
                 format!(
                     "It has the effects that others heard. Those that only you heard are the preset \
                      \"{NAME}\"."
