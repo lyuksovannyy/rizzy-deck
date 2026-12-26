@@ -291,12 +291,16 @@ fn open(popup: Popup, kind: WindowKind, cx: &mut App) -> Task<Result<WindowHandl
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     };
+    let is_layer = is_layer(&options.kind);
     cx.open_window(options, move |window, cx| {
         window.set_window_title(popup.title);
         native_window::round_corners(window, radius::PANEL);
         theme::follow_system(window);
         let root = (popup.build)(window, cx);
-        root.update(cx, |_, cx| {
+        root.update(cx, |root, cx| {
+            if is_layer {
+                theme::Frame::set_layer(root, cx);
+            }
             // The first change is the window getting the focus.
             cx.observe_window_activation(window, move |_, window, cx| {
                 if !window.is_window_active() {
@@ -331,4 +335,14 @@ fn build(window: &mut Window, cx: &mut App) -> Entity<Root> {
         push_panel(view, window, cx);
     });
     cx.new(|cx| Root::new(view, window, cx))
+}
+
+#[cfg(target_os = "linux")]
+fn is_layer(kind: &WindowKind) -> bool {
+    matches!(kind, WindowKind::LayerShell(_))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_layer(_: &WindowKind) -> bool {
+    false
 }

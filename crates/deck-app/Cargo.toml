@@ -84,6 +84,12 @@ signal-hook = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+# The blur behind windows, over GPUI's connection to the compositor; see src/system/blur.rs.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Asks KWin for its version.
+zbus = "5.19"
 # GPUI makes the ids of Wayland displays from their names with it.
 uuid = { version = "1", features = ["v5"] }
 
