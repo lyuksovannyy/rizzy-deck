@@ -749,16 +749,19 @@ impl RecorderPage {
             .child(header)
             .context_menu(move |menu, _, cx| {
                 // Fails when the window is closing.
-                let is_playing = menu_page.update(cx, |page, cx| {
+                let now = menu_page.update(cx, |page, cx| {
                     if is_row {
                         // Where a row opens below itself, it would move from under the menu.
                         page.recordings.open = Some(menu_session.folder.clone());
                         cx.notify();
                     }
-                    page.is_playing(&menu_session.folder, cx)
+                    page.player_of(&menu_session.folder, cx)
+                        .map(|player| (player.is_playing(), player.has_failed()))
                 });
+                let (is_playing, has_failed) = now.ok().flatten().unwrap_or_default();
                 let row = RowMenu {
-                    is_playing: is_playing.unwrap_or_default(),
+                    is_playing,
+                    has_failed,
                     plays_with_key: is_row,
                 };
                 actions(menu, &menu_page, &menu_session, is_busy, Some(row))
@@ -859,12 +862,10 @@ impl RecorderPage {
         [open.into_any_element(), more.into_any_element()]
     }
 
-    fn is_playing(&self, folder: &Path, cx: &App) -> bool {
-        let player = self.recordings.player.as_ref();
-        player.is_some_and(|player| {
-            let player = player.read(cx);
-            player.session().folder == folder && player.is_playing()
-        })
+    /// The player, if it has this recording.
+    fn player_of<'a>(&self, folder: &Path, cx: &'a App) -> Option<&'a RecordingPlayer> {
+        let player = self.recordings.player.as_ref()?.read(cx);
+        (player.session().folder == folder).then_some(player)
     }
 
     /// Plays or pauses a recording, and shows it if another one is shown.
@@ -899,6 +900,8 @@ fn open_title(session: &Session) -> &'static str {
 #[derive(Clone, Copy)]
 struct RowMenu {
     is_playing: bool,
+    /// It is open and cannot be played. The player says why.
+    has_failed: bool,
     /// Whether the key for it works on the row, and does not open it.
     plays_with_key: bool,
 }
@@ -926,7 +929,7 @@ fn actions(
                 true => keyed_item(title, builtin_keys::PLAY_CHOSEN.keys),
                 false => PopupMenuItem::new(title),
             };
-            let play = item(play, RecorderPage::play).disabled(is_busy);
+            let play = item(play, RecorderPage::play).disabled(is_busy || row.has_failed);
             menu.item(play).item(item(
                 PopupMenuItem::new(open_title(session)),
                 |page, session, _, cx| page.open_whole(session, cx),

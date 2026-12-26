@@ -98,13 +98,14 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
   Videos are MKV or MP4, in H.264, HEVC or AV1, with sound in AAC, Opus or FLAC. Files with only sound are FLAC,
   WAV, MP3, M4A or Opus (`.ogg` or `.opus`). The bitrate, the bit depth and the sample rate can be chosen.
-- **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
-  spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
   On Wayland the desktop asks which screen or window it may show, once for each, and only after you press a
   button for it. A source you close that question for, or stop sharing, is marked "Not shared" and stays empty,
   also after a restart, until you press "Ask again". Quitting while the question is open counts as closing it.
   On X11 without a portal for screens nobody asks, and a screen is there at once. A recording, a replay or the
   virtual camera started with a shortcut never asks: it goes on without what is not shared, and says so.
+- **Recordings**: a list with moving previews, and a player that shows every video of a recording at once, in a
+  spiral, in rows, in a grid, side by side, or where you put them. Every sound has a volume of its own.
+  A right click opens the actions of a recording, a video or a sound.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
@@ -148,7 +149,7 @@ Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and instal
 | Capturing cameras | Partly: only a loopback device was tried | Not run | Not run |
 | Recording, separate files, instant replay | Works, needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Split recording: each screen, window, camera and sound in a file of its own, without a scene | Partly: tested with made-up sources and ffmpeg, no real screen yet | Not run, needs ffmpeg | Not run, needs ffmpeg |
-| Playing recordings, their layouts and moving previews | Partly: the player ran in a nested KDE session (Wayland) with a private sound output and a copy of a real recording; the page is tested without a display, with ffmpeg reading that copy, too. Not yet used in a real window or heard through a real device; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
+| Playing recordings, their layouts and moving previews | Partly: the player ran in a nested KDE session (Wayland) with a private sound output and a copy of a real recording; the page is tested without a display, with ffmpeg reading that copy, too, and with short files in every sound format the recorder writes. Not yet used in a real window or heard through a real device; needs ffmpeg | Not run, needs ffmpeg | Not run, needs ffmpeg |
 | Hardware encoders | NVENC works; others were not used for a recording | Not run | Not run |
 | Virtual camera | Partly: read back with ffmpeg and GStreamer, not tried in a browser or a call | Not run; the installer or a button registers it on Windows 11, Windows 10 needs OBS Studio | Not run; an own camera in a signed app, else OBS Studio 30 or later |
 | AI: command line tools and Ollama | `claude`, `codex`, `omp`, `opencode` and Ollama work; `pi` and `gemini` were not run | Not run | Not run |
@@ -206,7 +207,7 @@ rest keeps working.
 | Starting at all | the libraries of PipeWire, ALSA, xkbcommon (with its X11 part) and xcb, and a graphics driver with Vulkan or OpenGL |
 | Virtual devices, moving applications | a running PipeWire with WirePlumber |
 | Capturing displays and windows on Wayland | an XDG desktop portal with screen casting |
-| Recording | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
+| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH`. Opus needs a build with `libopus`, and MP3 one with `libmp3lame`, as the usual ones are |
 | Virtual camera | the kernel module `v4l2loopback`, loaded with `exclusive_caps=1`. Without it, a PipeWire camera is used, which fewer programs see |
 | Emojis in color | a font with them, such as Noto Color Emoji (`noto-fonts-emoji`). What no font has is left out |
 | Simulated keys and mouse, pasting an emoji or an entry of the clipboard history | write access to `/dev/uinput` |
@@ -233,7 +234,7 @@ sudo usermod -aG input $USER
 
 | For | Needed |
 |---|---|
-| Recording | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
+| Recording, playing recordings | `ffmpeg` 5.1 or later in the `PATH` or beside the program: `winget install Gyan.FFmpeg` |
 | Virtual microphone and channels | a virtual audio driver such as VB-CABLE or VoiceMeeter |
 | Virtual camera | Windows 11 and the camera component, which the installer or "Register camera" in the recorder registers, or an installed OBS Studio |
 
@@ -244,7 +245,7 @@ too.
 
 | For | Needed |
 |---|---|
-| Recording | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
+| Recording, playing recordings | `ffmpeg` 5.1 or later: `brew install ffmpeg` |
 | Virtual microphone | a virtual audio driver such as BlackHole |
 | Applications on mixer channels, recording what the computer plays | macOS 14.6 or later |
 | Virtual camera | OBS Studio 30 or later, or an app that you signed with a paid Developer ID and a profile for the camera extension |

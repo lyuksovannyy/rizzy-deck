@@ -279,6 +279,21 @@ fn main() -> Result<()> {
     shots.take("player-layouts", WINDOW, 0, |window, cx, _| {
         window.click("layout", cx);
     })?;
+    shots.take("player-video-menu", WINDOW, 0, |window, cx, _| {
+        window.right_click("video-Desk Camera", cx);
+    })?;
+    shots.take("player-recording-menu", WINDOW, 0, |window, cx, _| {
+        let at = window.find_all("header")[1].bounds().center();
+        window.pointer_down(at, MouseButton::Right, cx);
+        window.pointer_up(at, MouseButton::Right, cx);
+    })?;
+    shots.take("player-arrange-keys", WINDOW, 0, |window, cx, player| {
+        player.update(cx, |player, cx| {
+            player.pick_layout(LayoutMode::Custom, cx);
+        });
+        window.render_frame(cx);
+        window.hover("arrange-hint", cx);
+    })?;
     shots.take("player-custom", WINDOW, 0, |window, cx, player| {
         player.update(cx, |player, cx| {
             player.pick_layout(LayoutMode::Custom, cx);

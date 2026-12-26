@@ -1,4 +1,5 @@
 use super::*;
+use crate::encoder::{AudioCodec, AudioFileFormat, BitDepth, SampleRate};
 use crate::takes::fake::{FakeFile, FakeMedia, picture_number};
 use crate::takes::media::SoundInput;
 use std::io::Write as _;
@@ -420,4 +421,119 @@ fn a_file_that_was_cut_off_is_measured_and_a_full_pipe_can_be_left() {
     let mut stream = media.pictures(&ask(&whole, Duration::ZERO)).unwrap();
     stream.stopper().stop();
     while stream.next().unwrap().is_some() {}
+}
+
+/// Three seconds of a tone, silent until the second one, encoded with `args`. In a video if there are
+/// `pictures`.
+fn tone(media: &FfmpegMedia, file: &Path, pictures: bool, args: &[String]) {
+    let mut command = media.ffmpeg.command();
+    let sound = "sine=440:sample_rate=48000:duration=3,volume=0:enable='lt(t,1)'";
+    command.args(["-f", "lavfi", "-i", sound]);
+    if pictures {
+        let video = "testsrc=size=64x48:rate=30:duration=3";
+        command.args(["-f", "lavfi", "-i", video, "-c:v", "libx264"]);
+    }
+    let output = command.args(args).arg(file).output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{args:?}: {said}");
+}
+
+/// Reads the tone at several times, as the player does when it plays and when it goes to another time.
+#[track_caller]
+fn hears_the_tone(media: &FfmpegMedia, file: &Path) {
+    let name = file.file_name().unwrap().to_string_lossy();
+    let probe = media.probe(file, &Halt::default()).unwrap();
+    assert_eq!(probe.sounds, 1, "{name}");
+    let end = probe.end.unwrap();
+    assert!(
+        end.abs_diff(3 * SECOND) < Duration::from_millis(100),
+        "{name} ends at {end:?}"
+    );
+    // The loudest sample of each hundredth of a second from there on.
+    let read = |at: Duration, count: usize| -> Vec<f32> {
+        let ask = SoundAsk {
+            at,
+            sounds: vec![SoundInput {
+                file: file.to_owned(),
+                stream: 0,
+                file_start: Duration::ZERO,
+            }],
+        };
+        let mut out = vec![9.0; 960 * count];
+        media.sounds(&ask).unwrap().read(&mut out).unwrap();
+        let loudest = |part: &[f32]| part.iter().fold(0.0, |most: f32, now| most.max(now.abs()));
+        out.chunks(960).map(loudest).collect()
+    };
+    let from_start = read(Duration::ZERO, 250);
+    let begins = from_start.iter().position(|level| *level > 0.02);
+    let begins = begins.unwrap_or_else(|| panic!("{name} is silent"));
+    assert!(
+        (96..=104).contains(&begins),
+        "{name} begins at {begins}0 ms"
+    );
+    assert!(
+        from_start[110..].iter().all(|level| *level > 0.05),
+        "{name} has gaps"
+    );
+    let within = read(2 * SECOND, 50);
+    assert!(
+        within[2..].iter().all(|level| *level > 0.05),
+        "{name}: {within:?}"
+    );
+    let before = read(SECOND / 2, 60);
+    assert!(
+        before[..45].iter().all(|level| *level < 0.02),
+        "{name}: {before:?}"
+    );
+    assert!(before[56] > 0.05, "{name}: {before:?}");
+    assert!(
+        read(4 * SECOND, 10).iter().all(|level| *level < 0.001),
+        "{name}"
+    );
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn every_format_of_sound_files_can_be_played() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = media();
+    for format in AudioFileFormat::ALL {
+        for (depth, rate) in [
+            (BitDepth::Bits16, SampleRate::Hz44100),
+            (BitDepth::Bits24, SampleRate::Hz48000),
+        ] {
+            let mut args = format.codec_args(160, depth);
+            args.extend(["-ar".to_owned(), format.rate(rate).hertz().to_string()]);
+            args.extend(format.container_args().iter().map(|arg| (*arg).to_owned()));
+            let name = format!("{depth:?} {rate:?}.{}", format.extension());
+            let file = dir.path().join(name);
+            tone(&media, &file, false, &args);
+            hears_the_tone(&media, &file);
+            let probe = media.probe(&file, &Halt::default()).unwrap();
+            assert_eq!(probe.picture, None);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg; private: only files it makes itself"]
+fn every_sound_in_a_video_can_be_played() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = media();
+    for codec in AudioCodec::ALL {
+        for (extension, container) in [
+            ("mkv", "-f matroska"),
+            ("mp4", "-strict experimental -f mp4 -movflags +faststart"),
+        ] {
+            let mut args = codec.args(160, BitDepth::Bits24);
+            args.extend(container.split(' ').map(str::to_owned));
+            let file = dir.path().join(format!("{}.{extension}", codec.name()));
+            tone(&media, &file, true, &args);
+            hears_the_tone(&media, &file);
+            let mut ask = ask(&file, 2 * SECOND);
+            ask.rate = FrameRate::FPS_30;
+            let mut pictures = media.pictures(&ask).unwrap();
+            assert!(pictures.next().unwrap().is_some(), "{codec:?} {extension}");
+        }
+    }
 }

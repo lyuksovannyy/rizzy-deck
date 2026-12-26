@@ -641,7 +641,7 @@ impl RecordingPlayer {
     }
 
     /// Whether nothing of it can be played.
-    fn has_failed(&self) -> bool {
+    pub fn has_failed(&self) -> bool {
         matches!(self.status, Status::Failed(_))
     }
 

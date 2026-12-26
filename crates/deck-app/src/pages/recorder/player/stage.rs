@@ -295,7 +295,7 @@ impl RecordingPlayer {
                     .text_color(tokens.text_secondary)
                     .child("Drag a video to move it, or a handle to resize it.")
                     .steady_tooltip(|window, cx| {
-                        Tooltip::element(|_, _| render_keys()).build(window, cx)
+                        Tooltip::element(|_, cx| render_keys(cx)).build(window, cx)
                     }),
             )
             .child(
@@ -772,7 +772,7 @@ fn follow(player: Entity<RecordingPlayer>) -> impl IntoElement {
 }
 
 /// What the keys do while the videos are arranged.
-fn render_keys() -> impl IntoElement {
+fn render_keys(cx: &App) -> impl IntoElement + use<> {
     let line = |title: &'static str, keys: Vec<AnyElement>| {
         div()
             .flex()
@@ -780,7 +780,7 @@ fn render_keys() -> impl IntoElement {
             .justify_between()
             .gap(u(24.0))
             .child(title)
-            .child(div().flex().items_center().gap(u(4.0)).children(keys))
+            .child(div().flex().items_center().gap(u(10.0)).children(keys))
     };
     let number = |key: &all::BuiltinKey| Keycaps::parse(key.keys).at(key.place).into_any_element();
     let numbers = vec![
@@ -801,7 +801,12 @@ fn render_keys() -> impl IntoElement {
         .gap(u(4.0))
         .child(line("Select a video", numbers))
         .children(others)
-        .child("Alt turns snapping off. Shift lets the shape change.")
+        .child(
+            div()
+                .text_size(u(text::SMALL))
+                .text_color(cx.tokens().text_secondary)
+                .child("Alt turns snapping off. Shift lets the shape change."),
+        )
 }
 
 fn render_message(
