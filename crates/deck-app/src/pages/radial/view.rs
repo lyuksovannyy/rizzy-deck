@@ -11,9 +11,10 @@ use crate::services::{Request, ServiceError, ServiceId, Services, sentence};
 use crate::shell::page_width;
 use crate::theme::{ActiveTokens as _, color, radius, text, u};
 use crate::ui::{
-    DISABLED, EmptyState, Keycaps, ListRow, Named as _, PageScaffold, RevealOnTab as _,
-    SearchField, SectionHeader, Segmented, SteadyTooltip as _, Swatches, Switch, Unavailable,
-    UndoBar, Weight, color_button, confirm, icon, page_action, percent,
+    DISABLED, EmptyState, EntryMenu as _, EntryMenus as _, Keycaps, ListRow, Named as _,
+    PageScaffold, RevealOnTab as _, SearchField, SectionHeader, Segmented, SteadyTooltip as _,
+    Swatches, Switch, Unavailable, UndoBar, Weight, color_button, confirm, does, icon, page_action,
+    percent,
 };
 use deck_core::accent::Accent;
 use deck_core::platform::Platform;
@@ -28,7 +29,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Input, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tooltip::Tooltip;
@@ -350,9 +351,24 @@ impl RadialPage {
                 .position(index, count)
                 .track_focus(is_selected.then_some(&self.menu_focus))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_menu(&id, window, cx)));
+            let (view, of) = (cx.weak_entity(), menu.id.clone());
             let place = |row: ListRow| {
                 let is_wanted = is_selected && room == Room::Ring;
-                (div().child(row)).when(is_wanted, |this| self.reveal_row(this))
+                let row = div()
+                    .id(("menu-entry", index))
+                    .child(row)
+                    .when(is_wanted, |this| self.reveal_row(this));
+                // The row has the keyboard itself.
+                row.entry_menu_of(
+                    view,
+                    None,
+                    move |this, window, cx| {
+                        this.select_menu(&of, cx);
+                        this.menu_focus.focus(window, cx);
+                    },
+                    // It is the selected one by now.
+                    |this, popup, _, _| menu_items(popup, this),
+                )
             };
             let Some(shortcut) = menu.shortcut else {
                 return place(row);
@@ -414,7 +430,7 @@ impl RadialPage {
 
     /// Scrolls the page to the row of the selected menu when that is asked for. Where the row is
     /// below the ring is only known once it is laid out.
-    fn reveal_row(&self, row: Div) -> Div {
+    fn reveal_row(&self, row: Stateful<Div>) -> Stateful<Div> {
         let (wants, scroll) = (self.wants_row.clone(), self.stage_scroll.clone());
         row.on_prepaint(move |row, window, cx| {
             if !wants.take() {
@@ -679,14 +695,16 @@ impl RadialPage {
                 let room = ring::slot_size(&appearance, &place);
                 let slot = place.slot;
                 let this = cx.weak_entity();
-                div()
+                let (view, on_right) = (cx.weak_entity(), aim.clone());
+                let is_selected = self.slot == Some(slot);
+                let option = div()
                     .id(("slot", slot))
                     .role(Role::ListBoxOption)
                     .aria_label(item.map_or_else(
                         || format!("Empty slot {}", slot + 1),
                         |item| item.label.clone(),
                     ))
-                    .aria_selected(self.slot == Some(slot))
+                    .aria_selected(is_selected)
                     .test_support()
                     .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
                         // Fails when the window is closing.
@@ -696,7 +714,20 @@ impl RadialPage {
                     .left(px((half + place.center.x) as f32) - room.width / 2.0)
                     .top(px((half + place.center.y) as f32) - room.height / 2.0)
                     .w(room.width)
-                    .h(room.height)
+                    .h(room.height);
+                if item.is_none() {
+                    return option.into_any_element();
+                }
+                // The menu of the item is for the keyboard here. The area is not the one of the slot,
+                // so a right click means what the ring says.
+                option
+                    .entry_menu_of(
+                        view,
+                        is_selected.then_some(&self.current_item),
+                        move |this, window, cx| this.right_click(&on_right, window, cx),
+                        |this, popup, window, cx| item_menu(popup, this, window, cx),
+                    )
+                    .into_any_element()
             })
             .collect();
         let has_item = |slot: usize| page.slots.get(slot).is_some();
@@ -708,13 +739,14 @@ impl RadialPage {
             from: pressed.clone(),
         };
         let (on_move, on_drag, on_down) = (aim.clone(), aim.clone(), aim.clone());
-        let on_drop = aim.clone();
-        div()
+        let (on_drop, on_right) = (aim.clone(), aim.clone());
+        let ring = div()
             .id("ring")
             .role(Role::ListBox)
             .aria_label("Slots of the page")
             .test_support()
             .track_focus(&self.focus)
+            .entry_menus(&self.current_item)
             .tab_index(0)
             .relative()
             .flex_none()
@@ -784,7 +816,37 @@ impl RadialPage {
                 ))
             }))
             .children(options)
-            .reveal_on_tab()
+            .reveal_on_tab();
+        div().id("ring-menu").flex_none().child(ring).entry_menu_of(
+            cx.weak_entity(),
+            None,
+            move |this, window, cx| this.right_click(&on_right, window, cx),
+            |this, popup, window, cx| item_menu(popup, this, window, cx),
+        )
+    }
+
+    /// Selects the item below the pointer, whose menu opens then. Beside the items there is none. A
+    /// closed panel stays closed, because the ring would move over for it.
+    fn right_click(&mut self, aim: &Aim, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = aim.slot(window.mouse_position());
+        let has_item = |slot: &usize| {
+            let page = self.page();
+            page.is_some_and(|page| page.slots.get(*slot).is_some())
+        };
+        match slot.filter(has_item) {
+            Some(slot) => {
+                self.focus.focus(window, cx);
+                self.flush(cx);
+                self.slot = Some(slot);
+                self.is_center = false;
+                self.is_stale = true;
+                if self.panel != Panel::Closed {
+                    self.panel = Panel::Item;
+                }
+                cx.notify();
+            }
+            None => cx.stop_propagation(),
+        }
     }
 
     fn hover(
@@ -964,7 +1026,7 @@ impl RadialPage {
                 id: page.id.clone(),
                 name: name.clone(),
             };
-            let (this, of) = (cx.weak_entity(), page.id.clone());
+            let (selected, of) = (page.id.clone(), page.id.clone());
             let (fill, edge) = (tokens.selected, tokens.accent);
             let (rest, hovered) = if is_current {
                 (tokens.selected, tokens.selected_hover)
@@ -1026,9 +1088,15 @@ impl RadialPage {
                         label: dragged.name.clone(),
                     })
                 })
-                .context_menu(move |popup, _, _| {
-                    Self::page_menu(popup, &this, &of, (index, count), is_initial)
-                })
+                .entry_menu_of(
+                    cx.weak_entity(),
+                    None,
+                    move |this, _, cx| this.select_page(&selected, cx),
+                    move |this, popup, _, _| {
+                        let this = this.downgrade();
+                        Self::page_menu(popup, &this, &of, (index, count), is_initial)
+                    },
+                )
                 .into_any_element()
         });
         let pages: Vec<_> = pages.collect();
@@ -1394,33 +1462,13 @@ impl RadialPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
-        let current = self.page.clone();
-        let index = current.as_ref().and_then(|page| menu.page_index(page));
-        let pages: Vec<_> = (menu.pages.iter().enumerate())
-            .map(|(index, page)| {
-                let is_full = page.slots.first_empty().is_none() && page.slots.len() >= MAX_SLOTS;
-                (page.id.clone(), page_name(menu, index), is_full)
-            })
-            .collect();
+        let index = self.page.as_ref().and_then(|page| menu.page_index(page));
         let shown = page_name(menu, index.unwrap_or(0));
         let width = room.panel() - 2.0 * INSET;
         choice_button("move-to-page", "Move to page", shown, width, cx).dropdown_menu(
-            move |popup, _, _| {
-                pages.iter().fold(popup, |popup, (page, name, is_full)| {
-                    let (this, id) = (this.clone(), page.clone());
-                    let is_current = Some(page) == current.as_ref();
-                    let entry = PopupMenuItem::new(name.clone())
-                        .checked(is_current)
-                        .disabled(*is_full && !is_current);
-                    popup.item(entry.on_click(move |_, _, cx| {
-                        // Fails when the window is closing.
-                        let _ = this.update(cx, |this, cx| {
-                            if let Some(item) = this.item().map(|item| item.id.clone()) {
-                                this.drop_on_page(&item, &id, cx);
-                            }
-                        });
-                    }))
-                })
+            move |popup, _, cx| match this.upgrade() {
+                Some(this) => pages_menu(popup, &this, cx),
+                None => popup,
             },
         )
     }
@@ -2092,6 +2140,85 @@ impl Render for RadialPage {
                 }),
         )
     }
+}
+
+/// What can be done with the selected menu, as in its settings.
+fn menu_items(popup: PopupMenu, this: &Entity<RadialPage>) -> PopupMenu {
+    popup
+        .item(does(
+            this,
+            PopupMenuItem::new("Duplicate"),
+            |this, window, cx| {
+                this.duplicate_menu(window, cx);
+            },
+        ))
+        .separator()
+        .item(does(
+            this,
+            PopupMenuItem::new("Delete").danger(),
+            |this, window, cx| {
+                this.ask_to_delete_menu(window, cx);
+            },
+        ))
+}
+
+/// The pages that the selected item can be moved to.
+fn pages_menu(popup: PopupMenu, this: &Entity<RadialPage>, cx: &App) -> PopupMenu {
+    let page = this.read(cx);
+    let Some(menu) = page.menu() else {
+        return popup;
+    };
+    let current = page.page.as_ref();
+    (menu.pages.iter().enumerate()).fold(popup, |popup, (index, page)| {
+        let is_full = page.slots.first_empty().is_none() && page.slots.len() >= MAX_SLOTS;
+        let is_current = Some(&page.id) == current;
+        let id = page.id.clone();
+        let entry = PopupMenuItem::new(page_name(menu, index))
+            .checked(is_current)
+            .disabled(is_full && !is_current);
+        popup.item(does(this, entry, move |this, _, cx| {
+            if let Some(item) = this.item().map(|item| item.id.clone()) {
+                this.drop_on_page(&item, &id, cx);
+            }
+        }))
+    })
+}
+
+/// What can be done with the selected item, as in its panel.
+fn item_menu(
+    popup: PopupMenu,
+    this: &Entity<RadialPage>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let page = this.read(cx);
+    let Some(enabled) = page.item().map(|item| item.enabled) else {
+        return popup;
+    };
+    let has_pages = page.menu().is_some_and(|menu| menu.pages.len() > 1);
+    let of = this.clone();
+    popup
+        .item(does(
+            this,
+            PopupMenuItem::new("Can be picked").checked(enabled),
+            move |this, _, cx| this.edit_item(|item| item.enabled = !enabled, cx),
+        ))
+        .item(does(
+            this,
+            PopupMenuItem::new("Duplicate"),
+            |this, _, cx| this.duplicate_item(cx),
+        ))
+        .when(has_pages, |popup| {
+            popup.submenu("Move to page", window, cx, move |popup, _, cx| {
+                pages_menu(popup, &of, cx)
+            })
+        })
+        .separator()
+        .item(does(
+            this,
+            PopupMenuItem::new("Remove").danger(),
+            |this, _, cx| this.remove_item(cx),
+        ))
 }
 
 /// The colors to choose from, with a button for any other.

@@ -177,6 +177,8 @@ pub struct RadialPage {
     item_color_focus: FocusHandle,
     /// Of the selected menu in the list. The arrow keys take it along.
     menu_focus: FocusHandle,
+    /// Where the selected item is on the ring, for its menu.
+    current_item: FocusHandle,
     /// Of the settings of the menu, as long as none of them has it.
     settings_focus: FocusHandle,
     /// The keyboard goes to the list of menus as soon as it is drawn.
@@ -326,6 +328,7 @@ impl Page for RadialPage {
             menu_color_focus: cx.focus_handle(),
             item_color_focus: cx.focus_handle(),
             menu_focus: cx.focus_handle(),
+            current_item: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             wants_list: false,
             wants_row: Rc::default(),

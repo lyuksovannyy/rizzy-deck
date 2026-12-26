@@ -1,5 +1,8 @@
 //! Radial menus: the service over a pretended mouse, the overlay and the editor.
 
+#[path = "support/menu.rs"]
+mod menu;
+
 use deck_core::command::{Command, Invocation};
 use deck_core::flume::Receiver;
 use deck_core::keys::Key;
@@ -17,6 +20,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::slider::{SliderEvent, SliderValue};
 use gpui_kit::test::{ClickOptions, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window};
+use menu::Menus;
 use rizzy_deck::pages::radial::overlay::OverlayView;
 use rizzy_deck::pages::radial::{Panel, RadialPage as Editor};
 use rizzy_deck::services::headless::{Headless, settle};
@@ -1706,4 +1710,106 @@ fn the_ring_of_the_editor_shows_the_same(cx: &mut TestAppContext) {
     point(&mut hand, 0.0, -600.0);
     assert_eq!(hand.see(|editor| editor.slot()), Some(2));
     assert_eq!(shape(&mut hand, 200), None);
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_a_menu(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    let ids = add_menus(&app);
+    let mut hand = Hand::new(&app, cx);
+    let menus = Menus(hand.window);
+    let of_menu = ["Duplicate", "Delete"];
+    menus.check(hand.cx, ("menu", 1_usize), &of_menu);
+    // It is selected, and the list is still there.
+    assert_eq!(hand.menu().id, ids[1]);
+    assert!(hand.is_listed(1));
+    menus.check_keys(hand.cx, &of_menu);
+
+    menus.take(hand.cx, ("menu", 2_usize), "Delete");
+    assert!(hand.act(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(app.services.radial.library().menus.len(), 3);
+    hand.click("ok");
+    settle(hand.cx, "deleting", |_| {
+        app.services.radial.library().menu(&ids[2]).is_none()
+    });
+    hand.act(|_, _| {});
+    menus.take(hand.cx, ("menu", 0_usize), "Duplicate");
+    assert_eq!(app.services.radial.library().menus.len(), 3);
+    assert_eq!(hand.menu().name, "Main copy");
+}
+
+#[gpui_kit::test]
+fn a_right_click_opens_what_can_be_done_with_an_item_and_a_page(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let app = Headless::start(folder.path()).unwrap();
+    add_menu(&app, Activation::Hold);
+    let mut hand = Hand::new(&app, cx);
+    let menus = Menus(hand.window);
+    let place = |hand: &mut Hand, x: f32, y: f32| {
+        hand.act(|window, _| {
+            let ring = window.find("ring").bounds();
+            let radius = deck_radial::Appearance::default().radius as f32;
+            let away = |along: f32| gpui_kit::px(along * radius);
+            ring.center() + gpui_kit::point(away(x), away(y))
+        })
+    };
+    let of_item = ["Can be picked", "Duplicate", "Move to page", "Remove"];
+
+    // "one" is above the center.
+    let ring = hand.act(|window, _| window.find("ring").bounds());
+    let above = place(&mut hand, 0.0, -1.0);
+    menus.right_click_at(hand.cx, above);
+    assert_eq!(hand.selected(), (Some(0), Some("one".into())));
+    assert_eq!(menus.items(hand.cx), of_item);
+    assert_eq!(hand.act(|window, _| window.find("ring").bounds()), ring);
+    let popup = hand.act(|window, _| window.find("popup-menu").bounds());
+    assert!((popup.left() - above.x).abs() < gpui_kit::px(2.0));
+    assert!((popup.top() - above.y).abs() < gpui_kit::px(2.0));
+    hand.press("escape");
+    assert!(menus.items(hand.cx).is_empty());
+    assert_eq!(hand.selected().0, Some(0));
+    menus.check_keys(hand.cx, &of_item);
+    // Neither an empty place nor the center has something.
+    for (x, y) in [(-1.0, 0.0), (0.0, 0.0)] {
+        let at = place(&mut hand, x, y);
+        menus.right_click_at(hand.cx, at);
+        assert!(menus.items(hand.cx).is_empty(), "{x} {y}");
+    }
+
+    let is_enabled = |hand: &mut Hand| hand.see(|editor| editor.item().unwrap().enabled);
+    for enabled in [false, true] {
+        menus.right_click_at(hand.cx, above);
+        menus.choose(hand.cx, "Can be picked");
+        assert_eq!(is_enabled(&mut hand), enabled);
+    }
+    let count = |hand: &mut Hand| hand.labels().iter().flatten().count();
+    let before = count(&mut hand);
+    menus.right_click_at(hand.cx, above);
+    menus.choose(hand.cx, "Duplicate");
+    assert_eq!(count(&mut hand), before + 1);
+    // The panel of the copy is open now, and the ring moved over for it.
+    let above = place(&mut hand, 0.0, -1.0);
+    menus.right_click_at(hand.cx, above);
+    menus.choose(hand.cx, "Remove");
+    assert_eq!(count(&mut hand), before);
+    assert_eq!(hand.labels()[0], None);
+
+    // The pages.
+    let of_page = [
+        "Rename\u{2026}",
+        "Set as initial page",
+        "Move left",
+        "Move right",
+        "Duplicate",
+        "Delete",
+    ];
+    menus.check(hand.cx, ("page", 1_usize), &of_page);
+    let shown = |hand: &mut Hand| {
+        let page = hand.see(|editor| editor.page().unwrap().id.clone());
+        hand.menu().page_index(&page)
+    };
+    assert_eq!(shown(&mut hand), Some(1), "it is the one that is shown");
+    menus.take(hand.cx, ("page", 0_usize), "Duplicate");
+    assert_eq!(hand.menu().pages.len(), 3);
 }
