@@ -69,7 +69,7 @@ mapfile -t HOST < <(recipe libraries.txt | awk '$1 == "host" { print $2 }' | sor
 [[ "$(recipe libraries.txt | awk '!/^(bundle|host) [^ ]+$/')" == "" ]] ||
   fail "libraries.txt has a line that is neither bundle nor host with one library"
 for name in linuxdeploy appimagetool runtime; do
-  recipe tools.txt | grep -Eq "^$name [0-9a-f]{64} https://" || fail "tools.txt has no $name"
+  grep -Eq "^$name [0-9a-f]{64} https://" <<<"$(recipe tools.txt)" || fail "tools.txt has no $name"
 done
 
 if [[ -n "$DRY" ]]; then
@@ -141,7 +141,7 @@ packed="$(cd "$APPDIR/usr/lib" && find . -name '*.so*' -printf '%f\n' | sort)"
 [[ "$packed" == "$(printf '%s\n' "${BUNDLED[@]}")" ]] ||
   fail "packed are: ${packed//$'\n'/ }. libraries.txt says: ${BUNDLED[*]}"
 while read -r library; do
-  printf '%s\n' "${BUNDLED[@]}" "${HOST[@]}" | grep -Fxq "$library" ||
+  grep -Fxq "$library" <<<"$(printf '%s\n' "${BUNDLED[@]}" "${HOST[@]}")" ||
     fail "$library is needed and not in libraries.txt"
 done < <(readelf -d "$APPDIR/usr/bin/rizzy-deck" "$APPDIR"/usr/lib/*.so* |
   sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u)
