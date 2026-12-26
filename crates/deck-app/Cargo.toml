@@ -17,6 +17,10 @@ path = "src/main.rs"
 [[example]]
 name = "screenshots"
 
+# The same for the clipboard history.
+[[example]]
+name = "clipboard_screenshots"
+
 # The same for radial menus.
 [[example]]
 name = "radial_screenshots"
@@ -40,6 +44,7 @@ test-support = ["gpui-kit/test-support"]
 deck-ai = { path = "../deck-ai" }
 deck-audio = { path = "../deck-audio" }
 deck-capture = { path = "../deck-capture", default-features = false }
+deck-clipboard = { path = "../deck-clipboard" }
 deck-core = { path = "../deck-core" }
 deck-dsp = { path = "../deck-dsp" }
 deck-ext = { path = "../deck-ext" }

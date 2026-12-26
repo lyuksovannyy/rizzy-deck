@@ -185,6 +185,14 @@ impl Services {
                 self.macros.engine()?;
                 working("Macros can be recorded and run.")
             }
+            ServiceId::Clipboard => {
+                let engine = self.clipboard.engine()?;
+                self.clipboard.backend()?;
+                working(match engine.status().paused {
+                    Some(_) => "Recording is paused.",
+                    None => "What you copy is kept.",
+                })
+            }
             ServiceId::Radial => {
                 let store = self.radial.store()?;
                 if !self.settings.get::<RadialSettings>().enabled {

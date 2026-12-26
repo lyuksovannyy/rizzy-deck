@@ -42,6 +42,7 @@
 //! | Global shortcuts | [`FakeKeys`] |
 //! | Simulated keys and mouse | [`Headless::typed`] |
 //! | The clipboard, for texts copied by [`Input::copy`](super::Input::copy) | [`Headless::copied`] |
+//! | The clipboard, for its history and for pasting | [`Headless::clipboard`] |
 //! | Opening addresses, files and programs, also from macros | [`Headless::opened`] |
 //! | Screens, windows and cameras | [`FakeScreens`]: one of each, with a test pattern |
 //! | The virtual camera | [`FakeCamera`] |
@@ -68,6 +69,7 @@ pub use window::settle;
 
 use super::state::lock;
 use super::{Backends, GlobalKeys, PluginKit, Request, Services};
+use deck_clipboard::backend::fake::Fake as FakeClipboard;
 use deck_core::bus::Bus;
 use deck_core::command::CommandRegistry;
 use deck_core::flume::{self, Receiver, Sender};
@@ -121,6 +123,8 @@ pub struct Headless {
     pub opened: Opened,
     /// Texts that were copied without a window.
     pub copied: Copied,
+    /// The clipboard.
+    pub clipboard: FakeClipboard,
     /// The screens, windows and cameras.
     pub screens: FakeScreens,
     /// The virtual camera.
@@ -166,6 +170,7 @@ impl Headless {
             typed: deck_input::Recorder::new(),
             opened,
             copied: Copied::default(),
+            clipboard: FakeClipboard::new(),
             screens,
             camera: FakeCamera::default(),
             radial: FakeRadial::default(),
@@ -178,6 +183,7 @@ impl Headless {
         let typed = self.typed.clone();
         let paths = self.services.paths.clone();
         let settings = self.services.settings.clone();
+        let clipboard = self.clipboard.clone();
         let (copied, screens) = (self.copied.clone(), self.screens.clone());
         Backends {
             soundpad: true,
@@ -197,6 +203,7 @@ impl Headless {
                 copied.write_down(text);
                 Ok(())
             })),
+            clipboard_history: Some(Arc::new(move || Ok(Arc::new(clipboard.clone())))),
             macros: Some(Arc::new(fakes::FakeComputer(self.opened.clone()))),
             radial: Some(self.radial.system()),
             ai: Some(Arc::new(move || {

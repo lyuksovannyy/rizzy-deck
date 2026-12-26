@@ -4,6 +4,7 @@
 //! already listed in [`all`], so filling one in touches nothing outside its own directory.
 
 pub mod ai;
+pub mod clipboard;
 pub mod diagnostics;
 pub mod extensions;
 pub mod macros;
@@ -115,6 +116,7 @@ pub fn all() -> &'static [PageEntry] {
         PageEntry::of::<soundpad::SoundpadPage>(),
         PageEntry::of::<macros::MacrosPage>(),
         PageEntry::of::<radial::RadialPage>(),
+        PageEntry::of::<clipboard::ClipboardPage>(),
         PageEntry::of::<ai::AiPage>(),
         PageEntry::of::<extensions::ExtensionsPage>(),
         PageEntry::of::<shortcuts::ShortcutsPage>(),

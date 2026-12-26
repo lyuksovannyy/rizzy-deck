@@ -581,9 +581,9 @@ impl Engine {
         found
     }
 
-    /// Makes one entry of several, in this order: their texts with `separator` between them, or one
-    /// list of files if all are files. The originals stay.
-    pub fn merge(&self, ids: &[EntryId], separator: &str) -> Result<EntryId> {
+    /// Several entries as one content, in this order: their texts with `separator` between them, or
+    /// one list of files if all are files.
+    pub fn merged(&self, ids: &[EntryId], separator: &str) -> Result<Content> {
         let entries: Vec<_> = ids.iter().filter_map(|id| self.entry(*id).ok()).collect();
         let texts = entries.iter().filter(|entry| entry.has_text());
         let texts = texts.map(|entry| self.text_of(entry));
@@ -593,21 +593,23 @@ impl Engine {
                 "merging takes two or more entries with text",
             ));
         }
-        let content = if entries.iter().all(|entry| entry.kind == Kind::Files) {
-            let mut files: Vec<PathBuf> = Vec::new();
-            for entry in &entries {
-                let more = self.content_of(entry)?.files().unwrap_or_default();
-                files.extend(
-                    more.into_iter()
-                        .filter(|file| !files.contains(file))
-                        .collect::<Vec<_>>(),
-                );
+        if !entries.iter().all(|entry| entry.kind == Kind::Files) {
+            return Ok(Content::text(texts.join(separator)));
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in &entries {
+            for file in self.content_of(entry)?.files().unwrap_or_default() {
+                if !files.contains(&file) {
+                    files.push(file);
+                }
             }
-            Content::new().with(URIS, uris_of(&files).into_bytes())
-        } else {
-            Content::text(texts.join(separator))
-        };
-        self.add(content, None)
+        }
+        Ok(Content::new().with(URIS, uris_of(&files).into_bytes()))
+    }
+
+    /// Makes one entry of several; see [`Engine::merged`]. The originals stay.
+    pub fn merge(&self, ids: &[EntryId], separator: &str) -> Result<EntryId> {
+        self.add(self.merged(ids, separator)?, None)
     }
 
     /// Moves entries to a tab, or puts copies there.

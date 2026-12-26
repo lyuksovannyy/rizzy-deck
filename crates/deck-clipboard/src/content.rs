@@ -183,6 +183,18 @@ impl Content {
     }
 }
 
+impl From<String> for Content {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<&str> for Content {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
 /// Text as applications hand it over: UTF-8, sometimes with a zero at the end.
 pub fn decode_text(data: &[u8]) -> String {
     let end = data

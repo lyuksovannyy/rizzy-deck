@@ -1,7 +1,7 @@
 # Rizzy Deck
 
 A desktop deck for Linux, Windows and macOS. One program with a command palette, global shortcuts, macros,
-radial menus, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
+radial menus, a clipboard history, a soundpad, an audio mixer with effects, and a scene recorder with a virtual camera.
 
 It is developed and run on Linux. **The Windows and macOS code is written and compiles, but nobody has run
 it on those systems yet.** [Status](#status) has the details.
@@ -18,6 +18,10 @@ it on those systems yet.** [Status](#status) has the details.
   [pushie](https://github.com/lyuksovannyy/pushie) can be imported.
 - **Radial menus**: a shortcut opens a ring of up to nine actions around the pointer, over any app. The wheel
   turns to more pages. While a menu is open, the app underneath does not get the mouse.
+- **Clipboard history**: Meta+V (Shift+Cmd+V on macOS) opens what you copied, over any app: text with its
+  formatting, links, images, lists of files and colors. Search it, pin entries, keep them in tabs, edit, merge,
+  and paste them as plain text or changed on the way. What a password manager marks as secret is never kept,
+  and recording can be paused, limited, or kept in memory only.
 - **Soundpad**: boards of sounds, played to your headphones, your microphone or both. Reads MP3, WAV, AIFF,
   FLAC, Ogg Vorbis, Opus, ALAC and AAC-LC.
 - **Mixer**: channels from devices, applications, the soundpad and Discord, with separate volumes for what
@@ -48,6 +52,8 @@ it on those systems yet.** [Status](#status) has the details.
 | Macros: simulated input | Works, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Macros: conditions on the focused window | Works on KDE and Hyprland [2] | Not run | Not run, needs Accessibility |
 | Radial menus | Partly: tested over a pretended mouse; keeping a real mouse from a game was not verified [3] | Not run | Not run, needs Accessibility |
+| Clipboard history: recording and copying | Works on KDE (Wayland); X11 only under Xwayland [4] | Not run | Not run |
+| Clipboard history: pasting into the app in front | Partly: tested over a pretended keyboard, needs access to `/dev/uinput` | Not run | Not run, needs Accessibility |
 | Mixer and soundpad | Works on PipeWire | Not run | Not run |
 | Virtual microphone, output for streaming software | Works on PipeWire | Not run, needs a driver such as VB-CABLE | Not run, needs a driver such as BlackHole |
 | Moving an application to a mixer channel | Works on PipeWire | Not run, needs a cable of VB-CABLE for each channel | Not run, macOS 14.6 or later |
@@ -69,6 +75,9 @@ it on those systems yet.** [Status](#status) has the details.
 3. Taking the mouse needs the `input` group; without it the menu's window takes the clicks, but a game that has
    locked the pointer still sees its motion. The menu opens at the pointer on KDE, Hyprland and X11, and in the
    middle of the screen on other Wayland desktops.
+4. On Wayland it needs a compositor with `ext-data-control-v1` or `wlr-data-control-unstable-v1`, such as KDE
+   Plasma, Sway or Hyprland; only the first one, on KDE, was tried. GNOME has neither, and the page says so. On
+   KDE another clipboard manager usually has Meta+V: the Clipboard page says how to free it.
 
 The Windows code is written for Windows 10 2004 or later, the macOS code for macOS 14.2 or later.
 [docs/windows.md](docs/windows.md) and [docs/macos.md](docs/macos.md) say what each feature needs there and what
