@@ -3,7 +3,7 @@
 use super::level::{Fader, Scale, THICKNESS, decibels, parse_level};
 use super::meter::MeterView;
 use super::widgets::{IconToggle, Typing, ask_name, note, report, value_button};
-use crate::services::{ChainTarget, ServiceError, Services};
+use crate::services::{Audio, ChainTarget, ServiceError, Services};
 use crate::theme::{self, ActiveTokens as _, radius, text, u};
 use crate::ui::{confirm, icon};
 use deck_audio::{
@@ -172,7 +172,7 @@ impl StripState {
     }
 
     /// Whether all there is to say about its source is what its name says already, as with
-    /// "Soundboard (Stream)".
+    /// "Soundboard (Microphone)".
     fn is_named_after_source(&self) -> bool {
         self.is_soundboard()
             && self.config.name.starts_with(self.source.as_str())
@@ -293,9 +293,14 @@ impl Strip {
 
     fn toggle_mute(&mut self, mix: MixId, cx: &mut Context<Self>) {
         if self.state.config.muted {
-            // Back into this mix, and into this one only.
+            // Back into this mix, and into this one only. Whether calls hear the soundboard is not
+            // forgotten with that: the channel is there for them, and nobody would notice.
+            let keeps_microphone = self.state.is_soundboard();
             self.act(cx, |mixer, id| {
                 for other in MixId::ALL {
+                    if other != mix && other == MixId::Microphone && keeps_microphone {
+                        continue;
+                    }
                     mixer.set_send_muted(id, other, other != mix)?;
                 }
                 mixer.set_muted(id, false)
@@ -311,11 +316,21 @@ impl Strip {
         let everywhere = MixId::ALL
             .into_iter()
             .all(|mix| self.state.config.send(mix).muted);
+        // The channels of the soundboard are there for one side each.
+        let own = Audio::soundboard_sends(&self.state.config.source);
         self.act(cx, |mixer, id| {
-            if everywhere {
-                // Whether others hear it in a call is a decision of its own.
-                for mix in MixId::FADERS {
-                    mixer.set_send_muted(id, mix, false)?;
+            match own {
+                _ if !everywhere => {}
+                Some(sends) => {
+                    for (mix, is_in) in MixId::ALL.into_iter().zip(sends) {
+                        mixer.set_send_muted(id, mix, !is_in)?;
+                    }
+                }
+                None => {
+                    // Whether others hear it in a call is a decision of its own.
+                    for mix in MixId::FADERS {
+                        mixer.set_send_muted(id, mix, false)?;
+                    }
                 }
             }
             mixer.set_muted(id, false)
@@ -538,19 +553,18 @@ impl Strip {
         })
     }
 
+    /// For one of [`MixId::FADERS`]; the microphone has [`Self::microphone_switch`].
     fn mute_button(&self, mix: MixId, cx: &Context<Self>) -> IconToggle {
         let muted = self.state.is_muted(mix);
         let (id, key) = match mix {
             MixId::Monitor => ("monitor-mute", "M"),
-            MixId::Stream => ("stream-mute", "Shift M"),
-            MixId::Microphone => return self.microphone_button(cx),
+            MixId::Stream | MixId::Microphone => ("stream-mute", "Shift M"),
         };
         let label = match (mix, muted) {
             (MixId::Monitor, false) => "Mute for you",
             (MixId::Monitor, true) => "Let yourself hear it",
-            (MixId::Stream, false) => "Mute for the stream",
+            (_, false) => "Mute for the stream",
             (_, true) => "Let the stream hear it",
-            (MixId::Microphone, false) => "Keep it out of the virtual microphone",
         };
         IconToggle::new(id, mute_icon(muted), label)
             .key(key)
@@ -560,18 +574,62 @@ impl Strip {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(mix, cx)))
     }
 
-    /// Whether others hear the channel through the deck's microphone.
-    fn microphone_button(&self, cx: &Context<Self>) -> IconToggle {
+    /// Whether others hear the channel through the deck's microphone. With words, as this is how
+    /// sounds get into a call, and an icon alone was not seen as that.
+    fn microphone_switch(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let sent = !self.state.is_muted(MixId::Microphone);
-        let label = match sent {
-            true => "In the virtual microphone. Keep it out",
-            false => "Send it to the virtual microphone, as loud as on the stream",
+        let tokens = cx.tokens();
+        let tooltip = match sent {
+            true => "In the virtual microphone. Keep it out  (V)",
+            false => "Send it to the virtual microphone, as loud as on the stream  (V)",
         };
-        IconToggle::new("to-microphone", mix_icon(MixId::Microphone), label)
-            .key("V")
-            .on(sent)
+        let (color, rest, hovered, pressed) = match sent {
+            true => (
+                tokens.accent_text,
+                tokens.selected,
+                tokens.selected_hover,
+                tokens.selected_pressed,
+            ),
+            false => (
+                tokens.text_secondary,
+                tokens.hovered.opacity(0.0),
+                tokens.hovered,
+                tokens.pressed,
+            ),
+        };
+        div()
+            .id("to-microphone")
+            .role(Role::Switch)
+            .aria_label(format!("{}, Microphone", self.state.config.name))
+            .aria_toggled(sent.into())
+            .test_support()
+            .h(u(IconToggle::SIZE))
+            .px(u(4.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius::SMALL))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.0))
+            .bg(rest)
+            .text_size(u(text::SMALL))
+            .text_color(color)
+            .whitespace_nowrap()
+            .cursor_pointer()
             .tab_index(5)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(MixId::Microphone, cx)))
+            .hover(|style| style.bg(hovered))
+            .active(|style| style.bg(pressed))
+            .focus_visible(|style| style.border_color(tokens.accent))
+            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_mute(MixId::Microphone, cx);
+            }))
+            .child(match sent {
+                true => "Microphone on",
+                false => "Microphone off",
+            })
     }
 
     fn link_button(&self, cx: &Context<Self>) -> IconToggle {
@@ -955,10 +1013,16 @@ impl Strip {
             )
             .child(
                 div()
-                    .mt(u(8.0))
+                    .mt(u(4.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.microphone_switch(cx)),
+            )
+            .child(
+                div()
+                    .mt(u(4.0))
                     .flex()
                     .justify_center()
-                    .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))
                     .child(self.effects_button(cx)),
             )
@@ -1032,7 +1096,6 @@ impl Strip {
                             }),
                     )
                     .child(self.link_button(cx))
-                    .child(self.microphone_button(cx))
                     .child(self.solo_button(cx))
                     .child(self.effects_button(cx))
                     .child(self.menu_button(cx)),
@@ -1045,6 +1108,12 @@ impl Strip {
                     .child(self.meter.clone()),
             )
             .child(row(MixId::Stream))
+            .child(
+                div()
+                    .pl(u(IconToggle::SIZE + 4.0))
+                    .flex()
+                    .child(self.microphone_switch(cx)),
+            )
     }
 }
 
@@ -1311,7 +1380,7 @@ mod tests {
                 solo_scope: SoloScope::Monitor,
             }
         };
-        let own = state("Soundboard (Stream)", "soundboard.stream");
+        let own = state("Soundboard (Microphone)", "soundboard.stream");
         assert!(own.is_named_after_source());
         assert!(!state("Horns", "soundboard.stream").is_named_after_source());
         assert!(!state("Discord call", "discord.call").is_named_after_source());

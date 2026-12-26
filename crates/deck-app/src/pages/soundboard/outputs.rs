@@ -3,10 +3,10 @@
 use super::SoundboardPage;
 use super::level;
 use super::look::Named as _;
-use crate::services::{Request, ServiceError, ServiceId, Services};
+use crate::services::{Audio, AudioServiceError, Request, ServiceError, ServiceId, Services};
 use crate::theme::{ActiveTokens as _, text, u};
 use crate::ui::{icon, percent};
-use deck_audio::{DeviceSelection, Endpoint, MixId, StreamState};
+use deck_audio::{ChannelConfig, DeviceSelection, Endpoint, MixId, SoloScope, StreamState};
 use deck_routing::{DeckDevice, RoutingConfig};
 use deck_soundboard::{SoundboardSettings, Target};
 use gpui_kit::base::TestSupportExt as _;
@@ -25,6 +25,20 @@ const WIDE_BAR: f32 = 800.0;
 /// What leads out of a problem.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Way {
+    /// Puts the soundboard into a mix: the microphone for others, the monitor for the user.
+    Send(MixId),
+    /// Ends the mute of a whole mix, or turns it up from silence.
+    OpenMix(MixId),
+    /// Plays the microphone mix into the virtual microphone.
+    Connect,
+    /// Plays the monitor mix on the default output.
+    DefaultOutput,
+    /// Lets the other channels be heard again.
+    EndSolo,
+    /// Unmutes the microphone of the system.
+    UnmuteSystem,
+    /// Sets a volume of the soundboard to 100 percent.
+    Full(Volume),
     /// A switch in the settings, by its id.
     Switch(&'static str, &'static str),
     /// A setting to look at, by its id.
@@ -39,6 +53,15 @@ impl Way {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::Send(MixId::Monitor) => "Let me hear sounds",
+            Self::Send(_) => "Send sounds to the microphone",
+            Self::OpenMix(MixId::Monitor) => "Turn on the monitor mix",
+            Self::OpenMix(_) => "Turn on the microphone mix",
+            Self::Connect => "Connect the microphone",
+            Self::DefaultOutput => "Use the default output",
+            Self::EndSolo => "End solo",
+            Self::UnmuteSystem => "Unmute",
+            Self::Full(_) => "Set to 100 %",
             Self::Switch(_, label) | Self::Setting(_, label) | Self::Page(_, label) => label,
         }
     }
@@ -53,7 +76,70 @@ impl Way {
             }
             Self::Setting(id, _) => services.request(Request::OpenSetting(Some(id.into()))),
             Self::Page(id, _) => services.request(Request::OpenPage(id.into())),
+            Self::Full(volume) => volume.write(1.0, cx),
+            Self::UnmuteSystem => {
+                // It waits for the audio system.
+                let services = services.clone();
+                cx.background_spawn(async move {
+                    if let Err(error) = services.routing.mute_microphone(Some(false)) {
+                        (services.notify).error("The microphone was not unmuted", error);
+                    }
+                })
+                .detach();
+            }
+            Self::Send(_)
+            | Self::OpenMix(_)
+            | Self::Connect
+            | Self::DefaultOutput
+            | Self::EndSolo => {
+                if let Err(error) = self.change_mixer(&services.audio) {
+                    services.notify.error("The mixer was not changed", error);
+                }
+            }
         }
+    }
+
+    /// The ways that lead through the mixer.
+    fn change_mixer(self, audio: &Audio) -> Result<(), AudioServiceError> {
+        let mixer = audio.mixer()?;
+        match self {
+            Self::Send(mix) => {
+                let target = match mix {
+                    MixId::Monitor => Target::Monitor,
+                    MixId::Stream | MixId::Microphone => Target::Microphone,
+                };
+                let Some(id) = audio.soundboard_channel(target) else {
+                    return Ok(());
+                };
+                let send = mixer.channel(id).map(|channel| channel.send(mix));
+                if send.is_some_and(|send| is_silent(send.gain_db)) {
+                    mixer.set_fader(id, mix, 0.0)?;
+                }
+                mixer.set_send_muted(id, mix, false)?;
+                mixer.set_muted(id, false)?;
+            }
+            Self::OpenMix(mix) => {
+                if is_silent(mixer.config().mix(mix).gain_db) {
+                    mixer.set_mix_fader(mix, 0.0)?;
+                }
+                mixer.set_mix_muted(mix, false)?;
+            }
+            Self::Connect => audio.connect_microphone()?,
+            Self::DefaultOutput => {
+                mixer.select_output(MixId::Monitor, DeviceSelection::Default)?;
+            }
+            Self::EndSolo => {
+                for channel in mixer.config().channels.iter().filter(|c| c.solo) {
+                    mixer.set_solo(channel.id, false)?;
+                }
+            }
+            Self::UnmuteSystem
+            | Self::Full(_)
+            | Self::Switch(..)
+            | Self::Setting(..)
+            | Self::Page(..) => {}
+        }
+        Ok(())
     }
 }
 
@@ -93,6 +179,22 @@ impl Problem {
     }
 }
 
+const SOLO: &str = "Another channel is on solo in the mixer, so the soundboard is silent.";
+
+/// Whether a fader is at the bottom.
+fn is_silent(db: f32) -> bool {
+    db <= deck_audio::gain::MIN_DB
+}
+
+/// The volume that silences sounds for one side, if one does.
+fn turned_down(levels: &SoundboardSettings, side: Volume) -> Option<Problem> {
+    let volume = [Volume::All, side]
+        .into_iter()
+        .find(|volume| volume.of(levels) <= 0.0)?;
+    let text = format!("The volume of {} is at 0 %.", volume.name());
+    Some(Problem::new(text, Way::Full(volume)))
+}
+
 /// What works of the way to the ears.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Outputs {
@@ -100,6 +202,8 @@ pub(super) struct Outputs {
     pub mixer: Option<Problem>,
     /// Why others hear nothing, while the mixer runs.
     pub microphone: Option<Problem>,
+    /// Why the user hears nothing, while the mixer runs.
+    pub ears: Option<Problem>,
 }
 
 impl Outputs {
@@ -117,9 +221,24 @@ impl Outputs {
                 };
                 return Self {
                     mixer: Some(problem),
-                    microphone: None,
+                    ..Self::default()
                 };
             }
+        };
+        let config = mixer.config();
+        let levels = services.settings.get::<SoundboardSettings>();
+        let channel_of = |target| {
+            let id = services.audio.soundboard_channel(target)?;
+            config.channel(id)
+        };
+        let is_in = |channel: &ChannelConfig, mix| {
+            let send = channel.send(mix);
+            !channel.muted && !send.muted && !is_silent(send.gain_db)
+        };
+        let has_solo = config.channels.iter().any(|channel| channel.solo);
+        let is_shut_out = |channel: &ChannelConfig, mix| {
+            let counts = config.solo_scope == SoloScope::Both || mix == MixId::Monitor;
+            has_solo && counts && !channel.solo
         };
         let microphone = (|| {
             let routing: RoutingConfig = services.settings.get();
@@ -150,23 +269,37 @@ impl Outputs {
                     None => Problem::new("There is no virtual microphone yet.", Way::ROUTING),
                 });
             }
-            let config = mixer.config();
-            let channel = (services.audio.soundboard_channel(Target::Microphone))
-                .and_then(|id| config.channel(id).cloned());
+            if services.routing.microphone_mute().blocks_sounds {
+                let text = "The microphone is muted in the system, so calls do not hear sounds.";
+                let fix = "This unmutes your voice as well. To mute only that, let sounds and \
+                           routes stay on in the routing settings.";
+                return Some(Problem::new(text, Way::UnmuteSystem).fix(fix));
+            }
             if config.microphone.device == DeviceSelection::None {
                 let text = "The microphone mix does not go to the virtual microphone.";
-                return Some(
-                    Problem::new(text, Way::MIXER)
-                        .fix("Choose the microphone as the output of the microphone mix."),
-                );
+                return Some(Problem::new(text, Way::Connect));
             }
-            if config.microphone.muted {
-                let text = "The virtual microphone is muted.";
-                return Some(Problem::new(text, Way::MIXER));
+            if config.microphone.muted || is_silent(config.microphone.gain_db) {
+                let text = match config.microphone.muted {
+                    true => "The microphone mix is muted.",
+                    false => "The microphone mix is turned down all the way.",
+                };
+                return Some(Problem::new(text, Way::OpenMix(MixId::Microphone)));
             }
-            if channel.is_none_or(|channel| channel.muted || !channel.to_microphone) {
-                let text = "The soundboard is not in the virtual microphone.";
+            let Some(channel) = channel_of(Target::Microphone) else {
+                let text = "The soundboard has no channel in the mixer.";
                 return Some(Problem::new(text, Way::MIXER));
+            };
+            if !is_in(channel, MixId::Microphone) {
+                let text =
+                    "Sounds are not sent to the virtual microphone, so calls do not hear them.";
+                return Some(Problem::new(text, Way::Send(MixId::Microphone)));
+            }
+            if is_shut_out(channel, MixId::Microphone) {
+                return Some(Problem::new(SOLO, Way::EndSolo));
+            }
+            if let Some(problem) = turned_down(&levels, Volume::Others) {
+                return Some(problem);
             }
             match mixer.stream_status(Endpoint::Mix(MixId::Microphone)).state {
                 StreamState::Waiting(reason) => {
@@ -181,9 +314,52 @@ impl Outputs {
                 StreamState::Idle | StreamState::Running { .. } => None,
             }
         })();
+        let ears = (|| {
+            if config.monitor.device == DeviceSelection::None {
+                let text = "The monitor mix has no output, so you do not hear sounds.";
+                return Some(Problem::new(text, Way::DefaultOutput));
+            }
+            if config.monitor.muted || is_silent(config.monitor.gain_db) {
+                let text = match config.monitor.muted {
+                    true => "The monitor mix is muted, so you do not hear sounds.",
+                    false => "The monitor mix is turned down all the way.",
+                };
+                return Some(Problem::new(text, Way::OpenMix(MixId::Monitor)));
+            }
+            // Either channel will do: a user may hear both sides, or only the one for others.
+            let heard: Vec<_> = Target::ALL
+                .into_iter()
+                .filter_map(|target| Some((target, channel_of(target)?)))
+                .filter(|(_, channel)| is_in(channel, MixId::Monitor))
+                .collect();
+            if heard.is_empty() {
+                let text = "The soundboard is muted for you in the mixer.";
+                return Some(Problem::new(text, Way::Send(MixId::Monitor)));
+            }
+            let heard: Vec<_> = heard
+                .into_iter()
+                .filter(|(_, channel)| !is_shut_out(channel, MixId::Monitor))
+                .collect();
+            if heard.is_empty() {
+                return Some(Problem::new(SOLO, Way::EndSolo));
+            }
+            let mut quiet = heard.iter().map(|(target, _)| {
+                turned_down(
+                    &levels,
+                    match target {
+                        Target::Monitor => Volume::Me,
+                        Target::Microphone => Volume::Others,
+                    },
+                )
+            });
+            // The first is what the user turned down; one that is heard is enough.
+            let first = quiet.next().flatten()?;
+            quiet.all(|other| other.is_some()).then_some(first)
+        })();
         Self {
             mixer: None,
             microphone,
+            ears,
         }
     }
 
@@ -202,40 +378,45 @@ struct Hearing {
     icon: &'static str,
     text: &'static str,
     /// The same for a screen reader.
-    label: &'static str,
+    label: SharedString,
 }
 
 impl Outputs {
     fn hearing(&self) -> Hearing {
-        if self.mixer.is_some() {
-            Hearing {
-                icon: "volume-x",
-                text: "Nobody hears sounds",
-                label: "Nobody hears sounds: the mixer does not run",
+        let (icon, text) = match (&self.mixer, &self.microphone, &self.ears) {
+            (Some(_), ..) => ("volume-x", "Nobody hears sounds"),
+            (_, Some(_), Some(_)) => ("volume-x", "Nobody hears sounds"),
+            (_, Some(_), None) => ("mic-off", "Only you hear sounds"),
+            (_, None, Some(_)) => ("volume-x", "Only others hear sounds"),
+            (_, None, None) => ("mic", "Virtual microphone is on"),
+        };
+        let problems = self.problems();
+        let label = match problems.is_empty() {
+            true => "Others hear sounds through the virtual microphone".to_owned(),
+            false => {
+                let problems: Vec<_> = problems.iter().map(|it| it.text.as_ref()).collect();
+                format!("{text}: {}", problems.join(" "))
             }
-        } else if self.microphone.is_some() {
-            Hearing {
-                icon: "mic-off",
-                text: "Only you hear sounds",
-                label: "Only you hear sounds: the virtual microphone is unavailable",
-            }
-        } else {
-            Hearing {
-                icon: "mic",
-                text: "Virtual microphone is on",
-                label: "Others hear sounds through the virtual microphone",
-            }
+        };
+        Hearing {
+            icon,
+            text,
+            label: label.into(),
         }
     }
 
-    fn problem(&self) -> Option<&Problem> {
-        self.mixer.as_ref().or(self.microphone.as_ref())
+    /// Everything that keeps somebody from hearing sounds, each thing once.
+    fn problems(&self) -> Vec<Problem> {
+        let all = [&self.mixer, &self.microphone, &self.ears];
+        let mut problems: Vec<Problem> = all.into_iter().flatten().cloned().collect();
+        problems.dedup_by(|a, b| a.way == b.way);
+        problems
     }
 }
 
 /// One of the volumes in the settings.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Volume {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Volume {
     All,
     Me,
     Others,
@@ -278,9 +459,16 @@ impl Volume {
         }
     }
 
+    fn of(self, settings: &SoundboardSettings) -> f64 {
+        match self {
+            Self::All => settings.volume,
+            Self::Me => settings.monitor_volume,
+            Self::Others => settings.microphone_volume,
+        }
+    }
+
     fn read(self, cx: &App) -> f64 {
-        let mut settings = Services::global(cx).settings.get::<SoundboardSettings>();
-        *self.field(&mut settings)
+        self.of(&Services::global(cx).settings.get::<SoundboardSettings>())
     }
 
     fn write(self, level: f64, cx: &App) {
@@ -418,28 +606,37 @@ fn explain(problem: &Problem, cx: &App) -> impl IntoElement + use<> {
 }
 
 /// The button that leads out of a problem.
-fn way_out(way: Way) -> Button {
-    Button::new("way-out").outline().small().named(way.label())
+fn way_out(id: impl Into<ElementId>, way: Way) -> Button {
+    Button::new(id).outline().small().named(way.label())
 }
 
-/// A problem with its way out, in a popover, which closes for it.
+/// The problems, each with its way out, in a popover, which closes for it.
 fn explain_in_popover(
-    problem: &Problem,
+    problems: &[Problem],
     cx: &mut Context<PopoverState>,
 ) -> impl IntoElement + use<> {
-    let way = problem.way;
-    div()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(u(12.0))
-        .child(explain(problem, cx))
-        .child(
-            way_out(way).on_click(cx.listener(move |popover, _, window, cx| {
-                popover.dismiss(window, cx);
-                way.go(cx);
-            })),
-        )
+    let list: Vec<_> = (problems.iter().enumerate())
+        .map(|(index, problem)| {
+            let way = problem.way;
+            let id: ElementId = match index {
+                0 => "way-out".into(),
+                index => ("way-out", index).into(),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(u(12.0))
+                .child(explain(problem, cx))
+                .child(
+                    way_out(id, way).on_click(cx.listener(move |popover, _, window, cx| {
+                        popover.dismiss(window, cx);
+                        way.go(cx);
+                    })),
+                )
+        })
+        .collect();
+    div().flex().flex_col().gap(u(16.0)).children(list)
 }
 
 impl SoundboardPage {
@@ -447,9 +644,10 @@ impl SoundboardPage {
     fn render_hearing(&self, cx: &App) -> impl IntoElement + use<> {
         let tokens = cx.tokens();
         let hearing = self.outputs.hearing();
-        let is_fine = self.outputs.problem().is_none();
+        let problems = self.outputs.problems();
+        let is_fine = problems.is_empty();
         // The strip on top says why the mixer does not run.
-        let explained = self.outputs.microphone.clone();
+        let explained = (!is_fine && self.outputs.mixer.is_none()).then_some(problems);
         div()
             .id("microphone-status")
             .role(Role::Status)
@@ -479,7 +677,7 @@ impl SoundboardPage {
                     })
                     .child(hearing.text),
             )
-            .children(explained.map(|problem| {
+            .children(explained.map(|problems| {
                 Popover::new("microphone-problem")
                     .anchor(Anchor::BottomLeft)
                     .trigger(
@@ -487,15 +685,13 @@ impl SoundboardPage {
                             .ghost()
                             .small()
                             .named("Why?")
-                            .accessibility_label(
-                                "Why others do not hear sounds from the virtual microphone",
-                            ),
+                            .accessibility_label("Why not everybody hears sounds"),
                     )
                     .content(move |_, _, cx| {
                         div()
                             .w(u(320.0))
                             .text_size(u(text::BODY))
-                            .child(explain_in_popover(&problem, cx))
+                            .child(explain_in_popover(&problems, cx))
                     })
             }))
     }
@@ -523,7 +719,7 @@ impl SoundboardPage {
     pub(super) fn render_volume_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let page = cx.weak_entity();
         let tokens = cx.tokens();
-        let problem = self.outputs.problem().is_some();
+        let problem = !self.outputs.problems().is_empty();
         let label = if problem {
             format!("Volumes. {}", self.outputs.hearing().label)
         } else {
@@ -565,7 +761,7 @@ impl SoundboardPage {
                 let page = page.read(cx);
                 let rows = Volume::EVERY.map(|volume| page.volumes.in_list(volume, cx));
                 let title = page.outputs.hearing().text;
-                let problem = page.outputs.problem().cloned();
+                let problems = page.outputs.problems();
                 let scroll = page.volumes.scroll.clone();
                 let separator = cx.tokens().separator;
                 let list = div()
@@ -579,20 +775,22 @@ impl SoundboardPage {
                     .flex()
                     .flex_col()
                     .children(rows)
-                    .children(problem.map(|problem| {
-                        div()
-                            .mt(u(8.0))
-                            .pt(u(8.0))
-                            .border_t_1()
-                            .border_color(separator)
-                            .child(
-                                div()
-                                    .line_height(u(20.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(title),
-                            )
-                            .child(explain_in_popover(&problem, cx))
-                    }));
+                    .when(!problems.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mt(u(8.0))
+                                .pt(u(8.0))
+                                .border_t_1()
+                                .border_color(separator)
+                                .child(
+                                    div()
+                                        .line_height(u(20.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(title),
+                                )
+                                .child(explain_in_popover(&problems, cx)),
+                        )
+                    });
                 div()
                     .w(u(304.0))
                     .relative()
@@ -623,7 +821,7 @@ impl SoundboardPage {
                 .border_color(tokens.separator)
                 .child(icon("volume-x", 16.0, tokens.warning))
                 .child(div().flex_1().min_w_0().child(explain(&problem, cx)))
-                .child(way_out(way).on_click(move |_, _, cx| way.go(cx))),
+                .child(way_out("way-out", way).on_click(move |_, _, cx| way.go(cx))),
         )
     }
 }

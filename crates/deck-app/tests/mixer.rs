@@ -1335,7 +1335,7 @@ fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mixer = open(folder.path(), cx);
     let window = mixer.window;
-    assert_eq!(sent(&mixer), ["Microphone", "Soundboard (Stream)"]);
+    assert_eq!(sent(&mixer), ["Microphone", "Soundboard (Microphone)"]);
     let audio = mixer.services().audio.clone();
     let output = |mix| audio.config().unwrap().mix(mix).device.clone();
     let on = |name: &str| {
@@ -1369,6 +1369,57 @@ fn the_virtual_microphone_has_a_mix_of_its_own(cx: &mut TestAppContext) {
     });
     let config = audio.config().unwrap();
     assert!(config.microphone.muted && !config.stream.muted);
+}
+
+/// Whoever ends a mute of the soundboard wants its sounds back where they belong.
+#[gpui_kit::test]
+fn the_soundboard_finds_back_into_the_microphone(cx: &mut TestAppContext) {
+    const CALLS: &str = "Soundboard (Microphone)";
+    const OWN: &str = "Soundboard (Me)";
+    let folder = tempfile::tempdir().unwrap();
+    let mixer = open(folder.path(), cx);
+    let window = mixer.window;
+    let sends = |name| {
+        let channel = mixer.channel(name);
+        MixId::ALL.map(|mix| !channel.muted && !channel.send(mix).muted)
+    };
+    assert_eq!(sends(CALLS), [false, true, true]);
+    assert_eq!(sends(OWN), [true, false, false]);
+
+    // The switch says what it is for and how it stands.
+    let says = |cx: &mut TestAppContext, on: bool| {
+        let id = mixer.id(CALLS);
+        act(cx, window, |window, _| {
+            let strip = window.within(("strip", id.0));
+            let found = strip.find("to-microphone");
+            assert_eq!(found.label(), Some("Soundboard (Microphone), Microphone"));
+            assert_eq!(found.checked(), Some(on));
+        });
+        assert_eq!(mixer.channel(CALLS).to_microphone, on);
+    };
+    says(cx, true);
+    mixer.click(cx, CALLS, "to-microphone");
+    says(cx, false);
+    mixer.click(cx, CALLS, "stream-fader");
+    press(cx, window, &["v"]);
+    says(cx, true);
+
+    // Muted in one mix after the other.
+    mixer.click(cx, CALLS, "stream-mute");
+    mixer.click(cx, CALLS, "to-microphone");
+    mixer.click(cx, CALLS, "unmute");
+    assert_eq!(sends(CALLS), [false, true, true]);
+    mixer.click(cx, OWN, "monitor-mute");
+    mixer.click(cx, OWN, "unmute");
+    assert_eq!(sends(OWN), [true, false, false]);
+
+    // Muted as a whole.
+    let audio = mixer.services().audio.mixer().unwrap();
+    audio.set_muted(mixer.id(CALLS), true).unwrap();
+    settle_quietly(cx, Duration::from_millis(300));
+    assert_eq!(sends(CALLS), [false; 3]);
+    mixer.click(cx, CALLS, "stream-mute");
+    assert_eq!(sends(CALLS), [false, true, true]);
 }
 
 #[test]

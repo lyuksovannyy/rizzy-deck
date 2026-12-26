@@ -440,6 +440,10 @@ struct Sound {
     next: u64,
     /// Nodes have ports, which can be linked, as with PipeWire.
     has_links: bool,
+    /// Muted microphones can let sound through, as with PipeWire.
+    has_passes: bool,
+    /// Those that do.
+    passing: BTreeSet<NodeId>,
 }
 
 /// The ids of the links that somebody asked for start with this.
@@ -566,6 +570,8 @@ impl FakeSound {
                 },
                 next: 1,
                 has_links,
+                has_passes: true,
+                passing: BTreeSet::new(),
             })),
             events: Bus::new(),
         };
@@ -592,6 +598,44 @@ impl FakeSound {
             }
         });
         lock(&self.state).has_links = true;
+    }
+
+    /// A muted device is silent, as with a virtual cable on Windows or macOS. Before the services start.
+    pub fn forbid_sounds_through_mute(&self) {
+        lock(&self.state).has_passes = false;
+    }
+
+    /// Whether a device is marked as muted, by its internal name.
+    pub fn is_muted(&self, name: &str) -> bool {
+        let state = lock(&self.state);
+        let volume = state.graph.node_by_name(name).and_then(|node| node.volume);
+        volume.is_some_and(|volume| volume.muted)
+    }
+
+    /// Whether applications record from this device unless they are told otherwise.
+    pub fn is_default_microphone(&self, name: &str) -> bool {
+        lock(&self.state).graph.defaults.source.as_deref() == Some(name)
+    }
+
+    /// Whether what goes into this device comes out of it: it is not muted, or lets sound through all
+    /// the same.
+    pub fn lets_sound_through(&self, name: &str) -> bool {
+        let is_muted = self.is_muted(name);
+        let state = lock(&self.state);
+        let node = state.graph.node_by_name(name);
+        node.is_some_and(|node| !is_muted || state.passing.contains(&node.id))
+    }
+
+    /// Mutes or unmutes a device, as the desktop does.
+    pub fn mute(&self, name: &str, muted: bool) {
+        let node = {
+            let state = lock(&self.state);
+            state.graph.node_by_name(name).map(|node| node.id)
+        };
+        if let Some(node) = node {
+            // Fails only if it is unplugged at this moment.
+            let _ = self.edit_volume(node, |volume| volume.muted = muted);
+        }
     }
 
     /// Starts an application that plays something, and returns its stream.
@@ -760,6 +804,7 @@ impl RoutingBackend for FakeSound {
             set_defaults: true,
             live_events: true,
             port_links: self.has_links(),
+            sounds_through_mute: lock(&self.state).has_passes,
             max_device_level: 1.5,
             ..Capabilities::none()
         }
@@ -852,6 +897,19 @@ impl RoutingBackend for FakeSound {
 
     fn set_mute(&self, node: NodeId, muted: bool) -> Result<(), RoutingError> {
         self.edit_volume(node, |volume| volume.muted = muted)
+    }
+
+    fn set_sounds_through_mute(
+        &self,
+        node: NodeId,
+        level: Option<f32>,
+    ) -> Result<(), RoutingError> {
+        let passing = &mut lock(&self.state).passing;
+        match level {
+            Some(_) => passing.insert(node),
+            None => passing.remove(&node),
+        };
+        Ok(())
     }
 
     fn set_default(&self, direction: Direction, name: Option<&str>) -> Result<(), RoutingError> {

@@ -226,10 +226,16 @@ impl Page for SoundboardPage {
         let settings = services.settings.subscribe();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(change) = settings.recv_async().await {
-                if change.section != "soundboard" {
+                if !["soundboard", "audio", "routing"].contains(&change.section.as_str()) {
                     continue;
                 }
+                let is_own = change.section == "soundboard";
                 let updated = this.update_in(cx, |this, window, cx| {
+                    // They may silence sounds, or end that.
+                    this.look_at_outputs(cx);
+                    if !is_own {
+                        return;
+                    }
                     this.volumes.sync(window, cx);
                     this.redraw_details(cx);
                     cx.notify();

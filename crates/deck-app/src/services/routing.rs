@@ -24,8 +24,8 @@ use deck_core::platform::PlatformError;
 use deck_core::settings::{Section as _, SettingsStore};
 use deck_routing::{
     DEFAULT_NAMESPACE, DeckDevice, DeviceRef, Direction, Graph, GraphEvent, MicControl, MicRules,
-    MicrophoneState, MixerPath, Node, Router, RouterEvent, RouterOptions, RoutingBackend,
-    RoutingConfig, RoutingError, SystemMicrophone, is_routable,
+    MicrophoneMute, MicrophoneState, MixerPath, Node, Router, RouterEvent, RouterOptions,
+    RoutingBackend, RoutingConfig, RoutingError, SystemMicrophone, is_routable,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -352,6 +352,19 @@ impl Routing {
         }
     }
 
+    /// Whether the user is muted in the system, and whether sounds still get through the deck's
+    /// microphone. Returns at once. [`RouterEvent::MicrophoneMute`] says when to ask again.
+    pub fn microphone_mute(&self) -> MicrophoneMute {
+        self.with_router(Router::microphone_mute)
+            .unwrap_or_default()
+    }
+
+    /// Notes that the voice is out of the microphone mix, or may be in it again.
+    pub(super) fn hold_voice(&self, is_held: bool) {
+        // Without a router there is no device that waits for it.
+        let _ = self.with_router(|router| router.hold_voice(is_held));
+    }
+
     /// Notes the microphone that stays in use when the system is not to be followed, so that the
     /// next run uses it as well.
     fn keep_microphone(&self) {
@@ -617,13 +630,11 @@ impl Routing {
         Ok(action(MicControl::new(&**router.backend()))?)
     }
 
-    /// Mutes or unmutes the default microphone, or switches it with `None`. Returns whether it is
-    /// muted now.
+    /// Mutes or unmutes the user in the system, or switches that with `None`. Returns whether the user
+    /// is muted now. Sounds and routes go on, unless the user wants them to be silent as well
+    /// ([`RoutingConfig::sounds_while_muted`]).
     pub fn mute_microphone(&self, muted: Option<bool>) -> Result<bool, RoutingServiceError> {
-        self.with_microphone(|microphone| match muted {
-            Some(muted) => microphone.set_muted(muted).map(|()| muted),
-            None => microphone.toggle(),
-        })
+        Ok(self.with_router(|router| router.mute_microphone(muted))??)
     }
 
     /// Makes the default microphone louder or quieter by `delta`, where 1.0 is its whole range.

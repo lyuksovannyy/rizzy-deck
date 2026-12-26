@@ -87,12 +87,12 @@ fn replace_commands(value: &mut Value) -> bool {
 }
 
 /// What the application calls something now that it has named itself, such as the channel
-/// "Soundboard (Stream)". A name that the user gave is returned as it is.
+/// "Soundboard (Microphone)", which was "(Stream)" before the microphone had a mix of its own. A name that the user gave is returned as it is.
 pub fn current_title(title: &str) -> &str {
     match title {
         "Soundpad" => "Soundboard",
-        "Soundpad (Monitor)" => "Soundboard (Monitor)",
-        "Soundpad (Stream)" => "Soundboard (Stream)",
+        "Soundpad (Monitor)" | "Soundboard (Monitor)" => "Soundboard (Me)",
+        "Soundpad (Stream)" | "Soundboard (Stream)" => "Soundboard (Microphone)",
         other => other,
     }
 }
@@ -111,7 +111,14 @@ mod tests {
 
     #[test]
     fn only_the_titles_of_the_application_change() {
-        assert_eq!(current_title("Soundpad (Stream)"), "Soundboard (Stream)");
+        for (old, new) in [
+            ("(Monitor)", "Soundboard (Me)"),
+            ("(Stream)", "Soundboard (Microphone)"),
+        ] {
+            assert_eq!(current_title(&format!("Soundpad {old}")), new);
+            assert_eq!(current_title(&format!("Soundboard {old}")), new);
+            assert_eq!(current_title(new), new);
+        }
         assert_eq!(current_title("My Soundpad"), "My Soundpad");
         assert_eq!(current_title("Desktop"), "Desktop");
     }
