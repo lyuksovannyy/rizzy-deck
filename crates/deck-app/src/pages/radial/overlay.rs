@@ -328,6 +328,11 @@ fn open_window(
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some(APP_ID.to_owned()),
         window_decorations: Some(WindowDecorations::Client),
+        // The overlay never has the keyboard, so GPUI takes it for a window in the background
+        // and would draw it at 30 frames per second.
+        inactive_frame_interval: None,
+        // It is only open for moments, and only draws while something moves.
+        low_power_frame_interval: None,
         ..Default::default()
     };
     let view = OverlayView::of(menu, frame.center);
