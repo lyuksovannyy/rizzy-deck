@@ -23,7 +23,7 @@ CHECKS=0
 CASE=""
 mkdir "$BIN"
 
-for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp basename cmp cut install mv chmod sleep; do
+for tool in bash env sed grep head tr cat dirname mkdir rm rmdir mktemp basename cmp cp cut install mv chmod sleep; do
   ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
 
@@ -35,7 +35,7 @@ stand_in() { # name, lines of its script
 # What changes something. In a dry run none of these may be called, except with a question.
 CHANGERS=" sudo pacman apt-get dnf zypper brew cargo curl sh rustup systemctl modprobe udevadm usermod \
 tee xcode-select open ditto codesign xcrun "
-QUESTIONS='^(pacman -T |brew list |rustup (toolchain|target) list|systemctl --user is-active|xcode-select -p)'
+QUESTIONS='^(pacman -T |brew list |rustup (toolchain|target) list|systemctl --user (is-active|show-environment)|xcode-select -p)'
 
 installed() { # yes or no: whether every package and tool is there
   local code=1 tool groups=tester
@@ -299,6 +299,106 @@ system ID=debian
 setup --dry-run --optional
 expect "video_nr=11"
 
+# ---------------------------------------------------------------- a ready program
+
+READY="$WORK/ready one"
+printf '#!%s\necho rizzy-deck 9\n' "$BASH_PATH" >"$READY"
+chmod +x "$READY"
+ready() { # case, texts
+  CASE="a ready program on $1"
+  installed no
+  setup --dry-run --binary "$READY"
+  expect_code 0
+  expect "${@:2}" "Build      none: the ready program $READY" "$ packaging/linux/install.sh '$READY'" \
+    "== ffmpeg" "nothing was changed"
+  refute "$ cargo" "$ rustup" "rustup.rs" "-dev " "-devel" "libclang"
+  expect_no_changes
+}
+system ID=arch
+ready arch "sudo pacman -S --needed libpipewire alsa-lib"
+system ID=debian VERSION_CODENAME=trixie
+stand_in dpkg "exit 1"
+ready "Debian 13" "$ sudo apt-get install libpipewire-0.3-0t64 libasound2t64 libxkbcommon0"
+system ID=fedora
+ready fedora "$ sudo dnf install pipewire-libs alsa-lib"
+system ID=opensuse-tumbleweed
+ready Tumbleweed "$ sudo zypper install libpipewire-0_3-0 libasound2"
+CASE="a ready program on Debian 12"
+system ID=debian VERSION_CODENAME=bookworm
+stand_in dpkg-query "[[ \$2 == *Version* ]] && echo 2.36-9+deb12u14"
+stand_in dpkg "[[ \$* == '--compare-versions 2.36-9+deb12u14 lt 2.38' ]]"
+setup --dry-run --deps --binary "$READY"
+expect "$ sudo apt-get install libpipewire-0.3-0 libasound2 libxkbcommon0" "No graphics driver"
+refute t64
+CASE="a ready program with its packages there"
+installed yes
+setup --dry-run --deps --binary "$READY"
+expect "everything that the program needs to run is installed" "Nothing to install"
+refute "  $ "
+CASE="a ready program on a system it does not know"
+system ID=void
+setup --dry-run --binary "$READY"
+expect_code 1
+expect "The program needs" "scripts/setup.sh --install --binary '$READY'"
+refute "The build needs"
+CASE="a wrong path of a ready program"
+setup --dry-run --binary "$WORK/none"
+expect_code 2
+expect "there is no file $WORK/none"
+setup --dry-run --binary "$WORK"
+expect_code 2
+setup --dry-run --binary
+expect_code 2
+expect "needs the path"
+CASE="a ready program that is not executable"
+: >"$WORK/plain"
+setup --dry-run --binary "$WORK/plain"
+expect_code 2
+expect "is not executable"
+CASE="a ready program with what does not go with it"
+for option in --build --debug --uninstall; do
+  setup --dry-run "$option" --binary "$READY"
+  expect_code 2
+done
+
+# ---------------------------------------------------------------- what real runs in containers showed
+
+CASE="apt was killed before"
+system ID=debian
+installed no
+mkdir -p "$SYS/var/lib/dpkg/updates"
+: >"$SYS/var/lib/dpkg/updates/0003"
+setup --dry-run --deps
+expect "was cut off" "$ sudo dpkg --configure -a"
+refute "--reinstall"
+expect_no_changes
+CASE="apt was killed while it unpacked a package"
+rm "$SYS/var/lib/dpkg/updates/0003"
+stand_in dpkg-query "[[ \$2 != *Eflag* ]] || printf 'ok bash\\nreinstreq dbus\\n'"
+setup --dry-run --deps --yes
+expect "$ sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall dbus"
+CASE="--yes keeps the packages of apt from asking"
+installed no
+setup --dry-run --deps --yes
+expect "$ sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential"
+refute "was cut off"
+
+CASE="in a container"
+: >"$SYS/run/.containerenv"
+setup --dry-run --optional
+expect_code 0
+expect "This is a container" "/dev/uinput, for macros and pasting: not possible" \
+  "kernel module: not possible in a container" "$ sudo usermod"
+refute "modprobe" "udevadm" "sudo tee"
+expect_no_changes
+
+CASE="systemd of the user cannot be reached"
+stand_in systemctl "echo no bus >&2; exit 1"
+setup --dry-run --optional
+expect "cannot be asked to start it" "== ffmpeg"
+refute "$ systemctl" "no bus"
+expect_no_changes
+
 # ---------------------------------------------------------------- systems it does not know
 
 unknown() { # case, lines of os-release
@@ -417,6 +517,18 @@ rm -r "$SYS/Applications/Rizzy Deck.app/Contents"
 setup --dry-run --uninstall
 refute "camera extension"
 
+CASE="a ready app on macOS"
+mkdir -p "$WORK/Rizzy Deck.app/Contents/MacOS"
+setup --dry-run --binary "$WORK/Rizzy Deck.app"
+expect_code 2
+expect "is not the app"
+cp "$READY" "$WORK/Rizzy Deck.app/Contents/MacOS/rizzy-deck"
+setup --dry-run --binary "$WORK/Rizzy Deck.app/"
+expect_code 0
+expect "$ ditto '$WORK/Rizzy Deck.app' "
+refute "xcode-select" "$ env TARGET" "rustup"
+expect_no_changes
+
 CASE="macOS that is too old"
 macos 14.1.2
 setup --dry-run
@@ -485,6 +597,15 @@ if grep -qsE '^ID(_LIKE)?=.*(arch|debian|fedora|suse)' /etc/os-release; then
   CHECKS=$((CHECKS + 1))
   if grep -E "usermod|modprobe|udevadm|/etc/" "$LOG"; then problem "--yes changed the system"; fi
 
+  CASE="PipeWire that does not start does not stop the rest"
+  installed no
+  stand_in systemctl "[[ \$2 == show-environment ]]"
+  setup --optional --yes
+  expect_code 0
+  expect "systemd could not do it" "== ffmpeg"
+  refute "disable --now"
+
+  installed no
   CASE="no answer is a no"
   setup --deps
   expect_code 0
@@ -539,6 +660,26 @@ CASE="removing twice"
 place --uninstall --yes
 expect_code 0
 expect "nothing to remove"
+CASE="removing takes along what belongs to it"
+stand_in update-desktop-database ": >\"\$1/mimeinfo.cache\""
+place --install --yes --binary "$READY"
+expect_code 0
+expect "It starts here: rizzy-deck 9" "Installed."
+: >"$WORK/prefix dir/bin/rizzy-deck.new"
+: >"$WORK/prefix dir/bin/other"
+place --uninstall --yes
+CHECKS=$((CHECKS + 2))
+[[ "$(find "$WORK/prefix dir" -type f)" == "$WORK/prefix dir/bin/other" ]] || problem "files were left behind, or too many are gone"
+[[ ! -e "$WORK/prefix dir/share/licenses" ]] || problem "the folder of the licenses was left behind"
+rm "$BIN/update-desktop-database" "$WORK/prefix dir/bin/other"
+CASE="a ready program that does not start here"
+printf '#!%s\necho "libm.so.6: version GLIBC_2.99 not found" >&2\nexit 1\n' "$BASH_PATH" >"$WORK/newer"
+chmod +x "$WORK/newer"
+place --install --yes --binary "$WORK/newer"
+expect_code 1
+expect "does not start on this system" "built on a newer system" "it was not installed"
+CHECKS=$((CHECKS + 1))
+[[ -z "$(find "$WORK/prefix dir" -type f)" ]] || problem "it was installed"
 CASE="installing without a build"
 rm "$WORK/target/release/rizzy-deck"
 place --install --yes
