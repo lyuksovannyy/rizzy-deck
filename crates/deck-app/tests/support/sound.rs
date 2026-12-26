@@ -163,6 +163,11 @@ const ROUTES: [&str; 5] = [
 impl Backend for RoutesAudio {
     fn devices(&mut self) -> Result<DeviceList, AudioError> {
         let mut devices = self.0.devices()?;
+        // The output that `FakeSound` has.
+        devices.0.push(DeviceInfo {
+            id: DeviceId::new("pulseaudio:test.speakers"),
+            ..device("", "Test Speakers", Direction::Output, false)
+        });
         for route in ROUTES {
             let id = format!("pulseaudio:{NAMESPACE}.route.{route}");
             devices.0.push(DeviceInfo {

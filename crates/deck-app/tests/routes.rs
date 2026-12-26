@@ -28,8 +28,11 @@ struct Stage {
 }
 
 fn open(folder: &Path, cx: &mut TestAppContext) -> Stage {
+    open_with(FakeSound::with_links(), folder, cx)
+}
+
+fn open_with(sound: FakeSound, folder: &Path, cx: &mut TestAppContext) -> Stage {
     let mut app = Headless::prepare(folder).unwrap();
-    let sound = FakeSound::with_links();
     let system = sound.clone();
     let backends = Backends {
         routing: Some(Arc::new(move || Ok(Arc::new(system.clone())))),
@@ -481,6 +484,40 @@ fn the_soundboard_is_carried_by_the_application(cx: &mut TestAppContext) {
         let info = routes.iter().find(|info| info.route.id == id).unwrap();
         matches!(info.health, RouteHealth::Failed { .. })
     });
+}
+
+/// Where there are no links the application carries the channel, which is another one each time it is
+/// switched on.
+#[gpui_kit::test]
+fn a_carried_channel_sounds_again_after_it_was_off(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let stage = open_with(FakeSound::default(), folder.path(), cx);
+    let id = stage.save(deck(DeckSound::Channel("music".into())), speakers());
+    let levels = stage.services().routes.subscribe_meters();
+    let sounds = || {
+        let meters = levels.try_iter().last();
+        let meter = meters.and_then(|meters| meters.get(&id).copied());
+        meter.is_some_and(|meter| meter.peak[0] > 0.0)
+    };
+    settle(cx, "the music", |_| sounds());
+    stage.settle_health(cx, "the sound", &RouteHealth::Active);
+    let switch = |on: bool| {
+        let settings = &stage.services().settings;
+        settings
+            .update::<RoutingConfig>(|config| {
+                let mut channels = config.channels.iter_mut();
+                channels.find(|c| c.id == "music").unwrap().enabled = on;
+            })
+            .unwrap();
+    };
+    switch(false);
+    settle(cx, "the reason for the silence", |_| {
+        matches!(&stage.routes()[0].health, RouteHealth::Failed { problem, .. }
+            if problem.contains("Music"))
+    });
+    switch(true);
+    settle(cx, "the music again", |_| sounds());
+    stage.settle_health(cx, "the sound again", &RouteHealth::Active);
 }
 
 #[gpui_kit::test]

@@ -10,7 +10,7 @@ use crate::bridge;
 use crate::services::{AudioSettings, RouteHealth, RouteInfo, RouteMeters, ServiceError, Services};
 use crate::theme::{ActiveTokens as _, radius, text, u};
 use crate::ui::{
-    EmptyState, ICON_GAP, ROW_INSET, Removed, Switch, UndoBar, Weight, icon, page_action,
+    DISABLED, EmptyState, ICON_GAP, ROW_INSET, Removed, Switch, UndoBar, Weight, icon, page_action,
 };
 use deck_routing::{
     AppRef, AudioRoute, MAX_ROUTE_VOLUME, RouteDestination, RouteSource, RoutingConfig,
@@ -395,9 +395,19 @@ impl RoutesView {
     }
 
     /// The picture of an end: that of the application, or an icon.
-    fn picture(&self, app: Option<&AppRef>, name: &'static str, cx: &App) -> AnyElement {
+    fn picture(
+        &self,
+        app: Option<&AppRef>,
+        name: &'static str,
+        is_on: bool,
+        cx: &App,
+    ) -> AnyElement {
         match app.and_then(|app| self.images.get(app)?.clone()) {
-            Some(path) => img(path).size(u(16.0)).flex_none().into_any_element(),
+            Some(path) => img(path)
+                .size(u(16.0))
+                .flex_none()
+                .when(!is_on, |image| image.opacity(DISABLED))
+                .into_any_element(),
             None => icon(name, 16.0, cx.tokens().text_secondary).into_any_element(),
         }
     }
@@ -622,10 +632,11 @@ impl RoutesView {
         let dot = |color: Hsla, is_filled: bool| {
             div()
                 .h(u(16.0))
-                .w(u(12.0))
+                .w(u(16.0))
                 .flex_none()
                 .flex()
                 .items_center()
+                .justify_center()
                 .child(
                     div()
                         .size(u(6.0))
@@ -636,12 +647,14 @@ impl RoutesView {
                 )
         };
         let alert = |color: Hsla| {
-            let mark = icon("triangle-alert", 12.0, color);
+            let mark = icon("triangle-alert", 14.0, color);
             div()
                 .h(u(16.0))
+                .w(u(16.0))
                 .flex_none()
                 .flex()
                 .items_center()
+                .justify_center()
                 .child(mark)
         };
         // Not only by the color, which can be that of the accent.
@@ -667,7 +680,8 @@ impl RoutesView {
             .test_support()
             .min_w_0()
             .flex()
-            .gap(u(4.0))
+            // Below the names, as the pictures of those are as wide as the mark.
+            .gap(u(8.0))
             .text_size(u(text::SMALL))
             .line_height(u(16.0))
             .text_color(match is_failed {
@@ -697,7 +711,7 @@ impl RoutesView {
             (false, _) => tokens.text_tertiary,
         };
         let (size, height) = match is_named {
-            true => (text::SMALL, 16.0),
+            true => (text::SMALL, 20.0),
             false => (text::BODY, LINE),
         };
         let source_app = match &route.source {
@@ -728,13 +742,18 @@ impl RoutesView {
             .text_color(color)
             .child(end(
                 "source",
-                self.picture(source_app, source_icon(&route.source), cx),
+                self.picture(source_app, source_icon(&route.source), route.enabled, cx),
                 &info.source,
             ))
             .child(icon("arrow-right", 14.0, tokens.text_tertiary))
             .child(end(
                 "destination",
-                self.picture(destination_app, destination_icon(&route.destination), cx),
+                self.picture(
+                    destination_app,
+                    destination_icon(&route.destination),
+                    route.enabled,
+                    cx,
+                ),
                 &info.destination,
             ))
     }
