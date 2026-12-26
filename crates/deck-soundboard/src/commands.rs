@@ -376,7 +376,7 @@ mod tests {
 
         // The desktop lists shortcuts by the title alone, where a bare "Next Board" says little.
         for id in ["next", "previous", "open"] {
-            let command = registry.get(&CommandId::new(format!("soundboard.board.{id}")));
+            let command = registry.get(&format!("soundboard.board.{id}"));
             assert!(command.unwrap().title.contains("Soundboard"), "{id}");
         }
 
