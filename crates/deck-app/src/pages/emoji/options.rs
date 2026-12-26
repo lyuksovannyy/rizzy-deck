@@ -1,7 +1,6 @@
 //! The settings of the picker: its shortcuts, the section "emoji", and what it remembers.
 
 use super::{STYLE_TEXT, TOGGLE};
-use crate::bridge;
 use crate::pages::settings::SettingControl;
 use crate::pages::shortcuts::show_command;
 use crate::services::{
@@ -12,6 +11,7 @@ use crate::ui::{
     ICON_GAP, Keycaps, Named as _, ROW_INSET, SettingRow, ShortcutField, confirm, icon,
     setting_group,
 };
+use crate::{bridge, builtin_keys};
 use deck_core::command::CommandId;
 use deck_core::settings::Section as _;
 use deck_hotkeys::BindingState;
@@ -275,22 +275,34 @@ impl Render for Options {
             .render(self.style_text.clone(), cx),
         ];
         let keys = [
-            ("Enter", "Deliver the selected entry and close the picker"),
             (
-                "Shift+Enter",
+                builtin_keys::PICK_EMOJI,
+                "Deliver the selected entry and close the picker",
+            ),
+            (
+                builtin_keys::COLLECT_EMOJI,
                 "Add it and pick another; Enter then delivers all of them",
             ),
-            ("Alt+Enter", "Choose a skin tone or another variant"),
-            ("Mod+C", "Copy, whatever the setting above says"),
             (
-                "Tab",
+                builtin_keys::EMOJI_VARIANTS,
+                "Choose a skin tone or another variant",
+            ),
+            (
+                builtin_keys::COPY_EMOJI,
+                "Copy, whatever the setting above says",
+            ),
+            (
+                builtin_keys::NEXT_EMOJI_PART,
                 "Go to the grid, the categories and back to the search",
             ),
         ];
-        let keys = keys.map(|(keys, does)| {
-            let caps = Keycaps::parse(keys);
-            SettingRow::new(format!("row-{keys}"), does, "").render(caps, cx)
+        let keys = keys.into_iter();
+        let keys = keys.filter(|(key, _)| !builtin_keys::are_replaced(key.keys, cx));
+        let keys = keys.map(|(key, does)| {
+            let caps = Keycaps::parse(key.keys);
+            SettingRow::new(format!("row-{}", key.keys), does, "").render(caps, cx)
         });
+        let keys: Vec<_> = keys.collect();
         let forget = services.emoji.clone();
         let reset = services.emoji.clone();
         let memory = vec![
@@ -313,7 +325,7 @@ impl Render for Options {
                     }),
                 cx,
             ),
-            SettingRow::new("row-forms", "Skin tones and variants of single emojis", "The ones that you chose with Alt+Enter or by holding the mouse button.").render(
+            SettingRow::new("row-forms", "Skin tones and variants of single emojis", "The ones that you chose in the list of variants.").render(
                 Button::new("emoji-reset-forms")
                     .outline()
                     .small()
@@ -341,7 +353,7 @@ impl Render for Options {
                     .children(self.render_problem(cx))
                     .child(setting_group("Shortcuts", shortcuts, cx))
                     .child(setting_group("Picker", picker, cx))
-                    .child(setting_group("Keys in the picker", keys.into(), cx))
+                    .child(setting_group("Keys in the picker", keys, cx))
                     .child(setting_group(
                         "Character categories to show",
                         categories,

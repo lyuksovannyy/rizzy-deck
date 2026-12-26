@@ -4,8 +4,6 @@ use super::forms::{Form, Forms};
 use super::glyphs::{self, Coverage, Drawn, Gaps};
 use super::layout::{Item, Layout, Line, Of, Section, Shape, Step};
 use super::{EmojiStart, category_icon};
-use crate::bridge;
-use crate::mod_key;
 use crate::pages;
 use crate::services::{Delivery, deliver};
 use crate::services::{EmojiSettings, Services, StyleRows};
@@ -13,6 +11,7 @@ use crate::theme::{ActiveTokens as _, radius, text, to_px, u};
 use crate::ui::{
     EmptyState, ICON_GAP, Keycaps, ListRow, ROW_INSET, SEARCH_HEIGHT, SectionHeader, icon,
 };
+use crate::{bridge, builtin_keys, mod_key};
 use deck_core::settings::Section as _;
 use deck_emoji::{Catalog, Found, Kind, Usage, search, style};
 use gpui_kit::base::{
@@ -131,8 +130,8 @@ pub(super) fn bind_keys(cx: &mut App) {
             KeyBinding::new(mod_key!("end"), GoLast, context),
             KeyBinding::new("enter", Pick, context),
             KeyBinding::new("shift-enter", Collect, context),
-            KeyBinding::new("alt-enter", ShowForms, context),
-            KeyBinding::new(mod_key!("c"), CopyPick, context),
+            builtin_keys::EMOJI_VARIANTS.bind(ShowForms, context, cx),
+            builtin_keys::COPY_EMOJI.bind(CopyPick, context, cx),
             KeyBinding::new("tab", NextPart, context),
             KeyBinding::new("shift-tab", PreviousPart, context),
             KeyBinding::new("escape", Leave, context),
