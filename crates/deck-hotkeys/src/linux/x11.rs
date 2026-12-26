@@ -478,6 +478,36 @@ fn in_force(grabs: &[Grab]) -> Vec<InForce> {
     keys.into_iter().map(known).collect()
 }
 
+/// What becomes of the bindings that did not get some of their grabs back: those with these modifiers, for
+/// this reason. One report for each. Without its own keys a binding does not work, whatever else it has.
+fn after_a_loss(
+    bindings: &[Binding],
+    lost: &[(u64, Modifiers, String)],
+    missing: &mut HashMap<u64, Vec<(Shortcut, String)>>,
+) -> Vec<(u64, BackendState)> {
+    let mut reports = Vec::new();
+    for binding in bindings {
+        let of_it = lost.iter().filter(|(token, ..)| *token == binding.token);
+        let of_it: Vec<_> = of_it.map(|(_, modifiers, why)| (*modifiers, why)).collect();
+        if of_it.is_empty() {
+            continue;
+        }
+        let own = (of_it.iter()).find(|(modifiers, _)| *modifiers == binding.shortcut.modifiers);
+        if let Some((_, why)) = own {
+            missing.remove(&binding.token);
+            reports.push((binding.token, BackendState::Failed((*why).clone())));
+            continue;
+        }
+        let missing = missing.entry(binding.token).or_default();
+        missing.extend(of_it.iter().map(|(modifiers, _)| {
+            let keys = Shortcut::new(*modifiers, binding.shortcut.trigger);
+            (keys, TAKEN.to_owned())
+        }));
+        reports.push((binding.token, active_without(binding, missing.clone())));
+    }
+    reports
+}
+
 /// The deck wants to press a key that the user still holds.
 struct Waiting {
     code: u8,
@@ -810,25 +840,17 @@ impl Client {
                 }
             }
         }
-        let mut reports = Vec::new();
-        for (token, modifiers, why) in lost {
-            let Some(binding) = self.bindings.iter().find(|it| it.token == token) else {
-                continue;
-            };
-            if modifiers == binding.shortcut.modifiers {
-                // Without its own keys it does not work.
-                for grab in session.grabs.extract_if(.., |grab| grab.token == token) {
+        for (token, modifiers, _) in &lost {
+            let is_it = |grab: &mut Grab| grab.token == *token && grab.modifiers == *modifiers;
+            session.grabs.extract_if(.., is_it).for_each(drop);
+        }
+        let reports = after_a_loss(&self.bindings, &lost, &mut session.missing);
+        for (token, state) in &reports {
+            if matches!(state, BackendState::Failed(_)) {
+                for grab in session.grabs.extract_if(.., |grab| grab.token == *token) {
                     session.server.ungrab(grab.code, grab.mask)?;
                 }
-                reports.push((token, BackendState::Failed(why)));
-                continue;
             }
-            let is_it = |grab: &mut Grab| grab.token == token && grab.modifiers == modifiers;
-            session.grabs.extract_if(.., is_it).for_each(drop);
-            let keys = Shortcut::new(modifiers, binding.shortcut.trigger);
-            let missing = session.missing.entry(token).or_default();
-            missing.push((keys, TAKEN.to_owned()));
-            reports.push((token, active_without(binding, missing.clone())));
         }
         if !reports.is_empty() {
             self.own.set_in_force(Source::X11, session.in_force());

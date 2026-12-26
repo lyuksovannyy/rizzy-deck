@@ -425,6 +425,44 @@ fn every_combination_of_a_grabbed_shortcut_is_told() {
 }
 
 #[test]
+fn a_shortcut_that_lost_its_own_keys_does_not_work_whatever_else_it_lost() {
+    let binding = |token, keys: &str| {
+        let shortcut: Shortcut = keys.parse().unwrap();
+        Binding {
+            also: shortcut.with_more_modifiers(),
+            token,
+            id: token.to_string(),
+            shortcut,
+            pass_through: false,
+            takes_keys: false,
+            is_handed_over: false,
+            description: String::new(),
+        }
+    };
+    let bindings = [binding(1, "F13"), binding(2, "F14"), binding(3, "F15")];
+    let lost = |token, modifiers| (token, modifiers, "taken".to_owned());
+    // The own keys come first in the list of the grabs, but that must not matter.
+    let all = [
+        lost(1, Modifiers::SHIFT),
+        lost(1, Modifiers::NONE),
+        lost(1, Modifiers::CTRL),
+        lost(2, Modifiers::CTRL),
+        lost(2, Modifiers::SHIFT),
+    ];
+    let alt = ("Alt+F14".parse().unwrap(), TAKEN.to_owned());
+    let mut missing = HashMap::from([(2, vec![alt])]);
+    let reports = after_a_loss(&bindings, &all, &mut missing);
+    assert_eq!(reports.len(), 2, "one for each");
+    assert_eq!(reports[0], (1, BackendState::Failed("taken".into())));
+    let (2, BackendState::Active(Some(effective))) = &reports[1] else {
+        panic!("it still works: {:?}", reports[1]);
+    };
+    assert_eq!((effective.keys.len(), effective.missing.len()), (5, 3));
+    assert_eq!(effective.keys[0], "F14".parse().unwrap());
+    assert_eq!(missing.keys().collect::<Vec<_>>(), [&2]);
+}
+
+#[test]
 #[ignore = "sends input (XTEST): run only when asked by the user"]
 fn a_grab_for_every_combination() {
     let typist = Typist::new();
