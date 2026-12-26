@@ -19,7 +19,12 @@ One script installs what the build needs, builds the program and installs it. Fr
 | Windows | `powershell -ExecutionPolicy Bypass -File scripts\setup.ps1` |
 
 It knows Arch, Debian 12, Ubuntu 24.04, Fedora, openSUSE (Leap 16 or Tumbleweed) and what is based on them; on
-others it lists what to install and stops. **So far it was only run as a dry run**, and the Windows one not at all.
+others it lists what to install and stops.
+
+**What was tried**: in containers of Debian 13, installing packages, a ready program and the optional programs, and
+removing the program again; on Debian 12, Ubuntu 24.04, Arch, Fedora 45 and Tumbleweed, the packages to run it. The
+packages for a build were only looked up there, and Rust, the build, device rules, kernel modules and everything on
+macOS were only run as a dry run. The Windows script was not run at all.
 
 It prints a plan, shows every command before it runs, and asks before it uses root or an administrator:
 
@@ -38,10 +43,14 @@ It prints a plan, shows every command before it runs, and asks before it uses ro
 | `--yes` | `-Yes` | Ask nothing; the steps that Enter declines are left out |
 | `--deps`, `--build`, `--install`, `--optional` | `-Deps`, `-Build`, `-Install`, `-Optional` | Only these steps |
 | `--debug` | `-Debug` | A debug build |
+| `--binary <file>` | `-Binary <file>` | Install this ready program: no build and no Rust, only the packages to run it. On macOS the app |
 | | `-Installer` | Build and run the installer, for all users and with the virtual camera of Windows 11 |
 | `--uninstall` | `-Uninstall` | Remove the program; settings and content stay |
 
-Run it again after an update of the code: it does only what is missing.
+Run it again after an update of the code, or after it was interrupted: it does only what is missing.
+
+A ready program for Linux only starts where glibc is at least as new as where it was built: one from an up-to-date
+Arch does not start on Debian 13 or Ubuntu 24.04. The script says so, and installs it only if you insist.
 
 ## Features
 
