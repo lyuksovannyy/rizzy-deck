@@ -95,6 +95,12 @@ pub enum RecorderError {
          yourself and restart Rizzy Deck"
     )]
     NotSaved,
+    /// None of the files of a recording is there.
+    #[error("the files of this recording were moved or deleted")]
+    NothingToPlay,
+    /// A part of the application that is still to be written.
+    #[error("{0} is not possible in this version yet")]
+    NotYet(&'static str),
     /// The recorder has shut down.
     #[error("the recorder is not running")]
     Closed,
