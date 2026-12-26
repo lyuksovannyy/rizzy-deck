@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// All virtual devices of this crate have names that start with this.
-pub const DEVICE_NAME_PREFIX: &str = "rizzy-deck virtual";
+pub use deck_core::injected::DEVICE_NAME_PREFIX;
 
 /// The udev rule that gives the person at the seat access to `/dev/uinput`.
 pub const UDEV_RULE: &str =

@@ -5,20 +5,29 @@
 //! the raw events of XInput 2, which also serve recordings and
 //! [`raw_events`](crate::HotkeyManager::raw_events). None of this needs a permission.
 //!
+//! A grab takes the keys that the deck presses as well. So it is given back for as long as the deck
+//! holds the key, which then reaches the focused program ([`deck_core::injected`]). What is watched
+//! says which device it is from, and those of the deck are left out.
+//!
 //! Under Wayland the X11 server only hears of input while one of its own windows has the focus, so
 //! this backend is not used there unless the configuration asks for it.
 
-use super::sys;
+use super::sys::{self, Waker};
 use super::worker::{Mailbox, News, Worker};
 use crate::hub::{Backend, Hub, Observe};
 use crate::matcher::Matcher;
 use crate::router::{BackendState, Binding};
 use crate::types::BackendStatus;
 use crate::{BackendKind, HotkeyError};
+use deck_core::injected::{
+    DEVICE_NAME_PREFIX, Gate, InForce, KeyEffect, Keys, Lift, Lifted, OwnInput, Source,
+};
 use deck_core::keys::{Key, Modifiers, MouseButton};
 use deck_core::shortcut::{Shortcut, Trigger};
-use std::collections::HashMap;
+use flume::{Receiver, Sender};
+use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
@@ -39,9 +48,17 @@ const LET_GO: Duration = Duration::from_secs(10);
 /// How often the keys are looked at meanwhile, in case a release goes unseen.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
+/// How long the deck waits for the user to let go of a key that it wants to press: the server takes no
+/// second press of a key that is down.
+const USER_HOLDS: Duration = Duration::from_millis(250);
+/// How much longer than that the thread may take for its answer.
+const ANSWER: Duration = Duration::from_millis(250);
+
 /// The backend. Its thread and connection start with the first binding.
 pub(super) struct X11 {
     worker: Worker,
+    /// [`OwnInput`] only knows it as long as this backend has it.
+    _gate: Option<Arc<dyn Gate>>,
     /// Why there is no server to talk to.
     problem: Option<String>,
 }
@@ -50,10 +67,21 @@ impl X11 {
     pub fn new(hub: &Arc<Hub>) -> Self {
         let problem = Server::connect().err();
         let for_thread = Arc::clone(hub);
+        let (gate, asks) = match X11Gate::open() {
+            Ok((gate, asks)) => (Some(gate), Some(Arc::new(asks))),
+            Err(error) => {
+                log::warn!("shortcuts cannot be lifted for the deck's own keys: {error}");
+                (None, None)
+            }
+        };
+        if let Some(gate) = &gate {
+            hub.own_input().set_gate(Arc::downgrade(gate));
+        }
         Self {
             worker: Worker::new(hub, KIND, "hotkeys-x11", move |mailbox| {
-                Client::new(Arc::clone(&for_thread), mailbox).run();
+                Client::new(Arc::clone(&for_thread), mailbox, asks.clone()).run();
             }),
+            _gate: gate,
             problem: problem.map(|error| format!("The X11 server cannot be used: {error}.")),
         }
     }
@@ -96,6 +124,107 @@ impl Backend for X11 {
 
     fn observe(&mut self, observe: Observe) -> Result<(), String> {
         self.worker.observe(observe)
+    }
+}
+
+/// What the thread is asked for by whoever presses keys.
+enum Ask {
+    /// Give the grabs of these bindings back, all on this key. The answer says whether that was done.
+    Lift {
+        code: u8,
+        tokens: Vec<u64>,
+        answer: Sender<bool>,
+    },
+    /// Take them again.
+    GiveBack(Vec<u64>),
+}
+
+/// The thread's side of [`X11Gate`].
+struct Asks {
+    inbox: Receiver<Ask>,
+    wake: UnixStream,
+}
+
+struct Asker {
+    asks: Sender<Ask>,
+    waker: Waker,
+}
+
+impl Asker {
+    fn ask(&self, ask: Ask) {
+        // Fails when the backend is on its way out, and every grab with it.
+        let _ = self.asks.send(ask);
+        self.waker.wake();
+    }
+}
+
+struct X11Gate(Arc<Asker>);
+
+impl X11Gate {
+    fn open() -> std::io::Result<(Arc<dyn Gate>, Asks)> {
+        let (asks, inbox) = flume::unbounded();
+        let (waker, wake) = Waker::new()?;
+        let gate = Self(Arc::new(Asker { asks, waker }));
+        Ok((Arc::new(gate), Asks { inbox, wake }))
+    }
+}
+
+impl Gate for X11Gate {
+    fn lift(&self, key: Key, tokens: &[u64]) -> Lift {
+        let Some(code) = keycode(key) else {
+            return Lift::Kept;
+        };
+        let (answer, reply) = flume::bounded(1);
+        let away = Away(Arc::clone(&self.0), tokens.to_vec());
+        self.0.ask(Ask::Lift {
+            code,
+            tokens: tokens.to_vec(),
+            answer,
+        });
+        match reply.recv_timeout(USER_HOLDS + ANSWER) {
+            Ok(true) => Lift::Lifted(Box::new(away)),
+            // `away` takes back what a late answer may still do.
+            Ok(false) | Err(_) => Lift::Kept,
+        }
+    }
+
+    fn effect(&self) -> KeyEffect {
+        KeyEffect::Passes
+    }
+}
+
+/// Grabs that are given back. The key that is still down would go to a new grab with its repeats, so
+/// they are taken again after its release.
+struct Away(Arc<Asker>, Vec<u64>);
+
+impl Lifted for Away {}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        self.0.ask(Ask::GiveBack(std::mem::take(&mut self.1)));
+    }
+}
+
+/// Which keyboard a watched key is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Device {
+    /// One of the deck's virtual devices.
+    Ours,
+    /// What XTEST presses: the deck, or another program.
+    Xtest,
+    Other,
+}
+
+impl Device {
+    fn named(name: &[u8]) -> Self {
+        let name = String::from_utf8_lossy(name);
+        if name.starts_with(DEVICE_NAME_PREFIX) {
+            Self::Ours
+        } else if name.contains("XTEST") {
+            Self::Xtest
+        } else {
+            Self::Other
+        }
     }
 }
 
@@ -266,9 +395,34 @@ impl Server {
                 deviceid: xinput::Device::ALL_MASTER.into(),
                 mask: vec![mask],
             }];
+            // The server only takes this for all devices at once. It tells when one comes or goes.
+            let changes = [xinput::EventMask {
+                deviceid: xinput::Device::ALL.into(),
+                mask: vec![if on { Mask::HIERARCHY } else { Mask::default() }],
+            }];
+            self.raw.xinput_xi_select_events(root, &changes)?.check()?;
             // Waited for, so that a look at the keys after this misses nothing in between.
             self.raw.xinput_xi_select_events(root, &masks)?.check()?;
         }
+        Ok(())
+    }
+
+    /// What kind of device has this id.
+    fn device(&self, id: u16) -> Result<Device, Error> {
+        match self.raw.xinput_xi_query_device(id)?.reply() {
+            Ok(reply) => {
+                let found = reply.infos.iter().find(|info| info.deviceid == id);
+                Ok(found.map_or(Device::Other, |info| Device::named(&info.name)))
+            }
+            // It is gone already.
+            Err(ReplyError::X11Error(_)) => Ok(Device::Other),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Waits until the server has done everything that was asked of it.
+    fn sync(&self) -> Result<(), Error> {
+        self.connection.get_input_focus()?.reply()?;
         Ok(())
     }
 
@@ -294,6 +448,17 @@ struct Grab {
     mask: u16,
     modifiers: Modifiers,
     token: u64,
+    /// The server does not have it for now. It stays in the list, because a press may be on its way
+    /// that came before.
+    is_away: bool,
+}
+
+/// The deck wants to press a key that the user still holds.
+struct Waiting {
+    code: u8,
+    tokens: Vec<u64>,
+    answer: Sender<bool>,
+    until: Instant,
 }
 
 /// Keys that were down when they were grabbed. They repeat into the new grab, which must not look
@@ -351,6 +516,8 @@ struct Client {
     observe: Observe,
     /// For what is watched rather than grabbed.
     matcher: Matcher,
+    own: OwnInput,
+    asks: Option<Arc<Asks>>,
 }
 
 /// What belongs to one connection.
@@ -362,11 +529,90 @@ struct Session {
     held_before: HeldBefore,
     watching: bool,
     keyboard: KeyboardGrab,
+    waiting: Option<Waiting>,
+    /// The keys that were waited for since the user pressed them. Once is enough.
+    waited: HashSet<u8>,
+    devices: HashMap<u16, Device>,
+    /// The keys that the deck holds through XTEST.
+    sent: HashSet<u32>,
+}
+
+impl Session {
+    fn new(server: Server) -> Self {
+        Self {
+            server,
+            grabs: Vec::new(),
+            pressed: HashMap::new(),
+            held_before: HeldBefore::default(),
+            watching: false,
+            keyboard: KeyboardGrab::Off,
+            waiting: None,
+            waited: HashSet::new(),
+            devices: HashMap::new(),
+            sent: HashSet::new(),
+        }
+    }
+
+    fn in_force(&self) -> Vec<InForce> {
+        let grabs = self.grabs.iter().filter_map(|grab| {
+            let shortcut = Shortcut::new(grab.modifiers, key_of(grab.code.into())?);
+            Some(InForce {
+                token: grab.token,
+                keys: Keys::Known(vec![shortcut]),
+            })
+        });
+        grabs.collect()
+    }
+
+    /// Whether the deck pressed or released this key, and not the user.
+    fn is_ours(
+        &mut self,
+        own: &OwnInput,
+        event: &xinput::RawKeyPressEvent,
+        down: bool,
+    ) -> Result<bool, Error> {
+        Ok(match self.device(event.sourceid)? {
+            Device::Ours => true,
+            Device::Other => false,
+            // Other programs use it as well.
+            Device::Xtest if down => {
+                let key = key_of(event.detail);
+                let is_ours = key.is_some_and(|key| own.was_sent(key, event.time));
+                if is_ours {
+                    self.sent.insert(event.detail);
+                }
+                is_ours
+            }
+            Device::Xtest => self.sent.remove(&event.detail),
+        })
+    }
+
+    fn device(&mut self, id: u16) -> Result<Device, Error> {
+        if let Some(known) = self.devices.get(&id) {
+            return Ok(*known);
+        }
+        let device = self.server.device(id)?;
+        self.devices.insert(id, device);
+        Ok(device)
+    }
+
+    /// Gives grabs back to the server, and returns once it has them.
+    fn lift(&mut self, tokens: &[u64]) -> Result<(), Error> {
+        for grab in &mut self.grabs {
+            if tokens.contains(&grab.token) && !grab.is_away {
+                self.server.ungrab(grab.code, grab.mask)?;
+                grab.is_away = true;
+            }
+        }
+        self.server.sync()
+    }
 }
 
 impl Client {
-    fn new(hub: Arc<Hub>, mailbox: Mailbox) -> Self {
+    fn new(hub: Arc<Hub>, mailbox: Mailbox, asks: Option<Arc<Asks>>) -> Self {
         Self {
+            own: hub.own_input().clone(),
+            asks,
             hub,
             mailbox,
             bindings: Vec::new(),
@@ -390,7 +636,10 @@ impl Client {
         loop {
             match Server::connect() {
                 Ok(server) => match self.serve(server) {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        self.own.set_in_force(Source::X11, Vec::new());
+                        return;
+                    }
                     Err(error) => self.fail(&format!("The X11 server is gone: {error}.")),
                 },
                 Err(error) => {
@@ -418,6 +667,7 @@ impl Client {
     }
 
     fn fail(&mut self, why: &str) {
+        self.own.set_in_force(Source::X11, Vec::new());
         for binding in &self.bindings {
             (self.hub).report(KIND, binding.token, BackendState::Failed(why.to_owned()));
         }
@@ -426,14 +676,7 @@ impl Client {
 
     /// Runs until it is stopped, which is no error, or the connection ends.
     fn serve(&mut self, server: Server) -> Result<(), Error> {
-        let mut session = Session {
-            server,
-            grabs: Vec::new(),
-            pressed: HashMap::new(),
-            held_before: HeldBefore::default(),
-            watching: false,
-            keyboard: KeyboardGrab::Off,
-        };
+        let mut session = Session::new(server);
         self.grab_all(&mut session)?;
         self.watch(&mut session)?;
         loop {
@@ -459,9 +702,15 @@ impl Client {
                 let raw = session.server.raw.stream().as_fd();
                 let socket = session.server.connection.stream().as_fd();
                 let is_ending = matches!(session.keyboard, KeyboardGrab::Ending { .. });
-                let wait = is_ending.then_some(LOOK_EVERY);
-                sys::poll(&[self.mailbox.as_fd(), socket, raw], wait)?
+                let look = is_ending.then_some(LOOK_EVERY);
+                let waiting = session.waiting.as_ref();
+                let left = waiting.map(|it| it.until.saturating_duration_since(Instant::now()));
+                let wait = look.into_iter().chain(left).min();
+                let mut files = vec![self.mailbox.as_fd(), socket, raw];
+                files.extend(self.asks.as_ref().map(|asks| asks.wake.as_fd()));
+                sys::poll(&files, wait)?
             };
+            self.answer(&mut session)?;
             if ready[0] {
                 match self.obey() {
                     // Closing the connection gives everything back.
@@ -472,6 +721,80 @@ impl Client {
                 self.watch(&mut session)?;
             }
         }
+    }
+
+    /// Does what whoever presses keys has asked for.
+    fn answer(&mut self, session: &mut Session) -> Result<(), Error> {
+        if (session.waiting.as_ref()).is_some_and(|it| it.until <= Instant::now()) {
+            // The key is pressed all the same, and the server may ignore it.
+            if let Some(waiting) = session.waiting.take() {
+                let _ = waiting.answer.send(false);
+            }
+        }
+        let Some(asks) = self.asks.clone() else {
+            return Ok(());
+        };
+        sys::drain(&asks.wake);
+        for ask in asks.inbox.try_iter() {
+            match ask {
+                Ask::Lift {
+                    code,
+                    tokens,
+                    answer,
+                } => {
+                    if !session.pressed.contains_key(&code) {
+                        session.lift(&tokens)?;
+                        let _ = answer.send(true);
+                    } else if session.waited.insert(code) {
+                        session.waiting = Some(Waiting {
+                            code,
+                            tokens,
+                            answer,
+                            until: Instant::now() + USER_HOLDS,
+                        });
+                    } else {
+                        let _ = answer.send(false);
+                    }
+                }
+                Ask::GiveBack(tokens) => {
+                    // Whoever waited for these has given up.
+                    session.waiting = None;
+                    self.take_again(session, &tokens)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Grabs keys again that the deck has let go of.
+    fn take_again(&mut self, session: &mut Session, tokens: &[u64]) -> Result<(), Error> {
+        let (mut codes, mut lost) = (Vec::new(), Vec::new());
+        let Session { server, grabs, .. } = session;
+        for grab in grabs.iter_mut() {
+            if !grab.is_away || !tokens.contains(&grab.token) {
+                continue;
+            }
+            match server.grab(grab.code, grab.mask) {
+                Ok(()) => {
+                    grab.is_away = false;
+                    codes.push(grab.code);
+                }
+                Err(why) => {
+                    server.ungrab(grab.code, grab.mask)?;
+                    lost.push((grab.token, why));
+                }
+            }
+        }
+        if !lost.is_empty() {
+            grabs.retain(|grab| !lost.iter().any(|(token, _)| *token == grab.token));
+            self.own.set_in_force(Source::X11, session.in_force());
+        }
+        // The user may have pressed it meanwhile.
+        self.note_held(session, &codes)?;
+        for (token, why) in lost {
+            self.hub.report(KIND, token, BackendState::Failed(why));
+        }
+        Ok(())
     }
 
     /// Brings the grabs in line with the bindings.
@@ -500,6 +823,7 @@ impl Client {
                                 mask,
                                 modifiers: shortcut.modifiers,
                                 token: binding.token,
+                                is_away: false,
                             });
                             BackendState::Active(None)
                         }
@@ -520,6 +844,7 @@ impl Client {
         // The release of a key that already pressed another binding is still to come.
         new.retain(|code| !session.pressed.contains_key(code));
         self.note_held(session, &new)?;
+        self.own.set_in_force(Source::X11, session.in_force());
         for (token, state) in reports {
             self.hub.report(KIND, token, state);
         }
@@ -558,7 +883,10 @@ impl Client {
             }
             if wanted {
                 for code in session.server.codes_down()? {
-                    if let Some(key) = key_of(code.into()) {
+                    // The release of a key of ours will not be looked at.
+                    if let Some(key) = key_of(code.into())
+                        && !self.own.holds(key)
+                    {
                         self.matcher.assume_held(key.into());
                     }
                 }
@@ -609,16 +937,32 @@ impl Client {
                     && !session.pressed.contains_key(&event.detail)
                 {
                     session.pressed.insert(event.detail, grab.token);
-                    self.hub.input(KIND, grab.token, true, now);
+                    let (token, time) = (grab.token, Some(event.time));
+                    self.hub.reported(KIND, token, true, now, time);
                 }
             }
             Event::KeyRelease(event) => {
                 if let Some(token) = session.pressed.remove(&event.detail) {
                     self.hub.input(KIND, token, false, now);
                 }
+                session.waited.remove(&event.detail);
+                if (session.waiting.as_ref()).is_some_and(|it| it.code == event.detail)
+                    && let Some(waiting) = session.waiting.take()
+                {
+                    session.lift(&waiting.tokens)?;
+                    let _ = waiting.answer.send(true);
+                }
             }
-            Event::XinputRawKeyPress(event) => self.raw_key(event.detail, true, now),
+            Event::XinputHierarchy(_) => session.devices.clear(),
+            Event::XinputRawKeyPress(event) => {
+                if !session.is_ours(&self.own, event, true)? {
+                    self.raw_key(event.detail, true, now);
+                }
+            }
             Event::XinputRawKeyRelease(event) => {
+                if session.is_ours(&self.own, event, false)? {
+                    return Ok(());
+                }
                 self.raw_key(event.detail, false, now);
                 if session.held_before.is_waiting()
                     && let Ok(code) = u8::try_from(event.detail)
@@ -628,8 +972,16 @@ impl Client {
                     self.watch(session)?;
                 }
             }
-            Event::XinputRawButtonPress(event) => self.raw_button(event.detail, true, now),
-            Event::XinputRawButtonRelease(event) => self.raw_button(event.detail, false, now),
+            Event::XinputRawButtonPress(event) => {
+                if session.device(event.sourceid)? != Device::Ours {
+                    self.raw_button(event.detail, true, now);
+                }
+            }
+            Event::XinputRawButtonRelease(event) => {
+                if session.device(event.sourceid)? != Device::Ours {
+                    self.raw_button(event.detail, false, now);
+                }
+            }
             Event::MappingNotify(_) => {
                 let modifiers = Server::read_modifiers(&session.server.connection)?;
                 if modifiers != session.server.modifiers {

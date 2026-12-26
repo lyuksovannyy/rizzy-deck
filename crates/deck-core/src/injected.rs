@@ -39,6 +39,10 @@ use std::time::{Duration, Instant};
 /// `kCGEventSourceUserData` of an event on macOS.
 pub const MARKER: usize = 0x727a_646b;
 
+/// What the names of the deck's virtual input devices on Linux start with. Whoever reads devices or
+/// hears of them skips these.
+pub const DEVICE_NAME_PREFIX: &str = "rizzy-deck virtual";
+
 /// How long a key is remembered, in milliseconds.
 const KEEP: u32 = 10_000;
 /// More notes than anything presses in that time.
@@ -486,6 +490,11 @@ impl OwnInput {
         (state.notes.iter().rev()).any(|note| note.key == key && note.is_at(reported, (4, 4), now))
     }
 
+    /// Whether the deck holds this key.
+    pub fn holds(&self, key: Key) -> bool {
+        self.state().held.iter().any(|held| held.key == key)
+    }
+
     /// Whether the deck is pressing keys, or was less than `after` ago.
     pub fn is_busy(&self, after: Duration) -> bool {
         let now = self.now();
@@ -925,6 +934,7 @@ mod tests {
         let desk = Desk::new();
         desk.bind(Source::Portal, &[(1, "F13")]);
         desk.press(F13);
+        assert!(desk.own.holds(F13) && !desk.own.holds(F14));
         assert!(desk.echoes(1) && desk.echoes(1) && desk.echoes(1));
         // The desktop says "released" before it reports a second keyboard.
         desk.own.released(1);
