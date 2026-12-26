@@ -7,19 +7,24 @@
 //! | `emoji.txt` | text, version of Unicode Emoji, name, shortcodes, keywords, emoticons, skin tones |
 //! | `symbols.txt` | code point, name, names in HTML, other names and keywords, label if invisible |
 //! | `kaomoji.txt` | text, name |
+//! | `aliases.txt` | text or code point of an entry above, what else people type for it |
 //!
 //! Keywords are separated by semicolons, other lists by spaces. `# ` starts a category and `## ` a
 //! group in it. An emoji that begins with `+` is a variant of the one above without a `+`, by gender
 //! or by direction. A skin tone is its digits, 1 to 5, followed by the emoji; two people have two.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
+use unicode_normalization::UnicodeNormalization as _;
+use unicode_normalization::char::is_combining_mark;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 const EMOJI: &str = include_str!("../data/emoji.txt");
 const SYMBOLS: &str = include_str!("../data/symbols.txt");
 const KAOMOJI: &str = include_str!("../data/kaomoji.txt");
+const ALIASES: &str = include_str!("../data/aliases.txt");
 
 /// Asks for the picture of a character that is also a text symbol.
 const PICTURE: char = '\u{fe0f}';
@@ -140,14 +145,29 @@ pub struct Entry {
     pub(crate) terms: Terms,
 }
 
-/// Lowercase words separated by one space.
+/// What a query is compared with, as [`normal`] writes it.
 #[derive(Debug, Default)]
 pub(crate) struct Terms {
     pub name: Box<str>,
     pub codes: Vec<Box<str>>,
+    /// Separated by semicolons.
+    pub keywords: Cow<'static, str>,
+    pub aliases: Vec<Alias>,
 }
 
-/// Lowercase, with everything that separates words in a name or a shortcode as one space.
+/// A line of `aliases.txt` has these.
+#[derive(Debug)]
+pub(crate) struct Alias {
+    /// As it is written, such as "->", in lowercase.
+    pub raw: Box<str>,
+    /// As [`normal`] writes it; empty for one without letters and digits.
+    pub normal: Box<str>,
+    /// Smaller for the lines further up.
+    pub rank: usize,
+}
+
+/// Lowercase and without accents, with everything that separates words in a name or a shortcode as
+/// one space.
 pub(crate) fn normal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let words = text.split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | ':' | ','));
@@ -155,9 +175,19 @@ pub(crate) fn normal(text: &str) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.extend(word.chars().flat_map(char::to_lowercase));
+        let letters = word.nfd().filter(|c| !is_combining_mark(*c));
+        // "chef's kiss" is typed with either apostrophe, and mostly with none.
+        let letters = letters.filter(|c| !matches!(c, '\'' | '\u{2019}'));
+        out.extend(letters.flat_map(char::to_lowercase));
     }
     out
+}
+
+/// The words of a query in an order that does not depend on how they were typed.
+pub(crate) fn sorted(phrase: &str) -> Vec<&str> {
+    let mut words: Vec<&str> = phrase.split(' ').collect();
+    words.sort_unstable();
+    words
 }
 
 impl Entry {
@@ -320,6 +350,13 @@ impl Catalog {
         let [(_, id, title)] = KAOMOJI_CATEGORY;
         this.begin(id, title, Kind::Kaomoji);
         this.read_table(KAOMOJI, Kind::Kaomoji, &[]);
+        this.index();
+        this.read_aliases();
+        this
+    }
+
+    fn index(&mut self) {
+        let this = self;
         for (index, entry) in this.entries.iter().enumerate() {
             // An emoji comes before the same character as a symbol.
             this.by_text
@@ -334,7 +371,26 @@ impl Catalog {
                 this.by_code.entry(code).or_insert(index);
             }
         }
-        this
+    }
+
+    fn read_aliases(&mut self) {
+        for (rank, line) in ALIASES.lines().enumerate() {
+            let Some((text, aliases)) = line.split_once('\t') else {
+                continue;
+            };
+            // A test makes sure that every line has its entry.
+            if let Some(index) = self.find(&alias_text(text)) {
+                let aliases = aliases.split(';').map(|alias| Alias {
+                    raw: alias.to_lowercase().into(),
+                    normal: match alias.contains(char::is_alphanumeric) {
+                        true => normal(alias).into(),
+                        false => Box::default(),
+                    },
+                    rank,
+                });
+                self.entries[index].terms.aliases.extend(aliases);
+            }
+        }
     }
 
     fn begin(&mut self, id: &'static str, title: &'static str, kind: Kind) {
@@ -458,6 +514,17 @@ impl Catalog {
         found.map(|index| start + index)
     }
 
+    /// The emoji that looks like the symbol at `index` and differs only in the selector for a
+    /// picture, such as "☀️" for "☀".
+    pub fn picture_of(&self, index: usize) -> Option<usize> {
+        let entry = &self.entries[index];
+        if entry.kind != Kind::Symbol {
+            return None;
+        }
+        let first = *self.by_text.get(entry.text())?;
+        (self.entries[first].kind == Kind::Emoji).then_some(first)
+    }
+
     /// The emoji whose first shortcode is this.
     pub fn by_shortcode(&self, code: &str) -> Option<usize> {
         self.by_code.get(code).copied()
@@ -497,7 +564,7 @@ impl Entry {
         entry.keywords = next();
         entry.emoticons = next();
         entry.tones = next();
-        entry.terms = Terms::of(entry.name, entry.codes);
+        entry.terms = Terms::of(entry.name, entry.codes, entry.keywords);
         Some(entry)
     }
 
@@ -509,7 +576,7 @@ impl Entry {
         entry.codes = next();
         entry.keywords = next();
         entry.label = Some(next()).filter(|label| !label.is_empty());
-        entry.terms = Terms::of(entry.name, entry.codes);
+        entry.terms = Terms::of(entry.name, entry.codes, entry.keywords);
         Some(entry)
     }
 
@@ -517,7 +584,7 @@ impl Entry {
         let (text, name) = line.split_once('\t').unwrap_or((line, line));
         let mut entry = Self::new(text.into(), Kind::Kaomoji, name);
         entry.keywords = words;
-        entry.terms = Terms::of(name, "");
+        entry.terms = Terms::of(name, "", words);
         entry
     }
 
@@ -540,11 +607,54 @@ impl Entry {
 }
 
 impl Terms {
-    fn of(name: &str, codes: &str) -> Self {
+    fn of(name: &str, codes: &str, keywords: &'static str) -> Self {
+        let is_normal =
+            |byte: u8| byte.is_ascii() && !byte.is_ascii_uppercase() && !b"_-:,'".contains(&byte);
         let codes = codes.split(' ').filter(|code| !code.is_empty());
         Self {
             name: normal(name).into(),
             codes: codes.map(|code| normal(code).into()).collect(),
+            // Most of them are normal as they are in the table.
+            keywords: if keywords.bytes().all(is_normal) {
+                Cow::Borrowed(keywords)
+            } else {
+                let words: Vec<_> = keywords.split(';').map(normal).collect();
+                Cow::Owned(words.join(";"))
+            },
+            aliases: Vec::new(),
         }
+    }
+}
+
+/// The text that a line of `aliases.txt` is about.
+fn alias_text(field: &str) -> Cow<'_, str> {
+    let code = field.strip_prefix("U+");
+    let c = code.and_then(|code| char::from_u32(u32::from_str_radix(code, 16).ok()?));
+    c.map_or(Cow::Borrowed(field), |c| Cow::Owned(c.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_alias_belongs_to_an_entry() {
+        let catalog = Catalog::get();
+        let mut seen = std::collections::HashSet::new();
+        for line in ALIASES.lines().filter(|line| !line.starts_with("! ")) {
+            let (field, aliases) = line.split_once('\t').unwrap_or_else(|| panic!("{line}"));
+            let text = alias_text(field);
+            let index = catalog.find(&text).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(catalog.entries()[index].text(), text, "{line}");
+            assert!(seen.insert(index), "{line} twice");
+            assert!(aliases.split(';').all(|alias| !alias.is_empty()), "{line}");
+        }
+    }
+
+    #[test]
+    fn accents_and_apostrophes_do_not_matter() {
+        assert_eq!(normal("Café_NAÏVE-señor"), "cafe naive senor");
+        assert_eq!(normal("chef\u{2019}s kiss"), normal("chef's kiss"));
+        assert_eq!(normal(":flag_ua:"), "flag ua");
     }
 }

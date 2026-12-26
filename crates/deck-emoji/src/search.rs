@@ -6,7 +6,7 @@
 //! last, and only when nothing else was found, because among 7000 entries it always finds
 //! something.
 
-use crate::data::{Catalog, Entry, Kind, normal};
+use crate::data::{Alias, Catalog, Entry, Kind, normal, sorted};
 use crate::usage::Usage;
 use deck_core::fuzzy::FuzzyMatcher;
 use std::cmp::Reverse;
@@ -15,13 +15,15 @@ use std::cmp::Reverse;
 const MOST: usize = 240;
 /// Shorter words are not looked for inside of others, nor approximately.
 const MIN_INSIDE: usize = 3;
+/// Without a word of this length, nothing is looked for approximately: "anna" is in "antenna".
+const MIN_FUZZY: usize = 5;
 
 /// How an entry was found, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     /// The query is the character itself, or its code point.
     Literal,
-    /// It is a shortcode, the name or an emoticon.
+    /// It is a shortcode, the name, an emoticon or an alias.
     Exact,
     /// A shortcode or the name starts with it.
     Prefix,
@@ -79,7 +81,16 @@ impl Results<'_> {
 
     /// Whether the symbols are the better answer, so that they are shown first.
     pub fn symbols_first(&self) -> bool {
-        let best = |list: &[Found]| list.first().map(|found| found.hit.tier);
+        let best = |list: &[Found]| {
+            let hit = &list.first()?.hit;
+            // Of the sun as text and as a picture, one is what was typed.
+            let place = if hit.tier == Tier::Literal {
+                -hit.score
+            } else {
+                0
+            };
+            Some((hit.tier, place))
+        };
         match (best(&self.emojis), best(&self.symbols)) {
             (Some(emoji), Some(symbol)) => symbol < emoji,
             (emoji, _) => emoji.is_none(),
@@ -117,20 +128,32 @@ pub fn code_points(query: &str) -> Option<String> {
 
 /// Finds what matches the query. Nothing for an empty one.
 pub fn search<'a>(catalog: &'a Catalog, query: &str, usage: &Usage) -> Results<'a> {
+    // A kaomoji has letters and spaces of its own, and a wide space is nothing but white space.
+    let whole = [query, query.trim()].into_iter().find_map(|text| {
+        let index = catalog.find(text)?;
+        Some(vec![(index, text.to_owned())])
+    });
     let query = query.trim();
-    if query.is_empty() {
+    if query.is_empty() && whole.is_none() {
         return Results::default();
     }
     let entries = catalog.entries();
     let mut hits: Vec<Hit> = Vec::new();
     // ":)" is an emoticon, not a colon and a bracket.
     let is_ascii_word = query.is_ascii() && query.len() > 1;
-    let spelled = (!is_ascii_word).then(|| catalog.spell(query)).flatten();
-    let literal = spelled.or_else(|| {
+    let spell = || (!is_ascii_word).then(|| catalog.spell(query)).flatten();
+    let literal = whole.or_else(spell).or_else(|| {
         let text = code_points(query)?;
         catalog.find(&text).map(|index| vec![(index, text)])
     });
-    for (place, (index, text)) in literal.into_iter().flatten().enumerate() {
+    let mut literal = literal.unwrap_or_default();
+    // The picture is close to the character, and the one there is where no font has the other.
+    let pictures = literal.iter().filter_map(|(index, _)| {
+        let picture = catalog.picture_of(*index)?;
+        Some((picture, entries[picture].text().to_owned()))
+    });
+    literal.extend(pictures.collect::<Vec<_>>());
+    for (place, (index, text)) in literal.into_iter().enumerate() {
         if hits.iter().any(|hit| hit.index == index) {
             continue;
         }
@@ -179,32 +202,55 @@ pub fn search<'a>(catalog: &'a Catalog, query: &str, usage: &Usage) -> Results<'
 }
 
 /// A query as it is compared.
-struct Query<'a> {
-    raw: &'a str,
+struct Query {
+    /// In lowercase, for an alias made of signs.
+    raw: String,
+    /// The same without changes, since "D:" is not "d:".
+    typed: String,
     /// As the names and shortcodes are stored; see [`normal`].
     phrase: String,
     words: Vec<String>,
     /// Digits alone are a number to write, not the start of an alias such as "1234".
     is_number: bool,
+    /// The same with its digits as words, since Unicode writes "superscript two".
+    spelled: Option<Box<Self>>,
 }
 
-impl<'a> Query<'a> {
-    fn new(raw: &'a str) -> Self {
-        let phrase = normal(raw);
-        let words = phrase.split(' ').filter(|word| !word.is_empty());
+impl Query {
+    fn new(typed: &str) -> Self {
+        const DIGITS: [&str; 10] = [
+            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        ];
+        let digit = |word: &str| {
+            let is_digit = word.len() == 1 && word.as_bytes()[0].is_ascii_digit();
+            is_digit.then(|| DIGITS[usize::from(word.as_bytes()[0] - b'0')])
+        };
+        let phrase = normal(typed);
+        let words: Vec<String> = (phrase.split(' ').filter(|word| !word.is_empty()))
+            .map(str::to_owned)
+            .collect();
+        let is_number = !phrase.is_empty()
+            && phrase
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b' ');
+        let has_digit = !is_number && words.iter().any(|word| digit(word).is_some());
+        let spelled = has_digit.then(|| {
+            let words = words.iter().map(|word| digit(word).unwrap_or(word));
+            Box::new(Self::new(&words.collect::<Vec<_>>().join(" ")))
+        });
         Self {
-            raw,
-            words: words.map(str::to_owned).collect(),
-            is_number: !phrase.is_empty()
-                && phrase
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b' '),
+            raw: typed.to_lowercase(),
+            typed: typed.to_owned(),
             phrase,
+            words,
+            is_number,
+            spelled,
         }
     }
 
     fn hit(&self, index: usize, entry: &Entry) -> Option<Hit> {
-        let (tier, score) = self.compare(entry)?;
+        let spelled = || self.spelled.as_ref()?.compare(entry);
+        let (tier, score) = self.compare(entry).or_else(spelled)?;
         // An emoji before its variants, unless the variant was meant.
         let score = score - i32::from(entry.base.is_some());
         Some(Hit {
@@ -216,8 +262,14 @@ impl<'a> Query<'a> {
     }
 
     fn compare(&self, entry: &Entry) -> Option<(Tier, i32)> {
-        if let Some(place) = entry.emoticons().position(|emoticon| emoticon == self.raw) {
-            return Some((Tier::Exact, 200 - place as i32));
+        if let Some(place) = entry
+            .emoticons()
+            .position(|emoticon| emoticon == self.typed)
+        {
+            return Some((Tier::Exact, 3000 - place as i32));
+        }
+        if let Some(rank) = self.alias(&entry.terms.aliases) {
+            return Some((Tier::Exact, 2000 - rank as i32));
         }
         if self.words.is_empty() {
             return None;
@@ -227,14 +279,14 @@ impl<'a> Query<'a> {
         let by_place = |place: usize| 100 - 4 * place.min(20) as i32;
         if let Some(place) = terms.codes.iter().position(|code| **code == *self.phrase) {
             // "alpha" and "Alpha" are different letters.
-            let is_same_case = entry.shortcodes().any(|code| code == self.raw);
+            let is_same_case = entry.shortcodes().any(|code| code == self.typed);
             return Some((Tier::Exact, by_place(place) + i32::from(is_same_case)));
         }
         if *terms.name == *self.phrase {
             return Some((Tier::Exact, 98));
         }
         if self.is_number {
-            let same = entry.keywords().any(|keyword| keyword == self.phrase);
+            let same = terms.keywords.split(';').any(|it| it == self.phrase);
             return same.then_some((Tier::Words, 50));
         }
         // One letter starts hundreds of names, among which only a keyword says something.
@@ -246,14 +298,16 @@ impl<'a> Query<'a> {
                 .filter_map(|(place, code)| Some(by_place(place) - left(code)?))
                 .max();
             let by_name = left(&terms.name).map(|left| 96 - left);
-            if let Some(score) = by_code.max(by_name) {
+            let aliases = terms.aliases.iter();
+            let by_alias = aliases.filter_map(|it| Some(100 - left(&it.normal)?)).max();
+            if let Some(score) = by_code.max(by_name).max(by_alias) {
                 return Some((Tier::Prefix, score));
             }
         }
 
         let mut tier = Tier::Words;
         let mut score = 0;
-        if self.words.len() > 1 && entry.keywords().any(|keyword| keyword == self.phrase) {
+        if self.words.len() > 1 && terms.keywords.split(';').any(|it| it == self.phrase) {
             score += 100;
         }
         for word in &self.words {
@@ -261,37 +315,73 @@ impl<'a> Query<'a> {
             tier = tier.max(how);
             score += points;
         }
-        Some((tier, score / self.words.len() as i32))
+        // "rightwards arrow" before "rightwards arrow with corner downwards".
+        let unused = (terms.name.split(' ').count()).saturating_sub(self.words.len());
+        let score = score / self.words.len() as i32 - unused.min(8) as i32;
+        Some((tier, score))
+    }
+
+    /// The rank of the alias that the query is, whatever the order of its words.
+    fn alias(&self, aliases: &[Alias]) -> Option<usize> {
+        let is_same = |alias: &&Alias| {
+            if *alias.raw == *self.raw {
+                return true;
+            }
+            // Compared as bytes first, because this is asked for thousands of entries.
+            alias.normal.len() == self.phrase.len()
+                && !alias.normal.is_empty()
+                && sorted(&alias.normal) == sorted(&self.phrase)
+        };
+        aliases.iter().find(is_same).map(|alias| alias.rank)
     }
 }
 
-/// How one word of a query is found in an entry.
+/// How one word of a query is found in an entry. A plural is found by its singular, too.
 fn word_in(word: &str, entry: &Entry) -> Option<(Tier, i32)> {
+    let found = exact_word_in(word, entry);
+    let one = (word.strip_suffix('s')).filter(|one| one.len() >= MIN_INSIDE && !one.ends_with('s'));
+    match (found, one) {
+        (None | Some((Tier::Inside, _)), Some(one)) => {
+            let singular = exact_word_in(one, entry).map(|(tier, points)| (tier, points - 5));
+            [found, singular]
+                .into_iter()
+                .flatten()
+                .min_by_key(|it| it.0)
+        }
+        _ => found,
+    }
+}
+
+fn exact_word_in(word: &str, entry: &Entry) -> Option<(Tier, i32)> {
     let terms = &entry.terms;
-    let mut best = None;
-    for text in std::iter::once(&terms.name).chain(&terms.codes) {
+    let mut best = 0;
+    let names = std::iter::once(&terms.name).chain(&terms.codes);
+    for text in names.chain(terms.aliases.iter().map(|alias| &alias.normal)) {
         for part in text.split(' ') {
             if part == word {
                 return Some((Tier::Words, 60));
             }
-            if best < Some(45) && part.starts_with(word) {
-                best = Some(45);
+            if part.starts_with(word) {
+                best = best.max(42);
             }
         }
     }
-    for keyword in entry.keywords() {
-        if keyword.eq_ignore_ascii_case(word) {
-            return Some((Tier::Words, 55));
+    for keyword in terms.keywords.split(';') {
+        if keyword == word {
+            return Some((Tier::Words, 57));
         }
-        if best < Some(30) && word.len() > 1 {
-            let mut parts = keyword.split([' ', '-']);
-            if parts.any(|part| part.starts_with(word)) {
-                best = Some(30);
+        if word.len() > 1 {
+            for part in keyword.split(' ') {
+                if part == word {
+                    best = best.max(45);
+                } else if part.starts_with(word) {
+                    best = best.max(30);
+                }
             }
         }
     }
-    if let Some(points) = best {
-        return Some((Tier::Words, points));
+    if best > 0 {
+        return Some((Tier::Words, best));
     }
     let is_inside = word.len() >= MIN_INSIDE
         && (terms.name.contains(word) || terms.codes.iter().any(|code| code.contains(word)));
@@ -306,14 +396,13 @@ struct Fuzzy {
 
 impl Fuzzy {
     fn new(query: &Query) -> Self {
-        let is_long_enough = query
-            .words
-            .iter()
-            .all(|word| word.len() >= MIN_INSIDE && word.chars().all(char::is_alphabetic));
+        let letters = |word: &String| word.chars().count();
+        let is_long_enough = query.words.iter().any(|word| letters(word) >= MIN_FUZZY)
+            && (query.words.iter())
+                .all(|word| letters(word) >= MIN_INSIDE && word.chars().all(char::is_alphabetic));
         Self {
-            letters: query.words.iter().map(String::len).sum(),
-            matcher: (is_long_enough && !query.words.is_empty())
-                .then(|| FuzzyMatcher::new(&query.phrase)),
+            letters: query.words.iter().map(letters).sum(),
+            matcher: is_long_enough.then(|| FuzzyMatcher::new(&query.phrase)),
         }
     }
 
@@ -334,17 +423,21 @@ impl Fuzzy {
         })
     }
 
-    /// Whether the letters are close enough together to be meant: few pieces, and few letters
-    /// between the first and the last that are not part of the match.
+    /// Whether the match is a word of the text that lacks a letter or two, and not letters that
+    /// happen to follow each other: "strwberry" is a strawberry, but "naive" is not "negative".
     fn is_close(&self, indices: &[usize], text: &str) -> bool {
         let (Some(first), Some(last)) = (indices.first(), indices.last()) else {
             return false;
         };
+        // The indices are bytes.
+        let between = |from: usize, to: usize| text[from..to].chars().count();
         let starts_word = *first == 0 || text.as_bytes()[first - 1] == b' ';
-        let gaps = indices.windows(2).filter(|pair| pair[1] != pair[0] + 1);
+        let end = text[*last..].find(' ').map_or(text.len(), |end| last + end);
+        let pairs = indices.windows(2);
+        let gaps = pairs.filter(|pair| between(pair[0], pair[1]) != 1);
         starts_word
             && gaps.count() <= 1 + self.letters / 5
-            && last - first < self.letters + 2 + self.letters / 4
+            && between(*first, end) <= self.letters + 1 + self.letters / 8
     }
 }
 
@@ -481,7 +574,17 @@ mod tests {
 
     #[test]
     fn plain_text_finds_nothing() {
-        for query in ["hello world", "123", "asdfgh", "rizzy deck", "42", "привет"] {
+        for query in [
+            "hello world",
+            "123",
+            "asdfgh",
+            "rizzy deck",
+            "42",
+            "привет",
+            "naïve",
+            "señor",
+            "anna",
+        ] {
             let results = found(query);
             let texts: Vec<_> = (results.emojis.iter().chain(&results.symbols))
                 .map(|found| (found.text().to_owned(), found.entry.name, found.hit.tier))
@@ -525,5 +628,115 @@ mod tests {
         usage.record("👋🏿");
         let bye = search(catalog, "bye", &usage);
         assert_eq!(bye.emojis[0].entry.text(), "👋");
+    }
+
+    /// Its first character that is not an emoji, or its first emoji.
+    #[track_caller]
+    fn first_of_kind(query: &str, expected: &str) {
+        let results = found(query);
+        let list = match Catalog::get().find(expected) {
+            Some(index) if Catalog::get().entries()[index].kind == Kind::Emoji => &results.emojis,
+            _ => &results.symbols,
+        };
+        let texts: Vec<_> = list.iter().take(6).map(Found::text).collect();
+        assert_eq!(
+            texts.first().copied(),
+            Some(expected),
+            "{query:?}: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn everyday_words_find_the_plain_symbol_first() {
+        for (query, expected) in [
+            ("arrow right", "→"),
+            ("right arrow", "→"),
+            ("left arrow", "←"),
+            ("arrow left", "←"),
+            ("up arrow", "↑"),
+            ("down arrow", "↓"),
+            ("left", "←"),
+            ("right", "→"),
+            ("->", "→"),
+            ("<-", "←"),
+            ("=>", "⇒"),
+            ("!=", "≠"),
+            (">=", "≥"),
+            ("<=", "≤"),
+            ("1/2", "½"),
+            ("neq", "≠"),
+            ("approximately", "≈"),
+            ("approx", "≈"),
+            ("degrees", "°"),
+            ("tm", "™"),
+            ("trademark", "™"),
+            ("trademark", "™️"),
+            ("ellipsis", "…"),
+            ("dash", "–"),
+            ("dot", "•"),
+            ("triangle", "▲"),
+            ("circle", "●"),
+            ("square", "■"),
+            ("superscript 2", "²"),
+            ("o/", "👋"),
+            ("hi", "👋"),
+            ("(y)", "👍"),
+            ("(Y)", "👍"),
+            ("wrong", "❌"),
+            ("wrong", "✗"),
+            ("congrats", "🎉"),
+            ("chef kiss", "🤌"),
+            ("chef's kiss", "🤌"),
+            ("2 hearts", "💕"),
+            ("two hearts", "💕"),
+            ("café", "☕"),
+            ("cafe", "☕"),
+        ] {
+            first_of_kind(query, expected);
+        }
+        among("dash", "—", 200);
+        assert_eq!(found("dash").symbols[1].text(), "—");
+    }
+
+    #[test]
+    fn a_plural_finds_the_singular() {
+        among("rockets", "🚀", 2);
+        among("bananas", "🍌", 1);
+    }
+
+    #[test]
+    fn every_entry_finds_itself() {
+        // Without the search itself, which would take minutes for all of them.
+        for entry in Catalog::get().entries().iter().step_by(37) {
+            finds_itself(entry);
+        }
+        for entry in Catalog::get().entries() {
+            let is_special = entry.kind == Kind::Kaomoji || entry.label.is_some();
+            if is_special {
+                finds_itself(entry);
+            }
+            let index = Catalog::get().find(entry.text()).unwrap();
+            assert_eq!(Catalog::get().entries()[index].text(), entry.text());
+        }
+    }
+
+    #[track_caller]
+    fn finds_itself(entry: &Entry) {
+        let results = found(entry.text());
+        let list = match results.symbols_first() {
+            true => &results.symbols,
+            false => &results.emojis,
+        };
+        let first = list.first().map(|it| (it.text(), it.hit.tier));
+        assert_eq!(first, Some((entry.text(), Tier::Literal)), "{}", entry.name);
+    }
+
+    #[test]
+    fn a_character_brings_its_picture_along() {
+        let sun = found("☀");
+        assert_eq!(sun.symbols[0].text(), "☀");
+        assert_eq!(sun.emojis[0].text(), "☀️");
+        assert!(sun.symbols_first());
+        assert!(!found("☀️").symbols_first());
     }
 }
