@@ -17,10 +17,11 @@
 //!
 //! The number of dots never depends on what is behind them. Of the name in an e-mail address the
 //! first two characters are shown if it has six or more, the first one if it has three to five, and
-//! none of a shorter one. Of the domain only the last part is shown, if that has at most four letters.
+//! none of a shorter one. A tag (`name+tag@`) does not count and is not shown. Of the domain only the
+//! last part is shown, if that has at most four letters. In a link the "@" may be written `%40`.
 //!
 //! Anything that is not surely one of these is left alone: hashes, UUIDs, long numbers, `icon@2x.png`,
-//! the `git@host:` of a repository, and where an `ssh` command goes to.
+//! `getty@tty1.service`, the `git@host:` of a repository, and where an `ssh` command goes to.
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -164,15 +165,22 @@ impl Masked {
         self.text.push_str(&clear[..span.prefix]);
         match span.what {
             What::Email => {
-                let (name, domain) = clear.split_once('@').unwrap_or((clear, ""));
-                let shown = match name.chars().count() {
+                let (name, at, domain) = (clear.split_once('@'))
+                    .map(|(name, domain)| (name, "@", domain))
+                    .or_else(|| {
+                        let (name, domain) = clear.split_once(ENCODED_AT)?;
+                        Some((name, ENCODED_AT, domain))
+                    })
+                    .unwrap_or((clear, "@", ""));
+                let own = name_without_tag(name);
+                let shown = match own.chars().count() {
                     0..3 => 0,
                     3..6 => 1,
                     _ => 2,
                 };
-                self.text.extend(name.chars().take(shown));
+                self.text.extend(own.chars().take(shown));
                 self.dots(FEW);
-                self.text.push('@');
+                self.text.push_str(at);
                 self.dots(FEW);
                 let last = domain.rsplit('.').next().unwrap_or_default();
                 if last.chars().count() <= 4 {
@@ -254,7 +262,34 @@ fn user_info(text: &str, at: usize) -> Option<Range<usize>> {
     let start = word_start(text, at);
     let scheme = text[start..at].rfind("://")?;
     let from = start + scheme + "://".len();
-    (!text[from..at].contains(['/', '?', '#'])).then_some(from..at)
+    let info = &text[from..at];
+    let Some(end) = info.find(['/', '?', '#']) else {
+        return Some(from..at);
+    };
+    // The host ends there, unless it is a character of a password that should have been encoded:
+    // what is behind the colon is no port then.
+    let (name, rest) = info[..end].split_once(':')?;
+    let is_host = name.starts_with('[')
+        || rest.contains('@')
+        || rest.bytes().all(|byte| byte.is_ascii_digit())
+        || is_placeholder(rest);
+    (!is_host).then_some(from..at)
+}
+
+/// Whether this stands for something that is put in later: `${TOKEN}`, `{token}`, `{{token}}` or
+/// `$TOKEN`. A password may start in the same way.
+fn is_placeholder(text: &str) -> bool {
+    let is_name = |name: &str, is_letter: fn(&char) -> bool| {
+        name.starts_with(|c: char| is_letter(&c) || c == '_')
+            && (name.chars()).all(|c| is_letter(&c) || c.is_ascii_digit() || matches!(c, '_' | '.'))
+    };
+    let inside = text.strip_prefix('$').unwrap_or(text);
+    let inside = inside.strip_prefix('{').and_then(|it| it.strip_suffix('}'));
+    if let Some(inside) = inside {
+        let twice = inside.strip_prefix('{').and_then(|it| it.strip_suffix('}'));
+        return is_name(twice.unwrap_or(inside), char::is_ascii_alphabetic);
+    }
+    (text.strip_prefix('$')).is_some_and(|name| is_name(name, char::is_ascii_uppercase))
 }
 
 fn url_passwords(text: &str) -> Vec<Span> {
@@ -263,9 +298,8 @@ fn url_passwords(text: &str) -> Vec<Span> {
         let info = user_info(text, at)?;
         let colon = text[info.clone()].find(':')?;
         let range = info.start + colon + 1..at;
-        // A template: "https://user:${TOKEN}@host", "https://user:<password>@host".
-        let is_name = text[range.clone()].starts_with(['$', '{']);
-        (!range.is_empty() && !is_name).then_some(Span {
+        let is_hidden = !range.is_empty() && !is_placeholder(&text[range.clone()]);
+        is_hidden.then_some(Span {
             range,
             what: What::UrlPassword,
             prefix: 0,
@@ -366,8 +400,10 @@ const SHAPES: [Shape; 23] = [
     shape("doo_v1_", &[], 60),
 ];
 
+/// Whether this may be a part of a token. Only ASCII is: in Chinese, Japanese or Thai there is no
+/// space between a word and the token behind it.
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
 }
 
 /// Whether something can start here: not in the middle of a longer word.
@@ -407,9 +443,7 @@ fn tokens(text: &str, is_cut: bool) -> Vec<Span> {
             let length = run(rest, shape.others);
             // The end of a sentence is not a part of it.
             let length = rest[..length].trim_end_matches('.').len();
-            let is_whole = !rest[length..].starts_with(|c: char| c.is_alphanumeric());
-            let is_token = is_whole
-                && (shape.least..=shape.most).contains(&length)
+            let is_token = (shape.least..=shape.most).contains(&length)
                 && (!shape.is_loose || is_random(&rest[..length]));
             if is_token {
                 found.push(Span {
@@ -595,28 +629,60 @@ fn has_check_digit(digits: &[u32]) -> bool {
     sum.is_multiple_of(10) && digits.iter().any(|digit| *digit != digits[0])
 }
 
+/// The "@" in a link.
+const ENCODED_AT: &str = "%40";
+
+/// Whether an escaped "+" is here, as in "me%2Btag%40example.com".
+fn is_encoded_plus(text: &str) -> bool {
+    text.starts_with("%2B") || text.starts_with("%2b")
+}
+
+/// The part of the name in an address in front of the tag.
+fn name_without_tag(name: &str) -> &str {
+    let mut places = name.char_indices().map(|(at, _)| at);
+    let tag = places.find(|at| name[*at..].starts_with('+') || is_encoded_plus(&name[*at..]));
+    &name[..tag.unwrap_or(name.len())]
+}
+
 fn emails(text: &str) -> Vec<Span> {
-    let places = text.match_indices('@');
-    let spans = places.filter_map(|(at, _)| {
-        let is_local = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-');
+    let plain = text.match_indices('@');
+    let spans = plain.chain(text.match_indices(ENCODED_AT));
+    let spans = spans.filter_map(|(at, sign)| {
+        let is_encoded = sign == ENCODED_AT;
+        let is_local = |index: usize, c: char| match c {
+            '%' => !is_encoded || is_encoded_plus(&text[index..]),
+            c => c.is_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'),
+        };
         let name = text[..at].char_indices().rev();
-        let name = name.take_while(|(_, c)| is_local(*c)).last();
-        let start = name.map_or(at, |(index, _)| index);
+        let name = name.take_while(|(index, c)| is_local(*index, *c)).last();
+        let mut start = name.map_or(at, |(index, _)| index);
+        let digits = &text[start..at];
+        if is_encoded
+            && text[..start].ends_with('%')
+            && digits.len() >= 2
+            && digits.bytes().take(2).all(|byte| byte.is_ascii_hexdigit())
+        {
+            // The rest of another escaped character, as in "%3Cme%40example.com%3E".
+            start += 2;
+        }
         let start = at - text[start..at].trim_start_matches(['.', '-']).len();
         let name = &text[start..at];
         if name.is_empty() || name.ends_with('.') {
             return None;
         }
-        // "@me@social.example" is a public name, and "https://me@host" has no address.
-        if text[..start].ends_with('@') || user_info(text, at).is_some() {
+        // "@me@social.example" is a public name.
+        if text[..start].ends_with(sign) {
             return None;
         }
-        let (length, is_image) = domain(&text[at + 1..])?;
-        let end = at + 1 + length;
-        let path = text[end..].strip_prefix(':');
-        let path = path.map(|path| path.split(is_boundary).next().unwrap_or_default());
-        let is_repository = path.is_some_and(|path| name == "git" || path.contains('/'));
-        if is_image || is_repository || is_remote_command(text, start) {
+        // "https://me@host" has no address, and "https://me:pass@host" has a password. In
+        // "https://host,me@example.com" the first one is over.
+        let info = (!is_encoded).then(|| user_info(text, at)).flatten();
+        if info.is_some_and(|info| info.start == start || text[info].contains(':')) {
+            return None;
+        }
+        let length = domain(&text[at + sign.len()..])?;
+        let end = at + sign.len() + length;
+        if is_repository(name, &text[end..]) || is_remote_command(text, start) {
             return None;
         }
         Some(Span {
@@ -628,11 +694,39 @@ fn emails(text: &str) -> Vec<Span> {
     spans.collect()
 }
 
-/// How long the domain at the start of this is, and whether it is rather the end of the name of an
-/// image, as in "icon@2x.png".
-fn domain(text: &str) -> Option<(usize, bool)> {
+/// Whether this is the place of a repository, as in "git@host:team/app". Behind the address of a
+/// person there may be a password, so a slash alone does not say so.
+fn is_repository(name: &str, behind: &str) -> bool {
+    let Some(path) = behind.strip_prefix(':') else {
+        return false;
+    };
+    let path = path.split(is_boundary).next().unwrap_or_default();
+    let path = path.trim_end_matches(['.', ',', ';', ')', '/']);
+    !path.contains("://") && (name == "git" || path.ends_with(".git"))
+}
+
+/// How long the domain at the start of this is. `None` also for what follows an "@" in the names of
+/// other things: "icon@2x.png", "getty@tty1.service".
+fn domain(text: &str) -> Option<usize> {
+    /// The kinds of units that systemd has.
+    const UNITS: [&str; 11] = [
+        "service",
+        "socket",
+        "timer",
+        "target",
+        "mount",
+        "automount",
+        "path",
+        "slice",
+        "scope",
+        "swap",
+        "device",
+    ];
     let end = text.find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-'));
     let mut domain = &text[..end.unwrap_or(text.len())];
+    if starts_with_scale(domain) {
+        return None;
+    }
     loop {
         // What comes behind the last dot may be no part of it: "me@x.com-old", "me@x.com.".
         let (before, last) = domain.rsplit_once('.')?;
@@ -646,14 +740,26 @@ fn domain(text: &str) -> Option<(usize, bool)> {
         let is_label =
             |label: &str| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-');
         if is_top && before.split('.').all(is_label) {
-            let first = before.split('.').next().unwrap_or_default();
-            let scale = first.strip_suffix('x').unwrap_or_default();
-            let is_image = !scale.is_empty() && scale.bytes().all(|byte| byte.is_ascii_digit());
-            let last = if is_puny { last.len() } else { letters };
-            return Some((before.len() + 1 + last, is_image));
+            let last = if is_puny { last } else { &last[..letters] };
+            return (!UNITS.contains(&last)).then_some(before.len() + 1 + last.len());
         }
         domain = before;
     }
+}
+
+/// Whether this is the scale of an image and the rest of its name: "2x.png", "1.5x.png", "2x-1.png".
+fn starts_with_scale(text: &str) -> bool {
+    let after_digits = |text: &str| {
+        let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        (rest.len() < text.len()).then(|| text.len() - rest.len())
+    };
+    let Some(whole) = after_digits(text) else {
+        return false;
+    };
+    let rest = &text[whole..];
+    let part = rest.strip_prefix('.').and_then(after_digits);
+    let rest = &rest[part.map_or(0, |part| part + 1)..];
+    (rest.strip_prefix('x')).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
 }
 
 /// Whether the line is a command that connects to the place that comes here.

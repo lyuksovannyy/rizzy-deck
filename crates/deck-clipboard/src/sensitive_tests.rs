@@ -43,7 +43,12 @@ fn of_an_address_only_the_start_and_the_end_are_shown() {
         // A last part of its own says who it is.
         ("maria@meyer.family", "m•••••@•••••"),
         ("jörg.müller@exämple.de", "jö•••••@•••••.de"),
-        ("jane+shop@example.com", "ja•••••@•••••.com"),
+        ("jane+shop@example.com", "j•••••@•••••.com"),
+        ("janine+shop@example.com", "ja•••••@•••••.com"),
+        // The tag does not make a short name a long one.
+        ("jo+news@example.com", "•••••@•••••.com"),
+        ("j+shop@example.com", "•••••@•••••.com"),
+        ("+shop@example.com", "•••••@•••••.com"),
         ("maria@example.xn--p1ai", "m•••••@•••••"),
     ] {
         assert_eq!(masked(text), shown, "{text}");
@@ -71,6 +76,49 @@ fn only_the_address_is_hidden_in_a_longer_text() {
             "https://x.org/?mail=m•••••@•••••.com&a=1",
         ),
         ("maria@example.com:Passw0rd", "m•••••@•••••.com:Passw0rd"),
+        (
+            "maria@example.com:Passw0rd/1",
+            "m•••••@•••••.com:Passw0rd/1",
+        ),
+        (
+            "maria@example.com:https://example.com/u/1.git",
+            "m•••••@•••••.com:https://example.com/u/1.git",
+        ),
+        // Lists of sites and addresses.
+        (
+            "https://example.com,maria@example.com",
+            "https://example.com,m•••••@•••••.com",
+        ),
+        (
+            "https://acme.com;john.doe@acme.com",
+            "https://acme.com;jo•••••@•••••.com",
+        ),
+        (
+            "https://acme.com|john.doe@acme.com",
+            "https://acme.com|jo•••••@•••••.com",
+        ),
+        (
+            "(https://example.com),maria@example.com",
+            "(https://example.com),m•••••@•••••.com",
+        ),
+        // In a link.
+        (
+            "https://example.org/unsubscribe?email=john.doe%40example.com",
+            "https://example.org/unsubscribe?email=jo•••••%40•••••.com",
+        ),
+        (
+            "https://x.org/?to=%3Cjo%40example.com%3E&a=1",
+            "https://x.org/?to=%3C•••••%40•••••.com%3E&a=1",
+        ),
+        (
+            "https://x.org/?to=jane%2Bshop%40example.com",
+            "https://x.org/?to=j•••••%40•••••.com",
+        ),
+        (
+            "https://me%40example.com:hunter2@host.org",
+            "https://•••••%40•••••.com:••••••••@host.org",
+        ),
+        ("联系 maria@example.com。", "联系 m•••••@•••••.com。"),
         ("maria@example.com-old", "m•••••@•••••.com-old"),
         (
             "Grüße von maria@example.com 🎉",
@@ -89,10 +137,20 @@ fn what_only_looks_like_an_address_is_left_alone() {
         "a @ b.com",
         "icon@2x.png",
         "logo@3x.webp",
+        "icon@1.5x.png",
+        "Icon-20@2x-1.png",
+        "icon%402x.png",
+        "systemctl restart getty@tty1.service",
+        "wg-quick@wg0.service",
+        "user@1000.service",
+        "modprobe@fuse.service.d/override.conf",
+        "https://registry.example.org/%40scope%2Fpackage",
+        "https://social.example/%40someone%40mastodon.social",
         "npm i react@18.2.0",
         "@scope/package@1.2.3-beta.1",
         "git@github.com:someone/something.git",
         "git clone deploy@git.example.com:team/app.git",
+        "git@example.com:~someone/app",
         "ssh deploy@build.example.com",
         "$ ssh -p 22 deploy@build.example.com",
         "sudo rsync -a . me@host.example.com:backup",
@@ -242,16 +300,55 @@ fn a_password_in_an_address_is_hidden() {
         masked("postgres://admin:hunter2@db.example.com:5432/app"),
         "postgres://admin:••••••••@db.example.com:5432/app"
     );
+    for password in [
+        "p@ss",
+        "$tr0ngPass",
+        "$ecret99",
+        "{hunter2",
+        "${hunter2",
+        "$",
+        "${PASSWORD:-hunter2}",
+        // These should have been encoded.
+        "pa/ss",
+        "pa?ss",
+        "pa#ss",
+        "a,b;c|d",
+    ] {
+        assert_eq!(
+            masked(&format!("https://me:{password}@example.com")),
+            "https://me:••••••••@example.com"
+        );
+    }
     assert_eq!(
-        masked("https://me:p@ss@example.com"),
-        "https://me:••••••••@example.com"
+        masked("https://me:hunter2@example.com/@someone"),
+        "https://me:••••••••@example.com/@someone"
     );
     for text in [
         "https://example.com:8080/a@b",
+        "http://[::1]:8080/a@b",
+        "http://localhost:${PORT}/a@b",
         "https://me:${PASSWORD}@example.com",
+        "https://me:$PASSWORD@example.com",
+        "https://me:{password}@example.com",
+        "https://me:{{ password }}@example.com",
+        "https://me:{{password}}@example.com",
         "https://example.com/a:b@c",
     ] {
         assert_eq!(kinds(text), [], "{text}");
+    }
+}
+
+/// Chinese, Japanese and Thai have no spaces between words.
+#[test]
+fn letters_of_other_scripts_may_stand_next_to_a_token() {
+    let key = token("ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    for (text, shown) in [
+        (format!("令牌{key}是我的"), "令牌ghp_••••••••是我的"),
+        (format!("トークン{JWT}です"), "トークンeyJ••••••••です"),
+        ("卡号4111111111111111。".into(), "卡号••••••••1111。"),
+        ("บัตร4111 1111 1111 1111ของฉัน".into(), "บัตร••••••••1111ของฉัน"),
+    ] {
+        assert_eq!(masked(&text), shown);
     }
 }
 
@@ -336,6 +433,8 @@ fn a_long_text_does_not_take_long() {
         "://a:b@",
         "-----BEGIN ",
         "x@y.com ",
+        "x%40y.com",
+        "://a:b/@",
     ]
     .map(|part| part.repeat(40_000 / part.len()))
     .to_vec();

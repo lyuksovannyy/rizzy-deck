@@ -419,6 +419,39 @@ fn an_index_with_tabs_is_read_as_one_history() {
     assert!(saved.starts_with(r#"{"version":2,"#) && !saved.contains("tabs"));
 }
 
+/// Something else than a copy may be saved first.
+#[test]
+fn what_came_from_tabs_is_spared_after_other_changes_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("clipboard/index.json");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, TABS).unwrap();
+    let mut config = Config::default();
+    config.limits.entries = 2;
+    config.limits.age = Some(1);
+    let setup = Setup::at(dir, config.clone());
+    let id = setup.list()[4].id;
+    setup.engine.set_note(id, "a new note").unwrap();
+    setup.engine.set_pinned(&[setup.list()[3].id], true);
+    let setup = setup.again(config.clone());
+    let saved = std::fs::read_to_string(&index).unwrap();
+    assert!(saved.starts_with(r#"{"version":2,"#) && saved.contains(r#""joined":true"#));
+    assert_eq!((setup.pins().len(), setup.list().len()), (3, 4));
+    assert_eq!(
+        setup.engine.snapshot().entry(id).unwrap().note,
+        "a new note"
+    );
+
+    // The settings end it, for good and even if all entries fit.
+    let mut large = config.clone();
+    large.limits = Limits::default();
+    setup.engine.configure(large).unwrap();
+    assert_eq!(setup.list().len(), 4);
+    let setup = setup.again(config);
+    assert!(!std::fs::read_to_string(&index).unwrap().contains("joined"));
+    assert_eq!((setup.pins().len(), setup.list().len()), (3, 0));
+}
+
 #[test]
 fn a_damaged_index_with_tabs_is_set_aside() {
     let whole: serde_json::Value = serde_json::from_str(TABS).unwrap();
@@ -1033,6 +1066,44 @@ fn clearing_and_the_memory_mode_leave_nothing_of_a_damaged_history() {
     let (_engine, aside) = Engine::open(options(&dir, true)).unwrap();
     assert_eq!(aside, None, "it is gone");
     assert!(!is_on_disk(dir.path(), "hunter2"));
+}
+
+#[test]
+fn saved_passwords_do_not_stay_in_what_a_crash_left() {
+    let leave = |dir: &Path| {
+        let file = dir.join("clipboard/.rizzy-deck-abc.tmp");
+        std::fs::write(file, "hunter2").unwrap();
+    };
+    let setup = Setup::new(passwords(Passwords::Always));
+    leave(setup.dir.path());
+    let default = passwords(Passwords::UntilQuit);
+    setup.engine.configure(default.clone()).unwrap();
+    assert!(!is_on_disk(setup.dir.path(), "hunter2"));
+    // Or at the next start, if the setting changed meanwhile.
+    leave(setup.dir.path());
+    let setup = setup.again(default);
+    assert!(!is_on_disk(setup.dir.path(), "hunter2"));
+}
+
+#[test]
+fn a_damaged_index_can_be_deleted_alone() {
+    let dir = damaged();
+    let options = || Options::new(dir.path().join("clipboard"), passwords(Passwords::Always));
+    let (engine, _) = Engine::open(options()).unwrap();
+    engine.add(Content::text("new"), None).unwrap();
+    let long = "another long text\n".repeat(1000);
+    engine.add(Content::text(long.clone()), None).unwrap();
+    // It is the user's to repair, so this setting does not delete it.
+    engine.configure(Config::default()).unwrap();
+    assert!(engine.has_damaged_index() && is_on_disk(dir.path(), "hunter2"));
+
+    engine.delete_damaged_index().unwrap();
+    assert!(!engine.has_damaged_index() && !is_on_disk(dir.path(), "hunter2"));
+    drop(engine);
+    let (engine, _) = Engine::open(options()).unwrap();
+    let list = engine.snapshot().entries;
+    assert_eq!(engine.text_of(&list[0]).unwrap(), long);
+    assert_eq!(list[1].text, "new");
 }
 
 #[test]

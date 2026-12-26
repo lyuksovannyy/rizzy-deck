@@ -207,9 +207,6 @@ struct State {
     save_failed: bool,
     /// What everything takes, in bytes.
     size: u64,
-    /// Whether the entries of a history that was [joined](History::is_joined) are spared by the
-    /// limits. They are until something is copied or the settings change.
-    spares: bool,
     /// Counts how often something was [cleared](Engine::clear).
     era: u64,
 }
@@ -280,6 +277,11 @@ impl Engine {
         if lost > 0 {
             log::warn!("{lost} entries of the clipboard history have lost their files");
         }
+        if config.passwords != Passwords::Always
+            && let Err(error) = store.delete_unfinished()
+        {
+            log::warn!("a file that a crash left may have passwords in it: {error}");
+        }
         // The files of an index that was set aside may still be wanted.
         if aside.is_none() && !store.has_set_aside() {
             blobs.delete_strays();
@@ -289,7 +291,6 @@ impl Engine {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 size: history.size(),
-                spares: history.is_joined(),
                 era: 0,
                 history,
                 config: Config {
@@ -322,11 +323,8 @@ impl Engine {
             aside = None;
         }
         // Moves everything into memory if that is wanted now.
-        let spares = shared.state.lock().spares;
         engine.apply(config)?;
-        if !spares {
-            shared.trim();
-        }
+        shared.trim_unless_joined();
         if had_secrets {
             shared.state.lock().saved = 0;
             shared.save();
@@ -409,16 +407,20 @@ impl Engine {
     }
 
     /// Changes what is kept, and drops what does not fit any more: with [`Passwords::Never`] also
-    /// the secrets that are there, even pinned ones. Without [`Passwords::Always`] none is on the disk
-    /// any longer when this returns.
+    /// the secrets that are there, even pinned ones. Without [`Passwords::Always`] none is in the
+    /// index any longer when this returns, nor in what a crash left of one. A [damaged
+    /// index](Engine::has_damaged_index) of the time before stays, and may have some.
     ///
     /// Turning [`Config::in_memory`] on deletes the files, also what is left of a damaged index; the
     /// history stays in memory until the
     /// engine stops. After an error everything but that setting has changed.
     pub fn configure(&self, config: Config) -> Result<()> {
         let applied = self.apply(config);
-        self.shared.state.lock().spares = false;
-        self.shared.trim();
+        let now = (self.shared.clock)();
+        self.shared.change(|history, config| {
+            let was_joined = history.end_joined();
+            history.trim(&config.limits, now) > 0 || was_joined
+        });
         applied
     }
 
@@ -427,7 +429,7 @@ impl Engine {
         let shared = &self.shared;
         let passwords = config.passwords;
         let is_other = shared.state.lock().config.passwords != passwords;
-        let moved = {
+        let (moved, deleted) = {
             let _adding = shared.adding.write();
             let _files = shared.files.lock();
             let was = shared.state.lock().config.in_memory;
@@ -439,6 +441,11 @@ impl Engine {
                 }
                 (true, false) => shared.blobs.to_disk(&shared.store.blobs()),
                 _ => Ok(()),
+            };
+            // It may have passwords in it, which were to be saved before.
+            let deleted = match is_other && passwords != Passwords::Always {
+                true => shared.store.delete_unfinished(),
+                false => Ok(()),
             };
             let mut state = shared.state.lock();
             let in_memory = match moved {
@@ -453,7 +460,7 @@ impl Engine {
                 // Not on disk yet, or not any more.
                 state.saved = 0;
             }
-            moved
+            (moved, deleted)
         };
         if passwords == Passwords::Never {
             shared.change(|history, _| history.drop_secrets());
@@ -461,7 +468,7 @@ impl Engine {
         if is_other {
             shared.save();
         }
-        moved
+        moved.and(deleted)
     }
 
     /// Stops keeping what is copied, for a while or until [`Engine::resume`]. This outlives a
@@ -671,6 +678,17 @@ impl Engine {
         self.shared.store.has_set_aside()
     }
 
+    /// Deletes the [damaged index](Engine::has_damaged_index) and the files that only it needs. This
+    /// cannot be undone.
+    pub fn delete_damaged_index(&self) -> Result<()> {
+        let shared = &self.shared;
+        let _adding = shared.adding.write();
+        let _files = shared.files.lock();
+        shared.store.delete_set_aside()?;
+        shared.blobs.delete_strays();
+        Ok(())
+    }
+
     /// Removes everything, and keeps the pinned entries unless they are to go too. This cannot be undone: before this returns, every file is deleted that no entry
     /// needs, and with them a [damaged index](Engine::has_damaged_index).
     pub fn clear(&self, pinned: bool) -> Result<()> {
@@ -854,12 +872,19 @@ impl Shared {
         self.change(|history, config| history.trim(&config.limits, now) > 0);
     }
 
+    /// [`Self::trim`], if the limits hold already; see [`History::is_joined`].
+    fn trim_unless_joined(&self) {
+        if !self.state.lock().history.is_joined() {
+            self.trim();
+        }
+    }
+
     fn add(&self, entry: Entry) -> EntryId {
-        self.state.lock().spares = false;
         let mut id = EntryId::default();
         let now = (self.clock)();
         self.change(|history, config| {
             id = history.add(entry);
+            history.end_joined();
             history.trim(&config.limits, now);
             true
         });
@@ -919,9 +944,7 @@ impl Shared {
                 save_at = None;
                 self.save();
             } else {
-                if !self.state.lock().spares {
-                    self.trim();
-                }
+                self.trim_unless_joined();
                 // What a view held during the last save may be free now.
                 if save_at.is_none() {
                     self.blobs.sweep();

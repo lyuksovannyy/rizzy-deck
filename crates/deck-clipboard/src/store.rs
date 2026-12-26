@@ -133,14 +133,18 @@ impl Store {
         delete(self.index())
     }
 
-    /// The damaged indexes that were kept here, and what a crash left of one that was being saved.
-    fn set_aside(&self) -> impl Iterator<Item = PathBuf> {
+    /// The files here whose name is so.
+    fn files(&self, is_it: impl Fn(&str) -> bool) -> impl Iterator<Item = PathBuf> {
         let files = self.dir.read_dir().into_iter().flatten().flatten();
-        files.map(|file| file.path()).filter(|file| {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let is_index = name.starts_with("index.") && name != "index.json";
-            is_index || (name.starts_with(".rizzy-deck-") && name.ends_with(".tmp"))
+        files.map(|file| file.path()).filter(move |file| {
+            let name = file.file_name().unwrap_or_default();
+            is_it(&name.to_string_lossy())
         })
+    }
+
+    /// The damaged indexes that were kept here.
+    fn set_aside(&self) -> impl Iterator<Item = PathBuf> {
+        self.files(|name| name.starts_with("index.") && name != "index.json")
     }
 
     /// Whether a damaged index is kept here. Then its blobs are kept as well.
@@ -148,10 +152,19 @@ impl Store {
         self.set_aside().next().is_some()
     }
 
-    /// Deletes the damaged indexes, which hold the texts of all their entries. Nothing may be saved
-    /// meanwhile.
+    /// Deletes the damaged indexes, which hold the texts of all their entries, and what
+    /// [`Self::delete_unfinished`] does. Nothing may be saved meanwhile.
     pub fn delete_set_aside(&self) -> Result<()> {
-        self.set_aside().try_for_each(delete)
+        let deleted = self.delete_unfinished();
+        self.set_aside().try_for_each(delete).and(deleted)
+    }
+
+    /// Deletes what a crash left of an index that was being saved. The one before is still there, so
+    /// nothing is lost. Nothing may be saved meanwhile.
+    pub fn delete_unfinished(&self) -> Result<()> {
+        let mut files =
+            self.files(|name| name.starts_with(".rizzy-deck-") && name.ends_with(".tmp"));
+        files.try_for_each(delete)
     }
 
     /// Whether recording is paused. A file that is no use means that it is: rather a gap in the

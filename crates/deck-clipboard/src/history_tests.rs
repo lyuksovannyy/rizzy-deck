@@ -347,6 +347,23 @@ fn what_was_in_several_tabs_is_there_once_with_all_that_it_had() {
     assert_eq!(formats, ["b", "a"]);
 }
 
+#[test]
+fn the_same_note_is_not_there_twice() {
+    let joined = |notes: [&str; 3]| {
+        let [a, b, c] = notes.map(|note| Entry {
+            note: note.into(),
+            ..entry("x", 1)
+        });
+        let history = tabbed(&[(0, &[], &[a]), (1, &[], &[b]), (2, &[], &[c])]);
+        history.entries()[0].note.clone()
+    };
+    assert_eq!(joined(["a\nb", "a\nb", "a\nb"]), "a\nb");
+    assert_eq!(joined(["a\nb", "b", ""]), "a\nb");
+    assert_eq!(joined(["b", "a\nb", "c"]), "a\nb\nc");
+    // The lines are there, but do not say the same.
+    assert_eq!(joined(["a\nb\nc", "a\nc", ""]), "a\nb\nc\na\nc");
+}
+
 fn secret(text: &str, copied: u64) -> Entry {
     Entry {
         text: String::new(),

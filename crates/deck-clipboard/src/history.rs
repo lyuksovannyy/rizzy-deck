@@ -211,8 +211,11 @@ impl Entry {
         }
         if self.note.is_empty() {
             self.note.clone_from(&other.note);
-        } else if !other.note.is_empty() && !self.note.lines().any(|line| line == other.note) {
-            self.note = format!("{}\n{}", self.note, other.note);
+        } else if !other.note.is_empty() && !has_lines(&self.note, &other.note) {
+            self.note = match has_lines(&other.note, &self.note) {
+                true => other.note.clone(),
+                false => format!("{}\n{}", self.note, other.note),
+            };
         }
     }
 
@@ -221,6 +224,12 @@ impl Entry {
         let formats = formats.filter_map(|format| format.blob.as_mut());
         formats.chain(self.picture.as_mut().map(|picture| &mut picture.thumbnail))
     }
+}
+
+/// Whether all lines of `some` are in `all`, one after the other.
+fn has_lines(all: &str, some: &str) -> bool {
+    let (all, some): (Vec<_>, Vec<_>) = (all.lines().collect(), some.lines().collect());
+    some.is_empty() || all.windows(some.len()).any(|lines| lines == some)
 }
 
 /// What stays in the history.
@@ -283,8 +292,9 @@ pub struct History {
     pinned: Vec<Arc<Entry>>,
     /// The others, the newest first.
     entries: Vec<Arc<Entry>>,
-    /// Whether this was made of several histories just now.
-    #[serde(skip_serializing)]
+    /// Whether this was made of several histories, and nothing [ended](Self::end_joined) that yet.
+    /// It is saved, because other changes may be before.
+    #[serde(rename = "joined", skip_serializing_if = "std::ops::Not::not")]
     is_joined: bool,
 }
 
@@ -295,6 +305,8 @@ struct Saved {
     pinned: Option<Vec<Arc<Entry>>>,
     entries: Option<Vec<Arc<Entry>>>,
     tabs: Option<Vec<SavedTab>>,
+    #[serde(default)]
+    joined: bool,
 }
 
 /// One of the histories of an earlier version. Its name is not taken over.
@@ -314,7 +326,7 @@ impl TryFrom<Saved> for History {
                 next: saved.next,
                 pinned,
                 entries,
-                is_joined: false,
+                is_joined: saved.joined,
             },
             (None, None, Some(tabs)) => Self::of_tabs(saved.next, tabs),
             // Taking it for an empty one would write over it.
@@ -381,10 +393,16 @@ impl History {
         history
     }
 
-    /// Whether this was made of several histories when it was read. Then there may be more entries
-    /// than the [`Limits`] allow, which did not count for those.
+    /// Whether this was made of several histories. Then there may be more entries than the [`Limits`]
+    /// allow, which did not count for those, and they are spared until something is copied or the
+    /// settings change.
     pub(crate) fn is_joined(&self) -> bool {
         self.is_joined
+    }
+
+    /// From now on the limits hold for all entries. Whether they did not before.
+    pub(crate) fn end_joined(&mut self) -> bool {
+        std::mem::take(&mut self.is_joined)
     }
 
     /// The pinned entries, in the order that the user gave them.
