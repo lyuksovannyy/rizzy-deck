@@ -244,6 +244,8 @@ impl Routing {
         // Held until the router has it, so that the last change wins.
         let mut demand = lock(&self.demand);
         change(&mut demand);
+        // Together with the change that the router hears of, whoever brings it.
+        demand.had_microphone &= self.settings.get::<RoutingConfig>().system_microphone;
         demand.had_microphone |= demand.inputs.has_microphone;
         if let Ok(router) = self.slot.get() {
             let config = self.config(&demand);
@@ -549,8 +551,7 @@ impl Routing {
                     self.graph_changes.publish(());
                 }
                 Next::Settings(section) if section == RoutingConfig::NAME => {
-                    let is_on = self.settings.get::<RoutingConfig>().system_microphone;
-                    self.demand(|demand| demand.had_microphone &= is_on);
+                    self.demand(|_| {});
                     self.keep_microphone();
                 }
                 Next::Settings(_) => {}

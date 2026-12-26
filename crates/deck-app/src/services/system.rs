@@ -204,9 +204,9 @@ fn hotkeys(is_separate: bool, only_the_desktop: bool) -> Result<HotkeyConfig, Se
             BackendKind::MacEventTap,
         ]));
     }
-    Ok(match std::env::current_exe() {
+    Ok(match deck_core::executables::own() {
         Ok(path) => config.with_desktop_entry(DesktopEntry {
-            exec: path.display().to_string(),
+            program: path,
             icon: APP_ID.to_owned(),
             // The user starts the application by its own entry, if one is installed.
             hidden: true,
@@ -232,6 +232,13 @@ mod tests {
             panic!("it was found");
         };
         assert!(hint.contains("/nowhere/ffmpeg"), "{hint}");
+    }
+
+    #[test]
+    fn the_desktop_is_told_where_this_program_is() {
+        let entry = hotkeys(false, false).unwrap().desktop_entry.unwrap();
+        assert_eq!(entry.program, deck_core::executables::own().unwrap());
+        assert!(entry.hidden);
     }
 
     #[test]

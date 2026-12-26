@@ -2069,12 +2069,18 @@ fn the_line_names_the_microphones_that_calls_hear(cx: &mut TestAppContext) {
     assert_eq!(default_input(&sound), OWN_MICROPHONE);
     assert_eq!(obstacle(&mixer.app), None);
 
-    // Switched on anew, it asks first.
-    for _ in 0..2 {
+    // Switched on anew, it asks first. Not before the change to off has arrived: both at once are
+    // no change.
+    let switch = |cx: &mut TestAppContext| {
         act(cx, window, |window, cx| {
             window.click("system-microphone", cx)
         });
-    }
+    };
+    switch(cx);
+    settle(cx, "switching off", |_| {
+        default_input(&sound) == "test.microphone"
+    });
+    switch(cx);
     let asks = "no microphone is in the microphone mix, so calls would hear only sounds";
     says(cx, asks);
     settle(cx, "the return", |_| {

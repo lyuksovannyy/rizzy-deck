@@ -93,15 +93,73 @@ fn renamed_bindings_keep_the_id_that_the_desktop_knows() {
 #[test]
 fn desktop_entries_stay_on_their_lines() {
     let entry = crate::DesktopEntry {
-        exec: "/opt/deck app\nExec=evil".into(),
+        program: "/opt/deck app\nExec=evil".into(),
         icon: "deck".into(),
         hidden: true,
     };
     assert_eq!(
         entry_text("Rizzy", &entry),
-        "[Desktop Entry]\nType=Application\nName=Rizzy\nExec=/opt/deck app Exec=evil\nIcon=deck\n\
+        "[Desktop Entry]\nType=Application\nName=Rizzy\nExec=\"/opt/deck app\\nExec=evil\"\nIcon=deck\n\
          NoDisplay=true\n"
     );
+}
+
+#[test]
+fn a_path_with_spaces_is_one_word_for_the_desktop() {
+    let exec = |program: &str| {
+        let entry = crate::DesktopEntry {
+            program: program.into(),
+            icon: "deck".into(),
+            hidden: false,
+        };
+        let text = entry_text("Rizzy", &entry);
+        let line = text.lines().find_map(|line| line.strip_prefix("Exec="));
+        line.unwrap().to_owned()
+    };
+    assert_eq!(exec("/usr/bin/rizzy-deck"), r#""/usr/bin/rizzy-deck""#);
+    assert_eq!(exec("/my builds/rizzy-deck"), r#""/my builds/rizzy-deck""#);
+    // The string type of the entry takes one of the two backslashes away.
+    assert_eq!(exec(r#"/a"b/$c"#), r#""/a\\"b/\\$c""#);
+    // GLib would refuse an entry that has a percent sign in its first word.
+    assert_eq!(exec("/100%/deck"), r#"nice -n 0 "/100%%/deck""#);
+}
+
+#[test]
+fn only_an_entry_of_its_own_is_corrected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, system) = (dir.path().join("home"), dir.path().join("system"));
+    let text = |program: &str| {
+        let config = entry_config(program);
+        entry_text(&config.app_name, &config.desktop_entry.unwrap())
+    };
+    let install = |program: &str| {
+        let places = [system.clone()];
+        install_entry_in(&home, &places, &entry_config(program)).unwrap()
+    };
+    let file = format!("applications/{APP}.desktop");
+    let path = home.join(&file);
+    let installed = || std::fs::read_to_string(&path).unwrap();
+
+    assert!(install("/tmp/.mount_a/deck"));
+    assert!(!install("/tmp/.mount_a/deck"), "nothing to do");
+    assert!(install("/home/me/deck.AppImage"));
+    assert_eq!(installed(), text("/home/me/deck.AppImage"));
+    // Earlier versions did not quote the program.
+    let old = text("/x").replace("\"/x\"", "/tmp/.mount_b/deck");
+    std::fs::write(&path, old).unwrap();
+    assert!(install("/home/me/deck.AppImage"));
+    assert_eq!(installed(), text("/home/me/deck.AppImage"));
+
+    let changed = text("/gone").replace("Name=Test", "Name=Mine");
+    std::fs::write(&path, &changed).unwrap();
+    assert!(!install("/home/me/deck.AppImage"));
+    assert_eq!(installed(), changed);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(system.join("applications")).unwrap();
+    std::fs::write(system.join(&file), "").unwrap();
+    assert!(!install("/home/me/deck.AppImage"));
+    assert!(!path.exists());
 }
 
 const APP: &str = "dev.rizzy.deck.test";
@@ -656,4 +714,44 @@ fn says_that_there_is_no_portal() {
         "{status:?}"
     );
     assert!(!status.backends[0].available);
+}
+
+fn entry_config(program: &str) -> HotkeyConfig {
+    HotkeyConfig::new(APP, "Test").with_desktop_entry(crate::DesktopEntry {
+        program: program.into(),
+        icon: "test".to_owned(),
+        hidden: true,
+    })
+}
+
+#[test]
+fn the_entry_follows_the_program_to_another_place() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(format!("applications/{APP}.desktop"));
+    let read = || std::fs::read_to_string(&file).unwrap();
+
+    assert!(install_entry_in(home.path(), &[], &entry_config("/old/build/app")).unwrap());
+    assert!(read().contains("Exec=\"/old/build/app\"\n"));
+    // Nothing to do while it is right.
+    assert!(!install_entry_in(home.path(), &[], &entry_config("/old/build/app")).unwrap());
+    // The build moved: the desktop would not know an entry whose program is gone.
+    assert!(install_entry_in(home.path(), &[], &entry_config("/new/build/app")).unwrap());
+    assert!(read().contains("Exec=\"/new/build/app\"\n") && !read().contains("/old/"));
+}
+
+#[test]
+fn an_entry_of_somebody_else_stays() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(format!("applications/{APP}.desktop"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let theirs = "[Desktop Entry]\nType=Application\nName=Test\nExec=/usr/bin/app\nIcon=test\nCategories=Utility;\n";
+    std::fs::write(&file, theirs).unwrap();
+    assert!(!install_entry_in(home.path(), &[], &entry_config("/new/build/app")).unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+
+    // Nor is one written beside an entry that the system has.
+    let ours = tempfile::tempdir().unwrap();
+    let places = [home.path().to_owned()];
+    assert!(!install_entry_in(ours.path(), &places, &entry_config("/new/build/app")).unwrap());
+    assert!(!ours.path().join("applications").exists());
 }

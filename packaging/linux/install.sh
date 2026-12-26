@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
-# Installs a built rizzy-deck with its launcher entry and icon.
+# Installs a built rizzy-deck with its launcher entry and icon. scripts/setup.sh does this, too, after
+# it built the program.
 #
 #   packaging/linux/install.sh [binary]       install into $PREFIX (default: ~/.local)
 #   packaging/linux/install.sh --uninstall    remove what this script installed
 #
-# DESTDIR is put before every path, for building a package. Settings and content of the user are
-# never touched.
+# The same script is in the downloaded archive, beside the program: ./install.sh
+#
+# Files that are already as they should be are left alone. DESTDIR is put before every path, for
+# building a package. Settings and content of the user are never touched.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+if [[ -f "$HERE/rizzy-deck.svg" ]]; then
+  # Unpacked from the archive that scripts/build-tarball.sh makes: everything is beside this script.
+  PROGRAM="$HERE/rizzy-deck"
+  PICTURE="$HERE/rizzy-deck.svg"
+  LICENSES="$HERE/licenses"
+else
+  ROOT="$(cd "$HERE/../.." && pwd)"
+  PROGRAM="${CARGO_TARGET_DIR:-$ROOT/target}/release/rizzy-deck"
+  PICTURE="$ROOT/packaging/rizzy-deck.svg"
+  LICENSES="$ROOT/crates/deck-emoji/data"
+fi
 PREFIX="${PREFIX:-$HOME/.local}"
 DEST="${DESTDIR:-}$PREFIX"
 
@@ -27,36 +40,77 @@ refresh() {
   fi
 }
 
-if [[ "${1:-}" == "--uninstall" ]]; then
-  rm -f "$BINARY" "$ENTRY" "$ICON"
-  rm -f "$NOTICES/emoji-unicode.txt" "$NOTICES/emoji-aliases.txt"
-  rmdir "$NOTICES" 2>/dev/null || true
-  refresh
-  echo "Removed rizzy-deck from $DEST. Settings and content are still there."
-  exit 0
-fi
+CHANGED=no
+put() { # mode, from, to
+  if [[ -f "$3" ]] && cmp -s "$2" "$3"; then
+    echo "  $3 (unchanged)"
+    return
+  fi
+  # Under another name first: the program may be running.
+  install -Dm"$1" "$2" "$3.new"
+  mv -f "$3.new" "$3"
+  CHANGED=yes
+  echo "  $3"
+}
 
-BUILT="${1:-${CARGO_TARGET_DIR:-$ROOT/target}/release/rizzy-deck}"
-if [[ ! -x "$BUILT" ]]; then
+case "${1:-}" in
+  -h | --help)
+    sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p;}' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+  --uninstall)
+    rm -f "$BINARY" "$ENTRY" "$ICON"
+    rm -f "$NOTICES/emoji-unicode.txt" "$NOTICES/emoji-aliases.txt"
+    # Of an installation that was cut off.
+    rm -f "$BINARY.new" "$ENTRY.new" "$ICON.new" "$NOTICES/emoji-unicode.txt.new" "$NOTICES/emoji-aliases.txt.new"
+    # Only if they are empty. The other folders are ordinary ones that programs share.
+    rmdir "$NOTICES" "$DEST/share/licenses" 2>/dev/null || true
+    refresh
+    # What refresh makes is of no use without any launcher entry.
+    # Entries may also be in folders below it, where Wine puts its own.
+    if [[ -z "$(find "$DEST/share/applications" -name '*.desktop' -print -quit 2>/dev/null)" ]]; then
+      rm -f "$DEST/share/applications/mimeinfo.cache"
+    fi
+    echo "Removed rizzy-deck from $DEST. Settings and content are still there."
+    exit 0
+    ;;
+  -*)
+    echo "error: unknown option $1; see --help" >&2
+    exit 2
+    ;;
+esac
+
+BUILT="${1:-$PROGRAM}"
+if [[ ! -f "$BUILT" || ! -x "$BUILT" ]]; then
   echo "error: there is no program at $BUILT" >&2
   echo "Build it with: cargo build --release -p rizzy-deck" >&2
   exit 1
 fi
 
-# Under another name first: the program may be running.
-install -Dm755 "$BUILT" "$BINARY.new"
-mv -f "$BINARY.new" "$BINARY"
-install -Dm644 "$ROOT/packaging/rizzy-deck.svg" "$ICON"
-install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
-install -Dm644 "$ROOT/crates/deck-emoji/data/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
 # With the whole path, since a desktop does not always have ~/.local/bin in its PATH.
-install -d "$(dirname "$ENTRY")"
-sed "s|^Exec=rizzy-deck|Exec=\"$PREFIX/bin/rizzy-deck\"|" "$HERE/rizzy-deck.desktop" >"$ENTRY"
-chmod 644 "$ENTRY"
-refresh
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+# As deck_core::executables::command_for_desktop_entry does it: GLib refuses an entry with a percent sign
+# in its first word, so then another program comes first.
+QUOTED="$(printf '%s' "$PREFIX/bin/rizzy-deck" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
+COMMAND="\"$QUOTED\""
+[[ "$PREFIX" != *%* ]] || COMMAND="nice -n 0 $COMMAND"
+while IFS= read -r line; do
+  case "$line" in
+    Exec=rizzy-deck*) line="Exec=$COMMAND${line#Exec=rizzy-deck}" ;;
+  esac
+  printf '%s\n' "$line"
+done <"$HERE/rizzy-deck.desktop" >"$WORK/entry"
 
-echo "Installed:"
-echo "  $BINARY"
-echo "  $ENTRY"
-echo "  $ICON"
-echo "  $NOTICES"
+echo "Files:"
+put 755 "$BUILT" "$BINARY"
+put 644 "$WORK/entry" "$ENTRY"
+put 644 "$PICTURE" "$ICON"
+put 644 "$LICENSES/LICENSE-UNICODE.txt" "$NOTICES/emoji-unicode.txt"
+put 644 "$LICENSES/LICENSE-ALIASES.txt" "$NOTICES/emoji-aliases.txt"
+if [[ "$CHANGED" == yes ]]; then
+  refresh
+  echo "Installed."
+else
+  echo "This build was already installed; nothing was changed."
+fi
