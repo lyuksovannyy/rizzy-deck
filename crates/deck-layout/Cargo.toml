@@ -1,0 +1,13 @@
+[package]
+name = "deck-layout"
+description = "Which keyboard layout a text was typed in, and the same keys in another one"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Small ready-made layouts for the tests of other crates; see `testing`.
+testing = []
+
+[dependencies]
+deck-core = { path = "../deck-core" }
