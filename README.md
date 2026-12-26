@@ -46,6 +46,10 @@ it on those systems yet.** [Status](#status) has the details.
   you tick gets a file of its own, all on one timeline. The last seconds can be kept as an instant replay.
   Videos are MKV or MP4, in H.264, HEVC or AV1, with sound in AAC, Opus or FLAC. Files with only sound are FLAC,
   WAV, MP3, M4A or Opus (`.ogg` or `.opus`). The bitrate, the bit depth and the sample rate can be chosen.
+  On Wayland the desktop asks which screen or window it may show, once for each, and only after you press a
+  button for it. A source you close that question for, or stop sharing, is marked "Not shared" and stays empty,
+  also after a restart, until you press "Ask again". A recording, a replay or the virtual camera started with a
+  shortcut never asks: it goes on without what is not shared, and says so.
 - **Virtual camera**: other programs see the scene, or another one of your scenes, as a webcam.
 - **AI**: the Anthropic API, any OpenAI-compatible server (OpenAI, OpenRouter, Ollama, LM Studio and others),
   and command line tools such as `claude` and `codex`.
